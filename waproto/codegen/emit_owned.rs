@@ -1110,6 +1110,7 @@ impl<'a> Emitter<'a> {
         out.push_str(&format!(
             "({number},{RT}::encoding::WireType::{wire_name})=>{{"
         ));
+        let result_tail = if self.unoptimized { "" } else { "?;Ok(())" };
         if matches!(
             field.shape,
             FieldShape::Singular {
@@ -1120,7 +1121,7 @@ impl<'a> Emitter<'a> {
             && field.bytes_storage == BytesStorage::Vector
         {
             out.push_str(&format!(
-                "{RT}::types::merge_optional_bytes(&mut self.{slot},input)?;Ok(())}},"
+                "{RT}::types::merge_optional_bytes(&mut self.{slot},input){result_tail}}},"
             ));
             return out;
         }
@@ -1133,7 +1134,7 @@ impl<'a> Emitter<'a> {
         ) && matches!(value, ValueType::Scalar(Scalar::String))
         {
             out.push_str(&format!(
-                "{RT}::types::merge_optional_string(&mut self.{slot},input)?;Ok(())}},"
+                "{RT}::types::merge_optional_string(&mut self.{slot},input){result_tail}}},"
             ));
             return out;
         }
@@ -1153,24 +1154,27 @@ impl<'a> Emitter<'a> {
             };
             if let Some(merge) = merge {
                 out.push_str(&format!(
-                    "{RT}::types::{merge}(&mut self.{slot},input)?;Ok(())}},"
+                    "{RT}::types::{merge}(&mut self.{slot},input){result_tail}}},"
                 ));
                 return out;
             }
         }
         if let ValueType::Message(id, encoding) = value {
             let merge = if encoding == MessageEncoding::Group {
-                format!("merge_group(input,context,{number})?")
+                format!("merge_group(input,context,{number})")
             } else {
-                "merge_length_delimited(input,context)?".into()
+                "merge_length_delimited(input,context)".into()
             };
             match field.shape {
                 FieldShape::Singular { .. } => {
-                    out.push_str(&format!("self.{slot}.get_or_insert_default().{merge};"));
+                    out.push_str(&format!(
+                        "self.{slot}.get_or_insert_default().{merge}{result_tail}}},"
+                    ));
+                    return out;
                 }
                 FieldShape::Repeated { .. } => {
                     out.push_str(&format!(
-                        "context.register_element_memory(::std::mem::size_of::<{}>())?;let mut value={}::default();value.{merge};self.{slot}.push(value);",
+                        "context.register_element_memory(::std::mem::size_of::<{}>())?;let mut value={}::default();value.{merge}?;self.{slot}.push(value);",
                         self.message_path(id),
                         self.message_path(id)
                     ));
@@ -1178,10 +1182,16 @@ impl<'a> Emitter<'a> {
                 FieldShape::Oneof { owner, .. } => {
                     let path = self.oneof_path(owner);
                     let variant = ident(&upper_camel(&field.name));
+                    let (existing_tail, inserted_tail, arm_tail) = if self.unoptimized {
+                        ("", "Ok(())", "")
+                    } else {
+                        ("?;", "", "Ok(())")
+                    };
                     out.push_str(&format!(
-                        "if let Some({path}::{variant}(value))=&mut self.{slot}{{value.{merge};}}else{{let mut value={}::default();value.{merge};self.{slot}=Some({path}::{variant}(::std::boxed::Box::new(value)));}}",
+                        "if let Some({path}::{variant}(value))=&mut self.{slot}{{value.{merge}{existing_tail}}}else{{let mut value={}::default();value.{merge}?;self.{slot}=Some({path}::{variant}(::std::boxed::Box::new(value)));{inserted_tail}}}{arm_tail}}},",
                         self.message_path(id)
                     ));
+                    return out;
                 }
                 _ => unreachable!(),
             }
@@ -1223,6 +1233,10 @@ impl<'a> Emitter<'a> {
                 _ => unreachable!(),
             }
             if closed {
+                if self.unoptimized {
+                    out.push_str("Ok(())}else{context.register_unknown_field()}},");
+                    return out;
+                }
                 out.push_str("}else{context.register_unknown_field()?;}");
             }
         }
