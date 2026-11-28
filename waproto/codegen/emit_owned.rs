@@ -1626,7 +1626,7 @@ impl Emitter<'_> {
         } else {
             "match(tag.field_number(),tag.wire_type()){ "
         };
-        out.push_str(&format!("impl<'a>{RT}::MessageView<'a> for {name}<'a>{{type Owned={owned};fn decode_view_with_ctx(input:&'a[u8],context:{RT}::DecodeContext<'_>)->Result<Self,{RT}::DecodeError>{{let mut value=Self::default();{RT}::view::merge_generated_view(&mut value,input,context)?;Ok(value)}}fn merge_view_field(&mut self,tag:{RT}::encoding::Tag,cur:&'a[u8],_before_tag:&'a[u8],context:{RT}::DecodeContext<'_>)->Result<&'a[u8],{RT}::DecodeError>{{let _=&context;let mut cur=cur;let input=&mut cur;let result={dispatch}"));
+        out.push_str(&format!("impl<'a>{RT}::MessageView<'a> for {name}<'a>{{type Owned={owned};{inline_attr}fn decode_view_with_ctx(input:&'a[u8],context:{RT}::DecodeContext<'_>)->Result<Self,{RT}::DecodeError>{{let mut value=Self::default();{RT}::view::merge_generated_view(&mut value,input,context)?;Ok(value)}}{inline_attr}fn merge_view_field(&mut self,tag:{RT}::encoding::Tag,cur:&'a[u8],_before_tag:&'a[u8],context:{RT}::DecodeContext<'_>)->Result<&'a[u8],{RT}::DecodeError>{{let _=&context;let mut cur=cur;let input=&mut cur;let result={dispatch}"));
         for field in &message.fields {
             out.push_str(
                 &self.view_decode_field(
@@ -1785,8 +1785,8 @@ impl Emitter<'_> {
         let inner = format!("{RT}::OwnedView<{view}<'static>>");
         let mut out = format!(
             "#[derive(Clone,Debug)]pub struct {name}({inner});impl {name}{{\
-             pub fn decode(bytes: ::bytes::Bytes)->Result<Self,{RT}::DecodeError>{{Ok(Self({RT}::OwnedView::decode(bytes)?))}}\
-             pub fn decode_with_options(bytes: ::bytes::Bytes,options:&{RT}::DecodeOptions)->Result<Self,{RT}::DecodeError>{{Ok(Self({RT}::OwnedView::decode_with_options(bytes,options)?))}}\
+             {inline_attr}pub fn decode(bytes: ::bytes::Bytes)->Result<Self,{RT}::DecodeError>{{Ok(Self({RT}::OwnedView::decode(bytes)?))}}\
+             {inline_attr}pub fn decode_with_options(bytes: ::bytes::Bytes,options:&{RT}::DecodeOptions)->Result<Self,{RT}::DecodeError>{{Ok(Self({RT}::OwnedView::decode_with_options(bytes,options)?))}}\
              {inline_attr}pub fn from_owned(value:&{owned})->Result<Self,{RT}::DecodeError>{{Ok(Self({RT}::OwnedView::from_owned(value)?))}}\
              pub fn view(&self)->&{view}<'_>{{self.0.reborrow()}}\
              {inline_attr}pub fn to_owned_message(&self)->{owned}{{self.0.to_owned_message()}}\
