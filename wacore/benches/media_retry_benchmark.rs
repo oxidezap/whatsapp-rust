@@ -77,7 +77,7 @@ fn fixture(case: &str) -> Node {
         "error_result" => assert!(matches!(result, Ok(MediaRetryResult::NotFound))),
         "invalid_utf8" => assert!(matches!(result, Err(MediaRetryError::Decode(_)))),
         _ => assert!(
-            matches!(result, Ok(MediaRetryResult::Success { direct_path }) if direct_path == path)
+            matches!(result, Ok(MediaRetryResult::Success { direct_path, .. }) if direct_path == path)
         ),
     }
     node

@@ -51,6 +51,7 @@ pub struct DownloadParams {
     file_enc_sha256: Option<Vec<u8>>,
     file_length: u64,
     media_type: MediaType,
+    require_encrypted_hash: bool,
 }
 
 impl DownloadParams {
@@ -83,6 +84,42 @@ impl DownloadParams {
             file_enc_sha256: Some(file_enc_sha256.to_vec()),
             file_length,
             media_type,
+            require_encrypted_hash: true,
+        })
+    }
+
+    /// Encrypted metadata for a re-uploaded media object whose `direct_path`
+    /// came from a media retry response (`Client::media_reupload`).
+    ///
+    /// A phone re-upload may produce different ciphertext bytes than the
+    /// original upload, invalidating the message's original `file_enc_sha256`.
+    /// This skips the ciphertext-hash query token and digest check while still
+    /// authenticating the payload with the media-key HMAC and verifying the
+    /// plaintext `file_sha256`.
+    pub fn reupload(
+        direct_path: impl Into<String>,
+        media_key: &[u8],
+        file_sha256: &[u8],
+        file_length: u64,
+        media_type: MediaType,
+    ) -> Result<Self, DownloadPreparationError> {
+        if !media_type.is_encrypted() {
+            return Err(DownloadPreparationError::RequiresPlaintext);
+        }
+        if media_key.len() != 32 {
+            return Err(DownloadPreparationError::InvalidMediaKeyLength);
+        }
+        if file_sha256.len() != 32 {
+            return Err(DownloadPreparationError::InvalidPlaintextHashLength);
+        }
+        Ok(Self {
+            direct_path: direct_path.into(),
+            media_key: Some(media_key.to_vec()),
+            file_sha256: file_sha256.to_vec(),
+            file_enc_sha256: None,
+            file_length,
+            media_type,
+            require_encrypted_hash: false,
         })
     }
 
@@ -108,6 +145,7 @@ impl DownloadParams {
             file_enc_sha256: None,
             file_length,
             media_type,
+            require_encrypted_hash: true,
         })
     }
 }
@@ -130,6 +168,9 @@ impl Downloadable for DownloadParams {
     }
     fn app_info(&self) -> MediaType {
         self.media_type
+    }
+    fn requires_encrypted_hash(&self) -> bool {
+        self.require_encrypted_hash
     }
 }
 
@@ -5256,6 +5297,7 @@ mod tests {
             file_enc_sha256: None,
             file_length: 16,
             media_type: MediaType::Image,
+            require_encrypted_hash: true,
         };
         let http = RoutedHttpClient::new(Vec::new(), (200, Vec::new()));
 
@@ -6734,5 +6776,99 @@ mod tests {
                 assert!(!live.load(Ordering::SeqCst));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn reupload_params_download_without_encrypted_hash_buffered_and_streaming() {
+        let plaintext = b"re-uploaded encrypted video bytes".to_vec();
+        let media_key = [19u8; 32];
+        let enc =
+            wacore::upload::encrypt_media_with_key(&plaintext, MediaType::Video, Some(&media_key))
+                .unwrap();
+        let params = DownloadParams::reupload(
+            "/v/t62.7118-24/reupload.enc?ccb=11-4&oh=01_test&oe=65BCEDEA",
+            &media_key,
+            &enc.file_sha256,
+            plaintext.len() as u64,
+            MediaType::Video,
+        )
+        .unwrap();
+
+        for streaming in [false, true] {
+            let http = if streaming {
+                RoutedHttpClient::streaming(Vec::new(), (200, enc.data_to_upload.clone()))
+            } else {
+                RoutedHttpClient::new(Vec::new(), (200, enc.data_to_upload.clone()))
+            };
+            let downloaded = downloader(http.clone(), &["cdn.example.com"])
+                .download(&params, Default::default())
+                .await
+                .unwrap();
+            assert_eq!(downloaded, plaintext);
+            assert_eq!(
+                http.urls(),
+                vec![
+                    "https://cdn.example.com/v/t62.7118-24/reupload.enc?ccb=11-4&oh=01_test&oe=65BCEDEA"
+                ]
+            );
+
+            let writer_http = if streaming {
+                RoutedHttpClient::streaming(Vec::new(), (200, enc.data_to_upload.clone()))
+            } else {
+                RoutedHttpClient::new(Vec::new(), (200, enc.data_to_upload.clone()))
+            };
+            let writer = downloader(writer_http, &["cdn.example.com"])
+                .download_to_writer(&params, Cursor::new(Vec::new()), Default::default())
+                .await
+                .unwrap();
+            assert_eq!(writer.into_inner(), plaintext);
+        }
+
+        // Plaintext SHA-256 and media-key HMAC are still enforced without file_enc_sha256.
+        let wrong_plain_params = DownloadParams::reupload(
+            "/v/t62.7118-24/reupload.enc?ccb=11-4&oh=01_test&oe=65BCEDEA",
+            &media_key,
+            &[0xEE; 32],
+            plaintext.len() as u64,
+            MediaType::Video,
+        )
+        .unwrap();
+        let err = downloader(
+            RoutedHttpClient::new(Vec::new(), (200, enc.data_to_upload.clone())),
+            &["cdn.example.com"],
+        )
+        .download(&wrong_plain_params, Default::default())
+        .await
+        .unwrap_err();
+        assert!(
+            ErrorChainExt::sources(&err).any(|e| matches!(
+                e.downcast_ref::<MediaDecryptionError>(),
+                Some(MediaDecryptionError::PlaintextSha256Mismatch)
+            )),
+            "unexpected error for wrong plaintext hash: {err:?}"
+        );
+
+        let wrong_key_params = DownloadParams::reupload(
+            "/v/t62.7118-24/reupload.enc?ccb=11-4&oh=01_test&oe=65BCEDEA",
+            &[99u8; 32],
+            &enc.file_sha256,
+            plaintext.len() as u64,
+            MediaType::Video,
+        )
+        .unwrap();
+        let err = downloader(
+            RoutedHttpClient::new(Vec::new(), (200, enc.data_to_upload)),
+            &["cdn.example.com"],
+        )
+        .download(&wrong_key_params, Default::default())
+        .await
+        .unwrap_err();
+        assert!(
+            ErrorChainExt::sources(&err).any(|e| matches!(
+                e.downcast_ref::<MediaDecryptionError>(),
+                Some(MediaDecryptionError::InvalidMac)
+            )),
+            "unexpected error for wrong media key: {err:?}"
+        );
     }
 }

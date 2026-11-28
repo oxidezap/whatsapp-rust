@@ -277,6 +277,19 @@ pub trait Downloadable: crate::sync_marker::MaybeSendSync {
         None
     }
 
+    /// Whether this download requires `file_enc_sha256` to build a CDN token
+    /// and verify the ciphertext digest.
+    ///
+    /// Normal message downloads default to `true` so incomplete metadata fails
+    /// early with [`DownloadPreparationError::MissingEncryptedHash`]. Media
+    /// re-uploads override this to `false` when the re-uploaded ciphertext hash
+    /// differs from the original message or is unavailable; authenticity and
+    /// plaintext integrity remain enforced via the media-key HMAC and
+    /// `file_sha256`.
+    fn requires_encrypted_hash(&self) -> bool {
+        true
+    }
+
     /// Whether this media requires decryption.
     /// Artwork requires encryption unless its newsletter media type is explicit;
     /// other media follows key presence.
@@ -1000,7 +1013,7 @@ impl MediaDecryptStream {
 fn build_host_download_request(
     host: &MediaHost,
     direct_path: &str,
-    token: &str,
+    token: Option<&str>,
     decryption: &MediaDecryption,
 ) -> Result<DownloadRequest, DownloadPreparationError> {
     use fluent_uri::{Uri, UriRef, component::Host, pct_enc::EStr};
@@ -1058,18 +1071,23 @@ fn build_host_download_request(
         return Err(DownloadPreparationError::OriginChanged);
     }
     // Preserve the signed query byte-for-byte; only our URL-safe base64
-    // token is appended. The URI builder retains the fragment separately.
+    // token is appended when present. The URI builder retains the fragment separately.
     let mut query = url.query().map_or("", |q| q.as_str()).to_owned();
-    if !query.is_empty() {
-        query.push('&');
+    if let Some(token) = token {
+        if !query.is_empty() {
+            query.push('&');
+        }
+        query.push_str("token=");
+        query.push_str(token);
     }
-    query.push_str("token=");
-    query.push_str(token);
+    let query_ref = (!query.is_empty())
+        .then(|| EStr::new(&query).ok_or(DownloadPreparationError::InvalidQuery))
+        .transpose()?;
     let url = Uri::builder()
         .scheme(url.scheme())
         .authority(authority)
         .path(url.path())
-        .query(EStr::new(&query).ok_or(DownloadPreparationError::InvalidQuery)?)
+        .optional(|builder, query_ref| builder.query(query_ref), query_ref)
         .optional(
             |builder, fragment| builder.fragment(fragment),
             url.fragment(),
@@ -1120,7 +1138,10 @@ impl DownloadUtils {
             if downloadable.direct_path().is_none() {
                 return Err(DownloadPreparationError::MissingDirectPath);
             }
-            if encrypted && downloadable.file_enc_sha256().is_none() {
+            if encrypted
+                && downloadable.requires_encrypted_hash()
+                && downloadable.file_enc_sha256().is_none()
+            {
                 return Err(DownloadPreparationError::MissingEncryptedHash);
             }
         }
@@ -1178,23 +1199,24 @@ impl DownloadUtils {
             .direct_path()
             .ok_or(DownloadPreparationError::MissingDirectPath)?;
 
-        // Encrypted media uses file_enc_sha256 as URL token,
+        // Encrypted media uses file_enc_sha256 as URL token when required/present,
         // unencrypted (newsletter) uses file_sha256 instead.
         let token = if is_encrypted {
-            let hash = downloadable
-                .file_enc_sha256()
-                .ok_or(DownloadPreparationError::MissingEncryptedHash)?;
-            BASE64_URL_SAFE_NO_PAD.encode(hash)
+            match downloadable.file_enc_sha256() {
+                Some(hash) => Some(BASE64_URL_SAFE_NO_PAD.encode(hash)),
+                None if !downloadable.requires_encrypted_hash() => None,
+                None => return Err(DownloadPreparationError::MissingEncryptedHash),
+            }
         } else {
             let hash = downloadable
                 .file_sha256()
                 .ok_or(DownloadPreparationError::MissingPlaintextHash)?;
-            BASE64_URL_SAFE_NO_PAD.encode(hash)
+            Some(BASE64_URL_SAFE_NO_PAD.encode(hash))
         };
 
-        let candidates = hosts
-            .iter()
-            .map(|host| build_host_download_request(host, direct_path, &token, &decryption));
+        let candidates = hosts.iter().map(|host| {
+            build_host_download_request(host, direct_path, token.as_deref(), &decryption)
+        });
         let mut requests = Vec::with_capacity(hosts.len());
         let mut last_error = None;
         for candidate in candidates {
@@ -2923,6 +2945,66 @@ mod tests {
             .downcast_ref::<CryptoError>()
             .expect("downcasts to CryptoError");
         assert!(matches!(ce, CryptoError::UnknownAlgorithm("MAC", _)));
+    }
+
+    #[test]
+    fn optional_encrypted_hash_omits_token_and_preserves_signed_query() {
+        struct ReuploadRef<'a> {
+            direct_path: &'a str,
+            media_key: &'a [u8],
+            file_sha256: &'a [u8],
+        }
+        impl Downloadable for ReuploadRef<'_> {
+            fn direct_path(&self) -> Option<&str> {
+                Some(self.direct_path)
+            }
+            fn media_key(&self) -> Option<&[u8]> {
+                Some(self.media_key)
+            }
+            fn file_enc_sha256(&self) -> Option<&[u8]> {
+                None
+            }
+            fn file_sha256(&self) -> Option<&[u8]> {
+                Some(self.file_sha256)
+            }
+            fn file_length(&self) -> Option<u64> {
+                None
+            }
+            fn app_info(&self) -> MediaType {
+                MediaType::Video
+            }
+            fn requires_encrypted_hash(&self) -> bool {
+                false
+            }
+        }
+
+        let key = [7u8; 32];
+        let plaintext = b"re-uploaded video payload";
+        let enc =
+            crate::upload::encrypt_media_with_key(plaintext, MediaType::Video, Some(&key)).unwrap();
+        let with_query = ReuploadRef {
+            direct_path: "/v/t62.7118-24/retried.enc?ccb=11-4&oh=01_abc&oe=65BCEDEA",
+            media_key: &key,
+            file_sha256: &enc.file_sha256,
+        };
+        let requests =
+            DownloadUtils::prepare_download_requests(&with_query, &mock_route()).unwrap();
+        assert_eq!(
+            requests[0].url,
+            "https://cdn1.example.com/v/t62.7118-24/retried.enc?ccb=11-4&oh=01_abc&oe=65BCEDEA"
+        );
+
+        let without_query = ReuploadRef {
+            direct_path: "/v/t62.7118-24/retried.enc",
+            media_key: &key,
+            file_sha256: &enc.file_sha256,
+        };
+        let requests =
+            DownloadUtils::prepare_download_requests(&without_query, &mock_route()).unwrap();
+        assert_eq!(
+            requests[0].url,
+            "https://cdn1.example.com/v/t62.7118-24/retried.enc"
+        );
     }
 }
 

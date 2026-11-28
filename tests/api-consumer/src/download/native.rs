@@ -40,6 +40,14 @@ mod tests {
                 DownloadParams::plaintext("/file", &vec![2; length], 16, MediaType::Image),
                 Err(Invalid::InvalidPlaintextHashLength)
             ));
+            assert!(matches!(
+                DownloadParams::reupload("/file", &vec![1; length], &[2; 32], 16, MediaType::Image),
+                Err(Invalid::InvalidMediaKeyLength)
+            ));
+            assert!(matches!(
+                DownloadParams::reupload("/file", &[1; 32], &vec![2; length], 16, MediaType::Image),
+                Err(Invalid::InvalidPlaintextHashLength)
+            ));
         }
         for kind in [
             MediaType::NewsletterMusicArtwork,
@@ -47,6 +55,10 @@ mod tests {
         ] {
             assert!(matches!(
                 encrypted(&[1; 32], &[2; 32], &[3; 32], kind),
+                Err(Invalid::RequiresPlaintext)
+            ));
+            assert!(matches!(
+                DownloadParams::reupload("/file", &[1; 32], &[2; 32], 16, kind),
                 Err(Invalid::RequiresPlaintext)
             ));
             let params = DownloadParams::plaintext("/file", &[2; 32], 16, kind).unwrap();

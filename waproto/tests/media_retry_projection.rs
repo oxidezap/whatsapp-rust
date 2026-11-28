@@ -125,3 +125,27 @@ fn projection_falls_back_for_duplicates_invalid_utf8_and_wrong_wire() {
         Err(DecodeError::WireTypeMismatch { .. })
     ));
 }
+
+#[test]
+fn projection_falls_back_when_message_secret_is_present() {
+    let secret = [0xABu8; 32];
+    for before_result in [false, true] {
+        let mut wire = Vec::new();
+        put_bytes_field(1, b"id", &mut wire);
+        if before_result {
+            put_bytes_field(4, &secret, &mut wire);
+        }
+        put_bytes_field(2, b"/media/retry.enc", &mut wire);
+        put_varint(3 << 3, &mut wire);
+        put_varint(1, &mut wire);
+        if !before_result {
+            put_bytes_field(4, &secret, &mut wire);
+        }
+        assert!(waproto::codec::media_retry_success(&wire).is_none());
+        let view = MediaRetryNotificationView::decode_view(&wire).unwrap();
+        assert_eq!(view.stanza_id, Some("id"));
+        assert_eq!(view.direct_path, Some("/media/retry.enc"));
+        assert_eq!(view.result, Some(ResultType::SUCCESS));
+        assert_eq!(view.message_secret, Some(&secret[..]));
+    }
+}
