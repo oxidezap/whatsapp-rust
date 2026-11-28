@@ -6,22 +6,17 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 impl Module {
-    fn render(
-        self,
-        emitter: &Emitter<'_>,
-        inline_helpers: bool,
-        out: &mut impl Write,
-    ) -> io::Result<()> {
+    fn render(self, emitter: &Emitter<'_>, out: &mut impl Write) -> io::Result<()> {
         out.write_all(
             b"#[allow(unused_imports)] use crate::protobuf::Message as _;\n\
               #[allow(unused_imports)] use crate::protobuf::{MessageView as _,ViewEncode as _};\n",
         )?;
         for item in self.items {
-            out.write_all(item.source(emitter, inline_helpers).as_bytes())?;
+            out.write_all(item.source(emitter).as_bytes())?;
         }
         for (name, child) in self.children {
             writeln!(out, "pub mod {name} {{")?;
-            child.render(emitter, inline_helpers, out)?;
+            child.render(emitter, out)?;
             out.write_all(b"}\n")?;
         }
         Ok(())
@@ -32,13 +27,11 @@ pub fn write_whatsapp(
     schema: &Schema,
     base: &str,
     path: &Path,
-    inline_helpers: bool,
+    unoptimized: bool,
 ) -> io::Result<()> {
     let mut out = BufWriter::new(std::fs::File::create(path)?);
-    let emitter = Emitter::new(schema, base);
-    emitter
-        .modules(true)
-        .render(&emitter, inline_helpers, &mut out)?;
+    let emitter = Emitter::new(schema, base, unoptimized);
+    emitter.modules(true).render(&emitter, &mut out)?;
     out.flush()
 }
 
@@ -50,10 +43,10 @@ pub fn generate_raw(schema: &Schema, base: &str) -> String {
 #[allow(dead_code)]
 pub(crate) fn generate_raw_models(schema: &Schema, base: &str, views: bool) -> String {
     let mut source = Vec::new();
-    let emitter = Emitter::new(schema, base);
+    let emitter = Emitter::new(schema, base, false);
     emitter
         .modules(views)
-        .render(&emitter, false, &mut source)
+        .render(&emitter, &mut source)
         .expect("writing rendered source to memory");
     String::from_utf8(source).expect("rendered source is UTF-8")
 }

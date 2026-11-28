@@ -21,11 +21,11 @@ pub(crate) enum Declaration {
 }
 
 impl Declaration {
-    pub(crate) fn source(self, emitter: &Emitter<'_>, inline_helpers: bool) -> String {
+    pub(crate) fn source(self, emitter: &Emitter<'_>) -> String {
         match self {
             Self::Enum(id) => emitter.enum_source(emitter.schema.enumeration(id)),
-            Self::Message(id) => emitter.message_source(emitter.schema.message(id), inline_helpers),
-            Self::View(id) => emitter.view_source(emitter.schema.message(id), id, inline_helpers),
+            Self::Message(id) => emitter.message_source(emitter.schema.message(id)),
+            Self::View(id) => emitter.view_source(emitter.schema.message(id), id),
             Self::Oneof(id) => emitter.oneof_source(emitter.schema.oneof(id)),
             Self::ViewOneof(id) => emitter.view_oneof_source(emitter.schema.oneof(id), id),
         }
@@ -129,6 +129,7 @@ pub(crate) struct Emitter<'a> {
     pub(crate) schema: &'a Schema,
     base: &'a str,
     module_paths: Vec<ModulePath>,
+    unoptimized: bool,
 }
 
 fn qualify(prefix: &str, name: &str) -> String {
@@ -140,7 +141,7 @@ fn qualify(prefix: &str, name: &str) -> String {
 }
 
 impl<'a> Emitter<'a> {
-    pub(crate) fn new(schema: &'a Schema, base: &'a str) -> Self {
+    pub(crate) fn new(schema: &'a Schema, base: &'a str, unoptimized: bool) -> Self {
         let mut module_paths: Vec<ModulePath> = Vec::with_capacity(schema.messages.len());
         for message in &schema.messages {
             // Projection assigns a message ID before visiting its nested declarations.
@@ -156,6 +157,7 @@ impl<'a> Emitter<'a> {
             schema,
             base,
             module_paths,
+            unoptimized,
         }
     }
 
@@ -478,6 +480,23 @@ impl<'a> Emitter<'a> {
             _ => 0,
         }
     }
+    fn wire_name(wire: u8) -> &'static str {
+        match wire {
+            0 => "Varint",
+            1 => "Fixed64",
+            2 => "LengthDelimited",
+            3 => "StartGroup",
+            5 => "Fixed32",
+            _ => unreachable!(),
+        }
+    }
+    fn expected_wire(&self, wire: u8) -> String {
+        if self.unoptimized {
+            format!("{RT}::encoding::WireType::{}", Self::wire_name(wire))
+        } else {
+            format!("{RT}::encoding::WireType::from_u32({wire})?")
+        }
+    }
     fn payload_size(&self, kind: ValueType, value: &str) -> String {
         match Self::wire(kind) {
             1 => format!("{{let _={value};8u64}}"),
@@ -492,21 +511,30 @@ impl<'a> Emitter<'a> {
             _ => unreachable!(),
         }
     }
+    fn tag_size(&self, tag: u64) -> String {
+        if self.unoptimized {
+            let bits = u64::BITS - tag.leading_zeros();
+            format!("{}u64", bits.max(1).div_ceil(7))
+        } else {
+            format!("{RT}::encoding::varint_len({tag})as u64")
+        }
+    }
     fn size_value(&self, kind: ValueType, field: u32, value: &str) -> String {
         let tag = (u64::from(field) << 3) | u64::from(Self::wire(kind));
+        let tag_size = self.tag_size(tag);
         if let ValueType::Message(_, encoding) = kind {
             if encoding == MessageEncoding::Group {
                 format!(
-                    "size=size.saturating_add({RT}::Message::compute_size({value},cache)as u64+2*{RT}::encoding::varint_len({tag})as u64);"
+                    "size=size.saturating_add({RT}::Message::compute_size({value},cache)as u64+2*{tag_size});"
                 )
             } else {
                 format!(
-                    "let slot=cache.reserve();let n={RT}::Message::compute_size({value},cache);cache.set(slot,n);size=size.saturating_add({RT}::encoding::varint_len({tag})as u64+{RT}::encoding::varint_len(u64::from(n))as u64+u64::from(n));"
+                    "let slot=cache.reserve();let n={RT}::Message::compute_size({value},cache);cache.set(slot,n);size=size.saturating_add({tag_size}+{RT}::encoding::varint_len(u64::from(n))as u64+u64::from(n));"
                 )
             }
         } else {
             format!(
-                "size=size.saturating_add({RT}::encoding::varint_len({tag})as u64+{});",
+                "size=size.saturating_add({tag_size}+{});",
                 self.payload_size(kind, value)
             )
         }
@@ -635,8 +663,8 @@ impl<'a> Emitter<'a> {
             ValueType::Message(..) => unreachable!("message merge"),
         }
     }
-    fn message_source(&self, message: &Message, inline_helpers: bool) -> String {
-        let inline_attr = if inline_helpers { "#[inline] " } else { "" };
+    fn message_source(&self, message: &Message) -> String {
+        let inline_attr = if self.unoptimized { "#[inline] " } else { "" };
         let name = ident(&message.name);
         let pinned_clone = matches!(
             message.full_name.as_str(),
@@ -849,7 +877,11 @@ impl<'a> Emitter<'a> {
                     | FieldShape::Oneof { value, .. } => value,
                     FieldShape::Map { .. } => ValueType::Scalar(Scalar::Bytes),
                 });
-                out.push_str(&format!("({},_)=>Err({RT}::encoding::wire_type_mismatch(tag,{RT}::encoding::WireType::from_u32({wire})?)),\n",field.number.get()));
+                let expected = self.expected_wire(wire);
+                out.push_str(&format!(
+                    "({},_)=>Err({RT}::encoding::wire_type_mismatch(tag,{expected})),\n",
+                    field.number.get()
+                ));
             }
         }
         if fields.is_empty() {
@@ -950,7 +982,7 @@ impl<'a> Emitter<'a> {
                     out.push_str(&self.write_value(key_ty, 1, "k"));
                     out.push_str(&format!("{RT}::encoding::put_varint(18,output);{RT}::encoding::put_varint(u64::from(n),output);{RT}::Message::write_to(v,cache,output);"));
                 } else {
-                    out.push_str(&format!("let value_slot=cache.reserve();let n={RT}::Message::compute_size(v,cache);cache.set(value_slot,n);let entry=1u64+{key_size}+1u64+{RT}::encoding::varint_len(u64::from(n))as u64+u64::from(n);size=size.saturating_add({RT}::encoding::varint_len({})as u64+{RT}::encoding::varint_len(entry)as u64+entry);",(u64::from(number)<<3)|2));
+                    out.push_str(&format!("let value_slot=cache.reserve();let n={RT}::Message::compute_size(v,cache);cache.set(value_slot,n);let entry=1u64+{key_size}+1u64+{RT}::encoding::varint_len(u64::from(n))as u64+u64::from(n);size=size.saturating_add({}+{RT}::encoding::varint_len(entry)as u64+entry);",self.tag_size((u64::from(number)<<3)|2)));
                 }
             } else {
                 out.push_str(&format!("let entry=1u64+{key_size}+1u64+{value_size};"));
@@ -959,7 +991,7 @@ impl<'a> Emitter<'a> {
                     out.push_str(&self.write_value(key_ty, 1, "k"));
                     out.push_str(&self.write_value(value, 2, "v"));
                 } else {
-                    out.push_str(&format!("size=size.saturating_add({RT}::encoding::varint_len({})as u64+{RT}::encoding::varint_len(entry)as u64+entry);",(u64::from(number)<<3)|2));
+                    out.push_str(&format!("size=size.saturating_add({}+{RT}::encoding::varint_len(entry)as u64+entry);",self.tag_size((u64::from(number)<<3)|2)));
                 }
             }
             out.push('}');
@@ -982,7 +1014,10 @@ impl<'a> Emitter<'a> {
                 out.push_str(&self.write_packed_value(value, "v"));
                 out.push('}');
             } else {
-                out.push_str(&format!("size=size.saturating_add({RT}::encoding::varint_len({})as u64+{RT}::encoding::varint_len(n)as u64+n);",(u64::from(number)<<3)|2));
+                out.push_str(&format!(
+                    "size=size.saturating_add({}+{RT}::encoding::varint_len(n)as u64+n);",
+                    self.tag_size((u64::from(number) << 3) | 2)
+                ));
             }
             out.push('}');
             return out;
@@ -1053,14 +1088,7 @@ impl<'a> Emitter<'a> {
             _ => unreachable!(),
         };
         let wire = Self::wire(value);
-        let wire_name = match wire {
-            0 => "Varint",
-            1 => "Fixed64",
-            2 => "LengthDelimited",
-            3 => "StartGroup",
-            5 => "Fixed32",
-            _ => unreachable!(),
-        };
+        let wire_name = Self::wire_name(wire);
         let mut out = String::new();
         if matches!(field.shape, FieldShape::Repeated { .. }) && value.is_packable() {
             let expression = self.read_value(value, field.bytes_storage, "&mut packed");
@@ -1416,14 +1444,7 @@ impl Emitter<'_> {
             _ => unreachable!(),
         };
         let wire = Self::wire(value);
-        let wn = match wire {
-            0 => "Varint",
-            1 => "Fixed64",
-            2 => "LengthDelimited",
-            3 => "StartGroup",
-            5 => "Fixed32",
-            _ => unreachable!(),
-        };
+        let wn = Self::wire_name(wire);
         let mut out = String::new();
         if matches!(field.shape, FieldShape::Repeated { .. }) && value.is_packable() {
             let expr = self.view_read(value, "&mut packed");
@@ -1513,7 +1534,7 @@ impl Emitter<'_> {
         out.push_str("Ok(())},");
         out
     }
-    fn view_source(&self, message: &Message, id: MessageId, inline_helpers: bool) -> String {
+    fn view_source(&self, message: &Message, id: MessageId) -> String {
         let name = ident(&format!("{}View", message.name));
         let owned = self.message_path(id);
         let mut required_bits = BTreeMap::new();
@@ -1606,7 +1627,7 @@ impl Emitter<'_> {
         if !presence_methods.is_empty() {
             out.push_str(&format!("impl<'a>{name}<'a>{{{presence_methods}}}\n"));
         }
-        let inline_attr = if inline_helpers { "#[inline] " } else { "" };
+        let inline_attr = if self.unoptimized { "#[inline] " } else { "" };
         out.push_str(&format!("impl<'a>::core::fmt::Debug for {name}<'a>{{{inline_attr}fn fmt(&self,f:&mut ::core::fmt::Formatter<'_>)->::core::fmt::Result{{let mut d=f.debug_struct({name:?});"));
         for field in &message.fields {
             let field = self.schema.field(*field);
@@ -1646,7 +1667,11 @@ impl Emitter<'_> {
                     | FieldShape::Oneof { value, .. } => value,
                     _ => ValueType::Scalar(Scalar::Bytes),
                 };
-                out.push_str(&format!("({},_)=>Err({RT}::encoding::wire_type_mismatch(tag,{RT}::encoding::WireType::from_u32({})?)),\n",field.number.get(),Self::wire(value)));
+                let expected = self.expected_wire(Self::wire(value));
+                out.push_str(&format!(
+                    "({},_)=>Err({RT}::encoding::wire_type_mismatch(tag,{expected})),\n",
+                    field.number.get()
+                ));
             }
         }
         let (fallback, end) = if message.fields.is_empty() {
