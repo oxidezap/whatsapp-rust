@@ -759,14 +759,19 @@ impl<'a> Emitter<'a> {
         for id in &message.oneofs {
             initial.push_str(&format!("{}:None,\n", member(&self.schema.oneof(*id).name)));
         }
-        out.push_str(&format!(
-            "impl ::core::default::Default for {name}{{fn default()->Self{{Self{{{initial}}}}}}}\n"
-        ));
-        if message
+        let has_map = message
             .fields
             .iter()
-            .any(|id| matches!(self.schema.field(*id).shape, FieldShape::Map { .. }))
-        {
+            .any(|id| matches!(self.schema.field(*id).shape, FieldShape::Map { .. }));
+        let (start, end) = if self.unoptimized && !has_map {
+            ("const {", "}")
+        } else {
+            ("", "")
+        };
+        out.push_str(&format!(
+            "impl ::core::default::Default for {name}{{fn default()->Self{{{start}Self{{{initial}}}{end}}}}}\n"
+        ));
+        if has_map {
             out.push_str(&format!("impl {RT}::DefaultInstance for {name}{{{inline_attr}fn default_instance()->&'static Self{{static INSTANCE: ::std::sync::LazyLock<{name}>=::std::sync::LazyLock::new(::core::default::Default::default);&INSTANCE}}}}\n"));
         } else {
             out.push_str(&format!("impl {RT}::DefaultInstance for {name}{{{inline_attr}fn default_instance()->&'static Self{{static INSTANCE:{name}={name}{{{initial}}};&INSTANCE}}}}\n"));
@@ -887,10 +892,10 @@ impl<'a> Emitter<'a> {
         }
         if fields.is_empty() {
             out.push_str(&format!(
-                "{RT}::encoding::skip_unknown_field(tag,input,context)}}\nfn clear(&mut self){{"
+                "{RT}::encoding::skip_unknown_field(tag,input,context)}}\n{inline_attr}fn clear(&mut self){{"
             ));
         } else {
-            out.push_str(&format!("_=>{RT}::encoding::skip_unknown_field(tag,input,context),}}}}\nfn clear(&mut self){{"));
+            out.push_str(&format!("_=>{RT}::encoding::skip_unknown_field(tag,input,context),}}}}\n{inline_attr}fn clear(&mut self){{"));
         }
         for id in &message.fields {
             let field = self.schema.field(*id);
@@ -1615,7 +1620,12 @@ impl Emitter<'_> {
             initial.push_str(&format!("__required_seen_{word}:0,"));
         }
         initial.push_str("_lifetime: ::core::marker::PhantomData,");
-        out.push_str(&format!("impl<'a>::core::default::Default for {name}<'a>{{fn default()->Self{{Self{{{initial}}}}}}}impl<'v>{RT}::DefaultViewInstance for {name}<'v>{{{inline_attr}fn default_view_instance<'b>()->&'b Self where Self:'b{{static INSTANCE:{name}<'static>={name}{{{initial}}};&INSTANCE}}}}\n"));
+        let (start, end) = if self.unoptimized {
+            ("const {", "}")
+        } else {
+            ("", "")
+        };
+        out.push_str(&format!("impl<'a>::core::default::Default for {name}<'a>{{fn default()->Self{{{start}Self{{{initial}}}{end}}}}}impl<'v>{RT}::DefaultViewInstance for {name}<'v>{{{inline_attr}fn default_view_instance<'b>()->&'b Self where Self:'b{{static INSTANCE:{name}<'static>={name}{{{initial}}};&INSTANCE}}}}\n"));
         let mut presence_methods = String::new();
         for field_id in &message.fields {
             let field = self.schema.field(*field_id);
