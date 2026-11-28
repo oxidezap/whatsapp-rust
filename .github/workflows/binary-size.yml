@@ -6,7 +6,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
   workflow_dispatch:
     inputs:
       toolchain:
@@ -81,22 +80,30 @@ jobs:
         run: |
           cargo build --locked -p whatsapp-xtask
           install -m 755 target/debug/whatsapp-xtask "$RUNNER_TEMP/size-xtask"
-      - name: Prepare frozen PR comparison
-        run: '"$RUNNER_TEMP/size-xtask" ci workflow size-prepare'
 
       # measure_binary_size builds an example, which pulls the cpal dev-dependency (alsa-sys).
       - name: Install ALSA dev headers
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev unzip
+      - name: Measure frozen stacked base
+        if: github.event.pull_request.base.ref != 'main'
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          "$RUNNER_TEMP/size-xtask" ci workflow size-prepare
+          "$RUNNER_TEMP/size-xtask" ci measure-binary-size --gate-only --out-dir "$RUNNER_TEMP/size-base"
+          git diff --exit-code
+      - name: Prepare frozen PR comparison
+        run: '"$RUNNER_TEMP/size-xtask" ci workflow size-prepare'
       - name: Measure binary size
         run: |
           "$RUNNER_TEMP/size-xtask" ci measure-binary-size --gate-only --out-dir size-out --event-head "$HEAD_SHA"
           git diff --exit-code
 
       - name: Download validated PR base measurement
-        id: baseline
+        if: github.event.pull_request.base.ref == 'main'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: '"$RUNNER_TEMP/size-xtask" ci workflow size-baseline'
+        run: '"$RUNNER_TEMP/size-xtask" ci workflow size-baseline --out-dir "$RUNNER_TEMP/size-base"'
       # Informational (job summary); the real gate is the report script below.
       # Tolerates the window before the first push run creates the series.
       - name: Compare against gh-pages series
@@ -124,7 +131,7 @@ jobs:
       - name: Generate report and evaluate gate
         id: report
         env:
-          BASE_DIR: ${{ steps.baseline.outputs.dir }}
+          BASE_DIR: ${{ runner.temp }}/size-base
           ALLOW_SIZE_INCREASE: ${{ steps.override.outputs.allow }}
         run: |
           "$RUNNER_TEMP/size-xtask" ci binary-size-report --head size-out --out-dir size-out

@@ -560,7 +560,7 @@ fn render(
             }
         }
         lines.extend([
-            "| Metric | main | PR | Δ |".into(),
+            "| Metric | Base | PR | Δ |".into(),
             "|---|---:|---:|---:|".into(),
         ]);
         lines.extend(main_rows);
@@ -570,7 +570,7 @@ fn render(
                 "<details>".into(),
                 "<summary>.text per crate</summary>".into(),
                 "".into(),
-                "| Crate | main | PR | Δ |".into(),
+                "| Crate | Base | PR | Δ |".into(),
                 "|---|---:|---:|---:|".into(),
             ]);
             lines.extend(crate_rows);
@@ -615,7 +615,7 @@ pub fn report(head_dir: &Path, base_dir: Option<&Path>, out: &Path) -> Result<()
             "<details>".into(),
             "<summary>Top movers (cargo-bloat attribution)</summary>".into(),
             "".into(),
-            "| Crate | main | PR | Δ |".into(),
+            "| Crate | Base | PR | Δ |".into(),
             "|---|---:|---:|---:|".into(),
         ]);
         lines.extend(rows);
@@ -665,7 +665,7 @@ mod tests {
                 .iter()
                 .all(|line| line.split_whitespace().any(|arg| arg == "--locked"))
         );
-        assert_eq!(workflow.matches("git diff --exit-code").count(), 3);
+        assert_eq!(workflow.matches("git diff --exit-code").count(), 4);
     }
     #[test]
     fn function_diagnostics_follow_the_external_schema_with_bounded_logs() {
@@ -724,6 +724,24 @@ mod tests {
                 .unwrap()
         };
         let step = |name: &str| steps[position(name)];
+        let stacked_base = step("Measure frozen stacked base");
+        assert!(stacked_base.contains("if: github.event.pull_request.base.ref != 'main'"));
+        assert!(stacked_base.contains("HEAD_SHA: ${{ github.event.pull_request.base.sha }}"));
+        assert!(stacked_base.contains("ci workflow size-prepare"));
+        assert!(stacked_base.contains("--gate-only --out-dir \"$RUNNER_TEMP/size-base\""));
+        assert!(!stacked_base.contains("--skip-build"));
+        let main_base = step("Download validated PR base measurement");
+        assert!(main_base.contains("if: github.event.pull_request.base.ref == 'main'"));
+        assert!(main_base.contains("size-baseline --out-dir \"$RUNNER_TEMP/size-base\""));
+        let comparison_order = [
+            "Measure frozen stacked base",
+            "Prepare frozen PR comparison",
+            "Measure binary size",
+            "Download validated PR base measurement",
+            "Generate report and evaluate gate",
+        ]
+        .map(position);
+        assert!(comparison_order.windows(2).all(|pair| pair[0] < pair[1]));
         let initial = step("Measure binary size");
         assert!(initial.contains("--gate-only --out-dir size-out"));
         assert!(!initial.contains("--skip-build"));
@@ -744,6 +762,7 @@ mod tests {
         assert!(!diagnostic.contains("--out-dir size-out"));
         let report = step("Generate report and evaluate gate");
         assert!(report.contains("id: report"));
+        assert!(report.contains("BASE_DIR: ${{ runner.temp }}/size-base"));
         assert!(report.contains("ci binary-size-report --head size-out --out-dir size-out"));
         let metrics = step("Upload size artifacts");
         assert!(metrics.contains("if: ${{ !cancelled() }}"));
