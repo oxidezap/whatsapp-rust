@@ -2,7 +2,9 @@
 //! for fields and enum values; an upstream spelling is not the Rust API identity.
 //! Keep rules here after a rename. Never infer a rename from a similar name.
 
-use crate::descriptor::{DescriptorProto, EnumDescriptorProto, FileDescriptorSet};
+use crate::descriptor::{
+    DescriptorProto, EnumDescriptorProto, FieldDescriptorProto, FileDescriptorSet,
+};
 use crate::{features, features::ResolvedFeatures};
 use std::io;
 
@@ -320,6 +322,64 @@ fn walk_enums(
     Ok(())
 }
 
+fn wire_field_entry(path: &str, message: &DescriptorProto, field: &FieldDescriptorProto) -> String {
+    let oneof = field
+        .oneof_index
+        .and_then(|index| message.oneof_decl.get(index as usize))
+        .and_then(|oneof| oneof.name.as_deref());
+    format!(
+        "wire {path}.{} number={:?} type={:?} label={:?} target={:?} default={:?} oneof={oneof:?}",
+        field.name.as_deref().unwrap_or_default(),
+        field.number,
+        field.r#type,
+        field.label,
+        field.type_name,
+        field.default_value,
+    )
+}
+
+pub fn wire_fields_for_roots(
+    fds: &FileDescriptorSet,
+    qualified_prefix: &str,
+    roots: &[&str],
+) -> std::collections::BTreeSet<String> {
+    fn collect(
+        message: &DescriptorProto,
+        path: &str,
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        out.extend(
+            message
+                .field
+                .iter()
+                .map(|field| wire_field_entry(path, message, field)),
+        );
+        for nested in &message.nested_type {
+            collect(
+                nested,
+                &format!("{path}.{}", nested.name.as_deref().unwrap_or_default()),
+                out,
+            );
+        }
+    }
+
+    let mut out = std::collections::BTreeSet::new();
+    for file in &fds.file {
+        let scope = format!(".{}", file.package.as_deref().unwrap_or_default());
+        for message in &file.message_type {
+            let path = format!("{scope}.{}", message.name.as_deref().unwrap_or_default());
+            if path
+                .strip_prefix(qualified_prefix)
+                .and_then(|path| path.split('.').next())
+                .is_some_and(|root| roots.contains(&root))
+            {
+                collect(message, &path, &mut out);
+            }
+        }
+    }
+    out
+}
+
 /// Rust signatures alone cannot distinguish e.g. int32 from sint32, or a
 /// required message field from an optional one using the same MessageField.
 /// Freeze those encoding/presence choices alongside the emitted API.
@@ -354,14 +414,7 @@ pub fn wire_api(fds: &FileDescriptorSet) -> std::collections::BTreeSet<String> {
             let message_features =
                 features::resolve_child(parent_features, features::message_features(message));
             for field in &message.field {
-                let oneof = field
-                    .oneof_index
-                    .and_then(|index| message.oneof_decl.get(index as usize))
-                    .and_then(|oneof| oneof.name.as_deref());
-                out.insert(format!(
-                    "wire {path}.{} number={:?} type={:?} label={:?} target={:?} default={:?} oneof={oneof:?}",
-                    field.name.as_deref().unwrap_or_default(), field.number, field.r#type, field.label, field.type_name, field.default_value,
-                ));
+                out.insert(wire_field_entry(&path, message, field));
                 if field.label != Some(Label::LABEL_REPEATED) {
                     let resolved =
                         features::resolve_child(&message_features, features::field_features(field));
@@ -486,6 +539,32 @@ mod tests {
                 ..Default::default()
             }],
         }
+    }
+
+    #[test]
+    fn scoped_wire_fields_match_the_full_inventory() {
+        let roots = ["SessionStructure", "SenderKeyStateStructure"];
+        let mut descriptors =
+            FileDescriptorSet::decode_from_slice(include_bytes!("../src/whatsapp.desc"))
+                .expect("committed descriptor");
+        let mut nested_package = fixture("proto2", None).file.pop().unwrap();
+        nested_package.package = Some("whatsapp.SessionStructure.fixture".into());
+        descriptors.file.push(nested_package);
+
+        let expected: std::collections::BTreeSet<_> = wire_api(&descriptors)
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .strip_prefix("wire .whatsapp.")
+                    .and_then(|path| path.split_once('.'))
+                    .is_some_and(|(root, _)| roots.contains(&root))
+            })
+            .collect();
+
+        assert_eq!(
+            wire_fields_for_roots(&descriptors, ".whatsapp.", &roots),
+            expected
+        );
     }
 
     #[test]

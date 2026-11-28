@@ -42,7 +42,7 @@ mod wallpaper;
 #[path = "codegen/whatsapp.rs"]
 mod whatsapp;
 
-fn hash(path: &str) -> io::Result<String> {
+fn matches_hash(path: &str, expected: &str) -> io::Result<bool> {
     let mut input = std::fs::File::open(path)?;
     let mut digest = Sha256::new();
     let mut buffer = [0u8; 16384];
@@ -53,11 +53,14 @@ fn hash(path: &str) -> io::Result<String> {
         }
         digest.update(&buffer[..length]);
     }
-    Ok(digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let actual = digest.finalize();
+    let (digits, remainder) = expected.as_bytes().as_chunks::<2>();
+    Ok(remainder.is_empty()
+        && digits.len() == actual.len()
+        && actual.iter().zip(digits).all(|(&byte, &digits)| {
+            digits == [HEX[usize::from(byte >> 4)], HEX[usize::from(byte & 15)]]
+        }))
 }
 
 fn verify(manifest: &str, entries: &[(&str, &str)]) -> io::Result<()> {
@@ -65,12 +68,15 @@ fn verify(manifest: &str, entries: &[(&str, &str)]) -> io::Result<()> {
     let expected = std::fs::read_to_string(manifest)?;
     for &(kind, path) in entries {
         println!("cargo:rerun-if-changed={path}");
-        let matches = expected
+        let mut hashes = expected
             .lines()
             .filter_map(|line| line.split_once(' '))
-            .filter(|(name, _)| *name == kind)
-            .collect::<Vec<_>>();
-        if matches.len() != 1 || matches[0].1.trim() != hash(path)? {
+            .filter_map(|(name, hash)| (name == kind).then_some(hash.trim()));
+        let valid = match (hashes.next(), hashes.next()) {
+            (Some(expected), None) => matches_hash(path, expected)?,
+            _ => false,
+        };
+        if !valid {
             return Err(io::Error::other(format!(
                 "{path} does not match {manifest}. Run `cargo xt proto-desc` to regenerate the descriptor."
             )));

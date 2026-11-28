@@ -8,9 +8,30 @@ pub(crate) const RT: &str = "crate::protobuf";
 
 #[derive(Default)]
 pub(crate) struct Module {
-    pub(crate) items: Vec<String>,
+    pub(crate) items: Vec<Declaration>,
     pub(crate) children: BTreeMap<String, Module>,
 }
+
+pub(crate) enum Declaration {
+    Enum(EnumId),
+    Message(MessageId),
+    View(MessageId),
+    Oneof(OneofId),
+    ViewOneof(OneofId),
+}
+
+impl Declaration {
+    pub(crate) fn source(self, emitter: &Emitter<'_>) -> String {
+        match self {
+            Self::Enum(id) => emitter.enum_source(emitter.schema.enumeration(id)),
+            Self::Message(id) => emitter.message_source(emitter.schema.message(id)),
+            Self::View(id) => emitter.view_source(emitter.schema.message(id), id),
+            Self::Oneof(id) => emitter.oneof_source(emitter.schema.oneof(id)),
+            Self::ViewOneof(id) => emitter.view_oneof_source(emitter.schema.oneof(id), id),
+        }
+    }
+}
+
 impl Module {
     fn at(&mut self, path: &[String]) -> &mut Self {
         let mut current = self;
@@ -1110,41 +1131,37 @@ impl Emitter<'_> {
     }
 }
 
-pub(crate) fn generate_modules(schema: &Schema, base: &str, views: bool) -> Module {
-    let emitter = Emitter { schema, base };
-    let mut root = Module::default();
-    for enumeration in &schema.enumerations {
-        root.at(&emitter.scope(enumeration.parent))
-            .items
-            .push(emitter.enum_source(enumeration));
-    }
-    for (index, message) in schema.messages.iter().enumerate() {
-        if message.map_entry {
-            continue;
-        }
-        root.at(&emitter.scope(message.parent))
-            .items
-            .push(emitter.message_source(message));
-        if views {
-            root.at(&emitter.scope(message.parent))
+impl Emitter<'_> {
+    pub(crate) fn modules(&self, views: bool) -> Module {
+        let mut root = Module::default();
+        for (index, enumeration) in self.schema.enumerations.iter().enumerate() {
+            root.at(&self.scope(enumeration.parent))
                 .items
-                .push(emitter.view_source(message, MessageId(index)));
+                .push(Declaration::Enum(EnumId(index)));
         }
-        for id in &message.oneofs {
-            root.at(&emitter.scope(Some(MessageId(index))))
-                .items
-                .push(emitter.oneof_source(schema.oneof(*id)));
+        for (index, message) in self.schema.messages.iter().enumerate() {
+            if message.map_entry {
+                continue;
+            }
+            let id = MessageId(index);
+            let items = &mut root.at(&self.scope(message.parent)).items;
+            items.push(Declaration::Message(id));
             if views {
-                root.at(&emitter.scope(Some(MessageId(index))))
-                    .items
-                    .push(emitter.view_oneof_source(schema.oneof(*id), *id));
+                items.push(Declaration::View(id));
+            }
+            if !message.oneofs.is_empty() {
+                let items = &mut root.at(&self.scope(Some(id))).items;
+                for &oneof in &message.oneofs {
+                    items.push(Declaration::Oneof(oneof));
+                    if views {
+                        items.push(Declaration::ViewOneof(oneof));
+                    }
+                }
             }
         }
+        root
     }
-    root
-}
 
-impl Emitter<'_> {
     pub(crate) fn view_path(&self, id: MessageId) -> String {
         let message = self.schema.message(id);
         self.path(message.parent, &format!("{}View", message.name))

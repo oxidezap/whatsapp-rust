@@ -1,22 +1,22 @@
 #![forbid(unsafe_code)]
 
-use crate::emit_owned::{Module, generate_modules};
+use crate::emit_owned::{Emitter, Module};
 use crate::schema::Schema;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 impl Module {
-    fn render(self, out: &mut impl Write) -> io::Result<()> {
+    fn render(self, emitter: &Emitter<'_>, out: &mut impl Write) -> io::Result<()> {
         out.write_all(
             b"#[allow(unused_imports)] use crate::protobuf::Message as _;\n\
               #[allow(unused_imports)] use crate::protobuf::{MessageView as _,ViewEncode as _};\n",
         )?;
         for item in self.items {
-            out.write_all(item.as_bytes())?;
+            out.write_all(item.source(emitter).as_bytes())?;
         }
         for (name, child) in self.children {
             writeln!(out, "pub mod {name} {{")?;
-            child.render(out)?;
+            child.render(emitter, out)?;
             out.write_all(b"}\n")?;
         }
         Ok(())
@@ -25,7 +25,8 @@ impl Module {
 
 pub fn write_whatsapp(schema: &Schema, base: &str, path: &Path) -> io::Result<()> {
     let mut out = BufWriter::new(std::fs::File::create(path)?);
-    generate_modules(schema, base, true).render(&mut out)?;
+    let emitter = Emitter { schema, base };
+    emitter.modules(true).render(&emitter, &mut out)?;
     out.flush()
 }
 
@@ -37,8 +38,10 @@ pub fn generate_raw(schema: &Schema, base: &str) -> String {
 #[allow(dead_code)]
 pub(crate) fn generate_raw_models(schema: &Schema, base: &str, views: bool) -> String {
     let mut source = Vec::new();
-    generate_modules(schema, base, views)
-        .render(&mut source)
+    let emitter = Emitter { schema, base };
+    emitter
+        .modules(views)
+        .render(&emitter, &mut source)
         .expect("writing rendered source to memory");
     String::from_utf8(source).expect("rendered source is UTF-8")
 }

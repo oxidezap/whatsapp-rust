@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use crate::emit_owned::{Module, generate_modules};
+use crate::emit_owned::{Emitter, Module};
 use crate::inventory::inventory_compact;
 use crate::schema::Schema;
 use std::collections::BTreeSet;
@@ -8,12 +8,13 @@ use std::collections::BTreeSet;
 impl Module {
     fn collect_inventory(
         self,
+        emitter: &Emitter<'_>,
         scope: &str,
         depth: usize,
         api: &mut BTreeSet<String>,
     ) -> Result<(), syn::Error> {
         for item in self.items {
-            inventory_fragment(&item, scope, depth, api)?;
+            inventory_fragment(&item.source(emitter), scope, depth, api)?;
         }
         for (name, child) in self.children {
             if name.starts_with("__") {
@@ -21,7 +22,7 @@ impl Module {
             }
             let module: syn::Item = syn::parse_str(&format!("pub mod {name} {{}}"))?;
             inventory_compact(&[module], scope, api);
-            child.collect_inventory(&format!("{scope}::{name}"), depth + 1, api)?;
+            child.collect_inventory(emitter, &format!("{scope}::{name}"), depth + 1, api)?;
         }
         Ok(())
     }
@@ -78,6 +79,9 @@ fn strip_impl_method_bodies(items: &mut [syn::Item]) {
 
 pub fn inventory(schema: &Schema, base: &str) -> Result<BTreeSet<String>, syn::Error> {
     let mut api = BTreeSet::new();
-    generate_modules(schema, base, true).collect_inventory("whatsapp", 0, &mut api)?;
+    let emitter = Emitter { schema, base };
+    emitter
+        .modules(true)
+        .collect_inventory(&emitter, "whatsapp", 0, &mut api)?;
     Ok(api)
 }
