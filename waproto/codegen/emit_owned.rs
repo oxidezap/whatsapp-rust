@@ -33,10 +33,10 @@ impl Declaration {
 }
 
 impl Module {
-    fn at(&mut self, path: &[String]) -> &mut Self {
+    fn at(&mut self, path: &[&str]) -> &mut Self {
         let mut current = self;
-        for component in path {
-            current = current.children.entry(component.clone()).or_default();
+        for &component in path {
+            current = current.children.entry(component.to_owned()).or_default();
         }
         current
     }
@@ -54,39 +54,50 @@ pub(crate) fn ident(name: &str) -> String {
         _ => name.into(),
     }
 }
-pub(crate) fn member(name: &str) -> String {
-    let bytes = name.as_bytes();
-    // Heck handles the word boundaries for acronyms, digits, and separators.
-    'ascii: {
-        let [b'a'..=b'z', ..] = bytes else {
-            break 'ascii;
-        };
-
-        let mut capitals = 0;
-        let mut after_uppercase = false;
-        for &byte in bytes {
-            match byte {
-                b'a'..=b'z' => after_uppercase = false,
-                b'A'..=b'Z' if !after_uppercase => {
-                    after_uppercase = true;
-                    capitals += 1;
-                }
-                _ => break 'ascii,
+fn ascii_camel_capitals(bytes: &[u8]) -> Option<usize> {
+    let [b'a'..=b'z', ..] = bytes else {
+        return None;
+    };
+    let mut capitals = 0;
+    let mut after_uppercase = false;
+    for &byte in bytes {
+        match byte {
+            b'a'..=b'z' => after_uppercase = false,
+            b'A'..=b'Z' if !after_uppercase => {
+                after_uppercase = true;
+                capitals += 1;
             }
+            _ => return None,
         }
-        if capitals == 0 {
-            return ident(name);
-        }
-        let mut snake = String::with_capacity(name.len() + capitals);
-        for &byte in bytes {
-            if byte.is_ascii_uppercase() {
-                snake.push('_');
-            }
-            snake.push(char::from(byte.to_ascii_lowercase()));
-        }
-        return snake;
     }
-    ident(&name.to_snake_case())
+    Some(capitals)
+}
+
+pub(crate) fn member(name: &str) -> String {
+    // Heck handles the word boundaries for acronyms, digits, and separators.
+    let Some(capitals) = ascii_camel_capitals(name.as_bytes()) else {
+        return ident(&name.to_snake_case());
+    };
+    if capitals == 0 {
+        return ident(name);
+    }
+    let mut snake = String::with_capacity(name.len() + capitals);
+    for byte in name.bytes() {
+        if byte.is_ascii_uppercase() {
+            snake.push('_');
+        }
+        snake.push(char::from(byte.to_ascii_lowercase()));
+    }
+    snake
+}
+
+fn upper_camel(name: &str) -> String {
+    if ascii_camel_capitals(name.as_bytes()).is_none() {
+        return name.to_upper_camel_case();
+    }
+    let mut name = name.to_owned();
+    name[..1].make_ascii_uppercase();
+    name
 }
 
 fn module_name(name: &str) -> String {
@@ -109,31 +120,59 @@ fn module_name(name: &str) -> String {
     ident(&output)
 }
 
+struct ModulePath {
+    full: String,
+    name_start: usize,
+}
+
 pub(crate) struct Emitter<'a> {
     pub(crate) schema: &'a Schema,
-    pub(crate) base: &'a str,
+    base: &'a str,
+    module_paths: Vec<ModulePath>,
 }
-impl Emitter<'_> {
-    fn scope(&self, parent: Option<MessageId>) -> Vec<String> {
+
+fn qualify(prefix: &str, name: &str) -> String {
+    let mut path = String::with_capacity(prefix.len() + 2 + name.len());
+    path.push_str(prefix);
+    path.push_str("::");
+    path.push_str(name);
+    path
+}
+
+impl<'a> Emitter<'a> {
+    pub(crate) fn new(schema: &'a Schema, base: &'a str) -> Self {
+        let mut module_paths: Vec<ModulePath> = Vec::with_capacity(schema.messages.len());
+        for message in &schema.messages {
+            // Projection assigns a message ID before visiting its nested declarations.
+            let prefix = message
+                .parent
+                .map_or(base, |id| module_paths[id.0].full.as_str());
+            module_paths.push(ModulePath {
+                full: qualify(prefix, &module_name(&message.name)),
+                name_start: prefix.len() + 2,
+            });
+        }
+        Self {
+            schema,
+            base,
+            module_paths,
+        }
+    }
+
+    fn scope(&self, mut parent: Option<MessageId>) -> Vec<&str> {
         let mut out = Vec::new();
-        let mut parent = parent;
         while let Some(id) = parent {
-            let message = self.schema.message(id);
-            out.push(module_name(&message.name));
-            parent = message.parent;
+            let path = &self.module_paths[id.0];
+            out.push(&path.full[path.name_start..]);
+            parent = self.schema.message(id).parent;
         }
         out.reverse();
         out
     }
+
     fn path(&self, parent: Option<MessageId>, name: &str) -> String {
-        let mut path = self.base.to_owned();
-        for component in self.scope(parent) {
-            path.push_str("::");
-            path.push_str(&component);
-        }
-        path.push_str("::");
-        path.push_str(&ident(name));
-        path
+        let prefix = parent.map_or(self.base, |id| self.module_paths[id.0].full.as_str());
+        qualify(prefix, &ident(name))
     }
     pub(crate) fn message_path(&self, id: MessageId) -> String {
         let message = self.schema.message(id);
@@ -145,7 +184,7 @@ impl Emitter<'_> {
     }
     pub(crate) fn oneof_path(&self, id: OneofId) -> String {
         let oneof = self.schema.oneof(id);
-        self.path(Some(oneof.owner), &oneof.name.to_upper_camel_case())
+        self.path(Some(oneof.owner), &upper_camel(&oneof.name))
     }
     fn scalar_type(kind: Scalar, storage: BytesStorage) -> &'static str {
         match kind {
@@ -335,7 +374,7 @@ impl Emitter<'_> {
         out.push_str(&format!("impl {name} {{ pub fn as_str_name(&self)->&'static str{{ <Self as {RT}::Enumeration>::proto_name(self) }} pub fn from_str_name(name:&str)->::core::option::Option<Self>{{<Self as {RT}::Enumeration>::from_proto_name(name)}}\n"));
         let mut names: BTreeSet<_> = canonical.values().cloned().collect();
         for value in &enumeration.values {
-            for alias in [value.name.clone(), value.name.to_upper_camel_case()] {
+            for alias in [value.name.clone(), upper_camel(&value.name)] {
                 let alias = ident(&alias);
                 if names.insert(alias.clone()) {
                     out.push_str(&format!(
@@ -349,7 +388,7 @@ impl Emitter<'_> {
         out
     }
     fn oneof_source(&self, oneof: &Oneof) -> String {
-        let name = ident(&oneof.name.to_upper_camel_case());
+        let name = ident(&upper_camel(&oneof.name));
         let mut out = format!(
             "#[derive(Clone,Debug,PartialEq,::serde::Serialize)] #[cfg_attr(feature=\"serde-deserialize\",derive(::serde::Deserialize))] #[non_exhaustive] pub enum {name} {{\n"
         );
@@ -362,10 +401,7 @@ impl Emitter<'_> {
             if matches!(value, ValueType::Message(..)) {
                 ty = format!("::std::boxed::Box<{ty}>");
             }
-            out.push_str(&format!(
-                "{}({ty}),\n",
-                ident(&field.name.to_upper_camel_case())
-            ));
+            out.push_str(&format!("{}({ty}),\n", ident(&upper_camel(&field.name))));
         }
         out.push_str("}\n");
         out
@@ -411,7 +447,7 @@ impl Emitter<'_> {
             FieldShape::Oneof { owner, .. } => format!(
                 "if let Some({}::{}(v))=&self.{slot}{{{body}}}\n",
                 self.oneof_path(owner),
-                ident(&field.name.to_upper_camel_case())
+                ident(&upper_camel(&field.name))
             ),
             FieldShape::Map { .. } => unreachable!("map loop"),
         }
@@ -1112,7 +1148,7 @@ impl Emitter<'_> {
                 }
                 FieldShape::Oneof { owner, .. } => {
                     let path = self.oneof_path(owner);
-                    let variant = ident(&field.name.to_upper_camel_case());
+                    let variant = ident(&upper_camel(&field.name));
                     out.push_str(&format!(
                         "if let Some({path}::{variant}(value))=&mut self.{slot}{{value.{merge};}}else{{let mut value={}::default();value.{merge};self.{slot}=Some({path}::{variant}(::std::boxed::Box::new(value)));}}",
                         self.message_path(id)
@@ -1153,7 +1189,7 @@ impl Emitter<'_> {
                 FieldShape::Oneof { owner, .. } => out.push_str(&format!(
                     "self.{slot}=Some({}::{}(value));",
                     self.oneof_path(owner),
-                    ident(&field.name.to_upper_camel_case())
+                    ident(&upper_camel(&field.name))
                 )),
                 _ => unreachable!(),
             }
@@ -1205,7 +1241,7 @@ impl Emitter<'_> {
         let group = self.schema.oneof(id);
         self.path(
             Some(group.owner),
-            &format!("{}View", group.name.to_upper_camel_case()),
+            &format!("{}View", upper_camel(&group.name)),
         )
     }
     fn view_oneof_lifetime(&self, id: OneofId) -> bool {
@@ -1300,7 +1336,7 @@ impl Emitter<'_> {
         }
     }
     fn view_oneof_source(&self, group: &Oneof, id: OneofId) -> String {
-        let name = format!("{}View", group.name.to_upper_camel_case());
+        let name = format!("{}View", upper_camel(&group.name));
         let lifetime = if self.view_oneof_lifetime(id) {
             "<'a>"
         } else {
@@ -1317,10 +1353,7 @@ impl Emitter<'_> {
             if matches!(value, ValueType::Message(..)) {
                 ty = format!("::std::boxed::Box<{ty}>");
             }
-            out.push_str(&format!(
-                "{}({ty}),",
-                ident(&field.name.to_upper_camel_case())
-            ));
+            out.push_str(&format!("{}({ty}),", ident(&upper_camel(&field.name))));
         }
         out.push_str("}\n");
         out
@@ -1426,7 +1459,7 @@ impl Emitter<'_> {
             match field.shape{
                 FieldShape::Singular{..}=>out.push_str(&format!("if let Some(value)=self.{slot}.as_mut(){{{RT}::view::merge_generated_view(value,payload,child_context)?;}}else{{self.{slot}={RT}::MessageFieldView::set(<{}<'a>as {RT}::MessageView<'a>>::decode_view_with_ctx(payload,child_context)?);}}",self.view_path(id))),
                 FieldShape::Repeated{..}=>out.push_str(&format!("self.{slot}.push(<{}<'a>as {RT}::MessageView<'a>>::decode_view_with_ctx(payload,child_context)?);",self.view_path(id))),
-                FieldShape::Oneof{owner,..}=>{let path=self.view_oneof_path(owner);let variant=ident(&field.name.to_upper_camel_case());out.push_str(&format!("if let Some({path}::{variant}(value))=&mut self.{slot}{{{RT}::view::merge_generated_view(value.as_mut(),payload,child_context)?;}}else{{self.{slot}=Some({path}::{variant}(::std::boxed::Box::new(<{}<'a>as {RT}::MessageView<'a>>::decode_view_with_ctx(payload,child_context)?)));}}",self.view_path(id)));},_=>unreachable!(),
+                FieldShape::Oneof{owner,..}=>{let path=self.view_oneof_path(owner);let variant=ident(&upper_camel(&field.name));out.push_str(&format!("if let Some({path}::{variant}(value))=&mut self.{slot}{{{RT}::view::merge_generated_view(value.as_mut(),payload,child_context)?;}}else{{self.{slot}=Some({path}::{variant}(::std::boxed::Box::new(<{}<'a>as {RT}::MessageView<'a>>::decode_view_with_ctx(payload,child_context)?)));}}",self.view_path(id)));},_=>unreachable!(),
             }
         } else {
             if matches!(field.shape, FieldShape::Repeated { .. })
@@ -1461,7 +1494,7 @@ impl Emitter<'_> {
                 FieldShape::Oneof { owner, .. } => out.push_str(&format!(
                     "self.{slot}=Some({}::{}(value));",
                     self.view_oneof_path(owner),
-                    ident(&field.name.to_upper_camel_case())
+                    ident(&upper_camel(&field.name))
                 )),
                 _ => unreachable!(),
             }
@@ -1668,7 +1701,7 @@ impl Emitter<'_> {
                     unreachable!()
                 };
                 if !matches!(value, ValueType::Message(..)) {
-                    let variant = ident(&field.name.to_upper_camel_case());
+                    let variant = ident(&upper_camel(&field.name));
                     let promoted = self.promoted(value, field.bytes_storage, "v");
                     out.push_str(&format!("{slot}:self.{slot}.as_ref().map(|{}::{variant}(v)|{}::{variant}({promoted})),",self.view_oneof_path(*group),self.oneof_path(*group)));
                     continue;
@@ -1680,7 +1713,7 @@ impl Emitter<'_> {
                 let FieldShape::Oneof { value, .. } = field.shape else {
                     unreachable!()
                 };
-                let variant = ident(&field.name.to_upper_camel_case());
+                let variant = ident(&upper_camel(&field.name));
                 let v = if matches!(value, ValueType::Message(..)) {
                     "v.as_ref()"
                 } else {
@@ -1814,11 +1847,11 @@ impl Emitter<'_> {
 
 #[cfg(test)]
 mod member_tests {
-    use super::{ident, member};
-    use heck::ToSnakeCase;
+    use super::{ident, member, upper_camel};
+    use heck::{ToSnakeCase, ToUpperCamelCase};
 
     #[test]
-    fn member_preserves_heck_word_boundaries_and_identifier_escaping() {
+    fn case_transforms_preserve_heck_word_boundaries_and_identifier_escaping() {
         for name in [
             "",
             "_",
@@ -1839,6 +1872,7 @@ mod member_tests {
             "東京Data",
         ] {
             assert_eq!(member(name), ident(&name.to_snake_case()), "{name:?}");
+            assert_eq!(upper_camel(name), name.to_upper_camel_case(), "{name:?}");
         }
     }
 }
