@@ -2,7 +2,7 @@
 use std::collections::BTreeSet;
 use std::io;
 
-const ROOTS: &[&str] = &[
+pub(crate) const ROOTS: &[&str] = &[
     "IdentityKeyPairStructure",
     "PreKeyRecordStructure",
     "SignedPreKeyRecordStructure",

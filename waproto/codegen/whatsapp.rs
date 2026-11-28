@@ -12,7 +12,11 @@ pub fn prepare(bytes: &[u8]) -> io::Result<(FileDescriptorSet, crate::schema::Sc
     )?;
     crate::retained::apply_local_fields(&mut descriptors)?;
     crate::wallpaper::retain_fields(&mut descriptors)?;
-    crate::signal_storage::check(&crate::names::wire_api(&descriptors))?;
+    crate::signal_storage::check(&crate::names::wire_fields_for_roots(
+        &descriptors,
+        ".whatsapp.",
+        crate::signal_storage::ROOTS,
+    ))?;
     let schema = crate::project::project(&descriptors).map_err(io::Error::other)?;
     crate::media_retry_schema::validate(&schema).map_err(io::Error::other)?;
     Ok((descriptors, schema))
