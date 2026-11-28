@@ -14,7 +14,7 @@ impl Module {
         api: &mut BTreeSet<String>,
     ) -> Result<(), syn::Error> {
         for item in self.items {
-            inventory_fragment(&item.source(emitter, false), scope, depth, api)?;
+            inventory_fragment(&item.source(emitter), scope, depth, api)?;
         }
         for (name, child) in self.children {
             if name.starts_with("__") {
@@ -79,7 +79,7 @@ fn strip_impl_method_bodies(items: &mut [syn::Item]) {
 
 pub fn inventory(schema: &Schema, base: &str) -> Result<BTreeSet<String>, syn::Error> {
     let mut api = BTreeSet::new();
-    let emitter = Emitter::new(schema, base);
+    let emitter = Emitter::new(schema, base, false);
     emitter
         .modules(true)
         .collect_inventory(&emitter, "whatsapp", 0, &mut api)?;
