@@ -6793,13 +6793,33 @@ mod tests {
             MediaType::Video,
         )
         .unwrap();
+        let wrong_plain_params = DownloadParams::reupload(
+            "/v/t62.7118-24/reupload.enc?ccb=11-4&oh=01_test&oe=65BCEDEA",
+            &media_key,
+            &[0xEE; 32],
+            plaintext.len() as u64,
+            MediaType::Video,
+        )
+        .unwrap();
+        let wrong_key_params = DownloadParams::reupload(
+            "/v/t62.7118-24/reupload.enc?ccb=11-4&oh=01_test&oe=65BCEDEA",
+            &[99u8; 32],
+            &enc.file_sha256,
+            plaintext.len() as u64,
+            MediaType::Video,
+        )
+        .unwrap();
 
         for streaming in [false, true] {
-            let http = if streaming {
-                RoutedHttpClient::streaming(Vec::new(), (200, enc.data_to_upload.clone()))
-            } else {
-                RoutedHttpClient::new(Vec::new(), (200, enc.data_to_upload.clone()))
+            let make_http = || {
+                if streaming {
+                    RoutedHttpClient::streaming(Vec::new(), (200, enc.data_to_upload.clone()))
+                } else {
+                    RoutedHttpClient::new(Vec::new(), (200, enc.data_to_upload.clone()))
+                }
             };
+
+            let http = make_http();
             let downloaded = downloader(http.clone(), &["cdn.example.com"])
                 .download(&params, Default::default())
                 .await
@@ -6812,63 +6832,45 @@ mod tests {
                 ]
             );
 
-            let writer_http = if streaming {
-                RoutedHttpClient::streaming(Vec::new(), (200, enc.data_to_upload.clone()))
-            } else {
-                RoutedHttpClient::new(Vec::new(), (200, enc.data_to_upload.clone()))
-            };
-            let writer = downloader(writer_http, &["cdn.example.com"])
+            let writer = downloader(make_http(), &["cdn.example.com"])
                 .download_to_writer(&params, Cursor::new(Vec::new()), Default::default())
                 .await
                 .unwrap();
             assert_eq!(writer.into_inner(), plaintext);
+
+            // Plaintext SHA-256 and media-key HMAC are still enforced on both buffered and streaming paths.
+            for (bad_params, expected_err) in [
+                (
+                    &wrong_plain_params,
+                    MediaDecryptionError::PlaintextSha256Mismatch,
+                ),
+                (&wrong_key_params, MediaDecryptionError::InvalidMac),
+            ] {
+                let expected = std::mem::discriminant(&expected_err);
+                let err = downloader(make_http(), &["cdn.example.com"])
+                    .download(bad_params, Default::default())
+                    .await
+                    .unwrap_err();
+                assert!(
+                    ErrorChainExt::sources(&err).any(|e| {
+                        e.downcast_ref::<MediaDecryptionError>()
+                            .is_some_and(|m| std::mem::discriminant(m) == expected)
+                    }),
+                    "unexpected error for download (streaming={streaming}): {err:?}"
+                );
+
+                let err = downloader(make_http(), &["cdn.example.com"])
+                    .download_to_writer(bad_params, Cursor::new(Vec::new()), Default::default())
+                    .await
+                    .unwrap_err();
+                assert!(
+                    ErrorChainExt::sources(&err).any(|e| {
+                        e.downcast_ref::<MediaDecryptionError>()
+                            .is_some_and(|m| std::mem::discriminant(m) == expected)
+                    }),
+                    "unexpected error for download_to_writer (streaming={streaming}): {err:?}"
+                );
+            }
         }
-
-        // Plaintext SHA-256 and media-key HMAC are still enforced without file_enc_sha256.
-        let wrong_plain_params = DownloadParams::reupload(
-            "/v/t62.7118-24/reupload.enc?ccb=11-4&oh=01_test&oe=65BCEDEA",
-            &media_key,
-            &[0xEE; 32],
-            plaintext.len() as u64,
-            MediaType::Video,
-        )
-        .unwrap();
-        let err = downloader(
-            RoutedHttpClient::new(Vec::new(), (200, enc.data_to_upload.clone())),
-            &["cdn.example.com"],
-        )
-        .download(&wrong_plain_params, Default::default())
-        .await
-        .unwrap_err();
-        assert!(
-            ErrorChainExt::sources(&err).any(|e| matches!(
-                e.downcast_ref::<MediaDecryptionError>(),
-                Some(MediaDecryptionError::PlaintextSha256Mismatch)
-            )),
-            "unexpected error for wrong plaintext hash: {err:?}"
-        );
-
-        let wrong_key_params = DownloadParams::reupload(
-            "/v/t62.7118-24/reupload.enc?ccb=11-4&oh=01_test&oe=65BCEDEA",
-            &[99u8; 32],
-            &enc.file_sha256,
-            plaintext.len() as u64,
-            MediaType::Video,
-        )
-        .unwrap();
-        let err = downloader(
-            RoutedHttpClient::new(Vec::new(), (200, enc.data_to_upload)),
-            &["cdn.example.com"],
-        )
-        .download(&wrong_key_params, Default::default())
-        .await
-        .unwrap_err();
-        assert!(
-            ErrorChainExt::sources(&err).any(|e| matches!(
-                e.downcast_ref::<MediaDecryptionError>(),
-                Some(MediaDecryptionError::InvalidMac)
-            )),
-            "unexpected error for wrong media key: {err:?}"
-        );
     }
 }
