@@ -1655,7 +1655,7 @@ impl Emitter<'_> {
         } else {
             ("_=>", ",}")
         };
-        out.push_str(&format!("{fallback}{RT}::encoding::skip_unknown_field(tag,input,context){end};result?;Ok(cur)}}fn to_owned_message(&self)->Result<Self::Owned,{RT}::DecodeError>{{self.to_owned_from_source(None)}}fn to_owned_from_source(&self,source: ::core::option::Option<&::bytes::Bytes>)->Result<Self::Owned,{RT}::DecodeError>{{let _=&source;Ok({owned}{{"));
+        out.push_str(&format!("{fallback}{RT}::encoding::skip_unknown_field(tag,input,context){end};result?;Ok(cur)}}{inline_attr}fn to_owned_message(&self)->Result<Self::Owned,{RT}::DecodeError>{{self.to_owned_from_source(None)}}{inline_attr}fn to_owned_from_source(&self,source: ::core::option::Option<&::bytes::Bytes>)->Result<Self::Owned,{RT}::DecodeError>{{let _=&source;Ok({owned}{{"));
         for field in &message.fields {
             let field = self.schema.field(*field);
             let slot = member(&field.name);
