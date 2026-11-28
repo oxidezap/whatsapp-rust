@@ -21,12 +21,12 @@ pub(crate) enum Declaration {
 }
 
 impl Declaration {
-    pub(crate) fn source(self, emitter: &Emitter<'_>, inline_view_debug: bool) -> String {
+    pub(crate) fn source(self, emitter: &Emitter<'_>, inline_view_helpers: bool) -> String {
         match self {
             Self::Enum(id) => emitter.enum_source(emitter.schema.enumeration(id)),
             Self::Message(id) => emitter.message_source(emitter.schema.message(id)),
             Self::View(id) => {
-                emitter.view_source(emitter.schema.message(id), id, inline_view_debug)
+                emitter.view_source(emitter.schema.message(id), id, inline_view_helpers)
             }
             Self::Oneof(id) => emitter.oneof_source(emitter.schema.oneof(id)),
             Self::ViewOneof(id) => emitter.view_oneof_source(emitter.schema.oneof(id), id),
@@ -1514,7 +1514,7 @@ impl Emitter<'_> {
         out.push_str("Ok(())},");
         out
     }
-    fn view_source(&self, message: &Message, id: MessageId, inline_debug: bool) -> String {
+    fn view_source(&self, message: &Message, id: MessageId, inline_helpers: bool) -> String {
         let name = ident(&format!("{}View", message.name));
         let owned = self.message_path(id);
         let mut required_bits = BTreeMap::new();
@@ -1607,7 +1607,7 @@ impl Emitter<'_> {
         if !presence_methods.is_empty() {
             out.push_str(&format!("impl<'a>{name}<'a>{{{presence_methods}}}\n"));
         }
-        let inline_attr = if inline_debug { "#[inline] " } else { "" };
+        let inline_attr = if inline_helpers { "#[inline] " } else { "" };
         out.push_str(&format!("impl<'a>::core::fmt::Debug for {name}<'a>{{{inline_attr}fn fmt(&self,f:&mut ::core::fmt::Formatter<'_>)->::core::fmt::Result{{let mut d=f.debug_struct({name:?});"));
         for field in &message.fields {
             let field = self.schema.field(*field);
@@ -1776,10 +1776,10 @@ impl Emitter<'_> {
             }
         }
         out.push_str("}}\n");
-        out.push_str(&self.owned_view_source(message, id));
+        out.push_str(&self.owned_view_source(message, id, inline_attr));
         out
     }
-    fn owned_view_source(&self, message: &Message, id: MessageId) -> String {
+    fn owned_view_source(&self, message: &Message, id: MessageId, inline_attr: &str) -> String {
         let name = ident(&format!("{}OwnedView", message.name));
         let view = ident(&format!("{}View", message.name));
         let owned = self.message_path(id);
@@ -1788,11 +1788,11 @@ impl Emitter<'_> {
             "#[derive(Clone,Debug)]pub struct {name}({inner});impl {name}{{\
              pub fn decode(bytes: ::bytes::Bytes)->Result<Self,{RT}::DecodeError>{{Ok(Self({RT}::OwnedView::decode(bytes)?))}}\
              pub fn decode_with_options(bytes: ::bytes::Bytes,options:&{RT}::DecodeOptions)->Result<Self,{RT}::DecodeError>{{Ok(Self({RT}::OwnedView::decode_with_options(bytes,options)?))}}\
-             pub fn from_owned(value:&{owned})->Result<Self,{RT}::DecodeError>{{Ok(Self({RT}::OwnedView::from_owned(value)?))}}\
+             {inline_attr}pub fn from_owned(value:&{owned})->Result<Self,{RT}::DecodeError>{{Ok(Self({RT}::OwnedView::from_owned(value)?))}}\
              pub fn view(&self)->&{view}<'_>{{self.0.reborrow()}}\
-             pub fn to_owned_message(&self)->{owned}{{self.0.to_owned_message()}}\
+             {inline_attr}pub fn to_owned_message(&self)->{owned}{{self.0.to_owned_message()}}\
              pub fn bytes(&self)->&::bytes::Bytes{{self.0.bytes()}}\
-             pub fn into_bytes(self)->::bytes::Bytes{{self.0.into_bytes()}}"
+             {inline_attr}pub fn into_bytes(self)->::bytes::Bytes{{self.0.into_bytes()}}"
         );
         let reserved = [
             "decode",
