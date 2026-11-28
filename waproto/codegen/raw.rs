@@ -9,7 +9,7 @@ impl Module {
     fn render(
         self,
         emitter: &Emitter<'_>,
-        inline_view_debug: bool,
+        inline_view_helpers: bool,
         out: &mut impl Write,
     ) -> io::Result<()> {
         out.write_all(
@@ -17,11 +17,11 @@ impl Module {
               #[allow(unused_imports)] use crate::protobuf::{MessageView as _,ViewEncode as _};\n",
         )?;
         for item in self.items {
-            out.write_all(item.source(emitter, inline_view_debug).as_bytes())?;
+            out.write_all(item.source(emitter, inline_view_helpers).as_bytes())?;
         }
         for (name, child) in self.children {
             writeln!(out, "pub mod {name} {{")?;
-            child.render(emitter, inline_view_debug, out)?;
+            child.render(emitter, inline_view_helpers, out)?;
             out.write_all(b"}\n")?;
         }
         Ok(())
@@ -32,13 +32,13 @@ pub fn write_whatsapp(
     schema: &Schema,
     base: &str,
     path: &Path,
-    inline_view_debug: bool,
+    inline_view_helpers: bool,
 ) -> io::Result<()> {
     let mut out = BufWriter::new(std::fs::File::create(path)?);
     let emitter = Emitter::new(schema, base);
     emitter
         .modules(true)
-        .render(&emitter, inline_view_debug, &mut out)?;
+        .render(&emitter, inline_view_helpers, &mut out)?;
     out.flush()
 }
 
