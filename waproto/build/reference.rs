@@ -151,6 +151,7 @@ pub fn generate_reference() -> std::io::Result<()> {
             &projected,
             "crate::protobuf::generated::whatsapp",
             &out_path.join("owned_full.rs"),
+            false,
         )?;
         std::fs::write(
             out_path.join("owned_full_oracle.rs"),

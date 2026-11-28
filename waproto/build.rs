@@ -108,6 +108,7 @@ fn main() -> io::Result<()> {
         &schema,
         "crate::protobuf::generated::whatsapp",
         &out.join("generated-whatsapp.rs"),
+        std::env::var("OPT_LEVEL").as_deref() == Ok("0"),
     )?;
     std::fs::write(out.join("generated-tags.rs"), tags)?;
     #[cfg(feature = "protobuf-reference")]

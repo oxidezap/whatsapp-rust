@@ -21,11 +21,13 @@ pub(crate) enum Declaration {
 }
 
 impl Declaration {
-    pub(crate) fn source(self, emitter: &Emitter<'_>) -> String {
+    pub(crate) fn source(self, emitter: &Emitter<'_>, inline_view_debug: bool) -> String {
         match self {
             Self::Enum(id) => emitter.enum_source(emitter.schema.enumeration(id)),
             Self::Message(id) => emitter.message_source(emitter.schema.message(id)),
-            Self::View(id) => emitter.view_source(emitter.schema.message(id), id),
+            Self::View(id) => {
+                emitter.view_source(emitter.schema.message(id), id, inline_view_debug)
+            }
             Self::Oneof(id) => emitter.oneof_source(emitter.schema.oneof(id)),
             Self::ViewOneof(id) => emitter.view_oneof_source(emitter.schema.oneof(id), id),
         }
@@ -1512,7 +1514,7 @@ impl Emitter<'_> {
         out.push_str("Ok(())},");
         out
     }
-    fn view_source(&self, message: &Message, id: MessageId) -> String {
+    fn view_source(&self, message: &Message, id: MessageId, inline_debug: bool) -> String {
         let name = ident(&format!("{}View", message.name));
         let owned = self.message_path(id);
         let mut required_bits = BTreeMap::new();
@@ -1605,7 +1607,8 @@ impl Emitter<'_> {
         if !presence_methods.is_empty() {
             out.push_str(&format!("impl<'a>{name}<'a>{{{presence_methods}}}\n"));
         }
-        out.push_str(&format!("impl<'a>::core::fmt::Debug for {name}<'a>{{fn fmt(&self,f:&mut ::core::fmt::Formatter<'_>)->::core::fmt::Result{{let mut d=f.debug_struct({name:?});"));
+        let inline_attr = if inline_debug { "#[inline] " } else { "" };
+        out.push_str(&format!("impl<'a>::core::fmt::Debug for {name}<'a>{{{inline_attr}fn fmt(&self,f:&mut ::core::fmt::Formatter<'_>)->::core::fmt::Result{{let mut d=f.debug_struct({name:?});"));
         for field in &message.fields {
             let field = self.schema.field(*field);
             if !matches!(field.shape, FieldShape::Oneof { .. }) {
