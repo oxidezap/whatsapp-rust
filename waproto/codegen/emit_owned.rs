@@ -21,13 +21,11 @@ pub(crate) enum Declaration {
 }
 
 impl Declaration {
-    pub(crate) fn source(self, emitter: &Emitter<'_>, inline_view_helpers: bool) -> String {
+    pub(crate) fn source(self, emitter: &Emitter<'_>, inline_helpers: bool) -> String {
         match self {
             Self::Enum(id) => emitter.enum_source(emitter.schema.enumeration(id)),
-            Self::Message(id) => emitter.message_source(emitter.schema.message(id)),
-            Self::View(id) => {
-                emitter.view_source(emitter.schema.message(id), id, inline_view_helpers)
-            }
+            Self::Message(id) => emitter.message_source(emitter.schema.message(id), inline_helpers),
+            Self::View(id) => emitter.view_source(emitter.schema.message(id), id, inline_helpers),
             Self::Oneof(id) => emitter.oneof_source(emitter.schema.oneof(id)),
             Self::ViewOneof(id) => emitter.view_oneof_source(emitter.schema.oneof(id), id),
         }
@@ -637,7 +635,8 @@ impl<'a> Emitter<'a> {
             ValueType::Message(..) => unreachable!("message merge"),
         }
     }
-    fn message_source(&self, message: &Message) -> String {
+    fn message_source(&self, message: &Message, inline_helpers: bool) -> String {
+        let inline_attr = if inline_helpers { "#[inline] " } else { "" };
         let name = ident(&message.name);
         let pinned_clone = matches!(
             message.full_name.as_str(),
@@ -813,7 +812,7 @@ impl<'a> Emitter<'a> {
             _ => (field.number.get(), field.number.get()),
         });
         let mutable = if fields.is_empty() { "" } else { "mut " };
-        out.push_str(&format!("impl {RT}::Message for {name}{{fn compute_size(&self,cache:&mut {RT}::SizeCache)->u32{{let {mutable}size=0u64;let _=&cache;"));
+        out.push_str(&format!("impl {RT}::Message for {name}{{{inline_attr}fn compute_size(&self,cache:&mut {RT}::SizeCache)->u32{{let {mutable}size=0u64;let _=&cache;"));
         for field in &fields {
             out.push_str(&self.encode_field(field, false));
             out.push('\n');
@@ -1761,7 +1760,7 @@ impl Emitter<'_> {
             _ => (field.number.get(), field.number.get()),
         });
         let mutable = if fields.is_empty() { "" } else { "mut " };
-        out.push_str(&format!("impl<'a>{RT}::ViewEncode<'a> for {name}<'a>{{fn compute_size(&self,cache:&mut {RT}::SizeCache)->u32{{let _=&cache;let {mutable}size=0u64;"));
+        out.push_str(&format!("impl<'a>{RT}::ViewEncode<'a> for {name}<'a>{{{inline_attr}fn compute_size(&self,cache:&mut {RT}::SizeCache)->u32{{let _=&cache;let {mutable}size=0u64;"));
         for field in &fields {
             out.push_str(&self.view_encode_field(field, false));
             out.push('\n');
