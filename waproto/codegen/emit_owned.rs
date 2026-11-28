@@ -1790,7 +1790,7 @@ impl Emitter<'_> {
             );
             let borrow = if reference { "&" } else { "" };
             out.push_str(&format!(
-                "pub fn {slot}(&self)->{borrow}{ty}{{{borrow}self.view().{slot}}}\n"
+                "#[inline] pub fn {slot}(&self)->{borrow}{ty}{{{borrow}self.view().{slot}}}\n"
             ));
         }
         for gid in &message.oneofs {
@@ -1805,7 +1805,7 @@ impl Emitter<'_> {
             } else {
                 ""
             };
-            out.push_str(&format!("pub fn {slot}(&self)->::core::option::Option<&{ty}{lifetime}>{{self.view().{slot}.as_ref()}}"));
+            out.push_str(&format!("#[inline] pub fn {slot}(&self)->::core::option::Option<&{ty}{lifetime}>{{self.view().{slot}.as_ref()}}"));
         }
         out.push_str(&format!("}}impl From<{inner}> for {name}{{fn from(value:{inner})->Self{{Self(value)}}}}impl From<{name}> for {inner}{{fn from(value:{name})->Self{{value.0}}}}impl AsRef<{inner}> for {name}{{fn as_ref(&self)->&{inner}{{&self.0}}}}impl {RT}::HasMessageView for {owned}{{type View<'a>={view}<'a>;type ViewHandle={name};}}\n"));
         out
