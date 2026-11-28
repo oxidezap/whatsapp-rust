@@ -315,6 +315,7 @@ impl<'a> Emitter<'a> {
     }
     fn enum_source(&self, enumeration: &Enumeration) -> String {
         let name = ident(&enumeration.name);
+        let inline_attr = if self.unoptimized { "#[inline] " } else { "" };
         let mut out = format!(
             "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[repr(i32)] #[non_exhaustive]\n#[cfg_attr(not(feature=\"serde-enum-repr\"),derive(::serde::Serialize))]\n#[cfg_attr(feature=\"serde-enum-repr\",derive(::serde_repr::Serialize_repr))]\n#[cfg_attr(all(feature=\"serde-deserialize\",not(feature=\"serde-enum-repr\")),derive(::serde::Deserialize))]\n#[cfg_attr(all(feature=\"serde-deserialize\",feature=\"serde-enum-repr\"),derive(::serde_repr::Deserialize_repr))]\n#[cfg_attr(all(feature=\"serde-snake-case\",not(feature=\"serde-enum-repr\")),serde(rename_all(deserialize=\"lowercase\")))]\npub enum {name} {{\n"
         );
@@ -335,9 +336,9 @@ impl<'a> Emitter<'a> {
         for (number, variant) in &canonical {
             out.push_str(&format!("{number}=>Some(Self::{variant}),\n"));
         }
-        out.push_str(
-            "_=>None}}\nfn to_i32(&self)->i32{*self as i32}\nfn proto_name(&self)->&'static str{",
-        );
+        out.push_str("_=>None}}\nfn to_i32(&self)->i32{*self as i32}\n");
+        out.push_str(inline_attr);
+        out.push_str("fn proto_name(&self)->&'static str{");
         if canonical.len() == 1 {
             out.push_str(&format!(
                 "{:?}",
@@ -356,9 +357,9 @@ impl<'a> Emitter<'a> {
             }
             out.push('}');
         }
-        out.push_str(
-            "}\nfn from_proto_name(value:&str)->::core::option::Option<Self>{match value{",
-        );
+        out.push_str("}\n");
+        out.push_str(inline_attr);
+        out.push_str("fn from_proto_name(value:&str)->::core::option::Option<Self>{match value{");
         for value in &enumeration.values {
             out.push_str(&format!(
                 "{:?}=>Some(Self::{}),\n",
@@ -373,7 +374,7 @@ impl<'a> Emitter<'a> {
             }
         }
         out.push_str("]}}\n");
-        out.push_str(&format!("impl {name} {{ pub fn as_str_name(&self)->&'static str{{ <Self as {RT}::Enumeration>::proto_name(self) }} pub fn from_str_name(name:&str)->::core::option::Option<Self>{{<Self as {RT}::Enumeration>::from_proto_name(name)}}\n"));
+        out.push_str(&format!("impl {name} {{ {inline_attr}pub fn as_str_name(&self)->&'static str{{ <Self as {RT}::Enumeration>::proto_name(self) }} {inline_attr}pub fn from_str_name(name:&str)->::core::option::Option<Self>{{<Self as {RT}::Enumeration>::from_proto_name(name)}}\n"));
         let mut names: BTreeSet<_> = canonical.values().cloned().collect();
         for value in &enumeration.values {
             for alias in [value.name.clone(), upper_camel(&value.name)] {
@@ -766,9 +767,9 @@ impl<'a> Emitter<'a> {
             .iter()
             .any(|id| matches!(self.schema.field(*id).shape, FieldShape::Map { .. }))
         {
-            out.push_str(&format!("impl {RT}::DefaultInstance for {name}{{fn default_instance()->&'static Self{{static INSTANCE: ::std::sync::LazyLock<{name}>=::std::sync::LazyLock::new(::core::default::Default::default);&INSTANCE}}}}\n"));
+            out.push_str(&format!("impl {RT}::DefaultInstance for {name}{{{inline_attr}fn default_instance()->&'static Self{{static INSTANCE: ::std::sync::LazyLock<{name}>=::std::sync::LazyLock::new(::core::default::Default::default);&INSTANCE}}}}\n"));
         } else {
-            out.push_str(&format!("impl {RT}::DefaultInstance for {name}{{fn default_instance()->&'static Self{{static INSTANCE:{name}={name}{{{initial}}};&INSTANCE}}}}\n"));
+            out.push_str(&format!("impl {RT}::DefaultInstance for {name}{{{inline_attr}fn default_instance()->&'static Self{{static INSTANCE:{name}={name}{{{initial}}};&INSTANCE}}}}\n"));
         }
         let full = message.full_name.trim_start_matches('.');
         let mut top = message;
@@ -1549,6 +1550,7 @@ impl Emitter<'_> {
         out
     }
     fn view_source(&self, message: &Message, id: MessageId) -> String {
+        let inline_attr = if self.unoptimized { "#[inline] " } else { "" };
         let name = ident(&format!("{}View", message.name));
         let owned = self.message_path(id);
         let mut required_bits = BTreeMap::new();
@@ -1613,7 +1615,7 @@ impl Emitter<'_> {
             initial.push_str(&format!("__required_seen_{word}:0,"));
         }
         initial.push_str("_lifetime: ::core::marker::PhantomData,");
-        out.push_str(&format!("impl<'a>::core::default::Default for {name}<'a>{{fn default()->Self{{Self{{{initial}}}}}}}impl<'v>{RT}::DefaultViewInstance for {name}<'v>{{fn default_view_instance<'b>()->&'b Self where Self:'b{{static INSTANCE:{name}<'static>={name}{{{initial}}};&INSTANCE}}}}\n"));
+        out.push_str(&format!("impl<'a>::core::default::Default for {name}<'a>{{fn default()->Self{{Self{{{initial}}}}}}}impl<'v>{RT}::DefaultViewInstance for {name}<'v>{{{inline_attr}fn default_view_instance<'b>()->&'b Self where Self:'b{{static INSTANCE:{name}<'static>={name}{{{initial}}};&INSTANCE}}}}\n"));
         let mut presence_methods = String::new();
         for field_id in &message.fields {
             let field = self.schema.field(*field_id);
@@ -1641,7 +1643,6 @@ impl Emitter<'_> {
         if !presence_methods.is_empty() {
             out.push_str(&format!("impl<'a>{name}<'a>{{{presence_methods}}}\n"));
         }
-        let inline_attr = if self.unoptimized { "#[inline] " } else { "" };
         out.push_str(&format!("impl<'a>::core::fmt::Debug for {name}<'a>{{{inline_attr}fn fmt(&self,f:&mut ::core::fmt::Formatter<'_>)->::core::fmt::Result{{let mut d=f.debug_struct({name:?});"));
         for field in &message.fields {
             let field = self.schema.field(*field);
@@ -1655,7 +1656,7 @@ impl Emitter<'_> {
             out.push_str(&format!("d.field({n:?},&self.{n});\n"));
         }
         out.push_str("d.finish()}}\n");
-        out.push_str(&format!("impl<'a>{RT}::owned_view::sealed::View for {name}<'a>{{}}impl {RT}::ViewReborrow for {name}<'static>{{type Reborrowed<'b>={name}<'b>;fn reborrow<'b>(this:&'b Self)->&'b Self::Reborrowed<'b>{{this}}}}impl<'a>{RT}::MessageName for {name}<'a>{{const NAME:&'static str=<{owned} as {RT}::MessageName>::NAME;const PACKAGE:&'static str=<{owned} as {RT}::MessageName>::PACKAGE;const FULL_NAME:&'static str=<{owned} as {RT}::MessageName>::FULL_NAME;const TYPE_URL:&'static str=<{owned} as {RT}::MessageName>::TYPE_URL;}}\n"));
+        out.push_str(&format!("impl<'a>{RT}::owned_view::sealed::View for {name}<'a>{{}}impl {RT}::ViewReborrow for {name}<'static>{{type Reborrowed<'b>={name}<'b>;{inline_attr}fn reborrow<'b>(this:&'b Self)->&'b Self::Reborrowed<'b>{{this}}}}impl<'a>{RT}::MessageName for {name}<'a>{{const NAME:&'static str=<{owned} as {RT}::MessageName>::NAME;const PACKAGE:&'static str=<{owned} as {RT}::MessageName>::PACKAGE;const FULL_NAME:&'static str=<{owned} as {RT}::MessageName>::FULL_NAME;const TYPE_URL:&'static str=<{owned} as {RT}::MessageName>::TYPE_URL;}}\n"));
         let dispatch = if message.fields.is_empty() {
             ""
         } else {
@@ -1827,9 +1828,9 @@ impl Emitter<'_> {
              {inline_attr}pub fn decode(bytes: ::bytes::Bytes)->Result<Self,{RT}::DecodeError>{{Ok(Self({RT}::OwnedView::decode(bytes)?))}}\
              {inline_attr}pub fn decode_with_options(bytes: ::bytes::Bytes,options:&{RT}::DecodeOptions)->Result<Self,{RT}::DecodeError>{{Ok(Self({RT}::OwnedView::decode_with_options(bytes,options)?))}}\
              {inline_attr}pub fn from_owned(value:&{owned})->Result<Self,{RT}::DecodeError>{{Ok(Self({RT}::OwnedView::from_owned(value)?))}}\
-             pub fn view(&self)->&{view}<'_>{{self.0.reborrow()}}\
+             {inline_attr}pub fn view(&self)->&{view}<'_>{{self.0.reborrow()}}\
              {inline_attr}pub fn to_owned_message(&self)->{owned}{{self.0.to_owned_message()}}\
-             pub fn bytes(&self)->&::bytes::Bytes{{self.0.bytes()}}\
+             {inline_attr}pub fn bytes(&self)->&::bytes::Bytes{{self.0.bytes()}}\
              {inline_attr}pub fn into_bytes(self)->::bytes::Bytes{{self.0.into_bytes()}}"
         );
         let reserved = [
@@ -1881,7 +1882,7 @@ impl Emitter<'_> {
             };
             out.push_str(&format!("#[inline] pub fn {slot}(&self)->::core::option::Option<&{ty}{lifetime}>{{self.view().{slot}.as_ref()}}"));
         }
-        out.push_str(&format!("}}impl From<{inner}> for {name}{{fn from(value:{inner})->Self{{Self(value)}}}}impl From<{name}> for {inner}{{fn from(value:{name})->Self{{value.0}}}}impl AsRef<{inner}> for {name}{{fn as_ref(&self)->&{inner}{{&self.0}}}}impl {RT}::HasMessageView for {owned}{{type View<'a>={view}<'a>;type ViewHandle={name};}}\n"));
+        out.push_str(&format!("}}impl From<{inner}> for {name}{{{inline_attr}fn from(value:{inner})->Self{{Self(value)}}}}impl From<{name}> for {inner}{{{inline_attr}fn from(value:{name})->Self{{value.0}}}}impl AsRef<{inner}> for {name}{{{inline_attr}fn as_ref(&self)->&{inner}{{&self.0}}}}impl {RT}::HasMessageView for {owned}{{type View<'a>={view}<'a>;type ViewHandle={name};}}\n"));
         out
     }
 }
