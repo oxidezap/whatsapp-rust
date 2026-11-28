@@ -108,7 +108,7 @@ const LOCAL_FIELDS: &[LocalField] = &[
     },
 ];
 
-pub fn generate_reference(inline_view_helpers: bool) -> std::io::Result<()> {
+pub fn generate_reference(inline_helpers: bool) -> std::io::Result<()> {
     // Rerun on desc change (new codegen) and proto change (so the staleness
     // guard below runs). `build.rs` itself too.
     println!("cargo:rerun-if-changed=src/whatsapp.desc");
@@ -151,7 +151,7 @@ pub fn generate_reference(inline_view_helpers: bool) -> std::io::Result<()> {
             &projected,
             "crate::protobuf::generated::whatsapp",
             &out_path.join("owned_full.rs"),
-            inline_view_helpers,
+            inline_helpers,
         )?;
         std::fs::write(
             out_path.join("owned_full_oracle.rs"),
