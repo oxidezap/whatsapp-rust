@@ -6,27 +6,39 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 impl Module {
-    fn render(self, emitter: &Emitter<'_>, out: &mut impl Write) -> io::Result<()> {
+    fn render(
+        self,
+        emitter: &Emitter<'_>,
+        inline_view_debug: bool,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
         out.write_all(
             b"#[allow(unused_imports)] use crate::protobuf::Message as _;\n\
               #[allow(unused_imports)] use crate::protobuf::{MessageView as _,ViewEncode as _};\n",
         )?;
         for item in self.items {
-            out.write_all(item.source(emitter).as_bytes())?;
+            out.write_all(item.source(emitter, inline_view_debug).as_bytes())?;
         }
         for (name, child) in self.children {
             writeln!(out, "pub mod {name} {{")?;
-            child.render(emitter, out)?;
+            child.render(emitter, inline_view_debug, out)?;
             out.write_all(b"}\n")?;
         }
         Ok(())
     }
 }
 
-pub fn write_whatsapp(schema: &Schema, base: &str, path: &Path) -> io::Result<()> {
+pub fn write_whatsapp(
+    schema: &Schema,
+    base: &str,
+    path: &Path,
+    inline_view_debug: bool,
+) -> io::Result<()> {
     let mut out = BufWriter::new(std::fs::File::create(path)?);
     let emitter = Emitter::new(schema, base);
-    emitter.modules(true).render(&emitter, &mut out)?;
+    emitter
+        .modules(true)
+        .render(&emitter, inline_view_debug, &mut out)?;
     out.flush()
 }
 
@@ -41,7 +53,7 @@ pub(crate) fn generate_raw_models(schema: &Schema, base: &str, views: bool) -> S
     let emitter = Emitter::new(schema, base);
     emitter
         .modules(views)
-        .render(&emitter, &mut source)
+        .render(&emitter, false, &mut source)
         .expect("writing rendered source to memory");
     String::from_utf8(source).expect("rendered source is UTF-8")
 }
