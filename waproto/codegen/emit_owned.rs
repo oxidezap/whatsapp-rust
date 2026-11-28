@@ -55,6 +55,37 @@ pub(crate) fn ident(name: &str) -> String {
     }
 }
 pub(crate) fn member(name: &str) -> String {
+    let bytes = name.as_bytes();
+    // Heck handles the word boundaries for acronyms, digits, and separators.
+    'ascii: {
+        let [b'a'..=b'z', ..] = bytes else {
+            break 'ascii;
+        };
+
+        let mut capitals = 0;
+        let mut after_uppercase = false;
+        for &byte in bytes {
+            match byte {
+                b'a'..=b'z' => after_uppercase = false,
+                b'A'..=b'Z' if !after_uppercase => {
+                    after_uppercase = true;
+                    capitals += 1;
+                }
+                _ => break 'ascii,
+            }
+        }
+        if capitals == 0 {
+            return ident(name);
+        }
+        let mut snake = String::with_capacity(name.len() + capitals);
+        for &byte in bytes {
+            if byte.is_ascii_uppercase() {
+                snake.push('_');
+            }
+            snake.push(char::from(byte.to_ascii_lowercase()));
+        }
+        return snake;
+    }
     ident(&name.to_snake_case())
 }
 
@@ -95,10 +126,14 @@ impl Emitter<'_> {
         out
     }
     fn path(&self, parent: Option<MessageId>, name: &str) -> String {
-        let mut parts = vec![self.base.to_owned()];
-        parts.extend(self.scope(parent));
-        parts.push(ident(name));
-        parts.join("::")
+        let mut path = self.base.to_owned();
+        for component in self.scope(parent) {
+            path.push_str("::");
+            path.push_str(&component);
+        }
+        path.push_str("::");
+        path.push_str(&ident(name));
+        path
     }
     pub(crate) fn message_path(&self, id: MessageId) -> String {
         let message = self.schema.message(id);
@@ -1774,5 +1809,36 @@ impl Emitter<'_> {
         }
         out.push_str(&format!("}}impl From<{inner}> for {name}{{fn from(value:{inner})->Self{{Self(value)}}}}impl From<{name}> for {inner}{{fn from(value:{name})->Self{{value.0}}}}impl AsRef<{inner}> for {name}{{fn as_ref(&self)->&{inner}{{&self.0}}}}impl {RT}::HasMessageView for {owned}{{type View<'a>={view}<'a>;type ViewHandle={name};}}\n"));
         out
+    }
+}
+
+#[cfg(test)]
+mod member_tests {
+    use super::{ident, member};
+    use heck::ToSnakeCase;
+
+    #[test]
+    fn member_preserves_heck_word_boundaries_and_identifier_escaping() {
+        for name in [
+            "",
+            "_",
+            "self",
+            "type",
+            "gen",
+            "value",
+            "aB",
+            "sendMessage",
+            "aBcD",
+            "getURL",
+            "URLDecoder",
+            "_foo_bar_",
+            "with-hyphens",
+            "item2Value",
+            "élanVital",
+            "NÚMERO",
+            "東京Data",
+        ] {
+            assert_eq!(member(name), ident(&name.to_snake_case()), "{name:?}");
+        }
     }
 }
