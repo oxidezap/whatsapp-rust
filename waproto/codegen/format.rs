@@ -79,7 +79,7 @@ fn strip_impl_method_bodies(items: &mut [syn::Item]) {
 
 pub fn inventory(schema: &Schema, base: &str) -> Result<BTreeSet<String>, syn::Error> {
     let mut api = BTreeSet::new();
-    let emitter = Emitter { schema, base };
+    let emitter = Emitter::new(schema, base);
     emitter
         .modules(true)
         .collect_inventory(&emitter, "whatsapp", 0, &mut api)?;

@@ -86,14 +86,8 @@ fn oracle_seed(schema: &Schema, id: MessageId, depth: usize) -> Vec<u8> {
 }
 
 pub fn generate_oracle(schema: &Schema) -> Result<String, syn::Error> {
-    let new = Emitter {
-        schema,
-        base: "waproto::whatsapp",
-    };
-    let old = Emitter {
-        schema,
-        base: "crate::reference",
-    };
+    let new = Emitter::new(schema, "waproto::whatsapp");
+    let old = Emitter::new(schema, "crate::reference");
     let mut source = String::new();
     for (index, message) in schema.messages.iter().enumerate() {
         if message.map_entry {
@@ -181,14 +175,8 @@ pub fn generate_oracle(schema: &Schema) -> Result<String, syn::Error> {
 }
 
 fn generate_view_oracle(schema: &Schema) -> String {
-    let new = Emitter {
-        schema,
-        base: "waproto::whatsapp",
-    };
-    let old = Emitter {
-        schema,
-        base: "crate::reference",
-    };
+    let new = Emitter::new(schema, "waproto::whatsapp");
+    let old = Emitter::new(schema, "crate::reference");
     let mut out = String::new();
     let value_assert = |value, a: &str, b: &str| {
         new.oracle_value(value, a, b)

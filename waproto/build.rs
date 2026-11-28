@@ -95,17 +95,21 @@ fn main() -> io::Result<()> {
     )?;
     println!("cargo:rerun-if-changed=build_support/signal_storage.rs");
     println!("cargo:rerun-if-changed=signal-storage.snapshot");
-    let descriptor = std::fs::read("src/whatsapp.desc")?;
-    let (descriptors, schema) = whatsapp::prepare(&descriptor)?;
+    let (descriptors, schema) = {
+        let descriptor = std::fs::read("src/whatsapp.desc")?;
+        whatsapp::prepare(&descriptor)?
+    };
     let out = std::path::PathBuf::from(
         std::env::var_os("OUT_DIR").ok_or_else(|| io::Error::other("OUT_DIR is not set"))?,
     );
+    let tags = retained::tags(&descriptors);
+    drop(descriptors);
     raw::write_whatsapp(
         &schema,
         "crate::protobuf::generated::whatsapp",
         &out.join("generated-whatsapp.rs"),
     )?;
-    std::fs::write(out.join("generated-tags.rs"), retained::tags(&descriptors))?;
+    std::fs::write(out.join("generated-tags.rs"), tags)?;
     #[cfg(feature = "protobuf-reference")]
     reference::generate_reference()?;
     Ok(())

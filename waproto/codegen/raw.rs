@@ -25,7 +25,7 @@ impl Module {
 
 pub fn write_whatsapp(schema: &Schema, base: &str, path: &Path) -> io::Result<()> {
     let mut out = BufWriter::new(std::fs::File::create(path)?);
-    let emitter = Emitter { schema, base };
+    let emitter = Emitter::new(schema, base);
     emitter.modules(true).render(&emitter, &mut out)?;
     out.flush()
 }
@@ -38,7 +38,7 @@ pub fn generate_raw(schema: &Schema, base: &str) -> String {
 #[allow(dead_code)]
 pub(crate) fn generate_raw_models(schema: &Schema, base: &str, views: bool) -> String {
     let mut source = Vec::new();
-    let emitter = Emitter { schema, base };
+    let emitter = Emitter::new(schema, base);
     emitter
         .modules(views)
         .render(&emitter, &mut source)
