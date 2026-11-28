@@ -104,14 +104,15 @@ fn main() -> io::Result<()> {
     );
     let tags = retained::tags(&descriptors);
     drop(descriptors);
+    let inline_view_helpers = std::env::var("OPT_LEVEL").as_deref() == Ok("0");
     raw::write_whatsapp(
         &schema,
         "crate::protobuf::generated::whatsapp",
         &out.join("generated-whatsapp.rs"),
-        std::env::var("OPT_LEVEL").as_deref() == Ok("0"),
+        inline_view_helpers,
     )?;
     std::fs::write(out.join("generated-tags.rs"), tags)?;
     #[cfg(feature = "protobuf-reference")]
-    reference::generate_reference()?;
+    reference::generate_reference(inline_view_helpers)?;
     Ok(())
 }
