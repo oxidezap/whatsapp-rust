@@ -65,8 +65,10 @@ default, plugins/lifecycle and the native feature set printed by xtask. Run the
 `.github/workflows/binary-size.yml` measures the linked default-feature demo,
 not rlibs. Local measurement uses `cargo xt ci measure-binary-size --out-dir DIR`;
 comparison uses `cargo xt ci binary-size-report --head DIR --base DIR --out-dir DIR`.
-Base SHA, toolchain, successful measurement/upload and artifact metadata must
-match. Missing or incomparable baselines fail; never substitute older main.
+A PR targeting `main` requires a validated artifact for its exact base SHA.
+For a stacked PR, the job measures the event's base commit before building the
+head with that frozen base. Both paths validate the base SHA and compiler
+recorded in the measurements and fail if the comparison is incomplete.
 The gate reports stripped bytes, text, allocated sections and dependencies.
 Explain accepted costs in the PR; use the existing label policy only for a
 reviewed increase. A toolchain change needs a matching baseline dispatch on main.

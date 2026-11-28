@@ -702,6 +702,10 @@ mod tests {
         git(root, &["switch", "-q", "main"]);
         git(root, &["merge", "--no-edit", "--no-ff", &head]);
         assert!(root.join("later-main").exists());
+        prepare_size_comparison(root, &base, &base).unwrap();
+        assert_eq!(git(root, &["rev-parse", "HEAD"]), base);
+        assert!(!root.join("head-only").exists());
+        assert!(!root.join("later-main").exists());
         prepare_size_comparison(root, &base, &head).unwrap();
         assert_eq!(git(root, &["show", "HEAD:base-only"]), "base");
         assert_eq!(git(root, &["show", "HEAD:head-only"]), "head");
