@@ -41,29 +41,35 @@ impl SizeCache {
 
     #[inline]
     pub fn reserve(&mut self) -> usize {
+        let index = self.len as usize;
+        if let Some(slot) = self.inline.get_mut(index) {
+            *slot = 0;
+            self.len += 1;
+        } else {
+            self.reserve_spill();
+        }
+        index
+    }
+
+    #[inline(never)]
+    fn reserve_spill(&mut self) {
         let next = self
             .len
             .checked_add(1)
             .expect("size cache slot count overflow");
-        let index = self.len as usize;
-        if index < INLINE_CAPACITY {
-            self.inline[index] = 0;
-        } else {
-            self.spill.push(0);
-        }
+        self.spill.push(0);
         self.len = next;
-        index
     }
 
-    #[inline]
+    #[inline(never)]
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn set(&mut self, index: usize, size: u32) {
         assert!(
             index < self.len as usize,
             "size cache slot was not reserved"
         );
-        if index < INLINE_CAPACITY {
-            self.inline[index] = size;
+        if let Some(slot) = self.inline.get_mut(index) {
+            *slot = size;
         } else {
             self.spill[index - INLINE_CAPACITY] = size;
         }
@@ -72,22 +78,30 @@ impl SizeCache {
     #[inline]
     #[cfg_attr(debug_assertions, track_caller)]
     pub fn consume_next(&mut self) -> u32 {
-        assert!(
-            self.cursor < self.len,
-            "size cache traversal exceeded computed slots"
-        );
         let index = self.cursor as usize;
-        self.cursor += 1;
-        let size = if index < INLINE_CAPACITY {
+        let size = if index < INLINE_CAPACITY.min(self.len as usize) {
+            self.cursor += 1;
             self.inline[index]
         } else {
-            self.spill[index - INLINE_CAPACITY]
+            self.consume_spill()
         };
         debug_assert!(
             size <= 0x7fff_ffff,
             "cached message exceeds protobuf size limit"
         );
         size
+    }
+
+    #[inline(never)]
+    #[cfg_attr(debug_assertions, track_caller)]
+    fn consume_spill(&mut self) -> u32 {
+        assert!(
+            self.cursor < self.len,
+            "size cache traversal exceeded computed slots"
+        );
+        let index = self.cursor as usize;
+        self.cursor += 1;
+        self.spill[index - INLINE_CAPACITY]
     }
 }
 
