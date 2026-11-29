@@ -217,13 +217,20 @@ pub fn generate(ir: &MexIr) -> (String, String) {
         b.register("Variables", &op.variables_shape);
         b.register("Response", &op.response);
 
+        // Moving definitions out of this module must not change prelude name bindings.
+        let can_share = !["Option", "String", "Vec"]
+            .into_iter()
+            .any(|name| b.by_name.contains_key(name));
         let structs = b
             .structs
             .into_iter()
             .map(|definition| {
-                let (shape, arguments) = definition.shared_shape();
-                *shape_counts.entry(shape.clone()).or_insert(0) += 1;
-                (definition, shape, arguments)
+                let shared = can_share.then(|| {
+                    let (shape, arguments) = definition.shared_shape();
+                    *shape_counts.entry(shape.clone()).or_insert(0) += 1;
+                    (shape, arguments)
+                });
+                (definition, shared)
             })
             .collect::<Vec<_>>();
         operations.push((module, op, structs));
@@ -245,10 +252,11 @@ pub fn generate(ir: &MexIr) -> (String, String) {
         let kind = op.operation_kind.as_str();
         out.push_str(&format!("\n/// `{}` ({kind}).\n", op.original_name));
         out.push_str(&format!("pub mod {module} {{\n"));
-        if structs
-            .iter()
-            .all(|(_, shape, _)| shared_shapes.contains_key(shape))
-        {
+        if structs.iter().all(|(_, shared)| {
+            shared
+                .as_ref()
+                .is_some_and(|(shape, _)| shared_shapes.contains_key(shape))
+        }) {
             out.push_str("    #[cfg(any(not(debug_assertions), doc))]\n");
         }
         out.push_str("    use super::{Deserialize, Serialize};\n\n");
@@ -271,8 +279,10 @@ pub fn generate(ir: &MexIr) -> (String, String) {
             "    pub const VARIABLE_KEYS: &[&str] = &[{}];\n\n",
             keys.join(", ")
         ));
-        for (definition, shape, arguments) in structs {
-            if let Some(index) = shared_shapes.get(&shape) {
+        for (definition, shared) in structs {
+            if let Some((shape, arguments)) = shared
+                && let Some(index) = shared_shapes.get(&shape)
+            {
                 let name = &definition.name;
                 // Keep equal shapes from different operations nominally distinct.
                 let mut parameters = operation.to_string();
@@ -294,7 +304,7 @@ pub fn generate(ir: &MexIr) -> (String, String) {
         .trim_end_matches("//!\n")
         .replacen("//!", "//", 1);
     for (shape, index) in &shared_shapes {
-        let mut parameters = String::from("const OPERATION: usize");
+        let mut parameters = String::from("const __MEX_OPERATION: usize");
         for parameter in 0..shape.parameter_count() {
             parameters.push_str(&format!(", {SHARED_FIELD_PREFIX}{parameter}"));
         }
@@ -684,7 +694,10 @@ mod tests {
                 .count(),
             2
         );
-        assert!(debug_shapes.contains("pub struct Variables<const OPERATION: usize, __MexField0>"));
+        assert!(
+            debug_shapes
+                .contains("pub struct Variables<const __MEX_OPERATION: usize, __MexField0>")
+        );
         assert!(debug_shapes.contains("pub input: Option<__MexField0>"));
     }
 
@@ -698,9 +711,22 @@ mod tests {
     fn shared_shapes_with_colliding_names_compile() {
         use std::{fs, path::Path, process::Command};
 
-        let shape = || op(&[("field0", obj(&[("child", obj(&[]))]))], &[]);
+        let response = || [("id", leaf("string"))];
+        let shape = || {
+            op(
+                &[
+                    ("field0", obj(&[("child", obj(&[]))])),
+                    ("OPERATION", obj(&[("enabled", leaf("boolean"))])),
+                ],
+                &response(),
+            )
+        };
         let mut catalog = ir("SharedShapes", shape());
         catalog.operations.insert("Other".into(), shape());
+        catalog.operations.insert(
+            "LocalString".into(),
+            op(&[("string", obj(&[]))], &response()),
+        );
         let (operations, debug_shapes) = super::generate(&catalog);
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let fixture = root
@@ -738,10 +764,23 @@ serde = { version = "1", features = ["derive"] }
 mod mex_operations_unlisted;
 pub mod mex_operations;
 
+#[cfg(not(debug_assertions))]
+compile_error!("this fixture must compile the shared debug definitions");
+
 pub fn child(value: mex_operations::shared_shapes::Field0)
     -> Option<mex_operations::shared_shapes::Child>
 {
     value.child
+}
+
+pub fn local_id(value: mex_operations::local_string::Response)
+    -> Option<mex_operations::local_string::String>
+{
+    value.id
+}
+
+pub fn plain_id(value: mex_operations::shared_shapes::Response) -> Option<String> {
+    value.id
 }
 "#,
         )
@@ -749,6 +788,7 @@ pub fn child(value: mex_operations::shared_shapes::Field0)
         let check = Command::new("cargo")
             .current_dir(&fixture)
             .args(["check", "--offline"])
+            .env("CARGO_PROFILE_DEV_DEBUG_ASSERTIONS", "true")
             .output();
         fs::remove_dir_all(&fixture).unwrap();
         let check = check.unwrap();

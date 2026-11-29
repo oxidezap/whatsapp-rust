@@ -5,7 +5,7 @@ pub mod shape_0 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct AdminProfile<const OPERATION: usize, __MexField0> {
+    pub struct AdminProfile<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -20,7 +20,7 @@ pub mod shape_1 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Appeal<const OPERATION: usize> {
+    pub struct Appeal<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub appeal_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -39,7 +39,7 @@ pub mod shape_2 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct AppealReasonOptions<const OPERATION: usize> {
+    pub struct AppealReasonOptions<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub label: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -52,7 +52,7 @@ pub mod shape_3 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Availability<const OPERATION: usize, __MexField0> {
+    pub struct Availability<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub listing: Option<Vec<__MexField0>>,
     }
@@ -63,7 +63,7 @@ pub mod shape_4 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct CallLink<const OPERATION: usize> {
+    pub struct CallLink<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub is_waiting_room_enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,7 +78,7 @@ pub mod shape_5 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Categories<const OPERATION: usize> {
+    pub struct Categories<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub display_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,7 +91,7 @@ pub mod shape_6 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Clauses<const OPERATION: usize, __MexField0> {
+    pub struct Clauses<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub clause_type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -104,7 +104,7 @@ pub mod shape_7 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Clauses2<const OPERATION: usize, __MexField0, __MexField1> {
+    pub struct Clauses2<const __MEX_OPERATION: usize, __MexField0, __MexField1> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub clause_type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,7 +119,7 @@ pub mod shape_8 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Clauses3<const OPERATION: usize, __MexField0, __MexField1> {
+    pub struct Clauses3<const __MEX_OPERATION: usize, __MexField0, __MexField1> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub clause_type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -134,7 +134,7 @@ pub mod shape_9 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Clauses4<const OPERATION: usize, __MexField0, __MexField1> {
+    pub struct Clauses4<const __MEX_OPERATION: usize, __MexField0, __MexField1> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub clause_type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,7 +149,7 @@ pub mod shape_10 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Clauses5<const OPERATION: usize, __MexField0, __MexField1> {
+    pub struct Clauses5<const __MEX_OPERATION: usize, __MexField0, __MexField1> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub clause_type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,7 +164,7 @@ pub mod shape_11 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Clauses6<const OPERATION: usize, __MexField0, __MexField1> {
+    pub struct Clauses6<const __MEX_OPERATION: usize, __MexField0, __MexField1> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub clause_type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -179,7 +179,7 @@ pub mod shape_12 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Clauses7<const OPERATION: usize, __MexField0, __MexField1> {
+    pub struct Clauses7<const __MEX_OPERATION: usize, __MexField0, __MexField1> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub clause_type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -194,7 +194,7 @@ pub mod shape_13 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Code<const OPERATION: usize> {
+    pub struct Code<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub sensitive_string_value: Option<String>,
     }
@@ -205,7 +205,7 @@ pub mod shape_14 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct ComplianceInfo<const OPERATION: usize, __MexField0> {
+    pub struct ComplianceInfo<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub country_code_origin: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -220,7 +220,7 @@ pub mod shape_15 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Content<const OPERATION: usize> {
+    pub struct Content<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub text: Option<String>,
     }
@@ -231,7 +231,7 @@ pub mod shape_16 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct ContentAttributes<const OPERATION: usize, __MexField0> {
+    pub struct ContentAttributes<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub wa_banner_background_color: Option<__MexField0>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -246,7 +246,11 @@ pub mod shape_17 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct ContextualFiltersForWaDoNotUse<const OPERATION: usize, __MexField0, __MexField1> {
+    pub struct ContextualFiltersForWaDoNotUse<
+        const __MEX_OPERATION: usize,
+        __MexField0,
+        __MexField1,
+    > {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub clause_type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -261,7 +265,7 @@ pub mod shape_18 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Coordinates<const OPERATION: usize> {
+    pub struct Coordinates<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub latitude: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,7 +278,7 @@ pub mod shape_19 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct CountByRsvpStatus<const OPERATION: usize> {
+    pub struct CountByRsvpStatus<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub going: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,7 +295,7 @@ pub mod shape_20 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct CoverImage<const OPERATION: usize> {
+    pub struct CoverImage<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub is_preset_image: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -304,7 +308,7 @@ pub mod shape_21 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Creator<const OPERATION: usize, __MexField0> {
+    pub struct Creator<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -321,7 +325,7 @@ pub mod shape_22 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Creator<const OPERATION: usize, __MexField0> {
+    pub struct Creator<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -336,7 +340,7 @@ pub mod shape_23 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Creator2<const OPERATION: usize, __MexField0> {
+    pub struct Creator2<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -349,7 +353,7 @@ pub mod shape_24 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct CustomerCareDetails<const OPERATION: usize> {
+    pub struct CustomerCareDetails<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub email: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -364,7 +368,7 @@ pub mod shape_25 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Description<const OPERATION: usize, __MexField0> {
+    pub struct Description<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub creation_time: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -381,7 +385,7 @@ pub mod shape_26 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Description<const OPERATION: usize> {
+    pub struct Description<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -396,7 +400,7 @@ pub mod shape_27 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Edges<const OPERATION: usize, __MexField0, __MexField1> {
+    pub struct Edges<const __MEX_OPERATION: usize, __MexField0, __MexField1> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub client_ttl_seconds: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -417,7 +421,7 @@ pub mod shape_28 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Edges<const OPERATION: usize, __MexField0> {
+    pub struct Edges<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub group_history_sent: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -434,7 +438,7 @@ pub mod shape_29 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Edges<const OPERATION: usize, __MexField0> {
+    pub struct Edges<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub group_history_sent: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -451,7 +455,7 @@ pub mod shape_30 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Edges<const OPERATION: usize, __MexField0> {
+    pub struct Edges<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub node: Option<__MexField0>,
     }
@@ -462,7 +466,7 @@ pub mod shape_31 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Edges2<const OPERATION: usize, __MexField0> {
+    pub struct Edges2<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub join_time: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -477,7 +481,7 @@ pub mod shape_32 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct EligiblePromotions<const OPERATION: usize, __MexField0> {
+    pub struct EligiblePromotions<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub edges: Option<Vec<__MexField0>>,
     }
@@ -488,7 +492,7 @@ pub mod shape_33 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Ephemeral<const OPERATION: usize> {
+    pub struct Ephemeral<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub expiration_time_in_sec: Option<String>,
     }
@@ -499,7 +503,7 @@ pub mod shape_34 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct GrievanceOfficerDetails<const OPERATION: usize> {
+    pub struct GrievanceOfficerDetails<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub email: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -516,7 +520,7 @@ pub mod shape_35 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct GroupCustomReactions<const OPERATION: usize> {
+    pub struct GroupCustomReactions<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub default_reactions: Option<String>,
     }
@@ -527,7 +531,7 @@ pub mod shape_36 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct GrowthLocked2<const OPERATION: usize> {
+    pub struct GrowthLocked2<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub locked: Option<String>,
     }
@@ -538,7 +542,7 @@ pub mod shape_37 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct IconLarge<const OPERATION: usize> {
+    pub struct IconLarge<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub uri: Option<String>,
     }
@@ -549,7 +553,7 @@ pub mod shape_38 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct IconSmall<const OPERATION: usize> {
+    pub struct IconSmall<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub handle: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -562,7 +566,7 @@ pub mod shape_39 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Images<const OPERATION: usize> {
+    pub struct Images<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -577,7 +581,7 @@ pub mod shape_40 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct ImporterAddress<const OPERATION: usize> {
+    pub struct ImporterAddress<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub city: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -598,7 +602,7 @@ pub mod shape_41 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Input<const OPERATION: usize> {}
+    pub struct Input<const __MEX_OPERATION: usize> {}
 }
 
 pub mod shape_42 {
@@ -606,7 +610,7 @@ pub mod shape_42 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Input<const OPERATION: usize> {
+    pub struct Input<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub event_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -619,7 +623,7 @@ pub mod shape_43 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Input<const OPERATION: usize> {
+    pub struct Input<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub flow_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -632,7 +636,7 @@ pub mod shape_44 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Input<const OPERATION: usize> {
+    pub struct Input<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub key: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -647,7 +651,7 @@ pub mod shape_45 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Input<const OPERATION: usize> {
+    pub struct Input<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub message_ids: Option<Vec<String>>,
     }
@@ -658,7 +662,7 @@ pub mod shape_46 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Input<const OPERATION: usize, __MexField0> {
+    pub struct Input<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub query_input: Option<Vec<__MexField0>>,
     }
@@ -669,7 +673,7 @@ pub mod shape_47 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct InvitationList<const OPERATION: usize> {
+    pub struct InvitationList<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub created_ts_sec: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -696,7 +700,7 @@ pub mod shape_48 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Items<const OPERATION: usize, __MexField0, __MexField1> {
+    pub struct Items<const __MEX_OPERATION: usize, __MexField0, __MexField1> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub address: Option<__MexField0>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -713,7 +717,7 @@ pub mod shape_49 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct LidMigrationState<const OPERATION: usize> {
+    pub struct LidMigrationState<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub addressing_mode: Option<String>,
     }
@@ -724,7 +728,7 @@ pub mod shape_50 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct LimitSharing<const OPERATION: usize> {
+    pub struct LimitSharing<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub limit_companion_sharing_enabled: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -737,7 +741,7 @@ pub mod shape_51 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct LimitSharing<const OPERATION: usize> {
+    pub struct LimitSharing<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub limit_sharing_enabled: Option<bool>,
     }
@@ -748,7 +752,7 @@ pub mod shape_52 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Listing<const OPERATION: usize, __MexField0> {
+    pub struct Listing<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub is_available: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -763,7 +767,7 @@ pub mod shape_53 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct ListingDetails<const OPERATION: usize> {
+    pub struct ListingDetails<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub description: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -778,7 +782,7 @@ pub mod shape_54 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Location<const OPERATION: usize, __MexField0> {
+    pub struct Location<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub address: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -795,7 +799,7 @@ pub mod shape_55 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Location<const OPERATION: usize> {
+    pub struct Location<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub latitude: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -808,7 +812,7 @@ pub mod shape_56 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Media<const OPERATION: usize, __MexField0, __MexField1> {
+    pub struct Media<const __MEX_OPERATION: usize, __MexField0, __MexField1> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub images: Option<Vec<__MexField0>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -821,7 +825,7 @@ pub mod shape_57 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Members<const OPERATION: usize> {
+    pub struct Members<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub count: Option<i64>,
     }
@@ -832,7 +836,7 @@ pub mod shape_58 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct MembershipApprovalRequests<const OPERATION: usize, __MexField0> {
+    pub struct MembershipApprovalRequests<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub edges: Option<Vec<__MexField0>>,
     }
@@ -843,7 +847,7 @@ pub mod shape_59 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct MerchantInfo<const OPERATION: usize, __MexField0, __MexField1> {
+    pub struct MerchantInfo<const __MEX_OPERATION: usize, __MexField0, __MexField1> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub customer_care_details: Option<__MexField0>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -864,7 +868,7 @@ pub mod shape_60 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Name<const OPERATION: usize> {
+    pub struct Name<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -879,7 +883,7 @@ pub mod shape_61 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Node<const OPERATION: usize, __MexField0> {
+    pub struct Node<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub display_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -898,7 +902,7 @@ pub mod shape_62 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Node<const OPERATION: usize> {
+    pub struct Node<const __MEX_OPERATION: usize> {
         #[serde(rename = "__typename")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub typename: Option<String>,
@@ -910,7 +914,7 @@ pub mod shape_63 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Node2<const OPERATION: usize, __MexField0> {
+    pub struct Node2<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub display_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -929,7 +933,7 @@ pub mod shape_64 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct NotABiz<const OPERATION: usize> {
+    pub struct NotABiz<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub display_name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -942,7 +946,7 @@ pub mod shape_65 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Options<const OPERATION: usize> {
+    pub struct Options<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -955,7 +959,7 @@ pub mod shape_66 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Options2<const OPERATION: usize, __MexField0> {
+    pub struct Options2<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub thumbnail_media: Option<__MexField0>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -968,7 +972,7 @@ pub mod shape_67 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Org<const OPERATION: usize, __MexField0> {
+    pub struct Org<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -981,7 +985,7 @@ pub mod shape_68 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct OriginalDimensions<const OPERATION: usize> {
+    pub struct OriginalDimensions<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub height: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -994,7 +998,7 @@ pub mod shape_69 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct PageInfo<const OPERATION: usize> {
+    pub struct PageInfo<const __MEX_OPERATION: usize> {
         #[serde(rename = "endCursor")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub end_cursor: Option<String>,
@@ -1015,7 +1019,7 @@ pub mod shape_70 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Paging<const OPERATION: usize> {
+    pub struct Paging<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub after: Option<String>,
     }
@@ -1026,7 +1030,7 @@ pub mod shape_71 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct ParentGroupSubject<const OPERATION: usize> {
+    pub struct ParentGroupSubject<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub value: Option<String>,
     }
@@ -1037,7 +1041,7 @@ pub mod shape_72 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Participant<const OPERATION: usize, __MexField0> {
+    pub struct Participant<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(rename = "__typename")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub typename: Option<String>,
@@ -1061,7 +1065,7 @@ pub mod shape_73 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Participants<const OPERATION: usize, __MexField0> {
+    pub struct Participants<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub edges: Option<Vec<__MexField0>>,
     }
@@ -1072,7 +1076,7 @@ pub mod shape_74 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Participants<const OPERATION: usize, __MexField0> {
+    pub struct Participants<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub edges: Option<Vec<__MexField0>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1085,7 +1089,7 @@ pub mod shape_75 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Participants<const OPERATION: usize> {
+    pub struct Participants<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub lid: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1098,7 +1102,7 @@ pub mod shape_76 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Picture<const OPERATION: usize> {
+    pub struct Picture<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub direct_path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1111,7 +1115,7 @@ pub mod shape_77 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Picture<const OPERATION: usize> {
+    pub struct Picture<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub direct_path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1126,7 +1130,7 @@ pub mod shape_78 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Picture<const OPERATION: usize> {
+    pub struct Picture<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub uri: Option<String>,
     }
@@ -1137,7 +1141,7 @@ pub mod shape_79 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct PinnedMessages<const OPERATION: usize> {
+    pub struct PinnedMessages<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub expiry_ts: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1150,7 +1154,7 @@ pub mod shape_80 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Preview<const OPERATION: usize> {
+    pub struct Preview<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub direct_path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1165,7 +1169,12 @@ pub mod shape_81 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct PrivacyAwareEvent<const OPERATION: usize, __MexField0, __MexField1, __MexField2> {
+    pub struct PrivacyAwareEvent<
+        const __MEX_OPERATION: usize,
+        __MexField0,
+        __MexField1,
+        __MexField2,
+    > {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub call_link: Option<__MexField0>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1204,7 +1213,7 @@ pub mod shape_82 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct PrivacyAwareInvitation<const OPERATION: usize, __MexField0, __MexField1> {
+    pub struct PrivacyAwareInvitation<const __MEX_OPERATION: usize, __MexField0, __MexField1> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub count_by_rsvp_status: Option<__MexField0>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1222,7 +1231,7 @@ pub mod shape_83 {
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
     pub struct Products<
-        const OPERATION: usize,
+        const __MEX_OPERATION: usize,
         __MexField0,
         __MexField1,
         __MexField2,
@@ -1276,7 +1285,7 @@ pub mod shape_84 {
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
     pub struct Properties<
-        const OPERATION: usize,
+        const __MEX_OPERATION: usize,
         __MexField0,
         __MexField1,
         __MexField2,
@@ -1336,7 +1345,7 @@ pub mod shape_85 {
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
     pub struct Properties<
-        const OPERATION: usize,
+        const __MEX_OPERATION: usize,
         __MexField0,
         __MexField1,
         __MexField2,
@@ -1395,7 +1404,7 @@ pub mod shape_86 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Properties<const OPERATION: usize, __MexField0, __MexField1, __MexField2> {
+    pub struct Properties<const __MEX_OPERATION: usize, __MexField0, __MexField1, __MexField2> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub capi: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1420,7 +1429,7 @@ pub mod shape_87 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct QueryParams<const OPERATION: usize> {
+    pub struct QueryParams<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub locale: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1437,7 +1446,7 @@ pub mod shape_88 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct QuestionData<const OPERATION: usize> {
+    pub struct QuestionData<const __MEX_OPERATION: usize> {
         #[serde(rename = "__typename")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub typename: Option<String>,
@@ -1451,7 +1460,7 @@ pub mod shape_89 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct ReactionCodes<const OPERATION: usize> {
+    pub struct ReactionCodes<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub value: Option<String>,
     }
@@ -1462,7 +1471,7 @@ pub mod shape_90 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct ReportedContentData<const OPERATION: usize, __MexField0> {
+    pub struct ReportedContentData<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(rename = "__typename")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub typename: Option<String>,
@@ -1484,7 +1493,7 @@ pub mod shape_91 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Response<const OPERATION: usize, __MexField0> {
+    pub struct Response<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub whatsapp_catkit_typeahead_proxy: Option<__MexField0>,
     }
@@ -1495,7 +1504,7 @@ pub mod shape_92 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Response<const OPERATION: usize, __MexField0> {
+    pub struct Response<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub whatsapp_maps_typeahead: Option<__MexField0>,
     }
@@ -1506,7 +1515,7 @@ pub mod shape_93 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Response<const OPERATION: usize, __MexField0> {
+    pub struct Response<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub xwa2_fetch_wa_users: Option<Vec<__MexField0>>,
     }
@@ -1517,7 +1526,7 @@ pub mod shape_94 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Response<const OPERATION: usize, __MexField0> {
+    pub struct Response<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub xwa2_group_query_by_id: Option<__MexField0>,
     }
@@ -1528,7 +1537,7 @@ pub mod shape_95 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Response<const OPERATION: usize, __MexField0> {
+    pub struct Response<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub xwa2_newsletter: Option<__MexField0>,
     }
@@ -1539,7 +1548,7 @@ pub mod shape_96 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Response<const OPERATION: usize, __MexField0> {
+    pub struct Response<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub xwa2_newsletter_admin: Option<__MexField0>,
     }
@@ -1550,7 +1559,7 @@ pub mod shape_97 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Response<const OPERATION: usize, __MexField0> {
+    pub struct Response<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub xwa2_newsletter_update: Option<__MexField0>,
     }
@@ -1561,7 +1570,7 @@ pub mod shape_98 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Response<const OPERATION: usize, __MexField0> {
+    pub struct Response<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub xwa_event_get: Option<__MexField0>,
     }
@@ -1572,7 +1581,7 @@ pub mod shape_99 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Response<const OPERATION: usize, __MexField0> {
+    pub struct Response<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub xwa_org_get: Option<__MexField0>,
     }
@@ -1583,7 +1592,7 @@ pub mod shape_100 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Result<const OPERATION: usize, __MexField0, __MexField1, __MexField2> {
+    pub struct Result<const __MEX_OPERATION: usize, __MexField0, __MexField1, __MexField2> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1600,7 +1609,7 @@ pub mod shape_101 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Result<const OPERATION: usize, __MexField0, __MexField1> {
+    pub struct Result<const __MEX_OPERATION: usize, __MexField0, __MexField1> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1615,7 +1624,7 @@ pub mod shape_102 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct SalePrice<const OPERATION: usize> {
+    pub struct SalePrice<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub end_date: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1630,7 +1639,7 @@ pub mod shape_103 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Settings<const OPERATION: usize, __MexField0> {
+    pub struct Settings<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub reaction_codes: Option<__MexField0>,
     }
@@ -1641,7 +1650,7 @@ pub mod shape_104 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Settings2<const OPERATION: usize> {
+    pub struct Settings2<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub r#type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1654,7 +1663,7 @@ pub mod shape_105 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct State<const OPERATION: usize> {
+    pub struct State<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub r#type: Option<String>,
     }
@@ -1665,7 +1674,7 @@ pub mod shape_106 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct StatusInfo<const OPERATION: usize> {
+    pub struct StatusInfo<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub can_appeal: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1678,7 +1687,7 @@ pub mod shape_107 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct StatusInfo2<const OPERATION: usize> {
+    pub struct StatusInfo2<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub can_appeal: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1695,7 +1704,7 @@ pub mod shape_108 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct StatusMetadata<const OPERATION: usize> {
+    pub struct StatusMetadata<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub last_status_sent_time: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1708,7 +1717,7 @@ pub mod shape_109 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct SubGroups<const OPERATION: usize, __MexField0> {
+    pub struct SubGroups<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub edges: Option<Vec<__MexField0>>,
     }
@@ -1719,7 +1728,7 @@ pub mod shape_110 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Subject<const OPERATION: usize, __MexField0> {
+    pub struct Subject<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub creation_time: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1734,7 +1743,7 @@ pub mod shape_111 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct ThreadMetadata<const OPERATION: usize, __MexField0, __MexField1, __MexField2> {
+    pub struct ThreadMetadata<const __MEX_OPERATION: usize, __MexField0, __MexField1, __MexField2> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub creation_time: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1759,7 +1768,7 @@ pub mod shape_112 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct ThreadMetadata<const OPERATION: usize, __MexField0> {
+    pub struct ThreadMetadata<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub pinned_messages: Option<Vec<__MexField0>>,
     }
@@ -1770,7 +1779,7 @@ pub mod shape_113 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct ThumbnailMedia<const OPERATION: usize, __MexField0> {
+    pub struct ThumbnailMedia<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1787,7 +1796,7 @@ pub mod shape_114 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct TimeRange<const OPERATION: usize> {
+    pub struct TimeRange<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub end: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1800,7 +1809,7 @@ pub mod shape_115 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Title<const OPERATION: usize> {
+    pub struct Title<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub text: Option<String>,
     }
@@ -1811,7 +1820,7 @@ pub mod shape_116 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct TriggerContext<const OPERATION: usize, __MexField0> {
+    pub struct TriggerContext<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub wa_smb_trigger_context: Option<__MexField0>,
     }
@@ -1822,7 +1831,7 @@ pub mod shape_117 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Types<const OPERATION: usize, __MexField0> {
+    pub struct Types<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1835,7 +1844,7 @@ pub mod shape_118 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct UsernameInfo<const OPERATION: usize> {
+    pub struct UsernameInfo<const __MEX_OPERATION: usize> {
         #[serde(rename = "__typename")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub typename: Option<String>,
@@ -1849,7 +1858,7 @@ pub mod shape_119 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize> {}
+    pub struct Variables<const __MEX_OPERATION: usize> {}
 }
 
 pub mod shape_120 {
@@ -1857,7 +1866,7 @@ pub mod shape_120 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize> {
+    pub struct Variables<const __MEX_OPERATION: usize> {
         #[serde(rename = "channelID")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub channel_id: Option<String>,
@@ -1872,7 +1881,7 @@ pub mod shape_121 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize, __MexField0> {
+    pub struct Variables<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub data: Option<__MexField0>,
     }
@@ -1883,7 +1892,7 @@ pub mod shape_122 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize, __MexField0> {
+    pub struct Variables<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub fetch_status_metadata: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1896,7 +1905,7 @@ pub mod shape_123 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize> {
+    pub struct Variables<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub gid: Option<String>,
         #[serde(rename = "orgID")]
@@ -1910,7 +1919,7 @@ pub mod shape_124 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize> {
+    pub struct Variables<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub group_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1925,7 +1934,7 @@ pub mod shape_125 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize> {
+    pub struct Variables<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1942,7 +1951,7 @@ pub mod shape_126 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize> {
+    pub struct Variables<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub input: Option<String>,
     }
@@ -1953,7 +1962,7 @@ pub mod shape_127 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize, __MexField0> {
+    pub struct Variables<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub input: Option<__MexField0>,
     }
@@ -1964,7 +1973,7 @@ pub mod shape_128 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize, __MexField0> {
+    pub struct Variables<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub input: Option<__MexField0>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1977,7 +1986,7 @@ pub mod shape_129 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize> {
+    pub struct Variables<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub lid: Option<String>,
     }
@@ -1988,7 +1997,7 @@ pub mod shape_130 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize> {
+    pub struct Variables<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub message_type: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2003,7 +2012,7 @@ pub mod shape_131 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize> {
+    pub struct Variables<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub newsletter_id: Option<String>,
     }
@@ -2014,7 +2023,7 @@ pub mod shape_132 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize, __MexField0> {
+    pub struct Variables<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub newsletter_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2027,7 +2036,7 @@ pub mod shape_133 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize> {
+    pub struct Variables<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub newsletter_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2040,7 +2049,7 @@ pub mod shape_134 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize, __MexField0> {
+    pub struct Variables<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub nux_ids: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2053,7 +2062,7 @@ pub mod shape_135 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize> {
+    pub struct Variables<const __MEX_OPERATION: usize> {
         #[serde(rename = "orgID")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub org_id: Option<String>,
@@ -2065,7 +2074,7 @@ pub mod shape_136 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize> {
+    pub struct Variables<const __MEX_OPERATION: usize> {
         #[serde(rename = "phoneNumber")]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub phone_number: Option<String>,
@@ -2077,7 +2086,7 @@ pub mod shape_137 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize, __MexField0> {
+    pub struct Variables<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub query_params: Option<__MexField0>,
     }
@@ -2088,7 +2097,7 @@ pub mod shape_138 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize> {
+    pub struct Variables<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub request: Option<String>,
     }
@@ -2099,7 +2108,7 @@ pub mod shape_139 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Variables<const OPERATION: usize, __MexField0> {
+    pub struct Variables<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub request: Option<__MexField0>,
     }
@@ -2111,7 +2120,7 @@ pub mod shape_140 {
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
     pub struct VariantInfo<
-        const OPERATION: usize,
+        const __MEX_OPERATION: usize,
         __MexField0,
         __MexField1,
         __MexField2,
@@ -2133,7 +2142,7 @@ pub mod shape_141 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct VariantProperties<const OPERATION: usize> {
+    pub struct VariantProperties<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2146,7 +2155,7 @@ pub mod shape_142 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct Videos<const OPERATION: usize> {
+    pub struct Videos<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2161,7 +2170,7 @@ pub mod shape_143 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct ViewerMetadata<const OPERATION: usize, __MexField0> {
+    pub struct ViewerMetadata<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub role: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2176,7 +2185,7 @@ pub mod shape_144 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct WaBannerBackgroundColor<const OPERATION: usize> {
+    pub struct WaBannerBackgroundColor<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub dark_mode_background_color: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2193,7 +2202,7 @@ pub mod shape_145 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct WaDarkModeMediaDetails<const OPERATION: usize> {
+    pub struct WaDarkModeMediaDetails<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub jpeg_thumbnail: Option<String>,
     }
@@ -2204,7 +2213,7 @@ pub mod shape_146 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct WaLightModeMediaDetails<const OPERATION: usize> {
+    pub struct WaLightModeMediaDetails<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub jpeg_thumbnail: Option<String>,
     }
@@ -2215,7 +2224,7 @@ pub mod shape_147 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct WaQpContentAttributesDoNotUse<const OPERATION: usize> {
+    pub struct WaQpContentAttributesDoNotUse<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub name: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2228,7 +2237,7 @@ pub mod shape_148 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct WaSmbTriggerContext<const OPERATION: usize> {
+    pub struct WaSmbTriggerContext<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub app_version: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2245,7 +2254,7 @@ pub mod shape_149 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct WamoSub<const OPERATION: usize> {
+    pub struct WamoSub<const __MEX_OPERATION: usize> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub plan_id: Option<String>,
     }
@@ -2256,7 +2265,7 @@ pub mod shape_150 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct WhatsappCatkitTypeaheadProxy<const OPERATION: usize, __MexField0, __MexField1> {
+    pub struct WhatsappCatkitTypeaheadProxy<const __MEX_OPERATION: usize, __MexField0, __MexField1> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub categories: Option<Vec<__MexField0>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2269,7 +2278,7 @@ pub mod shape_151 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct WhatsappMapsTypeahead<const OPERATION: usize, __MexField0> {
+    pub struct WhatsappMapsTypeahead<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub items: Option<Vec<__MexField0>>,
     }
@@ -2281,7 +2290,7 @@ pub mod shape_152 {
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
     pub struct Xwa2GroupQueryById<
-        const OPERATION: usize,
+        const __MEX_OPERATION: usize,
         __MexField0,
         __MexField1,
         __MexField2,
@@ -2325,7 +2334,7 @@ pub mod shape_153 {
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
     pub struct Xwa2GroupQueryById<
-        const OPERATION: usize,
+        const __MEX_OPERATION: usize,
         __MexField0,
         __MexField1,
         __MexField2,
@@ -2365,7 +2374,7 @@ pub mod shape_154 {
 
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
-    pub struct XwaOrgGet<const OPERATION: usize, __MexField0> {
+    pub struct XwaOrgGet<const __MEX_OPERATION: usize, __MexField0> {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub error_reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
