@@ -743,6 +743,12 @@ impl PersistenceManager {
             .await;
         self.flush().await
     }
+
+    pub async fn read_chat_labels(
+        &self,
+    ) -> Result<wacore::types::labels::ChatLabelsView, StoreError> {
+        self.backend.read_chat_labels().await
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]

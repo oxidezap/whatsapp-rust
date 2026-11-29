@@ -14,6 +14,7 @@ use crate::appstate::patch_decode::{CollectionSyncError, PatchList, WAPatchName}
 use crate::appstate::processor::AppStateMutationMAC;
 use crate::appstate::{collect_key_id_refs_from_patch_list, expand_app_state_keys};
 use crate::store::traits::Backend;
+use crate::types::labels::{ChatLabel, ChatLabelMembership, LabelCommit, LabelMutationOp};
 use waproto::whatsapp as wa;
 
 // Re-export Mutation from appstate for convenience
@@ -187,6 +188,86 @@ pub fn pn_for_lid_chat_pair(m: &Mutation) -> Option<(wacore_binary::Jid, wacore_
             && jid.integrator == 0
     };
     (lid.is_lid() && pn.is_pn() && valid_user(&lid) && valid_user(&pn)).then_some((lid, pn))
+}
+
+/// Extract ordered chat label definitions and membership operations from
+/// validated `regular` app-state mutations.
+pub fn extract_label_ops(mutations: &[Mutation]) -> Vec<LabelMutationOp> {
+    use waproto::protobuf::Enumeration as _;
+
+    let mut ops = Vec::new();
+    for m in mutations {
+        if m.operation != wa::syncd_mutation::SyncdOperation::Set {
+            continue;
+        }
+        let action_timestamp_ms = m.action_value.as_ref().and_then(|v| v.timestamp);
+        match m.index.as_slice() {
+            [kind, label_id]
+                if kind == crate::appstate::schemas::LABEL_EDIT.name && !label_id.is_empty() =>
+            {
+                let Some(action) = m
+                    .action_value
+                    .as_ref()
+                    .and_then(|v| v.label_edit_action.as_option())
+                else {
+                    continue;
+                };
+                if action.deleted == Some(true) {
+                    ops.push(LabelMutationOp::DeleteLabel {
+                        label_id: label_id.clone(),
+                    });
+                } else {
+                    let mut label = ChatLabel::new(
+                        label_id.clone(),
+                        action.name.as_deref().unwrap_or_default().to_string(),
+                    );
+                    label.color = action.color;
+                    label.predefined_id = action.predefined_id;
+                    label.order_index = action.order_index;
+                    label.is_active = action.is_active;
+                    label.list_type = action.r#type.map(|t| t.to_i32());
+                    label.is_immutable = action.is_immutable;
+                    label.mute_end_time_ms = action.mute_end_time_ms;
+                    label.action_timestamp_ms = action_timestamp_ms;
+                    ops.push(LabelMutationOp::UpsertLabel(label));
+                }
+            }
+            [kind, label_id, chat_jid]
+                if kind == crate::appstate::schemas::LABEL_JID.name && !label_id.is_empty() =>
+            {
+                let Ok(chat_jid) = chat_jid.parse::<wacore_binary::Jid>() else {
+                    continue;
+                };
+                let Some(action) = m
+                    .action_value
+                    .as_ref()
+                    .and_then(|v| v.label_association_action.as_option())
+                else {
+                    continue;
+                };
+                if action.labeled.unwrap_or(false) {
+                    let mut membership = ChatLabelMembership::new(label_id.clone(), chat_jid);
+                    membership.action_timestamp_ms = action_timestamp_ms;
+                    ops.push(LabelMutationOp::UpsertMembership(membership));
+                } else {
+                    ops.push(LabelMutationOp::RemoveMembership {
+                        label_id: label_id.clone(),
+                        chat_jid,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    ops
+}
+
+fn regular_label_commit<'a>(
+    collection_name: &str,
+    replace: bool,
+    ops: &'a [LabelMutationOp],
+) -> Option<LabelCommit<'a>> {
+    (collection_name == WAPatchName::Regular.as_str()).then_some(LabelCommit { replace, ops })
 }
 
 /// Index MAC carried by a mutation's record, if present.
@@ -1435,17 +1516,16 @@ impl AppStateProcessor {
             return Ok(RecoveryOutcome::Retired);
         }
 
-        // Same order the snapshot path commits in, and for the same reason: the
-        // version goes last, so a store error part-way leaves a collection that
-        // will be recovered again rather than one whose version says it is
-        // current over MACs that are gone.
-        self.backend.clear_mutation_macs(name).await?;
-        if !macs.is_empty() {
-            self.backend.put_mutation_macs(name, version, &macs).await?;
-        }
+        // Commit MACs, labels, and version atomically so a store failure cannot leave
+        // the next sync thinking a baseline landed over stale MACs or stale labels.
+        let label_ops = if name == WAPatchName::Regular.as_str() {
+            extract_label_ops(&mutations)
+        } else {
+            Vec::new()
+        };
         self.persist_mutation_effects(&mutations).await?;
         self.backend
-            .set_version(
+            .commit_snapshot_with_labels(
                 name,
                 HashState {
                     version,
@@ -1457,6 +1537,8 @@ impl AppStateProcessor {
                     mac_mismatch_fatal: false,
                     ..Default::default()
                 },
+                &macs,
+                regular_label_commit(name, true, &label_ops),
             )
             .await?;
 
@@ -1854,7 +1936,11 @@ impl AppStateProcessor {
             progress.state.bootstrapped |= !pl.has_more_patches;
             if let Err(error) = self
                 .backend
-                .set_version(collection_name, progress.state.clone())
+                .set_version_with_labels(
+                    collection_name,
+                    progress.state.clone(),
+                    regular_label_commit(collection_name, false, &[]),
+                )
                 .await
             {
                 return Err(committed_mutations_error(
@@ -1896,9 +1982,14 @@ impl AppStateProcessor {
             //
             // A collection already marked is skipped: every sync of a quiet one
             // ends here, and has nothing to record.
+            let empty_genesis = progress.state.version == 0 && progress.state.hash == [0u8; 128];
             progress.state.bootstrapped = true;
             self.backend
-                .set_version(collection_name, progress.state.clone())
+                .set_version_with_labels(
+                    collection_name,
+                    progress.state.clone(),
+                    regular_label_commit(collection_name, empty_genesis, &[]),
+                )
                 .await?;
         }
 
@@ -2035,28 +2126,23 @@ impl AppStateProcessor {
         pl.snapshot = Some(snapshot);
         progress.state = snapshot_state;
 
-        // A snapshot is a fresh baseline, so wipe the collection's prior mutation
-        // MACs first, even when the snapshot has none. Leftover
-        // index->value entries would corrupt the next patch's ltHash.
-        //
-        // Commit the version LAST. If clear/put fails on a transient store error,
-        // an already-advanced version would make the retry treat this same snapshot
-        // as stale (snapshot_is_stale) and skip it, stranding the old MACs forever.
-        self.backend.clear_mutation_macs(collection_name).await?;
-        if !snapshot_result.mutation_macs.is_empty() {
-            self.backend
-                .put_mutation_macs(
-                    collection_name,
-                    progress.state.version,
-                    &snapshot_result.mutation_macs,
-                )
-                .await?;
-        }
+        // A snapshot is a fresh baseline, so replace MACs, materialized labels, and
+        // collection version together (or fallback in order with version last).
+        let label_ops = if collection_name == WAPatchName::Regular.as_str() {
+            extract_label_ops(&snapshot_result.mutations)
+        } else {
+            Vec::new()
+        };
         progress.state.bootstrapped |= !pl.has_more_patches;
         self.persist_mutation_effects(&snapshot_result.mutations)
             .await?;
         self.backend
-            .set_version(collection_name, progress.state.clone())
+            .commit_snapshot_with_labels(
+                collection_name,
+                progress.state.clone(),
+                &snapshot_result.mutation_macs,
+                regular_label_commit(collection_name, true, &label_ops),
+            )
             .await?;
         // Snapshot owns the whole collection: move its Vec into the empty
         // accumulator rather than extend, which would allocate + copy a second
@@ -2116,14 +2202,20 @@ impl AppStateProcessor {
         if final_page {
             prepared.mark_bootstrapped();
         }
+        let label_ops = if collection_name == WAPatchName::Regular.as_str() {
+            extract_label_ops(&prepared.result().mutations)
+        } else {
+            Vec::new()
+        };
         self.persist_mutation_effects(&prepared.result().mutations)
             .await?;
         self.backend
-            .commit_patch(
+            .commit_patch_with_labels(
                 collection_name,
                 prepared.result().state.clone(),
                 &prepared.result().removed_index_macs,
                 &prepared.result().added_macs,
+                regular_label_commit(collection_name, false, &label_ops),
             )
             .await?;
         Ok(preparation::publish_patch(

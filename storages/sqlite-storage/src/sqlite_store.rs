@@ -18,6 +18,9 @@ use wacore::libsignal::protocol::{KeyPair, PrivateKey, PublicKey};
 use wacore::store::Device as CoreDevice;
 use wacore::store::error::{Result, StoreError};
 use wacore::store::traits::*;
+use wacore::types::labels::{
+    ChatLabel, ChatLabelsView, LabelCommit, LabelMutationOp, build_chat_labels_view,
+};
 use wacore_binary::Jid;
 
 #[derive(diesel::deserialize::FromSqlRow)]
@@ -373,9 +376,12 @@ impl FreshDeviceRow {
 /// cascade is the only channel available to it.
 const ACCOUNT_SCOPED_TABLES: &[&str] = &[
     "app_state_keys",
+    "app_state_label_state",
     "app_state_mutation_macs",
     "app_state_versions",
     "base_keys",
+    "chat_label_memberships",
+    "chat_labels",
     "device_registry",
     "group_metadata",
     "identities",
@@ -572,6 +578,178 @@ fn delete_app_state_mutation_macs(
         )
         .execute(conn)?;
     }
+    Ok(())
+}
+
+fn clear_sqlite_chat_labels(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+) -> std::result::Result<(), DieselError> {
+    diesel::delete(
+        chat_label_memberships::table.filter(chat_label_memberships::device_id.eq(device_id)),
+    )
+    .execute(conn)?;
+    diesel::delete(chat_labels::table.filter(chat_labels::device_id.eq(device_id)))
+        .execute(conn)?;
+    Ok(())
+}
+
+fn delete_sqlite_label_projection(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+) -> std::result::Result<(), DieselError> {
+    clear_sqlite_chat_labels(conn, device_id)?;
+    diesel::delete(
+        app_state_label_state::table.filter(app_state_label_state::device_id.eq(device_id)),
+    )
+    .execute(conn)?;
+    Ok(())
+}
+
+fn apply_sqlite_label_commit(
+    conn: &mut SqliteConnection,
+    name: &str,
+    state: &HashState,
+    commit: Option<(bool, &[LabelMutationOp])>,
+    device_id: i32,
+) -> std::result::Result<(), DieselError> {
+    let Some((replace, ops)) = commit else {
+        return Ok(());
+    };
+    if name != wacore::appstate::schemas::WAPatchName::Regular.as_str() {
+        return Ok(());
+    }
+    if replace {
+        clear_sqlite_chat_labels(conn, device_id)?;
+    } else {
+        let has_label_state = app_state_label_state::table
+            .select(app_state_label_state::version)
+            .filter(app_state_label_state::device_id.eq(device_id))
+            .first::<i64>(conn)
+            .optional()?
+            .is_some();
+        if !has_label_state {
+            let prev_version_data: Option<Vec<u8>> = app_state_versions::table
+                .select(app_state_versions::state_data)
+                .filter(app_state_versions::name.eq(name))
+                .filter(app_state_versions::device_id.eq(device_id))
+                .first(conn)
+                .optional()?;
+            let prev_has_baseline = prev_version_data
+                .as_deref()
+                .and_then(|bytes| crate::wire::decode_hash_state(bytes).ok())
+                .is_some_and(|prev| prev.version > 0 || prev.hash != [0u8; 128]);
+            if prev_has_baseline {
+                return Ok(());
+            }
+        }
+    }
+    for op in ops {
+        match op {
+            LabelMutationOp::UpsertLabel(label) => {
+                let order_index = if label.order_index.is_some() || replace {
+                    label.order_index
+                } else {
+                    chat_labels::table
+                        .select(chat_labels::order_index)
+                        .filter(chat_labels::device_id.eq(device_id))
+                        .filter(chat_labels::label_id.eq(&label.id))
+                        .first::<Option<i32>>(conn)
+                        .optional()?
+                        .flatten()
+                };
+                diesel::insert_into(chat_labels::table)
+                    .values((
+                        chat_labels::device_id.eq(device_id),
+                        chat_labels::label_id.eq(&label.id),
+                        chat_labels::name.eq(&label.name),
+                        chat_labels::color.eq(label.color),
+                        chat_labels::predefined_id.eq(label.predefined_id),
+                        chat_labels::order_index.eq(order_index),
+                        chat_labels::is_active.eq(label.is_active),
+                        chat_labels::list_type.eq(label.list_type),
+                        chat_labels::is_immutable.eq(label.is_immutable),
+                        chat_labels::mute_end_time_ms.eq(label.mute_end_time_ms),
+                        chat_labels::action_timestamp_ms.eq(label.action_timestamp_ms),
+                    ))
+                    .on_conflict((chat_labels::device_id, chat_labels::label_id))
+                    .do_update()
+                    .set((
+                        chat_labels::name.eq(excluded(chat_labels::name)),
+                        chat_labels::color.eq(excluded(chat_labels::color)),
+                        chat_labels::predefined_id.eq(excluded(chat_labels::predefined_id)),
+                        chat_labels::order_index.eq(excluded(chat_labels::order_index)),
+                        chat_labels::is_active.eq(excluded(chat_labels::is_active)),
+                        chat_labels::list_type.eq(excluded(chat_labels::list_type)),
+                        chat_labels::is_immutable.eq(excluded(chat_labels::is_immutable)),
+                        chat_labels::mute_end_time_ms.eq(excluded(chat_labels::mute_end_time_ms)),
+                        chat_labels::action_timestamp_ms
+                            .eq(excluded(chat_labels::action_timestamp_ms)),
+                    ))
+                    .execute(conn)?;
+            }
+            LabelMutationOp::DeleteLabel { label_id } => {
+                diesel::delete(
+                    chat_label_memberships::table
+                        .filter(chat_label_memberships::device_id.eq(device_id))
+                        .filter(chat_label_memberships::label_id.eq(label_id)),
+                )
+                .execute(conn)?;
+                diesel::delete(
+                    chat_labels::table
+                        .filter(chat_labels::device_id.eq(device_id))
+                        .filter(chat_labels::label_id.eq(label_id)),
+                )
+                .execute(conn)?;
+            }
+            LabelMutationOp::UpsertMembership(membership) => {
+                let chat_jid = membership.chat_jid.to_string();
+                diesel::insert_into(chat_label_memberships::table)
+                    .values((
+                        chat_label_memberships::device_id.eq(device_id),
+                        chat_label_memberships::label_id.eq(&membership.label_id),
+                        chat_label_memberships::chat_jid.eq(&chat_jid),
+                        chat_label_memberships::action_timestamp_ms
+                            .eq(membership.action_timestamp_ms),
+                    ))
+                    .on_conflict((
+                        chat_label_memberships::device_id,
+                        chat_label_memberships::label_id,
+                        chat_label_memberships::chat_jid,
+                    ))
+                    .do_update()
+                    .set(
+                        chat_label_memberships::action_timestamp_ms
+                            .eq(excluded(chat_label_memberships::action_timestamp_ms)),
+                    )
+                    .execute(conn)?;
+            }
+            LabelMutationOp::RemoveMembership { label_id, chat_jid } => {
+                let chat_jid = chat_jid.to_string();
+                diesel::delete(
+                    chat_label_memberships::table
+                        .filter(chat_label_memberships::device_id.eq(device_id))
+                        .filter(chat_label_memberships::label_id.eq(label_id))
+                        .filter(chat_label_memberships::chat_jid.eq(&chat_jid)),
+                )
+                .execute(conn)?;
+            }
+        }
+    }
+    let version_i64 = state.version as i64;
+    diesel::insert_into(app_state_label_state::table)
+        .values((
+            app_state_label_state::device_id.eq(device_id),
+            app_state_label_state::version.eq(version_i64),
+            app_state_label_state::complete.eq(state.bootstrapped),
+        ))
+        .on_conflict(app_state_label_state::device_id)
+        .do_update()
+        .set((
+            app_state_label_state::version.eq(version_i64),
+            app_state_label_state::complete.eq(state.bootstrapped),
+        ))
+        .execute(conn)?;
     Ok(())
 }
 
@@ -2693,13 +2871,52 @@ impl SqliteStore {
         self.with_retry("delete_app_state_version", || {
             let name = name.clone();
             Box::new(move |conn: &mut SqliteConnection| {
-                diesel::delete(
-                    app_state_versions::table
-                        .filter(app_state_versions::name.eq(&name))
-                        .filter(app_state_versions::device_id.eq(device_id)),
-                )
-                .execute(conn)?;
-                Ok(())
+                conn.transaction(|conn| {
+                    diesel::delete(
+                        app_state_versions::table
+                            .filter(app_state_versions::name.eq(&name))
+                            .filter(app_state_versions::device_id.eq(device_id)),
+                    )
+                    .execute(conn)?;
+                    if name == wacore::appstate::schemas::WAPatchName::Regular.as_str() {
+                        delete_sqlite_label_projection(conn, device_id)?;
+                    }
+                    Ok(())
+                })
+            })
+        })
+        .await
+    }
+
+    async fn set_app_state_version_with_labels_for_device(
+        &self,
+        name: &str,
+        state: &HashState,
+        label_commit: Option<LabelCommit<'_>>,
+        device_id: i32,
+    ) -> Result<()> {
+        let name = name.to_string();
+        let data = Arc::new(crate::wire::encode_hash_state(state));
+        let label_commit = label_commit.map(|c| (c.replace, Arc::<[LabelMutationOp]>::from(c.ops)));
+        let state = state.clone();
+        self.with_retry("set_app_state_version_with_labels", || {
+            let name = name.clone();
+            let data = Arc::clone(&data);
+            let label_commit = label_commit.clone();
+            let state = state.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                conn.transaction(|conn| {
+                    apply_sqlite_label_commit(
+                        conn,
+                        &name,
+                        &state,
+                        label_commit
+                            .as_ref()
+                            .map(|(replace, ops)| (*replace, ops.as_ref())),
+                        device_id,
+                    )?;
+                    upsert_app_state_version(conn, &name, &data, device_id)
+                })
             })
         })
         .await
@@ -2785,12 +3002,13 @@ impl SqliteStore {
     /// the 270 us a patch took to persist. Committing them together is also
     /// strictly stronger than either order the sync loop used: the version
     /// can no longer land without the MACs it pairs with.
-    async fn commit_app_state_patch_for_device(
+    async fn commit_app_state_patch_with_labels_for_device(
         &self,
         name: &str,
         state: &HashState,
         removed_index_macs: &[Vec<u8>],
         added: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
         device_id: i32,
     ) -> Result<()> {
         let name = name.to_string();
@@ -2798,18 +3016,181 @@ impl SqliteStore {
         let data = Arc::new(crate::wire::encode_hash_state(state));
         let removed: Arc<[Vec<u8>]> = Arc::from(removed_index_macs);
         let added: Arc<[AppStateMutationMAC]> = Arc::from(added);
+        let label_commit = label_commit.map(|c| (c.replace, Arc::<[LabelMutationOp]>::from(c.ops)));
+        let state = state.clone();
         self.with_retry("commit_app_state_patch", || {
             let name = name.clone();
             let data = Arc::clone(&data);
             let removed = Arc::clone(&removed);
             let added = Arc::clone(&added);
+            let label_commit = label_commit.clone();
+            let state = state.clone();
             Box::new(move |conn: &mut SqliteConnection| {
                 conn.transaction(|conn| {
+                    apply_sqlite_label_commit(
+                        conn,
+                        &name,
+                        &state,
+                        label_commit
+                            .as_ref()
+                            .map(|(replace, ops)| (*replace, ops.as_ref())),
+                        device_id,
+                    )?;
                     upsert_app_state_version(conn, &name, &data, device_id)?;
                     delete_app_state_mutation_macs(conn, &name, &removed, device_id)?;
                     insert_app_state_mutation_macs(conn, &name, version, &added, device_id)
                 })
             })
+        })
+        .await
+    }
+
+    async fn commit_app_state_snapshot_with_labels_for_device(
+        &self,
+        name: &str,
+        state: &HashState,
+        mutation_macs: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+        device_id: i32,
+    ) -> Result<()> {
+        let name = name.to_string();
+        let version = state.version;
+        let data = Arc::new(crate::wire::encode_hash_state(state));
+        let macs: Arc<[AppStateMutationMAC]> = Arc::from(mutation_macs);
+        let label_commit = label_commit.map(|c| (c.replace, Arc::<[LabelMutationOp]>::from(c.ops)));
+        let state = state.clone();
+        self.with_retry("commit_app_state_snapshot", || {
+            let name = name.clone();
+            let data = Arc::clone(&data);
+            let macs = Arc::clone(&macs);
+            let label_commit = label_commit.clone();
+            let state = state.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                conn.transaction(|conn| {
+                    diesel::delete(
+                        app_state_mutation_macs::table
+                            .filter(app_state_mutation_macs::name.eq(&name))
+                            .filter(app_state_mutation_macs::device_id.eq(device_id)),
+                    )
+                    .execute(conn)?;
+                    insert_app_state_mutation_macs(conn, &name, version, &macs, device_id)?;
+                    apply_sqlite_label_commit(
+                        conn,
+                        &name,
+                        &state,
+                        label_commit
+                            .as_ref()
+                            .map(|(replace, ops)| (*replace, ops.as_ref())),
+                        device_id,
+                    )?;
+                    upsert_app_state_version(conn, &name, &data, device_id)
+                })
+            })
+        })
+        .await
+    }
+
+    pub async fn read_chat_labels_for_device(&self, device_id: i32) -> Result<ChatLabelsView> {
+        self.read_query(move |conn| {
+            conn.transaction::<_, DieselError, _>(|conn| {
+                let version_data: Option<Vec<u8>> = app_state_versions::table
+                    .select(app_state_versions::state_data)
+                    .filter(
+                        app_state_versions::name
+                            .eq(wacore::appstate::schemas::WAPatchName::Regular.as_str()),
+                    )
+                    .filter(app_state_versions::device_id.eq(device_id))
+                    .first(conn)
+                    .optional()?;
+                let hash_state = version_data
+                    .as_deref()
+                    .and_then(|bytes| crate::wire::decode_hash_state(bytes).ok());
+
+                let label_state: Option<(i64, bool)> = app_state_label_state::table
+                    .select((
+                        app_state_label_state::version,
+                        app_state_label_state::complete,
+                    ))
+                    .filter(app_state_label_state::device_id.eq(device_id))
+                    .first(conn)
+                    .optional()?;
+                let label_state = label_state.map(|(v, complete)| (v.max(0) as u64, complete));
+
+                #[allow(clippy::type_complexity)]
+                let raw_label_rows: Vec<(
+                    String,
+                    String,
+                    Option<i32>,
+                    Option<i32>,
+                    Option<i32>,
+                    Option<bool>,
+                    Option<i32>,
+                    Option<bool>,
+                    Option<i64>,
+                    Option<i64>,
+                )> = chat_labels::table
+                    .select((
+                        chat_labels::label_id,
+                        chat_labels::name,
+                        chat_labels::color,
+                        chat_labels::predefined_id,
+                        chat_labels::order_index,
+                        chat_labels::is_active,
+                        chat_labels::list_type,
+                        chat_labels::is_immutable,
+                        chat_labels::mute_end_time_ms,
+                        chat_labels::action_timestamp_ms,
+                    ))
+                    .filter(chat_labels::device_id.eq(device_id))
+                    .load(conn)?;
+
+                let raw_labels: Vec<ChatLabel> = raw_label_rows
+                    .into_iter()
+                    .map(
+                        |(
+                            id,
+                            name,
+                            color,
+                            predefined_id,
+                            order_index,
+                            is_active,
+                            list_type,
+                            is_immutable,
+                            mute_end_time_ms,
+                            action_timestamp_ms,
+                        )| {
+                            let mut label = ChatLabel::new(id, name);
+                            label.color = color;
+                            label.predefined_id = predefined_id;
+                            label.order_index = order_index;
+                            label.is_active = is_active;
+                            label.list_type = list_type;
+                            label.is_immutable = is_immutable;
+                            label.mute_end_time_ms = mute_end_time_ms;
+                            label.action_timestamp_ms = action_timestamp_ms;
+                            label
+                        },
+                    )
+                    .collect();
+
+                let raw_memberships: Vec<(String, String, Option<i64>)> =
+                    chat_label_memberships::table
+                        .select((
+                            chat_label_memberships::label_id,
+                            chat_label_memberships::chat_jid,
+                            chat_label_memberships::action_timestamp_ms,
+                        ))
+                        .filter(chat_label_memberships::device_id.eq(device_id))
+                        .load(conn)?;
+
+                Ok(build_chat_labels_view(
+                    hash_state.as_ref(),
+                    label_state,
+                    raw_labels,
+                    raw_memberships,
+                ))
+            })
+            .map_err(|e| StoreError::Database(Box::new(e)))
         })
         .await
     }
@@ -3616,11 +3997,12 @@ impl AppSyncStore for SqliteStore {
         removed_index_macs: &[Vec<u8>],
         added: &[AppStateMutationMAC],
     ) -> Result<()> {
-        self.commit_app_state_patch_for_device(
+        self.commit_app_state_patch_with_labels_for_device(
             name,
             &state,
             removed_index_macs,
             added,
+            None,
             self.device_id,
         )
         .await
@@ -3647,6 +4029,61 @@ impl AppSyncStore for SqliteStore {
     async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>> {
         self.get_latest_app_state_sync_key_id_for_device(self.device_id)
             .await
+    }
+
+    async fn commit_patch_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        removed_index_macs: &[Vec<u8>],
+        added: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
+        self.commit_app_state_patch_with_labels_for_device(
+            name,
+            &state,
+            removed_index_macs,
+            added,
+            label_commit,
+            self.device_id,
+        )
+        .await
+    }
+
+    async fn commit_snapshot_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        mutation_macs: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
+        self.commit_app_state_snapshot_with_labels_for_device(
+            name,
+            &state,
+            mutation_macs,
+            label_commit,
+            self.device_id,
+        )
+        .await
+    }
+
+    async fn set_version_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
+        self.set_app_state_version_with_labels_for_device(
+            name,
+            &state,
+            label_commit,
+            self.device_id,
+        )
+        .await
+    }
+
+    async fn read_chat_labels(&self) -> Result<ChatLabelsView> {
+        self.read_chat_labels_for_device(self.device_id).await
     }
 }
 
@@ -8823,6 +9260,17 @@ mod tests {
 
         let mut conn = SqliteConnection::establish(":memory:").unwrap();
         conn.run_pending_migrations(MIGRATIONS).unwrap();
+        // Revert migrations newer than the mobile-session-binding migration so
+        // `revert_last_migration` targets `20261105000000` regardless of later
+        // schema additions.
+        while conn
+            .applied_migrations()
+            .unwrap()
+            .iter()
+            .any(|v| v.to_string().as_str() > "20261105000000")
+        {
+            conn.revert_last_migration(MIGRATIONS).unwrap();
+        }
         for id in [141, 142] {
             let mut source = CoreDevice::new();
             if with_mobile && id == 142 {

@@ -1,0 +1,340 @@
+#![cfg(not(target_family = "wasm"))]
+#[path = "support/storage_fixture.rs"]
+mod fixture;
+
+use diesel::connection::SimpleConnection;
+use wacore::appstate::{hash::HashState, processor::AppStateMutationMAC};
+use wacore::store::{error::StoreError, traits::AppSyncStore};
+use wacore::types::labels::{
+    ChatLabel, ChatLabelMembership, ChatLabelsSyncState, LabelCommit, LabelMutationOp,
+};
+use wacore_binary::Jid;
+use whatsapp_rust_sqlite_storage::SqliteDatabase;
+
+fn custom_label(id: &str, name: &str, order_index: Option<i32>) -> ChatLabel {
+    let mut label = ChatLabel::new(id, name);
+    label.list_type = Some(5);
+    label.order_index = order_index;
+    label
+}
+
+fn membership(label_id: &str, chat: &str) -> ChatLabelMembership {
+    ChatLabelMembership::new(label_id, chat.parse::<Jid>().unwrap())
+}
+
+#[tokio::test]
+async fn sqlite_label_commit_failure_rolls_back_and_survives_reopen_without_restoring_removal() {
+    let fixture = fixture::Fixture::new();
+    let chat_a = "12025550111@s.whatsapp.net";
+    let chat_b = "12025550112@s.whatsapp.net";
+
+    {
+        let db = SqliteDatabase::open(&fixture.url(), Default::default())
+            .await
+            .unwrap();
+        let store = db.provision_device(1).await.unwrap();
+
+        // v1 snapshot: custom label "5", predefined label "1", meta_ai_list,
+        // and out-of-order membership before label definition.
+        let mut predefined = ChatLabel::new("1", "Unread");
+        predefined.list_type = Some(1);
+        predefined.predefined_id = Some(1);
+        let meta_ai = ChatLabel::new("__meta_ai_list__", "Meta AI");
+        let snap_ops = vec![
+            LabelMutationOp::UpsertMembership(membership("5", chat_a)),
+            LabelMutationOp::UpsertLabel(custom_label("5", "Work", Some(1))),
+            LabelMutationOp::UpsertLabel(predefined),
+            LabelMutationOp::UpsertLabel(meta_ai),
+        ];
+        store
+            .commit_snapshot_with_labels(
+                "regular",
+                HashState {
+                    version: 1,
+                    hash: [1; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                &[AppStateMutationMAC {
+                    index_mac: vec![1; 32],
+                    value_mac: vec![11; 32],
+                }],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &snap_ops,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // v2 patch: remove chat_a membership, add chat_b membership, and rename "5" without order_index.
+        let v2_ops = vec![
+            LabelMutationOp::RemoveMembership {
+                label_id: "5".into(),
+                chat_jid: chat_a.parse().unwrap(),
+            },
+            LabelMutationOp::UpsertMembership(membership("5", chat_b)),
+            LabelMutationOp::UpsertLabel(custom_label("5", "Work Updated", None)),
+        ];
+        store
+            .commit_patch_with_labels(
+                "regular",
+                HashState {
+                    version: 2,
+                    hash: [2; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                &[],
+                &[AppStateMutationMAC {
+                    index_mac: vec![2; 32],
+                    value_mac: vec![22; 32],
+                }],
+                Some(LabelCommit {
+                    replace: false,
+                    ops: &v2_ops,
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Inject a failure mid-commit on v3 (after labels/memberships write, before app_state_versions).
+        db.shared()
+            .run(|conn| {
+                conn.batch_execute(
+                    "CREATE TRIGGER fail_v3 BEFORE INSERT ON app_state_versions BEGIN \
+                     SELECT RAISE(ABORT, 'synthetic commit failure'); END;",
+                )
+                .map_err(|e| StoreError::Database(Box::new(e)))
+            })
+            .await
+            .unwrap();
+
+        let v3_ops = vec![
+            LabelMutationOp::UpsertLabel(custom_label("6", "Temp", Some(2))),
+            LabelMutationOp::UpsertMembership(membership("5", chat_a)),
+        ];
+        let err = store
+            .commit_patch_with_labels(
+                "regular",
+                HashState {
+                    version: 3,
+                    hash: [3; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                &[],
+                &[],
+                Some(LabelCommit {
+                    replace: false,
+                    ops: &v3_ops,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Database") || format!("{err:?}").contains("synthetic"));
+    }
+
+    // Reopen database cleanly: v2 must remain intact, removed chat_a stays absent,
+    // rolled-back v3 label "6" does not exist, and prior order_index = 1 was preserved.
+    let db = SqliteDatabase::open(&fixture.url(), Default::default())
+        .await
+        .unwrap();
+    let store = db.store(1);
+    let view = store.read_chat_labels().await.unwrap();
+    assert_eq!(view.sync_state, ChatLabelsSyncState::Synced { version: 2 });
+    assert_eq!(view.labels.len(), 1);
+    assert_eq!(view.labels[0].id, "5");
+    assert_eq!(view.labels[0].name, "Work Updated");
+    assert_eq!(view.labels[0].order_index, Some(1));
+    assert!(view.label("6").is_none());
+    let chats: Vec<String> = view.chats_for_label("5").map(ToString::to_string).collect();
+    assert_eq!(chats, vec![chat_b.to_string()]);
+    assert!(view.labels_for_chat(&chat_a.parse().unwrap()).is_empty());
+}
+
+#[tokio::test]
+async fn sqlite_upgraded_already_paired_device_stays_uninitialized_until_snapshot_rebuild() {
+    let fixture = fixture::Fixture::new();
+    let db = SqliteDatabase::open(&fixture.url(), Default::default())
+        .await
+        .unwrap();
+    let store = db.provision_device(1).await.unwrap();
+
+    // Simulate a pre-existing paired database upgraded from an older version:
+    // `app_state_versions("regular")` is bootstrapped at v41, with no `app_state_label_state`.
+    store
+        .set_version(
+            "regular",
+            HashState {
+                version: 41,
+                hash: [9; 128],
+                bootstrapped: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let view = store.read_chat_labels().await.unwrap();
+    assert_eq!(view.sync_state, ChatLabelsSyncState::Uninitialized);
+    assert!(!view.is_synced());
+    assert!(!view.is_complete_empty());
+
+    // Applying a delta patch v42 advances collection version, yet labels must remain
+    // Uninitialized so the caller knows a full snapshot baseline is still missing.
+    let delta_ops = vec![LabelMutationOp::UpsertLabel(custom_label(
+        "7",
+        "Delta",
+        Some(0),
+    ))];
+    store
+        .commit_patch_with_labels(
+            "regular",
+            HashState {
+                version: 42,
+                hash: [10; 128],
+                bootstrapped: true,
+                ..Default::default()
+            },
+            &[],
+            &[],
+            Some(LabelCommit {
+                replace: false,
+                ops: &delta_ops,
+            }),
+        )
+        .await
+        .unwrap();
+    let after_delta = store.read_chat_labels().await.unwrap();
+    assert_eq!(after_delta.sync_state, ChatLabelsSyncState::Uninitialized);
+
+    // An empty snapshot confirms Synced empty collection.
+    store
+        .commit_snapshot_with_labels(
+            "regular",
+            HashState {
+                version: 45,
+                hash: [11; 128],
+                bootstrapped: true,
+                ..Default::default()
+            },
+            &[],
+            Some(LabelCommit {
+                replace: true,
+                ops: &[],
+            }),
+        )
+        .await
+        .unwrap();
+    let after_rebuild = store.read_chat_labels().await.unwrap();
+    assert_eq!(
+        after_rebuild.sync_state,
+        ChatLabelsSyncState::Synced { version: 45 }
+    );
+    assert!(after_rebuild.is_complete_empty());
+}
+
+#[tokio::test]
+async fn sqlite_partial_snapshot_transitions_to_synced_and_delete_label_cascades() {
+    let fixture = fixture::Fixture::new();
+    let db = SqliteDatabase::open(&fixture.url(), Default::default())
+        .await
+        .unwrap();
+    let dev1 = db.provision_device(1).await.unwrap();
+    let dev2 = db.create_device().await.unwrap();
+    let chat_a: Jid = "12025550111@s.whatsapp.net".parse().unwrap();
+
+    // Multi-page snapshot page 1 (bootstrapped = false -> Partial { version: 10 }).
+    let snap_ops = vec![
+        LabelMutationOp::UpsertLabel(custom_label("5", "VIP", Some(0))),
+        LabelMutationOp::UpsertLabel(custom_label("9", "Old", Some(1))),
+        LabelMutationOp::UpsertMembership(ChatLabelMembership::new("5", chat_a.clone())),
+        LabelMutationOp::UpsertMembership(ChatLabelMembership::new("9", chat_a.clone())),
+    ];
+    dev1.commit_snapshot_with_labels(
+        "regular",
+        HashState {
+            version: 10,
+            hash: [4; 128],
+            bootstrapped: false,
+            ..Default::default()
+        },
+        &[],
+        Some(LabelCommit {
+            replace: true,
+            ops: &snap_ops,
+        }),
+    )
+    .await
+    .unwrap();
+    let partial = dev1.read_chat_labels().await.unwrap();
+    assert_eq!(
+        partial.sync_state,
+        ChatLabelsSyncState::Partial { version: 10 }
+    );
+    assert!(!partial.is_synced());
+    assert!(!partial.is_complete_empty());
+    assert_eq!(
+        dev2.read_chat_labels().await.unwrap().sync_state,
+        ChatLabelsSyncState::Uninitialized
+    );
+
+    // Terminal page v11 deletes label "9", finishing bootstrap -> Synced { version: 11 }.
+    let final_ops = vec![LabelMutationOp::DeleteLabel {
+        label_id: "9".into(),
+    }];
+    dev1.commit_patch_with_labels(
+        "regular",
+        HashState {
+            version: 11,
+            hash: [5; 128],
+            bootstrapped: true,
+            ..Default::default()
+        },
+        &[],
+        &[],
+        Some(LabelCommit {
+            replace: false,
+            ops: &final_ops,
+        }),
+    )
+    .await
+    .unwrap();
+    let synced = dev1.read_chat_labels().await.unwrap();
+    assert_eq!(
+        synced.sync_state,
+        ChatLabelsSyncState::Synced { version: 11 }
+    );
+    assert_eq!(synced.labels.len(), 1);
+    assert_eq!(synced.labels[0].id, "5");
+    assert_eq!(synced.labels_for_chat(&chat_a).len(), 1);
+
+    // Device 2 gets its own baseline, unaffected when dev1 resets `regular`.
+    dev2.set_version_with_labels(
+        "regular",
+        HashState {
+            version: 1,
+            hash: [7; 128],
+            bootstrapped: true,
+            ..Default::default()
+        },
+        Some(LabelCommit {
+            replace: true,
+            ops: &[LabelMutationOp::UpsertLabel(custom_label(
+                "2", "Dev2", None,
+            ))],
+        }),
+    )
+    .await
+    .unwrap();
+    dev1.delete_version("regular").await.unwrap();
+    assert_eq!(
+        dev1.read_chat_labels().await.unwrap().sync_state,
+        ChatLabelsSyncState::Uninitialized
+    );
+    assert_eq!(
+        dev2.read_chat_labels().await.unwrap().sync_state,
+        ChatLabelsSyncState::Synced { version: 1 }
+    );
+}

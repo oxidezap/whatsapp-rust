@@ -772,6 +772,28 @@ fn discard_authoritative_snapshot(
     }
 }
 
+fn mark_unserved_nonzero_snapshot(
+    list: &mut wacore::appstate::patch_decode::PatchList,
+    server_version: Option<u64>,
+) {
+    if list.error.is_none()
+        && list.snapshot.is_none()
+        && list.snapshot_ref.is_none()
+        && list.patches.is_empty()
+        && !list.has_more_patches
+        && server_version.is_some_and(|v| v > 0)
+    {
+        list.error = Some(wacore::appstate::patch_decode::CollectionSyncError::Retry {
+            code: 0,
+            text: format!(
+                "snapshot requested for {:?} at server v{} but none was served",
+                list.name,
+                server_version.unwrap_or(0)
+            ),
+        });
+    }
+}
+
 impl Client {
     // Request policy is independent of platform. Pinned Zapo bceb268c846763a2cd0b494da830a54aacdc3818
     // WaAppStateSyncClient.ts:598-665/744 uses authoritative local state, namespace 3
@@ -2122,6 +2144,7 @@ impl Client {
 
             // Build multi-collection IQ, tracking which collections need a snapshot
             let mut collection_nodes = Vec::with_capacity(pending.len());
+            let mut requested_snapshots: HashSet<WAPatchName> = HashSet::new();
             for &name in &pending {
                 if rebuild
                     && let StandDown::Declined(lost) =
@@ -2146,6 +2169,7 @@ impl Client {
                 let state = stored.unwrap_or_default();
                 if want_snapshot {
                     replaying_snapshot.insert(name);
+                    requested_snapshots.insert(name);
                 }
                 // `version` goes on every node, snapshot request included. WA
                 // Web's `_buildCollectionNodes` emits `version: INT(v ?? 0)`
@@ -2231,8 +2255,15 @@ impl Client {
 
             // Parse the response once here for pre-download; the same parsed
             // lists are handed to the processor below (no second parse).
-            let mut patch_lists =
-                wacore::appstate::patch_decode::parse_patch_lists_ref(resp.get())?;
+            let parsed_lists =
+                wacore::appstate::patch_decode::parse_sync_patch_lists_ref(resp.get())?;
+            let mut patch_lists = Vec::with_capacity(parsed_lists.len());
+            for (mut list, server_version) in parsed_lists {
+                if requested_snapshots.contains(&list.name) {
+                    mark_unserved_nonzero_snapshot(&mut list, server_version);
+                }
+                patch_lists.push(list);
+            }
 
             // Drop a repeated collection before anything is applied. The
             // processor persists each list it is handed — mutation MACs and the
@@ -2424,10 +2455,12 @@ impl Client {
                 if let Some(ref error) = list.error {
                     let has_baseline =
                         if matches!(error, CollectionSyncError::Conflict { has_more: false }) {
-                            backend
-                                .get_version(name.as_str())
-                                .await?
-                                .is_some_and(|state| state.has_baseline())
+                            let state = backend.get_version(name.as_str()).await?;
+                            if replaying_snapshot.contains(&name) {
+                                state.is_some_and(|state| state.bootstrapped)
+                            } else {
+                                state.is_some_and(|state| state.has_baseline())
+                            }
                         } else {
                             false
                         };
@@ -2658,7 +2691,11 @@ impl Client {
 
             // Parse the response once here; the same parsed list is handed to the
             // processor below (no second parse).
-            let mut pl = wacore::appstate::patch_decode::parse_patch_list_ref(resp.get())?;
+            let (mut pl, server_version) =
+                wacore::appstate::patch_decode::parse_sync_patch_list_ref(resp.get())?;
+            if want_snapshot {
+                mark_unserved_nonzero_snapshot(&mut pl, server_version);
+            }
             discard_authoritative_snapshot(&mut pl, authoritative);
             debug!(target: "Client/AppState", "Parsed patch list for {:?}: has_snapshot_ref={} has_more_patches={} patches_count={}",
                 name, pl.snapshot_ref.is_some(), pl.has_more_patches, pl.patches.len());
@@ -2759,10 +2796,11 @@ impl Client {
                 use wacore::appstate::patch_decode::CollectionSyncError;
                 match refused {
                     // WA Web reads a conflict with nothing left to come as
-                    // success once it has nothing to push. Raising here would
-                    // send the scheduler back to rediscover the same benign
-                    // answer until its retry budget ran out.
-                    CollectionSyncError::Conflict { has_more: false } => {
+                    // success once it has nothing to push, provided any active
+                    // snapshot bootstrap has already reached a complete baseline.
+                    CollectionSyncError::Conflict { has_more: false }
+                        if !full_sync || new_state.bootstrapped =>
+                    {
                         debug!(
                             target: "Client/AppState",
                             "{name:?} conflict with no more patches; nothing left to apply"

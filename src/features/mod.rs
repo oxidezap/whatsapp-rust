@@ -95,6 +95,9 @@ pub use groups::{
 };
 
 pub use labels::Labels;
+pub use wacore::types::labels::{
+    ChatLabel, ChatLabelMembership, ChatLabelsSyncState, ChatLabelsView,
+};
 
 pub(crate) use media_reupload::MediaReuploadInFlight;
 pub use media_reupload::{

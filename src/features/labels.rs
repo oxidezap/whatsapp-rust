@@ -24,6 +24,7 @@ use wacore::types::events::{
     Event, LabelAssociationUpdate, LabelEditUpdate, LabelSublistChange, LabelSublistUpdate,
     MessageLabelAssociationUpdate,
 };
+use wacore::types::labels::ChatLabelsView;
 use wacore_binary::Jid;
 use waproto::whatsapp as wa;
 
@@ -227,6 +228,39 @@ pub struct Labels<'a> {
 impl<'a> Labels<'a> {
     pub(crate) fn new(client: &'a Client) -> Self {
         Self { client }
+    }
+
+    /// Read custom chat labels and current chat memberships at the persisted,
+    /// verified `regular` app-state collection position.
+    ///
+    /// Check [`ChatLabelsView::sync_state`] (or [`ChatLabelsView::is_synced`] /
+    /// [`ChatLabelsView::is_complete_empty`]) to distinguish a confirmed empty
+    /// collection (`Synced { version: 0 }`) from an uninitialized store or an
+    /// unfinished multi-page rebuild (`Partial { version }`).
+    pub async fn view(&self) -> Result<ChatLabelsView, AppStateError> {
+        self.client
+            .persistence_manager
+            .read_chat_labels()
+            .await
+            .map_err(|error| AppStateError::Internal(Box::new(error)))
+    }
+
+    /// Rebuild `regular` from the server's snapshot and return the resulting
+    /// [`ChatLabelsView`].
+    ///
+    /// Inspect the returned view's [`sync_state`](ChatLabelsView::sync_state) to
+    /// verify completeness: a server that omitted or failed a non-empty snapshot
+    /// leaves `Uninitialized`, a mid-pagination failure leaves `Partial { version }`,
+    /// and only a completed snapshot (or confirmed empty baseline) produces
+    /// `Synced { version }`.
+    pub async fn rebuild(&self) -> Result<ChatLabelsView, AppStateError> {
+        self.client
+            .resync_app_state(
+                [wacore::appstate::patch_decode::WAPatchName::Regular],
+                crate::features::AppStateResyncMode::Snapshot,
+            )
+            .await?;
+        self.view().await
     }
 
     /// Create or update a label. App state is an upsert keyed by `label_id`, so
@@ -1002,5 +1036,540 @@ mod tests {
         let (outcome, events) = run(&m);
         assert!(outcome != AppStateDispatchOutcome::Unclaimed);
         assert!(events.is_empty());
+    }
+
+    async fn setup_app_state_keys(
+        client: &Client,
+    ) -> (Vec<u8>, wacore::appstate::keys::ExpandedAppStateKeys) {
+        let key_id = b"label-test-key".to_vec();
+        let master = [0x42u8; 32];
+        let keys = wacore::appstate::keys::expand_app_state_keys(&master);
+        client
+            .persistence_manager
+            .backend()
+            .set_sync_key(
+                &key_id,
+                wacore::store::traits::AppStateSyncKey {
+                    key_data: master.to_vec(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        (key_id, keys)
+    }
+
+    fn encrypt_label_mutation(
+        op: wa::syncd_mutation::SyncdOperation,
+        index_json: &str,
+        value: wa::SyncActionValue,
+        keys: &wacore::appstate::keys::ExpandedAppStateKeys,
+        key_id: &[u8],
+    ) -> wa::SyncdMutation {
+        use wacore::appstate::hash::{generate_content_mac, generate_index_mac};
+        use wacore::libsignal::crypto::aes_256_cbc_encrypt_into;
+
+        let index_mac = generate_index_mac(index_json.as_bytes(), &keys.index);
+        let plaintext = waproto::codec::sync_action_data_to_vec(index_json.as_bytes(), &value, 3);
+        let iv = vec![0u8; 16];
+        let mut ciphertext = Vec::new();
+        aes_256_cbc_encrypt_into(&plaintext, &keys.value_encryption, &iv, &mut ciphertext).unwrap();
+        let mut value_with_iv = iv;
+        value_with_iv.extend_from_slice(&ciphertext);
+        let value_mac = generate_content_mac(op, &value_with_iv, key_id, &keys.value_mac);
+        let mut value_blob = value_with_iv;
+        value_blob.extend_from_slice(&value_mac);
+
+        let mut mutation = wa::SyncdMutation::default();
+        mutation.operation = Some(op.into());
+        mutation.record = waproto::protobuf::MessageField::some({
+            let mut rec = wa::SyncdRecord::default();
+            rec.index = waproto::protobuf::MessageField::some({
+                let mut idx = wa::SyncdIndex::default();
+                idx.blob = Some(index_mac.to_vec());
+                idx
+            });
+            rec.value = waproto::protobuf::MessageField::some({
+                let mut val = wa::SyncdValue::default();
+                val.blob = Some(value_blob);
+                val
+            });
+            rec.key_id = waproto::protobuf::MessageField::some({
+                let mut kid = wa::KeyId::default();
+                kid.id = Some(key_id.to_vec());
+                kid
+            });
+            rec
+        });
+        mutation
+    }
+
+    fn build_patch(
+        mutations: Vec<wa::SyncdMutation>,
+        version: u64,
+        state: &mut wacore::appstate::hash::HashState,
+        prev_macs: &mut std::collections::HashMap<Vec<u8>, Vec<u8>>,
+        keys: &wacore::appstate::keys::ExpandedAppStateKeys,
+        key_id: &[u8],
+    ) -> wa::SyncdPatch {
+        use wacore::appstate::hash::generate_patch_mac;
+        let (_, res) = state.update_hash(&mutations, |idx, _| Ok(prev_macs.get(idx).cloned()));
+        res.unwrap();
+        state.version = version;
+        for m in &mutations {
+            let rec = m.record.as_option().unwrap();
+            let idx = rec
+                .index
+                .as_option()
+                .unwrap()
+                .blob
+                .as_ref()
+                .unwrap()
+                .clone();
+            let val = rec.value.as_option().unwrap().blob.as_ref().unwrap();
+            let vmac = val[val.len() - 32..].to_vec();
+            prev_macs.insert(idx, vmac);
+        }
+        let snap_mac = state.generate_snapshot_mac("regular", &keys.snapshot_mac);
+        let mut patch = wa::SyncdPatch::default();
+        patch.version = waproto::protobuf::MessageField::some({
+            let mut v = wa::SyncdVersion::default();
+            v.version = Some(version);
+            v
+        });
+        patch.snapshot_mac = Some(snap_mac);
+        patch.key_id = waproto::protobuf::MessageField::some({
+            let mut kid = wa::KeyId::default();
+            kid.id = Some(key_id.to_vec());
+            kid
+        });
+        patch.mutations = mutations;
+        patch.patch_mac = Some(generate_patch_mac(
+            &patch,
+            "regular",
+            &keys.patch_mac,
+            version,
+        ));
+        patch
+    }
+
+    #[tokio::test]
+    async fn labels_view_removal_then_stale_replay_never_restores_membership() {
+        let client = crate::test_utils::create_test_client().await;
+        let (key_id, keys) = setup_app_state_keys(&client).await;
+        let chat_a = "12025550111@s.whatsapp.net";
+        let chat_jid: Jid = chat_a.parse().unwrap();
+
+        let label_work = {
+            let mut val = wa::SyncActionValue::default();
+            val.label_edit_action = waproto::protobuf::MessageField::some({
+                let mut act = wa::sync_action_value::LabelEditAction::default();
+                act.name = Some("Work".into());
+                act.color = Some(3);
+                act.order_index = Some(2);
+                act.r#type = Some(wa::sync_action_value::label_edit_action::ListType::CUSTOM);
+                act
+            });
+            val.timestamp = Some(1_000);
+            encrypt_label_mutation(
+                wa::syncd_mutation::SyncdOperation::SET,
+                r#"["label_edit","5"]"#,
+                val,
+                &keys,
+                &key_id,
+            )
+        };
+        let label_unread = {
+            let mut val = wa::SyncActionValue::default();
+            val.label_edit_action = waproto::protobuf::MessageField::some({
+                let mut act = wa::sync_action_value::LabelEditAction::default();
+                act.name = Some("Unread".into());
+                act.predefined_id = Some(1);
+                act.r#type = Some(wa::sync_action_value::label_edit_action::ListType::UNREAD);
+                act
+            });
+            encrypt_label_mutation(
+                wa::syncd_mutation::SyncdOperation::SET,
+                r#"["label_edit","1"]"#,
+                val,
+                &keys,
+                &key_id,
+            )
+        };
+        let add_chat = {
+            let mut val = wa::SyncActionValue::default();
+            val.label_association_action = waproto::protobuf::MessageField::some({
+                let mut act = wa::sync_action_value::LabelAssociationAction::default();
+                act.labeled = Some(true);
+                act
+            });
+            val.timestamp = Some(1_001);
+            encrypt_label_mutation(
+                wa::syncd_mutation::SyncdOperation::SET,
+                r#"["label_jid","5","12025550111@s.whatsapp.net"]"#,
+                val,
+                &keys,
+                &key_id,
+            )
+        };
+        let add_unread_assoc = {
+            let mut val = wa::SyncActionValue::default();
+            val.label_association_action = waproto::protobuf::MessageField::some({
+                let mut act = wa::sync_action_value::LabelAssociationAction::default();
+                act.labeled = Some(true);
+                act
+            });
+            encrypt_label_mutation(
+                wa::syncd_mutation::SyncdOperation::SET,
+                r#"["label_jid","1","12025550111@s.whatsapp.net"]"#,
+                val,
+                &keys,
+                &key_id,
+            )
+        };
+
+        let mut sim_state = wacore::appstate::hash::HashState::default();
+        let snap_mutations = vec![
+            label_work.clone(),
+            label_unread.clone(),
+            add_chat.clone(),
+            add_unread_assoc,
+        ];
+        let mut snap_macs = std::collections::HashMap::new();
+        let (_, res) = sim_state.update_hash(&snap_mutations, |_, _| Ok(None));
+        res.unwrap();
+        sim_state.version = 1;
+        for m in &snap_mutations {
+            let rec = m.record.as_option().unwrap();
+            let idx = rec
+                .index
+                .as_option()
+                .unwrap()
+                .blob
+                .as_ref()
+                .unwrap()
+                .clone();
+            let val = rec.value.as_option().unwrap().blob.as_ref().unwrap();
+            snap_macs.insert(idx, val[val.len() - 32..].to_vec());
+        }
+        let snapshot_v1 = {
+            let mut proto = wa::SyncdSnapshot::default();
+            proto.version = waproto::protobuf::MessageField::some({
+                let mut v = wa::SyncdVersion::default();
+                v.version = Some(1);
+                v
+            });
+            proto.records = snap_mutations
+                .iter()
+                .map(|m| m.record.as_option().unwrap().clone())
+                .collect();
+            proto.mac = Some(sim_state.generate_snapshot_mac("regular", &keys.snapshot_mac));
+            proto.key_id = waproto::protobuf::MessageField::some({
+                let mut kid = wa::KeyId::default();
+                kid.id = Some(key_id.clone());
+                kid
+            });
+            proto
+        };
+
+        let proc = client.get_app_state_processor();
+        proc.process_patch_list(
+            wacore::appstate::patch_decode::PatchList {
+                name: wacore::appstate::patch_decode::WAPatchName::Regular,
+                has_more_patches: false,
+                patches: Vec::new(),
+                snapshot: Some(snapshot_v1.clone()),
+                snapshot_ref: None,
+                error: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let v1_view = client.labels().view().await.unwrap();
+        assert_eq!(
+            v1_view.sync_state,
+            crate::ChatLabelsSyncState::Synced { version: 1 }
+        );
+        assert_eq!(v1_view.labels.len(), 1);
+        assert_eq!(v1_view.labels[0].id, "5");
+        assert_eq!(v1_view.labels[0].order_index, Some(2));
+        assert_eq!(v1_view.memberships.len(), 1);
+        assert_eq!(v1_view.labels_for_chat(&chat_jid).len(), 1);
+
+        // Apply v2 patch: rename without order_index AND remove chat membership.
+        let rename_without_order = {
+            let mut val = wa::SyncActionValue::default();
+            val.label_edit_action = waproto::protobuf::MessageField::some({
+                let mut act = wa::sync_action_value::LabelEditAction::default();
+                act.name = Some("Work Renamed".into());
+                act.r#type = Some(wa::sync_action_value::label_edit_action::ListType::CUSTOM);
+                act
+            });
+            encrypt_label_mutation(
+                wa::syncd_mutation::SyncdOperation::SET,
+                r#"["label_edit","5"]"#,
+                val,
+                &keys,
+                &key_id,
+            )
+        };
+        let remove_chat = {
+            let mut val = wa::SyncActionValue::default();
+            val.label_association_action = waproto::protobuf::MessageField::some({
+                let mut act = wa::sync_action_value::LabelAssociationAction::default();
+                act.labeled = Some(false);
+                act
+            });
+            encrypt_label_mutation(
+                wa::syncd_mutation::SyncdOperation::SET,
+                r#"["label_jid","5","12025550111@s.whatsapp.net"]"#,
+                val,
+                &keys,
+                &key_id,
+            )
+        };
+        let patch_v2 = build_patch(
+            vec![rename_without_order, remove_chat],
+            2,
+            &mut sim_state,
+            &mut snap_macs,
+            &keys,
+            &key_id,
+        );
+        proc.process_patch_list(
+            wacore::appstate::patch_decode::PatchList {
+                name: wacore::appstate::patch_decode::WAPatchName::Regular,
+                has_more_patches: false,
+                patches: vec![patch_v2],
+                snapshot: None,
+                snapshot_ref: None,
+                error: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Replay older v1 snapshot carrying the positive membership -> must be ignored as stale!
+        proc.process_patch_list(
+            wacore::appstate::patch_decode::PatchList {
+                name: wacore::appstate::patch_decode::WAPatchName::Regular,
+                has_more_patches: false,
+                patches: Vec::new(),
+                snapshot: Some(snapshot_v1),
+                snapshot_ref: None,
+                error: None,
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        let v2_view = client.labels().view().await.unwrap();
+        assert_eq!(
+            v2_view.sync_state,
+            crate::ChatLabelsSyncState::Synced { version: 2 }
+        );
+        assert_eq!(v2_view.labels[0].name, "Work Renamed");
+        assert_eq!(v2_view.labels[0].order_index, Some(2));
+        assert!(v2_view.memberships.is_empty());
+        assert!(v2_view.labels_for_chat(&chat_jid).is_empty());
+    }
+
+    #[tokio::test]
+    async fn labels_rebuild_distinguishes_empty_vs_unserved_vs_partial_for_paired_device() {
+        use futures::FutureExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wacore_binary::builder::NodeBuilder;
+
+        type RebuildReplyFn = Arc<dyn Fn(usize, &str) -> wacore_binary::node::Node + Send + Sync>;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
+        client.authenticated_generation.store(
+            client.connection_generation.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        let (key_id, keys) = setup_app_state_keys(&client).await;
+
+        // Seed an already-paired store at v3 with a label that will be wiped by rebuild.
+        client
+            .persistence_manager
+            .backend()
+            .set_version_with_labels(
+                "regular",
+                wacore::appstate::hash::HashState {
+                    version: 3,
+                    hash: [1; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                Some(wacore::types::labels::LabelCommit {
+                    replace: true,
+                    ops: &[wacore::types::labels::LabelMutationOp::UpsertLabel(
+                        crate::ChatLabel::new("99", "Stale"),
+                    )],
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            client.labels().view().await.unwrap().sync_state,
+            crate::ChatLabelsSyncState::Synced { version: 3 }
+        );
+
+        let drive_rebuild = |client: &Arc<Client>,
+                             transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+                             reply: RebuildReplyFn| {
+            let client = Arc::clone(client);
+            let transport = Arc::clone(transport);
+            async move {
+                let mut rebuild = tokio::spawn({
+                    let client = Arc::clone(&client);
+                    async move { client.labels().rebuild().await }
+                });
+                let base = transport.sent().len();
+                let server = async {
+                    let mut offset = 0usize;
+                    loop {
+                        let node =
+                            crate::test_utils::decode_sent_iq(&transport, base + offset).await;
+                        let id = node
+                            .get()
+                            .attrs()
+                            .optional_string("id")
+                            .expect("IQ id")
+                            .into_owned();
+                        let resp = reply(offset, &id);
+                        crate::test_utils::answer_iq(&client, &id, &resp).await;
+                        offset += 1;
+                    }
+                };
+                futures::pin_mut!(server);
+                futures::select! {
+                    res = (&mut rebuild).fuse() => res.unwrap().unwrap(),
+                    () = server.as_mut().fuse() => unreachable!(),
+                }
+            }
+        };
+
+        // 1. Server returns non-zero version without snapshot -> must stay Uninitialized.
+        let unserved = drive_rebuild(
+            &client,
+            &transport,
+            Arc::new(|_, id| {
+                NodeBuilder::new("iq")
+                    .attr("id", id)
+                    .attr("type", "result")
+                    .children([NodeBuilder::new("sync")
+                        .children([NodeBuilder::new("collection")
+                            .attr("name", "regular")
+                            .attr("version", "12")
+                            .attr("has_more_patches", "false")
+                            .build()])
+                        .build()])
+                    .build()
+            }),
+        )
+        .await;
+        assert_eq!(
+            unserved.sync_state,
+            crate::ChatLabelsSyncState::Uninitialized
+        );
+        assert!(!unserved.is_synced());
+        assert!(!unserved.is_complete_empty());
+
+        // 2. Page 1 sends genesis patch v1 with has_more_patches=true; page 2 returns 409 Conflict.
+        // Multi-page rebuild is unfinished -> must stay Partial { version: 1 }, never Synced.
+        let label_v1 = {
+            let mut val = wa::SyncActionValue::default();
+            val.label_edit_action = waproto::protobuf::MessageField::some({
+                let mut act = wa::sync_action_value::LabelEditAction::default();
+                act.name = Some("VIP".into());
+                act.r#type = Some(wa::sync_action_value::label_edit_action::ListType::CUSTOM);
+                act
+            });
+            encrypt_label_mutation(
+                wa::syncd_mutation::SyncdOperation::SET,
+                r#"["label_edit","5"]"#,
+                val,
+                &keys,
+                &key_id,
+            )
+        };
+        let mut sim_state = wacore::appstate::hash::HashState::default();
+        let mut macs = std::collections::HashMap::new();
+        let patch1 = build_patch(vec![label_v1], 1, &mut sim_state, &mut macs, &keys, &key_id);
+        let patch1_bytes = waproto::codec::syncd_patch_to_vec(&patch1);
+        let page_counter = Arc::new(AtomicUsize::new(0));
+        let partial = drive_rebuild(
+            &client,
+            &transport,
+            Arc::new({
+                let patch1_bytes = patch1_bytes.clone();
+                let page_counter = Arc::clone(&page_counter);
+                move |idx, id| {
+                    page_counter.fetch_add(1, Ordering::Relaxed);
+                    if idx == 0 {
+                        NodeBuilder::new("iq")
+                            .attr("id", id)
+                            .attr("type", "result")
+                            .children([NodeBuilder::new("sync")
+                                .children([NodeBuilder::new("collection")
+                                    .attr("name", "regular")
+                                    .attr("version", "2")
+                                    .attr("has_more_patches", "true")
+                                    .children([NodeBuilder::new("patches")
+                                        .children([NodeBuilder::new("patch")
+                                            .bytes(patch1_bytes.clone())
+                                            .build()])
+                                        .build()])
+                                    .build()])
+                                .build()])
+                            .build()
+                    } else {
+                        NodeBuilder::new("iq")
+                            .attr("id", id)
+                            .attr("type", "result")
+                            .children([NodeBuilder::new("sync")
+                                .children([NodeBuilder::new("collection")
+                                    .attr("name", "regular")
+                                    .attr("type", "error")
+                                    .attr("has_more_patches", "false")
+                                    .children([NodeBuilder::new("error")
+                                        .attr("code", "409")
+                                        .attr("text", "conflict")
+                                        .build()])
+                                    .build()])
+                                .build()])
+                            .build()
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(page_counter.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            partial.sync_state,
+            crate::ChatLabelsSyncState::Partial { version: 1 }
+        );
+        assert!(!partial.is_synced());
+        assert!(!partial.is_complete_empty());
+
+        // 3. Genuine empty server response (version="0" / omitted, no snapshot/patches) -> Synced empty.
+        let empty = drive_rebuild(
+            &client,
+            &transport,
+            Arc::new(|_, id| crate::client::batch_result(id, &[("regular", None)])),
+        )
+        .await;
+        assert_eq!(
+            empty.sync_state,
+            crate::ChatLabelsSyncState::Synced { version: 0 }
+        );
+        assert!(empty.is_synced());
+        assert!(empty.is_complete_empty());
     }
 }

@@ -1183,4 +1183,41 @@ mod tests {
             "releasing the send must let the resync run, exactly once"
         );
     }
+
+    #[tokio::test]
+    async fn snapshot_request_returning_nonzero_version_without_snapshot_is_retryable() {
+        let (client, transport) = create_reachable_client().await;
+        let (result, _) = resync_against(
+            &client,
+            &transport,
+            vec![WAPatchName::Regular],
+            AppStateResyncMode::Snapshot,
+            |_, id| {
+                NodeBuilder::new("iq")
+                    .attr("id", id)
+                    .attr("type", "result")
+                    .children([NodeBuilder::new("sync")
+                        .children([NodeBuilder::new("collection")
+                            .attr("name", "regular")
+                            .attr("version", "42")
+                            .attr("has_more_patches", "false")
+                            .build()])
+                        .build()])
+                    .build()
+            },
+        )
+        .await;
+        let report = result.expect("response parsed cleanly");
+        assert!(report.synced.is_empty());
+        assert_eq!(report.retryable, vec![WAPatchName::Regular]);
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_version(WAPatchName::Regular.as_str())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }

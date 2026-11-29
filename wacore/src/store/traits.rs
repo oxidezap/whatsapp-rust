@@ -9,6 +9,7 @@
 
 use crate::appstate::hash::HashState;
 use crate::store::error::Result;
+use crate::types::labels::{ChatLabelsView, LabelCommit};
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -1033,6 +1034,58 @@ pub trait AppSyncStore: Send + Sync {
 
     /// Get the most recently stored app state sync key ID.
     async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>>;
+
+    /// Atomically commit a patch alongside materialized chat label mutations for
+    /// the `regular` collection. Backends without dedicated label tables may use
+    /// the default delegation to [`Self::commit_patch`].
+    async fn commit_patch_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        removed_index_macs: &[Vec<u8>],
+        added: &[AppStateMutationMAC],
+        _label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
+        self.commit_patch(name, state, removed_index_macs, added)
+            .await
+    }
+
+    /// Atomically commit a snapshot baseline (clearing prior MACs, inserting new
+    /// MACs, updating collection version, and replacing materialized chat labels
+    /// when applicable). Backends that override this perform all writes in one
+    /// transaction or shared lock.
+    async fn commit_snapshot_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        mutation_macs: &[AppStateMutationMAC],
+        _label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
+        self.clear_mutation_macs(name).await?;
+        if !mutation_macs.is_empty() {
+            self.put_mutation_macs(name, state.version, mutation_macs)
+                .await?;
+        }
+        self.set_version(name, state).await
+    }
+
+    /// Atomically update collection version state alongside materialized label
+    /// state (used when confirming an empty `regular` bootstrap or finalizing a
+    /// snapshot without delta patches).
+    async fn set_version_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        _label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
+        self.set_version(name, state).await
+    }
+
+    /// Read custom chat labels and current memberships anchored at this device's
+    /// verified `regular` collection position.
+    async fn read_chat_labels(&self) -> Result<ChatLabelsView> {
+        Ok(ChatLabelsView::uninitialized())
+    }
 }
 
 /// Error returned by the default pending-inbound methods so a backend that does
