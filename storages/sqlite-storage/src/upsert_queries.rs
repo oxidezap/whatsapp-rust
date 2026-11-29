@@ -5,6 +5,85 @@ use diesel::sql_types::{BigInt, Binary, Bool, Integer, Nullable, Text};
 use diesel::sqlite::Sqlite;
 
 #[derive(QueryId)]
+pub(crate) struct UpsertChatLabel<'a> {
+    pub device_id: i32,
+    pub label: &'a wacore::types::labels::ChatLabel,
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertChatLabel<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertChatLabel<'_> {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        let label = self.label;
+        out.push_sql(
+            "INSERT INTO chat_label_entries \
+             (device_id, label_id, chat_jid, name, color, predefined_id, order_index, is_active, \
+              list_type, is_immutable, mute_end_time_ms, action_timestamp_ms) VALUES (",
+        );
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(&label.id)?;
+        out.push_sql(", '', ");
+        out.push_bind_param::<Text, _>(&label.name)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Integer>, _>(&label.color)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Integer>, _>(&label.predefined_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Integer>, _>(&label.order_index)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Bool>, _>(&label.is_active)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Integer>, _>(&label.list_type)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Bool>, _>(&label.is_immutable)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<BigInt>, _>(&label.mute_end_time_ms)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<BigInt>, _>(&label.action_timestamp_ms)?;
+        out.push_sql(
+            ") ON CONFLICT (device_id, label_id, chat_jid) DO UPDATE SET \
+             name = excluded.name, color = excluded.color, predefined_id = excluded.predefined_id, \
+             order_index = COALESCE(excluded.order_index, chat_label_entries.order_index), \
+             is_active = excluded.is_active, list_type = excluded.list_type, \
+             is_immutable = excluded.is_immutable, mute_end_time_ms = excluded.mute_end_time_ms, \
+             action_timestamp_ms = excluded.action_timestamp_ms",
+        );
+        Ok(())
+    }
+}
+
+#[derive(QueryId)]
+pub(crate) struct UpsertChatLabelMembership<'a> {
+    pub device_id: i32,
+    pub label_id: &'a str,
+    pub chat_jid: &'a str,
+    pub action_timestamp_ms: Option<i64>,
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertChatLabelMembership<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertChatLabelMembership<'_> {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        out.push_sql(
+            "INSERT INTO chat_label_entries (device_id, label_id, chat_jid, action_timestamp_ms) VALUES (",
+        );
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(&self.label_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(&self.chat_jid)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<BigInt>, _>(&self.action_timestamp_ms)?;
+        out.push_sql(
+            ") ON CONFLICT (device_id, label_id, chat_jid) DO UPDATE SET \
+             action_timestamp_ms = excluded.action_timestamp_ms",
+        );
+        Ok(())
+    }
+}
+
+#[derive(QueryId)]
 pub(crate) struct UpsertAppStateVersion<'a> {
     pub name: &'a str,
     pub data: &'a [u8],

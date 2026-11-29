@@ -719,13 +719,11 @@ impl VersionDataRow {
 }
 
 #[derive(diesel::QueryableByName)]
-struct LabelEntryRow {
+struct ChatLabelRow {
     #[diesel(sql_type = diesel::sql_types::Text)]
     label_id: String,
     #[diesel(sql_type = diesel::sql_types::Text)]
-    chat_jid: String,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    name: Option<String>,
+    name: String,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
     color: Option<i32>,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
@@ -744,19 +742,40 @@ struct LabelEntryRow {
     action_timestamp_ms: Option<i64>,
 }
 
+#[derive(diesel::QueryableByName)]
+struct ChatLabelMembershipRow {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    label_id: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    chat_jid: String,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
+    action_timestamp_ms: Option<i64>,
+}
+
+#[inline(never)]
+fn load_label_version(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+) -> QueryResult<Option<VersionDataRow>> {
+    use diesel::sql_types::{Integer, Text};
+
+    diesel::sql_query(
+        "SELECT state_data, label_version, label_flags FROM app_state_versions WHERE name = ?1 AND device_id = ?2",
+    )
+    .into_boxed::<diesel::sqlite::Sqlite>()
+    .bind::<Text, _>(wacore::appstate::schemas::WAPatchName::Regular.as_str())
+    .bind::<Integer, _>(device_id)
+    .get_result(conn)
+    .optional()
+}
+
 #[inline(never)]
 fn read_sqlite_chat_labels(conn: &mut SqliteConnection, device_id: i32) -> Result<ChatLabelsView> {
-    use diesel::sql_types::{Integer, Text};
+    use diesel::connection::DefaultLoadingMode;
+    use diesel::sql_types::Integer;
     use diesel::sqlite::Sqlite;
     (|| -> std::result::Result<ChatLabelsView, DieselError> {
-        let version_row: Option<VersionDataRow> = diesel::sql_query(
-            "SELECT state_data, label_version, label_flags FROM app_state_versions WHERE name = ?1 AND device_id = ?2",
-        )
-        .into_boxed::<Sqlite>()
-        .bind::<Text, _>(wacore::appstate::schemas::WAPatchName::Regular.as_str())
-        .bind::<Integer, _>(device_id)
-        .get_result(conn)
-        .optional()?;
+        let version_row = load_label_version(conn, device_id)?;
         let hash_state = version_row
             .as_ref()
             .and_then(|row| crate::wire::decode_hash_state(&row.state_data).ok());
@@ -776,20 +795,18 @@ fn read_sqlite_chat_labels(conn: &mut SqliteConnection, device_id: i32) -> Resul
             ));
         }
 
-        let entries = diesel::sql_query(
-            "SELECT label_id, chat_jid, name, color, predefined_id, order_index, is_active, list_type, \
+        let label_rows = diesel::sql_query(
+            "SELECT label_id, name, color, predefined_id, order_index, is_active, list_type, \
              is_immutable, mute_end_time_ms, action_timestamp_ms \
-             FROM chat_label_entries WHERE device_id = ?1",
+             FROM chat_label_entries WHERE device_id = ?1 AND chat_jid = ''",
         )
         .into_boxed::<Sqlite>()
         .bind::<Integer, _>(device_id)
-        .load_iter::<LabelEntryRow, diesel::connection::DefaultLoadingMode>(conn)?;
+        .load_iter::<ChatLabelRow, DefaultLoadingMode>(&mut *conn)?;
         let mut raw_labels = Vec::new();
-        let mut raw_memberships = Vec::new();
-        for row in entries {
-            let row = row?;
-            if let Some(name) = row.name {
-                let mut label = ChatLabel::new(row.label_id, name);
+        for row in label_rows {
+                let row = row?;
+                let mut label = ChatLabel::new(row.label_id, row.name);
                 label.color = row.color;
                 label.predefined_id = row.predefined_id;
                 label.order_index = row.order_index;
@@ -799,9 +816,18 @@ fn read_sqlite_chat_labels(conn: &mut SqliteConnection, device_id: i32) -> Resul
                 label.mute_end_time_ms = row.mute_end_time_ms;
                 label.action_timestamp_ms = row.action_timestamp_ms;
                 raw_labels.push(label);
-            } else {
-                raw_memberships.push((row.label_id, row.chat_jid, row.action_timestamp_ms));
-            }
+        }
+
+        let membership_rows = diesel::sql_query(
+            "SELECT label_id, chat_jid, action_timestamp_ms FROM chat_label_entries WHERE device_id = ?1 AND chat_jid != ''",
+        )
+        .into_boxed::<Sqlite>()
+        .bind::<Integer, _>(device_id)
+        .load_iter::<ChatLabelMembershipRow, DefaultLoadingMode>(conn)?;
+        let mut raw_memberships = Vec::new();
+        for row in membership_rows {
+            let row = row?;
+            raw_memberships.push((row.label_id, row.chat_jid, row.action_timestamp_ms));
         }
 
         Ok(build_chat_labels_view(
@@ -822,7 +848,7 @@ fn apply_sqlite_label_commit(
     device_id: i32,
 ) -> std::result::Result<Option<LabelStorage>, DieselError> {
     use diesel::connection::SimpleConnection;
-    use diesel::sql_types::{BigInt, Bool, Integer, Nullable, Text};
+    use diesel::sql_types::{Integer, Text};
     use diesel::sqlite::Sqlite;
 
     let Some((replace, ops)) = commit else {
@@ -837,14 +863,7 @@ fn apply_sqlite_label_commit(
             clear_sqlite_chat_labels(conn, device_id)?,
         )
     } else {
-        let prev_row: Option<VersionDataRow> = diesel::sql_query(
-            "SELECT state_data, label_version, label_flags FROM app_state_versions WHERE name = ?1 AND device_id = ?2",
-        )
-        .into_boxed::<Sqlite>()
-        .bind::<Text, _>(name)
-        .bind::<Integer, _>(device_id)
-        .get_result(conn)
-        .optional()?;
+        let prev_row = load_label_version(conn, device_id)?;
         let prev_state = prev_row
             .as_ref()
             .and_then(|row| crate::wire::decode_hash_state(&row.state_data).ok());
@@ -881,30 +900,7 @@ fn apply_sqlite_label_commit(
     for op in ops {
         match op {
             LabelMutationOp::UpsertLabel(label) => {
-                diesel::sql_query(
-                    "INSERT INTO chat_label_entries \
-                     (device_id, label_id, chat_jid, name, color, predefined_id, order_index, is_active, list_type, is_immutable, mute_end_time_ms, action_timestamp_ms) \
-                     VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
-                     ON CONFLICT (device_id, label_id, chat_jid) DO UPDATE SET \
-                     name = excluded.name, color = excluded.color, predefined_id = excluded.predefined_id, \
-                     order_index = COALESCE(excluded.order_index, chat_label_entries.order_index), \
-                     is_active = excluded.is_active, list_type = excluded.list_type, \
-                     is_immutable = excluded.is_immutable, mute_end_time_ms = excluded.mute_end_time_ms, \
-                     action_timestamp_ms = excluded.action_timestamp_ms",
-                )
-                .into_boxed::<Sqlite>()
-                .bind::<Integer, _>(device_id)
-                .bind::<Text, _>(&label.id)
-                .bind::<Text, _>(&label.name)
-                .bind::<Nullable<Integer>, _>(label.color)
-                .bind::<Nullable<Integer>, _>(label.predefined_id)
-                .bind::<Nullable<Integer>, _>(label.order_index)
-                .bind::<Nullable<Bool>, _>(label.is_active)
-                .bind::<Nullable<Integer>, _>(label.list_type)
-                .bind::<Nullable<Bool>, _>(label.is_immutable)
-                .bind::<Nullable<BigInt>, _>(label.mute_end_time_ms)
-                .bind::<Nullable<BigInt>, _>(label.action_timestamp_ms)
-                .execute(conn)?;
+                crate::upsert_queries::UpsertChatLabel { device_id, label }.execute(conn)?;
             }
             LabelMutationOp::DeleteLabel { label_id } => {
                 diesel::sql_query(
@@ -917,17 +913,12 @@ fn apply_sqlite_label_commit(
             }
             LabelMutationOp::UpsertMembership(membership) => {
                 let chat_jid = membership.chat_jid.to_string();
-                diesel::sql_query(
-                    "INSERT INTO chat_label_entries (device_id, label_id, chat_jid, action_timestamp_ms) \
-                     VALUES (?1, ?2, ?3, ?4) \
-                     ON CONFLICT (device_id, label_id, chat_jid) DO UPDATE SET \
-                     action_timestamp_ms = excluded.action_timestamp_ms",
-                )
-                .into_boxed::<Sqlite>()
-                .bind::<Integer, _>(device_id)
-                .bind::<Text, _>(&membership.label_id)
-                .bind::<Text, _>(&chat_jid)
-                .bind::<Nullable<BigInt>, _>(membership.action_timestamp_ms)
+                crate::upsert_queries::UpsertChatLabelMembership {
+                    device_id,
+                    label_id: &membership.label_id,
+                    chat_jid: &chat_jid,
+                    action_timestamp_ms: membership.action_timestamp_ms,
+                }
                 .execute(conn)?;
             }
             LabelMutationOp::RemoveMembership { label_id, chat_jid } => {
@@ -4638,18 +4629,19 @@ impl ProtocolStore for SqliteStore {
                 .filter(lid_pn_mapping::device_id.eq(device_id))
                 .load_iter::<(String, String, i64, String, i64), diesel::connection::DefaultLoadingMode>(&mut *conn)
                 .map_err(database_error)?;
-            rows.map(|row| {
-                let (lid, phone_number, created_at, learning_source, updated_at) = row?;
-                Ok(LidPnMappingEntry {
+            let mut entries = Vec::new();
+            for row in rows {
+                let (lid, phone_number, created_at, learning_source, updated_at) =
+                    row.map_err(database_error)?;
+                entries.push(LidPnMappingEntry {
                     lid,
                     phone_number,
                     created_at,
                     updated_at,
                     learning_source,
-                })
-            })
-            .collect::<QueryResult<Vec<_>>>()
-            .map_err(database_error)
+                });
+            }
+            Ok(entries)
         })
         .await
     }
