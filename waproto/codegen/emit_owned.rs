@@ -705,8 +705,16 @@ impl<'a> Emitter<'a> {
             ),
         }
     }
+    fn read_error_handling(&self) -> DecodeErrorHandling {
+        if self.unoptimized {
+            DecodeErrorHandling::Direct
+        } else {
+            DecodeErrorHandling::Try
+        }
+    }
+
     fn read_value(&self, kind: ValueType, storage: BytesStorage, input: &str) -> String {
-        self.read_value_with(kind, storage, input, DecodeErrorHandling::Try)
+        self.read_value_with(kind, storage, input, self.read_error_handling())
     }
 
     fn read_value_with(
@@ -1139,10 +1147,10 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    pub(crate) fn optional_view_scalar_helpers(&self) -> String {
+    pub(crate) fn unoptimized_decode_support(&self) -> String {
         let mut out = String::from(
-            "mod __optional_scalar {\n\
-             macro_rules! read_or_return { ($read:expr) => { match $read { Ok(value)=>value,Err(error)=>return Err(error) } }; }\n",
+            "macro_rules! read_or_return { ($read:expr) => { match $read { Ok(value)=>value,Err(error)=>return Err(error) } }; }\n\
+             mod __optional_scalar {\n",
         );
         for &(scalar, name) in VIEW_SCALAR_MERGERS {
             if !self
@@ -1497,7 +1505,7 @@ impl Emitter<'_> {
         }
     }
     fn view_read(&self, value: ValueType, input: &str) -> String {
-        self.view_read_with(value, input, DecodeErrorHandling::Try)
+        self.view_read_with(value, input, self.read_error_handling())
     }
 
     fn view_read_with(
@@ -1639,24 +1647,27 @@ impl Emitter<'_> {
             return out;
         }
         if let ValueType::Message(id, encoding) = value {
+            let (before, after) = self.read_error_handling().tokens();
             if matches!(field.shape, FieldShape::Repeated { .. }) {
                 out.push_str(&format!(
-                    "context.register_element_memory(::std::mem::size_of::<{}<'a>>())?;",
+                    "{before}context.register_element_memory(::std::mem::size_of::<{}<'a>>()){after};",
                     self.view_path(id)
                 ));
             }
             let payload = if encoding == MessageEncoding::Group {
-                format!("{RT}::types::borrow_group(input,{number},child_context.depth())?")
+                format!(
+                    "{before}{RT}::types::borrow_group(input,{number},child_context.depth()){after}"
+                )
             } else {
-                format!("{RT}::types::borrow_bytes(input)?")
+                format!("{before}{RT}::types::borrow_bytes(input){after}")
             };
             out.push_str(&format!(
-                "let child_context=context.descend()?;let payload={payload};"
+                "let child_context={before}context.descend(){after};let payload={payload};"
             ));
             match field.shape{
-                FieldShape::Singular{..}=>out.push_str(&format!("if let Some(value)=self.{slot}.as_mut(){{{RT}::view::merge_generated_view(value,payload,child_context)?;}}else{{self.{slot}={RT}::MessageFieldView::set(<{}<'a>as {RT}::MessageView<'a>>::decode_view_with_ctx(payload,child_context)?);}}",self.view_path(id))),
-                FieldShape::Repeated{..}=>out.push_str(&format!("self.{slot}.push(<{}<'a>as {RT}::MessageView<'a>>::decode_view_with_ctx(payload,child_context)?);",self.view_path(id))),
-                FieldShape::Oneof{owner,..}=>{let path=self.view_oneof_path(owner);let variant=ident(&upper_camel(&field.name));out.push_str(&format!("if let Some({path}::{variant}(value))=&mut self.{slot}{{{RT}::view::merge_generated_view(value.as_mut(),payload,child_context)?;}}else{{self.{slot}=Some({path}::{variant}(::std::boxed::Box::new(<{}<'a>as {RT}::MessageView<'a>>::decode_view_with_ctx(payload,child_context)?)));}}",self.view_path(id)));},_=>unreachable!(),
+                FieldShape::Singular{..}=>out.push_str(&format!("if let Some(value)=self.{slot}.as_mut(){{{before}{RT}::view::merge_generated_view(value,payload,child_context){after};}}else{{self.{slot}={RT}::MessageFieldView::set({before}<{}<'a>as {RT}::MessageView<'a>>::decode_view_with_ctx(payload,child_context){after});}}",self.view_path(id))),
+                FieldShape::Repeated{..}=>out.push_str(&format!("self.{slot}.push({before}<{}<'a>as {RT}::MessageView<'a>>::decode_view_with_ctx(payload,child_context){after});",self.view_path(id))),
+                FieldShape::Oneof{owner,..}=>{let path=self.view_oneof_path(owner);let variant=ident(&upper_camel(&field.name));out.push_str(&format!("if let Some({path}::{variant}(value))=&mut self.{slot}{{{before}{RT}::view::merge_generated_view(value.as_mut(),payload,child_context){after};}}else{{self.{slot}=Some({path}::{variant}(::std::boxed::Box::new({before}<{}<'a>as {RT}::MessageView<'a>>::decode_view_with_ctx(payload,child_context){after})));}}",self.view_path(id)));},_=>unreachable!(),
             }
         } else {
             if matches!(field.shape, FieldShape::Repeated { .. })
@@ -1711,6 +1722,7 @@ impl Emitter<'_> {
     }
     fn view_source(&self, message: &Message, id: MessageId) -> String {
         let inline_attr = if self.unoptimized { "#[inline] " } else { "" };
+        let (before, after) = self.read_error_handling().tokens();
         let name = ident(&format!("{}View", message.name));
         let owned = self.message_path(id);
         let mut required_bits = BTreeMap::new();
@@ -1827,7 +1839,7 @@ impl Emitter<'_> {
         } else {
             "match(tag.field_number(),tag.wire_type()){ "
         };
-        out.push_str(&format!("impl<'a>{RT}::MessageView<'a> for {name}<'a>{{type Owned={owned};{inline_attr}fn decode_view_with_ctx(input:&'a[u8],context:{RT}::DecodeContext<'_>)->Result<Self,{RT}::DecodeError>{{let mut value=Self::default();{RT}::view::merge_generated_view(&mut value,input,context)?;Ok(value)}}{inline_attr}fn merge_view_field(&mut self,tag:{RT}::encoding::Tag,cur:&'a[u8],_before_tag:&'a[u8],context:{RT}::DecodeContext<'_>)->Result<&'a[u8],{RT}::DecodeError>{{let _=&context;let mut cur=cur;let input=&mut cur;let result={dispatch}"));
+        out.push_str(&format!("impl<'a>{RT}::MessageView<'a> for {name}<'a>{{type Owned={owned};{inline_attr}fn decode_view_with_ctx(input:&'a[u8],context:{RT}::DecodeContext<'_>)->Result<Self,{RT}::DecodeError>{{let mut value=Self::default();{before}{RT}::view::merge_generated_view(&mut value,input,context){after};Ok(value)}}{inline_attr}fn merge_view_field(&mut self,tag:{RT}::encoding::Tag,cur:&'a[u8],_before_tag:&'a[u8],context:{RT}::DecodeContext<'_>)->Result<&'a[u8],{RT}::DecodeError>{{let _=&context;let mut cur=cur;let input=&mut cur;let result={dispatch}"));
         for field in &message.fields {
             out.push_str(
                 &self.view_decode_field(
@@ -1846,7 +1858,7 @@ impl Emitter<'_> {
         } else {
             ("_=>", ",}")
         };
-        out.push_str(&format!("{fallback}{RT}::encoding::skip_unknown_field(tag,input,context){end};result?;Ok(cur)}}{inline_attr}fn to_owned_message(&self)->Result<Self::Owned,{RT}::DecodeError>{{self.to_owned_from_source(None)}}{inline_attr}fn to_owned_from_source(&self,source: ::core::option::Option<&::bytes::Bytes>)->Result<Self::Owned,{RT}::DecodeError>{{let _=&source;Ok({owned}{{"));
+        out.push_str(&format!("{fallback}{RT}::encoding::skip_unknown_field(tag,input,context){end};{before}result{after};Ok(cur)}}{inline_attr}fn to_owned_message(&self)->Result<Self::Owned,{RT}::DecodeError>{{self.to_owned_from_source(None)}}{inline_attr}fn to_owned_from_source(&self,source: ::core::option::Option<&::bytes::Bytes>)->Result<Self::Owned,{RT}::DecodeError>{{let _=&source;Ok({owned}{{"));
         for field in &message.fields {
             let field = self.schema.field(*field);
             let slot = member(&field.name);
