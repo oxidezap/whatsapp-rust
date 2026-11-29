@@ -4071,6 +4071,5 @@ mod tests {
     }
 }
 
-#[cfg(debug_assertions)]
 #[doc(hidden)]
 pub mod app_state;
