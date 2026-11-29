@@ -3,7 +3,6 @@
 use super::schema::*;
 use heck::{ToSnakeCase, ToUpperCamelCase};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 pub(crate) const RT: &str = "crate::protobuf";
 
@@ -513,20 +512,23 @@ impl<'a> Emitter<'a> {
                 low = low.min(number);
                 high = high.max(number);
             }
+            out.push('(');
             if low != high && (high - low) as usize == rest.len() {
-                write!(out, "({low}..={high}").unwrap();
+                out.push_str(&low.to_string());
+                out.push_str("..=");
+                out.push_str(&high.to_string());
             } else {
-                write!(out, "({first}").unwrap();
+                out.push_str(&first.to_string());
                 for number in rest {
-                    write!(out, "|{number}").unwrap();
+                    out.push('|');
+                    out.push_str(&number.to_string());
                 }
             }
-            let expected = self.expected_wire(wire);
-            writeln!(
-                out,
-                ",_)=>Err({RT}::encoding::wire_type_mismatch(tag,{expected})),"
-            )
-            .unwrap();
+            out.push_str(",_)=>Err(");
+            out.push_str(RT);
+            out.push_str("::encoding::wire_type_mismatch(tag,");
+            out.push_str(&self.expected_wire(wire));
+            out.push_str(")),\n");
         };
         for field in fields {
             let number = field.number.get();
