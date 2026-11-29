@@ -132,6 +132,39 @@ pub(crate) struct Emitter<'a> {
     unoptimized: bool,
 }
 
+#[derive(Clone, Copy)]
+enum DecodeErrorHandling {
+    Try,
+    Direct,
+}
+
+const VIEW_SCALAR_MERGERS: &[(Scalar, &str)] = &[
+    (Scalar::Bool, "merge_bool"),
+    (Scalar::Bytes, "merge_borrowed_bytes"),
+    (Scalar::String, "merge_borrowed_str"),
+    (Scalar::Double, "merge_double"),
+    (Scalar::Fixed32, "merge_fixed32"),
+    (Scalar::Fixed64, "merge_fixed64"),
+    (Scalar::Float, "merge_float"),
+    (Scalar::Int32, "merge_int32"),
+    (Scalar::Int64, "merge_int64"),
+    (Scalar::Sfixed32, "merge_sfixed32"),
+    (Scalar::Sfixed64, "merge_sfixed64"),
+    (Scalar::Sint32, "merge_sint32"),
+    (Scalar::Sint64, "merge_sint64"),
+    (Scalar::Uint32, "merge_uint32"),
+    (Scalar::Uint64, "merge_uint64"),
+];
+
+impl DecodeErrorHandling {
+    fn tokens(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Try => ("", "?"),
+            Self::Direct => ("read_or_return!(", ")"),
+        }
+    }
+}
+
 fn qualify(prefix: &str, name: &str) -> String {
     let mut path = String::with_capacity(prefix.len() + 2 + name.len());
     path.push_str(prefix);
@@ -672,49 +705,64 @@ impl<'a> Emitter<'a> {
             ),
         }
     }
+    fn read_error_handling(&self) -> DecodeErrorHandling {
+        if self.unoptimized {
+            DecodeErrorHandling::Direct
+        } else {
+            DecodeErrorHandling::Try
+        }
+    }
+
     fn read_value(&self, kind: ValueType, storage: BytesStorage, input: &str) -> String {
+        self.read_value_with(kind, storage, input, self.read_error_handling())
+    }
+
+    fn read_value_with(
+        &self,
+        kind: ValueType,
+        storage: BytesStorage,
+        input: &str,
+        error_handling: DecodeErrorHandling,
+    ) -> String {
+        let (before, after) = error_handling.tokens();
         match kind {
-            ValueType::Scalar(Scalar::String) => format!("{RT}::types::decode_string({input})?"),
-            ValueType::Scalar(Scalar::Bytes) if storage == BytesStorage::Shared => {
-                format!("{RT}::types::decode_shared_bytes({input})?")
+            ValueType::Scalar(kind) => {
+                let (reader, prefix, suffix) = match kind {
+                    Scalar::String => ("types::decode_string", "", ""),
+                    Scalar::Bytes if storage == BytesStorage::Shared => {
+                        ("types::decode_shared_bytes", "", "")
+                    }
+                    Scalar::Bytes => ("types::decode_bytes", "", ""),
+                    Scalar::Bool => ("encoding::decode_varint", "", "!=0"),
+                    Scalar::Sint32 => (
+                        "encoding::decode_varint",
+                        "{let n=",
+                        "as u32;(n>>1)as i32^-((n&1)as i32)}",
+                    ),
+                    Scalar::Sint64 => (
+                        "encoding::decode_varint",
+                        "{let n=",
+                        ";(n>>1)as i64^-((n&1)as i64)}",
+                    ),
+                    Scalar::Float => ("types::decode_fixed32", "f32::from_bits(", ")"),
+                    Scalar::Double => ("types::decode_fixed64", "f64::from_bits(", ")"),
+                    Scalar::Fixed32 => ("types::decode_fixed32", "", ""),
+                    Scalar::Fixed64 => ("types::decode_fixed64", "", ""),
+                    Scalar::Sfixed32 => ("types::decode_fixed32", "", "as i32"),
+                    Scalar::Sfixed64 => ("types::decode_fixed64", "", "as i64"),
+                    Scalar::Int32 => ("encoding::decode_varint", "", "as i32"),
+                    Scalar::Int64 => ("encoding::decode_varint", "", "as i64"),
+                    Scalar::Uint32 => ("encoding::decode_varint", "", "as u32"),
+                    Scalar::Uint64 => ("encoding::decode_varint", "", ""),
+                };
+                format!("{prefix}{before}{RT}::{reader}({input}){after}{suffix}")
             }
-            ValueType::Scalar(Scalar::Bytes) => format!("{RT}::types::decode_bytes({input})?"),
-            ValueType::Scalar(Scalar::Bool) => {
-                format!("{RT}::encoding::decode_varint({input})?!=0")
-            }
-            ValueType::Scalar(Scalar::Sint32) => format!(
-                "{{let n={RT}::encoding::decode_varint({input})?as u32;(n>>1)as i32^-((n&1)as i32)}}"
-            ),
-            ValueType::Scalar(Scalar::Sint64) => format!(
-                "{{let n={RT}::encoding::decode_varint({input})?;(n>>1)as i64^-((n&1)as i64)}}"
-            ),
-            ValueType::Scalar(Scalar::Float) => {
-                format!("f32::from_bits({RT}::types::decode_fixed32({input})?)")
-            }
-            ValueType::Scalar(Scalar::Double) => {
-                format!("f64::from_bits({RT}::types::decode_fixed64({input})?)")
-            }
-            ValueType::Scalar(Scalar::Fixed32) => format!("{RT}::types::decode_fixed32({input})?"),
-            ValueType::Scalar(Scalar::Fixed64) => format!("{RT}::types::decode_fixed64({input})?"),
-            ValueType::Scalar(Scalar::Uint64) => format!("{RT}::encoding::decode_varint({input})?"),
-            ValueType::Scalar(kind) if Self::wire(ValueType::Scalar(kind)) == 5 => format!(
-                "{RT}::types::decode_fixed32({input})?as {}",
-                Self::scalar_type(kind, storage)
-            ),
-            ValueType::Scalar(kind) if Self::wire(ValueType::Scalar(kind)) == 1 => format!(
-                "{RT}::types::decode_fixed64({input})?as {}",
-                Self::scalar_type(kind, storage)
-            ),
-            ValueType::Scalar(kind) => format!(
-                "{RT}::encoding::decode_varint({input})?as {}",
-                Self::scalar_type(kind, storage)
-            ),
             ValueType::Enumeration(id) if self.schema.enumeration(id).open => format!(
-                "{RT}::EnumValue::<{}>::from({RT}::encoding::decode_varint({input})?as i32)",
+                "{RT}::EnumValue::<{}>::from({before}{RT}::encoding::decode_varint({input}){after}as i32)",
                 self.enum_path(id)
             ),
             ValueType::Enumeration(id) => format!(
-                "<{} as {RT}::Enumeration>::from_i32({RT}::encoding::decode_varint({input})?as i32)",
+                "<{} as {RT}::Enumeration>::from_i32({before}{RT}::encoding::decode_varint({input}){after}as i32)",
                 self.enum_path(id)
             ),
             ValueType::Message(..) => unreachable!("message merge"),
@@ -1087,6 +1135,67 @@ impl<'a> Emitter<'a> {
         };
         self.for_value(field, &body)
     }
+
+    fn optional_scalar_kind(field: &Field) -> Option<Scalar> {
+        match field.shape {
+            FieldShape::Singular {
+                value: ValueType::Scalar(scalar),
+                presence: Presence::Explicit,
+                ..
+            } => Some(scalar),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn unoptimized_decode_support(&self) -> String {
+        let mut out = String::from(
+            "macro_rules! read_or_return { ($read:expr) => { match $read { Ok(value)=>value,Err(error)=>return Err(error) } }; }\n\
+             mod __optional_scalar {\n",
+        );
+        for &(scalar, name) in VIEW_SCALAR_MERGERS {
+            if !self
+                .schema
+                .fields
+                .iter()
+                .any(|field| Self::optional_scalar_kind(field) == Some(scalar))
+            {
+                continue;
+            }
+            let value = ValueType::Scalar(scalar);
+            let ty = self.view_value_type(value);
+            let read = self.view_read_with(value, "input", DecodeErrorHandling::Direct);
+            out.push_str("#[inline(always)] pub(super) fn ");
+            out.push_str(name);
+            let (lifetime, input) = match scalar {
+                Scalar::String | Scalar::Bytes => ("<'a>", "&'a [u8]"),
+                _ => ("", "&[u8]"),
+            };
+            out.push_str(lifetime);
+            out.push_str("(destination:&mut Option<");
+            out.push_str(&ty);
+            out.push_str(">,input:&mut ");
+            out.push_str(input);
+            out.push_str(")->Result<(),");
+            out.push_str(RT);
+            out.push_str("::DecodeError>{*destination=Some(");
+            out.push_str(&read);
+            out.push_str(");Ok(())}\n");
+        }
+        out.push_str("}\n");
+        out
+    }
+
+    fn optional_view_scalar_merge_name(&self, field: &Field) -> Option<&'static str> {
+        if !self.unoptimized {
+            return None;
+        }
+        let scalar = Self::optional_scalar_kind(field)?;
+        let (_, merger) = VIEW_SCALAR_MERGERS
+            .iter()
+            .find(|(kind, _)| *kind == scalar)?;
+        Some(merger)
+    }
+
     fn decode_field(&self, field: &Field) -> String {
         let slot = self.slot(field);
         let number = field.number.get();
@@ -1403,12 +1512,30 @@ impl Emitter<'_> {
         }
     }
     fn view_read(&self, value: ValueType, input: &str) -> String {
-        match value {
-            ValueType::Scalar(Scalar::String) => format!("{RT}::types::borrow_str({input})?"),
-            ValueType::Scalar(Scalar::Bytes) => format!("{RT}::types::borrow_bytes({input})?"),
-            _ => self.read_value(value, BytesStorage::Vector, input),
-        }
+        self.view_read_with(value, input, self.read_error_handling())
     }
+
+    fn view_read_with(
+        &self,
+        value: ValueType,
+        input: &str,
+        error_handling: DecodeErrorHandling,
+    ) -> String {
+        let (before, after) = error_handling.tokens();
+        let reader = match value {
+            ValueType::Scalar(Scalar::String) => "borrow_str",
+            ValueType::Scalar(Scalar::Bytes) => "borrow_bytes",
+            _ => return self.read_value_with(value, BytesStorage::Vector, input, error_handling),
+        };
+        format!("{before}{RT}::types::{reader}({input}){after}")
+    }
+    fn promotion_is_copy(value: ValueType) -> bool {
+        !matches!(
+            value,
+            ValueType::Scalar(Scalar::String | Scalar::Bytes) | ValueType::Message(..)
+        )
+    }
+
     fn promoted(&self, value: ValueType, storage: BytesStorage, input: &str) -> String {
         let dereferenced = input
             .strip_prefix('&')
@@ -1524,25 +1651,37 @@ impl Emitter<'_> {
             out.push_str(&format!("({number},{RT}::encoding::WireType::LengthDelimited)=>{{let mut packed={RT}::types::borrow_bytes(input)?;while !packed.is_empty(){{{push}}}Ok(())}},"));
         }
         out.push_str(&format!("({number},{RT}::encoding::WireType::{wn})=>{{"));
+        if let Some(merge) = self.optional_view_scalar_merge_name(field) {
+            out.push_str(self.base);
+            out.push_str("::__optional_scalar::");
+            out.push_str(merge);
+            out.push_str("(&mut self.");
+            out.push_str(&slot);
+            out.push_str(",input)},");
+            return out;
+        }
         if let ValueType::Message(id, encoding) = value {
+            let (before, after) = self.read_error_handling().tokens();
             if matches!(field.shape, FieldShape::Repeated { .. }) {
                 out.push_str(&format!(
-                    "context.register_element_memory(::std::mem::size_of::<{}<'a>>())?;",
+                    "{before}context.register_element_memory(::std::mem::size_of::<{}<'a>>()){after};",
                     self.view_path(id)
                 ));
             }
             let payload = if encoding == MessageEncoding::Group {
-                format!("{RT}::types::borrow_group(input,{number},child_context.depth())?")
+                format!(
+                    "{before}{RT}::types::borrow_group(input,{number},child_context.depth()){after}"
+                )
             } else {
-                format!("{RT}::types::borrow_bytes(input)?")
+                format!("{before}{RT}::types::borrow_bytes(input){after}")
             };
             out.push_str(&format!(
-                "let child_context=context.descend()?;let payload={payload};"
+                "let child_context={before}context.descend(){after};let payload={payload};"
             ));
             match field.shape{
-                FieldShape::Singular{..}=>out.push_str(&format!("if let Some(value)=self.{slot}.as_mut(){{{RT}::view::merge_generated_view(value,payload,child_context)?;}}else{{self.{slot}={RT}::MessageFieldView::set(<{}<'a>as {RT}::MessageView<'a>>::decode_view_with_ctx(payload,child_context)?);}}",self.view_path(id))),
-                FieldShape::Repeated{..}=>out.push_str(&format!("self.{slot}.push(<{}<'a>as {RT}::MessageView<'a>>::decode_view_with_ctx(payload,child_context)?);",self.view_path(id))),
-                FieldShape::Oneof{owner,..}=>{let path=self.view_oneof_path(owner);let variant=ident(&upper_camel(&field.name));out.push_str(&format!("if let Some({path}::{variant}(value))=&mut self.{slot}{{{RT}::view::merge_generated_view(value.as_mut(),payload,child_context)?;}}else{{self.{slot}=Some({path}::{variant}(::std::boxed::Box::new(<{}<'a>as {RT}::MessageView<'a>>::decode_view_with_ctx(payload,child_context)?)));}}",self.view_path(id)));},_=>unreachable!(),
+                FieldShape::Singular{..}=>out.push_str(&format!("if let Some(value)=self.{slot}.as_mut(){{{before}{RT}::view::merge_generated_view(value,payload,child_context){after};}}else{{self.{slot}={RT}::MessageFieldView::set({before}<{}<'a>as {RT}::MessageView<'a>>::decode_view_with_ctx(payload,child_context){after});}}",self.view_path(id))),
+                FieldShape::Repeated{..}=>out.push_str(&format!("self.{slot}.push({before}<{}<'a>as {RT}::MessageView<'a>>::decode_view_with_ctx(payload,child_context){after});",self.view_path(id))),
+                FieldShape::Oneof{owner,..}=>{let path=self.view_oneof_path(owner);let variant=ident(&upper_camel(&field.name));out.push_str(&format!("if let Some({path}::{variant}(value))=&mut self.{slot}{{{before}{RT}::view::merge_generated_view(value.as_mut(),payload,child_context){after};}}else{{self.{slot}=Some({path}::{variant}(::std::boxed::Box::new({before}<{}<'a>as {RT}::MessageView<'a>>::decode_view_with_ctx(payload,child_context){after})));}}",self.view_path(id)));},_=>unreachable!(),
             }
         } else {
             if matches!(field.shape, FieldShape::Repeated { .. })
@@ -1597,6 +1736,7 @@ impl Emitter<'_> {
     }
     fn view_source(&self, message: &Message, id: MessageId) -> String {
         let inline_attr = if self.unoptimized { "#[inline] " } else { "" };
+        let (before, after) = self.read_error_handling().tokens();
         let name = ident(&format!("{}View", message.name));
         let owned = self.message_path(id);
         let mut required_bits = BTreeMap::new();
@@ -1713,7 +1853,7 @@ impl Emitter<'_> {
         } else {
             "match(tag.field_number(),tag.wire_type()){ "
         };
-        out.push_str(&format!("impl<'a>{RT}::MessageView<'a> for {name}<'a>{{type Owned={owned};{inline_attr}fn decode_view_with_ctx(input:&'a[u8],context:{RT}::DecodeContext<'_>)->Result<Self,{RT}::DecodeError>{{let mut value=Self::default();{RT}::view::merge_generated_view(&mut value,input,context)?;Ok(value)}}{inline_attr}fn merge_view_field(&mut self,tag:{RT}::encoding::Tag,cur:&'a[u8],_before_tag:&'a[u8],context:{RT}::DecodeContext<'_>)->Result<&'a[u8],{RT}::DecodeError>{{let _=&context;let mut cur=cur;let input=&mut cur;let result={dispatch}"));
+        out.push_str(&format!("impl<'a>{RT}::MessageView<'a> for {name}<'a>{{type Owned={owned};{inline_attr}fn decode_view_with_ctx(input:&'a[u8],context:{RT}::DecodeContext<'_>)->Result<Self,{RT}::DecodeError>{{let mut value=Self::default();{before}{RT}::view::merge_generated_view(&mut value,input,context){after};Ok(value)}}{inline_attr}fn merge_view_field(&mut self,tag:{RT}::encoding::Tag,cur:&'a[u8],_before_tag:&'a[u8],context:{RT}::DecodeContext<'_>)->Result<&'a[u8],{RT}::DecodeError>{{let _=&context;let mut cur=cur;let input=&mut cur;let result={dispatch}"));
         for field in &message.fields {
             out.push_str(
                 &self.view_decode_field(
@@ -1732,7 +1872,7 @@ impl Emitter<'_> {
         } else {
             ("_=>", ",}")
         };
-        out.push_str(&format!("{fallback}{RT}::encoding::skip_unknown_field(tag,input,context){end};result?;Ok(cur)}}{inline_attr}fn to_owned_message(&self)->Result<Self::Owned,{RT}::DecodeError>{{self.to_owned_from_source(None)}}{inline_attr}fn to_owned_from_source(&self,source: ::core::option::Option<&::bytes::Bytes>)->Result<Self::Owned,{RT}::DecodeError>{{let _=&source;Ok({owned}{{"));
+        out.push_str(&format!("{fallback}{RT}::encoding::skip_unknown_field(tag,input,context){end};{before}result{after};Ok(cur)}}{inline_attr}fn to_owned_message(&self)->Result<Self::Owned,{RT}::DecodeError>{{self.to_owned_from_source(None)}}{inline_attr}fn to_owned_from_source(&self,source: ::core::option::Option<&::bytes::Bytes>)->Result<Self::Owned,{RT}::DecodeError>{{let _=&source;Ok({owned}{{"));
         for field in &message.fields {
             let field = self.schema.field(*field);
             let slot = member(&field.name);
@@ -1744,6 +1884,10 @@ impl Emitter<'_> {
                 } => format!(
                     "match self.{slot}.as_option(){{Some(v)=>{RT}::MessageField::some({RT}::MessageView::to_owned_from_source(v,source)?),None=>{RT}::MessageField::none()}}"
                 ),
+                FieldShape::Singular {
+                    value,
+                    presence: Presence::Explicit,
+                } if self.unoptimized && Self::promotion_is_copy(value) => format!("self.{slot}"),
                 FieldShape::Singular {
                     value,
                     presence: Presence::Explicit,
@@ -1759,6 +1903,15 @@ impl Emitter<'_> {
                     ..
                 } => format!(
                     "self.{slot}.iter().map(|v|{RT}::MessageView::to_owned_from_source(v,source)).collect::<Result<_,{RT}::DecodeError>>()?"
+                ),
+                FieldShape::Repeated { value, .. }
+                    if self.unoptimized && Self::promotion_is_copy(value) =>
+                {
+                    format!("self.{slot}.to_vec()")
+                }
+                FieldShape::Repeated { value, .. } if self.unoptimized => format!(
+                    "self.{slot}.iter().map(|v|{}).collect()",
+                    self.promoted(value, field.bytes_storage, "v")
                 ),
                 FieldShape::Repeated { value, .. } => format!(
                     "self.{slot}.iter().map(|v|Ok({})).collect::<Result<_,{RT}::DecodeError>>()?",
