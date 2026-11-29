@@ -95,12 +95,21 @@ pub fn parse_sync_patch_list_ref(node: &NodeRef<'_>) -> Result<(PatchList, Optio
 /// Borrowed counterpart of [`parse_patch_lists`], for the same reason as
 /// [`parse_patch_list_ref`].
 pub fn parse_patch_lists_ref(node: &NodeRef<'_>) -> Result<Vec<PatchList>> {
-    parse_sync_patch_lists_ref(node).map(|lists| lists.into_iter().map(|(list, _)| list).collect())
+    iter_sync_patch_lists_ref(node)?
+        .map(|entry| entry.map(|(list, _)| list))
+        .collect()
 }
 
 /// Borrowed counterpart of multi-collection sync parsing that preserves each
 /// collection node's optional `version` attribute alongside its decoded [`PatchList`].
 pub fn parse_sync_patch_lists_ref(node: &NodeRef<'_>) -> Result<Vec<(PatchList, Option<u64>)>> {
+    iter_sync_patch_lists_ref(node)?.collect()
+}
+
+/// Decode collections in response order without an intermediate list.
+pub fn iter_sync_patch_lists_ref(
+    node: &NodeRef<'_>,
+) -> Result<impl Iterator<Item = Result<(PatchList, Option<u64>)>>> {
     let sync_node = if node.tag == "sync" {
         node
     } else {
@@ -108,15 +117,12 @@ pub fn parse_sync_patch_lists_ref(node: &NodeRef<'_>) -> Result<Vec<(PatchList, 
             .ok_or(PatchDecodeError::MissingSyncNode)?
     };
 
-    let Some(children) = sync_node.children() else {
-        return Ok(Vec::new());
-    };
-
-    children
+    Ok(sync_node
+        .children()
+        .unwrap_or_default()
         .iter()
         .filter(|c| c.tag == "collection")
-        .map(parse_single_collection_with_version_ref)
-        .collect()
+        .map(parse_single_collection_with_version_ref))
 }
 
 pub fn parse_patch_lists(node: &Node) -> Result<Vec<PatchList>> {
