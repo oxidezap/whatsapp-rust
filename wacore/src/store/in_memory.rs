@@ -1235,7 +1235,12 @@ impl AppSyncStore for InMemoryBackend {
                 m.value_mac.as_slice().into(),
             );
         }
-        apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
+        if label_commit.is_none() && name == crate::appstate::schemas::WAPatchName::Regular.as_str()
+        {
+            s.labels = None;
+        } else {
+            apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
+        }
         s.versions.insert(name.to_string(), state);
         Ok(())
     }

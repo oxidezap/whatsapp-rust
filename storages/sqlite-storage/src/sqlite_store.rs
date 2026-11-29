@@ -3216,6 +3216,11 @@ impl SqliteStore {
                                 )
                             }
                             OwnedAppStateMacBatch::Snapshot(macs) => {
+                                if label_commit.is_none()
+                                    && name == wacore::appstate::schemas::WAPatchName::Regular.as_str()
+                                {
+                                    delete_sqlite_label_projection(conn, device_id, &name)?;
+                                }
                                 diesel::delete(
                                     app_state_mutation_macs::table
                                         .filter(app_state_mutation_macs::name.eq(&name))

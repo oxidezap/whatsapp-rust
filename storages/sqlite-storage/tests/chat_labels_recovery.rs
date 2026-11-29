@@ -848,6 +848,62 @@ async fn independent_shared_cache_pools_read_one_committed_label_version() {
 }
 
 #[tokio::test]
+async fn sqlite_snapshot_without_labels_invalidates_an_equal_version_projection() {
+    let fixture = fixture::Fixture::new();
+    let db = SqliteDatabase::open(&fixture.url(), Default::default())
+        .await
+        .unwrap();
+    let store = db.provision_device(1).await.unwrap();
+    let state = HashState {
+        version: 42,
+        hash: [1; 128],
+        bootstrapped: true,
+        ..Default::default()
+    };
+    store
+        .commit_snapshot_with_labels(
+            "regular",
+            state.clone(),
+            &[],
+            Some(LabelCommit {
+                replace: true,
+                ops: &[LabelMutationOp::UpsertLabel(custom_label("1", "Old", None))],
+            }),
+        )
+        .await
+        .unwrap();
+    let replacement = HashState {
+        hash: [2; 128],
+        ..state
+    };
+    store
+        .commit_snapshot_with_labels("regular", replacement.clone(), &[], None)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.read_chat_labels().await.unwrap().sync_state,
+        ChatLabelsSyncState::Uninitialized
+    );
+    assert_eq!(
+        store.get_version("regular").await.unwrap().unwrap().hash,
+        replacement.hash
+    );
+    store
+        .commit_snapshot_with_labels(
+            "regular",
+            replacement,
+            &[],
+            Some(LabelCommit {
+                replace: true,
+                ops: &[],
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(store.read_chat_labels().await.unwrap().is_complete_empty());
+}
+
+#[tokio::test]
 async fn sqlite_labelless_regular_commit_invalidates_stale_label_projection() {
     let fixture = fixture::Fixture::new();
     let db = SqliteDatabase::open(&fixture.url(), Default::default())

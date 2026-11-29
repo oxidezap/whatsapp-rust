@@ -135,6 +135,34 @@ fn downstream_consumer_commits_and_reads_chat_labels() {
         let view = store.read_chat_labels().await.unwrap();
         assert_eq!(view.sync_state, ChatLabelsSyncState::Synced { version: 1 });
         assert_eq!(view.labels_for_chat(&jid).len(), 1);
+
+        let replacement = HashState {
+            version: 1,
+            hash: [2; 128],
+            bootstrapped: true,
+            ..Default::default()
+        };
+        store
+            .commit_snapshot_with_labels("regular", replacement.clone(), &[], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.read_chat_labels().await.unwrap().sync_state,
+            ChatLabelsSyncState::Uninitialized
+        );
+        store
+            .commit_snapshot_with_labels(
+                "regular",
+                replacement,
+                &[],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &[],
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(store.read_chat_labels().await.unwrap().is_complete_empty());
     });
 }
 

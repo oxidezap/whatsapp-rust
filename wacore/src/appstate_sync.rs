@@ -1698,6 +1698,18 @@ impl AppStateProcessor {
         prepared: PreparedPatchList,
         validate_macs: bool,
     ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
+        self.process_prepared_patch_list_tracking_baseline(prepared, validate_macs, &mut false)
+            .await
+    }
+
+    /// Record whether any page in this task committed a fresh baseline.
+    #[doc(hidden)]
+    pub async fn process_prepared_patch_list_tracking_baseline(
+        &self,
+        prepared: PreparedPatchList,
+        validate_macs: bool,
+        baseline_established: &mut bool,
+    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         let PreparedPatchList { list, error } = prepared;
         if let Some(error) = error {
             return Err(error.into());
@@ -1710,7 +1722,12 @@ impl AppStateProcessor {
                 .unwrap_or_default();
             return Ok((Vec::new(), state, list));
         }
-        Box::pin(self.process_patch_list(list, validate_macs)).await
+        Box::pin(self.process_patch_list_tracking_baseline(
+            list,
+            validate_macs,
+            baseline_established,
+        ))
+        .await
     }
 
     /// Process already-parsed patch lists and download any external blobs.
@@ -1804,7 +1821,7 @@ impl AppStateProcessor {
             return Ok((Vec::new(), state, pl));
         }
 
-        Box::pin(self.process_patch_list(pl, validate_macs)).await
+        Box::pin(self.process_patch_list_tracking_baseline(pl, validate_macs, &mut false)).await
     }
 
     /// Process one patch list whose external blobs have already been inlined.
@@ -1812,11 +1829,21 @@ impl AppStateProcessor {
     /// If a later patch fails after earlier mutations were committed, the error
     /// contains [`AppStateProcessingErrorKind::CommittedMutations`]. Its mutations still require
     /// dispatch, and its state is the last committed cursor.
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.process_list", level = "debug", skip_all, fields(name = ?pl.name), err(Debug)))]
     pub async fn process_patch_list(
+        &self,
+        pl: PatchList,
+        validate_macs: bool,
+    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
+        self.process_patch_list_tracking_baseline(pl, validate_macs, &mut false)
+            .await
+    }
+
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.process_list", level = "debug", skip_all, fields(name = ?pl.name), err(Debug)))]
+    async fn process_patch_list_tracking_baseline(
         &self,
         mut pl: PatchList,
         validate_macs: bool,
+        baseline_established: &mut bool,
     ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         // Arc so each blocking closure's handoff is a refcount bump, not a map copy.
         let keys_map = Arc::new(self.prefetch_keys(&pl).await?);
@@ -1861,6 +1888,7 @@ impl AppStateProcessor {
                 validate_macs,
             ))
             .await?;
+            *baseline_established = true;
         }
 
         // WA Web AntiTampering: an unsynced collection (empty ltHash) can only be
@@ -1870,7 +1898,8 @@ impl AppStateProcessor {
         // the version so the next sync no longer requests a snapshot. Mark the
         // collection retryable instead; the version stays 0, so the refetch re-requests
         // a snapshot. (whatsmeow/WA Web force a snapshot re-sync here.)
-        if progress.state.version == 0 && progress.state.hash == [0u8; 128] {
+        let starts_at_genesis = progress.state.version == 0 && progress.state.hash == [0u8; 128];
+        if starts_at_genesis {
             let first_version = pl
                 .patches
                 .first()
@@ -1933,6 +1962,7 @@ impl AppStateProcessor {
             }
         }
         pl.patches = processed_patches;
+        *baseline_established |= starts_at_genesis && patch_count != 0;
 
         // Handle case where we only have a snapshot and no patches
         if pl.patches.is_empty() && pl.snapshot.is_some() {
@@ -1994,6 +2024,7 @@ impl AppStateProcessor {
                     regular_label_commit(collection_name, empty_genesis, &[]),
                 )
                 .await?;
+            *baseline_established |= empty_genesis;
         }
 
         Ok((progress.new_mutations, progress.state, pl))

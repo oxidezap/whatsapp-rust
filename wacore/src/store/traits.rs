@@ -1055,6 +1055,9 @@ pub trait AppSyncStore: Send + Sync {
     /// when applicable). Backends must perform this in a single transaction or
     /// shared lock so snapshot MACs, version state, and label projection commit
     /// atomically.
+    ///
+    /// For `regular`, `None` invalidates the projection. Pass a replacement
+    /// commit with no operations to record a confirmed empty projection.
     async fn commit_snapshot_with_labels(
         &self,
         name: &str,

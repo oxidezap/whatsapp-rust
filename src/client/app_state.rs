@@ -861,11 +861,11 @@ async fn has_complete_task_conflict_baseline(
     backend: &dyn wacore::store::traits::Backend,
     name: WAPatchName,
     full_sync: bool,
-    replayed_in_task: bool,
+    baseline_established: bool,
     new_state: &wacore::appstate::hash::HashState,
 ) -> Result<bool, AppStateSyncFailure> {
     if full_sync {
-        return Ok(replayed_in_task && new_state.bootstrapped);
+        return Ok(baseline_established && new_state.bootstrapped);
     }
     if name == WAPatchName::Regular && regular_labels_are_partial(backend).await? {
         return Ok(false);
@@ -2709,15 +2709,11 @@ impl Client {
         let mut state = stored.unwrap_or_default();
 
         let mut has_more = true;
-        let mut want_snapshot = full_sync;
         let mut unserved_snapshot_version: Option<u64> = None;
-        let mut replayed_in_task = false;
+        let mut baseline_established = false;
         // Safety cap to prevent infinite loops if the server keeps returning
         // has_more_patches=true without advancing the version (WA Web uses 500).
         let mut pages = Pagination::default();
-        // Every exit below still falls through to `set_version`: the pages
-        // already applied are durable whether or not the rest arrived. Only
-        // what the caller is told changes.
         let mut outcome = SyncOutcome::Completed;
 
         while has_more {
@@ -2741,6 +2737,7 @@ impl Client {
                 outcome = SyncOutcome::Deferred;
                 break;
             };
+            let want_snapshot = full_sync && !baseline_established;
             debug!(target: "Client/AppState", "Fetching app state patch batch: name={:?} want_snapshot={want_snapshot} version={} full_sync={} has_more_previous={}", name, state.version, full_sync, has_more);
 
             // See the batched builder: `version` is unconditional, matching
@@ -2770,10 +2767,7 @@ impl Client {
                 wacore::appstate::patch_decode::parse_sync_patch_list_ref(resp.get())?;
             let served_data = pl.error.is_none()
                 && (pl.snapshot.is_some() || pl.snapshot_ref.is_some() || !pl.patches.is_empty());
-            if served_data {
-                unserved_snapshot_version = None;
-                replayed_in_task = true;
-            } else if want_snapshot && pl.error.is_none() {
+            if want_snapshot && !served_data && pl.error.is_none() {
                 if let Some(v) = server_version.filter(|&v| v > 0) {
                     unserved_snapshot_version = Some(v);
                 }
@@ -2819,21 +2813,27 @@ impl Client {
                 return Err(AppStateSyncFailureKind::DecodeKeysMissing(name).into());
             }
 
-            let (mutations, new_state, list) =
-                match proc.process_prepared_patch_list(prepared, true).await {
-                    Ok(applied) => applied,
-                    Err(error) => {
-                        // The single-collection path fails the same way the batched
-                        // one does and deserves the same escalation; without it, a
-                        // collection would recover only when its failure happened to
-                        // arrive in a batch.
-                        let error = self
-                            .dispatch_committed_mutations_from_error(error, full_sync, full_sync)
-                            .await;
-                        self.escalate_to_snapshot_recovery(name, &error).await;
-                        return Err(error);
-                    }
-                };
+            let (mutations, new_state, list) = match proc
+                .process_prepared_patch_list_tracking_baseline(
+                    prepared,
+                    true,
+                    &mut baseline_established,
+                )
+                .await
+            {
+                Ok(applied) => applied,
+                Err(error) => {
+                    // The single-collection path fails the same way the batched
+                    // one does and deserves the same escalation; without it, a
+                    // collection would recover only when its failure happened to
+                    // arrive in a batch.
+                    let error = self
+                        .dispatch_committed_mutations_from_error(error, full_sync, full_sync)
+                        .await;
+                    self.escalate_to_snapshot_recovery(name, &error).await;
+                    return Err(error);
+                }
+            };
             let decode_elapsed = self
                 .runtime
                 .monotonic_time()
@@ -2883,7 +2883,7 @@ impl Client {
                             &*backend,
                             name,
                             full_sync,
-                            replayed_in_task,
+                            baseline_established,
                             &new_state,
                         ))
                         .await? =>
@@ -2919,12 +2919,11 @@ impl Client {
 
             state = new_state;
             has_more = list.has_more_patches;
-            // After a snapshot or patch batch lands, stop asking for a snapshot on subsequent pages;
-            // keep want_snapshot=true if an intermediate page delivered neither snapshot nor patches.
-            if served_data {
-                want_snapshot = false;
-            }
             debug!(target: "Client/AppState", "After processing batch name={:?} has_more={has_more} new_version={}", name, state.version);
+        }
+
+        if full_sync && (!baseline_established || !state.bootstrapped) {
+            outcome = SyncOutcome::Deferred;
         }
 
         // No version write here. `process_patch_list` persists each page as it
@@ -8745,6 +8744,57 @@ mod await_connection_tests {
 #[cfg(test)]
 mod sync_outcome_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn explicit_full_sync_needs_a_new_baseline_after_an_empty_reply() {
+        use wacore::appstate::hash::HashState;
+
+        for stored in [
+            None,
+            Some(HashState {
+                version: 42,
+                hash: [7; 128],
+                bootstrapped: true,
+                ..Default::default()
+            }),
+        ] {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            crate::test_utils::authenticate_iq_test_client(&client);
+            let backend = client.persistence_manager.backend();
+            let name = WAPatchName::Regular;
+            if let Some(state) = &stored {
+                backend
+                    .set_version(name.as_str(), state.clone())
+                    .await
+                    .unwrap();
+            }
+            let server = async {
+                let request = crate::test_utils::decode_sent_iq(&transport, 0).await;
+                let id = request.get().attrs().optional_string("id").unwrap();
+                let response = batch_result(&id, &[(name.as_str(), None)]);
+                crate::test_utils::answer_iq(&client, &id, &response).await;
+            };
+            let (result, ()) = tokio::join!(client.process_app_state_sync_task(name, true), server);
+            let expected = if let Some(state) = &stored {
+                assert_eq!(
+                    backend
+                        .get_version(name.as_str())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .hash,
+                    state.hash
+                );
+                SyncOutcome::Deferred
+            } else {
+                let state = backend.get_version(name.as_str()).await.unwrap().unwrap();
+                assert_eq!(state.version, 0);
+                assert!(state.bootstrapped);
+                SyncOutcome::Completed
+            };
+            assert_eq!(result.unwrap(), expected);
+        }
+    }
 
     /// Sets up a client that can reach the server, so a test can then take one
     /// signal away and see what the guard makes of it.
