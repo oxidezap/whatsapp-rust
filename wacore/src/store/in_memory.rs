@@ -2150,6 +2150,19 @@ impl DeviceStore for InMemoryBackend {
         for (k, v) in &state.mutation_macs {
             bytes += k.collection.len() + k.index_mac.len() + v.len();
         }
+        if let Some(proj) = state.labels.as_deref() {
+            bytes += size_of::<InMemoryLabelProjection>();
+            account!(proj.chat_labels, |k: &String, v: &ChatLabel| {
+                k.capacity() + v.id.capacity() + v.name.capacity()
+            });
+            account!(
+                proj.chat_label_memberships,
+                |(lid, jid): &(String, String), _: &Option<i64>| lid.capacity() + jid.capacity()
+            );
+            if proj.sync_state.is_some() {
+                rows += 1;
+            }
+        }
         account!(
             state.sender_key_devices,
             |k: &String, v: &HashMap<String, bool>| {
@@ -4536,5 +4549,52 @@ mod tests {
         assert_eq!(report.memory_bytes, None);
         assert_eq!(report.pages, None);
         assert_eq!(report.total_bytes(), 0, "an absent figure totals as zero");
+    }
+
+    #[tokio::test]
+    async fn resource_report_counts_and_clears_label_projection() {
+        let backend = InMemoryBackend::new();
+        let empty = backend.resource_report().await;
+        assert_eq!(empty.memory_bytes, Some(0));
+        assert_eq!(empty.pages, Some(0));
+
+        let chat_jid: wacore_binary::Jid = "12025550111@s.whatsapp.net".parse().unwrap();
+        let mut label = ChatLabel::new("10", "Customers");
+        label.list_type = Some(5);
+        let ops = [
+            LabelMutationOp::UpsertLabel(label),
+            LabelMutationOp::UpsertMembership(crate::types::labels::ChatLabelMembership::new(
+                "10", chat_jid,
+            )),
+        ];
+        backend
+            .commit_snapshot_with_labels(
+                "regular",
+                HashState {
+                    version: 1,
+                    hash: [1; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                &[],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &ops,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let populated = backend.resource_report().await;
+        assert!(populated.memory_bytes.unwrap() > size_of::<InMemoryLabelProjection>() as u64);
+        assert!(populated.pages.unwrap() >= 4);
+
+        backend.delete_version("regular").await.unwrap();
+        let cleared = backend.resource_report().await;
+        assert_eq!(cleared.pages, Some(0));
+        assert!(
+            populated.memory_bytes.unwrap() - cleared.memory_bytes.unwrap()
+                >= size_of::<InMemoryLabelProjection>() as u64
+        );
     }
 }
