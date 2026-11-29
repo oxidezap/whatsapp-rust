@@ -11,7 +11,7 @@ description = "Tokio-based WebSocket transport for whatsapp-rust"
 [features]
 default = []
 # Raw byte streams; Noise and WhatsApp framing remain in wacore.
-tcp = ["tokio/net", "tokio/io-util"]
+tcp = ["tokio/net", "tokio/io-util", "tokio/macros"]
 # Skip TLS certificate verification (for testing with mock servers)
 danger-skip-tls-verify = []
 
@@ -24,7 +24,7 @@ futures-util = { version = "0.3.33", default-features = false, features = ["sink
 http = "1.5.0"
 log = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring"] }
 tokio-websockets = { version = "0.13.3", features = [
     "client",

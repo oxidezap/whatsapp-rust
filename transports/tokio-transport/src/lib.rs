@@ -361,6 +361,26 @@ fn handoff_bytes(payload: tokio_websockets::Payload) -> Bytes {
     }
 }
 
+macro_rules! until_shutdown {
+    ($shutdown:expr, $future:expr) => {{
+        let mut work = ::std::pin::pin!($future);
+        let mut stop = ::std::pin::pin!(($shutdown).changed());
+        ::std::future::poll_fn(|cx| {
+            if !tokio::task::coop::has_budget_remaining() {
+                // Register a wake without spending budget before polling the branches.
+                let _ = tokio::task::coop::poll_proceed(cx);
+                return ::std::task::Poll::Pending;
+            }
+            if ::std::future::Future::poll(stop.as_mut(), cx).is_ready() {
+                ::std::task::Poll::Ready(None)
+            } else {
+                ::std::future::Future::poll(work.as_mut(), cx).map(Some)
+            }
+        })
+        .await
+    }};
+}
+
 async fn read_pump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut stream: SplitStream<WebSocketStream<S>>,
     tx: async_channel::Sender<TransportEvent>,
@@ -372,51 +392,49 @@ async fn read_pump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // abrupt EOF or a read error in the logs.
     let mut reason = DisconnectReason::Unknown;
     loop {
-        tokio::select! {
-            biased;
-            _ = shutdown.changed() => break,
-            next = stream.next() => match next {
-                Some(Ok(msg)) if msg.is_binary() => {
-                    let payload = msg.into_payload();
-                    debug!("<-- Received WebSocket data: {} bytes", payload.len());
-                    let bytes = handoff_bytes(payload);
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.changed() => break,
-                        r = tx.send(TransportEvent::DataReceived(bytes)) => {
-                            if r.is_err() {
-                                warn!("Event receiver dropped");
-                                break;
-                            }
-                        }
-                    }
-                }
-                Some(Ok(msg)) if msg.is_close() => {
-                    reason = match msg.as_close() {
-                        Some((code, text)) => DisconnectReason::ServerClose {
-                            code: Some(u16::from(code)),
-                            reason: text.to_owned(),
-                        },
-                        None => DisconnectReason::ServerClose {
-                            code: None,
-                            reason: String::new(),
-                        },
-                    };
-                    debug!("Received close frame: {reason}");
+        let Some(next) = until_shutdown!(shutdown, stream.next()) else {
+            break;
+        };
+        match next {
+            Some(Ok(msg)) if msg.is_binary() => {
+                let payload = msg.into_payload();
+                debug!("<-- Received WebSocket data: {} bytes", payload.len());
+                let bytes = handoff_bytes(payload);
+                let Some(result) =
+                    until_shutdown!(shutdown, tx.send(TransportEvent::DataReceived(bytes)))
+                else {
+                    break;
+                };
+                if result.is_err() {
+                    warn!("Event receiver dropped");
                     break;
                 }
-                Some(Ok(_)) => {} // ping/pong/text handled by tokio-websockets
-                Some(Err(e)) => {
-                    reason = DisconnectReason::ReadError(e.to_string());
-                    warn!("WebSocket read error: {e}");
-                    break;
-                }
-                None => {
-                    reason = DisconnectReason::StreamEnded;
-                    debug!("WebSocket stream ended");
-                    break;
-                }
-            },
+            }
+            Some(Ok(msg)) if msg.is_close() => {
+                reason = match msg.as_close() {
+                    Some((code, text)) => DisconnectReason::ServerClose {
+                        code: Some(u16::from(code)),
+                        reason: text.to_owned(),
+                    },
+                    None => DisconnectReason::ServerClose {
+                        code: None,
+                        reason: String::new(),
+                    },
+                };
+                debug!("Received close frame: {reason}");
+                break;
+            }
+            Some(Ok(_)) => {} // ping/pong/text handled by tokio-websockets
+            Some(Err(e)) => {
+                reason = DisconnectReason::ReadError(e.to_string());
+                warn!("WebSocket read error: {e}");
+                break;
+            }
+            None => {
+                reason = DisconnectReason::StreamEnded;
+                debug!("WebSocket stream ended");
+                break;
+            }
         }
     }
 
@@ -427,11 +445,7 @@ async fn read_pump<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         )
         .await;
     } else {
-        tokio::select! {
-            biased;
-            _ = shutdown.changed() => {}
-            _ = tx.send(TransportEvent::Disconnected(reason)) => {}
-        }
+        let _ = until_shutdown!(shutdown, tx.send(TransportEvent::Disconnected(reason)));
     }
 }
 
@@ -691,6 +705,50 @@ fn connect_error(error: tokio_websockets::Error) -> TokioTransportError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn read_selector_prioritizes_shutdown() {
+        let (signal, mut shutdown) = tokio::sync::watch::channel(false);
+        signal.send_replace(true);
+        let result = until_shutdown!(
+            shutdown,
+            std::future::poll_fn(|_| -> std::task::Poll<()> {
+                panic!("read was polled after shutdown");
+            })
+        );
+        assert_eq!(result, None);
+    }
+
+    #[tokio::test]
+    async fn read_selector_yields_when_task_budget_is_spent() {
+        use std::cell::Cell;
+        use std::future::poll_fn;
+        use std::pin::pin;
+        use std::task::Poll;
+
+        let (signal, mut shutdown) = tokio::sync::watch::channel(false);
+        let polled = Cell::new(false);
+        let mut future = pin!(async {
+            until_shutdown!(
+                shutdown,
+                poll_fn(|_| {
+                    polled.set(true);
+                    Poll::Ready(())
+                })
+            )
+        });
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::consume_budget().await;
+        }
+        poll_fn(|cx| {
+            assert!(future.as_mut().poll(cx).is_pending());
+            assert!(!polled.get());
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(future.await, Some(()));
+        drop(signal);
+    }
 
     /// A large read must reach the frame decoder as a uniquely-owned `Bytes`
     /// or `feed_owned` cannot adopt it. The production input is always shared

@@ -55,10 +55,9 @@ pub async fn shutdown_signal() {
         }
     }
 
-    tokio::select! {
-        _ = wait(&mut sigint) => {}
-        _ = wait(&mut sigterm) => {}
-    }
+    let sigint = std::pin::pin!(wait(&mut sigint));
+    let sigterm = std::pin::pin!(wait(&mut sigterm));
+    let _ = futures::future::select(sigint, sigterm).await;
 }
 
 /// Non-Unix fallback: Ctrl+C is the only portable stop signal Tokio exposes.

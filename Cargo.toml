@@ -263,6 +263,7 @@ voip-engine-wacore = ["voip-control", "wacore/voip"]
 voip-relay-native = [
     "voip-runtime",
     "tokio-runtime",
+    "tokio/macros",
     "tokio/net",
     "dep:rtc-dtls",
     "dep:rtc-sctp",
@@ -318,7 +319,7 @@ scopeguard = "1.2"
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"], optional = true }
+tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
 tracing = { workspace = true, optional = true }
 wacore = { workspace = true }
 wacore-binary = { workspace = true }
