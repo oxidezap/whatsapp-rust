@@ -31,6 +31,9 @@ pub fn write_whatsapp(
 ) -> io::Result<()> {
     let mut out = BufWriter::new(std::fs::File::create(path)?);
     let emitter = Emitter::new(schema, base, unoptimized);
+    if unoptimized {
+        out.write_all(emitter.optional_view_scalar_helpers().as_bytes())?;
+    }
     emitter.modules(true).render(&emitter, &mut out)?;
     out.flush()
 }

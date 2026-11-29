@@ -132,6 +132,39 @@ pub(crate) struct Emitter<'a> {
     unoptimized: bool,
 }
 
+#[derive(Clone, Copy)]
+enum DecodeErrorHandling {
+    Try,
+    Direct,
+}
+
+const VIEW_SCALAR_MERGERS: &[(Scalar, &str)] = &[
+    (Scalar::Bool, "merge_bool"),
+    (Scalar::Bytes, "merge_borrowed_bytes"),
+    (Scalar::String, "merge_borrowed_str"),
+    (Scalar::Double, "merge_double"),
+    (Scalar::Fixed32, "merge_fixed32"),
+    (Scalar::Fixed64, "merge_fixed64"),
+    (Scalar::Float, "merge_float"),
+    (Scalar::Int32, "merge_int32"),
+    (Scalar::Int64, "merge_int64"),
+    (Scalar::Sfixed32, "merge_sfixed32"),
+    (Scalar::Sfixed64, "merge_sfixed64"),
+    (Scalar::Sint32, "merge_sint32"),
+    (Scalar::Sint64, "merge_sint64"),
+    (Scalar::Uint32, "merge_uint32"),
+    (Scalar::Uint64, "merge_uint64"),
+];
+
+impl DecodeErrorHandling {
+    fn tokens(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Try => ("", "?"),
+            Self::Direct => ("read_or_return!(", ")"),
+        }
+    }
+}
+
 fn qualify(prefix: &str, name: &str) -> String {
     let mut path = String::with_capacity(prefix.len() + 2 + name.len());
     path.push_str(prefix);
@@ -673,48 +706,55 @@ impl<'a> Emitter<'a> {
         }
     }
     fn read_value(&self, kind: ValueType, storage: BytesStorage, input: &str) -> String {
+        self.read_value_with(kind, storage, input, DecodeErrorHandling::Try)
+    }
+
+    fn read_value_with(
+        &self,
+        kind: ValueType,
+        storage: BytesStorage,
+        input: &str,
+        error_handling: DecodeErrorHandling,
+    ) -> String {
+        let (before, after) = error_handling.tokens();
         match kind {
-            ValueType::Scalar(Scalar::String) => format!("{RT}::types::decode_string({input})?"),
-            ValueType::Scalar(Scalar::Bytes) if storage == BytesStorage::Shared => {
-                format!("{RT}::types::decode_shared_bytes({input})?")
+            ValueType::Scalar(kind) => {
+                let (reader, prefix, suffix) = match kind {
+                    Scalar::String => ("types::decode_string", "", ""),
+                    Scalar::Bytes if storage == BytesStorage::Shared => {
+                        ("types::decode_shared_bytes", "", "")
+                    }
+                    Scalar::Bytes => ("types::decode_bytes", "", ""),
+                    Scalar::Bool => ("encoding::decode_varint", "", "!=0"),
+                    Scalar::Sint32 => (
+                        "encoding::decode_varint",
+                        "{let n=",
+                        "as u32;(n>>1)as i32^-((n&1)as i32)}",
+                    ),
+                    Scalar::Sint64 => (
+                        "encoding::decode_varint",
+                        "{let n=",
+                        ";(n>>1)as i64^-((n&1)as i64)}",
+                    ),
+                    Scalar::Float => ("types::decode_fixed32", "f32::from_bits(", ")"),
+                    Scalar::Double => ("types::decode_fixed64", "f64::from_bits(", ")"),
+                    Scalar::Fixed32 => ("types::decode_fixed32", "", ""),
+                    Scalar::Fixed64 => ("types::decode_fixed64", "", ""),
+                    Scalar::Sfixed32 => ("types::decode_fixed32", "", "as i32"),
+                    Scalar::Sfixed64 => ("types::decode_fixed64", "", "as i64"),
+                    Scalar::Int32 => ("encoding::decode_varint", "", "as i32"),
+                    Scalar::Int64 => ("encoding::decode_varint", "", "as i64"),
+                    Scalar::Uint32 => ("encoding::decode_varint", "", "as u32"),
+                    Scalar::Uint64 => ("encoding::decode_varint", "", ""),
+                };
+                format!("{prefix}{before}{RT}::{reader}({input}){after}{suffix}")
             }
-            ValueType::Scalar(Scalar::Bytes) => format!("{RT}::types::decode_bytes({input})?"),
-            ValueType::Scalar(Scalar::Bool) => {
-                format!("{RT}::encoding::decode_varint({input})?!=0")
-            }
-            ValueType::Scalar(Scalar::Sint32) => format!(
-                "{{let n={RT}::encoding::decode_varint({input})?as u32;(n>>1)as i32^-((n&1)as i32)}}"
-            ),
-            ValueType::Scalar(Scalar::Sint64) => format!(
-                "{{let n={RT}::encoding::decode_varint({input})?;(n>>1)as i64^-((n&1)as i64)}}"
-            ),
-            ValueType::Scalar(Scalar::Float) => {
-                format!("f32::from_bits({RT}::types::decode_fixed32({input})?)")
-            }
-            ValueType::Scalar(Scalar::Double) => {
-                format!("f64::from_bits({RT}::types::decode_fixed64({input})?)")
-            }
-            ValueType::Scalar(Scalar::Fixed32) => format!("{RT}::types::decode_fixed32({input})?"),
-            ValueType::Scalar(Scalar::Fixed64) => format!("{RT}::types::decode_fixed64({input})?"),
-            ValueType::Scalar(Scalar::Uint64) => format!("{RT}::encoding::decode_varint({input})?"),
-            ValueType::Scalar(kind) if Self::wire(ValueType::Scalar(kind)) == 5 => format!(
-                "{RT}::types::decode_fixed32({input})?as {}",
-                Self::scalar_type(kind, storage)
-            ),
-            ValueType::Scalar(kind) if Self::wire(ValueType::Scalar(kind)) == 1 => format!(
-                "{RT}::types::decode_fixed64({input})?as {}",
-                Self::scalar_type(kind, storage)
-            ),
-            ValueType::Scalar(kind) => format!(
-                "{RT}::encoding::decode_varint({input})?as {}",
-                Self::scalar_type(kind, storage)
-            ),
             ValueType::Enumeration(id) if self.schema.enumeration(id).open => format!(
-                "{RT}::EnumValue::<{}>::from({RT}::encoding::decode_varint({input})?as i32)",
+                "{RT}::EnumValue::<{}>::from({before}{RT}::encoding::decode_varint({input}){after}as i32)",
                 self.enum_path(id)
             ),
             ValueType::Enumeration(id) => format!(
-                "<{} as {RT}::Enumeration>::from_i32({RT}::encoding::decode_varint({input})?as i32)",
+                "<{} as {RT}::Enumeration>::from_i32({before}{RT}::encoding::decode_varint({input}){after}as i32)",
                 self.enum_path(id)
             ),
             ValueType::Message(..) => unreachable!("message merge"),
@@ -1087,6 +1127,60 @@ impl<'a> Emitter<'a> {
         };
         self.for_value(field, &body)
     }
+
+    fn optional_scalar_kind(field: &Field) -> Option<Scalar> {
+        match field.shape {
+            FieldShape::Singular {
+                value: ValueType::Scalar(scalar),
+                presence: Presence::Explicit,
+                ..
+            } => Some(scalar),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn optional_view_scalar_helpers(&self) -> String {
+        let mut out = String::from(
+            "mod __optional_scalar {\n\
+             macro_rules! read_or_return { ($read:expr) => { match $read { Ok(value)=>value,Err(error)=>return Err(error) } }; }\n",
+        );
+        for &(scalar, name) in VIEW_SCALAR_MERGERS {
+            if !self
+                .schema
+                .fields
+                .iter()
+                .any(|field| Self::optional_scalar_kind(field) == Some(scalar))
+            {
+                continue;
+            }
+            let value = ValueType::Scalar(scalar);
+            let ty = self.view_value_type(value);
+            let read = self.view_read_with(value, "input", DecodeErrorHandling::Direct);
+            out.push_str("#[inline(always)] pub(super) fn ");
+            out.push_str(name);
+            out.push_str("<'a>(destination:&mut Option<");
+            out.push_str(&ty);
+            out.push_str(">,input:&mut &'a [u8])->Result<(),");
+            out.push_str(RT);
+            out.push_str("::DecodeError>{*destination=Some(");
+            out.push_str(&read);
+            out.push_str(");Ok(())}\n");
+        }
+        out.push_str("}\n");
+        out
+    }
+
+    fn optional_view_scalar_merge_name(&self, field: &Field) -> Option<&'static str> {
+        if !self.unoptimized {
+            return None;
+        }
+        let scalar = Self::optional_scalar_kind(field)?;
+        let (_, merger) = VIEW_SCALAR_MERGERS
+            .iter()
+            .find(|(kind, _)| *kind == scalar)?;
+        Some(merger)
+    }
+
     fn decode_field(&self, field: &Field) -> String {
         let slot = self.slot(field);
         let number = field.number.get();
@@ -1403,11 +1497,22 @@ impl Emitter<'_> {
         }
     }
     fn view_read(&self, value: ValueType, input: &str) -> String {
-        match value {
-            ValueType::Scalar(Scalar::String) => format!("{RT}::types::borrow_str({input})?"),
-            ValueType::Scalar(Scalar::Bytes) => format!("{RT}::types::borrow_bytes({input})?"),
-            _ => self.read_value(value, BytesStorage::Vector, input),
-        }
+        self.view_read_with(value, input, DecodeErrorHandling::Try)
+    }
+
+    fn view_read_with(
+        &self,
+        value: ValueType,
+        input: &str,
+        error_handling: DecodeErrorHandling,
+    ) -> String {
+        let (before, after) = error_handling.tokens();
+        let reader = match value {
+            ValueType::Scalar(Scalar::String) => "borrow_str",
+            ValueType::Scalar(Scalar::Bytes) => "borrow_bytes",
+            _ => return self.read_value_with(value, BytesStorage::Vector, input, error_handling),
+        };
+        format!("{before}{RT}::types::{reader}({input}){after}")
     }
     fn promoted(&self, value: ValueType, storage: BytesStorage, input: &str) -> String {
         let dereferenced = input
@@ -1524,6 +1629,15 @@ impl Emitter<'_> {
             out.push_str(&format!("({number},{RT}::encoding::WireType::LengthDelimited)=>{{let mut packed={RT}::types::borrow_bytes(input)?;while !packed.is_empty(){{{push}}}Ok(())}},"));
         }
         out.push_str(&format!("({number},{RT}::encoding::WireType::{wn})=>{{"));
+        if let Some(merge) = self.optional_view_scalar_merge_name(field) {
+            out.push_str(self.base);
+            out.push_str("::__optional_scalar::");
+            out.push_str(merge);
+            out.push_str("(&mut self.");
+            out.push_str(&slot);
+            out.push_str(",input)},");
+            return out;
+        }
         if let ValueType::Message(id, encoding) = value {
             if matches!(field.shape, FieldShape::Repeated { .. }) {
                 out.push_str(&format!(
