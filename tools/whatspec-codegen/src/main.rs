@@ -24,6 +24,7 @@ mod ir;
 mod naming;
 mod source;
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -84,6 +85,7 @@ struct Artifact {
 fn main() -> Result<()> {
     let opts = parse_args(std::env::args().skip(1))?;
     let repo_root = repo_root();
+    let _artifact_lock = lock_artifacts(&repo_root, opts.check)?;
     if let Some(dir) = &opts.verify_iq_bundles {
         emit::iq_conformance::verify_bundles(dir)?;
         println!("reviewed IQ bundle and module hashes match");
@@ -158,6 +160,23 @@ fn main() -> Result<()> {
         artifacts.len()
     );
     Ok(())
+}
+
+fn lock_artifacts(root: &Path, check: bool) -> Result<std::fs::File> {
+    let dir = root.join("target/whatspec-codegen");
+    std::fs::create_dir_all(&dir)?;
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("artifacts.lock"))?;
+    if check {
+        lock.lock_shared()?;
+    } else {
+        lock.lock()?;
+    }
+    Ok(lock)
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Options> {
@@ -321,6 +340,7 @@ fn build(ir: &Ir, wa_version: &str) -> Result<Vec<Artifact>> {
     let wam = emit::wam::generate(&wam, wa_version)?;
 
     let appstate_generated = emit::appstate::generate(&appstate)?;
+    let (mex_operations, mex_debug_shapes) = emit::mex::generate(&mex);
     // Same `Generated` as schemas: both artifacts come from one IR pass,
     // so one verb set cannot update without the other.
     let appstate_known_verbs = format!(
@@ -417,7 +437,12 @@ fn build(ir: &Ir, wa_version: &str) -> Result<Vec<Artifact>> {
         },
         Artifact {
             path: "wacore/src/iq/mex_operations.rs",
-            content: emit::mex::generate(&mex),
+            content: mex_operations,
+            rust: true,
+        },
+        Artifact {
+            path: "wacore/src/iq/mex_debug_shapes.rs",
+            content: mex_debug_shapes,
             rust: true,
         },
         Artifact {
@@ -459,20 +484,119 @@ fn build(ir: &Ir, wa_version: &str) -> Result<Vec<Artifact>> {
 }
 
 fn write(root: &Path, artifacts: &[Artifact]) -> Result<()> {
-    for a in artifacts {
-        let path = root.join(a.path);
-        let content = finalize(root, a)?;
+    let prepared = artifacts
+        .iter()
+        .map(|a| {
+            finalize(root, a)
+                .with_context(|| format!("formatting {}", a.path))
+                .map(|content| (a, content))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut updates = Vec::new();
+    for (a, content) in prepared {
+        let mut path = root.join(a.path);
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) => {
+                ensure!(metadata.is_file(), "{} is not a file", path.display());
+                Some(metadata)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        };
+        let original = metadata
+            .as_ref()
+            .map(|_| std::fs::read(&path).with_context(|| format!("reading {}", path.display())))
+            .transpose()?;
         // Leave the mtime alone when nothing changed: these files feed build
         // scripts whose rerun-if-changed would otherwise rebuild the workspace.
-        if std::fs::read_to_string(&path).is_ok_and(|old| old == content) {
+        if original.as_deref() == Some(content.as_bytes()) {
             println!("unchanged {}", a.path);
             continue;
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if path.is_symlink() {
+            path = path.canonicalize()?;
         }
-        std::fs::write(&path, &content).with_context(|| format!("writing {}", path.display()))?;
-        println!("wrote     {}", a.path);
+        let parent = path.parent().context("artifact must have a parent")?;
+        std::fs::create_dir_all(parent)?;
+        let permissions = metadata.as_ref().map(std::fs::Metadata::permissions);
+        let previous = original
+            .as_ref()
+            .map(|bytes| stage(parent, bytes, permissions.clone()))
+            .transpose()
+            .with_context(|| format!("backing up {}", path.display()))?;
+        let next = stage(parent, content.as_bytes(), permissions)
+            .with_context(|| format!("staging {}", path.display()))?;
+        updates.push(ArtifactUpdate {
+            name: a.path,
+            path,
+            next,
+            previous,
+        });
+    }
+    publish(updates)
+}
+
+struct ArtifactUpdate {
+    name: &'static str,
+    path: PathBuf,
+    next: tempfile::NamedTempFile,
+    previous: Option<tempfile::NamedTempFile>,
+}
+
+fn stage(
+    parent: &Path,
+    bytes: &[u8],
+    permissions: Option<std::fs::Permissions>,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    let builder = &mut tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut file = builder.tempfile_in(parent)?;
+    file.write_all(bytes)?;
+    if let Some(permissions) = permissions {
+        file.as_file().set_permissions(permissions)?;
+    }
+    Ok(file)
+}
+
+fn publish(updates: Vec<ArtifactUpdate>) -> Result<()> {
+    let mut published: Vec<(&str, PathBuf, Option<tempfile::NamedTempFile>)> = Vec::new();
+    for ArtifactUpdate {
+        name,
+        path,
+        next,
+        previous,
+    } in updates
+    {
+        if let Err(error) = next.persist(&path) {
+            let mut rollback_failures = Vec::new();
+            for (_, path, backup) in published.into_iter().rev() {
+                let result = match backup {
+                    Some(file) => file.persist(&path).map(|_| ()).map_err(|err| err.error),
+                    None => std::fs::remove_file(&path),
+                };
+                if let Err(error) = result {
+                    rollback_failures.push(format!("{}: {error}", path.display()));
+                }
+            }
+            let error =
+                anyhow::Error::new(error.error).context(format!("writing {}", path.display()));
+            if rollback_failures.is_empty() {
+                return Err(error);
+            }
+            return Err(error.context(format!(
+                "restoring generated files failed: {}",
+                rollback_failures.join(", ")
+            )));
+        }
+        published.push((name, path, previous));
+    }
+    for (name, _, _) in published {
+        println!("wrote     {name}");
     }
     Ok(())
 }
@@ -683,6 +807,117 @@ mod tests {
     fn repo_root_holds_the_workspace_manifest() {
         assert!(repo_root().join("Cargo.toml").is_file());
         assert!(repo_root().join("wacore/src/iq/abprops.rs").is_file());
+    }
+
+    #[test]
+    fn write_keeps_artifacts_unchanged_when_later_formatting_fails() {
+        let root = repo_root()
+            .join("target/whatspec-codegen")
+            .join(format!("write-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("target/whatspec-codegen"), "blocked").unwrap();
+        let operations = "mex_operations.rs";
+        let shapes = "mex_debug_shapes.rs";
+        std::fs::write(root.join(operations), "fn old_operation() {}\n").unwrap();
+        std::fs::write(root.join(shapes), "struct OldShape;\n").unwrap();
+
+        let result = write(
+            &root,
+            &[
+                Artifact {
+                    path: operations,
+                    content: "fn new_operation() {}\n".into(),
+                    rust: false,
+                },
+                Artifact {
+                    path: shapes,
+                    content: "struct NewShape;\n".into(),
+                    rust: true,
+                },
+            ],
+        );
+        let written_operations = std::fs::read_to_string(root.join(operations)).unwrap();
+        let written_shapes = std::fs::read_to_string(root.join(shapes)).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        let error = result.unwrap_err();
+        assert_eq!(error.to_string(), "formatting mex_debug_shapes.rs");
+        assert!(
+            error.downcast_ref::<std::io::Error>().is_some(),
+            "{error:#}"
+        );
+        assert_eq!(written_operations, "fn old_operation() {}\n");
+        assert_eq!(written_shapes, "struct OldShape;\n");
+    }
+
+    #[test]
+    fn write_keeps_earlier_artifacts_when_a_later_destination_is_unwritable() {
+        let root = repo_root()
+            .join("target/whatspec-codegen")
+            .join(format!("write-io-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("mex_debug_shapes.rs")).unwrap();
+        let operations = root.join("mex_operations.rs");
+        std::fs::write(&operations, "old").unwrap();
+        let result = write(
+            &root,
+            &[
+                Artifact {
+                    path: "mex_operations.rs",
+                    content: "new".into(),
+                    rust: false,
+                },
+                Artifact {
+                    path: "mex_debug_shapes.rs",
+                    content: "new".into(),
+                    rust: false,
+                },
+            ],
+        );
+        let content = std::fs::read_to_string(operations).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        assert!(result.is_err());
+        assert_eq!(content, "old");
+    }
+
+    #[test]
+    fn publish_restores_replaced_files_and_removes_new_files_on_failure() {
+        let dir = repo_root().join("target/whatspec-codegen");
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = tempfile::tempdir_in(dir).unwrap();
+        let root = fixture.path();
+        let existing = root.join("mex_operations.rs");
+        let created = root.join("schemas.rs");
+        let blocked = root.join("mex_debug_shapes.rs");
+        std::fs::write(&existing, "old").unwrap();
+        std::fs::create_dir(&blocked).unwrap();
+
+        let error = publish(vec![
+            ArtifactUpdate {
+                name: "mex_operations.rs",
+                path: existing.clone(),
+                next: stage(root, b"new", None).unwrap(),
+                previous: Some(stage(root, b"old", None).unwrap()),
+            },
+            ArtifactUpdate {
+                name: "schemas.rs",
+                path: created.clone(),
+                next: stage(root, b"new", None).unwrap(),
+                previous: None,
+            },
+            ArtifactUpdate {
+                name: "mex_debug_shapes.rs",
+                path: blocked.clone(),
+                next: stage(root, b"new", None).unwrap(),
+                previous: None,
+            },
+        ])
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), format!("writing {}", blocked.display()));
+        assert_eq!(std::fs::read_to_string(existing).unwrap(), "old");
+        assert!(!created.exists());
+        assert!(blocked.is_dir());
     }
 
     fn ir_from(files: &[(&str, String)]) -> Ir {

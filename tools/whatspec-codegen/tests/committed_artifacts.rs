@@ -53,6 +53,7 @@ fn every_generated_rust_file_stamps_the_locked_version() {
         "wacore/src/version/generated.rs",
         "wacore/src/iq/abprops.rs",
         "wacore/src/iq/mex_operations.rs",
+        "wacore/src/iq/mex_debug_shapes.rs",
         "wacore/appstate/src/schemas.rs",
         "src/appstate_known_verbs.rs",
         "wacore/src/types/wire_enums.rs",
