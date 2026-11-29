@@ -1014,12 +1014,12 @@ fn apply_in_memory_label_commit(
     if name != crate::appstate::schemas::WAPatchName::Regular.as_str() {
         return;
     }
-    if commit.replace {
+    let fresh_genesis =
+        prev_version.is_none_or(|prev| prev.version == 0 && prev.hash == [0u8; 128]);
+    if commit.replace || fresh_genesis {
         s.chat_labels.clear();
         s.chat_label_memberships.clear();
-    } else if s.label_sync_state.is_none()
-        && prev_version.is_some_and(|prev| prev.version > 0 || prev.hash != [0u8; 128])
-    {
+    } else if s.label_sync_state.is_none() {
         return;
     }
     for op in commit.ops {

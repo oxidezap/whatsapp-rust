@@ -794,6 +794,47 @@ fn mark_unserved_nonzero_snapshot(
     }
 }
 
+async fn has_complete_conflict_baseline(
+    backend: &dyn wacore::store::traits::Backend,
+    name: WAPatchName,
+    replaying_snapshot: bool,
+) -> Result<bool, AppStateSyncFailure> {
+    let state = backend.get_version(name.as_str()).await?;
+    if replaying_snapshot {
+        return Ok(state.is_some_and(|s| s.bootstrapped));
+    }
+    if name == WAPatchName::Regular
+        && matches!(
+            backend.read_chat_labels().await?.sync_state,
+            wacore::types::labels::ChatLabelsSyncState::Partial { .. }
+        )
+    {
+        return Ok(false);
+    }
+    Ok(state.is_some_and(|s| s.has_baseline()))
+}
+
+async fn has_complete_task_conflict_baseline(
+    backend: &dyn wacore::store::traits::Backend,
+    name: WAPatchName,
+    full_sync: bool,
+    replayed_in_task: bool,
+    new_state: &wacore::appstate::hash::HashState,
+) -> Result<bool, AppStateSyncFailure> {
+    if full_sync {
+        return Ok(replayed_in_task && new_state.bootstrapped);
+    }
+    if name == WAPatchName::Regular
+        && matches!(
+            backend.read_chat_labels().await?.sync_state,
+            wacore::types::labels::ChatLabelsSyncState::Partial { .. }
+        )
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 impl Client {
     // Request policy is independent of platform. Pinned Zapo bceb268c846763a2cd0b494da830a54aacdc3818
     // WaAppStateSyncClient.ts:598-665/744 uses authoritative local state, namespace 3
@@ -2116,6 +2157,10 @@ impl Client {
         // across pagination for exactly this reason. Rebuilding it per round
         // dispatched page two onward as live changes, which is what a consumer
         // reads `from_full_sync` to tell apart.
+        // Server-reported non-zero versions for snapshot requests that were not yet
+        // fulfilled; prevents a follow-up page omitting `version` from falsely
+        // resolving as a confirmed empty collection.
+        let mut unserved_snapshot_versions: HashMap<WAPatchName, u64> = HashMap::new();
         let mut replaying_snapshot: HashSet<WAPatchName> = HashSet::new();
 
         while !pending.is_empty()
@@ -2259,8 +2304,18 @@ impl Client {
                 wacore::appstate::patch_decode::parse_sync_patch_lists_ref(resp.get())?;
             let mut patch_lists = Vec::with_capacity(parsed_lists.len());
             for (mut list, server_version) in parsed_lists {
-                if requested_snapshots.contains(&list.name) {
-                    mark_unserved_nonzero_snapshot(&mut list, server_version);
+                let served_data = list.snapshot.is_some()
+                    || list.snapshot_ref.is_some()
+                    || !list.patches.is_empty();
+                if served_data {
+                    unserved_snapshot_versions.remove(&list.name);
+                } else if list.error.is_none() && requested_snapshots.contains(&list.name) {
+                    if let Some(v) = server_version.filter(|&v| v > 0) {
+                        unserved_snapshot_versions.insert(list.name, v);
+                    }
+                    let effective_version = server_version
+                        .or_else(|| unserved_snapshot_versions.get(&list.name).copied());
+                    mark_unserved_nonzero_snapshot(&mut list, effective_version);
                 }
                 patch_lists.push(list);
             }
@@ -2455,12 +2510,12 @@ impl Client {
                 if let Some(ref error) = list.error {
                     let has_baseline =
                         if matches!(error, CollectionSyncError::Conflict { has_more: false }) {
-                            let state = backend.get_version(name.as_str()).await?;
-                            if replaying_snapshot.contains(&name) {
-                                state.is_some_and(|state| state.bootstrapped)
-                            } else {
-                                state.is_some_and(|state| state.has_baseline())
-                            }
+                            has_complete_conflict_baseline(
+                                &*backend,
+                                name,
+                                replaying_snapshot.contains(&name),
+                            )
+                            .await?
                         } else {
                             false
                         };
@@ -2628,6 +2683,8 @@ impl Client {
 
         let mut has_more = true;
         let mut want_snapshot = full_sync;
+        let mut unserved_snapshot_version: Option<u64> = None;
+        let mut replayed_in_task = false;
         // Safety cap to prevent infinite loops if the server keeps returning
         // has_more_patches=true without advancing the version (WA Web uses 500).
         let mut pages = Pagination::default();
@@ -2693,8 +2750,19 @@ impl Client {
             // processor below (no second parse).
             let (mut pl, server_version) =
                 wacore::appstate::patch_decode::parse_sync_patch_list_ref(resp.get())?;
-            if want_snapshot {
-                mark_unserved_nonzero_snapshot(&mut pl, server_version);
+            let served_data =
+                pl.snapshot.is_some() || pl.snapshot_ref.is_some() || !pl.patches.is_empty();
+            if served_data {
+                unserved_snapshot_version = None;
+                replayed_in_task = true;
+            } else if want_snapshot && pl.error.is_none() {
+                if let Some(v) = server_version.filter(|&v| v > 0) {
+                    unserved_snapshot_version = Some(v);
+                }
+                mark_unserved_nonzero_snapshot(
+                    &mut pl,
+                    server_version.or(unserved_snapshot_version),
+                );
             }
             discard_authoritative_snapshot(&mut pl, authoritative);
             debug!(target: "Client/AppState", "Parsed patch list for {:?}: has_snapshot_ref={} has_more_patches={} patches_count={}",
@@ -2796,10 +2864,18 @@ impl Client {
                 use wacore::appstate::patch_decode::CollectionSyncError;
                 match refused {
                     // WA Web reads a conflict with nothing left to come as
-                    // success once it has nothing to push, provided any active
-                    // snapshot bootstrap has already reached a complete baseline.
+                    // success once it has nothing to push, provided an explicit
+                    // snapshot request actually replayed and any partial baseline
+                    // has already finished bootstrapping.
                     CollectionSyncError::Conflict { has_more: false }
-                        if !full_sync || new_state.bootstrapped =>
+                        if has_complete_task_conflict_baseline(
+                            &*backend,
+                            name,
+                            full_sync,
+                            replayed_in_task,
+                            &new_state,
+                        )
+                        .await? =>
                     {
                         debug!(
                             target: "Client/AppState",
@@ -2832,8 +2908,11 @@ impl Client {
 
             state = new_state;
             has_more = list.has_more_patches;
-            // After the first batch, never request a snapshot again — only incremental patches.
-            want_snapshot = false;
+            // After a snapshot or patch batch lands, stop asking for a snapshot on subsequent pages;
+            // keep want_snapshot=true if an intermediate page delivered neither snapshot nor patches.
+            if served_data {
+                want_snapshot = false;
+            }
             debug!(target: "Client/AppState", "After processing batch name={:?} has_more={has_more} new_version={}", name, state.version);
         }
 

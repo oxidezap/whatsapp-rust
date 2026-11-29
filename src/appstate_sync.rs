@@ -237,6 +237,29 @@ mod tests {
             self.macs.lock().await.retain(|(n, _), _| n != name);
             Ok(())
         }
+        async fn commit_snapshot_with_labels(
+            &self,
+            name: &str,
+            state: HashState,
+            mutation_macs: &[AppStateMutationMAC],
+            _label_commit: Option<wacore::types::labels::LabelCommit<'_>>,
+        ) -> StoreResult<()> {
+            if *self.fail_clear_macs.lock().await {
+                return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                    "injected clear_mutation_macs failure",
+                )));
+            }
+            let mut versions = self.versions.lock().await;
+            let mut macs = self.macs.lock().await;
+            macs.retain(|(n, _), _| n != name);
+            for m in mutation_macs {
+                macs.insert((name.to_string(), m.index_mac.clone()), m.value_mac.clone());
+            }
+            versions.insert(name.to_string(), state);
+            self.set_version_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
         async fn get_latest_sync_key_id(&self) -> StoreResult<Option<Vec<u8>>> {
             Ok(self.latest_key_id.lock().await.clone())
         }

@@ -192,6 +192,7 @@ pub fn pn_for_lid_chat_pair(m: &Mutation) -> Option<(wacore_binary::Jid, wacore_
 
 /// Extract ordered chat label definitions and membership operations from
 /// validated `regular` app-state mutations.
+#[inline(never)]
 pub fn extract_label_ops(mutations: &[Mutation]) -> Vec<LabelMutationOp> {
     use waproto::protobuf::Enumeration as _;
 
@@ -1906,15 +1907,17 @@ impl AppStateProcessor {
         }
 
         let patches = std::mem::take(&mut pl.patches);
-        let mut processed_patches = Vec::with_capacity(patches.len());
-        for patch in patches {
+        let patch_count = patches.len();
+        let mut processed_patches = Vec::with_capacity(patch_count);
+        for (idx, patch) in patches.into_iter().enumerate() {
+            let final_page = !pl.has_more_patches && idx + 1 == patch_count;
             match Box::pin(self.apply_patch_list_patch(
                 patch,
                 collection_name,
                 keys_map.clone(),
                 &mut progress,
                 validate_macs,
-                !pl.has_more_patches,
+                final_page,
             ))
             .await
             {
@@ -2133,7 +2136,9 @@ impl AppStateProcessor {
         } else {
             Vec::new()
         };
-        progress.state.bootstrapped |= !pl.has_more_patches;
+        // Only mark bootstrapped on the snapshot itself when no patches remain in this response;
+        // otherwise the last trailing patch commits completeness after all patches land.
+        progress.state.bootstrapped |= !pl.has_more_patches && pl.patches.is_empty();
         self.persist_mutation_effects(&snapshot_result.mutations)
             .await?;
         self.backend

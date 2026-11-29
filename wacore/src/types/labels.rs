@@ -201,9 +201,10 @@ pub struct LabelCommit<'a> {
     pub ops: &'a [LabelMutationOp],
 }
 
-/// Sort labels by optional `order_index` (`None` last), breaking ties by numeric or lexical ID.
+/// Sort labels by optional `order_index` (`None` last), breaking ties with a
+/// total order over label IDs (numeric IDs before non-numeric IDs, then lexical tie-break).
 pub fn sort_chat_labels(labels: &mut [ChatLabel]) {
-    labels.sort_by(|a, b| {
+    labels.sort_unstable_by(|a, b| {
         let ord = match (a.order_index, b.order_index) {
             (Some(x), Some(y)) => x.cmp(&y),
             (Some(_), None) => std::cmp::Ordering::Less,
@@ -214,8 +215,10 @@ pub fn sort_chat_labels(labels: &mut [ChatLabel]) {
             return ord;
         }
         match (a.id.parse::<i64>(), b.id.parse::<i64>()) {
-            (Ok(x), Ok(y)) => x.cmp(&y),
-            _ => a.id.cmp(&b.id),
+            (Ok(x), Ok(y)) => x.cmp(&y).then_with(|| a.id.cmp(&b.id)),
+            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+            (Err(_), Err(_)) => a.id.cmp(&b.id),
         }
     });
 }
@@ -256,7 +259,7 @@ pub fn build_chat_labels_view(
             Some(membership)
         })
         .collect();
-    memberships.sort_by(|a, b| {
+    memberships.sort_unstable_by(|a, b| {
         a.label_id
             .cmp(&b.label_id)
             .then_with(|| a.chat_jid.user.cmp(&b.chat_jid.user))

@@ -1052,21 +1052,17 @@ pub trait AppSyncStore: Send + Sync {
 
     /// Atomically commit a snapshot baseline (clearing prior MACs, inserting new
     /// MACs, updating collection version, and replacing materialized chat labels
-    /// when applicable). Backends that override this perform all writes in one
-    /// transaction or shared lock.
+    /// when applicable). Backends that support snapshot writes must override this
+    /// in a single transaction or shared lock; the default fails closed so a
+    /// backend cannot clear MACs and leave a partial baseline behind.
     async fn commit_snapshot_with_labels(
         &self,
-        name: &str,
-        state: HashState,
-        mutation_macs: &[AppStateMutationMAC],
+        _name: &str,
+        _state: HashState,
+        _mutation_macs: &[AppStateMutationMAC],
         _label_commit: Option<LabelCommit<'_>>,
     ) -> Result<()> {
-        self.clear_mutation_macs(name).await?;
-        if !mutation_macs.is_empty() {
-            self.put_mutation_macs(name, state.version, mutation_macs)
-                .await?;
-        }
-        self.set_version(name, state).await
+        Err(unsupported_snapshot_commit())
     }
 
     /// Atomically update collection version state alongside materialized label
@@ -1094,6 +1090,14 @@ fn unsupported_pending_inbound() -> crate::store::error::StoreError {
     crate::store::error::StoreError::Validation(
         "backend does not support the pending inbound buffer required by the durability hook"
             .to_string(),
+    )
+}
+
+/// Error returned when a backend relies on the default [`AppSyncStore::commit_snapshot_with_labels`]
+/// instead of implementing an atomic snapshot commit.
+fn unsupported_snapshot_commit() -> crate::store::error::StoreError {
+    crate::store::error::StoreError::Validation(
+        "backend must implement commit_snapshot_with_labels atomically".to_string(),
     )
 }
 

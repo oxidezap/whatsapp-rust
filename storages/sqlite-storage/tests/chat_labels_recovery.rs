@@ -132,7 +132,11 @@ async fn sqlite_label_commit_failure_rolls_back_and_survives_reopen_without_rest
             )
             .await
             .unwrap_err();
-        assert!(err.to_string().contains("Database") || format!("{err:?}").contains("synthetic"));
+        let source = std::error::Error::source(&err).expect("database error keeps its cause");
+        assert!(
+            source.to_string().contains("synthetic commit failure"),
+            "{source}"
+        );
     }
 
     // Reopen database cleanly: v2 must remain intact, removed chat_a stays absent,
@@ -310,6 +314,34 @@ async fn sqlite_partial_snapshot_transitions_to_synced_and_delete_label_cascades
     assert_eq!(synced.labels[0].id, "5");
     assert_eq!(synced.labels_for_chat(&chat_a).len(), 1);
 
+    // Recreate label "9" without adding a membership: any prior chat association
+    // must stay purged rather than only hidden by join filtering.
+    let recreate_ops = vec![LabelMutationOp::UpsertLabel(custom_label(
+        "9",
+        "Recreated",
+        Some(2),
+    ))];
+    dev1.commit_patch_with_labels(
+        "regular",
+        HashState {
+            version: 12,
+            hash: [6; 128],
+            bootstrapped: true,
+            ..Default::default()
+        },
+        &[],
+        &[],
+        Some(LabelCommit {
+            replace: false,
+            ops: &recreate_ops,
+        }),
+    )
+    .await
+    .unwrap();
+    let after_recreate = dev1.read_chat_labels().await.unwrap();
+    assert!(after_recreate.label("9").is_some());
+    assert!(after_recreate.chats_for_label("9").next().is_none());
+
     // Device 2 gets its own baseline, unaffected when dev1 resets `regular`.
     dev2.set_version_with_labels(
         "regular",
@@ -337,4 +369,90 @@ async fn sqlite_partial_snapshot_transitions_to_synced_and_delete_label_cascades
         dev2.read_chat_labels().await.unwrap().sync_state,
         ChatLabelsSyncState::Synced { version: 1 }
     );
+}
+
+#[tokio::test]
+async fn sqlite_corrupt_version_genesis_recovery_clears_stale_labels_and_preserves_high_bit_version()
+ {
+    let fixture = fixture::Fixture::new();
+    let db = SqliteDatabase::open(&fixture.url(), Default::default())
+        .await
+        .unwrap();
+    let store = db.provision_device(1).await.unwrap();
+    let chat_a: Jid = "12025550111@s.whatsapp.net".parse().unwrap();
+
+    // Seed label state at a high-bit version (1 << 63) to confirm full u64 fidelity.
+    let high_ver = 1u64 << 63;
+    let seed_ops = vec![
+        LabelMutationOp::UpsertLabel(custom_label("5", "LegacyHigh", Some(1))),
+        LabelMutationOp::UpsertMembership(ChatLabelMembership::new("5", chat_a.clone())),
+    ];
+    store
+        .commit_snapshot_with_labels(
+            "regular",
+            HashState {
+                version: high_ver,
+                hash: [7; 128],
+                bootstrapped: true,
+                ..Default::default()
+            },
+            &[],
+            Some(LabelCommit {
+                replace: true,
+                ops: &seed_ops,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.read_chat_labels().await.unwrap().sync_state,
+        ChatLabelsSyncState::Synced { version: high_ver }
+    );
+
+    // Corrupt app_state_versions blob so get_version() returns None (simulating a
+    // self-healing reset before a fresh genesis patch arrives).
+    db.shared()
+        .run(|conn| {
+            conn.batch_execute(
+                "UPDATE app_state_versions SET state_data = X'FF' WHERE name = 'regular'",
+            )
+            .map_err(|e| StoreError::Database(Box::new(e)))
+        })
+        .await
+        .unwrap();
+    assert!(store.get_version("regular").await.unwrap().is_none());
+
+    // Genesis patch v1 commits without replace=true: must wipe prior "5" label & membership.
+    let genesis_ops = vec![LabelMutationOp::UpsertLabel(custom_label(
+        "6",
+        "FreshGenesis",
+        Some(0),
+    ))];
+    store
+        .commit_patch_with_labels(
+            "regular",
+            HashState {
+                version: 1,
+                hash: [8; 128],
+                bootstrapped: true,
+                ..Default::default()
+            },
+            &[],
+            &[],
+            Some(LabelCommit {
+                replace: false,
+                ops: &genesis_ops,
+            }),
+        )
+        .await
+        .unwrap();
+    let recovered = store.read_chat_labels().await.unwrap();
+    assert_eq!(
+        recovered.sync_state,
+        ChatLabelsSyncState::Synced { version: 1 }
+    );
+    assert!(recovered.label("5").is_none());
+    assert!(recovered.labels_for_chat(&chat_a).is_empty());
+    assert_eq!(recovered.labels.len(), 1);
+    assert_eq!(recovered.labels[0].id, "6");
 }

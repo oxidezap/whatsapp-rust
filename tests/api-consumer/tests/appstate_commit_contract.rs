@@ -143,10 +143,10 @@ fn downstream_consumer_commits_and_reads_chat_labels() {
 fn sdk_reexports_recoverable_chat_label_types() {
     let _empty = whatsapp_rust::ChatLabelsView::uninitialized();
     let _: fn(&whatsapp_rust::ChatLabelsView) -> bool = whatsapp_rust::ChatLabelsView::is_synced;
+    let _: fn(&whatsapp_rust::ChatLabelsRebuild) -> bool =
+        whatsapp_rust::ChatLabelsRebuild::is_complete;
     let _state = whatsapp_rust::ChatLabelsSyncState::Uninitialized;
     let _label = whatsapp_rust::ChatLabel::new("1", "Test");
-    let _membership = whatsapp_rust::ChatLabelMembership::new(
-        "1",
-        "12025550111@s.whatsapp.net".parse().unwrap(),
-    );
+    let _membership =
+        whatsapp_rust::ChatLabelMembership::new("1", "12025550111@s.whatsapp.net".parse().unwrap());
 }

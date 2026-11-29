@@ -220,6 +220,23 @@ fn parse_association_chat_jid(kind: &str, index: &[String]) -> Option<Jid> {
     }
 }
 
+/// Outcome returned by [`Labels::rebuild`], pairing the resync verdict with the
+/// resulting persisted [`ChatLabelsView`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ChatLabelsRebuild {
+    pub view: ChatLabelsView,
+    pub report: crate::features::AppStateResyncReport,
+}
+
+impl ChatLabelsRebuild {
+    /// True only when the snapshot resync completed (`report.all_synced()`) AND the
+    /// persisted projection reached a verified `Synced` state.
+    pub fn is_complete(&self) -> bool {
+        self.report.all_synced() && self.view.is_synced()
+    }
+}
+
 /// Access via `client.labels()`.
 pub struct Labels<'a> {
     client: &'a Client,
@@ -245,22 +262,23 @@ impl<'a> Labels<'a> {
             .map_err(|error| AppStateError::Internal(Box::new(error)))
     }
 
-    /// Rebuild `regular` from the server's snapshot and return the resulting
-    /// [`ChatLabelsView`].
+    /// Rebuild `regular` from the server's snapshot and return both the resync
+    /// verdict and the resulting [`ChatLabelsView`].
     ///
-    /// Inspect the returned view's [`sync_state`](ChatLabelsView::sync_state) to
-    /// verify completeness: a server that omitted or failed a non-empty snapshot
-    /// leaves `Uninitialized`, a mid-pagination failure leaves `Partial { version }`,
-    /// and only a completed snapshot (or confirmed empty baseline) produces
-    /// `Synced { version }`.
-    pub async fn rebuild(&self) -> Result<ChatLabelsView, AppStateError> {
-        self.client
+    /// Inspect [`ChatLabelsRebuild::is_complete`] (and [`ChatLabelsRebuild::report`])
+    /// rather than relying on `view.is_synced()` alone: if another writer held
+    /// `regular` and the resync stood down without clearing the old baseline,
+    /// `report.all_synced()` is `false` even while the prior projection remains `Synced`.
+    pub async fn rebuild(&self) -> Result<ChatLabelsRebuild, AppStateError> {
+        let report = self
+            .client
             .resync_app_state(
                 [wacore::appstate::patch_decode::WAPatchName::Regular],
                 crate::features::AppStateResyncMode::Snapshot,
             )
             .await?;
-        self.view().await
+        let view = self.view().await?;
+        Ok(ChatLabelsRebuild { view, report })
     }
 
     /// Create or update a label. App state is an upsert keyed by `label_id`, so
@@ -1456,7 +1474,7 @@ mod tests {
         };
 
         // 1. Server returns non-zero version without snapshot -> must stay Uninitialized.
-        let unserved = drive_rebuild(
+        let unserved_res = drive_rebuild(
             &client,
             &transport,
             Arc::new(|_, id| {
@@ -1474,6 +1492,9 @@ mod tests {
             }),
         )
         .await;
+        assert!(!unserved_res.is_complete());
+        assert!(!unserved_res.report.all_synced());
+        let unserved = unserved_res.view;
         assert_eq!(
             unserved.sync_state,
             crate::ChatLabelsSyncState::Uninitialized
@@ -1504,7 +1525,7 @@ mod tests {
         let patch1 = build_patch(vec![label_v1], 1, &mut sim_state, &mut macs, &keys, &key_id);
         let patch1_bytes = waproto::codec::syncd_patch_to_vec(&patch1);
         let page_counter = Arc::new(AtomicUsize::new(0));
-        let partial = drive_rebuild(
+        let partial_res = drive_rebuild(
             &client,
             &transport,
             Arc::new({
@@ -1551,6 +1572,9 @@ mod tests {
         )
         .await;
         assert_eq!(page_counter.load(Ordering::Relaxed), 2);
+        assert!(!partial_res.is_complete());
+        assert!(!partial_res.report.all_synced());
+        let partial = partial_res.view;
         assert_eq!(
             partial.sync_state,
             crate::ChatLabelsSyncState::Partial { version: 1 }
@@ -1558,13 +1582,68 @@ mod tests {
         assert!(!partial.is_synced());
         assert!(!partial.is_complete_empty());
 
-        // 3. Genuine empty server response (version="0" / omitted, no snapshot/patches) -> Synced empty.
-        let empty = drive_rebuild(
+        // 3. Resuming from Partial with another terminal 409 Conflict must remain retryable,
+        // never reporting Synced over an incomplete Partial baseline.
+        let resumed_report = {
+            let mut fut = tokio::spawn({
+                let client = Arc::clone(&client);
+                async move {
+                    client
+                        .resync_app_state(
+                            [wacore::appstate::patch_decode::WAPatchName::Regular],
+                            crate::features::AppStateResyncMode::Incremental,
+                        )
+                        .await
+                }
+            });
+            let base = transport.sent().len();
+            let server = async {
+                let node = crate::test_utils::decode_sent_iq(&transport, base).await;
+                let id = node
+                    .get()
+                    .attrs()
+                    .optional_string("id")
+                    .expect("IQ id")
+                    .into_owned();
+                let resp = NodeBuilder::new("iq")
+                    .attr("id", &id)
+                    .attr("type", "result")
+                    .children([NodeBuilder::new("sync")
+                        .children([NodeBuilder::new("collection")
+                            .attr("name", "regular")
+                            .attr("type", "error")
+                            .attr("has_more_patches", "false")
+                            .children([NodeBuilder::new("error")
+                                .attr("code", "409")
+                                .attr("text", "conflict")
+                                .build()])
+                            .build()])
+                        .build()])
+                    .build();
+                crate::test_utils::answer_iq(&client, &id, &resp).await;
+                futures::future::pending::<()>().await;
+            };
+            futures::pin_mut!(server);
+            futures::select! {
+                res = (&mut fut).fuse() => res.unwrap().unwrap(),
+                () = server.as_mut().fuse() => unreachable!(),
+            }
+        };
+        assert!(!resumed_report.all_synced());
+        assert_eq!(
+            resumed_report.retryable,
+            vec![wacore::appstate::patch_decode::WAPatchName::Regular]
+        );
+
+        // 4. Genuine empty server response (version="0" / omitted, no snapshot/patches) -> Synced empty.
+        let empty_res = drive_rebuild(
             &client,
             &transport,
             Arc::new(|_, id| crate::client::batch_result(id, &[("regular", None)])),
         )
         .await;
+        assert!(empty_res.is_complete());
+        let empty = empty_res.view;
         assert_eq!(
             empty.sync_state,
             crate::ChatLabelsSyncState::Synced { version: 0 }
