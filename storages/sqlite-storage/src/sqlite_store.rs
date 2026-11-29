@@ -785,16 +785,14 @@ fn apply_sqlite_label_commit(
             .is_none_or(|prev| prev.version == 0 && prev.hash == [0u8; 128]);
         if fresh_genesis {
             clear_sqlite_chat_labels(conn, device_id)?;
-        } else {
-            if prev_row
-                .as_ref()
-                .and_then(VersionDataRow::label_state)
-                .map(|(version, _)| version)
-                != prev_state.as_ref().map(|p| p.version)
-            {
-                delete_sqlite_label_projection(conn, device_id, name)?;
-                return Ok(false);
-            }
+        } else if prev_row
+            .as_ref()
+            .and_then(VersionDataRow::label_state)
+            .map(|(version, _)| version)
+            != prev_state.as_ref().map(|p| p.version)
+        {
+            delete_sqlite_label_projection(conn, device_id, name)?;
+            return Ok(false);
         }
     }
     for op in ops {
