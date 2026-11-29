@@ -814,20 +814,17 @@ fn discard_authoritative_snapshot(
 fn mark_unserved_nonzero_snapshot(
     list: &mut wacore::appstate::patch_decode::PatchList,
     server_version: Option<u64>,
+    remembered: &mut Option<NonZeroU64>,
 ) {
-    if list.error.is_none()
-        && list.snapshot.is_none()
-        && list.snapshot_ref.is_none()
-        && list.patches.is_empty()
-        && !list.has_more_patches
-        && server_version.is_some_and(|v| v > 0)
+    *remembered = server_version.and_then(NonZeroU64::new).or(*remembered);
+    if !list.has_more_patches
+        && let Some(version) = *remembered
     {
         list.error = Some(wacore::appstate::patch_decode::CollectionSyncError::Retry {
             code: 0,
             text: format!(
-                "snapshot requested for {:?} at server v{} but none was served",
-                list.name,
-                server_version.unwrap_or(0)
+                "snapshot requested for {:?} at server v{version} but none was served",
+                list.name
             ),
         });
     }
@@ -2195,9 +2192,8 @@ impl Client {
         // across pagination for exactly this reason. Rebuilding it per round
         // dispatched page two onward as live changes, which is what a consumer
         // reads `from_full_sync` to tell apart.
-        // Server-reported non-zero versions for snapshot requests that were not yet
-        // fulfilled; prevents a follow-up page omitting `version` from falsely
-        // resolving as a confirmed empty collection.
+        // Keep a nonzero observation across empty pages that omit the version
+        // or report zero.
         let mut unserved_snapshot_versions =
             [None; WAPatchName::Unknown.reservation_rank() as usize + 1];
         let mut replaying_snapshot = CollectionSet::default();
@@ -2370,10 +2366,7 @@ impl Client {
                 if served_data {
                     *remembered = None;
                 } else if list.error.is_none() && requested_snapshots.contains(list.name) {
-                    if let Some(v) = server_version.filter(|&v| v > 0) {
-                        *remembered = Some(v);
-                    }
-                    mark_unserved_nonzero_snapshot(&mut list, server_version.or(*remembered));
+                    mark_unserved_nonzero_snapshot(&mut list, server_version, remembered);
                 }
                 discard_authoritative_snapshot(&mut list, authoritative);
                 patch_lists.push(list);
@@ -2709,7 +2702,7 @@ impl Client {
         let mut state = stored.unwrap_or_default();
 
         let mut has_more = true;
-        let mut unserved_snapshot_version: Option<u64> = None;
+        let mut unserved_snapshot_version = None;
         let mut baseline_established = false;
         // Safety cap to prevent infinite loops if the server keeps returning
         // has_more_patches=true without advancing the version (WA Web uses 500).
@@ -2768,12 +2761,10 @@ impl Client {
             let served_data = pl.error.is_none()
                 && (pl.snapshot.is_some() || pl.snapshot_ref.is_some() || !pl.patches.is_empty());
             if want_snapshot && !served_data && pl.error.is_none() {
-                if let Some(v) = server_version.filter(|&v| v > 0) {
-                    unserved_snapshot_version = Some(v);
-                }
                 mark_unserved_nonzero_snapshot(
                     &mut pl,
-                    server_version.or(unserved_snapshot_version),
+                    server_version,
+                    &mut unserved_snapshot_version,
                 );
             }
             discard_authoritative_snapshot(&mut pl, authoritative);
@@ -8744,6 +8735,88 @@ mod await_connection_tests {
 #[cfg(test)]
 mod sync_outcome_tests {
     use super::*;
+    use wacore::types::labels::ChatLabelsSyncState;
+
+    async fn answer_empty_snapshot_pages(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        preceding_version: Option<u64>,
+    ) {
+        for (frame, version) in preceding_version.into_iter().chain([0]).enumerate() {
+            let request = crate::test_utils::decode_sent_iq(transport, frame).await;
+            let id = request.get().attrs().optional_string("id").unwrap();
+            let mut collection = NodeBuilder::new("collection")
+                .attr("name", WAPatchName::Regular.as_str())
+                .attr("version", version);
+            if preceding_version.is_some() && frame == 0 {
+                collection = collection.attr("has_more_patches", "true");
+            }
+            let response = NodeBuilder::new("iq")
+                .attr("type", "result")
+                .attr("id", id.as_ref())
+                .attr("from", "s.whatsapp.net")
+                .children([NodeBuilder::new("sync")
+                    .children([collection.build()])
+                    .build()])
+                .build();
+            crate::test_utils::answer_iq(client, &id, &response).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn batched_snapshot_zero_preserves_the_unserved_version() {
+        for preceding_version in [Some(42), None] {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let name = WAPatchName::Regular;
+            let (outcome, ()) = tokio::join!(
+                client.sync_collections_batched(vec![name], client.sync_scope(None)),
+                answer_empty_snapshot_pages(&client, &transport, preceding_version),
+            );
+            let outcome = outcome.unwrap();
+            let view = client
+                .persistence_manager
+                .backend()
+                .read_chat_labels()
+                .await
+                .unwrap();
+            if preceding_version.is_some() {
+                assert_eq!(outcome.retryable, [name]);
+                assert!(outcome.synced.is_empty());
+                assert_eq!(view.sync_state, ChatLabelsSyncState::Uninitialized);
+            } else {
+                assert!(outcome.all_synced());
+                assert!(view.is_complete_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn single_snapshot_zero_preserves_the_unserved_version() {
+        for preceding_version in [Some(42), None] {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            crate::test_utils::authenticate_iq_test_client(&client);
+            let (outcome, ()) = tokio::join!(
+                client.process_app_state_sync_task(WAPatchName::Regular, true),
+                answer_empty_snapshot_pages(&client, &transport, preceding_version),
+            );
+            let view = client
+                .persistence_manager
+                .backend()
+                .read_chat_labels()
+                .await
+                .unwrap();
+            if preceding_version.is_some() {
+                assert!(matches!(
+                    outcome.unwrap_err().kind(),
+                    AppStateSyncFailureKind::SyncRefusedRetryable { .. }
+                ));
+                assert_eq!(view.sync_state, ChatLabelsSyncState::Uninitialized);
+            } else {
+                assert_eq!(outcome.unwrap(), SyncOutcome::Completed);
+                assert!(view.is_complete_empty());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn explicit_full_sync_needs_a_new_baseline_after_an_empty_reply() {
