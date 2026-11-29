@@ -1,11 +1,14 @@
 //! Downstream API contract: only public imports and macro expansion are used.
 use serde::{Serialize, Serializer, ser::SerializeMap};
+use std::any::TypeId;
 use whatsapp_rust::features::MexOperation as FeatureMexOperation;
 use whatsapp_rust::{
     MexOperation, MexRequest, mex_operation,
     wacore::iq::{
         mex::MexQuerySpec,
-        mex_operations::{fetch_all_subgroups, join_newsletter},
+        mex_operations::{
+            fetch_all_subgroups, fetch_subgroup_suggestions, join_newsletter, leave_newsletter,
+        },
         spec::IqSpec,
     },
     wacore_binary::NodeContent,
@@ -153,6 +156,33 @@ fn generated_shapes_accept_additive_fields_without_coercing_known_fields() {
         }))
         .is_err()
     );
+}
+
+#[test]
+fn shared_shapes_preserve_operation_type_identity() {
+    assert_ne!(
+        TypeId::of::<join_newsletter::Variables>(),
+        TypeId::of::<leave_newsletter::Variables>()
+    );
+    assert_ne!(
+        TypeId::of::<fetch_all_subgroups::Edges>(),
+        TypeId::of::<fetch_subgroup_suggestions::Edges>()
+    );
+}
+
+#[test]
+fn shared_nested_shapes_use_each_operations_node_type() {
+    let json = serde_json::json!({"node": {"id": "synthetic-subgroup"}});
+    let subgroups: fetch_all_subgroups::Edges = serde_json::from_value(json.clone()).unwrap();
+    let suggestions: fetch_subgroup_suggestions::Edges =
+        serde_json::from_value(json.clone()).unwrap();
+    let subgroup: &fetch_all_subgroups::Node = subgroups.node.as_ref().unwrap();
+    let suggestion: &fetch_subgroup_suggestions::Node = suggestions.node.as_ref().unwrap();
+
+    assert_eq!(subgroup.id.as_deref(), Some("synthetic-subgroup"));
+    assert_eq!(suggestion.id.as_deref(), Some("synthetic-subgroup"));
+    assert_eq!(serde_json::to_value(subgroups).unwrap(), json);
+    assert_eq!(serde_json::to_value(suggestions).unwrap(), json);
 }
 
 #[test]
