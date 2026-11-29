@@ -2228,6 +2228,7 @@ impl Client {
 
             // Build multi-collection IQ, tracking which collections need a snapshot
             let mut collection_nodes = Vec::with_capacity(pending.len());
+            let mut requested = CollectionSet::default();
             let mut requested_snapshots = CollectionSet::default();
             for &name in &pending {
                 if rebuild
@@ -2266,6 +2267,7 @@ impl Client {
                         if want_snapshot { "true" } else { "false" },
                     )
                     .attr("version", state.version);
+                requested.insert(name);
                 collection_nodes.push(builder.build());
             }
             rebuild = false;
@@ -2337,8 +2339,28 @@ impl Client {
             let parsed_lists =
                 wacore::appstate::patch_decode::iter_sync_patch_lists_ref(resp.get())?;
             let mut patch_lists = Vec::with_capacity(pending.len());
+            let mut responded = CollectionSet::default();
             for entry in parsed_lists {
                 let (mut list, server_version) = entry?;
+                // Only accepted entries may change snapshot recovery state or
+                // reach the processor, which commits each list it receives.
+                if !requested.contains(list.name) {
+                    warn!(
+                        target: "Client/AppState",
+                        "Batched sync: response carried unrequested collection {:?}; dropping it",
+                        list.name
+                    );
+                    continue;
+                }
+                if !responded.insert(list.name) {
+                    warn!(
+                        target: "Client/AppState",
+                        "Batched sync: response repeated collection {:?}; dropping the duplicate",
+                        list.name
+                    );
+                    continue;
+                }
+
                 let remembered =
                     &mut unserved_snapshot_versions[list.name.reservation_rank() as usize];
                 let served_data = list.error.is_none()
@@ -2353,46 +2375,10 @@ impl Client {
                     }
                     mark_unserved_nonzero_snapshot(&mut list, server_version.or(*remembered));
                 }
+                discard_authoritative_snapshot(&mut list, authoritative);
                 patch_lists.push(list);
             }
 
-            // Drop a repeated collection before anything is applied. The
-            // processor persists each list it is handed — mutation MACs and the
-            // version — so two entries for one collection would be applied
-            // twice, and the second could advance the MAC store past the version
-            // the first then writes back, leaving the ltHash disagreeing with
-            // the MACs. A collection outside `pending` is worse still: nothing
-            // reserved it, so applying it can interleave with a concurrent sync
-            // or patch send for that collection, and it dispatches mutations
-            // nobody asked for. Checking after the fact only fixes the
-            // bookkeeping.
-            {
-                let requested: CollectionSet = pending.iter().copied().collect();
-                let mut seen = CollectionSet::default();
-                patch_lists.retain(|pl| {
-                    if !requested.contains(pl.name) {
-                        warn!(
-                            target: "Client/AppState",
-                            "Batched sync: response carried unrequested collection {:?}; dropping it",
-                            pl.name
-                        );
-                        return false;
-                    }
-                    if seen.insert(pl.name) {
-                        return true;
-                    }
-                    warn!(
-                        target: "Client/AppState",
-                        "Batched sync: response repeated collection {:?}; dropping the duplicate",
-                        pl.name
-                    );
-                    false
-                });
-            }
-
-            for list in &mut patch_lists {
-                discard_authoritative_snapshot(list, authoritative);
-            }
             let proc = self.get_app_state_processor();
             // Pre-download all external blobs for all collections in the response,
             // concurrently (independent CDN GETs, keyed by directPath).
@@ -2476,11 +2462,6 @@ impl Client {
             // The error still ends the run — after what was applied has been
             // dispatched.
             let mut apply_error = None;
-            // What the response actually carried, captured before the apply
-            // consumes it: a collection that came back and failed to apply is a
-            // different fact from one the server never mentioned, and the two
-            // used to reach the log as the same sentence.
-            let responded: CollectionSet = patch_lists.iter().map(|pl| pl.list().name).collect();
             let mut patch_lists = patch_lists.into_iter();
             loop {
                 let (name, processing) = {
@@ -7752,6 +7733,59 @@ mod duplicate_collection_tests {
 
         assert!(outcome.retryable.is_empty(), "both were answered");
         assert!(outcome.all_synced());
+    }
+
+    #[tokio::test]
+    async fn duplicate_patch_does_not_clear_an_unserved_snapshot_version() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let collection = || NodeBuilder::new("collection").attr("name", "regular");
+        let server = async {
+            let responses = [
+                vec![
+                    collection()
+                        .attr("version", 42u64)
+                        .attr("has_more_patches", "true")
+                        .build(),
+                    collection()
+                        .children([NodeBuilder::new("patches")
+                            .children([NodeBuilder::new("patch")
+                                .bytes(waproto::codec::syncd_patch_to_vec(
+                                    &waproto::whatsapp::SyncdPatch::default(),
+                                ))
+                                .build()])
+                            .build()])
+                        .build(),
+                ],
+                vec![collection().build()],
+            ];
+            for (frame, collections) in responses.into_iter().enumerate() {
+                let request = crate::test_utils::decode_sent_iq(&transport, frame).await;
+                let id = request.get().attrs().optional_string("id").unwrap();
+                let response = NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .attr("id", id.as_ref())
+                    .attr("from", "s.whatsapp.net")
+                    .children([NodeBuilder::new("sync").children_vec(collections).build()])
+                    .build();
+                crate::test_utils::answer_iq(&client, &id, &response).await;
+            }
+        };
+        let sync =
+            client.sync_collections_batched(vec![WAPatchName::Regular], client.sync_scope(None));
+        let (outcome, ()) = tokio::join!(sync, server);
+        let outcome = outcome.unwrap();
+
+        assert_eq!(outcome.retryable, vec![WAPatchName::Regular]);
+        assert!(outcome.synced.is_empty());
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_version("regular")
+                .await
+                .unwrap()
+                .is_none_or(|state| !state.bootstrapped)
+        );
     }
 }
 

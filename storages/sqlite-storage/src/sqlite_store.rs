@@ -4,6 +4,7 @@ use bytes::Bytes;
 use diesel::prelude::*;
 use diesel::r2d2::ConnectionManager;
 use diesel::result::{DatabaseErrorKind, Error as DieselError};
+use diesel::row::NamedRow;
 use diesel::sqlite::SqliteConnection;
 use diesel::upsert::excluded;
 use log::warn;
@@ -675,8 +676,8 @@ enum OwnedAppStateMacBatch {
 
 #[derive(diesel::QueryableByName)]
 struct VersionDataRow {
-    #[diesel(sql_type = diesel::sql_types::Binary)]
-    state_data: Vec<u8>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
+    state_data: Option<Vec<u8>>,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
     label_version: Option<i64>,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
@@ -703,6 +704,10 @@ struct StoredLabelState {
 }
 
 impl VersionDataRow {
+    fn hash_state(&self) -> Option<HashState> {
+        crate::wire::decode_hash_state(self.state_data.as_deref()?).ok()
+    }
+
     fn label_state(&self) -> Option<StoredLabelState> {
         let flags = self.label_flags?;
         let storage = match flags {
@@ -718,126 +723,140 @@ impl VersionDataRow {
     }
 }
 
-#[derive(diesel::QueryableByName)]
-struct ChatLabelRow {
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    label_id: String,
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    name: String,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
-    color: Option<i32>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
-    predefined_id: Option<i32>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
-    order_index: Option<i32>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Bool>)]
-    is_active: Option<bool>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
-    list_type: Option<i32>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Bool>)]
-    is_immutable: Option<bool>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
-    mute_end_time_ms: Option<i64>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
-    action_timestamp_ms: Option<i64>,
+enum ChatLabelProjectionRow {
+    State(VersionDataRow),
+    Label(ChatLabel),
+    Membership(String, String, Option<i64>),
 }
 
-#[derive(diesel::QueryableByName)]
-struct ChatLabelMembershipRow {
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    label_id: String,
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    chat_jid: String,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
-    action_timestamp_ms: Option<i64>,
+impl QueryableByName<diesel::sqlite::Sqlite> for ChatLabelProjectionRow {
+    fn build<'a>(
+        row: &impl NamedRow<'a, diesel::sqlite::Sqlite>,
+    ) -> diesel::deserialize::Result<Self> {
+        use diesel::sql_types::{BigInt, Bool, Integer, Nullable, Text};
+
+        // Follow the projection's column order to avoid a name lookup for
+        // every field of every entry.
+        let Some(chat_jid) = row.get_value::<Nullable<Text>, Option<String>, _>(0usize)? else {
+            return VersionDataRow::build(row).map(Self::State);
+        };
+        let label_id = row.get_value::<Text, String, _>(1usize)?;
+        let action_timestamp_ms = row.get_value::<Nullable<BigInt>, Option<i64>, _>(2usize)?;
+        if !chat_jid.is_empty() {
+            return Ok(Self::Membership(label_id, chat_jid, action_timestamp_ms));
+        }
+
+        let mut label = ChatLabel::new(label_id, row.get_value::<Text, String, _>(3usize)?);
+        label.color = row.get_value::<Nullable<Integer>, _, _>(4usize)?;
+        label.predefined_id = row.get_value::<Nullable<Integer>, _, _>(5usize)?;
+        label.order_index = row.get_value::<Nullable<Integer>, _, _>(6usize)?;
+        label.is_active = row.get_value::<Nullable<Bool>, _, _>(7usize)?;
+        label.list_type = row.get_value::<Nullable<Integer>, _, _>(8usize)?;
+        label.is_immutable = row.get_value::<Nullable<Bool>, _, _>(9usize)?;
+        label.mute_end_time_ms = row.get_value::<Nullable<BigInt>, _, _>(10usize)?;
+        label.action_timestamp_ms = action_timestamp_ms;
+        Ok(Self::Label(label))
+    }
+}
+
+enum LabelVersionQuery {
+    Full,
+    ViewProbe,
 }
 
 #[inline(never)]
 fn load_label_version(
     conn: &mut SqliteConnection,
     device_id: i32,
+    query: LabelVersionQuery,
 ) -> QueryResult<Option<VersionDataRow>> {
     use diesel::sql_types::{Integer, Text};
 
-    diesel::sql_query(
-        "SELECT state_data, label_version, label_flags FROM app_state_versions WHERE name = ?1 AND device_id = ?2",
-    )
-    .into_boxed::<diesel::sqlite::Sqlite>()
-    .bind::<Text, _>(wacore::appstate::schemas::WAPatchName::Regular.as_str())
-    .bind::<Integer, _>(device_id)
-    .get_result(conn)
-    .optional()
+    let sql = match query {
+        LabelVersionQuery::Full => {
+            "SELECT state_data, label_version, label_flags FROM app_state_versions \
+             WHERE name = ?1 AND device_id = ?2"
+        }
+        LabelVersionQuery::ViewProbe => {
+            "SELECT CASE WHEN label_flags IN (0, 1) THEN state_data END AS state_data, \
+             label_version, label_flags FROM app_state_versions WHERE name = ?1 AND device_id = ?2"
+        }
+    };
+    diesel::sql_query(sql)
+        .into_boxed::<diesel::sqlite::Sqlite>()
+        .bind::<Text, _>(wacore::appstate::schemas::WAPatchName::Regular.as_str())
+        .bind::<Integer, _>(device_id)
+        .get_result(conn)
+        .optional()
 }
 
 #[inline(never)]
-fn read_sqlite_chat_labels(conn: &mut SqliteConnection, device_id: i32) -> Result<ChatLabelsView> {
+fn read_sqlite_chat_labels(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+) -> QueryResult<ChatLabelsView> {
     use diesel::connection::DefaultLoadingMode;
-    use diesel::sql_types::Integer;
+    use diesel::sql_types::{Integer, Text};
     use diesel::sqlite::Sqlite;
-    (|| -> std::result::Result<ChatLabelsView, DieselError> {
-        let version_row = load_label_version(conn, device_id)?;
-        let hash_state = version_row
-            .as_ref()
-            .and_then(|row| crate::wire::decode_hash_state(&row.state_data).ok());
 
-        let Some(label_state) = version_row.as_ref().and_then(VersionDataRow::label_state) else {
+    // Empty collections may have no entries table. For materialized views the
+    // probe only selects the query, and the compound SELECT reads one snapshot
+    // across independent pools, with one copy of the state blob.
+    let Some(mut version) = load_label_version(conn, device_id, LabelVersionQuery::ViewProbe)?
+    else {
+        return Ok(ChatLabelsView::uninitialized());
+    };
+    let mut raw_labels = Vec::new();
+    let mut raw_memberships = Vec::new();
+    if version
+        .label_state()
+        .is_some_and(|state| state.storage == LabelStorage::Entries)
+    {
+        let rows = diesel::sql_query(
+            "SELECT NULL AS chat_jid, NULL AS label_id, NULL AS action_timestamp_ms, \
+                    NULL AS name, NULL AS color, NULL AS predefined_id, NULL AS order_index, \
+                    NULL AS is_active, NULL AS list_type, NULL AS is_immutable, \
+                    NULL AS mute_end_time_ms, state_data, label_version, label_flags \
+             FROM app_state_versions WHERE name = ?1 AND device_id = ?2 \
+             UNION ALL \
+             SELECT chat_jid, label_id, action_timestamp_ms, name, color, predefined_id, \
+                    order_index, is_active, list_type, is_immutable, mute_end_time_ms, \
+                    NULL, NULL, NULL \
+             FROM chat_label_entries WHERE device_id = ?2",
+        )
+        .into_boxed::<Sqlite>()
+        .bind::<Text, _>(wacore::appstate::schemas::WAPatchName::Regular.as_str())
+        .bind::<Integer, _>(device_id)
+        .load_iter::<ChatLabelProjectionRow, DefaultLoadingMode>(conn)?;
+        let mut current_version = None;
+        for row in rows {
+            match row? {
+                ChatLabelProjectionRow::State(state) => current_version = Some(state),
+                ChatLabelProjectionRow::Label(label) => raw_labels.push(label),
+                ChatLabelProjectionRow::Membership(label_id, chat_jid, action_timestamp_ms) => {
+                    raw_memberships.push((label_id, chat_jid, action_timestamp_ms));
+                }
+            }
+        }
+        let Some(current_version) = current_version else {
             return Ok(ChatLabelsView::uninitialized());
         };
-        let label_position = Some((label_state.version, label_state.complete));
-        if label_state.storage == LabelStorage::Empty
-            || !hash_state.as_ref().is_some_and(|state| state.version == label_state.version)
-        {
-            return Ok(build_chat_labels_view(
-                hash_state.as_ref(),
-                label_position,
-                Vec::new(),
-                Vec::new(),
-            ));
-        }
+        version = current_version;
+    }
 
-        let label_rows = diesel::sql_query(
-            "SELECT label_id, name, color, predefined_id, order_index, is_active, list_type, \
-             is_immutable, mute_end_time_ms, action_timestamp_ms \
-             FROM chat_label_entries WHERE device_id = ?1 AND chat_jid = ''",
-        )
-        .into_boxed::<Sqlite>()
-        .bind::<Integer, _>(device_id)
-        .load_iter::<ChatLabelRow, DefaultLoadingMode>(&mut *conn)?;
-        let mut raw_labels = Vec::new();
-        for row in label_rows {
-                let row = row?;
-                let mut label = ChatLabel::new(row.label_id, row.name);
-                label.color = row.color;
-                label.predefined_id = row.predefined_id;
-                label.order_index = row.order_index;
-                label.is_active = row.is_active;
-                label.list_type = row.list_type;
-                label.is_immutable = row.is_immutable;
-                label.mute_end_time_ms = row.mute_end_time_ms;
-                label.action_timestamp_ms = row.action_timestamp_ms;
-                raw_labels.push(label);
-        }
-
-        let membership_rows = diesel::sql_query(
-            "SELECT label_id, chat_jid, action_timestamp_ms FROM chat_label_entries WHERE device_id = ?1 AND chat_jid != ''",
-        )
-        .into_boxed::<Sqlite>()
-        .bind::<Integer, _>(device_id)
-        .load_iter::<ChatLabelMembershipRow, DefaultLoadingMode>(conn)?;
-        let mut raw_memberships = Vec::new();
-        for row in membership_rows {
-            let row = row?;
-            raw_memberships.push((row.label_id, row.chat_jid, row.action_timestamp_ms));
-        }
-
-        Ok(build_chat_labels_view(
-            hash_state.as_ref(),
-            label_position,
-            raw_labels,
-            raw_memberships,
-        ))
-    })()
-    .map_err(database_error)
+    let Some(label_state) = version.label_state() else {
+        return Ok(ChatLabelsView::uninitialized());
+    };
+    if label_state.storage == LabelStorage::Empty {
+        raw_labels.clear();
+        raw_memberships.clear();
+    }
+    Ok(build_chat_labels_view(
+        version.hash_state().as_ref(),
+        Some((label_state.version, label_state.complete)),
+        raw_labels,
+        raw_memberships,
+    ))
 }
 
 #[inline(never)]
@@ -863,10 +882,8 @@ fn apply_sqlite_label_commit(
             clear_sqlite_chat_labels(conn, device_id)?,
         )
     } else {
-        let prev_row = load_label_version(conn, device_id)?;
-        let prev_state = prev_row
-            .as_ref()
-            .and_then(|row| crate::wire::decode_hash_state(&row.state_data).ok());
+        let prev_row = load_label_version(conn, device_id, LabelVersionQuery::Full)?;
+        let prev_state = prev_row.as_ref().and_then(VersionDataRow::hash_state);
         if prev_state
             .as_ref()
             .is_none_or(|prev| prev.version == 0 && prev.hash == [0; 128])
@@ -3271,7 +3288,7 @@ impl SqliteStore {
             let slot_writer = Arc::clone(&slot);
             self.read_erased(
                 Box::new(move |conn| -> Result<bool> {
-                    let view = read_sqlite_chat_labels(conn, device_id)?;
+                    let view = read_sqlite_chat_labels(conn, device_id).map_err(database_error)?;
                     let mut guard = slot_writer
                         .lock()
                         .map_err(|_| StoreError::Database("chat labels mutex poisoned".into()))?;

@@ -757,6 +757,97 @@ async fn sqlite_shared_cache_pool_reads_are_consistent_under_concurrent_commits(
 }
 
 #[tokio::test]
+async fn independent_shared_cache_pools_read_one_committed_label_version() {
+    use diesel::connection::{Connection as _, InstrumentationEvent};
+    use std::time::Duration;
+
+    let fixture = fixture::Fixture::new();
+    let url = format!("file:{}?cache=shared", fixture.url());
+    let writer_db = SqliteDatabase::open(&url, Default::default())
+        .await
+        .unwrap();
+    let writer = writer_db.provision_device(1).await.unwrap();
+    let reader_db = SqliteDatabase::open(&url, Default::default())
+        .await
+        .unwrap();
+    let reader = reader_db.store(1);
+
+    let commit = |version: u64, label: ChatLabel, member: ChatLabelMembership| {
+        let writer = &writer;
+        async move {
+            let ops = [
+                LabelMutationOp::UpsertLabel(label),
+                LabelMutationOp::UpsertMembership(member),
+            ];
+            writer
+                .commit_snapshot_with_labels(
+                    "regular",
+                    HashState {
+                        version,
+                        hash: [version as u8; 128],
+                        bootstrapped: true,
+                        ..Default::default()
+                    },
+                    &[],
+                    Some(LabelCommit {
+                        replace: true,
+                        ops: &ops,
+                    }),
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let chat = "12025550111@s.whatsapp.net";
+    commit(1, custom_label("1", "Old", None), membership("1", chat)).await;
+    let mut expected_label = custom_label("2", "Work", Some(11));
+    expected_label.color = Some(3);
+    expected_label.predefined_id = Some(4);
+    expected_label.is_active = Some(false);
+    expected_label.is_immutable = Some(true);
+    expected_label.mute_end_time_ms = Some(34000);
+    expected_label.action_timestamp_ms = Some(12300);
+    let mut expected_member = membership("2", chat);
+    expected_member.action_timestamp_ms = Some(45600);
+
+    let (entries_started, wait_for_entries) = tokio::sync::oneshot::channel();
+    let (committed, wait_for_commit) = std::sync::mpsc::sync_channel(1);
+    reader_db
+        .shared()
+        .run(move |conn| {
+            let mut pause = Some((entries_started, wait_for_commit));
+            conn.set_instrumentation(move |event: InstrumentationEvent<'_>| {
+                if let InstrumentationEvent::StartQuery { query, .. } = event
+                    && query.to_string().contains("chat_label_entries")
+                    && let Some((entries_started, wait_for_commit)) = pause.take()
+                {
+                    entries_started.send(()).unwrap();
+                    wait_for_commit
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+            });
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let write = async {
+        tokio::time::timeout(Duration::from_secs(5), wait_for_entries)
+            .await
+            .unwrap()
+            .unwrap();
+        commit(2, expected_label.clone(), expected_member.clone()).await;
+        committed.send(()).unwrap();
+    };
+    let (view, ()) = tokio::join!(reader.read_chat_labels(), write);
+    let view = view.unwrap();
+    assert_eq!(view.sync_state, ChatLabelsSyncState::Synced { version: 2 });
+    assert_eq!(view.labels, [expected_label]);
+    assert_eq!(view.memberships, [expected_member]);
+}
+
+#[tokio::test]
 async fn sqlite_labelless_regular_commit_invalidates_stale_label_projection() {
     let fixture = fixture::Fixture::new();
     let db = SqliteDatabase::open(&fixture.url(), Default::default())
