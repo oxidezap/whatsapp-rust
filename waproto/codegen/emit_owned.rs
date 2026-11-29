@@ -2014,8 +2014,18 @@ impl Emitter<'_> {
         let view = ident(&format!("{}View", message.name));
         let owned = self.message_path(id);
         let inner = format!("{RT}::OwnedView<{view}<'static>>");
-        let mut out = format!(
-            "#[derive(Clone,Debug)]pub struct {name}({inner});impl {name}{{\
+        let share = self.unoptimized && message.full_name != ".whatsapp.Message";
+        let doc = if share { "#[cfg(doc)]\n" } else { "" };
+        let mut out = String::new();
+        if share {
+            let shared = format!("{}::__shared_owned_view_handle", self.base);
+            out.push_str(&format!(
+                "#[cfg(not(doc))]impl<'a>{shared}::HandleName for {view}<'a>{{const HANDLE_NAME:&'static str={name:?};}}\n\
+                 #[cfg(not(doc))]pub type {name}={shared}::OwnedViewHandle<{view}<'static>>;\n"
+            ));
+        }
+        out.push_str(&format!(
+            "{doc}#[derive(Clone,Debug)]pub struct {name}({inner});{doc}impl {name}{{\
              {inline_attr}pub fn decode(bytes: ::bytes::Bytes)->Result<Self,{RT}::DecodeError>{{Ok(Self({RT}::OwnedView::decode(bytes)?))}}\
              {inline_attr}pub fn decode_with_options(bytes: ::bytes::Bytes,options:&{RT}::DecodeOptions)->Result<Self,{RT}::DecodeError>{{Ok(Self({RT}::OwnedView::decode_with_options(bytes,options)?))}}\
              {inline_attr}pub fn from_owned(value:&{owned})->Result<Self,{RT}::DecodeError>{{Ok(Self({RT}::OwnedView::from_owned(value)?))}}\
@@ -2023,7 +2033,12 @@ impl Emitter<'_> {
              {inline_attr}pub fn to_owned_message(&self)->{owned}{{self.0.to_owned_message()}}\
              {inline_attr}pub fn bytes(&self)->&::bytes::Bytes{{self.0.bytes()}}\
              {inline_attr}pub fn into_bytes(self)->::bytes::Bytes{{self.0.into_bytes()}}"
-        );
+        ));
+        if share {
+            out.push_str(&format!(
+                "}}\n#[allow(clippy::wrong_self_convention)]\nimpl {name}{{"
+            ));
+        }
         let reserved = [
             "decode",
             "decode_with_options",
@@ -2073,7 +2088,7 @@ impl Emitter<'_> {
             };
             out.push_str(&format!("#[inline] pub fn {slot}(&self)->::core::option::Option<&{ty}{lifetime}>{{self.view().{slot}.as_ref()}}"));
         }
-        out.push_str(&format!("}}impl From<{inner}> for {name}{{{inline_attr}fn from(value:{inner})->Self{{Self(value)}}}}impl From<{name}> for {inner}{{{inline_attr}fn from(value:{name})->Self{{value.0}}}}impl AsRef<{inner}> for {name}{{{inline_attr}fn as_ref(&self)->&{inner}{{&self.0}}}}impl {RT}::HasMessageView for {owned}{{type View<'a>={view}<'a>;type ViewHandle={name};}}\n"));
+        out.push_str(&format!("}}{doc}impl From<{inner}> for {name}{{{inline_attr}fn from(value:{inner})->Self{{Self(value)}}}}{doc}impl From<{name}> for {inner}{{{inline_attr}fn from(value:{name})->Self{{value.0}}}}{doc}impl AsRef<{inner}> for {name}{{{inline_attr}fn as_ref(&self)->&{inner}{{&self.0}}}}impl {RT}::HasMessageView for {owned}{{type View<'a>={view}<'a>;type ViewHandle={name};}}\n"));
         out
     }
 }
