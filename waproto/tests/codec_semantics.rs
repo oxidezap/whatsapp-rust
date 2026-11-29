@@ -12,6 +12,35 @@ use waproto::whatsapp::{
 };
 
 #[test]
+fn generated_image_handle_preserves_public_conversions() {
+    use std::any::TypeId;
+    use waproto::protobuf::OwnedView;
+    use waproto::whatsapp::MessageOwnedView;
+    use waproto::whatsapp::message::{ImageMessage, ImageMessageOwnedView, ImageMessageView};
+
+    let image = ImageMessage::default().with_caption("synthetic image");
+    let wire = ImageMessageOwnedView::from_owned(&image)
+        .unwrap()
+        .into_bytes();
+    let handle =
+        ImageMessageOwnedView::decode_with_options(wire.clone(), &DecodeOptions::default())
+            .unwrap();
+    assert_eq!(handle.caption(), image.caption.as_deref());
+    assert_eq!(handle.to_owned_message(), image);
+    assert_ne!(
+        TypeId::of::<ImageMessageOwnedView>(),
+        TypeId::of::<MessageOwnedView>()
+    );
+    assert!(format!("{handle:?}").starts_with("ImageMessageOwnedView(ImageMessageView {"));
+
+    let owner: &OwnedView<ImageMessageView<'static>> = handle.as_ref();
+    assert_eq!(owner.bytes().as_ptr(), wire.as_ptr());
+    let owner: OwnedView<ImageMessageView<'static>> = handle.clone().into();
+    let round_trip = ImageMessageOwnedView::from(owner);
+    assert_eq!(round_trip.into_bytes(), wire);
+}
+
+#[test]
 fn repeated_message_view_keeps_order_and_partial_state() {
     use std::cell::Cell;
     use waproto::protobuf::{

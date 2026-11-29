@@ -33,6 +33,7 @@ pub fn write_whatsapp(
     let emitter = Emitter::new(schema, base, unoptimized);
     if unoptimized {
         out.write_all(emitter.unoptimized_decode_support().as_bytes())?;
+        out.write_all(include_bytes!("owned_view_handle.rs"))?;
     }
     emitter.modules(true).render(&emitter, &mut out)?;
     out.flush()
