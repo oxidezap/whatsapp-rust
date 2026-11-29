@@ -534,3 +534,84 @@ async fn sqlite_shared_cache_pool_reads_are_consistent_under_concurrent_commits(
 
     writer.await.unwrap();
 }
+
+#[tokio::test]
+async fn sqlite_labelless_regular_commit_invalidates_stale_label_projection() {
+    let fixture = fixture::Fixture::new();
+    let db = SqliteDatabase::open(&fixture.url(), Default::default())
+        .await
+        .unwrap();
+    let store = db.provision_device(1).await.unwrap();
+    let chat_a: Jid = "12025550111@s.whatsapp.net".parse().unwrap();
+
+    let snap_ops = vec![
+        LabelMutationOp::UpsertLabel(custom_label("1", "Old", Some(0))),
+        LabelMutationOp::UpsertMembership(ChatLabelMembership::new("1", chat_a.clone())),
+    ];
+    store
+        .commit_snapshot_with_labels(
+            "regular",
+            HashState {
+                version: 1,
+                hash: [1; 128],
+                bootstrapped: true,
+                ..Default::default()
+            },
+            &[],
+            Some(LabelCommit {
+                replace: true,
+                ops: &snap_ops,
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Direct store caller writes v2 without label operations.
+    store
+        .commit_patch(
+            "regular",
+            HashState {
+                version: 2,
+                hash: [2; 128],
+                bootstrapped: true,
+                ..Default::default()
+            },
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.read_chat_labels().await.unwrap().sync_state,
+        ChatLabelsSyncState::Uninitialized
+    );
+
+    // A later labeled delta at v3 sees version mismatch (1 != 2) and must clear, not stamp v3.
+    let delta_ops = vec![LabelMutationOp::UpsertLabel(custom_label(
+        "2",
+        "New",
+        Some(1),
+    ))];
+    store
+        .commit_patch_with_labels(
+            "regular",
+            HashState {
+                version: 3,
+                hash: [3; 128],
+                bootstrapped: true,
+                ..Default::default()
+            },
+            &[],
+            &[],
+            Some(LabelCommit {
+                replace: false,
+                ops: &delta_ops,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.read_chat_labels().await.unwrap().sync_state,
+        ChatLabelsSyncState::Uninitialized
+    );
+}

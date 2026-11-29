@@ -438,6 +438,16 @@ impl Equivalent<MsgGroupKey> for MsgGroupKeyRef<'_> {
     }
 }
 
+#[derive(Default)]
+struct InMemoryLabelProjection {
+    /// Materialized `label_edit` definitions from `regular`.
+    chat_labels: HashMap<String, ChatLabel>,
+    /// Materialized `(label_id, chat_jid) -> action_timestamp_ms` from `regular`.
+    chat_label_memberships: HashMap<(String, String), Option<i64>>,
+    /// `(version, complete)` for the materialized `regular` label projection.
+    sync_state: Option<(u64, bool)>,
+}
+
 /// Inner state protected by the mutex.
 #[derive(Default)]
 struct InMemoryState {
@@ -450,16 +460,13 @@ struct InMemoryState {
 
     // --- AppSync ---
     sync_keys: HashMap<Vec<u8>, AppStateSyncKey>,
-    latest_sync_key_id: Option<Vec<u8>>,
+    // Box<[u8]> is 16B vs Vec's 24B so adding `labels: Option<Box<...>>` (8B) keeps
+    // `InMemoryState` at zero net size growth for sessions without label state.
+    latest_sync_key_id: Option<Box<[u8]>>,
     versions: HashMap<String, HashState>,
     /// Raw value MACs indexed by [`MutationMacKey`].
     mutation_macs: MutationMacMap,
-    /// Materialized `label_edit` definitions from `regular`.
-    chat_labels: HashMap<String, ChatLabel>,
-    /// Materialized `(label_id, chat_jid) -> action_timestamp_ms` from `regular`.
-    chat_label_memberships: HashMap<(String, String), Option<i64>>,
-    /// `(version, complete)` for the materialized `regular` label projection.
-    label_sync_state: Option<(u64, bool)>,
+    labels: Option<Box<InMemoryLabelProjection>>,
 
     // --- Protocol ---
     /// Unified per-device sender key tracking: group_jid -> (device_jid -> has_key)
@@ -1017,40 +1024,55 @@ fn apply_in_memory_label_commit(
     let fresh_genesis =
         prev_version.is_none_or(|prev| prev.version == 0 && prev.hash == [0u8; 128]);
     if commit.replace || fresh_genesis {
-        s.chat_labels.clear();
-        s.chat_label_memberships.clear();
-    } else if s.label_sync_state.is_none() {
+        if let Some(proj) = s.labels.as_deref_mut() {
+            proj.chat_labels.clear();
+            proj.chat_label_memberships.clear();
+            proj.sync_state = None;
+        }
+    } else if s
+        .labels
+        .as_deref()
+        .and_then(|proj| proj.sync_state.map(|(version, _)| version))
+        != prev_version.map(|prev| prev.version)
+    {
+        s.labels = None;
         return;
     }
+    let proj = s
+        .labels
+        .get_or_insert_with(|| Box::new(InMemoryLabelProjection::default()));
     for op in commit.ops {
         match op {
             LabelMutationOp::UpsertLabel(label) => {
                 let mut merged = label.clone();
                 if merged.order_index.is_none()
-                    && let Some(prev) = s.chat_labels.get(&merged.id)
+                    && let Some(prev) = proj.chat_labels.get(&merged.id)
                 {
                     merged.order_index = prev.order_index;
                 }
-                s.chat_labels.insert(merged.id.clone(), merged);
+                proj.chat_labels.insert(merged.id.clone(), merged);
             }
             LabelMutationOp::DeleteLabel { label_id } => {
-                s.chat_labels.remove(label_id);
-                s.chat_label_memberships
+                proj.chat_labels.remove(label_id);
+                proj.chat_label_memberships
                     .retain(|(lid, _), _| lid != label_id);
             }
             LabelMutationOp::UpsertMembership(membership) => {
-                s.chat_label_memberships.insert(
+                proj.chat_label_memberships.insert(
                     (membership.label_id.clone(), membership.chat_jid.to_string()),
                     membership.action_timestamp_ms,
                 );
             }
             LabelMutationOp::RemoveMembership { label_id, chat_jid } => {
-                s.chat_label_memberships
+                proj.chat_label_memberships
                     .remove(&(label_id.clone(), chat_jid.to_string()));
             }
         }
     }
-    s.label_sync_state = Some((state.version, state.bootstrapped));
+    proj.sync_state = Some((
+        state.version,
+        state.bootstrapped && !state.mac_mismatch_fatal,
+    ));
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -1063,7 +1085,7 @@ impl AppSyncStore for InMemoryBackend {
     async fn set_sync_key(&self, key_id: &[u8], key: AppStateSyncKey) -> Result<()> {
         let mut s = self.state.lock().await;
         s.sync_keys.insert(key_id.to_vec(), key);
-        s.latest_sync_key_id = Some(key_id.to_vec());
+        s.latest_sync_key_id = Some(Box::from(key_id));
         Ok(())
     }
 
@@ -1075,9 +1097,7 @@ impl AppSyncStore for InMemoryBackend {
         let mut s = self.state.lock().await;
         s.versions.remove(name);
         if name == crate::appstate::schemas::WAPatchName::Regular.as_str() {
-            s.chat_labels.clear();
-            s.chat_label_memberships.clear();
-            s.label_sync_state = None;
+            s.labels = None;
         }
         Ok(())
     }
@@ -1157,7 +1177,13 @@ impl AppSyncStore for InMemoryBackend {
     }
 
     async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>> {
-        Ok(self.state.lock().await.latest_sync_key_id.clone())
+        Ok(self
+            .state
+            .lock()
+            .await
+            .latest_sync_key_id
+            .as_deref()
+            .map(<[u8]>::to_vec))
     }
 
     async fn commit_patch_with_labels(
@@ -1229,18 +1255,21 @@ impl AppSyncStore for InMemoryBackend {
 
     async fn read_chat_labels(&self) -> Result<ChatLabelsView> {
         let s = self.state.lock().await;
+        let Some(proj) = s.labels.as_deref() else {
+            return Ok(ChatLabelsView::uninitialized());
+        };
         let hash_state = s
             .versions
             .get(crate::appstate::schemas::WAPatchName::Regular.as_str());
-        let raw_labels: Vec<ChatLabel> = s.chat_labels.values().cloned().collect();
-        let raw_memberships: Vec<(String, String, Option<i64>)> = s
+        let raw_labels: Vec<ChatLabel> = proj.chat_labels.values().cloned().collect();
+        let raw_memberships: Vec<(String, String, Option<i64>)> = proj
             .chat_label_memberships
             .iter()
             .map(|((label_id, chat_jid), ts)| (label_id.clone(), chat_jid.clone(), *ts))
             .collect();
         Ok(build_chat_labels_view(
             hash_state,
-            s.label_sync_state,
+            proj.sync_state,
             raw_labels,
             raw_memberships,
         ))
@@ -2018,6 +2047,7 @@ impl DeviceStore for InMemoryBackend {
             || !state.sender_keys.is_empty()
             || !state.sync_keys.is_empty()
             || !state.versions.is_empty()
+            || state.labels.is_some()
             || !state.mutation_macs.is_empty()
             || !state.sender_key_devices.is_empty()
             || !state.lid_mappings.is_empty()
@@ -2190,7 +2220,7 @@ impl DeviceStore for InMemoryBackend {
             bytes += size_of::<Device>();
             rows += 1;
         }
-        bytes += state.latest_sync_key_id.as_ref().map_or(0, Vec::capacity);
+        bytes += state.latest_sync_key_id.as_ref().map_or(0, |b| b.len());
 
         crate::stats::StorageResourceReport {
             memory_bytes: Some(bytes as u64),

@@ -201,26 +201,85 @@ pub struct LabelCommit<'a> {
     pub ops: &'a [LabelMutationOp],
 }
 
+fn heapsort_by<T>(slice: &mut [T], cmp: fn(&T, &T) -> std::cmp::Ordering) {
+    let len = slice.len();
+    if len < 2 {
+        return;
+    }
+    for start in (0..len / 2).rev() {
+        sift_down(slice, start, len, cmp);
+    }
+    for end in (1..len).rev() {
+        slice.swap(0, end);
+        sift_down(slice, 0, end, cmp);
+    }
+}
+
+fn sift_down<T>(
+    slice: &mut [T],
+    mut root: usize,
+    end: usize,
+    cmp: fn(&T, &T) -> std::cmp::Ordering,
+) {
+    loop {
+        let left = 2 * root + 1;
+        if left >= end {
+            return;
+        }
+        let mut swap = root;
+        if cmp(&slice[swap], &slice[left]) == std::cmp::Ordering::Less {
+            swap = left;
+        }
+        let right = left + 1;
+        if right < end && cmp(&slice[swap], &slice[right]) == std::cmp::Ordering::Less {
+            swap = right;
+        }
+        if swap == root {
+            return;
+        }
+        slice.swap(root, swap);
+        root = swap;
+    }
+}
+
+fn cmp_chat_labels(a: &ChatLabel, b: &ChatLabel) -> std::cmp::Ordering {
+    let ord = match (a.order_index, b.order_index) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    };
+    if ord != std::cmp::Ordering::Equal {
+        return ord;
+    }
+    match (a.id.parse::<i64>(), b.id.parse::<i64>()) {
+        (Ok(x), Ok(y)) => x.cmp(&y).then_with(|| a.id.cmp(&b.id)),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Err(_)) => a.id.cmp(&b.id),
+    }
+}
+
+fn cmp_chat_label_memberships(
+    a: &ChatLabelMembership,
+    b: &ChatLabelMembership,
+) -> std::cmp::Ordering {
+    a.label_id
+        .cmp(&b.label_id)
+        .then_with(|| a.chat_jid.user.cmp(&b.chat_jid.user))
+        .then_with(|| a.chat_jid.server.cmp(&b.chat_jid.server))
+        .then_with(|| a.chat_jid.agent.cmp(&b.chat_jid.agent))
+        .then_with(|| a.chat_jid.device.cmp(&b.chat_jid.device))
+}
+
+fn cmp_str_ref(a: &&str, b: &&str) -> std::cmp::Ordering {
+    (*a).cmp(*b)
+}
+
 /// Sort labels by optional `order_index` (`None` last), breaking ties with a
 /// total order over label IDs (numeric IDs before non-numeric IDs, then lexical tie-break).
 pub fn sort_chat_labels(labels: &mut [ChatLabel]) {
-    labels.sort_unstable_by(|a, b| {
-        let ord = match (a.order_index, b.order_index) {
-            (Some(x), Some(y)) => x.cmp(&y),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        };
-        if ord != std::cmp::Ordering::Equal {
-            return ord;
-        }
-        match (a.id.parse::<i64>(), b.id.parse::<i64>()) {
-            (Ok(x), Ok(y)) => x.cmp(&y).then_with(|| a.id.cmp(&b.id)),
-            (Ok(_), Err(_)) => std::cmp::Ordering::Less,
-            (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
-            (Err(_), Err(_)) => a.id.cmp(&b.id),
-        }
-    });
+    heapsort_by(labels, cmp_chat_labels);
 }
 
 /// Assemble a consistent [`ChatLabelsView`] from persisted `regular` hash state,
@@ -245,11 +304,11 @@ pub fn build_chat_labels_view(
         .collect();
     sort_chat_labels(&mut labels);
 
-    let custom_ids: std::collections::HashSet<&str> =
-        labels.iter().map(|label| label.id.as_str()).collect();
+    let mut custom_ids: Vec<&str> = labels.iter().map(|label| label.id.as_str()).collect();
+    heapsort_by(&mut custom_ids, cmp_str_ref);
     let mut memberships: Vec<ChatLabelMembership> = raw_memberships
         .into_iter()
-        .filter(|(label_id, _, _)| custom_ids.contains(label_id.as_str()))
+        .filter(|(label_id, _, _)| custom_ids.binary_search(&label_id.as_str()).is_ok())
         .filter_map(|(label_id, chat_jid, action_timestamp_ms)| {
             let Ok(chat_jid) = chat_jid.parse::<Jid>() else {
                 return None;
@@ -259,16 +318,10 @@ pub fn build_chat_labels_view(
             Some(membership)
         })
         .collect();
-    memberships.sort_unstable_by(|a, b| {
-        a.label_id
-            .cmp(&b.label_id)
-            .then_with(|| a.chat_jid.user.cmp(&b.chat_jid.user))
-            .then_with(|| a.chat_jid.server.cmp(&b.chat_jid.server))
-            .then_with(|| a.chat_jid.agent.cmp(&b.chat_jid.agent))
-            .then_with(|| a.chat_jid.device.cmp(&b.chat_jid.device))
-    });
+    heapsort_by(&mut memberships, cmp_chat_label_memberships);
 
-    let sync_state = if hash_state.bootstrapped && label_complete {
+    let sync_state = if !hash_state.mac_mismatch_fatal && hash_state.bootstrapped && label_complete
+    {
         ChatLabelsSyncState::Synced {
             version: hash_state.version,
         }
@@ -279,4 +332,45 @@ pub fn build_chat_labels_view(
     };
 
     ChatLabelsView::new(sync_state, labels, memberships)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_ids_sort_with_total_order_and_mac_mismatch_stays_partial() {
+        let mut l2 = ChatLabel::new("2", "Two");
+        l2.list_type = Some(5);
+        l2.order_index = Some(1);
+        let mut l10 = ChatLabel::new("10", "Ten");
+        l10.list_type = Some(5);
+        l10.order_index = Some(1);
+        let mut l1a = ChatLabel::new("1a", "Alpha");
+        l1a.list_type = Some(5);
+        l1a.order_index = Some(1);
+
+        let hash_state = crate::appstate::hash::HashState {
+            version: 7,
+            hash: [1; 128],
+            bootstrapped: true,
+            mac_mismatch_fatal: true,
+            ..Default::default()
+        };
+        let view = build_chat_labels_view(
+            Some(&hash_state),
+            Some((7, true)),
+            vec![l1a, l10, l2],
+            vec![("2".into(), "12025550111@s.whatsapp.net".into(), Some(42))],
+        );
+        assert_eq!(view.sync_state, ChatLabelsSyncState::Partial { version: 7 });
+        assert!(!view.is_synced());
+        assert_eq!(
+            view.labels
+                .iter()
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["2", "10", "1a"]
+        );
+    }
 }

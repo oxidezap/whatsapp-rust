@@ -772,6 +772,7 @@ fn discard_authoritative_snapshot(
     }
 }
 
+#[inline(never)]
 fn mark_unserved_nonzero_snapshot(
     list: &mut wacore::appstate::patch_decode::PatchList,
     server_version: Option<u64>,
@@ -794,6 +795,15 @@ fn mark_unserved_nonzero_snapshot(
     }
 }
 
+async fn regular_labels_are_partial(
+    backend: &dyn wacore::store::traits::Backend,
+) -> Result<bool, AppStateSyncFailure> {
+    Ok(matches!(
+        backend.read_chat_labels().await?.sync_state,
+        wacore::types::labels::ChatLabelsSyncState::Partial { .. }
+    ))
+}
+
 async fn has_complete_conflict_baseline(
     backend: &dyn wacore::store::traits::Backend,
     name: WAPatchName,
@@ -803,12 +813,7 @@ async fn has_complete_conflict_baseline(
     if replaying_snapshot {
         return Ok(state.is_some_and(|s| s.bootstrapped));
     }
-    if name == WAPatchName::Regular
-        && matches!(
-            backend.read_chat_labels().await?.sync_state,
-            wacore::types::labels::ChatLabelsSyncState::Partial { .. }
-        )
-    {
+    if name == WAPatchName::Regular && regular_labels_are_partial(backend).await? {
         return Ok(false);
     }
     Ok(state.is_some_and(|s| s.has_baseline()))
@@ -824,12 +829,7 @@ async fn has_complete_task_conflict_baseline(
     if full_sync {
         return Ok(replayed_in_task && new_state.bootstrapped);
     }
-    if name == WAPatchName::Regular
-        && matches!(
-            backend.read_chat_labels().await?.sync_state,
-            wacore::types::labels::ChatLabelsSyncState::Partial { .. }
-        )
-    {
+    if name == WAPatchName::Regular && regular_labels_are_partial(backend).await? {
         return Ok(false);
     }
     Ok(true)
@@ -2160,7 +2160,7 @@ impl Client {
         // Server-reported non-zero versions for snapshot requests that were not yet
         // fulfilled; prevents a follow-up page omitting `version` from falsely
         // resolving as a confirmed empty collection.
-        let mut unserved_snapshot_versions: HashMap<WAPatchName, u64> = HashMap::new();
+        let mut unserved_snapshot_versions: Vec<(WAPatchName, u64)> = Vec::new();
         let mut replaying_snapshot: HashSet<WAPatchName> = HashSet::new();
 
         while !pending.is_empty()
@@ -2304,17 +2304,29 @@ impl Client {
                 wacore::appstate::patch_decode::parse_sync_patch_lists_ref(resp.get())?;
             let mut patch_lists = Vec::with_capacity(parsed_lists.len());
             for (mut list, server_version) in parsed_lists {
-                let served_data = list.snapshot.is_some()
-                    || list.snapshot_ref.is_some()
-                    || !list.patches.is_empty();
+                let served_data = list.error.is_none()
+                    && (list.snapshot.is_some()
+                        || list.snapshot_ref.is_some()
+                        || !list.patches.is_empty());
                 if served_data {
-                    unserved_snapshot_versions.remove(&list.name);
+                    unserved_snapshot_versions.retain(|(n, _)| *n != list.name);
                 } else if list.error.is_none() && requested_snapshots.contains(&list.name) {
                     if let Some(v) = server_version.filter(|&v| v > 0) {
-                        unserved_snapshot_versions.insert(list.name, v);
+                        if let Some((_, stored_v)) = unserved_snapshot_versions
+                            .iter_mut()
+                            .find(|(n, _)| *n == list.name)
+                        {
+                            *stored_v = v;
+                        } else {
+                            unserved_snapshot_versions.push((list.name, v));
+                        }
                     }
-                    let effective_version = server_version
-                        .or_else(|| unserved_snapshot_versions.get(&list.name).copied());
+                    let effective_version = server_version.or_else(|| {
+                        unserved_snapshot_versions
+                            .iter()
+                            .find(|(n, _)| *n == list.name)
+                            .map(|(_, v)| *v)
+                    });
                     mark_unserved_nonzero_snapshot(&mut list, effective_version);
                 }
                 patch_lists.push(list);
@@ -2492,6 +2504,7 @@ impl Client {
             // Duplicates are already gone, dropped above before anything applied
             // them.
             let mut answered: HashSet<WAPatchName> = HashSet::new();
+            let mut baseline_error: Option<AppStateSyncFailure> = None;
 
             for (ref mut mutations, ref new_state, ref list) in results {
                 let name = list.name;
@@ -2510,12 +2523,19 @@ impl Client {
                 if let Some(ref error) = list.error {
                     let has_baseline =
                         if matches!(error, CollectionSyncError::Conflict { has_more: false }) {
-                            has_complete_conflict_baseline(
+                            match Box::pin(has_complete_conflict_baseline(
                                 &*backend,
                                 name,
                                 replaying_snapshot.contains(&name),
-                            )
-                            .await?
+                            ))
+                            .await
+                            {
+                                Ok(has_baseline) => has_baseline,
+                                Err(err) => {
+                                    baseline_error.get_or_insert(err);
+                                    continue;
+                                }
+                            }
                         } else {
                             false
                         };
@@ -2626,6 +2646,9 @@ impl Client {
                     .dispatch_committed_mutations_from_error(error, full_sync, full_sync)
                     .await;
                 Box::pin(self.escalate_to_snapshot_recovery(name, &error)).await;
+                return Err(error);
+            }
+            if let Some(error) = baseline_error {
                 return Err(error);
             }
 
@@ -2750,8 +2773,8 @@ impl Client {
             // processor below (no second parse).
             let (mut pl, server_version) =
                 wacore::appstate::patch_decode::parse_sync_patch_list_ref(resp.get())?;
-            let served_data =
-                pl.snapshot.is_some() || pl.snapshot_ref.is_some() || !pl.patches.is_empty();
+            let served_data = pl.error.is_none()
+                && (pl.snapshot.is_some() || pl.snapshot_ref.is_some() || !pl.patches.is_empty());
             if served_data {
                 unserved_snapshot_version = None;
                 replayed_in_task = true;
@@ -2868,13 +2891,13 @@ impl Client {
                     // snapshot request actually replayed and any partial baseline
                     // has already finished bootstrapping.
                     CollectionSyncError::Conflict { has_more: false }
-                        if has_complete_task_conflict_baseline(
+                        if Box::pin(has_complete_task_conflict_baseline(
                             &*backend,
                             name,
                             full_sync,
                             replayed_in_task,
                             &new_state,
-                        )
+                        ))
                         .await? =>
                     {
                         debug!(

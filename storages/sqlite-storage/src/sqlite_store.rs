@@ -582,18 +582,34 @@ fn delete_app_state_mutation_macs(
 }
 
 #[inline(never)]
+fn exec_device_sql(
+    conn: &mut SqliteConnection,
+    sql: &'static str,
+    device_id: i32,
+) -> std::result::Result<(), DieselError> {
+    use diesel::sql_types::Integer;
+    diesel::sql_query(sql)
+        .into_boxed::<diesel::sqlite::Sqlite>()
+        .bind::<Integer, _>(device_id)
+        .execute(conn)?;
+    Ok(())
+}
+
+#[inline(never)]
 fn clear_sqlite_chat_labels(
     conn: &mut SqliteConnection,
     device_id: i32,
 ) -> std::result::Result<(), DieselError> {
-    use diesel::sql_types::Integer;
-    diesel::sql_query("DELETE FROM chat_label_memberships WHERE device_id = ?1")
-        .bind::<Integer, _>(device_id)
-        .execute(conn)?;
-    diesel::sql_query("DELETE FROM chat_labels WHERE device_id = ?1")
-        .bind::<Integer, _>(device_id)
-        .execute(conn)?;
-    Ok(())
+    exec_device_sql(
+        conn,
+        "DELETE FROM chat_label_memberships WHERE device_id = ?1",
+        device_id,
+    )?;
+    exec_device_sql(
+        conn,
+        "DELETE FROM chat_labels WHERE device_id = ?1",
+        device_id,
+    )
 }
 
 #[inline(never)]
@@ -601,12 +617,12 @@ fn delete_sqlite_label_projection(
     conn: &mut SqliteConnection,
     device_id: i32,
 ) -> std::result::Result<(), DieselError> {
-    use diesel::sql_types::Integer;
     clear_sqlite_chat_labels(conn, device_id)?;
-    diesel::sql_query("DELETE FROM app_state_label_state WHERE device_id = ?1")
-        .bind::<Integer, _>(device_id)
-        .execute(conn)?;
-    Ok(())
+    exec_device_sql(
+        conn,
+        "DELETE FROM app_state_label_state WHERE device_id = ?1",
+        device_id,
+    )
 }
 
 #[derive(Clone)]
@@ -670,10 +686,12 @@ struct ChatLabelMembershipRow {
 #[inline(never)]
 fn read_sqlite_chat_labels(conn: &mut SqliteConnection, device_id: i32) -> Result<ChatLabelsView> {
     use diesel::sql_types::{Integer, Text};
+    use diesel::sqlite::Sqlite;
     (|| -> std::result::Result<ChatLabelsView, DieselError> {
         let version_row: Option<VersionDataRow> = diesel::sql_query(
             "SELECT state_data FROM app_state_versions WHERE name = ?1 AND device_id = ?2",
         )
+        .into_boxed::<Sqlite>()
         .bind::<Text, _>(wacore::appstate::schemas::WAPatchName::Regular.as_str())
         .bind::<Integer, _>(device_id)
         .get_result(conn)
@@ -685,6 +703,7 @@ fn read_sqlite_chat_labels(conn: &mut SqliteConnection, device_id: i32) -> Resul
         let label_state_row: Option<LabelStateRow> = diesel::sql_query(
             "SELECT version, complete FROM app_state_label_state WHERE device_id = ?1",
         )
+        .into_boxed::<Sqlite>()
         .bind::<Integer, _>(device_id)
         .get_result(conn)
         .optional()?;
@@ -695,6 +714,7 @@ fn read_sqlite_chat_labels(conn: &mut SqliteConnection, device_id: i32) -> Resul
              is_immutable, mute_end_time_ms, action_timestamp_ms \
              FROM chat_labels WHERE device_id = ?1",
         )
+        .into_boxed::<Sqlite>()
         .bind::<Integer, _>(device_id)
         .load(conn)?;
         let raw_labels: Vec<ChatLabel> = raw_label_rows
@@ -716,6 +736,7 @@ fn read_sqlite_chat_labels(conn: &mut SqliteConnection, device_id: i32) -> Resul
         let raw_membership_rows: Vec<ChatLabelMembershipRow> = diesel::sql_query(
             "SELECT label_id, chat_jid, action_timestamp_ms FROM chat_label_memberships WHERE device_id = ?1",
         )
+        .into_boxed::<Sqlite>()
         .bind::<Integer, _>(device_id)
         .load(conn)?;
         let raw_memberships: Vec<(String, String, Option<i64>)> = raw_membership_rows
@@ -742,6 +763,7 @@ fn apply_sqlite_label_commit(
     device_id: i32,
 ) -> std::result::Result<(), DieselError> {
     use diesel::sql_types::{BigInt, Bool, Integer, Nullable, Text};
+    use diesel::sqlite::Sqlite;
 
     let Some((replace, ops)) = commit else {
         return Ok(());
@@ -755,6 +777,7 @@ fn apply_sqlite_label_commit(
         let prev_row: Option<VersionDataRow> = diesel::sql_query(
             "SELECT state_data FROM app_state_versions WHERE name = ?1 AND device_id = ?2",
         )
+        .into_boxed::<Sqlite>()
         .bind::<Text, _>(name)
         .bind::<Integer, _>(device_id)
         .get_result(conn)
@@ -768,14 +791,15 @@ fn apply_sqlite_label_commit(
         if fresh_genesis {
             clear_sqlite_chat_labels(conn, device_id)?;
         } else {
-            let has_label_state = diesel::sql_query(
+            let label_state = diesel::sql_query(
                 "SELECT version, complete FROM app_state_label_state WHERE device_id = ?1",
             )
+            .into_boxed::<Sqlite>()
             .bind::<Integer, _>(device_id)
             .get_result::<LabelStateRow>(conn)
-            .optional()?
-            .is_some();
-            if !has_label_state {
+            .optional()?;
+            if label_state.map(|row| row.version as u64) != prev_state.as_ref().map(|p| p.version) {
+                delete_sqlite_label_projection(conn, device_id)?;
                 return Ok(());
             }
         }
@@ -794,6 +818,7 @@ fn apply_sqlite_label_commit(
                      is_immutable = excluded.is_immutable, mute_end_time_ms = excluded.mute_end_time_ms, \
                      action_timestamp_ms = excluded.action_timestamp_ms",
                 )
+                .into_boxed::<Sqlite>()
                 .bind::<Integer, _>(device_id)
                 .bind::<Text, _>(&label.id)
                 .bind::<Text, _>(&label.name)
@@ -811,10 +836,12 @@ fn apply_sqlite_label_commit(
                 diesel::sql_query(
                     "DELETE FROM chat_label_memberships WHERE device_id = ?1 AND label_id = ?2",
                 )
+                .into_boxed::<Sqlite>()
                 .bind::<Integer, _>(device_id)
                 .bind::<Text, _>(label_id)
                 .execute(conn)?;
                 diesel::sql_query("DELETE FROM chat_labels WHERE device_id = ?1 AND label_id = ?2")
+                    .into_boxed::<Sqlite>()
                     .bind::<Integer, _>(device_id)
                     .bind::<Text, _>(label_id)
                     .execute(conn)?;
@@ -827,6 +854,7 @@ fn apply_sqlite_label_commit(
                      ON CONFLICT (device_id, label_id, chat_jid) DO UPDATE SET \
                      action_timestamp_ms = excluded.action_timestamp_ms",
                 )
+                .into_boxed::<Sqlite>()
                 .bind::<Integer, _>(device_id)
                 .bind::<Text, _>(&membership.label_id)
                 .bind::<Text, _>(&chat_jid)
@@ -838,6 +866,7 @@ fn apply_sqlite_label_commit(
                 diesel::sql_query(
                     "DELETE FROM chat_label_memberships WHERE device_id = ?1 AND label_id = ?2 AND chat_jid = ?3",
                 )
+                .into_boxed::<Sqlite>()
                 .bind::<Integer, _>(device_id)
                 .bind::<Text, _>(label_id)
                 .bind::<Text, _>(&chat_jid)
@@ -850,9 +879,10 @@ fn apply_sqlite_label_commit(
         "INSERT INTO app_state_label_state (device_id, version, complete) VALUES (?1, ?2, ?3) \
          ON CONFLICT (device_id) DO UPDATE SET version = excluded.version, complete = excluded.complete",
     )
+    .into_boxed::<Sqlite>()
     .bind::<Integer, _>(device_id)
     .bind::<BigInt, _>(version_i64)
-    .bind::<Bool, _>(state.bootstrapped)
+    .bind::<Bool, _>(state.bootstrapped && !state.mac_mismatch_fatal)
     .execute(conn)?;
     Ok(())
 }
@@ -1461,6 +1491,11 @@ fn is_shared_cache(database_url: &str) -> bool {
         .is_some_and(|(_, value)| value.eq_ignore_ascii_case("shared"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+#[cfg(target_arch = "wasm32")]
+type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
 impl SqliteStore {
     #[cfg(feature = "instance-clock")]
     pub fn with_clock(mut self, clock: Arc<dyn wacore::time::Clock>) -> Self {
@@ -1828,22 +1863,10 @@ impl SqliteStore {
         // Erase the closure before the real body: two dozen read methods
         // through a generic body carrying Diesel's transaction machinery
         // monomorphizes per call site, and that is ~90 KiB of .text.
-        self.read_erased_with(Box::new(f), false).await
+        self.read_erased(Box::new(f)).await
     }
 
-    async fn read_consistent<F, T>(&self, f: F) -> Result<T>
-    where
-        F: FnOnce(&mut SqliteConnection) -> Result<T> + Send + 'static,
-        T: Send + 'static,
-    {
-        self.read_erased_with(Box::new(f), true).await
-    }
-
-    async fn read_erased_with<T: Send + 'static>(
-        &self,
-        f: ReadQuery<T>,
-        exclusive_fallback: bool,
-    ) -> Result<T> {
+    async fn read_erased<T: Send + 'static>(&self, f: ReadQuery<T>) -> Result<T> {
         // A deferred read transaction is what pins the snapshot, so take one
         // wherever real concurrency sits behind it: reader connections, or a
         // wider write pool on a database where a read transaction cannot lock
@@ -1855,18 +1878,12 @@ impl SqliteStore {
         // it out is both the serialization and the snapshot, so this takes no
         // permit -- adding one would serialize the `spawn_blocking` dispatch that
         // the pool wait currently overlaps, which measured ~25% on p50. With a
-        // wider pool, single-permit reads can interleave concurrent writers across
-        // queries, so multi-statement consistent reads claim every pool permit.
+        // wider pool the permit is the only ordering left.
         let permit = if self.pool.max_size() > 1 {
-            let permits = if exclusive_fallback {
-                self.pool.max_size()
-            } else {
-                1
-            };
             Some(
                 self.db_semaphore
                     .clone()
-                    .acquire_many_owned(permits)
+                    .acquire_owned()
                     .await
                     .map_err(|e| StoreError::Database(Box::new(e)))?,
             )
@@ -3095,57 +3112,63 @@ impl SqliteStore {
     /// `conn.transaction` body across version, patch, and snapshot paths keeps
     /// binary size bounded while preserving atomic commits.
     #[inline(never)]
-    async fn write_app_state_for_device(
-        &self,
+    fn write_app_state_for_device<'a>(
+        &'a self,
         name: &str,
         state: &HashState,
         mac_batch: OwnedAppStateMacBatch,
         label_commit: Option<LabelCommit<'_>>,
         device_id: i32,
-    ) -> Result<()> {
+    ) -> StoreFuture<'a, Result<()>> {
         let name = name.to_string();
         let version = state.version;
         let data = Arc::new(crate::wire::encode_hash_state(state));
         let label_commit = label_commit.map(|c| (c.replace, Arc::<[LabelMutationOp]>::from(c.ops)));
         let state = state.clone();
-        self.with_retry("commit_app_state", || {
-            let name = name.clone();
-            let data = Arc::clone(&data);
-            let mac_batch = mac_batch.clone();
-            let label_commit = label_commit.clone();
-            let state = state.clone();
-            Box::new(move |conn: &mut SqliteConnection| {
-                conn.transaction(|conn| {
-                    apply_sqlite_label_commit(
-                        conn,
-                        &name,
-                        &state,
-                        label_commit
-                            .as_ref()
-                            .map(|(replace, ops)| (*replace, ops.as_ref())),
-                        device_id,
-                    )?;
-                    upsert_app_state_version(conn, &name, &data, device_id)?;
-                    match &mac_batch {
-                        OwnedAppStateMacBatch::None => Ok(()),
-                        OwnedAppStateMacBatch::Patch { removed, added } => {
-                            delete_app_state_mutation_macs(conn, &name, removed, device_id)?;
-                            insert_app_state_mutation_macs(conn, &name, version, added, device_id)
+        Box::pin(async move {
+            self.with_retry("commit_app_state", || {
+                let name = name.clone();
+                let data = Arc::clone(&data);
+                let mac_batch = mac_batch.clone();
+                let label_commit = label_commit.clone();
+                let state = state.clone();
+                Box::new(move |conn: &mut SqliteConnection| {
+                    conn.transaction(|conn| {
+                        apply_sqlite_label_commit(
+                            conn,
+                            &name,
+                            &state,
+                            label_commit
+                                .as_ref()
+                                .map(|(replace, ops)| (*replace, ops.as_ref())),
+                            device_id,
+                        )?;
+                        upsert_app_state_version(conn, &name, &data, device_id)?;
+                        match &mac_batch {
+                            OwnedAppStateMacBatch::None => Ok(()),
+                            OwnedAppStateMacBatch::Patch { removed, added } => {
+                                delete_app_state_mutation_macs(conn, &name, removed, device_id)?;
+                                insert_app_state_mutation_macs(
+                                    conn, &name, version, added, device_id,
+                                )
+                            }
+                            OwnedAppStateMacBatch::Snapshot(macs) => {
+                                diesel::delete(
+                                    app_state_mutation_macs::table
+                                        .filter(app_state_mutation_macs::name.eq(&name))
+                                        .filter(app_state_mutation_macs::device_id.eq(device_id)),
+                                )
+                                .execute(conn)?;
+                                insert_app_state_mutation_macs(
+                                    conn, &name, version, macs, device_id,
+                                )
+                            }
                         }
-                        OwnedAppStateMacBatch::Snapshot(macs) => {
-                            diesel::delete(
-                                app_state_mutation_macs::table
-                                    .filter(app_state_mutation_macs::name.eq(&name))
-                                    .filter(app_state_mutation_macs::device_id.eq(device_id)),
-                            )
-                            .execute(conn)?;
-                            insert_app_state_mutation_macs(conn, &name, version, macs, device_id)
-                        }
-                    }
+                    })
                 })
             })
+            .await
         })
-        .await
     }
 
     async fn commit_app_state_patch_with_labels_for_device(
@@ -3188,13 +3211,56 @@ impl SqliteStore {
         .await
     }
 
-    pub async fn read_chat_labels_for_device(&self, device_id: i32) -> Result<ChatLabelsView> {
-        // `read_consistent` uses `SharedSqlite::read` (deferred read snapshot) on WAL
-        // configs, the single connection when `pool_size == 1`, or all `db_semaphore`
-        // permits on non-WAL / shared-cache multi-connection pools so writers cannot
-        // commit between the four queries (nor hit SQLITE_LOCKED on shared cache).
-        self.read_consistent(move |conn| read_sqlite_chat_labels(conn, device_id))
-            .await
+    #[inline(never)]
+    pub fn read_chat_labels_for_device(
+        &self,
+        device_id: i32,
+    ) -> StoreFuture<'_, Result<ChatLabelsView>> {
+        Box::pin(async move {
+            if self.reads.is_none() && !self.snapshot_safe && self.pool.max_size() > 1 {
+                // Non-WAL / shared-cache multi-connection pools cannot hold a long-lived
+                // reader transaction without hitting SQLITE_LOCKED on shared cache, so
+                // claim every pool permit around this 4-query read inside this function
+                // alone (keeping generic `read_erased<T>` single-branch).
+                let permits = self
+                    .db_semaphore
+                    .clone()
+                    .acquire_many_owned(self.pool.max_size())
+                    .await
+                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                let pool = self.pool.clone();
+                return crate::pool::spawn_blocking(move || {
+                    let _permits = permits;
+                    let mut conn = pool
+                        .get()
+                        .map_err(|e| StoreError::Connection(Box::new(e)))?;
+                    read_sqlite_chat_labels(&mut conn, device_id)
+                })
+                .await
+                .map_err(|e| StoreError::Database(Box::new(e)))?;
+            }
+            // Route through `read_query::<_, bool>` (already monomorphized) so
+            // `ChatLabelsView` doesn't stamp out a fresh `read_erased`/`SharedSqlite::read`
+            // / `BlockingTask` harness copy in .text.
+            let slot: Arc<std::sync::Mutex<Option<ChatLabelsView>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let slot_writer = Arc::clone(&slot);
+            self.read_query(move |conn| -> Result<bool> {
+                let view = read_sqlite_chat_labels(conn, device_id)?;
+                let mut guard = slot_writer
+                    .lock()
+                    .map_err(|_| StoreError::Database("chat labels mutex poisoned".into()))?;
+                *guard = Some(view);
+                Ok(true)
+            })
+            .await?;
+            let mut guard = slot
+                .lock()
+                .map_err(|_| StoreError::Database("chat labels mutex poisoned".into()))?;
+            guard
+                .take()
+                .ok_or_else(|| StoreError::Database("missing chat labels result".into()))
+        })
     }
 
     async fn get_app_state_mutation_mac_for_device(
