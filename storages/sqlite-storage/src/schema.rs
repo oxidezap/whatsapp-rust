@@ -9,14 +9,6 @@ diesel::table! {
 }
 
 diesel::table! {
-    app_state_label_state (device_id) {
-        device_id -> Integer,
-        version -> BigInt,
-        complete -> Bool,
-    }
-}
-
-diesel::table! {
     app_state_mutation_macs (name, index_mac, device_id) {
         name -> Text,
         version -> BigInt,
@@ -31,6 +23,8 @@ diesel::table! {
         name -> Text,
         state_data -> Binary,
         device_id -> Integer,
+        label_version -> Nullable<BigInt>,
+        label_complete -> Nullable<Bool>,
     }
 }
 
@@ -209,7 +203,6 @@ diesel::table! {
 
 diesel::allow_tables_to_appear_in_same_query!(
     app_state_keys,
-    app_state_label_state,
     app_state_mutation_macs,
     app_state_versions,
     base_keys,

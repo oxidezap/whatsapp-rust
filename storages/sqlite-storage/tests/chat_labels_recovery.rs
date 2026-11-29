@@ -2,6 +2,7 @@
 #[path = "support/storage_fixture.rs"]
 mod fixture;
 
+use diesel::RunQueryDsl;
 use diesel::connection::SimpleConnection;
 use wacore::appstate::{hash::HashState, processor::AppStateMutationMAC};
 use wacore::store::{error::StoreError, traits::AppSyncStore};
@@ -20,6 +21,179 @@ fn custom_label(id: &str, name: &str, order_index: Option<i32>) -> ChatLabel {
 
 fn membership(label_id: &str, chat: &str) -> ChatLabelMembership {
     ChatLabelMembership::new(label_id, chat.parse::<Jid>().unwrap())
+}
+
+#[tokio::test]
+async fn label_migration_down_and_up_preserves_collection_version() {
+    let fixture = fixture::Fixture::new();
+    let db = SqliteDatabase::open(&fixture.url(), Default::default())
+        .await
+        .unwrap();
+    let store = db.provision_device(1).await.unwrap();
+    store
+        .set_version(
+            "regular",
+            HashState {
+                version: 7,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    db.shared()
+        .run(|conn| {
+            conn.batch_execute(include_str!(
+                "../migrations/2026-11-29-000000_add_chat_labels/down.sql"
+            ))
+            .and_then(|()| {
+                conn.batch_execute(include_str!(
+                    "../migrations/2026-11-29-000000_add_chat_labels/up.sql"
+                ))
+            })
+            .map_err(|e| StoreError::Database(Box::new(e)))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_version("regular").await.unwrap().unwrap().version,
+        7
+    );
+    assert_eq!(
+        store.read_chat_labels().await.unwrap().sync_state,
+        ChatLabelsSyncState::Uninitialized
+    );
+}
+
+#[tokio::test]
+async fn incomplete_label_metadata_invalidates_projection() {
+    let fixture = fixture::Fixture::new();
+    let db = SqliteDatabase::open(&fixture.url(), Default::default())
+        .await
+        .unwrap();
+    let store = db.provision_device(1).await.unwrap();
+    let ops = [LabelMutationOp::UpsertLabel(custom_label("1", "Old", None))];
+    store
+        .commit_snapshot_with_labels(
+            "regular",
+            HashState {
+                version: 1,
+                bootstrapped: true,
+                ..Default::default()
+            },
+            &[],
+            Some(LabelCommit {
+                replace: true,
+                ops: &ops,
+            }),
+        )
+        .await
+        .unwrap();
+    db.shared()
+        .run(|conn| {
+            conn.batch_execute(
+                "UPDATE app_state_versions SET label_complete = NULL WHERE name = 'regular'",
+            )
+            .map_err(|e| StoreError::Database(Box::new(e)))
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        store.read_chat_labels().await.unwrap().sync_state,
+        ChatLabelsSyncState::Uninitialized
+    );
+    store
+        .commit_patch_with_labels(
+            "regular",
+            HashState {
+                version: 2,
+                bootstrapped: true,
+                ..Default::default()
+            },
+            &[],
+            &[],
+            Some(LabelCommit {
+                replace: false,
+                ops: &[],
+            }),
+        )
+        .await
+        .unwrap();
+    let view = store.read_chat_labels().await.unwrap();
+    assert_eq!(view.sync_state, ChatLabelsSyncState::Uninitialized);
+    assert!(view.labels.is_empty());
+    #[derive(diesel::QueryableByName)]
+    struct RowCount {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        count: i64,
+    }
+    let count = db
+        .shared()
+        .run(|conn| {
+            diesel::sql_query("SELECT COUNT(*) AS count FROM chat_labels WHERE device_id = 1")
+                .get_result::<RowCount>(conn)
+                .map(|row| row.count)
+                .map_err(|e| StoreError::Database(Box::new(e)))
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn label_metadata_failure_rolls_back_snapshot_and_version() {
+    let fixture = fixture::Fixture::new();
+    let db = SqliteDatabase::open(&fixture.url(), Default::default())
+        .await
+        .unwrap();
+    let store = db.provision_device(1).await.unwrap();
+    let label = [LabelMutationOp::UpsertLabel(custom_label("1", "Old", None))];
+    store
+        .commit_snapshot_with_labels(
+            "regular",
+            HashState {
+                version: 1,
+                bootstrapped: true,
+                ..Default::default()
+            },
+            &[],
+            Some(LabelCommit {
+                replace: true,
+                ops: &label,
+            }),
+        )
+        .await
+        .unwrap();
+    db.shared().run(|conn| {
+        conn.batch_execute("CREATE TRIGGER fail_label_metadata BEFORE UPDATE OF label_version ON app_state_versions BEGIN SELECT RAISE(ABORT, 'synthetic metadata failure'); END;")
+            .map_err(|e| StoreError::Database(Box::new(e)))
+    }).await.unwrap();
+    let new_label = [LabelMutationOp::UpsertLabel(custom_label("2", "New", None))];
+    let err = store
+        .commit_snapshot_with_labels(
+            "regular",
+            HashState {
+                version: 2,
+                bootstrapped: true,
+                ..Default::default()
+            },
+            &[],
+            Some(LabelCommit {
+                replace: true,
+                ops: &new_label,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        std::error::Error::source(&err)
+            .unwrap()
+            .to_string()
+            .contains("synthetic metadata failure")
+    );
+    let view = store.read_chat_labels().await.unwrap();
+    assert_eq!(view.sync_state, ChatLabelsSyncState::Synced { version: 1 });
+    assert!(view.label("1").is_some());
+    assert!(view.label("2").is_none());
 }
 
 #[tokio::test]
@@ -166,7 +340,7 @@ async fn sqlite_upgraded_already_paired_device_stays_uninitialized_until_snapsho
     let store = db.provision_device(1).await.unwrap();
 
     // Simulate a pre-existing paired database upgraded from an older version:
-    // `app_state_versions("regular")` is bootstrapped at v41, with no `app_state_label_state`.
+    // `app_state_versions("regular")` is bootstrapped at v41, without label metadata.
     store
         .set_version(
             "regular",

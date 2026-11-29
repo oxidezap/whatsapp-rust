@@ -376,7 +376,6 @@ impl FreshDeviceRow {
 /// cascade is the only channel available to it.
 const ACCOUNT_SCOPED_TABLES: &[&str] = &[
     "app_state_keys",
-    "app_state_label_state",
     "app_state_mutation_macs",
     "app_state_versions",
     "base_keys",
@@ -616,13 +615,15 @@ fn clear_sqlite_chat_labels(
 fn delete_sqlite_label_projection(
     conn: &mut SqliteConnection,
     device_id: i32,
+    name: &str,
 ) -> std::result::Result<(), DieselError> {
     clear_sqlite_chat_labels(conn, device_id)?;
-    exec_device_sql(
-        conn,
-        "DELETE FROM app_state_label_state WHERE device_id = ?1",
-        device_id,
-    )
+    diesel::sql_query("UPDATE app_state_versions SET label_version = NULL, label_complete = NULL WHERE name = ?1 AND device_id = ?2")
+        .into_boxed::<diesel::sqlite::Sqlite>()
+        .bind::<diesel::sql_types::Text, _>(name)
+        .bind::<diesel::sql_types::Integer, _>(device_id)
+        .execute(conn)?;
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -639,14 +640,16 @@ enum OwnedAppStateMacBatch {
 struct VersionDataRow {
     #[diesel(sql_type = diesel::sql_types::Binary)]
     state_data: Vec<u8>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
+    label_version: Option<i64>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Bool>)]
+    label_complete: Option<bool>,
 }
 
-#[derive(diesel::QueryableByName)]
-struct LabelStateRow {
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    version: i64,
-    #[diesel(sql_type = diesel::sql_types::Bool)]
-    complete: bool,
+impl VersionDataRow {
+    fn label_state(&self) -> Option<(u64, bool)> {
+        Some((self.label_version? as u64, self.label_complete?))
+    }
 }
 
 #[derive(diesel::QueryableByName)]
@@ -689,7 +692,7 @@ fn read_sqlite_chat_labels(conn: &mut SqliteConnection, device_id: i32) -> Resul
     use diesel::sqlite::Sqlite;
     (|| -> std::result::Result<ChatLabelsView, DieselError> {
         let version_row: Option<VersionDataRow> = diesel::sql_query(
-            "SELECT state_data FROM app_state_versions WHERE name = ?1 AND device_id = ?2",
+            "SELECT state_data, label_version, label_complete FROM app_state_versions WHERE name = ?1 AND device_id = ?2",
         )
         .into_boxed::<Sqlite>()
         .bind::<Text, _>(wacore::appstate::schemas::WAPatchName::Regular.as_str())
@@ -700,14 +703,7 @@ fn read_sqlite_chat_labels(conn: &mut SqliteConnection, device_id: i32) -> Resul
             .as_ref()
             .and_then(|row| crate::wire::decode_hash_state(&row.state_data).ok());
 
-        let label_state_row: Option<LabelStateRow> = diesel::sql_query(
-            "SELECT version, complete FROM app_state_label_state WHERE device_id = ?1",
-        )
-        .into_boxed::<Sqlite>()
-        .bind::<Integer, _>(device_id)
-        .get_result(conn)
-        .optional()?;
-        let label_state = label_state_row.map(|row| (row.version as u64, row.complete));
+        let label_state = version_row.as_ref().and_then(VersionDataRow::label_state);
 
         let raw_label_rows: Vec<ChatLabelRow> = diesel::sql_query(
             "SELECT label_id, name, color, predefined_id, order_index, is_active, list_type, \
@@ -758,25 +754,23 @@ fn read_sqlite_chat_labels(conn: &mut SqliteConnection, device_id: i32) -> Resul
 fn apply_sqlite_label_commit(
     conn: &mut SqliteConnection,
     name: &str,
-    version: u64,
-    complete: bool,
     commit: Option<(bool, &[LabelMutationOp])>,
     device_id: i32,
-) -> std::result::Result<(), DieselError> {
+) -> std::result::Result<bool, DieselError> {
     use diesel::sql_types::{BigInt, Bool, Integer, Nullable, Text};
     use diesel::sqlite::Sqlite;
 
     let Some((replace, ops)) = commit else {
-        return Ok(());
+        return Ok(false);
     };
     if name != wacore::appstate::schemas::WAPatchName::Regular.as_str() {
-        return Ok(());
+        return Ok(false);
     }
     if replace {
         clear_sqlite_chat_labels(conn, device_id)?;
     } else {
         let prev_row: Option<VersionDataRow> = diesel::sql_query(
-            "SELECT state_data FROM app_state_versions WHERE name = ?1 AND device_id = ?2",
+            "SELECT state_data, label_version, label_complete FROM app_state_versions WHERE name = ?1 AND device_id = ?2",
         )
         .into_boxed::<Sqlite>()
         .bind::<Text, _>(name)
@@ -792,16 +786,14 @@ fn apply_sqlite_label_commit(
         if fresh_genesis {
             clear_sqlite_chat_labels(conn, device_id)?;
         } else {
-            let label_state = diesel::sql_query(
-                "SELECT version, complete FROM app_state_label_state WHERE device_id = ?1",
-            )
-            .into_boxed::<Sqlite>()
-            .bind::<Integer, _>(device_id)
-            .get_result::<LabelStateRow>(conn)
-            .optional()?;
-            if label_state.map(|row| row.version as u64) != prev_state.as_ref().map(|p| p.version) {
-                delete_sqlite_label_projection(conn, device_id)?;
-                return Ok(());
+            if prev_row
+                .as_ref()
+                .and_then(VersionDataRow::label_state)
+                .map(|(version, _)| version)
+                != prev_state.as_ref().map(|p| p.version)
+            {
+                delete_sqlite_label_projection(conn, device_id, name)?;
+                return Ok(false);
             }
         }
     }
@@ -875,17 +867,7 @@ fn apply_sqlite_label_commit(
             }
         }
     }
-    let version_i64 = version as i64;
-    diesel::sql_query(
-        "INSERT INTO app_state_label_state (device_id, version, complete) VALUES (?1, ?2, ?3) \
-         ON CONFLICT (device_id) DO UPDATE SET version = excluded.version, complete = excluded.complete",
-    )
-    .into_boxed::<Sqlite>()
-    .bind::<Integer, _>(device_id)
-    .bind::<BigInt, _>(version_i64)
-    .bind::<Bool, _>(complete)
-    .execute(conn)?;
-    Ok(())
+    Ok(true)
 }
 
 /// Eight bound columns per row keep this below SQLite's default 999-parameter
@@ -3019,7 +3001,7 @@ impl SqliteStore {
                     )
                     .execute(conn)?;
                     if name == wacore::appstate::schemas::WAPatchName::Regular.as_str() {
-                        delete_sqlite_label_projection(conn, device_id)?;
+                        clear_sqlite_chat_labels(conn, device_id)?;
                     }
                     Ok(())
                 })
@@ -3134,17 +3116,25 @@ impl SqliteStore {
                 let label_commit = label_commit.clone();
                 Box::new(move |conn: &mut SqliteConnection| {
                     conn.transaction(|conn| {
-                        apply_sqlite_label_commit(
+                        let label_applied = apply_sqlite_label_commit(
                             conn,
                             &name,
-                            version,
-                            complete,
                             label_commit
                                 .as_ref()
                                 .map(|(replace, ops)| (*replace, ops.as_ref())),
                             device_id,
                         )?;
                         upsert_app_state_version(conn, &name, &data, device_id)?;
+                        if label_applied {
+                            use diesel::sql_types::{BigInt, Bool, Integer, Text};
+                            diesel::sql_query("UPDATE app_state_versions SET label_version = ?1, label_complete = ?2 WHERE name = ?3 AND device_id = ?4")
+                                .into_boxed::<diesel::sqlite::Sqlite>()
+                                .bind::<BigInt, _>(version as i64)
+                                .bind::<Bool, _>(complete)
+                                .bind::<Text, _>(&name)
+                                .bind::<Integer, _>(device_id)
+                                .execute(conn)?;
+                        }
                         match &mac_batch {
                             OwnedAppStateMacBatch::None => Ok(()),
                             OwnedAppStateMacBatch::Patch { removed, added } => {

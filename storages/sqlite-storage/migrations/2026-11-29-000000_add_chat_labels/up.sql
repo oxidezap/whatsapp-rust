@@ -21,8 +21,5 @@ CREATE TABLE chat_label_memberships (
     PRIMARY KEY (device_id, label_id, chat_jid)
 );
 
-CREATE TABLE app_state_label_state (
-    device_id INTEGER NOT NULL PRIMARY KEY,
-    version BIGINT NOT NULL,
-    complete BOOLEAN NOT NULL
-);
+ALTER TABLE app_state_versions ADD COLUMN label_version BIGINT;
+ALTER TABLE app_state_versions ADD COLUMN label_complete BOOLEAN;

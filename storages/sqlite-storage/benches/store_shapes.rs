@@ -43,6 +43,7 @@ fn main() {
 }
 
 const N: &[usize] = &[1, 32, 256];
+const LABEL_N: &[usize] = &[1, 32, 64, 256];
 
 struct Db {
     runtime: tokio::runtime::Runtime,
@@ -100,7 +101,7 @@ fn remove_db_files(path: &std::path::Path) {
 }
 
 /// One database slot per benchmark, so no benchmark inherits another's rows.
-const DB_SLOTS: usize = 16;
+const DB_SLOTS: usize = 17;
 static DBS: [OnceLock<Db>; DB_SLOTS] = [const { OnceLock::new() }; DB_SLOTS];
 
 fn db(slot: usize, tag: &str) -> &'static Db {
@@ -228,7 +229,7 @@ fn appstate_patch_commit(bencher: divan::Bencher, n: usize) {
         });
 }
 
-#[divan::bench(args = N)]
+#[divan::bench(args = LABEL_N)]
 fn chat_label_snapshot(bencher: divan::Bencher, n: usize) {
     let d = db(14, "label-snapshot");
     bencher
@@ -240,7 +241,7 @@ fn chat_label_snapshot(bencher: divan::Bencher, n: usize) {
         .bench_values(|ops| commit_label_snapshot(d, &ops));
 }
 
-#[divan::bench(args = N)]
+#[divan::bench(args = LABEL_N)]
 fn chat_label_membership_snapshot(bencher: divan::Bencher, n: usize) {
     let d = db(15, "label-membership-snapshot");
     bencher
@@ -267,6 +268,41 @@ fn commit_label_snapshot(d: &Db, ops: &[LabelMutationOp]) {
             Some(LabelCommit { replace: true, ops }),
         ))
         .expect("commit label snapshot");
+}
+
+#[divan::bench]
+fn chat_label_view(bencher: divan::Bencher) {
+    static SEEDED: OnceLock<()> = OnceLock::new();
+    let d = db(16, "label-view");
+    SEEDED.get_or_init(|| {
+        let mut ops = Vec::with_capacity(512);
+        for id in 0..256 {
+            let label_id = id.to_string();
+            let jid = format!("1202555{id:04}@s.whatsapp.net")
+                .parse()
+                .expect("valid fictitious JID");
+            ops.push(LabelMutationOp::UpsertLabel(ChatLabel::new(
+                &label_id, "Work",
+            )));
+            ops.push(LabelMutationOp::UpsertMembership(ChatLabelMembership::new(
+                label_id, jid,
+            )));
+        }
+        commit_label_snapshot(d, &ops);
+        assert_eq!(
+            d.runtime
+                .block_on(d.store.read_chat_labels())
+                .expect("read labels")
+                .labels
+                .len(),
+            256
+        );
+    });
+    bencher.bench(|| {
+        d.runtime
+            .block_on(d.store.read_chat_labels())
+            .expect("read labels")
+    });
 }
 
 // ---------- app-state MAC reads ----------
