@@ -4070,3 +4070,6 @@ mod tests {
         );
     }
 }
+
+#[doc(hidden)]
+pub mod app_state;

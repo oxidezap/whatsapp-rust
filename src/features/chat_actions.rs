@@ -11,11 +11,14 @@ use crate::client::{AppStateDispatchOutcome, fingerprint_id, redact_jid};
 use log::debug;
 use thiserror::Error;
 use wacore::appstate::schemas::{self, IndexPart, Schema};
+#[cfg(debug_assertions)]
+use wacore::types::events::app_state::AppStateEventContext;
+#[cfg(not(debug_assertions))]
 use wacore::types::events::{
-    ArchiveUpdate, ClearChatUpdate, ContactRemoved, ContactUpdate, DeleteChatUpdate,
-    DeleteMessageForMeUpdate, Event, LockChatUpdate, MarkChatAsReadUpdate, MuteUpdate, PinUpdate,
-    StarUpdate, UserStatusMuteUpdate,
+    ArchiveUpdate, ClearChatUpdate, ContactUpdate, DeleteChatUpdate, DeleteMessageForMeUpdate,
+    LockChatUpdate, MarkChatAsReadUpdate, MuteUpdate, PinUpdate, StarUpdate, UserStatusMuteUpdate,
 };
+use wacore::types::events::{ContactRemoved, Event};
 use wacore_binary::Jid;
 use waproto::whatsapp as wa;
 
@@ -226,20 +229,40 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
         return AppStateDispatchOutcome::Skipped("missing-jid");
     };
 
+    #[cfg(debug_assertions)]
+    let context = AppStateEventContext {
+        timestamp: time,
+        action_timestamp,
+        from_full_sync: event_full_sync,
+    };
+
+    macro_rules! chat_event {
+        ($event:ident, $method:ident, [$($setter:ident($value:expr)),+], $action:expr) => {{
+            #[cfg(debug_assertions)]
+            {
+                context.$method($($value,)+ $action)
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                Event::$event(
+                    $event::builder()
+                        $(.$setter($value))+
+                        .timestamp(time)
+                        .maybe_action_timestamp(action_timestamp)
+                        .action($action)
+                        .from_full_sync(event_full_sync)
+                        .build(),
+                )
+            }
+        }};
+    }
+
     match kind.as_str() {
         "mute" => {
             if let Some(val) = &mut m.action_value
                 && let Some(act) = val.mute_action.take()
             {
-                event_bus.dispatch(Event::MuteUpdate(
-                    MuteUpdate::builder()
-                        .jid(jid)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
-                ));
+                event_bus.dispatch(chat_event!(MuteUpdate, mute, [jid(jid)], Box::new(act)));
                 AppStateDispatchOutcome::Event("MuteUpdate")
             } else {
                 AppStateDispatchOutcome::Malformed("MuteUpdate")
@@ -249,15 +272,7 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             if let Some(val) = &mut m.action_value
                 && let Some(act) = val.pin_action.take()
             {
-                event_bus.dispatch(Event::PinUpdate(
-                    PinUpdate::builder()
-                        .jid(jid)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
-                ));
+                event_bus.dispatch(chat_event!(PinUpdate, pin, [jid(jid)], Box::new(act)));
                 AppStateDispatchOutcome::Event("PinUpdate")
             } else {
                 AppStateDispatchOutcome::Malformed("PinUpdate")
@@ -267,14 +282,11 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             if let Some(val) = &mut m.action_value
                 && let Some(act) = val.archive_chat_action.take()
             {
-                event_bus.dispatch(Event::ArchiveUpdate(
-                    ArchiveUpdate::builder()
-                        .jid(jid)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    ArchiveUpdate,
+                    archive,
+                    [jid(jid)],
+                    Box::new(act)
                 ));
                 AppStateDispatchOutcome::Event("ArchiveUpdate")
             } else {
@@ -294,17 +306,16 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             if let Some(val) = &mut m.action_value
                 && let Some(act) = val.star_action.take()
             {
-                event_bus.dispatch(Event::StarUpdate(
-                    StarUpdate::builder()
-                        .chat_jid(jid)
-                        .maybe_participant_jid(participant_jid)
-                        .message_id(message_id)
-                        .from_me(from_me)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    StarUpdate,
+                    star,
+                    [
+                        chat_jid(jid),
+                        maybe_participant_jid(participant_jid),
+                        message_id(message_id),
+                        from_me(from_me)
+                    ],
+                    Box::new(act)
                 ));
                 AppStateDispatchOutcome::Event("StarUpdate")
             } else {
@@ -326,14 +337,11 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             if let Some(val) = &mut m.action_value
                 && let Some(act) = val.contact_action.take()
             {
-                event_bus.dispatch(Event::ContactUpdate(
-                    ContactUpdate::builder()
-                        .jid(jid)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    ContactUpdate,
+                    contact,
+                    [jid(jid)],
+                    Box::new(act)
                 ));
                 AppStateDispatchOutcome::Event("ContactUpdate")
             } else {
@@ -344,14 +352,11 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             if let Some(val) = &mut m.action_value
                 && let Some(act) = val.mark_chat_as_read_action.take()
             {
-                event_bus.dispatch(Event::MarkChatAsReadUpdate(
-                    MarkChatAsReadUpdate::builder()
-                        .jid(jid)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    MarkChatAsReadUpdate,
+                    mark_as_read,
+                    [jid(jid)],
+                    Box::new(act)
                 ));
                 AppStateDispatchOutcome::Event("MarkChatAsReadUpdate")
             } else {
@@ -364,15 +369,11 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             {
                 // delete_media is in index[2], not in the proto (which only has messageRange)
                 let delete_media = m.index.get(2).is_none_or(|v| v != "0");
-                event_bus.dispatch(Event::DeleteChatUpdate(
-                    DeleteChatUpdate::builder()
-                        .jid(jid)
-                        .delete_media(delete_media)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    DeleteChatUpdate,
+                    delete_chat,
+                    [jid(jid), delete_media(delete_media)],
+                    Box::new(act)
                 ));
                 AppStateDispatchOutcome::Event("DeleteChatUpdate")
             } else {
@@ -388,16 +389,15 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
                 // builder encodes both as "1"/"0".
                 let delete_starred = m.index.get(2).is_some_and(|v| v == "1");
                 let delete_media = m.index.get(3).is_some_and(|v| v == "1");
-                event_bus.dispatch(Event::ClearChatUpdate(
-                    ClearChatUpdate::builder()
-                        .jid(jid)
-                        .delete_starred(delete_starred)
-                        .delete_media(delete_media)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    ClearChatUpdate,
+                    clear_chat,
+                    [
+                        jid(jid),
+                        delete_starred(delete_starred),
+                        delete_media(delete_media)
+                    ],
+                    Box::new(act)
                 ));
                 AppStateDispatchOutcome::Event("ClearChatUpdate")
             } else {
@@ -410,14 +410,11 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
                 && let Some(act) = val.lock_chat_action.as_option()
                 && act.locked.is_some()
             {
-                event_bus.dispatch(Event::LockChatUpdate(
-                    LockChatUpdate::builder()
-                        .jid(jid)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act.clone()))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    LockChatUpdate,
+                    lock,
+                    [jid(jid)],
+                    Box::new(act.clone())
                 ));
                 AppStateDispatchOutcome::Event("LockChatUpdate")
             } else {
@@ -428,15 +425,11 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             if let Some(val) = &mut m.action_value
                 && let Some(act) = val.user_status_mute_action.take()
             {
-                event_bus.dispatch(Event::UserStatusMuteUpdate(
-                    UserStatusMuteUpdate::builder()
-                        .jid(jid)
-                        .muted(act.muted.unwrap_or(false))
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    UserStatusMuteUpdate,
+                    mute_status,
+                    [jid(jid), muted(act.muted.unwrap_or(false))],
+                    Box::new(act)
                 ));
                 AppStateDispatchOutcome::Event("UserStatusMuteUpdate")
             } else {
@@ -454,17 +447,16 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             if let Some(val) = &mut m.action_value
                 && let Some(act) = val.delete_message_for_me_action.take()
             {
-                event_bus.dispatch(Event::DeleteMessageForMeUpdate(
-                    DeleteMessageForMeUpdate::builder()
-                        .chat_jid(jid)
-                        .maybe_participant_jid(participant_jid)
-                        .message_id(message_id)
-                        .from_me(from_me)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    DeleteMessageForMeUpdate,
+                    delete_message_for_me,
+                    [
+                        chat_jid(jid),
+                        maybe_participant_jid(participant_jid),
+                        message_id(message_id),
+                        from_me(from_me)
+                    ],
+                    Box::new(act)
                 ));
                 AppStateDispatchOutcome::Event("DeleteMessageForMeUpdate")
             } else {
