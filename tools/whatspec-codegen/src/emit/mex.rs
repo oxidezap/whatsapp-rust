@@ -195,11 +195,13 @@ fn apply_retained_fields(ir: &mut MexIr, fields: Vec<RetainedField>) -> anyhow::
     Ok(())
 }
 
-pub fn generate(ir: &MexIr) -> String {
+pub fn generate(ir: &MexIr) -> (String, String) {
     let mut out = super::header("typed mex operations", &ir.wa_version);
     out.push_str(HEADER);
 
-    let mut used_mods = HashSet::new();
+    let mut used_mods = HashSet::from(["shared_shapes".to_string()]);
+    let mut operations = Vec::new();
+    let mut shape_counts = BTreeMap::new();
     for (short, op) in &ir.operations {
         // An operation named e.g. `match` would otherwise emit `pub mod match`.
         let module = unique_ident(&snake_case(short), &mut used_mods, "op");
@@ -211,9 +213,40 @@ pub fn generate(ir: &MexIr) -> String {
         b.register("Variables", &op.variables_shape);
         b.register("Response", &op.response);
 
+        let structs = b
+            .structs
+            .into_iter()
+            .map(|definition| {
+                let (shape, arguments) = definition.shared_shape();
+                *shape_counts.entry(shape.clone()).or_insert(0) += 1;
+                (definition, shape, arguments)
+            })
+            .collect::<Vec<_>>();
+        operations.push((module, op, structs));
+    }
+
+    let shared_shapes: BTreeMap<_, _> = shape_counts
+        .into_iter()
+        .filter(|(_, count)| *count > 1)
+        .enumerate()
+        .map(|(index, (shape, _))| (shape, index))
+        .collect();
+    if !shared_shapes.is_empty() {
+        out.push_str(
+            "\n#[cfg(all(debug_assertions, not(doc)))]\nmod shared_shapes {\n    include!(\"mex_debug_shapes.rs\");\n}\n",
+        );
+    }
+
+    for (operation, (module, op, structs)) in operations.into_iter().enumerate() {
         let kind = op.operation_kind.as_str();
         out.push_str(&format!("\n/// `{}` ({kind}).\n", op.original_name));
         out.push_str(&format!("pub mod {module} {{\n"));
+        if structs
+            .iter()
+            .all(|(_, shape, _)| shared_shapes.contains_key(shape))
+        {
+            out.push_str("    #[cfg(any(not(debug_assertions), doc))]\n");
+        }
         out.push_str("    use super::{Deserialize, Serialize};\n\n");
         out.push_str(&format!(
             "    pub const NAME: &str = {};\n",
@@ -234,19 +267,91 @@ pub fn generate(ir: &MexIr) -> String {
             "    pub const VARIABLE_KEYS: &[&str] = &[{}];\n\n",
             keys.join(", ")
         ));
-        for s in &b.structs {
-            out.push_str(&s.render("    "));
+        for (definition, shape, arguments) in structs {
+            if let Some(index) = shared_shapes.get(&shape) {
+                let name = &definition.name;
+                // Keep equal shapes from different operations nominally distinct.
+                let mut parameters = operation.to_string();
+                for argument in arguments {
+                    parameters.push_str(&format!(", {argument}"));
+                }
+                out.push_str(&format!(
+                    "    #[cfg(all(debug_assertions, not(doc)))]\n    pub type {name} = super::shared_shapes::shape_{index}::{name}<{parameters}>;\n"
+                ));
+                out.push_str("    #[cfg(any(not(debug_assertions), doc))]\n");
+            }
+            out.push_str(&definition.render("    ", ""));
             out.push('\n');
         }
         out.push_str("}\n");
     }
-    out
+
+    let mut debug_shapes = super::header("shared debug MEX shapes", &ir.wa_version)
+        .trim_end_matches("//!\n")
+        .replacen("//!", "//", 1);
+    for (shape, index) in &shared_shapes {
+        let mut parameters = String::from("const OPERATION: usize");
+        for parameter in 0..shape.parameter_count() {
+            parameters.push_str(&format!(", Field{parameter}"));
+        }
+        debug_shapes.push_str(&format!(
+            "\npub mod shape_{index} {{\n    use super::super::{{Deserialize, Serialize}};\n\n"
+        ));
+        debug_shapes.push_str(&shape.render("    ", &format!("<{parameters}>")));
+        debug_shapes.push_str("}\n");
+    }
+    (out, debug_shapes)
 }
 
 /// A generated struct: name plus ordered `(rust_field, json_key, type)`.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct StructDef {
     name: String,
-    fields: Vec<(String, String, String)>,
+    fields: Vec<(String, String, FieldType)>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum FieldType {
+    Scalar(&'static str),
+    Sequence(Box<Self>),
+    Local(String),
+    Parameter(usize),
+}
+
+impl FieldType {
+    fn render(&self) -> String {
+        match self {
+            Self::Scalar(name) => (*name).into(),
+            Self::Sequence(item) => format!("Vec<{}>", item.render()),
+            Self::Local(name) => name.clone(),
+            Self::Parameter(index) => format!("Field{index}"),
+        }
+    }
+
+    fn shared(&self, arguments: &mut Vec<String>) -> Self {
+        match self {
+            Self::Local(name) => {
+                let index = arguments
+                    .iter()
+                    .position(|argument| argument == name)
+                    .unwrap_or_else(|| {
+                        arguments.push(name.clone());
+                        arguments.len() - 1
+                    });
+                Self::Parameter(index)
+            }
+            Self::Sequence(item) => Self::Sequence(Box::new(item.shared(arguments))),
+            _ => self.clone(),
+        }
+    }
+
+    fn parameter_end(&self) -> usize {
+        match self {
+            Self::Parameter(index) => index + 1,
+            Self::Sequence(item) => item.parameter_end(),
+            _ => 0,
+        }
+    }
 }
 
 impl StructDef {
@@ -256,18 +361,45 @@ impl StructDef {
     fn signature(&self) -> String {
         self.fields
             .iter()
-            .map(|(r, json, t)| format!("{json}={r}:{t}"))
+            .map(|(r, json, ty)| format!("{json}={r}:Option<{}>", ty.render()))
             .collect::<Vec<_>>()
             .join(",")
     }
 
-    fn render(&self, indent: &str) -> String {
+    fn shared_shape(&self) -> (Self, Vec<String>) {
+        let mut arguments = Vec::new();
+        let fields = self
+            .fields
+            .iter()
+            .map(|(name, key, ty)| (name.clone(), key.clone(), ty.shared(&mut arguments)))
+            .collect();
+        (
+            Self {
+                name: self.name.clone(),
+                fields,
+            },
+            arguments,
+        )
+    }
+
+    fn parameter_count(&self) -> usize {
+        self.fields
+            .iter()
+            .map(|(_, _, ty)| ty.parameter_end())
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn render(&self, indent: &str, parameters: &str) -> String {
         let mut s = String::new();
         s.push_str(&format!(
             "{indent}#[derive(Debug, Clone, Default, Serialize, Deserialize)]\n"
         ));
         s.push_str(&format!("{indent}#[non_exhaustive]\n"));
-        s.push_str(&format!("{indent}pub struct {} {{\n", self.name));
+        s.push_str(&format!(
+            "{indent}pub struct {}{parameters} {{\n",
+            self.name
+        ));
         for (rust_field, json_key, ty) in &self.fields {
             if rust_field.trim_start_matches("r#") != json_key {
                 s.push_str(&format!(
@@ -278,7 +410,10 @@ impl StructDef {
             s.push_str(&format!(
                 "{indent}    #[serde(default, skip_serializing_if = \"Option::is_none\")]\n"
             ));
-            s.push_str(&format!("{indent}    pub {rust_field}: {ty},\n"));
+            s.push_str(&format!(
+                "{indent}    pub {rust_field}: Option<{}>,\n",
+                ty.render()
+            ));
         }
         s.push_str(&format!("{indent}}}\n"));
         s
@@ -322,27 +457,26 @@ impl Builder {
         for (key, node) in fields {
             let ty = self.field_type(node, &pascal_case(key));
             let field = unique_ident(&rust_ident(key), &mut used_fields, "f");
-            def.fields
-                .push((field, key.clone(), format!("Option<{ty}>")));
+            def.fields.push((field, key.clone(), ty));
         }
         def
     }
 
-    fn field_type(&mut self, node: &TypeNode, name_hint: &str) -> String {
+    fn field_type(&mut self, node: &TypeNode, name_hint: &str) -> FieldType {
         match node {
-            TypeNode::Leaf(tag) => scalar_rust(tag).to_string(),
+            TypeNode::Leaf(tag) => FieldType::Scalar(scalar_rust(tag)),
             TypeNode::Array(items) => {
                 // The IR carries a single element shape; an empty array would
                 // still have to name a type.
                 let inner = items
                     .first()
                     .map(|n| self.field_type(n, name_hint))
-                    .unwrap_or_else(|| "String".to_string());
-                format!("Vec<{inner}>")
+                    .unwrap_or(FieldType::Scalar("String"));
+                FieldType::Sequence(Box::new(inner))
             }
             TypeNode::Object(map) => {
                 let def = self.struct_def(name_hint, map);
-                self.intern(def, false)
+                FieldType::Local(self.intern(def, false))
             }
         }
     }
@@ -391,6 +525,10 @@ fn scalar_rust(tag: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn generate(ir: &MexIr) -> String {
+        super::generate(ir).0
+    }
 
     #[test]
     fn historical_operation_reappearance_requires_reconciliation() {
@@ -513,6 +651,37 @@ mod tests {
         let nested = code.find("pub struct Xwa2Thing").expect("nested struct");
         let response = code.find("pub struct Response").expect("response struct");
         assert!(nested < response);
+    }
+
+    #[test]
+    fn shared_debug_shapes_keep_each_operation_distinct() {
+        let mut catalog = ir(
+            "First",
+            op(&[("input", obj(&[("id", leaf("string"))]))], &[]),
+        );
+        catalog.operations.insert(
+            "Second".into(),
+            op(&[("input", obj(&[("count", leaf("number"))]))], &[]),
+        );
+        let (operations, debug_shapes) = super::generate(&catalog);
+        let aliases = operations
+            .lines()
+            .filter_map(|line| line.strip_prefix("    pub type Variables = "))
+            .filter_map(|line| line.split_once('<'))
+            .collect::<Vec<_>>();
+
+        assert_eq!(aliases.len(), 2);
+        assert_eq!(aliases[0].0, aliases[1].0);
+        assert_eq!(aliases[0].1, "0, Input>;");
+        assert_eq!(aliases[1].1, "1, Input>;");
+        assert_eq!(
+            operations
+                .matches("#[cfg(any(not(debug_assertions), doc))]\n    #[derive(Debug, Clone, Default, Serialize, Deserialize)]\n    #[non_exhaustive]\n    pub struct Variables")
+                .count(),
+            2
+        );
+        assert!(debug_shapes.contains("pub struct Variables<const OPERATION: usize, Field0>"));
+        assert!(debug_shapes.contains("pub input: Option<Field0>"));
     }
 
     #[test]

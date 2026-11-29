@@ -321,6 +321,7 @@ fn build(ir: &Ir, wa_version: &str) -> Result<Vec<Artifact>> {
     let wam = emit::wam::generate(&wam, wa_version)?;
 
     let appstate_generated = emit::appstate::generate(&appstate)?;
+    let (mex_operations, mex_debug_shapes) = emit::mex::generate(&mex);
     // Same `Generated` as schemas: both artifacts come from one IR pass,
     // so one verb set cannot update without the other.
     let appstate_known_verbs = format!(
@@ -417,7 +418,12 @@ fn build(ir: &Ir, wa_version: &str) -> Result<Vec<Artifact>> {
         },
         Artifact {
             path: "wacore/src/iq/mex_operations.rs",
-            content: emit::mex::generate(&mex),
+            content: mex_operations,
+            rust: true,
+        },
+        Artifact {
+            path: "wacore/src/iq/mex_debug_shapes.rs",
+            content: mex_debug_shapes,
             rust: true,
         },
         Artifact {
