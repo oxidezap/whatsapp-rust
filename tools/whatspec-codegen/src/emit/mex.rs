@@ -9,6 +9,10 @@ use std::collections::{BTreeMap, HashSet};
 use crate::ir::{MexIr, TypeNode};
 use crate::naming::{pascal_case, rust_ident, rust_lit, snake_case, unique_ident};
 
+// Catalog identifiers cannot start with two underscores.
+const SHARED_SHAPES_MODULE: &str = "__mex_shared_shapes";
+const SHARED_FIELD_PREFIX: &str = "__MexField";
+
 const HEADER: &str = "\
 //! One module per persisted GraphQL operation: typed `Variables` + `Response`
 //! plus `DOC_ID`/`OPERATION_KIND`/`NAME`. Depends only on `serde`.
@@ -199,7 +203,7 @@ pub fn generate(ir: &MexIr) -> (String, String) {
     let mut out = super::header("typed mex operations", &ir.wa_version);
     out.push_str(HEADER);
 
-    let mut used_mods = HashSet::from(["shared_shapes".to_string()]);
+    let mut used_mods = HashSet::new();
     let mut operations = Vec::new();
     let mut shape_counts = BTreeMap::new();
     for (short, op) in &ir.operations {
@@ -232,9 +236,9 @@ pub fn generate(ir: &MexIr) -> (String, String) {
         .map(|(index, (shape, _))| (shape, index))
         .collect();
     if !shared_shapes.is_empty() {
-        out.push_str(
-            "\n#[cfg(all(debug_assertions, not(doc)))]\nmod shared_shapes {\n    include!(\"mex_debug_shapes.rs\");\n}\n",
-        );
+        out.push_str(&format!(
+            "\n#[cfg(all(debug_assertions, not(doc)))]\nmod {SHARED_SHAPES_MODULE} {{\n    include!(\"mex_debug_shapes.rs\");\n}}\n",
+        ));
     }
 
     for (operation, (module, op, structs)) in operations.into_iter().enumerate() {
@@ -276,7 +280,7 @@ pub fn generate(ir: &MexIr) -> (String, String) {
                     parameters.push_str(&format!(", {argument}"));
                 }
                 out.push_str(&format!(
-                    "    #[cfg(all(debug_assertions, not(doc)))]\n    pub type {name} = super::shared_shapes::shape_{index}::{name}<{parameters}>;\n"
+                    "    #[cfg(all(debug_assertions, not(doc)))]\n    pub type {name} = super::{SHARED_SHAPES_MODULE}::shape_{index}::{name}<{parameters}>;\n"
                 ));
                 out.push_str("    #[cfg(any(not(debug_assertions), doc))]\n");
             }
@@ -292,7 +296,7 @@ pub fn generate(ir: &MexIr) -> (String, String) {
     for (shape, index) in &shared_shapes {
         let mut parameters = String::from("const OPERATION: usize");
         for parameter in 0..shape.parameter_count() {
-            parameters.push_str(&format!(", Field{parameter}"));
+            parameters.push_str(&format!(", {SHARED_FIELD_PREFIX}{parameter}"));
         }
         debug_shapes.push_str(&format!(
             "\npub mod shape_{index} {{\n    use super::super::{{Deserialize, Serialize}};\n\n"
@@ -324,7 +328,7 @@ impl FieldType {
             Self::Scalar(name) => (*name).into(),
             Self::Sequence(item) => format!("Vec<{}>", item.render()),
             Self::Local(name) => name.clone(),
-            Self::Parameter(index) => format!("Field{index}"),
+            Self::Parameter(index) => format!("{SHARED_FIELD_PREFIX}{index}"),
         }
     }
 
@@ -680,8 +684,79 @@ mod tests {
                 .count(),
             2
         );
-        assert!(debug_shapes.contains("pub struct Variables<const OPERATION: usize, Field0>"));
-        assert!(debug_shapes.contains("pub input: Option<Field0>"));
+        assert!(debug_shapes.contains("pub struct Variables<const OPERATION: usize, __MexField0>"));
+        assert!(debug_shapes.contains("pub input: Option<__MexField0>"));
+    }
+
+    #[test]
+    fn shared_shape_module_does_not_rename_an_operation() {
+        let code = generate(&ir("SharedShapes", op(&[], &[])));
+        assert!(code.contains("pub mod shared_shapes {"), "{code}");
+    }
+
+    #[test]
+    fn shared_shapes_with_colliding_names_compile() {
+        use std::{fs, path::Path, process::Command};
+
+        let shape = || op(&[("field0", obj(&[("child", obj(&[]))]))], &[]);
+        let mut catalog = ir("SharedShapes", shape());
+        catalog.operations.insert("Other".into(), shape());
+        let (operations, debug_shapes) = super::generate(&catalog);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixture = root
+            .join("target/whatspec-codegen")
+            .join(format!("mex-collisions-{}", std::process::id()));
+        let source = fixture.join("src");
+        fs::create_dir_all(&source).unwrap();
+        fs::write(
+            fixture.join("Cargo.toml"),
+            r#"
+[package]
+name = "mex-collision-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+"#,
+        )
+        .unwrap();
+        fs::copy(root.join("Cargo.lock"), fixture.join("Cargo.lock")).unwrap();
+        fs::copy(
+            root.join("wacore/src/iq/mex_operations_unlisted.rs"),
+            source.join("mex_operations_unlisted.rs"),
+        )
+        .unwrap();
+        fs::write(source.join("mex_operations.rs"), operations).unwrap();
+        fs::write(source.join("mex_debug_shapes.rs"), debug_shapes).unwrap();
+        fs::write(
+            source.join("lib.rs"),
+            r#"
+mod mex_operations_unlisted;
+pub mod mex_operations;
+
+pub fn child(value: mex_operations::shared_shapes::Field0)
+    -> Option<mex_operations::shared_shapes::Child>
+{
+    value.child
+}
+"#,
+        )
+        .unwrap();
+        let check = Command::new("cargo")
+            .current_dir(&fixture)
+            .args(["check", "--offline"])
+            .output();
+        fs::remove_dir_all(&fixture).unwrap();
+        let check = check.unwrap();
+        assert!(
+            check.status.success(),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
     }
 
     #[test]

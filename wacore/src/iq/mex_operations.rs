@@ -20,7 +20,7 @@ pub use super::mex_operations_unlisted::{
 };
 
 #[cfg(all(debug_assertions, not(doc)))]
-mod shared_shapes {
+mod __mex_shared_shapes {
     include!("mex_debug_shapes.rs");
 }
 
@@ -90,7 +90,7 @@ pub mod acs_server_provider_issuance {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<1, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<1, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -153,7 +153,7 @@ pub mod ae_companion_offboard {
     pub const VARIABLE_KEYS: &[&str] = &["phoneNumber"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_136::Variables<2>;
+    pub type Variables = super::__mex_shared_shapes::shape_136::Variables<2>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -189,7 +189,7 @@ pub mod ae_companion_onboard {
     pub const VARIABLE_KEYS: &[&str] = &["phoneNumber"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_136::Variables<3>;
+    pub type Variables = super::__mex_shared_shapes::shape_136::Variables<3>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -225,7 +225,7 @@ pub mod accept_newsletter_admin_invite {
     pub const VARIABLE_KEYS: &[&str] = &["newsletter_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_131::Variables<4>;
+    pub type Variables = super::__mex_shared_shapes::shape_131::Variables<4>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -262,7 +262,7 @@ pub mod account_linking_api_get_certs {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<5>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<5>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -317,7 +317,7 @@ pub mod add_labyrinth_peer_device {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<6>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<6>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -397,7 +397,7 @@ pub mod auth_agent_feature_policy {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<8>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<8>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -487,7 +487,7 @@ pub mod biz_create_order {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<10, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<10, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -546,7 +546,7 @@ pub mod biz_get_categories {
     pub const VARIABLE_KEYS: &[&str] = &["query_params"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type QueryParams = super::shared_shapes::shape_87::QueryParams<11>;
+    pub type QueryParams = super::__mex_shared_shapes::shape_87::QueryParams<11>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -562,7 +562,7 @@ pub mod biz_get_categories {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_137::Variables<11, QueryParams>;
+    pub type Variables = super::__mex_shared_shapes::shape_137::Variables<11, QueryParams>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -572,7 +572,7 @@ pub mod biz_get_categories {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Categories = super::shared_shapes::shape_5::Categories<11>;
+    pub type Categories = super::__mex_shared_shapes::shape_5::Categories<11>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -584,7 +584,7 @@ pub mod biz_get_categories {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type NotABiz = super::shared_shapes::shape_64::NotABiz<11>;
+    pub type NotABiz = super::__mex_shared_shapes::shape_64::NotABiz<11>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -597,7 +597,11 @@ pub mod biz_get_categories {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type WhatsappCatkitTypeaheadProxy =
-        super::shared_shapes::shape_150::WhatsappCatkitTypeaheadProxy<11, Categories, NotABiz>;
+        super::__mex_shared_shapes::shape_150::WhatsappCatkitTypeaheadProxy<
+            11,
+            Categories,
+            NotABiz,
+        >;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -609,7 +613,8 @@ pub mod biz_get_categories {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_91::Response<11, WhatsappCatkitTypeaheadProxy>;
+    pub type Response =
+        super::__mex_shared_shapes::shape_91::Response<11, WhatsappCatkitTypeaheadProxy>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -629,7 +634,7 @@ pub mod biz_get_categories_v2 {
     pub const VARIABLE_KEYS: &[&str] = &["query_params"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type QueryParams = super::shared_shapes::shape_87::QueryParams<12>;
+    pub type QueryParams = super::__mex_shared_shapes::shape_87::QueryParams<12>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -645,7 +650,7 @@ pub mod biz_get_categories_v2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_137::Variables<12, QueryParams>;
+    pub type Variables = super::__mex_shared_shapes::shape_137::Variables<12, QueryParams>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -655,7 +660,7 @@ pub mod biz_get_categories_v2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Categories = super::shared_shapes::shape_5::Categories<12>;
+    pub type Categories = super::__mex_shared_shapes::shape_5::Categories<12>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -689,7 +694,7 @@ pub mod biz_get_categories_v2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type NotABiz = super::shared_shapes::shape_64::NotABiz<12>;
+    pub type NotABiz = super::__mex_shared_shapes::shape_64::NotABiz<12>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -702,7 +707,11 @@ pub mod biz_get_categories_v2 {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type WhatsappCatkitTypeaheadProxy =
-        super::shared_shapes::shape_150::WhatsappCatkitTypeaheadProxy<12, Categories3, NotABiz>;
+        super::__mex_shared_shapes::shape_150::WhatsappCatkitTypeaheadProxy<
+            12,
+            Categories3,
+            NotABiz,
+        >;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -714,7 +723,8 @@ pub mod biz_get_categories_v2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_91::Response<12, WhatsappCatkitTypeaheadProxy>;
+    pub type Response =
+        super::__mex_shared_shapes::shape_91::Response<12, WhatsappCatkitTypeaheadProxy>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -748,7 +758,7 @@ pub mod biz_get_custom_url_user_graphql {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_121::Variables<13, Data>;
+    pub type Variables = super::__mex_shared_shapes::shape_121::Variables<13, Data>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -795,7 +805,7 @@ pub mod biz_get_merchant_compliance {
     pub const VARIABLE_KEYS: &[&str] = &["request"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_138::Variables<14>;
+    pub type Variables = super::__mex_shared_shapes::shape_138::Variables<14>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -805,7 +815,7 @@ pub mod biz_get_merchant_compliance {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CustomerCareDetails = super::shared_shapes::shape_24::CustomerCareDetails<14>;
+    pub type CustomerCareDetails = super::__mex_shared_shapes::shape_24::CustomerCareDetails<14>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -819,7 +829,8 @@ pub mod biz_get_merchant_compliance {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type GrievanceOfficerDetails = super::shared_shapes::shape_34::GrievanceOfficerDetails<14>;
+    pub type GrievanceOfficerDetails =
+        super::__mex_shared_shapes::shape_34::GrievanceOfficerDetails<14>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -835,7 +846,7 @@ pub mod biz_get_merchant_compliance {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type MerchantInfo = super::shared_shapes::shape_59::MerchantInfo<
+    pub type MerchantInfo = super::__mex_shared_shapes::shape_59::MerchantInfo<
         14,
         CustomerCareDetails,
         GrievanceOfficerDetails,
@@ -890,7 +901,7 @@ pub mod biz_get_price_tiers {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_139::Variables<15, Request>;
+    pub type Variables = super::__mex_shared_shapes::shape_139::Variables<15, Request>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -969,7 +980,7 @@ pub mod biz_graph_ql_refresh_cart {
     pub const VARIABLE_KEYS: &[&str] = &["request"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_138::Variables<17>;
+    pub type Variables = super::__mex_shared_shapes::shape_138::Variables<17>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -992,7 +1003,7 @@ pub mod biz_graph_ql_refresh_cart {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ImporterAddress = super::shared_shapes::shape_40::ImporterAddress<17>;
+    pub type ImporterAddress = super::__mex_shared_shapes::shape_40::ImporterAddress<17>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1012,7 +1023,8 @@ pub mod biz_graph_ql_refresh_cart {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ComplianceInfo = super::shared_shapes::shape_14::ComplianceInfo<17, ImporterAddress>;
+    pub type ComplianceInfo =
+        super::__mex_shared_shapes::shape_14::ComplianceInfo<17, ImporterAddress>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1026,7 +1038,7 @@ pub mod biz_graph_ql_refresh_cart {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type OriginalDimensions = super::shared_shapes::shape_68::OriginalDimensions<17>;
+    pub type OriginalDimensions = super::__mex_shared_shapes::shape_68::OriginalDimensions<17>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1049,7 +1061,7 @@ pub mod biz_graph_ql_refresh_cart {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Videos = super::shared_shapes::shape_142::Videos<17>;
+    pub type Videos = super::__mex_shared_shapes::shape_142::Videos<17>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1063,7 +1075,7 @@ pub mod biz_graph_ql_refresh_cart {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Media = super::shared_shapes::shape_56::Media<17, Images, Videos>;
+    pub type Media = super::__mex_shared_shapes::shape_56::Media<17, Images, Videos>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1075,7 +1087,7 @@ pub mod biz_graph_ql_refresh_cart {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type SalePrice = super::shared_shapes::shape_102::SalePrice<17>;
+    pub type SalePrice = super::__mex_shared_shapes::shape_102::SalePrice<17>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1102,7 +1114,7 @@ pub mod biz_graph_ql_refresh_cart {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Options = super::shared_shapes::shape_65::Options<17>;
+    pub type Options = super::__mex_shared_shapes::shape_65::Options<17>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1114,7 +1126,7 @@ pub mod biz_graph_ql_refresh_cart {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Listing = super::shared_shapes::shape_52::Listing<17, Options>;
+    pub type Listing = super::__mex_shared_shapes::shape_52::Listing<17, Options>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1128,7 +1140,7 @@ pub mod biz_graph_ql_refresh_cart {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Availability = super::shared_shapes::shape_3::Availability<17, Listing>;
+    pub type Availability = super::__mex_shared_shapes::shape_3::Availability<17, Listing>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1138,7 +1150,7 @@ pub mod biz_graph_ql_refresh_cart {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ListingDetails = super::shared_shapes::shape_53::ListingDetails<17>;
+    pub type ListingDetails = super::__mex_shared_shapes::shape_53::ListingDetails<17>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1153,7 +1165,7 @@ pub mod biz_graph_ql_refresh_cart {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type ThumbnailMedia =
-        super::shared_shapes::shape_113::ThumbnailMedia<17, OriginalDimensions>;
+        super::__mex_shared_shapes::shape_113::ThumbnailMedia<17, OriginalDimensions>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1169,7 +1181,7 @@ pub mod biz_graph_ql_refresh_cart {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Options2 = super::shared_shapes::shape_66::Options2<17, ThumbnailMedia>;
+    pub type Options2 = super::__mex_shared_shapes::shape_66::Options2<17, ThumbnailMedia>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1181,7 +1193,7 @@ pub mod biz_graph_ql_refresh_cart {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Types = super::shared_shapes::shape_117::Types<17, Options2>;
+    pub type Types = super::__mex_shared_shapes::shape_117::Types<17, Options2>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1193,7 +1205,7 @@ pub mod biz_graph_ql_refresh_cart {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type VariantProperties = super::shared_shapes::shape_141::VariantProperties<17>;
+    pub type VariantProperties = super::__mex_shared_shapes::shape_141::VariantProperties<17>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1205,7 +1217,7 @@ pub mod biz_graph_ql_refresh_cart {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type VariantInfo = super::shared_shapes::shape_140::VariantInfo<
+    pub type VariantInfo = super::__mex_shared_shapes::shape_140::VariantInfo<
         17,
         Availability,
         ListingDetails,
@@ -1316,7 +1328,7 @@ pub mod biz_profile_address_autocomplete {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<18, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<18, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1341,7 +1353,7 @@ pub mod biz_profile_address_autocomplete {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Location = super::shared_shapes::shape_55::Location<18>;
+    pub type Location = super::__mex_shared_shapes::shape_55::Location<18>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1353,7 +1365,7 @@ pub mod biz_profile_address_autocomplete {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Items = super::shared_shapes::shape_48::Items<18, Address, Location>;
+    pub type Items = super::__mex_shared_shapes::shape_48::Items<18, Address, Location>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1370,7 +1382,7 @@ pub mod biz_profile_address_autocomplete {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type WhatsappMapsTypeahead =
-        super::shared_shapes::shape_151::WhatsappMapsTypeahead<18, Items>;
+        super::__mex_shared_shapes::shape_151::WhatsappMapsTypeahead<18, Items>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1380,7 +1392,7 @@ pub mod biz_profile_address_autocomplete {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_92::Response<18, WhatsappMapsTypeahead>;
+    pub type Response = super::__mex_shared_shapes::shape_92::Response<18, WhatsappMapsTypeahead>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1438,7 +1450,7 @@ pub mod biz_query_order {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_139::Variables<19, Request>;
+    pub type Variables = super::__mex_shared_shapes::shape_139::Variables<19, Request>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1475,7 +1487,7 @@ pub mod biz_query_order {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type VariantProperties = super::shared_shapes::shape_141::VariantProperties<19>;
+    pub type VariantProperties = super::__mex_shared_shapes::shape_141::VariantProperties<19>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1548,7 +1560,7 @@ pub mod biz_set_merchant_compliance {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<20>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<20>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1558,7 +1570,7 @@ pub mod biz_set_merchant_compliance {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CustomerCareDetails = super::shared_shapes::shape_24::CustomerCareDetails<20>;
+    pub type CustomerCareDetails = super::__mex_shared_shapes::shape_24::CustomerCareDetails<20>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1572,7 +1584,8 @@ pub mod biz_set_merchant_compliance {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type GrievanceOfficerDetails = super::shared_shapes::shape_34::GrievanceOfficerDetails<20>;
+    pub type GrievanceOfficerDetails =
+        super::__mex_shared_shapes::shape_34::GrievanceOfficerDetails<20>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1588,7 +1601,7 @@ pub mod biz_set_merchant_compliance {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type MerchantInfo = super::shared_shapes::shape_59::MerchantInfo<
+    pub type MerchantInfo = super::__mex_shared_shapes::shape_59::MerchantInfo<
         20,
         CustomerCareDetails,
         GrievanceOfficerDetails,
@@ -1640,7 +1653,7 @@ pub mod br_resolve_payment_account_link {
     pub const VARIABLE_KEYS: &[&str] = &["request"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Code = super::shared_shapes::shape_13::Code<21>;
+    pub type Code = super::__mex_shared_shapes::shape_13::Code<21>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1657,7 +1670,7 @@ pub mod br_resolve_payment_account_link {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_139::Variables<21, Request>;
+    pub type Variables = super::__mex_shared_shapes::shape_139::Variables<21, Request>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1717,7 +1730,7 @@ pub mod cached_token {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<22, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<22, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1767,7 +1780,7 @@ pub mod canonical_user_valid {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<23>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<23>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1798,7 +1811,7 @@ pub mod change_newsletter_owner {
     pub const VARIABLE_KEYS: &[&str] = &["newsletter_id", "user_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_133::Variables<24>;
+    pub type Variables = super::__mex_shared_shapes::shape_133::Variables<24>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1844,7 +1857,7 @@ pub mod coex_canonical_state {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_139::Variables<25, Request>;
+    pub type Variables = super::__mex_shared_shapes::shape_139::Variables<25, Request>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1903,7 +1916,7 @@ pub mod consumer_fetch_quick_promotions {
     pub const VARIABLE_KEYS: &[&str] = &["nux_ids", "trigger_context"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type WaSmbTriggerContext = super::shared_shapes::shape_148::WaSmbTriggerContext<26>;
+    pub type WaSmbTriggerContext = super::__mex_shared_shapes::shape_148::WaSmbTriggerContext<26>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1920,7 +1933,7 @@ pub mod consumer_fetch_quick_promotions {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type TriggerContext =
-        super::shared_shapes::shape_116::TriggerContext<26, WaSmbTriggerContext>;
+        super::__mex_shared_shapes::shape_116::TriggerContext<26, WaSmbTriggerContext>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1930,7 +1943,7 @@ pub mod consumer_fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_134::Variables<26, TriggerContext>;
+    pub type Variables = super::__mex_shared_shapes::shape_134::Variables<26, TriggerContext>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1942,7 +1955,8 @@ pub mod consumer_fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type WaBannerBackgroundColor = super::shared_shapes::shape_144::WaBannerBackgroundColor<26>;
+    pub type WaBannerBackgroundColor =
+        super::__mex_shared_shapes::shape_144::WaBannerBackgroundColor<26>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1959,7 +1973,7 @@ pub mod consumer_fetch_quick_promotions {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type ContentAttributes =
-        super::shared_shapes::shape_16::ContentAttributes<26, WaBannerBackgroundColor>;
+        super::__mex_shared_shapes::shape_16::ContentAttributes<26, WaBannerBackgroundColor>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1977,7 +1991,7 @@ pub mod consumer_fetch_quick_promotions {
     pub struct Filters {}
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Clauses = super::shared_shapes::shape_6::Clauses<26, Filters>;
+    pub type Clauses = super::__mex_shared_shapes::shape_6::Clauses<26, Filters>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -1989,7 +2003,7 @@ pub mod consumer_fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Clauses2 = super::shared_shapes::shape_7::Clauses2<26, Clauses, Filters>;
+    pub type Clauses2 = super::__mex_shared_shapes::shape_7::Clauses2<26, Clauses, Filters>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2003,7 +2017,7 @@ pub mod consumer_fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Clauses3 = super::shared_shapes::shape_8::Clauses3<26, Clauses2, Filters>;
+    pub type Clauses3 = super::__mex_shared_shapes::shape_8::Clauses3<26, Clauses2, Filters>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2017,7 +2031,7 @@ pub mod consumer_fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Clauses4 = super::shared_shapes::shape_9::Clauses4<26, Clauses3, Filters>;
+    pub type Clauses4 = super::__mex_shared_shapes::shape_9::Clauses4<26, Clauses3, Filters>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2031,7 +2045,7 @@ pub mod consumer_fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Clauses5 = super::shared_shapes::shape_10::Clauses5<26, Clauses4, Filters>;
+    pub type Clauses5 = super::__mex_shared_shapes::shape_10::Clauses5<26, Clauses4, Filters>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2045,7 +2059,7 @@ pub mod consumer_fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Clauses6 = super::shared_shapes::shape_11::Clauses6<26, Clauses5, Filters>;
+    pub type Clauses6 = super::__mex_shared_shapes::shape_11::Clauses6<26, Clauses5, Filters>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2059,7 +2073,7 @@ pub mod consumer_fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Clauses7 = super::shared_shapes::shape_12::Clauses7<26, Clauses6, Filters>;
+    pub type Clauses7 = super::__mex_shared_shapes::shape_12::Clauses7<26, Clauses6, Filters>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2074,7 +2088,7 @@ pub mod consumer_fetch_quick_promotions {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type ContextualFiltersForWaDoNotUse =
-        super::shared_shapes::shape_17::ContextualFiltersForWaDoNotUse<26, Clauses7, Filters>;
+        super::__mex_shared_shapes::shape_17::ContextualFiltersForWaDoNotUse<26, Clauses7, Filters>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2088,7 +2102,7 @@ pub mod consumer_fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Content = super::shared_shapes::shape_15::Content<26>;
+    pub type Content = super::__mex_shared_shapes::shape_15::Content<26>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2108,7 +2122,7 @@ pub mod consumer_fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Title = super::shared_shapes::shape_115::Title<26>;
+    pub type Title = super::__mex_shared_shapes::shape_115::Title<26>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2132,7 +2146,8 @@ pub mod consumer_fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type WaDarkModeMediaDetails = super::shared_shapes::shape_145::WaDarkModeMediaDetails<26>;
+    pub type WaDarkModeMediaDetails =
+        super::__mex_shared_shapes::shape_145::WaDarkModeMediaDetails<26>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2142,7 +2157,8 @@ pub mod consumer_fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type WaLightModeMediaDetails = super::shared_shapes::shape_146::WaLightModeMediaDetails<26>;
+    pub type WaLightModeMediaDetails =
+        super::__mex_shared_shapes::shape_146::WaLightModeMediaDetails<26>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2179,7 +2195,7 @@ pub mod consumer_fetch_quick_promotions {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type WaQpContentAttributesDoNotUse =
-        super::shared_shapes::shape_147::WaQpContentAttributesDoNotUse<26>;
+        super::__mex_shared_shapes::shape_147::WaQpContentAttributesDoNotUse<26>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2223,7 +2239,7 @@ pub mod consumer_fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type TimeRange = super::shared_shapes::shape_114::TimeRange<26>;
+    pub type TimeRange = super::__mex_shared_shapes::shape_114::TimeRange<26>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2235,7 +2251,7 @@ pub mod consumer_fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Edges = super::shared_shapes::shape_27::Edges<26, Node, TimeRange>;
+    pub type Edges = super::__mex_shared_shapes::shape_27::Edges<26, Node, TimeRange>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2255,7 +2271,8 @@ pub mod consumer_fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type EligiblePromotions = super::shared_shapes::shape_32::EligiblePromotions<26, Edges>;
+    pub type EligiblePromotions =
+        super::__mex_shared_shapes::shape_32::EligiblePromotions<26, Edges>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2292,7 +2309,7 @@ pub mod consumer_quick_promotion_action_graph_ql {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<27>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<27>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2326,7 +2343,7 @@ pub mod contact_manager_customer_profile {
     pub const VARIABLE_KEYS: &[&str] = &["lid"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_129::Variables<28>;
+    pub type Variables = super::__mex_shared_shapes::shape_129::Variables<28>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2397,7 +2414,7 @@ pub mod contact_manager_customer_profile_delete {
     pub const VARIABLE_KEYS: &[&str] = &["lid"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_129::Variables<29>;
+    pub type Variables = super::__mex_shared_shapes::shape_129::Variables<29>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2633,7 +2650,7 @@ pub mod create_enforcement_appeal {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<32, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<32, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2680,7 +2697,7 @@ pub mod create_invite_code {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<33, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<33, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2716,7 +2733,7 @@ pub mod create_marketing_campaign_action {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<34>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<34>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2777,7 +2794,7 @@ pub mod create_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<35, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<35, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2787,7 +2804,7 @@ pub mod create_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type State = super::shared_shapes::shape_105::State<35>;
+    pub type State = super::__mex_shared_shapes::shape_105::State<35>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2797,7 +2814,7 @@ pub mod create_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Description = super::shared_shapes::shape_26::Description<35>;
+    pub type Description = super::__mex_shared_shapes::shape_26::Description<35>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2811,7 +2828,7 @@ pub mod create_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Name = super::shared_shapes::shape_60::Name<35>;
+    pub type Name = super::__mex_shared_shapes::shape_60::Name<35>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2825,7 +2842,7 @@ pub mod create_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Picture = super::shared_shapes::shape_77::Picture<35>;
+    pub type Picture = super::__mex_shared_shapes::shape_77::Picture<35>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2839,7 +2856,7 @@ pub mod create_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Preview = super::shared_shapes::shape_80::Preview<35>;
+    pub type Preview = super::__mex_shared_shapes::shape_80::Preview<35>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2924,7 +2941,7 @@ pub mod create_newsletter_admin_invite {
     pub const VARIABLE_KEYS: &[&str] = &["newsletter_id", "user_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_133::Variables<36>;
+    pub type Variables = super::__mex_shared_shapes::shape_133::Variables<36>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2971,7 +2988,7 @@ pub mod create_report_appeal {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Appeal = super::shared_shapes::shape_1::Appeal<37>;
+    pub type Appeal = super::__mex_shared_shapes::shape_1::Appeal<37>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -2989,7 +3006,7 @@ pub mod create_report_appeal {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type AppealReasonOptions = super::shared_shapes::shape_2::AppealReasonOptions<37>;
+    pub type AppealReasonOptions = super::__mex_shared_shapes::shape_2::AppealReasonOptions<37>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3001,7 +3018,7 @@ pub mod create_report_appeal {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type QuestionData = super::shared_shapes::shape_88::QuestionData<37>;
+    pub type QuestionData = super::__mex_shared_shapes::shape_88::QuestionData<37>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3015,7 +3032,7 @@ pub mod create_report_appeal {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type ReportedContentData =
-        super::shared_shapes::shape_90::ReportedContentData<37, QuestionData>;
+        super::__mex_shared_shapes::shape_90::ReportedContentData<37, QuestionData>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3076,7 +3093,7 @@ pub mod create_whats_app_ads_identity {
     pub const VARIABLE_KEYS: &[&str] = &["code", "lid", "phone_number"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Code = super::shared_shapes::shape_13::Code<38>;
+    pub type Code = super::__mex_shared_shapes::shape_13::Code<38>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3167,7 +3184,7 @@ pub mod customer_manager_access_state {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<40>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<40>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3200,7 +3217,7 @@ pub mod customer_manager_customer_profile_custom_field_create {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<41>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<41>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3254,14 +3271,14 @@ pub mod customer_manager_start_trial {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Input = super::shared_shapes::shape_41::Input<42>;
+    pub type Input = super::__mex_shared_shapes::shape_41::Input<42>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
     pub struct Input {}
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<42, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<42, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3304,7 +3321,7 @@ pub mod delete_newsletter {
     pub const VARIABLE_KEYS: &[&str] = &["newsletter_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_131::Variables<43>;
+    pub type Variables = super::__mex_shared_shapes::shape_131::Variables<43>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3314,7 +3331,7 @@ pub mod delete_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type State = super::shared_shapes::shape_105::State<43>;
+    pub type State = super::__mex_shared_shapes::shape_105::State<43>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3350,7 +3367,7 @@ pub mod demote_newsletter_admin {
     pub const VARIABLE_KEYS: &[&str] = &["newsletter_id", "user_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_133::Variables<44>;
+    pub type Variables = super::__mex_shared_shapes::shape_133::Variables<44>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3432,7 +3449,7 @@ pub mod email_invite_send_group {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<46, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<46, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3479,7 +3496,7 @@ pub mod external_ctx_authorise_wa_chat {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<47>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<47>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3524,7 +3541,7 @@ pub mod fetch_all_newsletters_metadata {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type State = super::shared_shapes::shape_105::State<48>;
+    pub type State = super::__mex_shared_shapes::shape_105::State<48>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3534,7 +3551,7 @@ pub mod fetch_all_newsletters_metadata {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type StatusMetadata = super::shared_shapes::shape_108::StatusMetadata<48>;
+    pub type StatusMetadata = super::__mex_shared_shapes::shape_108::StatusMetadata<48>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3546,7 +3563,7 @@ pub mod fetch_all_newsletters_metadata {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Description = super::shared_shapes::shape_26::Description<48>;
+    pub type Description = super::__mex_shared_shapes::shape_26::Description<48>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3560,7 +3577,7 @@ pub mod fetch_all_newsletters_metadata {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Name = super::shared_shapes::shape_60::Name<48>;
+    pub type Name = super::__mex_shared_shapes::shape_60::Name<48>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3574,7 +3591,7 @@ pub mod fetch_all_newsletters_metadata {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Picture = super::shared_shapes::shape_77::Picture<48>;
+    pub type Picture = super::__mex_shared_shapes::shape_77::Picture<48>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3588,7 +3605,7 @@ pub mod fetch_all_newsletters_metadata {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Preview = super::shared_shapes::shape_80::Preview<48>;
+    pub type Preview = super::__mex_shared_shapes::shape_80::Preview<48>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3602,7 +3619,7 @@ pub mod fetch_all_newsletters_metadata {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ReactionCodes = super::shared_shapes::shape_89::ReactionCodes<48>;
+    pub type ReactionCodes = super::__mex_shared_shapes::shape_89::ReactionCodes<48>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3612,7 +3629,7 @@ pub mod fetch_all_newsletters_metadata {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Settings = super::shared_shapes::shape_103::Settings<48, ReactionCodes>;
+    pub type Settings = super::__mex_shared_shapes::shape_103::Settings<48, ReactionCodes>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3622,7 +3639,7 @@ pub mod fetch_all_newsletters_metadata {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type WamoSub = super::shared_shapes::shape_149::WamoSub<48>;
+    pub type WamoSub = super::__mex_shared_shapes::shape_149::WamoSub<48>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3657,7 +3674,7 @@ pub mod fetch_all_newsletters_metadata {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Settings2 = super::shared_shapes::shape_104::Settings2<48>;
+    pub type Settings2 = super::__mex_shared_shapes::shape_104::Settings2<48>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3669,7 +3686,7 @@ pub mod fetch_all_newsletters_metadata {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ViewerMetadata = super::shared_shapes::shape_143::ViewerMetadata<48, Settings2>;
+    pub type ViewerMetadata = super::__mex_shared_shapes::shape_143::ViewerMetadata<48, Settings2>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3715,7 +3732,7 @@ pub mod fetch_all_subgroups {
     pub const VARIABLE_KEYS: &[&str] = &["group_id", "query_context", "sub_group_hint_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_124::Variables<49>;
+    pub type Variables = super::__mex_shared_shapes::shape_124::Variables<49>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3778,7 +3795,7 @@ pub mod fetch_all_subgroups {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Edges = super::shared_shapes::shape_30::Edges<49, Node>;
+    pub type Edges = super::__mex_shared_shapes::shape_30::Edges<49, Node>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3788,7 +3805,7 @@ pub mod fetch_all_subgroups {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type SubGroups = super::shared_shapes::shape_109::SubGroups<49, Edges>;
+    pub type SubGroups = super::__mex_shared_shapes::shape_109::SubGroups<49, Edges>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3812,7 +3829,7 @@ pub mod fetch_all_subgroups {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_94::Response<49, Xwa2GroupQueryById>;
+    pub type Response = super::__mex_shared_shapes::shape_94::Response<49, Xwa2GroupQueryById>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3934,7 +3951,7 @@ pub mod fetch_dynamic_ai_modes {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<52>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<52>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3979,7 +3996,7 @@ pub mod fetch_group_info {
     ];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_125::Variables<53>;
+    pub type Variables = super::__mex_shared_shapes::shape_125::Variables<53>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -3995,7 +4012,7 @@ pub mod fetch_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type UsernameInfo = super::shared_shapes::shape_118::UsernameInfo<53>;
+    pub type UsernameInfo = super::__mex_shared_shapes::shape_118::UsernameInfo<53>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4008,7 +4025,7 @@ pub mod fetch_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Creator = super::shared_shapes::shape_21::Creator<53, UsernameInfo>;
+    pub type Creator = super::__mex_shared_shapes::shape_21::Creator<53, UsernameInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4024,7 +4041,7 @@ pub mod fetch_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Description = super::shared_shapes::shape_25::Description<53, Creator>;
+    pub type Description = super::__mex_shared_shapes::shape_25::Description<53, Creator>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4040,7 +4057,7 @@ pub mod fetch_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Node = super::shared_shapes::shape_61::Node<53, UsernameInfo>;
+    pub type Node = super::__mex_shared_shapes::shape_61::Node<53, UsernameInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4058,7 +4075,7 @@ pub mod fetch_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Edges = super::shared_shapes::shape_28::Edges<53, Node>;
+    pub type Edges = super::__mex_shared_shapes::shape_28::Edges<53, Node>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4074,7 +4091,7 @@ pub mod fetch_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Participants = super::shared_shapes::shape_74::Participants<53, Edges>;
+    pub type Participants = super::__mex_shared_shapes::shape_74::Participants<53, Edges>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4086,7 +4103,7 @@ pub mod fetch_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Ephemeral = super::shared_shapes::shape_33::Ephemeral<53>;
+    pub type Ephemeral = super::__mex_shared_shapes::shape_33::Ephemeral<53>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4096,7 +4113,7 @@ pub mod fetch_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type GroupCustomReactions = super::shared_shapes::shape_35::GroupCustomReactions<53>;
+    pub type GroupCustomReactions = super::__mex_shared_shapes::shape_35::GroupCustomReactions<53>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4106,7 +4123,7 @@ pub mod fetch_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type GrowthLocked2 = super::shared_shapes::shape_36::GrowthLocked2<53>;
+    pub type GrowthLocked2 = super::__mex_shared_shapes::shape_36::GrowthLocked2<53>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4116,7 +4133,7 @@ pub mod fetch_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type LidMigrationState = super::shared_shapes::shape_49::LidMigrationState<53>;
+    pub type LidMigrationState = super::__mex_shared_shapes::shape_49::LidMigrationState<53>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4126,7 +4143,7 @@ pub mod fetch_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type LimitSharing = super::shared_shapes::shape_51::LimitSharing<53>;
+    pub type LimitSharing = super::__mex_shared_shapes::shape_51::LimitSharing<53>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4136,7 +4153,7 @@ pub mod fetch_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Properties = super::shared_shapes::shape_85::Properties<
+    pub type Properties = super::__mex_shared_shapes::shape_85::Properties<
         53,
         Ephemeral,
         GroupCustomReactions,
@@ -4195,7 +4212,7 @@ pub mod fetch_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Subject = super::shared_shapes::shape_110::Subject<53, Creator>;
+    pub type Subject = super::__mex_shared_shapes::shape_110::Subject<53, Creator>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4209,7 +4226,7 @@ pub mod fetch_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Xwa2GroupQueryById = super::shared_shapes::shape_153::Xwa2GroupQueryById<
+    pub type Xwa2GroupQueryById = super::__mex_shared_shapes::shape_153::Xwa2GroupQueryById<
         53,
         Creator,
         Description,
@@ -4249,7 +4266,7 @@ pub mod fetch_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_94::Response<53, Xwa2GroupQueryById>;
+    pub type Response = super::__mex_shared_shapes::shape_94::Response<53, Xwa2GroupQueryById>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4275,7 +4292,7 @@ pub mod fetch_group_info_includ_bots {
     ];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_125::Variables<54>;
+    pub type Variables = super::__mex_shared_shapes::shape_125::Variables<54>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4291,7 +4308,7 @@ pub mod fetch_group_info_includ_bots {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type UsernameInfo = super::shared_shapes::shape_118::UsernameInfo<54>;
+    pub type UsernameInfo = super::__mex_shared_shapes::shape_118::UsernameInfo<54>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4304,7 +4321,7 @@ pub mod fetch_group_info_includ_bots {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Creator = super::shared_shapes::shape_21::Creator<54, UsernameInfo>;
+    pub type Creator = super::__mex_shared_shapes::shape_21::Creator<54, UsernameInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4320,7 +4337,7 @@ pub mod fetch_group_info_includ_bots {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Description = super::shared_shapes::shape_25::Description<54, Creator>;
+    pub type Description = super::__mex_shared_shapes::shape_25::Description<54, Creator>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4336,7 +4353,7 @@ pub mod fetch_group_info_includ_bots {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Participant = super::shared_shapes::shape_72::Participant<54, UsernameInfo>;
+    pub type Participant = super::__mex_shared_shapes::shape_72::Participant<54, UsernameInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4359,7 +4376,7 @@ pub mod fetch_group_info_includ_bots {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Edges = super::shared_shapes::shape_29::Edges<54, Participant>;
+    pub type Edges = super::__mex_shared_shapes::shape_29::Edges<54, Participant>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4375,7 +4392,7 @@ pub mod fetch_group_info_includ_bots {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Participants = super::shared_shapes::shape_74::Participants<54, Edges>;
+    pub type Participants = super::__mex_shared_shapes::shape_74::Participants<54, Edges>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4387,7 +4404,7 @@ pub mod fetch_group_info_includ_bots {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Ephemeral = super::shared_shapes::shape_33::Ephemeral<54>;
+    pub type Ephemeral = super::__mex_shared_shapes::shape_33::Ephemeral<54>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4397,7 +4414,7 @@ pub mod fetch_group_info_includ_bots {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type GroupCustomReactions = super::shared_shapes::shape_35::GroupCustomReactions<54>;
+    pub type GroupCustomReactions = super::__mex_shared_shapes::shape_35::GroupCustomReactions<54>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4407,7 +4424,7 @@ pub mod fetch_group_info_includ_bots {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type GrowthLocked2 = super::shared_shapes::shape_36::GrowthLocked2<54>;
+    pub type GrowthLocked2 = super::__mex_shared_shapes::shape_36::GrowthLocked2<54>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4417,7 +4434,7 @@ pub mod fetch_group_info_includ_bots {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type LidMigrationState = super::shared_shapes::shape_49::LidMigrationState<54>;
+    pub type LidMigrationState = super::__mex_shared_shapes::shape_49::LidMigrationState<54>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4427,7 +4444,7 @@ pub mod fetch_group_info_includ_bots {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type LimitSharing = super::shared_shapes::shape_51::LimitSharing<54>;
+    pub type LimitSharing = super::__mex_shared_shapes::shape_51::LimitSharing<54>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4437,7 +4454,7 @@ pub mod fetch_group_info_includ_bots {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Properties = super::shared_shapes::shape_84::Properties<
+    pub type Properties = super::__mex_shared_shapes::shape_84::Properties<
         54,
         Ephemeral,
         GroupCustomReactions,
@@ -4496,7 +4513,7 @@ pub mod fetch_group_info_includ_bots {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Subject = super::shared_shapes::shape_110::Subject<54, Creator>;
+    pub type Subject = super::__mex_shared_shapes::shape_110::Subject<54, Creator>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4510,7 +4527,7 @@ pub mod fetch_group_info_includ_bots {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Xwa2GroupQueryById = super::shared_shapes::shape_153::Xwa2GroupQueryById<
+    pub type Xwa2GroupQueryById = super::__mex_shared_shapes::shape_153::Xwa2GroupQueryById<
         54,
         Creator,
         Description,
@@ -4550,7 +4567,7 @@ pub mod fetch_group_info_includ_bots {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_94::Response<54, Xwa2GroupQueryById>;
+    pub type Response = super::__mex_shared_shapes::shape_94::Response<54, Xwa2GroupQueryById>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4576,7 +4593,7 @@ pub mod fetch_group_info_includ_bots_job_acp2 {
     ];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_125::Variables<55>;
+    pub type Variables = super::__mex_shared_shapes::shape_125::Variables<55>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4592,7 +4609,7 @@ pub mod fetch_group_info_includ_bots_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type UsernameInfo = super::shared_shapes::shape_118::UsernameInfo<55>;
+    pub type UsernameInfo = super::__mex_shared_shapes::shape_118::UsernameInfo<55>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4605,7 +4622,7 @@ pub mod fetch_group_info_includ_bots_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Creator = super::shared_shapes::shape_21::Creator<55, UsernameInfo>;
+    pub type Creator = super::__mex_shared_shapes::shape_21::Creator<55, UsernameInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4621,7 +4638,7 @@ pub mod fetch_group_info_includ_bots_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Description = super::shared_shapes::shape_25::Description<55, Creator>;
+    pub type Description = super::__mex_shared_shapes::shape_25::Description<55, Creator>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4637,7 +4654,7 @@ pub mod fetch_group_info_includ_bots_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Participant = super::shared_shapes::shape_72::Participant<55, UsernameInfo>;
+    pub type Participant = super::__mex_shared_shapes::shape_72::Participant<55, UsernameInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4660,7 +4677,7 @@ pub mod fetch_group_info_includ_bots_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Edges = super::shared_shapes::shape_29::Edges<55, Participant>;
+    pub type Edges = super::__mex_shared_shapes::shape_29::Edges<55, Participant>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4676,7 +4693,7 @@ pub mod fetch_group_info_includ_bots_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Participants = super::shared_shapes::shape_74::Participants<55, Edges>;
+    pub type Participants = super::__mex_shared_shapes::shape_74::Participants<55, Edges>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4688,7 +4705,7 @@ pub mod fetch_group_info_includ_bots_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Ephemeral = super::shared_shapes::shape_33::Ephemeral<55>;
+    pub type Ephemeral = super::__mex_shared_shapes::shape_33::Ephemeral<55>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4698,7 +4715,7 @@ pub mod fetch_group_info_includ_bots_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type GroupCustomReactions = super::shared_shapes::shape_35::GroupCustomReactions<55>;
+    pub type GroupCustomReactions = super::__mex_shared_shapes::shape_35::GroupCustomReactions<55>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4708,7 +4725,7 @@ pub mod fetch_group_info_includ_bots_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type GrowthLocked2 = super::shared_shapes::shape_36::GrowthLocked2<55>;
+    pub type GrowthLocked2 = super::__mex_shared_shapes::shape_36::GrowthLocked2<55>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4718,7 +4735,7 @@ pub mod fetch_group_info_includ_bots_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type LidMigrationState = super::shared_shapes::shape_49::LidMigrationState<55>;
+    pub type LidMigrationState = super::__mex_shared_shapes::shape_49::LidMigrationState<55>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4728,7 +4745,7 @@ pub mod fetch_group_info_includ_bots_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type LimitSharing = super::shared_shapes::shape_50::LimitSharing<55>;
+    pub type LimitSharing = super::__mex_shared_shapes::shape_50::LimitSharing<55>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4740,7 +4757,7 @@ pub mod fetch_group_info_includ_bots_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Properties = super::shared_shapes::shape_84::Properties<
+    pub type Properties = super::__mex_shared_shapes::shape_84::Properties<
         55,
         Ephemeral,
         GroupCustomReactions,
@@ -4799,7 +4816,7 @@ pub mod fetch_group_info_includ_bots_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Subject = super::shared_shapes::shape_110::Subject<55, Creator>;
+    pub type Subject = super::__mex_shared_shapes::shape_110::Subject<55, Creator>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4813,7 +4830,7 @@ pub mod fetch_group_info_includ_bots_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Xwa2GroupQueryById = super::shared_shapes::shape_153::Xwa2GroupQueryById<
+    pub type Xwa2GroupQueryById = super::__mex_shared_shapes::shape_153::Xwa2GroupQueryById<
         55,
         Creator,
         Description,
@@ -4853,7 +4870,7 @@ pub mod fetch_group_info_includ_bots_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_94::Response<55, Xwa2GroupQueryById>;
+    pub type Response = super::__mex_shared_shapes::shape_94::Response<55, Xwa2GroupQueryById>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4879,7 +4896,7 @@ pub mod fetch_group_info_job_acp2 {
     ];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_125::Variables<56>;
+    pub type Variables = super::__mex_shared_shapes::shape_125::Variables<56>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4895,7 +4912,7 @@ pub mod fetch_group_info_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type UsernameInfo = super::shared_shapes::shape_118::UsernameInfo<56>;
+    pub type UsernameInfo = super::__mex_shared_shapes::shape_118::UsernameInfo<56>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4908,7 +4925,7 @@ pub mod fetch_group_info_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Creator = super::shared_shapes::shape_21::Creator<56, UsernameInfo>;
+    pub type Creator = super::__mex_shared_shapes::shape_21::Creator<56, UsernameInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4924,7 +4941,7 @@ pub mod fetch_group_info_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Description = super::shared_shapes::shape_25::Description<56, Creator>;
+    pub type Description = super::__mex_shared_shapes::shape_25::Description<56, Creator>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4940,7 +4957,7 @@ pub mod fetch_group_info_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Node = super::shared_shapes::shape_61::Node<56, UsernameInfo>;
+    pub type Node = super::__mex_shared_shapes::shape_61::Node<56, UsernameInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4958,7 +4975,7 @@ pub mod fetch_group_info_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Edges = super::shared_shapes::shape_28::Edges<56, Node>;
+    pub type Edges = super::__mex_shared_shapes::shape_28::Edges<56, Node>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4974,7 +4991,7 @@ pub mod fetch_group_info_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Participants = super::shared_shapes::shape_74::Participants<56, Edges>;
+    pub type Participants = super::__mex_shared_shapes::shape_74::Participants<56, Edges>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4986,7 +5003,7 @@ pub mod fetch_group_info_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Ephemeral = super::shared_shapes::shape_33::Ephemeral<56>;
+    pub type Ephemeral = super::__mex_shared_shapes::shape_33::Ephemeral<56>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -4996,7 +5013,7 @@ pub mod fetch_group_info_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type GroupCustomReactions = super::shared_shapes::shape_35::GroupCustomReactions<56>;
+    pub type GroupCustomReactions = super::__mex_shared_shapes::shape_35::GroupCustomReactions<56>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5006,7 +5023,7 @@ pub mod fetch_group_info_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type GrowthLocked2 = super::shared_shapes::shape_36::GrowthLocked2<56>;
+    pub type GrowthLocked2 = super::__mex_shared_shapes::shape_36::GrowthLocked2<56>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5016,7 +5033,7 @@ pub mod fetch_group_info_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type LidMigrationState = super::shared_shapes::shape_49::LidMigrationState<56>;
+    pub type LidMigrationState = super::__mex_shared_shapes::shape_49::LidMigrationState<56>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5026,7 +5043,7 @@ pub mod fetch_group_info_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type LimitSharing = super::shared_shapes::shape_50::LimitSharing<56>;
+    pub type LimitSharing = super::__mex_shared_shapes::shape_50::LimitSharing<56>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5038,7 +5055,7 @@ pub mod fetch_group_info_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Properties = super::shared_shapes::shape_85::Properties<
+    pub type Properties = super::__mex_shared_shapes::shape_85::Properties<
         56,
         Ephemeral,
         GroupCustomReactions,
@@ -5097,7 +5114,7 @@ pub mod fetch_group_info_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Subject = super::shared_shapes::shape_110::Subject<56, Creator>;
+    pub type Subject = super::__mex_shared_shapes::shape_110::Subject<56, Creator>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5111,7 +5128,7 @@ pub mod fetch_group_info_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Xwa2GroupQueryById = super::shared_shapes::shape_153::Xwa2GroupQueryById<
+    pub type Xwa2GroupQueryById = super::__mex_shared_shapes::shape_153::Xwa2GroupQueryById<
         56,
         Creator,
         Description,
@@ -5151,7 +5168,7 @@ pub mod fetch_group_info_job_acp2 {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_94::Response<56, Xwa2GroupQueryById>;
+    pub type Response = super::__mex_shared_shapes::shape_94::Response<56, Xwa2GroupQueryById>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5192,7 +5209,7 @@ pub mod fetch_group_invite_code {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_94::Response<57, Xwa2GroupQueryById>;
+    pub type Response = super::__mex_shared_shapes::shape_94::Response<57, Xwa2GroupQueryById>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5221,7 +5238,7 @@ pub mod fetch_group_invite_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type UsernameInfo = super::shared_shapes::shape_118::UsernameInfo<58>;
+    pub type UsernameInfo = super::__mex_shared_shapes::shape_118::UsernameInfo<58>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5234,7 +5251,7 @@ pub mod fetch_group_invite_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Creator = super::shared_shapes::shape_22::Creator<58, UsernameInfo>;
+    pub type Creator = super::__mex_shared_shapes::shape_22::Creator<58, UsernameInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5248,7 +5265,7 @@ pub mod fetch_group_invite_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Creator2 = super::shared_shapes::shape_23::Creator2<58, UsernameInfo>;
+    pub type Creator2 = super::__mex_shared_shapes::shape_23::Creator2<58, UsernameInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5260,7 +5277,7 @@ pub mod fetch_group_invite_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Description = super::shared_shapes::shape_25::Description<58, Creator2>;
+    pub type Description = super::__mex_shared_shapes::shape_25::Description<58, Creator2>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5276,7 +5293,7 @@ pub mod fetch_group_invite_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Node = super::shared_shapes::shape_62::Node<58>;
+    pub type Node = super::__mex_shared_shapes::shape_62::Node<58>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5287,7 +5304,7 @@ pub mod fetch_group_invite_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Edges = super::shared_shapes::shape_30::Edges<58, Node>;
+    pub type Edges = super::__mex_shared_shapes::shape_30::Edges<58, Node>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5298,7 +5315,7 @@ pub mod fetch_group_invite_info {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type MembershipApprovalRequests =
-        super::shared_shapes::shape_58::MembershipApprovalRequests<58, Edges>;
+        super::__mex_shared_shapes::shape_58::MembershipApprovalRequests<58, Edges>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5308,7 +5325,7 @@ pub mod fetch_group_invite_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Node2 = super::shared_shapes::shape_63::Node2<58, UsernameInfo>;
+    pub type Node2 = super::__mex_shared_shapes::shape_63::Node2<58, UsernameInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5326,7 +5343,7 @@ pub mod fetch_group_invite_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Edges2 = super::shared_shapes::shape_31::Edges2<58, Node2>;
+    pub type Edges2 = super::__mex_shared_shapes::shape_31::Edges2<58, Node2>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5340,7 +5357,7 @@ pub mod fetch_group_invite_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Participants = super::shared_shapes::shape_73::Participants<58, Edges2>;
+    pub type Participants = super::__mex_shared_shapes::shape_73::Participants<58, Edges2>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5350,7 +5367,7 @@ pub mod fetch_group_invite_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Ephemeral = super::shared_shapes::shape_33::Ephemeral<58>;
+    pub type Ephemeral = super::__mex_shared_shapes::shape_33::Ephemeral<58>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5360,7 +5377,7 @@ pub mod fetch_group_invite_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type LidMigrationState = super::shared_shapes::shape_49::LidMigrationState<58>;
+    pub type LidMigrationState = super::__mex_shared_shapes::shape_49::LidMigrationState<58>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5370,7 +5387,7 @@ pub mod fetch_group_invite_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ParentGroupSubject = super::shared_shapes::shape_71::ParentGroupSubject<58>;
+    pub type ParentGroupSubject = super::__mex_shared_shapes::shape_71::ParentGroupSubject<58>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5380,7 +5397,7 @@ pub mod fetch_group_invite_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Properties = super::shared_shapes::shape_86::Properties<
+    pub type Properties = super::__mex_shared_shapes::shape_86::Properties<
         58,
         Ephemeral,
         LidMigrationState,
@@ -5409,7 +5426,7 @@ pub mod fetch_group_invite_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Subject = super::shared_shapes::shape_110::Subject<58, Creator>;
+    pub type Subject = super::__mex_shared_shapes::shape_110::Subject<58, Creator>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5423,7 +5440,7 @@ pub mod fetch_group_invite_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Xwa2GroupQueryById = super::shared_shapes::shape_152::Xwa2GroupQueryById<
+    pub type Xwa2GroupQueryById = super::__mex_shared_shapes::shape_152::Xwa2GroupQueryById<
         58,
         Creator,
         Description,
@@ -5466,7 +5483,7 @@ pub mod fetch_group_invite_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_94::Response<58, Xwa2GroupQueryById>;
+    pub type Response = super::__mex_shared_shapes::shape_94::Response<58, Xwa2GroupQueryById>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5508,7 +5525,7 @@ pub mod fetch_group_invite_info_job_add_request {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type UsernameInfo = super::shared_shapes::shape_118::UsernameInfo<59>;
+    pub type UsernameInfo = super::__mex_shared_shapes::shape_118::UsernameInfo<59>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5521,7 +5538,7 @@ pub mod fetch_group_invite_info_job_add_request {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Creator = super::shared_shapes::shape_22::Creator<59, UsernameInfo>;
+    pub type Creator = super::__mex_shared_shapes::shape_22::Creator<59, UsernameInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5535,7 +5552,7 @@ pub mod fetch_group_invite_info_job_add_request {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Creator2 = super::shared_shapes::shape_23::Creator2<59, UsernameInfo>;
+    pub type Creator2 = super::__mex_shared_shapes::shape_23::Creator2<59, UsernameInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5547,7 +5564,7 @@ pub mod fetch_group_invite_info_job_add_request {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Description = super::shared_shapes::shape_25::Description<59, Creator2>;
+    pub type Description = super::__mex_shared_shapes::shape_25::Description<59, Creator2>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5563,7 +5580,7 @@ pub mod fetch_group_invite_info_job_add_request {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Node = super::shared_shapes::shape_62::Node<59>;
+    pub type Node = super::__mex_shared_shapes::shape_62::Node<59>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5574,7 +5591,7 @@ pub mod fetch_group_invite_info_job_add_request {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Edges = super::shared_shapes::shape_30::Edges<59, Node>;
+    pub type Edges = super::__mex_shared_shapes::shape_30::Edges<59, Node>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5585,7 +5602,7 @@ pub mod fetch_group_invite_info_job_add_request {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type MembershipApprovalRequests =
-        super::shared_shapes::shape_58::MembershipApprovalRequests<59, Edges>;
+        super::__mex_shared_shapes::shape_58::MembershipApprovalRequests<59, Edges>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5595,7 +5612,7 @@ pub mod fetch_group_invite_info_job_add_request {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Node2 = super::shared_shapes::shape_63::Node2<59, UsernameInfo>;
+    pub type Node2 = super::__mex_shared_shapes::shape_63::Node2<59, UsernameInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5613,7 +5630,7 @@ pub mod fetch_group_invite_info_job_add_request {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Edges2 = super::shared_shapes::shape_31::Edges2<59, Node2>;
+    pub type Edges2 = super::__mex_shared_shapes::shape_31::Edges2<59, Node2>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5627,7 +5644,7 @@ pub mod fetch_group_invite_info_job_add_request {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Participants = super::shared_shapes::shape_73::Participants<59, Edges2>;
+    pub type Participants = super::__mex_shared_shapes::shape_73::Participants<59, Edges2>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5637,7 +5654,7 @@ pub mod fetch_group_invite_info_job_add_request {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Ephemeral = super::shared_shapes::shape_33::Ephemeral<59>;
+    pub type Ephemeral = super::__mex_shared_shapes::shape_33::Ephemeral<59>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5647,7 +5664,7 @@ pub mod fetch_group_invite_info_job_add_request {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type LidMigrationState = super::shared_shapes::shape_49::LidMigrationState<59>;
+    pub type LidMigrationState = super::__mex_shared_shapes::shape_49::LidMigrationState<59>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5657,7 +5674,7 @@ pub mod fetch_group_invite_info_job_add_request {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ParentGroupSubject = super::shared_shapes::shape_71::ParentGroupSubject<59>;
+    pub type ParentGroupSubject = super::__mex_shared_shapes::shape_71::ParentGroupSubject<59>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5667,7 +5684,7 @@ pub mod fetch_group_invite_info_job_add_request {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Properties = super::shared_shapes::shape_86::Properties<
+    pub type Properties = super::__mex_shared_shapes::shape_86::Properties<
         59,
         Ephemeral,
         LidMigrationState,
@@ -5696,7 +5713,7 @@ pub mod fetch_group_invite_info_job_add_request {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Subject = super::shared_shapes::shape_110::Subject<59, Creator>;
+    pub type Subject = super::__mex_shared_shapes::shape_110::Subject<59, Creator>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5710,7 +5727,7 @@ pub mod fetch_group_invite_info_job_add_request {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Xwa2GroupQueryById = super::shared_shapes::shape_152::Xwa2GroupQueryById<
+    pub type Xwa2GroupQueryById = super::__mex_shared_shapes::shape_152::Xwa2GroupQueryById<
         59,
         Creator,
         Description,
@@ -5753,7 +5770,7 @@ pub mod fetch_group_invite_info_job_add_request {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_94::Response<59, Xwa2GroupQueryById>;
+    pub type Response = super::__mex_shared_shapes::shape_94::Response<59, Xwa2GroupQueryById>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5799,7 +5816,7 @@ pub mod fetch_group_is_internal {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_94::Response<60, Xwa2GroupQueryById>;
+    pub type Response = super::__mex_shared_shapes::shape_94::Response<60, Xwa2GroupQueryById>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5851,7 +5868,7 @@ pub mod fetch_integrity_signals {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<61, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<61, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5887,7 +5904,7 @@ pub mod fetch_integrity_signals {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_93::Response<61, Xwa2FetchWaUsers>;
+    pub type Response = super::__mex_shared_shapes::shape_93::Response<61, Xwa2FetchWaUsers>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5907,7 +5924,7 @@ pub mod fetch_labyrinth_epoch_chain {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<62>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<62>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5958,7 +5975,7 @@ pub mod fetch_linked_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type UsernameInfo = super::shared_shapes::shape_118::UsernameInfo<63>;
+    pub type UsernameInfo = super::__mex_shared_shapes::shape_118::UsernameInfo<63>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5971,7 +5988,7 @@ pub mod fetch_linked_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Creator = super::shared_shapes::shape_22::Creator<63, UsernameInfo>;
+    pub type Creator = super::__mex_shared_shapes::shape_22::Creator<63, UsernameInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -5985,7 +6002,7 @@ pub mod fetch_linked_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Description = super::shared_shapes::shape_25::Description<63, Creator>;
+    pub type Description = super::__mex_shared_shapes::shape_25::Description<63, Creator>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6001,7 +6018,7 @@ pub mod fetch_linked_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Node = super::shared_shapes::shape_61::Node<63, UsernameInfo>;
+    pub type Node = super::__mex_shared_shapes::shape_61::Node<63, UsernameInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6030,7 +6047,7 @@ pub mod fetch_linked_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Participants = super::shared_shapes::shape_73::Participants<63, Edges>;
+    pub type Participants = super::__mex_shared_shapes::shape_73::Participants<63, Edges>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6051,7 +6068,7 @@ pub mod fetch_linked_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Subject = super::shared_shapes::shape_110::Subject<63, Creator>;
+    pub type Subject = super::__mex_shared_shapes::shape_110::Subject<63, Creator>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6093,7 +6110,7 @@ pub mod fetch_linked_group_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_94::Response<63, Xwa2GroupQueryById>;
+    pub type Response = super::__mex_shared_shapes::shape_94::Response<63, Xwa2GroupQueryById>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6124,7 +6141,7 @@ pub mod fetch_membership_approval_requests {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type UsernameInfo = super::shared_shapes::shape_118::UsernameInfo<64>;
+    pub type UsernameInfo = super::__mex_shared_shapes::shape_118::UsernameInfo<64>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6176,7 +6193,7 @@ pub mod fetch_membership_approval_requests {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Edges = super::shared_shapes::shape_30::Edges<64, Node>;
+    pub type Edges = super::__mex_shared_shapes::shape_30::Edges<64, Node>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6187,7 +6204,7 @@ pub mod fetch_membership_approval_requests {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type MembershipApprovalRequests =
-        super::shared_shapes::shape_58::MembershipApprovalRequests<64, Edges>;
+        super::__mex_shared_shapes::shape_58::MembershipApprovalRequests<64, Edges>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6209,7 +6226,7 @@ pub mod fetch_membership_approval_requests {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_94::Response<64, Xwa2GroupQueryById>;
+    pub type Response = super::__mex_shared_shapes::shape_94::Response<64, Xwa2GroupQueryById>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6236,7 +6253,7 @@ pub mod fetch_meta_one_promo_eligibility {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_139::Variables<65, Request>;
+    pub type Variables = super::__mex_shared_shapes::shape_139::Variables<65, Request>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6291,7 +6308,7 @@ pub mod fetch_new_chat_message_capping_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<66, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<66, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6358,7 +6375,7 @@ pub mod fetch_newsletter {
     ];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Input = super::shared_shapes::shape_44::Input<67>;
+    pub type Input = super::__mex_shared_shapes::shape_44::Input<67>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6391,7 +6408,7 @@ pub mod fetch_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type State = super::shared_shapes::shape_105::State<67>;
+    pub type State = super::__mex_shared_shapes::shape_105::State<67>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6401,7 +6418,7 @@ pub mod fetch_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type StatusMetadata = super::shared_shapes::shape_108::StatusMetadata<67>;
+    pub type StatusMetadata = super::__mex_shared_shapes::shape_108::StatusMetadata<67>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6413,7 +6430,7 @@ pub mod fetch_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Description = super::shared_shapes::shape_26::Description<67>;
+    pub type Description = super::__mex_shared_shapes::shape_26::Description<67>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6427,7 +6444,7 @@ pub mod fetch_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Name = super::shared_shapes::shape_60::Name<67>;
+    pub type Name = super::__mex_shared_shapes::shape_60::Name<67>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6441,7 +6458,7 @@ pub mod fetch_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Picture = super::shared_shapes::shape_77::Picture<67>;
+    pub type Picture = super::__mex_shared_shapes::shape_77::Picture<67>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6455,7 +6472,7 @@ pub mod fetch_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PinnedMessages = super::shared_shapes::shape_79::PinnedMessages<67>;
+    pub type PinnedMessages = super::__mex_shared_shapes::shape_79::PinnedMessages<67>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6467,7 +6484,7 @@ pub mod fetch_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Preview = super::shared_shapes::shape_80::Preview<67>;
+    pub type Preview = super::__mex_shared_shapes::shape_80::Preview<67>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6481,7 +6498,7 @@ pub mod fetch_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ReactionCodes = super::shared_shapes::shape_89::ReactionCodes<67>;
+    pub type ReactionCodes = super::__mex_shared_shapes::shape_89::ReactionCodes<67>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6491,7 +6508,7 @@ pub mod fetch_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Settings = super::shared_shapes::shape_103::Settings<67, ReactionCodes>;
+    pub type Settings = super::__mex_shared_shapes::shape_103::Settings<67, ReactionCodes>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6501,7 +6518,7 @@ pub mod fetch_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type WamoSub = super::shared_shapes::shape_149::WamoSub<67>;
+    pub type WamoSub = super::__mex_shared_shapes::shape_149::WamoSub<67>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6540,7 +6557,7 @@ pub mod fetch_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Settings2 = super::shared_shapes::shape_104::Settings2<67>;
+    pub type Settings2 = super::__mex_shared_shapes::shape_104::Settings2<67>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6552,7 +6569,7 @@ pub mod fetch_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ViewerMetadata = super::shared_shapes::shape_143::ViewerMetadata<67, Settings2>;
+    pub type ViewerMetadata = super::__mex_shared_shapes::shape_143::ViewerMetadata<67, Settings2>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6581,7 +6598,7 @@ pub mod fetch_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_95::Response<67, Xwa2Newsletter>;
+    pub type Response = super::__mex_shared_shapes::shape_95::Response<67, Xwa2Newsletter>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6601,7 +6618,7 @@ pub mod fetch_newsletter_admin_capabilities {
     pub const VARIABLE_KEYS: &[&str] = &["newsletter_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_131::Variables<68>;
+    pub type Variables = super::__mex_shared_shapes::shape_131::Variables<68>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6620,7 +6637,7 @@ pub mod fetch_newsletter_admin_capabilities {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_96::Response<68, Xwa2NewsletterAdmin>;
+    pub type Response = super::__mex_shared_shapes::shape_96::Response<68, Xwa2NewsletterAdmin>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6640,7 +6657,7 @@ pub mod fetch_newsletter_admin_info {
     pub const VARIABLE_KEYS: &[&str] = &["newsletter_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_131::Variables<69>;
+    pub type Variables = super::__mex_shared_shapes::shape_131::Variables<69>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6650,7 +6667,7 @@ pub mod fetch_newsletter_admin_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Picture = super::shared_shapes::shape_76::Picture<69>;
+    pub type Picture = super::__mex_shared_shapes::shape_76::Picture<69>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6662,7 +6679,7 @@ pub mod fetch_newsletter_admin_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type AdminProfile = super::shared_shapes::shape_0::AdminProfile<69, Picture>;
+    pub type AdminProfile = super::__mex_shared_shapes::shape_0::AdminProfile<69, Picture>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6696,7 +6713,7 @@ pub mod fetch_newsletter_admin_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_96::Response<69, Xwa2NewsletterAdmin>;
+    pub type Response = super::__mex_shared_shapes::shape_96::Response<69, Xwa2NewsletterAdmin>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6716,7 +6733,7 @@ pub mod fetch_newsletter_dehydrated {
     pub const VARIABLE_KEYS: &[&str] = &["fetch_pinned_messages", "fetch_wamo_sub", "input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Input = super::shared_shapes::shape_44::Input<70>;
+    pub type Input = super::__mex_shared_shapes::shape_44::Input<70>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6741,7 +6758,7 @@ pub mod fetch_newsletter_dehydrated {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PinnedMessages = super::shared_shapes::shape_79::PinnedMessages<70>;
+    pub type PinnedMessages = super::__mex_shared_shapes::shape_79::PinnedMessages<70>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6753,7 +6770,7 @@ pub mod fetch_newsletter_dehydrated {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ReactionCodes = super::shared_shapes::shape_89::ReactionCodes<70>;
+    pub type ReactionCodes = super::__mex_shared_shapes::shape_89::ReactionCodes<70>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6763,7 +6780,7 @@ pub mod fetch_newsletter_dehydrated {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Settings = super::shared_shapes::shape_103::Settings<70, ReactionCodes>;
+    pub type Settings = super::__mex_shared_shapes::shape_103::Settings<70, ReactionCodes>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6773,7 +6790,7 @@ pub mod fetch_newsletter_dehydrated {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type WamoSub = super::shared_shapes::shape_149::WamoSub<70>;
+    pub type WamoSub = super::__mex_shared_shapes::shape_149::WamoSub<70>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6816,7 +6833,7 @@ pub mod fetch_newsletter_dehydrated {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_95::Response<70, Xwa2Newsletter>;
+    pub type Response = super::__mex_shared_shapes::shape_95::Response<70, Xwa2Newsletter>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6847,7 +6864,7 @@ pub mod fetch_newsletter_directory_categories_preview {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_122::Variables<71, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_122::Variables<71, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6859,7 +6876,7 @@ pub mod fetch_newsletter_directory_categories_preview {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type StatusMetadata = super::shared_shapes::shape_108::StatusMetadata<71>;
+    pub type StatusMetadata = super::__mex_shared_shapes::shape_108::StatusMetadata<71>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6871,7 +6888,7 @@ pub mod fetch_newsletter_directory_categories_preview {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Description = super::shared_shapes::shape_26::Description<71>;
+    pub type Description = super::__mex_shared_shapes::shape_26::Description<71>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6885,7 +6902,7 @@ pub mod fetch_newsletter_directory_categories_preview {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Name = super::shared_shapes::shape_60::Name<71>;
+    pub type Name = super::__mex_shared_shapes::shape_60::Name<71>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6899,7 +6916,7 @@ pub mod fetch_newsletter_directory_categories_preview {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Picture = super::shared_shapes::shape_77::Picture<71>;
+    pub type Picture = super::__mex_shared_shapes::shape_77::Picture<71>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -6914,7 +6931,7 @@ pub mod fetch_newsletter_directory_categories_preview {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type ThreadMetadata =
-        super::shared_shapes::shape_111::ThreadMetadata<71, Description, Name, Picture>;
+        super::__mex_shared_shapes::shape_111::ThreadMetadata<71, Description, Name, Picture>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7007,7 +7024,7 @@ pub mod fetch_newsletter_directory_list {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_122::Variables<72, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_122::Variables<72, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7019,7 +7036,7 @@ pub mod fetch_newsletter_directory_list {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PageInfo = super::shared_shapes::shape_69::PageInfo<72>;
+    pub type PageInfo = super::__mex_shared_shapes::shape_69::PageInfo<72>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7039,7 +7056,7 @@ pub mod fetch_newsletter_directory_list {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type StatusMetadata = super::shared_shapes::shape_108::StatusMetadata<72>;
+    pub type StatusMetadata = super::__mex_shared_shapes::shape_108::StatusMetadata<72>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7051,7 +7068,7 @@ pub mod fetch_newsletter_directory_list {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Description = super::shared_shapes::shape_26::Description<72>;
+    pub type Description = super::__mex_shared_shapes::shape_26::Description<72>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7065,7 +7082,7 @@ pub mod fetch_newsletter_directory_list {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Name = super::shared_shapes::shape_60::Name<72>;
+    pub type Name = super::__mex_shared_shapes::shape_60::Name<72>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7079,7 +7096,7 @@ pub mod fetch_newsletter_directory_list {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Picture = super::shared_shapes::shape_77::Picture<72>;
+    pub type Picture = super::__mex_shared_shapes::shape_77::Picture<72>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7094,7 +7111,7 @@ pub mod fetch_newsletter_directory_list {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type ThreadMetadata =
-        super::shared_shapes::shape_111::ThreadMetadata<72, Description, Name, Picture>;
+        super::__mex_shared_shapes::shape_111::ThreadMetadata<72, Description, Name, Picture>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7118,7 +7135,8 @@ pub mod fetch_newsletter_directory_list {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Result = super::shared_shapes::shape_101::Result<72, StatusMetadata, ThreadMetadata>;
+    pub type Result =
+        super::__mex_shared_shapes::shape_101::Result<72, StatusMetadata, ThreadMetadata>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7171,7 +7189,7 @@ pub mod fetch_newsletter_directory_search_results {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_122::Variables<73, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_122::Variables<73, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7183,7 +7201,7 @@ pub mod fetch_newsletter_directory_search_results {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PageInfo = super::shared_shapes::shape_69::PageInfo<73>;
+    pub type PageInfo = super::__mex_shared_shapes::shape_69::PageInfo<73>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7203,7 +7221,7 @@ pub mod fetch_newsletter_directory_search_results {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type StatusMetadata = super::shared_shapes::shape_108::StatusMetadata<73>;
+    pub type StatusMetadata = super::__mex_shared_shapes::shape_108::StatusMetadata<73>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7215,7 +7233,7 @@ pub mod fetch_newsletter_directory_search_results {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Description = super::shared_shapes::shape_26::Description<73>;
+    pub type Description = super::__mex_shared_shapes::shape_26::Description<73>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7229,7 +7247,7 @@ pub mod fetch_newsletter_directory_search_results {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Name = super::shared_shapes::shape_60::Name<73>;
+    pub type Name = super::__mex_shared_shapes::shape_60::Name<73>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7243,7 +7261,7 @@ pub mod fetch_newsletter_directory_search_results {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Picture = super::shared_shapes::shape_77::Picture<73>;
+    pub type Picture = super::__mex_shared_shapes::shape_77::Picture<73>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7258,7 +7276,7 @@ pub mod fetch_newsletter_directory_search_results {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type ThreadMetadata =
-        super::shared_shapes::shape_111::ThreadMetadata<73, Description, Name, Picture>;
+        super::__mex_shared_shapes::shape_111::ThreadMetadata<73, Description, Name, Picture>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7282,7 +7300,8 @@ pub mod fetch_newsletter_directory_search_results {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Result = super::shared_shapes::shape_101::Result<73, StatusMetadata, ThreadMetadata>;
+    pub type Result =
+        super::__mex_shared_shapes::shape_101::Result<73, StatusMetadata, ThreadMetadata>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7331,7 +7350,7 @@ pub mod fetch_newsletter_enforcements {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type AppealReasonOptions = super::shared_shapes::shape_2::AppealReasonOptions<74>;
+    pub type AppealReasonOptions = super::__mex_shared_shapes::shape_2::AppealReasonOptions<74>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7343,7 +7362,7 @@ pub mod fetch_newsletter_enforcements {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Picture = super::shared_shapes::shape_76::Picture<74>;
+    pub type Picture = super::__mex_shared_shapes::shape_76::Picture<74>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7655,7 +7674,7 @@ pub mod fetch_newsletter_followers {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<75, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<75, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7665,7 +7684,7 @@ pub mod fetch_newsletter_followers {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Picture = super::shared_shapes::shape_76::Picture<75>;
+    pub type Picture = super::__mex_shared_shapes::shape_76::Picture<75>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7677,7 +7696,7 @@ pub mod fetch_newsletter_followers {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type AdminProfile = super::shared_shapes::shape_0::AdminProfile<75, Picture>;
+    pub type AdminProfile = super::__mex_shared_shapes::shape_0::AdminProfile<75, Picture>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7691,7 +7710,7 @@ pub mod fetch_newsletter_followers {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type UsernameInfo = super::shared_shapes::shape_118::UsernameInfo<75>;
+    pub type UsernameInfo = super::__mex_shared_shapes::shape_118::UsernameInfo<75>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7770,7 +7789,7 @@ pub mod fetch_newsletter_insights {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<76, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<76, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7802,7 +7821,7 @@ pub mod fetch_newsletter_insights {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type State = super::shared_shapes::shape_105::State<76>;
+    pub type State = super::__mex_shared_shapes::shape_105::State<76>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7893,7 +7912,7 @@ pub mod fetch_newsletter_message_reaction_sender_list {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<78, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<78, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7912,7 +7931,7 @@ pub mod fetch_newsletter_message_reaction_sender_list {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Edges = super::shared_shapes::shape_30::Edges<78, Node>;
+    pub type Edges = super::__mex_shared_shapes::shape_30::Edges<78, Node>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7962,7 +7981,7 @@ pub mod fetch_newsletter_pending_invites {
     pub const VARIABLE_KEYS: &[&str] = &["newsletter_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_131::Variables<79>;
+    pub type Variables = super::__mex_shared_shapes::shape_131::Variables<79>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -7997,7 +8016,7 @@ pub mod fetch_newsletter_pending_invites {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_96::Response<79, Xwa2NewsletterAdmin>;
+    pub type Response = super::__mex_shared_shapes::shape_96::Response<79, Xwa2NewsletterAdmin>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8030,7 +8049,7 @@ pub mod fetch_newsletter_poll_voters {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<80, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<80, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8103,7 +8122,7 @@ pub mod fetch_newsletter_reports {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Appeal = super::shared_shapes::shape_1::Appeal<81>;
+    pub type Appeal = super::__mex_shared_shapes::shape_1::Appeal<81>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8121,7 +8140,7 @@ pub mod fetch_newsletter_reports {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type AppealReasonOptions = super::shared_shapes::shape_2::AppealReasonOptions<81>;
+    pub type AppealReasonOptions = super::__mex_shared_shapes::shape_2::AppealReasonOptions<81>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8133,7 +8152,7 @@ pub mod fetch_newsletter_reports {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type QuestionData = super::shared_shapes::shape_88::QuestionData<81>;
+    pub type QuestionData = super::__mex_shared_shapes::shape_88::QuestionData<81>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8147,7 +8166,7 @@ pub mod fetch_newsletter_reports {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type ReportedContentData =
-        super::shared_shapes::shape_90::ReportedContentData<81, QuestionData>;
+        super::__mex_shared_shapes::shape_90::ReportedContentData<81, QuestionData>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8215,7 +8234,7 @@ pub mod fetch_ohai_key_config {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<82>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<82>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8265,7 +8284,7 @@ pub mod fetch_oidc_state {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<83>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<83>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8303,7 +8322,7 @@ pub mod fetch_phone_number_sharing_settings {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<84, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<84, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8369,7 +8388,7 @@ pub mod fetch_plaintext_link_preview {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<85, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<85, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8417,7 +8436,7 @@ pub mod fetch_quick_promotions {
     pub const VARIABLE_KEYS: &[&str] = &["nux_ids", "trigger_context"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type WaSmbTriggerContext = super::shared_shapes::shape_148::WaSmbTriggerContext<86>;
+    pub type WaSmbTriggerContext = super::__mex_shared_shapes::shape_148::WaSmbTriggerContext<86>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8434,7 +8453,7 @@ pub mod fetch_quick_promotions {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type TriggerContext =
-        super::shared_shapes::shape_116::TriggerContext<86, WaSmbTriggerContext>;
+        super::__mex_shared_shapes::shape_116::TriggerContext<86, WaSmbTriggerContext>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8444,7 +8463,7 @@ pub mod fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_134::Variables<86, TriggerContext>;
+    pub type Variables = super::__mex_shared_shapes::shape_134::Variables<86, TriggerContext>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8456,7 +8475,8 @@ pub mod fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type WaBannerBackgroundColor = super::shared_shapes::shape_144::WaBannerBackgroundColor<86>;
+    pub type WaBannerBackgroundColor =
+        super::__mex_shared_shapes::shape_144::WaBannerBackgroundColor<86>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8473,7 +8493,7 @@ pub mod fetch_quick_promotions {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type ContentAttributes =
-        super::shared_shapes::shape_16::ContentAttributes<86, WaBannerBackgroundColor>;
+        super::__mex_shared_shapes::shape_16::ContentAttributes<86, WaBannerBackgroundColor>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8509,7 +8529,7 @@ pub mod fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Clauses = super::shared_shapes::shape_6::Clauses<86, Filters>;
+    pub type Clauses = super::__mex_shared_shapes::shape_6::Clauses<86, Filters>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8521,7 +8541,7 @@ pub mod fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Clauses2 = super::shared_shapes::shape_7::Clauses2<86, Clauses, Filters>;
+    pub type Clauses2 = super::__mex_shared_shapes::shape_7::Clauses2<86, Clauses, Filters>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8535,7 +8555,7 @@ pub mod fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Clauses3 = super::shared_shapes::shape_8::Clauses3<86, Clauses2, Filters>;
+    pub type Clauses3 = super::__mex_shared_shapes::shape_8::Clauses3<86, Clauses2, Filters>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8549,7 +8569,7 @@ pub mod fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Clauses4 = super::shared_shapes::shape_9::Clauses4<86, Clauses3, Filters>;
+    pub type Clauses4 = super::__mex_shared_shapes::shape_9::Clauses4<86, Clauses3, Filters>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8563,7 +8583,7 @@ pub mod fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Clauses5 = super::shared_shapes::shape_10::Clauses5<86, Clauses4, Filters>;
+    pub type Clauses5 = super::__mex_shared_shapes::shape_10::Clauses5<86, Clauses4, Filters>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8577,7 +8597,7 @@ pub mod fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Clauses6 = super::shared_shapes::shape_11::Clauses6<86, Clauses5, Filters>;
+    pub type Clauses6 = super::__mex_shared_shapes::shape_11::Clauses6<86, Clauses5, Filters>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8591,7 +8611,7 @@ pub mod fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Clauses7 = super::shared_shapes::shape_12::Clauses7<86, Clauses6, Filters>;
+    pub type Clauses7 = super::__mex_shared_shapes::shape_12::Clauses7<86, Clauses6, Filters>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8606,7 +8626,7 @@ pub mod fetch_quick_promotions {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type ContextualFiltersForWaDoNotUse =
-        super::shared_shapes::shape_17::ContextualFiltersForWaDoNotUse<86, Clauses7, Filters>;
+        super::__mex_shared_shapes::shape_17::ContextualFiltersForWaDoNotUse<86, Clauses7, Filters>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8620,7 +8640,7 @@ pub mod fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Content = super::shared_shapes::shape_15::Content<86>;
+    pub type Content = super::__mex_shared_shapes::shape_15::Content<86>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8630,7 +8650,7 @@ pub mod fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Title = super::shared_shapes::shape_115::Title<86>;
+    pub type Title = super::__mex_shared_shapes::shape_115::Title<86>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8649,7 +8669,8 @@ pub mod fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type WaDarkModeMediaDetails = super::shared_shapes::shape_145::WaDarkModeMediaDetails<86>;
+    pub type WaDarkModeMediaDetails =
+        super::__mex_shared_shapes::shape_145::WaDarkModeMediaDetails<86>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8659,7 +8680,8 @@ pub mod fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type WaLightModeMediaDetails = super::shared_shapes::shape_146::WaLightModeMediaDetails<86>;
+    pub type WaLightModeMediaDetails =
+        super::__mex_shared_shapes::shape_146::WaLightModeMediaDetails<86>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8691,7 +8713,7 @@ pub mod fetch_quick_promotions {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type WaQpContentAttributesDoNotUse =
-        super::shared_shapes::shape_147::WaQpContentAttributesDoNotUse<86>;
+        super::__mex_shared_shapes::shape_147::WaQpContentAttributesDoNotUse<86>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8730,7 +8752,7 @@ pub mod fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type TimeRange = super::shared_shapes::shape_114::TimeRange<86>;
+    pub type TimeRange = super::__mex_shared_shapes::shape_114::TimeRange<86>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8742,7 +8764,7 @@ pub mod fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Edges = super::shared_shapes::shape_27::Edges<86, Node, TimeRange>;
+    pub type Edges = super::__mex_shared_shapes::shape_27::Edges<86, Node, TimeRange>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8762,7 +8784,8 @@ pub mod fetch_quick_promotions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type EligiblePromotions = super::shared_shapes::shape_32::EligiblePromotions<86, Edges>;
+    pub type EligiblePromotions =
+        super::__mex_shared_shapes::shape_32::EligiblePromotions<86, Edges>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8798,7 +8821,7 @@ pub mod fetch_reachout_timelock {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<87>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<87>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8842,7 +8865,7 @@ pub mod fetch_recommended_newsletters {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_122::Variables<88, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_122::Variables<88, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8854,7 +8877,7 @@ pub mod fetch_recommended_newsletters {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PageInfo = super::shared_shapes::shape_69::PageInfo<88>;
+    pub type PageInfo = super::__mex_shared_shapes::shape_69::PageInfo<88>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8874,7 +8897,7 @@ pub mod fetch_recommended_newsletters {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type State = super::shared_shapes::shape_105::State<88>;
+    pub type State = super::__mex_shared_shapes::shape_105::State<88>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8884,7 +8907,7 @@ pub mod fetch_recommended_newsletters {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type StatusMetadata = super::shared_shapes::shape_108::StatusMetadata<88>;
+    pub type StatusMetadata = super::__mex_shared_shapes::shape_108::StatusMetadata<88>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8896,7 +8919,7 @@ pub mod fetch_recommended_newsletters {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Description = super::shared_shapes::shape_26::Description<88>;
+    pub type Description = super::__mex_shared_shapes::shape_26::Description<88>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8910,7 +8933,7 @@ pub mod fetch_recommended_newsletters {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Name = super::shared_shapes::shape_60::Name<88>;
+    pub type Name = super::__mex_shared_shapes::shape_60::Name<88>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8924,7 +8947,7 @@ pub mod fetch_recommended_newsletters {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Preview = super::shared_shapes::shape_80::Preview<88>;
+    pub type Preview = super::__mex_shared_shapes::shape_80::Preview<88>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -8960,7 +8983,7 @@ pub mod fetch_recommended_newsletters {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type Result =
-        super::shared_shapes::shape_100::Result<88, State, StatusMetadata, ThreadMetadata>;
+        super::__mex_shared_shapes::shape_100::Result<88, State, StatusMetadata, ThreadMetadata>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9013,7 +9036,7 @@ pub mod fetch_similar_newsletters {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_122::Variables<89, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_122::Variables<89, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9025,7 +9048,7 @@ pub mod fetch_similar_newsletters {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type State = super::shared_shapes::shape_105::State<89>;
+    pub type State = super::__mex_shared_shapes::shape_105::State<89>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9042,7 +9065,7 @@ pub mod fetch_similar_newsletters {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Name = super::shared_shapes::shape_60::Name<89>;
+    pub type Name = super::__mex_shared_shapes::shape_60::Name<89>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9056,7 +9079,7 @@ pub mod fetch_similar_newsletters {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Picture = super::shared_shapes::shape_77::Picture<89>;
+    pub type Picture = super::__mex_shared_shapes::shape_77::Picture<89>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9082,7 +9105,7 @@ pub mod fetch_similar_newsletters {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type Result =
-        super::shared_shapes::shape_100::Result<89, State, StatusMetadata, ThreadMetadata>;
+        super::__mex_shared_shapes::shape_100::Result<89, State, StatusMetadata, ThreadMetadata>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9122,7 +9145,7 @@ pub mod fetch_subgroup_suggestions {
     pub const VARIABLE_KEYS: &[&str] = &["group_id", "query_context", "sub_group_hint_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_124::Variables<90>;
+    pub type Variables = super::__mex_shared_shapes::shape_124::Variables<90>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9180,7 +9203,7 @@ pub mod fetch_subgroup_suggestions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Edges = super::shared_shapes::shape_30::Edges<90, Node>;
+    pub type Edges = super::__mex_shared_shapes::shape_30::Edges<90, Node>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9209,7 +9232,7 @@ pub mod fetch_subgroup_suggestions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_94::Response<90, Xwa2GroupQueryById>;
+    pub type Response = super::__mex_shared_shapes::shape_94::Response<90, Xwa2GroupQueryById>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9298,7 +9321,7 @@ pub mod fetch_subscriptions {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_121::Variables<92, Data>;
+    pub type Variables = super::__mex_shared_shapes::shape_121::Variables<92, Data>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9368,7 +9391,7 @@ pub mod fetch_text_status_list {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<93>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<93>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9417,7 +9440,7 @@ pub mod fetch_wass_bot_list_profiles_gql {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<94>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<94>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9580,7 +9603,7 @@ pub mod get_account_nonce {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<97, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<97, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9637,7 +9660,7 @@ pub mod get_dsb_info {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<98, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<98, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9741,7 +9764,7 @@ pub mod get_numbers_for_brand_ids {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<100, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<100, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9808,7 +9831,7 @@ pub mod get_privacy_lists {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Input = super::shared_shapes::shape_46::Input<101, QueryInput>;
+    pub type Input = super::__mex_shared_shapes::shape_46::Input<101, QueryInput>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9818,7 +9841,7 @@ pub mod get_privacy_lists {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<101, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<101, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9828,7 +9851,7 @@ pub mod get_privacy_lists {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type UsernameInfo = super::shared_shapes::shape_118::UsernameInfo<101>;
+    pub type UsernameInfo = super::__mex_shared_shapes::shape_118::UsernameInfo<101>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9873,7 +9896,7 @@ pub mod get_privacy_lists {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_93::Response<101, Xwa2FetchWaUsers>;
+    pub type Response = super::__mex_shared_shapes::shape_93::Response<101, Xwa2FetchWaUsers>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9902,7 +9925,7 @@ pub mod get_privacy_settings {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Input = super::shared_shapes::shape_46::Input<102, QueryInput>;
+    pub type Input = super::__mex_shared_shapes::shape_46::Input<102, QueryInput>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9912,7 +9935,7 @@ pub mod get_privacy_settings {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<102, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<102, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9950,7 +9973,7 @@ pub mod get_privacy_settings {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_93::Response<102, Xwa2FetchWaUsers>;
+    pub type Response = super::__mex_shared_shapes::shape_93::Response<102, Xwa2FetchWaUsers>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -9970,7 +9993,7 @@ pub mod get_username {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<103>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<103>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10012,7 +10035,7 @@ pub mod get_waa_eligibility {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Input = super::shared_shapes::shape_43::Input<104>;
+    pub type Input = super::__mex_shared_shapes::shape_43::Input<104>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10024,7 +10047,7 @@ pub mod get_waa_eligibility {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<104, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<104, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10065,7 +10088,7 @@ pub mod get_woas_age_signal {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Input = super::shared_shapes::shape_46::Input<105, QueryInput>;
+    pub type Input = super::__mex_shared_shapes::shape_46::Input<105, QueryInput>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10075,7 +10098,7 @@ pub mod get_woas_age_signal {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<105, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<105, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10115,7 +10138,7 @@ pub mod get_woas_age_signal {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_93::Response<105, Xwa2FetchWaUsers>;
+    pub type Response = super::__mex_shared_shapes::shape_93::Response<105, Xwa2FetchWaUsers>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10149,7 +10172,7 @@ pub mod graph_ql_product_catalog_get_public_key {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_139::Variables<106, Request>;
+    pub type Variables = super::__mex_shared_shapes::shape_139::Variables<106, Request>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10210,7 +10233,7 @@ pub mod graph_ql_verify_postcode {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_139::Variables<107, Request>;
+    pub type Variables = super::__mex_shared_shapes::shape_139::Variables<107, Request>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10273,7 +10296,7 @@ pub mod group_store_and_send_invite_sms {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<108, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<108, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10329,7 +10352,7 @@ pub mod group_store_invite_sms {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<109, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<109, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10383,7 +10406,7 @@ pub mod group_suspension_appeal {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<110, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<110, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10439,7 +10462,7 @@ pub mod integrity_challenge_response {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<111, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<111, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10475,7 +10498,7 @@ pub mod join_newsletter {
     pub const VARIABLE_KEYS: &[&str] = &["newsletter_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_131::Variables<112>;
+    pub type Variables = super::__mex_shared_shapes::shape_131::Variables<112>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10485,7 +10508,7 @@ pub mod join_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type State = super::shared_shapes::shape_105::State<112>;
+    pub type State = super::__mex_shared_shapes::shape_105::State<112>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10521,7 +10544,7 @@ pub mod leave_newsletter {
     pub const VARIABLE_KEYS: &[&str] = &["newsletter_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_131::Variables<113>;
+    pub type Variables = super::__mex_shared_shapes::shape_131::Variables<113>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10531,7 +10554,7 @@ pub mod leave_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type State = super::shared_shapes::shape_105::State<113>;
+    pub type State = super::__mex_shared_shapes::shape_105::State<113>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10567,7 +10590,7 @@ pub mod lid_change_notification {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<114>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<114>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10616,7 +10639,7 @@ pub mod log_newsletter_exposures {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<115, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<115, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10660,7 +10683,7 @@ pub mod log_server_sent_invite_intent {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<116, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<116, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10779,7 +10802,7 @@ pub mod newsletter_add_paid_partnership_label {
     pub const VARIABLE_KEYS: &[&str] = &["message_type", "newsletter_id", "server_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_130::Variables<118>;
+    pub type Variables = super::__mex_shared_shapes::shape_130::Variables<118>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10817,7 +10840,7 @@ pub mod newsletter_label_ai_content {
     pub const VARIABLE_KEYS: &[&str] = &["message_type", "newsletter_id", "server_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_130::Variables<119>;
+    pub type Variables = super::__mex_shared_shapes::shape_130::Variables<119>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10855,7 +10878,7 @@ pub mod newsletter_pin_messages {
     pub const VARIABLE_KEYS: &[&str] = &["input", "newsletter_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Input = super::shared_shapes::shape_45::Input<120>;
+    pub type Input = super::__mex_shared_shapes::shape_45::Input<120>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10865,7 +10888,7 @@ pub mod newsletter_pin_messages {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_128::Variables<120, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_128::Variables<120, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10877,7 +10900,7 @@ pub mod newsletter_pin_messages {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PinnedMessages = super::shared_shapes::shape_79::PinnedMessages<120>;
+    pub type PinnedMessages = super::__mex_shared_shapes::shape_79::PinnedMessages<120>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10889,7 +10912,8 @@ pub mod newsletter_pin_messages {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ThreadMetadata = super::shared_shapes::shape_112::ThreadMetadata<120, PinnedMessages>;
+    pub type ThreadMetadata =
+        super::__mex_shared_shapes::shape_112::ThreadMetadata<120, PinnedMessages>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10964,7 +10988,7 @@ pub mod newsletter_unpin_messages {
     pub const VARIABLE_KEYS: &[&str] = &["input", "newsletter_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Input = super::shared_shapes::shape_45::Input<122>;
+    pub type Input = super::__mex_shared_shapes::shape_45::Input<122>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10974,7 +10998,7 @@ pub mod newsletter_unpin_messages {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_128::Variables<122, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_128::Variables<122, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10986,7 +11010,7 @@ pub mod newsletter_unpin_messages {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PinnedMessages = super::shared_shapes::shape_79::PinnedMessages<122>;
+    pub type PinnedMessages = super::__mex_shared_shapes::shape_79::PinnedMessages<122>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -10998,7 +11022,8 @@ pub mod newsletter_unpin_messages {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ThreadMetadata = super::shared_shapes::shape_112::ThreadMetadata<122, PinnedMessages>;
+    pub type ThreadMetadata =
+        super::__mex_shared_shapes::shape_112::ThreadMetadata<122, PinnedMessages>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11034,7 +11059,7 @@ pub mod org_admin_graph_ql_add_channel {
     pub const VARIABLE_KEYS: &[&str] = &["channelID", "orgID"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_120::Variables<123>;
+    pub type Variables = super::__mex_shared_shapes::shape_120::Variables<123>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11048,7 +11073,7 @@ pub mod org_admin_graph_ql_add_channel {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Picture = super::shared_shapes::shape_78::Picture<123>;
+    pub type Picture = super::__mex_shared_shapes::shape_78::Picture<123>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11105,7 +11130,7 @@ pub mod org_admin_graph_ql_add_group {
     pub const VARIABLE_KEYS: &[&str] = &["gid", "orgID"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_123::Variables<124>;
+    pub type Variables = super::__mex_shared_shapes::shape_123::Variables<124>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11159,7 +11184,7 @@ pub mod org_admin_graph_ql_admin_roster {
     pub const VARIABLE_KEYS: &[&str] = &["orgID"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_135::Variables<125>;
+    pub type Variables = super::__mex_shared_shapes::shape_135::Variables<125>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11221,7 +11246,7 @@ pub mod org_admin_graph_ql_admin_roster {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type XwaOrgGet = super::shared_shapes::shape_154::XwaOrgGet<125, OrgInfo>;
+    pub type XwaOrgGet = super::__mex_shared_shapes::shape_154::XwaOrgGet<125, OrgInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11235,7 +11260,7 @@ pub mod org_admin_graph_ql_admin_roster {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_99::Response<125, XwaOrgGet>;
+    pub type Response = super::__mex_shared_shapes::shape_99::Response<125, XwaOrgGet>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11268,7 +11293,7 @@ pub mod org_admin_graph_ql_apply_admin_roster_changes {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<126, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<126, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11377,7 +11402,7 @@ pub mod org_admin_graph_ql_directory_page {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type XwaOrgGet = super::shared_shapes::shape_154::XwaOrgGet<127, OrgInfo>;
+    pub type XwaOrgGet = super::__mex_shared_shapes::shape_154::XwaOrgGet<127, OrgInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11391,7 +11416,7 @@ pub mod org_admin_graph_ql_directory_page {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_99::Response<127, XwaOrgGet>;
+    pub type Response = super::__mex_shared_shapes::shape_99::Response<127, XwaOrgGet>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11444,7 +11469,7 @@ pub mod org_admin_graph_ql_event_rsvp_counts {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_98::Response<128, XwaEventGet>;
+    pub type Response = super::__mex_shared_shapes::shape_98::Response<128, XwaEventGet>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11464,7 +11489,7 @@ pub mod org_admin_graph_ql_group {
     pub const VARIABLE_KEYS: &[&str] = &["gid", "orgID"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_123::Variables<129>;
+    pub type Variables = super::__mex_shared_shapes::shape_123::Variables<129>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11477,7 +11502,7 @@ pub mod org_admin_graph_ql_group {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Participants = super::shared_shapes::shape_75::Participants<129>;
+    pub type Participants = super::__mex_shared_shapes::shape_75::Participants<129>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11489,7 +11514,7 @@ pub mod org_admin_graph_ql_group {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Picture = super::shared_shapes::shape_78::Picture<129>;
+    pub type Picture = super::__mex_shared_shapes::shape_78::Picture<129>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11529,7 +11554,7 @@ pub mod org_admin_graph_ql_group {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type XwaOrgGet = super::shared_shapes::shape_154::XwaOrgGet<129, OrgInfo>;
+    pub type XwaOrgGet = super::__mex_shared_shapes::shape_154::XwaOrgGet<129, OrgInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11543,7 +11568,7 @@ pub mod org_admin_graph_ql_group {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_99::Response<129, XwaOrgGet>;
+    pub type Response = super::__mex_shared_shapes::shape_99::Response<129, XwaOrgGet>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11619,7 +11644,7 @@ pub mod org_admin_graph_ql_leave {
     pub const VARIABLE_KEYS: &[&str] = &["orgID"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_135::Variables<131>;
+    pub type Variables = super::__mex_shared_shapes::shape_135::Variables<131>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11656,7 +11681,7 @@ pub mod org_admin_graph_ql_managed_channel_admins {
     pub const VARIABLE_KEYS: &[&str] = &["channelID", "orgID"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_120::Variables<132>;
+    pub type Variables = super::__mex_shared_shapes::shape_120::Variables<132>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11706,7 +11731,7 @@ pub mod org_admin_graph_ql_managed_channel_admins {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type XwaOrgGet = super::shared_shapes::shape_154::XwaOrgGet<132, OrgInfo>;
+    pub type XwaOrgGet = super::__mex_shared_shapes::shape_154::XwaOrgGet<132, OrgInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11720,7 +11745,7 @@ pub mod org_admin_graph_ql_managed_channel_admins {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_99::Response<132, XwaOrgGet>;
+    pub type Response = super::__mex_shared_shapes::shape_99::Response<132, XwaOrgGet>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11740,7 +11765,7 @@ pub mod org_admin_graph_ql_managed_channels {
     pub const VARIABLE_KEYS: &[&str] = &["orgID"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_135::Variables<133>;
+    pub type Variables = super::__mex_shared_shapes::shape_135::Variables<133>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11751,7 +11776,7 @@ pub mod org_admin_graph_ql_managed_channels {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Picture = super::shared_shapes::shape_78::Picture<133>;
+    pub type Picture = super::__mex_shared_shapes::shape_78::Picture<133>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11796,7 +11821,7 @@ pub mod org_admin_graph_ql_managed_channels {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type XwaOrgGet = super::shared_shapes::shape_154::XwaOrgGet<133, OrgInfo>;
+    pub type XwaOrgGet = super::__mex_shared_shapes::shape_154::XwaOrgGet<133, OrgInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11810,7 +11835,7 @@ pub mod org_admin_graph_ql_managed_channels {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_99::Response<133, XwaOrgGet>;
+    pub type Response = super::__mex_shared_shapes::shape_99::Response<133, XwaOrgGet>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11830,7 +11855,7 @@ pub mod org_admin_graph_ql_managed_events {
     pub const VARIABLE_KEYS: &[&str] = &["orgID"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_135::Variables<134>;
+    pub type Variables = super::__mex_shared_shapes::shape_135::Variables<134>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11872,7 +11897,7 @@ pub mod org_admin_graph_ql_managed_events {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type XwaOrgGet = super::shared_shapes::shape_154::XwaOrgGet<134, OrgInfo>;
+    pub type XwaOrgGet = super::__mex_shared_shapes::shape_154::XwaOrgGet<134, OrgInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11886,7 +11911,7 @@ pub mod org_admin_graph_ql_managed_events {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_99::Response<134, XwaOrgGet>;
+    pub type Response = super::__mex_shared_shapes::shape_99::Response<134, XwaOrgGet>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11906,7 +11931,7 @@ pub mod org_admin_graph_ql_managed_groups {
     pub const VARIABLE_KEYS: &[&str] = &["orgID"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_135::Variables<135>;
+    pub type Variables = super::__mex_shared_shapes::shape_135::Variables<135>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11917,7 +11942,7 @@ pub mod org_admin_graph_ql_managed_groups {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Participants = super::shared_shapes::shape_75::Participants<135>;
+    pub type Participants = super::__mex_shared_shapes::shape_75::Participants<135>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11962,7 +11987,7 @@ pub mod org_admin_graph_ql_managed_groups {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type XwaOrgGet = super::shared_shapes::shape_154::XwaOrgGet<135, OrgInfo>;
+    pub type XwaOrgGet = super::__mex_shared_shapes::shape_154::XwaOrgGet<135, OrgInfo>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -11976,7 +12001,7 @@ pub mod org_admin_graph_ql_managed_groups {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_99::Response<135, XwaOrgGet>;
+    pub type Response = super::__mex_shared_shapes::shape_99::Response<135, XwaOrgGet>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12093,14 +12118,14 @@ pub mod org_admin_graph_ql_orgs {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<137>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<137>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
     pub struct Variables {}
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type IconLarge = super::shared_shapes::shape_37::IconLarge<137>;
+    pub type IconLarge = super::__mex_shared_shapes::shape_37::IconLarge<137>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12110,7 +12135,7 @@ pub mod org_admin_graph_ql_orgs {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type IconSmall = super::shared_shapes::shape_38::IconSmall<137>;
+    pub type IconSmall = super::__mex_shared_shapes::shape_38::IconSmall<137>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12122,7 +12147,7 @@ pub mod org_admin_graph_ql_orgs {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Members = super::shared_shapes::shape_57::Members<137>;
+    pub type Members = super::__mex_shared_shapes::shape_57::Members<137>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12192,7 +12217,7 @@ pub mod org_admin_graph_ql_remove_member {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<138, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<138, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12202,7 +12227,7 @@ pub mod org_admin_graph_ql_remove_member {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Members = super::shared_shapes::shape_57::Members<138>;
+    pub type Members = super::__mex_shared_shapes::shape_57::Members<138>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12212,7 +12237,7 @@ pub mod org_admin_graph_ql_remove_member {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Org = super::shared_shapes::shape_67::Org<138, Members>;
+    pub type Org = super::__mex_shared_shapes::shape_67::Org<138, Members>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12348,7 +12373,7 @@ pub mod org_admin_graph_ql_set_member_role {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<140, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<140, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12358,7 +12383,7 @@ pub mod org_admin_graph_ql_set_member_role {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Members = super::shared_shapes::shape_57::Members<140>;
+    pub type Members = super::__mex_shared_shapes::shape_57::Members<140>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12368,7 +12393,7 @@ pub mod org_admin_graph_ql_set_member_role {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Org = super::shared_shapes::shape_67::Org<140, Members>;
+    pub type Org = super::__mex_shared_shapes::shape_67::Org<140, Members>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12485,7 +12510,7 @@ pub mod org_admin_graph_ql_update_org {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<142, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<142, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12495,7 +12520,7 @@ pub mod org_admin_graph_ql_update_org {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type IconLarge = super::shared_shapes::shape_37::IconLarge<142>;
+    pub type IconLarge = super::__mex_shared_shapes::shape_37::IconLarge<142>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12505,7 +12530,7 @@ pub mod org_admin_graph_ql_update_org {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type IconSmall = super::shared_shapes::shape_38::IconSmall<142>;
+    pub type IconSmall = super::__mex_shared_shapes::shape_38::IconSmall<142>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12517,7 +12542,7 @@ pub mod org_admin_graph_ql_update_org {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Members = super::shared_shapes::shape_57::Members<142>;
+    pub type Members = super::__mex_shared_shapes::shape_57::Members<142>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12582,7 +12607,7 @@ pub mod org_member_update_notification_handler {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<143>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<143>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12638,7 +12663,7 @@ pub mod payments_passkey_has_credential {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<144>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<144>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12703,7 +12728,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_139::Variables<145, Request>;
+    pub type Variables = super::__mex_shared_shapes::shape_139::Variables<145, Request>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12722,7 +12747,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ImporterAddress = super::shared_shapes::shape_40::ImporterAddress<145>;
+    pub type ImporterAddress = super::__mex_shared_shapes::shape_40::ImporterAddress<145>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12742,7 +12767,8 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ComplianceInfo = super::shared_shapes::shape_14::ComplianceInfo<145, ImporterAddress>;
+    pub type ComplianceInfo =
+        super::__mex_shared_shapes::shape_14::ComplianceInfo<145, ImporterAddress>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12756,7 +12782,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Images = super::shared_shapes::shape_39::Images<145>;
+    pub type Images = super::__mex_shared_shapes::shape_39::Images<145>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12770,7 +12796,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Videos = super::shared_shapes::shape_142::Videos<145>;
+    pub type Videos = super::__mex_shared_shapes::shape_142::Videos<145>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12784,7 +12810,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Media = super::shared_shapes::shape_56::Media<145, Images, Videos>;
+    pub type Media = super::__mex_shared_shapes::shape_56::Media<145, Images, Videos>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12796,7 +12822,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type SalePrice = super::shared_shapes::shape_102::SalePrice<145>;
+    pub type SalePrice = super::__mex_shared_shapes::shape_102::SalePrice<145>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12810,7 +12836,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type StatusInfo = super::shared_shapes::shape_106::StatusInfo<145>;
+    pub type StatusInfo = super::__mex_shared_shapes::shape_106::StatusInfo<145>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12822,7 +12848,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Options = super::shared_shapes::shape_65::Options<145>;
+    pub type Options = super::__mex_shared_shapes::shape_65::Options<145>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12834,7 +12860,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Listing = super::shared_shapes::shape_52::Listing<145, Options>;
+    pub type Listing = super::__mex_shared_shapes::shape_52::Listing<145, Options>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12848,7 +12874,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Availability = super::shared_shapes::shape_3::Availability<145, Listing>;
+    pub type Availability = super::__mex_shared_shapes::shape_3::Availability<145, Listing>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12858,7 +12884,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ListingDetails = super::shared_shapes::shape_53::ListingDetails<145>;
+    pub type ListingDetails = super::__mex_shared_shapes::shape_53::ListingDetails<145>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12872,7 +12898,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type OriginalDimensions = super::shared_shapes::shape_68::OriginalDimensions<145>;
+    pub type OriginalDimensions = super::__mex_shared_shapes::shape_68::OriginalDimensions<145>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12885,7 +12911,7 @@ pub mod query_catalog {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type ThumbnailMedia =
-        super::shared_shapes::shape_113::ThumbnailMedia<145, OriginalDimensions>;
+        super::__mex_shared_shapes::shape_113::ThumbnailMedia<145, OriginalDimensions>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12901,7 +12927,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Options2 = super::shared_shapes::shape_66::Options2<145, ThumbnailMedia>;
+    pub type Options2 = super::__mex_shared_shapes::shape_66::Options2<145, ThumbnailMedia>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12913,7 +12939,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Types = super::shared_shapes::shape_117::Types<145, Options2>;
+    pub type Types = super::__mex_shared_shapes::shape_117::Types<145, Options2>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12925,7 +12951,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type VariantProperties = super::shared_shapes::shape_141::VariantProperties<145>;
+    pub type VariantProperties = super::__mex_shared_shapes::shape_141::VariantProperties<145>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -12937,7 +12963,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type VariantInfo = super::shared_shapes::shape_140::VariantInfo<
+    pub type VariantInfo = super::__mex_shared_shapes::shape_140::VariantInfo<
         145,
         Availability,
         ListingDetails,
@@ -12959,7 +12985,7 @@ pub mod query_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Products = super::shared_shapes::shape_83::Products<
+    pub type Products = super::__mex_shared_shapes::shape_83::Products<
         145,
         ComplianceInfo,
         Media,
@@ -13068,7 +13094,7 @@ pub mod query_catalog_has_categories {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_139::Variables<146, Request>;
+    pub type Variables = super::__mex_shared_shapes::shape_139::Variables<146, Request>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13140,7 +13166,7 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_139::Variables<147, Request>;
+    pub type Variables = super::__mex_shared_shapes::shape_139::Variables<147, Request>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13150,7 +13176,7 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ImporterAddress = super::shared_shapes::shape_40::ImporterAddress<147>;
+    pub type ImporterAddress = super::__mex_shared_shapes::shape_40::ImporterAddress<147>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13170,7 +13196,8 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ComplianceInfo = super::shared_shapes::shape_14::ComplianceInfo<147, ImporterAddress>;
+    pub type ComplianceInfo =
+        super::__mex_shared_shapes::shape_14::ComplianceInfo<147, ImporterAddress>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13184,7 +13211,7 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Images = super::shared_shapes::shape_39::Images<147>;
+    pub type Images = super::__mex_shared_shapes::shape_39::Images<147>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13198,7 +13225,7 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Videos = super::shared_shapes::shape_142::Videos<147>;
+    pub type Videos = super::__mex_shared_shapes::shape_142::Videos<147>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13212,7 +13239,7 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Media = super::shared_shapes::shape_56::Media<147, Images, Videos>;
+    pub type Media = super::__mex_shared_shapes::shape_56::Media<147, Images, Videos>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13224,7 +13251,7 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type SalePrice = super::shared_shapes::shape_102::SalePrice<147>;
+    pub type SalePrice = super::__mex_shared_shapes::shape_102::SalePrice<147>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13238,7 +13265,7 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type StatusInfo = super::shared_shapes::shape_106::StatusInfo<147>;
+    pub type StatusInfo = super::__mex_shared_shapes::shape_106::StatusInfo<147>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13250,7 +13277,7 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Options = super::shared_shapes::shape_65::Options<147>;
+    pub type Options = super::__mex_shared_shapes::shape_65::Options<147>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13262,7 +13289,7 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Listing = super::shared_shapes::shape_52::Listing<147, Options>;
+    pub type Listing = super::__mex_shared_shapes::shape_52::Listing<147, Options>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13276,7 +13303,7 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Availability = super::shared_shapes::shape_3::Availability<147, Listing>;
+    pub type Availability = super::__mex_shared_shapes::shape_3::Availability<147, Listing>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13286,7 +13313,7 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ListingDetails = super::shared_shapes::shape_53::ListingDetails<147>;
+    pub type ListingDetails = super::__mex_shared_shapes::shape_53::ListingDetails<147>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13300,7 +13327,7 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type OriginalDimensions = super::shared_shapes::shape_68::OriginalDimensions<147>;
+    pub type OriginalDimensions = super::__mex_shared_shapes::shape_68::OriginalDimensions<147>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13313,7 +13340,7 @@ pub mod query_catalog_product {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type ThumbnailMedia =
-        super::shared_shapes::shape_113::ThumbnailMedia<147, OriginalDimensions>;
+        super::__mex_shared_shapes::shape_113::ThumbnailMedia<147, OriginalDimensions>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13329,7 +13356,7 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Options2 = super::shared_shapes::shape_66::Options2<147, ThumbnailMedia>;
+    pub type Options2 = super::__mex_shared_shapes::shape_66::Options2<147, ThumbnailMedia>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13341,7 +13368,7 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Types = super::shared_shapes::shape_117::Types<147, Options2>;
+    pub type Types = super::__mex_shared_shapes::shape_117::Types<147, Options2>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13353,7 +13380,7 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type VariantProperties = super::shared_shapes::shape_141::VariantProperties<147>;
+    pub type VariantProperties = super::__mex_shared_shapes::shape_141::VariantProperties<147>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13365,7 +13392,7 @@ pub mod query_catalog_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type VariantInfo = super::shared_shapes::shape_140::VariantInfo<
+    pub type VariantInfo = super::__mex_shared_shapes::shape_140::VariantInfo<
         147,
         Availability,
         ListingDetails,
@@ -13493,7 +13520,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_139::Variables<148, Request>;
+    pub type Variables = super::__mex_shared_shapes::shape_139::Variables<148, Request>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13503,7 +13530,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ImporterAddress = super::shared_shapes::shape_40::ImporterAddress<148>;
+    pub type ImporterAddress = super::__mex_shared_shapes::shape_40::ImporterAddress<148>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13523,7 +13550,8 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ComplianceInfo = super::shared_shapes::shape_14::ComplianceInfo<148, ImporterAddress>;
+    pub type ComplianceInfo =
+        super::__mex_shared_shapes::shape_14::ComplianceInfo<148, ImporterAddress>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13537,7 +13565,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Images = super::shared_shapes::shape_39::Images<148>;
+    pub type Images = super::__mex_shared_shapes::shape_39::Images<148>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13551,7 +13579,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Videos = super::shared_shapes::shape_142::Videos<148>;
+    pub type Videos = super::__mex_shared_shapes::shape_142::Videos<148>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13565,7 +13593,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Media = super::shared_shapes::shape_56::Media<148, Images, Videos>;
+    pub type Media = super::__mex_shared_shapes::shape_56::Media<148, Images, Videos>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13577,7 +13605,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type SalePrice = super::shared_shapes::shape_102::SalePrice<148>;
+    pub type SalePrice = super::__mex_shared_shapes::shape_102::SalePrice<148>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13591,7 +13619,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type StatusInfo = super::shared_shapes::shape_106::StatusInfo<148>;
+    pub type StatusInfo = super::__mex_shared_shapes::shape_106::StatusInfo<148>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13603,7 +13631,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Options = super::shared_shapes::shape_65::Options<148>;
+    pub type Options = super::__mex_shared_shapes::shape_65::Options<148>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13615,7 +13643,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Listing = super::shared_shapes::shape_52::Listing<148, Options>;
+    pub type Listing = super::__mex_shared_shapes::shape_52::Listing<148, Options>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13629,7 +13657,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Availability = super::shared_shapes::shape_3::Availability<148, Listing>;
+    pub type Availability = super::__mex_shared_shapes::shape_3::Availability<148, Listing>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13639,7 +13667,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ListingDetails = super::shared_shapes::shape_53::ListingDetails<148>;
+    pub type ListingDetails = super::__mex_shared_shapes::shape_53::ListingDetails<148>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13653,7 +13681,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type OriginalDimensions = super::shared_shapes::shape_68::OriginalDimensions<148>;
+    pub type OriginalDimensions = super::__mex_shared_shapes::shape_68::OriginalDimensions<148>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13666,7 +13694,7 @@ pub mod query_product_collections {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type ThumbnailMedia =
-        super::shared_shapes::shape_113::ThumbnailMedia<148, OriginalDimensions>;
+        super::__mex_shared_shapes::shape_113::ThumbnailMedia<148, OriginalDimensions>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13682,7 +13710,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Options2 = super::shared_shapes::shape_66::Options2<148, ThumbnailMedia>;
+    pub type Options2 = super::__mex_shared_shapes::shape_66::Options2<148, ThumbnailMedia>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13694,7 +13722,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Types = super::shared_shapes::shape_117::Types<148, Options2>;
+    pub type Types = super::__mex_shared_shapes::shape_117::Types<148, Options2>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13706,7 +13734,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type VariantProperties = super::shared_shapes::shape_141::VariantProperties<148>;
+    pub type VariantProperties = super::__mex_shared_shapes::shape_141::VariantProperties<148>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13718,7 +13746,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type VariantInfo = super::shared_shapes::shape_140::VariantInfo<
+    pub type VariantInfo = super::__mex_shared_shapes::shape_140::VariantInfo<
         148,
         Availability,
         ListingDetails,
@@ -13740,7 +13768,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Products = super::shared_shapes::shape_83::Products<
+    pub type Products = super::__mex_shared_shapes::shape_83::Products<
         148,
         ComplianceInfo,
         Media,
@@ -13793,7 +13821,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type StatusInfo2 = super::shared_shapes::shape_107::StatusInfo2<148>;
+    pub type StatusInfo2 = super::__mex_shared_shapes::shape_107::StatusInfo2<148>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13822,7 +13850,7 @@ pub mod query_product_collections {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Paging = super::shared_shapes::shape_70::Paging<148>;
+    pub type Paging = super::__mex_shared_shapes::shape_70::Paging<148>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13890,7 +13918,7 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_139::Variables<149, Request>;
+    pub type Variables = super::__mex_shared_shapes::shape_139::Variables<149, Request>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13900,7 +13928,7 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ImporterAddress = super::shared_shapes::shape_40::ImporterAddress<149>;
+    pub type ImporterAddress = super::__mex_shared_shapes::shape_40::ImporterAddress<149>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13920,7 +13948,8 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ComplianceInfo = super::shared_shapes::shape_14::ComplianceInfo<149, ImporterAddress>;
+    pub type ComplianceInfo =
+        super::__mex_shared_shapes::shape_14::ComplianceInfo<149, ImporterAddress>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13934,7 +13963,7 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Images = super::shared_shapes::shape_39::Images<149>;
+    pub type Images = super::__mex_shared_shapes::shape_39::Images<149>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13948,7 +13977,7 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Videos = super::shared_shapes::shape_142::Videos<149>;
+    pub type Videos = super::__mex_shared_shapes::shape_142::Videos<149>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13962,7 +13991,7 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Media = super::shared_shapes::shape_56::Media<149, Images, Videos>;
+    pub type Media = super::__mex_shared_shapes::shape_56::Media<149, Images, Videos>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13974,7 +14003,7 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type SalePrice = super::shared_shapes::shape_102::SalePrice<149>;
+    pub type SalePrice = super::__mex_shared_shapes::shape_102::SalePrice<149>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -13988,7 +14017,7 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type StatusInfo = super::shared_shapes::shape_106::StatusInfo<149>;
+    pub type StatusInfo = super::__mex_shared_shapes::shape_106::StatusInfo<149>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14000,7 +14029,7 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Options = super::shared_shapes::shape_65::Options<149>;
+    pub type Options = super::__mex_shared_shapes::shape_65::Options<149>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14012,7 +14041,7 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Listing = super::shared_shapes::shape_52::Listing<149, Options>;
+    pub type Listing = super::__mex_shared_shapes::shape_52::Listing<149, Options>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14026,7 +14055,7 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Availability = super::shared_shapes::shape_3::Availability<149, Listing>;
+    pub type Availability = super::__mex_shared_shapes::shape_3::Availability<149, Listing>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14036,7 +14065,7 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ListingDetails = super::shared_shapes::shape_53::ListingDetails<149>;
+    pub type ListingDetails = super::__mex_shared_shapes::shape_53::ListingDetails<149>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14050,7 +14079,7 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type OriginalDimensions = super::shared_shapes::shape_68::OriginalDimensions<149>;
+    pub type OriginalDimensions = super::__mex_shared_shapes::shape_68::OriginalDimensions<149>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14063,7 +14092,7 @@ pub mod query_product_list_catalog {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type ThumbnailMedia =
-        super::shared_shapes::shape_113::ThumbnailMedia<149, OriginalDimensions>;
+        super::__mex_shared_shapes::shape_113::ThumbnailMedia<149, OriginalDimensions>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14079,7 +14108,7 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Options2 = super::shared_shapes::shape_66::Options2<149, ThumbnailMedia>;
+    pub type Options2 = super::__mex_shared_shapes::shape_66::Options2<149, ThumbnailMedia>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14091,7 +14120,7 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Types = super::shared_shapes::shape_117::Types<149, Options2>;
+    pub type Types = super::__mex_shared_shapes::shape_117::Types<149, Options2>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14103,7 +14132,7 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type VariantProperties = super::shared_shapes::shape_141::VariantProperties<149>;
+    pub type VariantProperties = super::__mex_shared_shapes::shape_141::VariantProperties<149>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14115,7 +14144,7 @@ pub mod query_product_list_catalog {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type VariantInfo = super::shared_shapes::shape_140::VariantInfo<
+    pub type VariantInfo = super::__mex_shared_shapes::shape_140::VariantInfo<
         149,
         Availability,
         ListingDetails,
@@ -14246,7 +14275,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_139::Variables<150, Request>;
+    pub type Variables = super::__mex_shared_shapes::shape_139::Variables<150, Request>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14256,7 +14285,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ImporterAddress = super::shared_shapes::shape_40::ImporterAddress<150>;
+    pub type ImporterAddress = super::__mex_shared_shapes::shape_40::ImporterAddress<150>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14276,7 +14305,8 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ComplianceInfo = super::shared_shapes::shape_14::ComplianceInfo<150, ImporterAddress>;
+    pub type ComplianceInfo =
+        super::__mex_shared_shapes::shape_14::ComplianceInfo<150, ImporterAddress>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14290,7 +14320,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Images = super::shared_shapes::shape_39::Images<150>;
+    pub type Images = super::__mex_shared_shapes::shape_39::Images<150>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14304,7 +14334,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Videos = super::shared_shapes::shape_142::Videos<150>;
+    pub type Videos = super::__mex_shared_shapes::shape_142::Videos<150>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14318,7 +14348,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Media = super::shared_shapes::shape_56::Media<150, Images, Videos>;
+    pub type Media = super::__mex_shared_shapes::shape_56::Media<150, Images, Videos>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14330,7 +14360,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type SalePrice = super::shared_shapes::shape_102::SalePrice<150>;
+    pub type SalePrice = super::__mex_shared_shapes::shape_102::SalePrice<150>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14344,7 +14374,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type StatusInfo = super::shared_shapes::shape_106::StatusInfo<150>;
+    pub type StatusInfo = super::__mex_shared_shapes::shape_106::StatusInfo<150>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14356,7 +14386,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Options = super::shared_shapes::shape_65::Options<150>;
+    pub type Options = super::__mex_shared_shapes::shape_65::Options<150>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14368,7 +14398,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Listing = super::shared_shapes::shape_52::Listing<150, Options>;
+    pub type Listing = super::__mex_shared_shapes::shape_52::Listing<150, Options>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14382,7 +14412,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Availability = super::shared_shapes::shape_3::Availability<150, Listing>;
+    pub type Availability = super::__mex_shared_shapes::shape_3::Availability<150, Listing>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14392,7 +14422,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ListingDetails = super::shared_shapes::shape_53::ListingDetails<150>;
+    pub type ListingDetails = super::__mex_shared_shapes::shape_53::ListingDetails<150>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14406,7 +14436,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type OriginalDimensions = super::shared_shapes::shape_68::OriginalDimensions<150>;
+    pub type OriginalDimensions = super::__mex_shared_shapes::shape_68::OriginalDimensions<150>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14419,7 +14449,7 @@ pub mod query_product_single_collection {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type ThumbnailMedia =
-        super::shared_shapes::shape_113::ThumbnailMedia<150, OriginalDimensions>;
+        super::__mex_shared_shapes::shape_113::ThumbnailMedia<150, OriginalDimensions>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14435,7 +14465,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Options2 = super::shared_shapes::shape_66::Options2<150, ThumbnailMedia>;
+    pub type Options2 = super::__mex_shared_shapes::shape_66::Options2<150, ThumbnailMedia>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14447,7 +14477,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Types = super::shared_shapes::shape_117::Types<150, Options2>;
+    pub type Types = super::__mex_shared_shapes::shape_117::Types<150, Options2>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14459,7 +14489,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type VariantProperties = super::shared_shapes::shape_141::VariantProperties<150>;
+    pub type VariantProperties = super::__mex_shared_shapes::shape_141::VariantProperties<150>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14471,7 +14501,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type VariantInfo = super::shared_shapes::shape_140::VariantInfo<
+    pub type VariantInfo = super::__mex_shared_shapes::shape_140::VariantInfo<
         150,
         Availability,
         ListingDetails,
@@ -14493,7 +14523,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Products = super::shared_shapes::shape_83::Products<
+    pub type Products = super::__mex_shared_shapes::shape_83::Products<
         150,
         ComplianceInfo,
         Media,
@@ -14546,7 +14576,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type StatusInfo2 = super::shared_shapes::shape_107::StatusInfo2<150>;
+    pub type StatusInfo2 = super::__mex_shared_shapes::shape_107::StatusInfo2<150>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14575,7 +14605,7 @@ pub mod query_product_single_collection {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Paging = super::shared_shapes::shape_70::Paging<150>;
+    pub type Paging = super::__mex_shared_shapes::shape_70::Paging<150>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14622,7 +14652,7 @@ pub mod query_subgroup_participant_count {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<151, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<151, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14641,7 +14671,7 @@ pub mod query_subgroup_participant_count {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Edges = super::shared_shapes::shape_30::Edges<151, Node>;
+    pub type Edges = super::__mex_shared_shapes::shape_30::Edges<151, Node>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14651,7 +14681,7 @@ pub mod query_subgroup_participant_count {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type SubGroups = super::shared_shapes::shape_109::SubGroups<151, Edges>;
+    pub type SubGroups = super::__mex_shared_shapes::shape_109::SubGroups<151, Edges>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14673,7 +14703,7 @@ pub mod query_subgroup_participant_count {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_94::Response<151, Xwa2GroupQueryById>;
+    pub type Response = super::__mex_shared_shapes::shape_94::Response<151, Xwa2GroupQueryById>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14693,7 +14723,7 @@ pub mod quick_promotion_action {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<152>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<152>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14736,7 +14766,7 @@ pub mod report_product {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<153, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<153, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14786,7 +14816,7 @@ pub mod request_client_logs_for_bug {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<154, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<154, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14813,7 +14843,7 @@ pub mod resolve_account_type_and_ad_page {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<155>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<155>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14871,7 +14901,7 @@ pub mod revoke_newsletter_admin_invite {
     pub const VARIABLE_KEYS: &[&str] = &["newsletter_id", "user_id"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_133::Variables<157>;
+    pub type Variables = super::__mex_shared_shapes::shape_133::Variables<157>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14978,7 +15008,7 @@ pub mod sharable_event_add_invitations {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Input = super::shared_shapes::shape_42::Input<160>;
+    pub type Input = super::__mex_shared_shapes::shape_42::Input<160>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -14990,7 +15020,7 @@ pub mod sharable_event_add_invitations {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<160, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<160, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15015,7 +15045,7 @@ pub mod sharable_event_add_invitations {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CountByRsvpStatus = super::shared_shapes::shape_19::CountByRsvpStatus<160>;
+    pub type CountByRsvpStatus = super::__mex_shared_shapes::shape_19::CountByRsvpStatus<160>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15031,7 +15061,7 @@ pub mod sharable_event_add_invitations {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type InvitationList = super::shared_shapes::shape_47::InvitationList<160>;
+    pub type InvitationList = super::__mex_shared_shapes::shape_47::InvitationList<160>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15057,7 +15087,7 @@ pub mod sharable_event_add_invitations {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PrivacyAwareInvitation = super::shared_shapes::shape_82::PrivacyAwareInvitation<
+    pub type PrivacyAwareInvitation = super::__mex_shared_shapes::shape_82::PrivacyAwareInvitation<
         160,
         CountByRsvpStatus,
         InvitationList,
@@ -15103,7 +15133,7 @@ pub mod sharable_event_create {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<161>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<161>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15113,7 +15143,7 @@ pub mod sharable_event_create {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CallLink = super::shared_shapes::shape_4::CallLink<161>;
+    pub type CallLink = super::__mex_shared_shapes::shape_4::CallLink<161>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15127,7 +15157,7 @@ pub mod sharable_event_create {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CoverImage = super::shared_shapes::shape_20::CoverImage<161>;
+    pub type CoverImage = super::__mex_shared_shapes::shape_20::CoverImage<161>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15139,7 +15169,7 @@ pub mod sharable_event_create {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Coordinates = super::shared_shapes::shape_18::Coordinates<161>;
+    pub type Coordinates = super::__mex_shared_shapes::shape_18::Coordinates<161>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15151,7 +15181,7 @@ pub mod sharable_event_create {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Location = super::shared_shapes::shape_54::Location<161, Coordinates>;
+    pub type Location = super::__mex_shared_shapes::shape_54::Location<161, Coordinates>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15167,8 +15197,12 @@ pub mod sharable_event_create {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PrivacyAwareEvent =
-        super::shared_shapes::shape_81::PrivacyAwareEvent<161, CallLink, CoverImage, Location>;
+    pub type PrivacyAwareEvent = super::__mex_shared_shapes::shape_81::PrivacyAwareEvent<
+        161,
+        CallLink,
+        CoverImage,
+        Location,
+    >;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15206,7 +15240,7 @@ pub mod sharable_event_create {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CountByRsvpStatus = super::shared_shapes::shape_19::CountByRsvpStatus<161>;
+    pub type CountByRsvpStatus = super::__mex_shared_shapes::shape_19::CountByRsvpStatus<161>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15222,7 +15256,7 @@ pub mod sharable_event_create {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type InvitationList = super::shared_shapes::shape_47::InvitationList<161>;
+    pub type InvitationList = super::__mex_shared_shapes::shape_47::InvitationList<161>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15248,7 +15282,7 @@ pub mod sharable_event_create {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PrivacyAwareInvitation = super::shared_shapes::shape_82::PrivacyAwareInvitation<
+    pub type PrivacyAwareInvitation = super::__mex_shared_shapes::shape_82::PrivacyAwareInvitation<
         161,
         CountByRsvpStatus,
         InvitationList,
@@ -15301,7 +15335,7 @@ pub mod sharable_event_delete {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<162, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<162, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15346,7 +15380,7 @@ pub mod sharable_event_get {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<163, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<163, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15356,7 +15390,7 @@ pub mod sharable_event_get {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CallLink = super::shared_shapes::shape_4::CallLink<163>;
+    pub type CallLink = super::__mex_shared_shapes::shape_4::CallLink<163>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15370,7 +15404,7 @@ pub mod sharable_event_get {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CoverImage = super::shared_shapes::shape_20::CoverImage<163>;
+    pub type CoverImage = super::__mex_shared_shapes::shape_20::CoverImage<163>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15382,7 +15416,7 @@ pub mod sharable_event_get {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Coordinates = super::shared_shapes::shape_18::Coordinates<163>;
+    pub type Coordinates = super::__mex_shared_shapes::shape_18::Coordinates<163>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15394,7 +15428,7 @@ pub mod sharable_event_get {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Location = super::shared_shapes::shape_54::Location<163, Coordinates>;
+    pub type Location = super::__mex_shared_shapes::shape_54::Location<163, Coordinates>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15410,8 +15444,12 @@ pub mod sharable_event_get {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PrivacyAwareEvent =
-        super::shared_shapes::shape_81::PrivacyAwareEvent<163, CallLink, CoverImage, Location>;
+    pub type PrivacyAwareEvent = super::__mex_shared_shapes::shape_81::PrivacyAwareEvent<
+        163,
+        CallLink,
+        CoverImage,
+        Location,
+    >;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15449,7 +15487,7 @@ pub mod sharable_event_get {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CountByRsvpStatus = super::shared_shapes::shape_19::CountByRsvpStatus<163>;
+    pub type CountByRsvpStatus = super::__mex_shared_shapes::shape_19::CountByRsvpStatus<163>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15465,7 +15503,7 @@ pub mod sharable_event_get {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type InvitationList = super::shared_shapes::shape_47::InvitationList<163>;
+    pub type InvitationList = super::__mex_shared_shapes::shape_47::InvitationList<163>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15491,7 +15529,7 @@ pub mod sharable_event_get {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PrivacyAwareInvitation = super::shared_shapes::shape_82::PrivacyAwareInvitation<
+    pub type PrivacyAwareInvitation = super::__mex_shared_shapes::shape_82::PrivacyAwareInvitation<
         163,
         CountByRsvpStatus,
         InvitationList,
@@ -15524,7 +15562,7 @@ pub mod sharable_event_get {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_98::Response<163, XwaEventGet>;
+    pub type Response = super::__mex_shared_shapes::shape_98::Response<163, XwaEventGet>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15544,7 +15582,7 @@ pub mod sharable_event_guest_joined_wa_notifications {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<164>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<164>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15585,7 +15623,7 @@ pub mod sharable_event_join_via_link {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<165>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<165>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15595,7 +15633,7 @@ pub mod sharable_event_join_via_link {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CallLink = super::shared_shapes::shape_4::CallLink<165>;
+    pub type CallLink = super::__mex_shared_shapes::shape_4::CallLink<165>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15609,7 +15647,7 @@ pub mod sharable_event_join_via_link {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CoverImage = super::shared_shapes::shape_20::CoverImage<165>;
+    pub type CoverImage = super::__mex_shared_shapes::shape_20::CoverImage<165>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15621,7 +15659,7 @@ pub mod sharable_event_join_via_link {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Coordinates = super::shared_shapes::shape_18::Coordinates<165>;
+    pub type Coordinates = super::__mex_shared_shapes::shape_18::Coordinates<165>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15633,7 +15671,7 @@ pub mod sharable_event_join_via_link {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Location = super::shared_shapes::shape_54::Location<165, Coordinates>;
+    pub type Location = super::__mex_shared_shapes::shape_54::Location<165, Coordinates>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15649,8 +15687,12 @@ pub mod sharable_event_join_via_link {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PrivacyAwareEvent =
-        super::shared_shapes::shape_81::PrivacyAwareEvent<165, CallLink, CoverImage, Location>;
+    pub type PrivacyAwareEvent = super::__mex_shared_shapes::shape_81::PrivacyAwareEvent<
+        165,
+        CallLink,
+        CoverImage,
+        Location,
+    >;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15688,7 +15730,7 @@ pub mod sharable_event_join_via_link {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CountByRsvpStatus = super::shared_shapes::shape_19::CountByRsvpStatus<165>;
+    pub type CountByRsvpStatus = super::__mex_shared_shapes::shape_19::CountByRsvpStatus<165>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15704,7 +15746,7 @@ pub mod sharable_event_join_via_link {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type InvitationList = super::shared_shapes::shape_47::InvitationList<165>;
+    pub type InvitationList = super::__mex_shared_shapes::shape_47::InvitationList<165>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15730,7 +15772,7 @@ pub mod sharable_event_join_via_link {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PrivacyAwareInvitation = super::shared_shapes::shape_82::PrivacyAwareInvitation<
+    pub type PrivacyAwareInvitation = super::__mex_shared_shapes::shape_82::PrivacyAwareInvitation<
         165,
         CountByRsvpStatus,
         InvitationList,
@@ -15783,7 +15825,7 @@ pub mod sharable_event_link_preview {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<166, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<166, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15793,7 +15835,7 @@ pub mod sharable_event_link_preview {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CallLink = super::shared_shapes::shape_4::CallLink<166>;
+    pub type CallLink = super::__mex_shared_shapes::shape_4::CallLink<166>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15807,7 +15849,7 @@ pub mod sharable_event_link_preview {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CoverImage = super::shared_shapes::shape_20::CoverImage<166>;
+    pub type CoverImage = super::__mex_shared_shapes::shape_20::CoverImage<166>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15819,7 +15861,7 @@ pub mod sharable_event_link_preview {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Coordinates = super::shared_shapes::shape_18::Coordinates<166>;
+    pub type Coordinates = super::__mex_shared_shapes::shape_18::Coordinates<166>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15831,7 +15873,7 @@ pub mod sharable_event_link_preview {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Location = super::shared_shapes::shape_54::Location<166, Coordinates>;
+    pub type Location = super::__mex_shared_shapes::shape_54::Location<166, Coordinates>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15884,7 +15926,7 @@ pub mod sharable_event_link_preview {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CountByRsvpStatus = super::shared_shapes::shape_19::CountByRsvpStatus<166>;
+    pub type CountByRsvpStatus = super::__mex_shared_shapes::shape_19::CountByRsvpStatus<166>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15900,7 +15942,7 @@ pub mod sharable_event_link_preview {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type InvitationList = super::shared_shapes::shape_47::InvitationList<166>;
+    pub type InvitationList = super::__mex_shared_shapes::shape_47::InvitationList<166>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -15926,7 +15968,7 @@ pub mod sharable_event_link_preview {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PrivacyAwareInvitation = super::shared_shapes::shape_82::PrivacyAwareInvitation<
+    pub type PrivacyAwareInvitation = super::__mex_shared_shapes::shape_82::PrivacyAwareInvitation<
         166,
         CountByRsvpStatus,
         InvitationList,
@@ -16004,7 +16046,7 @@ pub mod sharable_event_list {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<167, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<167, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16014,7 +16056,7 @@ pub mod sharable_event_list {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CallLink = super::shared_shapes::shape_4::CallLink<167>;
+    pub type CallLink = super::__mex_shared_shapes::shape_4::CallLink<167>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16028,7 +16070,7 @@ pub mod sharable_event_list {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CoverImage = super::shared_shapes::shape_20::CoverImage<167>;
+    pub type CoverImage = super::__mex_shared_shapes::shape_20::CoverImage<167>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16040,7 +16082,7 @@ pub mod sharable_event_list {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Coordinates = super::shared_shapes::shape_18::Coordinates<167>;
+    pub type Coordinates = super::__mex_shared_shapes::shape_18::Coordinates<167>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16052,7 +16094,7 @@ pub mod sharable_event_list {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Location = super::shared_shapes::shape_54::Location<167, Coordinates>;
+    pub type Location = super::__mex_shared_shapes::shape_54::Location<167, Coordinates>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16068,8 +16110,12 @@ pub mod sharable_event_list {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PrivacyAwareEvent =
-        super::shared_shapes::shape_81::PrivacyAwareEvent<167, CallLink, CoverImage, Location>;
+    pub type PrivacyAwareEvent = super::__mex_shared_shapes::shape_81::PrivacyAwareEvent<
+        167,
+        CallLink,
+        CoverImage,
+        Location,
+    >;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16205,7 +16251,7 @@ pub mod sharable_event_place_search {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<168, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<168, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16226,7 +16272,7 @@ pub mod sharable_event_place_search {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Location = super::shared_shapes::shape_55::Location<168>;
+    pub type Location = super::__mex_shared_shapes::shape_55::Location<168>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16238,7 +16284,7 @@ pub mod sharable_event_place_search {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Items = super::shared_shapes::shape_48::Items<168, Address, Location>;
+    pub type Items = super::__mex_shared_shapes::shape_48::Items<168, Address, Location>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16255,7 +16301,7 @@ pub mod sharable_event_place_search {
 
     #[cfg(all(debug_assertions, not(doc)))]
     pub type WhatsappMapsTypeahead =
-        super::shared_shapes::shape_151::WhatsappMapsTypeahead<168, Items>;
+        super::__mex_shared_shapes::shape_151::WhatsappMapsTypeahead<168, Items>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16265,7 +16311,7 @@ pub mod sharable_event_place_search {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_92::Response<168, WhatsappMapsTypeahead>;
+    pub type Response = super::__mex_shared_shapes::shape_92::Response<168, WhatsappMapsTypeahead>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16285,14 +16331,14 @@ pub mod sharable_event_preset_covers {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Input = super::shared_shapes::shape_41::Input<169>;
+    pub type Input = super::__mex_shared_shapes::shape_41::Input<169>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
     pub struct Input {}
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<169, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<169, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16353,7 +16399,7 @@ pub mod sharable_event_reconcile {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<170, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<170, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16387,7 +16433,7 @@ pub mod sharable_event_remove_invitations {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Input = super::shared_shapes::shape_42::Input<171>;
+    pub type Input = super::__mex_shared_shapes::shape_42::Input<171>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16399,7 +16445,7 @@ pub mod sharable_event_remove_invitations {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<171, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<171, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16409,7 +16455,7 @@ pub mod sharable_event_remove_invitations {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CountByRsvpStatus = super::shared_shapes::shape_19::CountByRsvpStatus<171>;
+    pub type CountByRsvpStatus = super::__mex_shared_shapes::shape_19::CountByRsvpStatus<171>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16425,7 +16471,7 @@ pub mod sharable_event_remove_invitations {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type InvitationList = super::shared_shapes::shape_47::InvitationList<171>;
+    pub type InvitationList = super::__mex_shared_shapes::shape_47::InvitationList<171>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16451,7 +16497,7 @@ pub mod sharable_event_remove_invitations {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PrivacyAwareInvitation = super::shared_shapes::shape_82::PrivacyAwareInvitation<
+    pub type PrivacyAwareInvitation = super::__mex_shared_shapes::shape_82::PrivacyAwareInvitation<
         171,
         CountByRsvpStatus,
         InvitationList,
@@ -16495,7 +16541,7 @@ pub mod sharable_event_update {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<172>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<172>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16505,7 +16551,7 @@ pub mod sharable_event_update {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CallLink = super::shared_shapes::shape_4::CallLink<172>;
+    pub type CallLink = super::__mex_shared_shapes::shape_4::CallLink<172>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16519,7 +16565,7 @@ pub mod sharable_event_update {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CoverImage = super::shared_shapes::shape_20::CoverImage<172>;
+    pub type CoverImage = super::__mex_shared_shapes::shape_20::CoverImage<172>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16531,7 +16577,7 @@ pub mod sharable_event_update {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Coordinates = super::shared_shapes::shape_18::Coordinates<172>;
+    pub type Coordinates = super::__mex_shared_shapes::shape_18::Coordinates<172>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16543,7 +16589,7 @@ pub mod sharable_event_update {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Location = super::shared_shapes::shape_54::Location<172, Coordinates>;
+    pub type Location = super::__mex_shared_shapes::shape_54::Location<172, Coordinates>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16559,8 +16605,12 @@ pub mod sharable_event_update {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PrivacyAwareEvent =
-        super::shared_shapes::shape_81::PrivacyAwareEvent<172, CallLink, CoverImage, Location>;
+    pub type PrivacyAwareEvent = super::__mex_shared_shapes::shape_81::PrivacyAwareEvent<
+        172,
+        CallLink,
+        CoverImage,
+        Location,
+    >;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16622,7 +16672,7 @@ pub mod sharable_event_update_rsvp {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<173>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<173>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16632,7 +16682,7 @@ pub mod sharable_event_update_rsvp {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type CountByRsvpStatus = super::shared_shapes::shape_19::CountByRsvpStatus<173>;
+    pub type CountByRsvpStatus = super::__mex_shared_shapes::shape_19::CountByRsvpStatus<173>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16648,7 +16698,7 @@ pub mod sharable_event_update_rsvp {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type InvitationList = super::shared_shapes::shape_47::InvitationList<173>;
+    pub type InvitationList = super::__mex_shared_shapes::shape_47::InvitationList<173>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16674,7 +16724,7 @@ pub mod sharable_event_update_rsvp {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type PrivacyAwareInvitation = super::shared_shapes::shape_82::PrivacyAwareInvitation<
+    pub type PrivacyAwareInvitation = super::__mex_shared_shapes::shape_82::PrivacyAwareInvitation<
         173,
         CountByRsvpStatus,
         InvitationList,
@@ -16755,7 +16805,7 @@ pub mod subscription_waffle_age_check {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<175>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<175>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16786,7 +16836,7 @@ pub mod support_bug_report_create_dogfooding_task {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<176, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<176, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16827,7 +16877,7 @@ pub mod support_bug_report_submit {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<177>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<177>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16869,7 +16919,7 @@ pub mod support_chat_auth_refresh {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<178>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<178>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16903,7 +16953,7 @@ pub mod support_contact_form_submit {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<179>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<179>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16945,7 +16995,7 @@ pub mod support_message_feedback_submit {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<180>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<180>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16983,7 +17033,7 @@ pub mod transfer_community_ownership {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<181>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<181>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -16993,7 +17043,7 @@ pub mod transfer_community_ownership {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type LidMigrationState = super::shared_shapes::shape_49::LidMigrationState<181>;
+    pub type LidMigrationState = super::__mex_shared_shapes::shape_49::LidMigrationState<181>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17077,7 +17127,7 @@ pub mod update_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_132::Variables<183, Updates>;
+    pub type Variables = super::__mex_shared_shapes::shape_132::Variables<183, Updates>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17089,7 +17139,7 @@ pub mod update_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type State = super::shared_shapes::shape_105::State<183>;
+    pub type State = super::__mex_shared_shapes::shape_105::State<183>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17099,7 +17149,7 @@ pub mod update_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Description = super::shared_shapes::shape_26::Description<183>;
+    pub type Description = super::__mex_shared_shapes::shape_26::Description<183>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17113,7 +17163,7 @@ pub mod update_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Name = super::shared_shapes::shape_60::Name<183>;
+    pub type Name = super::__mex_shared_shapes::shape_60::Name<183>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17127,7 +17177,7 @@ pub mod update_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Picture = super::shared_shapes::shape_77::Picture<183>;
+    pub type Picture = super::__mex_shared_shapes::shape_77::Picture<183>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17141,7 +17191,7 @@ pub mod update_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Preview = super::shared_shapes::shape_80::Preview<183>;
+    pub type Preview = super::__mex_shared_shapes::shape_80::Preview<183>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17155,7 +17205,7 @@ pub mod update_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type ReactionCodes = super::shared_shapes::shape_89::ReactionCodes<183>;
+    pub type ReactionCodes = super::__mex_shared_shapes::shape_89::ReactionCodes<183>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17165,7 +17215,7 @@ pub mod update_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Settings = super::shared_shapes::shape_103::Settings<183, ReactionCodes>;
+    pub type Settings = super::__mex_shared_shapes::shape_103::Settings<183, ReactionCodes>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17209,7 +17259,7 @@ pub mod update_newsletter {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_97::Response<183, Xwa2NewsletterUpdate>;
+    pub type Response = super::__mex_shared_shapes::shape_97::Response<183, Xwa2NewsletterUpdate>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17238,7 +17288,7 @@ pub mod update_newsletter_admin_profile {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Picture = super::shared_shapes::shape_76::Picture<184>;
+    pub type Picture = super::__mex_shared_shapes::shape_76::Picture<184>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17250,7 +17300,7 @@ pub mod update_newsletter_admin_profile {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type AdminProfile = super::shared_shapes::shape_0::AdminProfile<184, Picture>;
+    pub type AdminProfile = super::__mex_shared_shapes::shape_0::AdminProfile<184, Picture>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17264,7 +17314,7 @@ pub mod update_newsletter_admin_profile {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type State = super::shared_shapes::shape_105::State<184>;
+    pub type State = super::__mex_shared_shapes::shape_105::State<184>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17316,7 +17366,7 @@ pub mod update_newsletter_admin_profile_setting {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_132::Variables<185, Updates>;
+    pub type Variables = super::__mex_shared_shapes::shape_132::Variables<185, Updates>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17328,7 +17378,7 @@ pub mod update_newsletter_admin_profile_setting {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type State = super::shared_shapes::shape_105::State<185>;
+    pub type State = super::__mex_shared_shapes::shape_105::State<185>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17347,7 +17397,7 @@ pub mod update_newsletter_admin_profile_setting {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_97::Response<185, Xwa2NewsletterUpdate>;
+    pub type Response = super::__mex_shared_shapes::shape_97::Response<185, Xwa2NewsletterUpdate>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17367,7 +17417,7 @@ pub mod update_newsletter_user_setting {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<186>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<186>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17377,7 +17427,7 @@ pub mod update_newsletter_user_setting {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type State = super::shared_shapes::shape_105::State<186>;
+    pub type State = super::__mex_shared_shapes::shape_105::State<186>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17413,7 +17463,7 @@ pub mod update_text_status {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<187>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<187>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17593,7 +17643,7 @@ pub mod usync {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Response = super::shared_shapes::shape_93::Response<189, Xwa2FetchWaUsers>;
+    pub type Response = super::__mex_shared_shapes::shape_93::Response<189, Xwa2FetchWaUsers>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17613,7 +17663,7 @@ pub mod waa_onboarding {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Input = super::shared_shapes::shape_43::Input<190>;
+    pub type Input = super::__mex_shared_shapes::shape_43::Input<190>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17625,7 +17675,7 @@ pub mod waa_onboarding {
     }
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_127::Variables<190, Input>;
+    pub type Variables = super::__mex_shared_shapes::shape_127::Variables<190, Input>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17661,7 +17711,7 @@ pub mod waffle_fx_service_data_query_v2 {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<191>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<191>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17747,7 +17797,7 @@ pub mod waffle_fxwamo_update_uoom {
     pub const VARIABLE_KEYS: &[&str] = &[];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_119::Variables<192>;
+    pub type Variables = super::__mex_shared_shapes::shape_119::Variables<192>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -17771,7 +17821,7 @@ pub mod waffle_xe {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<193>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<193>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -18037,7 +18087,7 @@ pub mod use_wa_web_smart_composer_coach_suggested_reply {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<197>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<197>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -18072,7 +18122,7 @@ pub mod use_wa_web_smart_composer_report_thread_event {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<198>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<198>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
@@ -18107,7 +18157,7 @@ pub mod use_wa_web_smart_composer_report_used {
     pub const VARIABLE_KEYS: &[&str] = &["input"];
 
     #[cfg(all(debug_assertions, not(doc)))]
-    pub type Variables = super::shared_shapes::shape_126::Variables<199>;
+    pub type Variables = super::__mex_shared_shapes::shape_126::Variables<199>;
     #[cfg(any(not(debug_assertions), doc))]
     #[derive(Debug, Clone, Default, Serialize, Deserialize)]
     #[non_exhaustive]
