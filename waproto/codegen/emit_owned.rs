@@ -3,6 +3,7 @@
 use super::schema::*;
 use heck::{ToSnakeCase, ToUpperCamelCase};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 pub(crate) const RT: &str = "crate::protobuf";
 
@@ -498,6 +499,59 @@ impl<'a> Emitter<'a> {
             format!("{RT}::encoding::WireType::from_u32({wire})?")
         }
     }
+    fn emit_wire_mismatches<'field>(
+        &self,
+        fields: impl IntoIterator<Item = &'field Field>,
+        out: &mut String,
+    ) {
+        let mut known = BTreeSet::new();
+        let mut by_wire: [Vec<u32>; 6] = Default::default();
+        let emit = |out: &mut String, wire: u8, first: u32, rest: &[u32]| {
+            let mut low = first;
+            let mut high = first;
+            for &number in rest {
+                low = low.min(number);
+                high = high.max(number);
+            }
+            if low != high && (high - low) as usize == rest.len() {
+                write!(out, "({low}..={high}").unwrap();
+            } else {
+                write!(out, "({first}").unwrap();
+                for number in rest {
+                    write!(out, "|{number}").unwrap();
+                }
+            }
+            let expected = self.expected_wire(wire);
+            writeln!(
+                out,
+                ",_)=>Err({RT}::encoding::wire_type_mismatch(tag,{expected})),"
+            )
+            .unwrap();
+        };
+        for field in fields {
+            let number = field.number.get();
+            if !known.insert(number) {
+                continue;
+            }
+            let value = match field.shape {
+                FieldShape::Singular { value, .. }
+                | FieldShape::Repeated { value, .. }
+                | FieldShape::Oneof { value, .. } => value,
+                FieldShape::Map { .. } => ValueType::Scalar(Scalar::Bytes),
+            };
+            let wire = Self::wire(value);
+            if self.unoptimized {
+                by_wire[usize::from(wire)].push(number);
+            } else {
+                emit(out, wire, number, &[]);
+            }
+        }
+        for (wire, numbers) in by_wire.iter().enumerate() {
+            if let Some((&first, rest)) = numbers.split_first() {
+                emit(out, wire as u8, first, rest);
+            }
+        }
+    }
     fn payload_size(&self, kind: ValueType, value: &str) -> String {
         match Self::wire(kind) {
             1 => format!("{{let _={value};8u64}}"),
@@ -874,22 +928,7 @@ impl<'a> Emitter<'a> {
             out.push_str(&self.decode_field(field));
             out.push('\n');
         }
-        let mut known = BTreeSet::new();
-        for field in &fields {
-            if known.insert(field.number.get()) {
-                let wire = Self::wire(match field.shape {
-                    FieldShape::Singular { value, .. }
-                    | FieldShape::Repeated { value, .. }
-                    | FieldShape::Oneof { value, .. } => value,
-                    FieldShape::Map { .. } => ValueType::Scalar(Scalar::Bytes),
-                });
-                let expected = self.expected_wire(wire);
-                out.push_str(&format!(
-                    "({},_)=>Err({RT}::encoding::wire_type_mismatch(tag,{expected})),\n",
-                    field.number.get()
-                ));
-            }
-        }
+        self.emit_wire_mismatches(fields.iter().copied(), &mut out);
         if fields.is_empty() {
             out.push_str(&format!(
                 "{RT}::encoding::skip_unknown_field(tag,input,context)}}\n{inline_attr}fn clear(&mut self){{"
@@ -1682,23 +1721,10 @@ impl Emitter<'_> {
             );
             out.push('\n');
         }
-        let mut known = BTreeSet::new();
-        for field in &message.fields {
-            let field = self.schema.field(*field);
-            if known.insert(field.number.get()) {
-                let value = match field.shape {
-                    FieldShape::Singular { value, .. }
-                    | FieldShape::Repeated { value, .. }
-                    | FieldShape::Oneof { value, .. } => value,
-                    _ => ValueType::Scalar(Scalar::Bytes),
-                };
-                let expected = self.expected_wire(Self::wire(value));
-                out.push_str(&format!(
-                    "({},_)=>Err({RT}::encoding::wire_type_mismatch(tag,{expected})),\n",
-                    field.number.get()
-                ));
-            }
-        }
+        self.emit_wire_mismatches(
+            message.fields.iter().map(|field| self.schema.field(*field)),
+            &mut out,
+        );
         let (fallback, end) = if message.fields.is_empty() {
             ("", "")
         } else {
