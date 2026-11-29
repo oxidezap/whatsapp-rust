@@ -1166,9 +1166,16 @@ impl<'a> Emitter<'a> {
             let read = self.view_read_with(value, "input", DecodeErrorHandling::Direct);
             out.push_str("#[inline(always)] pub(super) fn ");
             out.push_str(name);
-            out.push_str("<'a>(destination:&mut Option<");
+            let (lifetime, input) = match scalar {
+                Scalar::String | Scalar::Bytes => ("<'a>", "&'a [u8]"),
+                _ => ("", "&[u8]"),
+            };
+            out.push_str(lifetime);
+            out.push_str("(destination:&mut Option<");
             out.push_str(&ty);
-            out.push_str(">,input:&mut &'a [u8])->Result<(),");
+            out.push_str(">,input:&mut ");
+            out.push_str(input);
+            out.push_str(")->Result<(),");
             out.push_str(RT);
             out.push_str("::DecodeError>{*destination=Some(");
             out.push_str(&read);
@@ -1522,6 +1529,13 @@ impl Emitter<'_> {
         };
         format!("{before}{RT}::types::{reader}({input}){after}")
     }
+    fn promotion_is_copy(value: ValueType) -> bool {
+        !matches!(
+            value,
+            ValueType::Scalar(Scalar::String | Scalar::Bytes) | ValueType::Message(..)
+        )
+    }
+
     fn promoted(&self, value: ValueType, storage: BytesStorage, input: &str) -> String {
         let dereferenced = input
             .strip_prefix('&')
@@ -1873,6 +1887,10 @@ impl Emitter<'_> {
                 FieldShape::Singular {
                     value,
                     presence: Presence::Explicit,
+                } if self.unoptimized && Self::promotion_is_copy(value) => format!("self.{slot}"),
+                FieldShape::Singular {
+                    value,
+                    presence: Presence::Explicit,
                 } => format!(
                     "self.{slot}.as_ref().map(|v|{})",
                     self.promoted(value, field.bytes_storage, "v")
@@ -1885,6 +1903,15 @@ impl Emitter<'_> {
                     ..
                 } => format!(
                     "self.{slot}.iter().map(|v|{RT}::MessageView::to_owned_from_source(v,source)).collect::<Result<_,{RT}::DecodeError>>()?"
+                ),
+                FieldShape::Repeated { value, .. }
+                    if self.unoptimized && Self::promotion_is_copy(value) =>
+                {
+                    format!("self.{slot}.to_vec()")
+                }
+                FieldShape::Repeated { value, .. } if self.unoptimized => format!(
+                    "self.{slot}.iter().map(|v|{}).collect()",
+                    self.promoted(value, field.bytes_storage, "v")
                 ),
                 FieldShape::Repeated { value, .. } => format!(
                     "self.{slot}.iter().map(|v|Ok({})).collect::<Result<_,{RT}::DecodeError>>()?",
