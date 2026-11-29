@@ -41,7 +41,7 @@ log = { workspace = true }
 # 0.2.8 requires parking_lot 0.13 and matches the SDK's Rust 1.95 floor.
 scheduled-thread-pool = "=0.2.8"
 serde_json = { workspace = true, features = ["std"] }
-tokio = { workspace = true, features = ["sync", "rt", "time", "macros"] }
+tokio = { workspace = true, features = ["sync", "rt", "time"] }
 thiserror = { workspace = true }
 wacore = { workspace = true }
 wacore-binary = { workspace = true }

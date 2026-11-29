@@ -22,6 +22,8 @@
 /// ```
 #[cfg(unix)]
 pub async fn shutdown_signal() {
+    use std::future::poll_fn;
+    use std::task::Poll;
     use tokio::signal::unix::{Signal, SignalKind, signal};
 
     // Realistically unreachable for SIGINT/SIGTERM (only uncatchable signals
@@ -46,19 +48,20 @@ pub async fn shutdown_signal() {
         );
     }
 
-    async fn wait(sig: &mut Option<Signal>) {
-        match sig {
-            Some(sig) => {
-                sig.recv().await;
-            }
-            None => std::future::pending::<()>().await,
+    poll_fn(move |cx| {
+        if let Some(signal) = &mut sigint
+            && signal.poll_recv(cx).is_ready()
+        {
+            return Poll::Ready(());
         }
-    }
-
-    tokio::select! {
-        _ = wait(&mut sigint) => {}
-        _ = wait(&mut sigterm) => {}
-    }
+        if let Some(signal) = &mut sigterm
+            && signal.poll_recv(cx).is_ready()
+        {
+            return Poll::Ready(());
+        }
+        Poll::Pending
+    })
+    .await;
 }
 
 /// Non-Unix fallback: Ctrl+C is the only portable stop signal Tokio exposes.
