@@ -45,10 +45,8 @@ tokio = { workspace = true, features = ["sync", "rt", "time"] }
 thiserror = { workspace = true }
 wacore = { workspace = true }
 wacore-binary = { workspace = true }
+wacore-derive = { workspace = true, features = ["verify-protobuf"] }
 waproto = { workspace = true }
-
-[build-dependencies]
-sha2 = { workspace = true }
 
 [dev-dependencies]
 diesel_migrations = { workspace = true }

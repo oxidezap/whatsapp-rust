@@ -60,3 +60,10 @@ pub use sqlite_store::{
 pub async fn test_retry_backoff(delay_ms: u64) {
     sqlite_store::retry_backoff(delay_ms).await;
 }
+
+wacore_derive::verify_generated_protobuf!(
+    "proto/wire.proto",
+    "proto/wire.desc",
+    "src/wire.generated.rs",
+    "cargo xt wire-desc",
+);
