@@ -11,9 +11,13 @@ description = "Derive macros for wacore protocol types"
 [lib]
 proc-macro = true
 
+[features]
+verify-protobuf = ["dep:sha2"]
+
 [dependencies]
 proc-macro2 = "1.0"
 quote = "1.0"
+sha2 = { workspace = true, optional = true }
 syn = { version = "3.0", features = ["full"] }
 
 [lints]

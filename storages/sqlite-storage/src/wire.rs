@@ -30,6 +30,12 @@ mod proto {
         clippy::nursery
     )]
     include!("wire.generated.rs");
+    wacore_derive::verify_generated_protobuf!(
+        "proto/wire.proto",
+        "proto/wire.desc",
+        "src/wire.generated.rs",
+        "cargo xt wire-desc",
+    );
 }
 use proto::{AppStateSyncKeyWire, HashStateWire, NoiseCert, ServerCertChain};
 

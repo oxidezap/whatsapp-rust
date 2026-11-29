@@ -31,6 +31,18 @@ use proc_macro::TokenStream;
 use quote::quote;
 use syn::{Data, DeriveInput, Fields, parse_macro_input};
 
+#[cfg(feature = "verify-protobuf")]
+mod verify_protobuf;
+
+#[cfg(feature = "verify-protobuf")]
+#[doc(hidden)]
+#[proc_macro]
+pub fn verify_generated_protobuf(input: TokenStream) -> TokenStream {
+    verify_protobuf::expand(parse_macro_input!(input))
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
 /// Derive macro for implementing `ProtocolNode` on structs with attributes.
 ///
 /// Child fields are intentionally not accepted by this derive. Child

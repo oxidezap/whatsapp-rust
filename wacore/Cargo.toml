@@ -43,7 +43,7 @@ js = ["getrandom/wasm_js"]
 # `voip` implies it, because the registry stores a session behind this contract.
 voip-control = []
 # VoIP/calls media crypto (SRTP, SFrame, WAHKDF). Pure, no-Tokio. Off by default.
-voip = ["voip-control", "dep:aes-gcm", "dep:zerocopy"]
+voip = ["voip-control", "dep:aes-gcm", "dep:zerocopy", "wacore-derive/verify-protobuf"]
 # Built-in PCM/MLOW adapter. Encoded audio transport needs only `voip`.
 voip-mlow = ["voip"]
 # Heap profiling of the codec hot paths via the `voip_profile` example (dhat as global allocator).
@@ -103,9 +103,6 @@ wacore-libsignal = { workspace = true }
 wacore-noise = { workspace = true }
 waproto = { workspace = true }
 zerocopy = { workspace = true, optional = true }
-
-[build-dependencies]
-sha2 = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }

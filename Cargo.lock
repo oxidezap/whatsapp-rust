@@ -5693,6 +5693,7 @@ version = "0.7.0"
 dependencies = [
  "proc-macro2",
  "quote",
+ "sha2 0.11.1",
  "syn 3.0.10",
 ]
 
@@ -6265,12 +6266,12 @@ dependencies = [
  "rand 0.10.4",
  "scheduled-thread-pool",
  "serde_json",
- "sha2 0.11.1",
  "sqlite-wasm-rs",
  "thiserror 2.0.21",
  "tokio",
  "wacore",
  "wacore-binary",
+ "wacore-derive",
  "waproto",
 ]
 
