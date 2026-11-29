@@ -32,6 +32,7 @@ use wacore::store::traits::{
     AppSyncStore, DeviceInfo, DeviceListRecord, LidPnMappingEntry, MsgSecretEntry, MsgSecretStore,
     ProtocolStore,
 };
+use wacore::types::labels::{ChatLabel, ChatLabelMembership, LabelCommit, LabelMutationOp};
 use whatsapp_rust_sqlite_storage::SqliteStore;
 
 fn main() {
@@ -99,7 +100,7 @@ fn remove_db_files(path: &std::path::Path) {
 }
 
 /// One database slot per benchmark, so no benchmark inherits another's rows.
-const DB_SLOTS: usize = 14;
+const DB_SLOTS: usize = 16;
 static DBS: [OnceLock<Db>; DB_SLOTS] = [const { OnceLock::new() }; DB_SLOTS];
 
 fn db(slot: usize, tag: &str) -> &'static Db {
@@ -225,6 +226,47 @@ fn appstate_patch_commit(bencher: divan::Bencher, n: usize) {
                 )
                 .expect("commit_patch")
         });
+}
+
+#[divan::bench(args = N)]
+fn chat_label_snapshot(bencher: divan::Bencher, n: usize) {
+    let d = db(14, "label-snapshot");
+    bencher
+        .with_inputs(|| {
+            (0..n)
+                .map(|i| LabelMutationOp::UpsertLabel(ChatLabel::new(i.to_string(), "Work")))
+                .collect::<Vec<_>>()
+        })
+        .bench_values(|ops| commit_label_snapshot(d, &ops));
+}
+
+#[divan::bench(args = N)]
+fn chat_label_membership_snapshot(bencher: divan::Bencher, n: usize) {
+    let d = db(15, "label-membership-snapshot");
+    bencher
+        .with_inputs(|| {
+            let mut ops = Vec::with_capacity(n + 1);
+            ops.push(LabelMutationOp::UpsertLabel(ChatLabel::new("1", "Work")));
+            ops.extend((0..n).map(|i| {
+                let jid = format!("1202555{i:04}@s.whatsapp.net")
+                    .parse()
+                    .expect("valid fictitious JID");
+                LabelMutationOp::UpsertMembership(ChatLabelMembership::new("1", jid))
+            }));
+            ops
+        })
+        .bench_values(|ops| commit_label_snapshot(d, &ops));
+}
+
+fn commit_label_snapshot(d: &Db, ops: &[LabelMutationOp]) {
+    d.runtime
+        .block_on(d.store.commit_snapshot_with_labels(
+            "regular",
+            state(1),
+            &[],
+            Some(LabelCommit { replace: true, ops }),
+        ))
+        .expect("commit label snapshot");
 }
 
 // ---------- app-state MAC reads ----------

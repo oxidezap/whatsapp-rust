@@ -758,7 +758,8 @@ fn read_sqlite_chat_labels(conn: &mut SqliteConnection, device_id: i32) -> Resul
 fn apply_sqlite_label_commit(
     conn: &mut SqliteConnection,
     name: &str,
-    state: &HashState,
+    version: u64,
+    complete: bool,
     commit: Option<(bool, &[LabelMutationOp])>,
     device_id: i32,
 ) -> std::result::Result<(), DieselError> {
@@ -874,7 +875,7 @@ fn apply_sqlite_label_commit(
             }
         }
     }
-    let version_i64 = state.version as i64;
+    let version_i64 = version as i64;
     diesel::sql_query(
         "INSERT INTO app_state_label_state (device_id, version, complete) VALUES (?1, ?2, ?3) \
          ON CONFLICT (device_id) DO UPDATE SET version = excluded.version, complete = excluded.complete",
@@ -882,7 +883,7 @@ fn apply_sqlite_label_commit(
     .into_boxed::<Sqlite>()
     .bind::<Integer, _>(device_id)
     .bind::<BigInt, _>(version_i64)
-    .bind::<Bool, _>(state.bootstrapped && !state.mac_mismatch_fatal)
+    .bind::<Bool, _>(complete)
     .execute(conn)?;
     Ok(())
 }
@@ -3124,20 +3125,20 @@ impl SqliteStore {
         let version = state.version;
         let data = Arc::new(crate::wire::encode_hash_state(state));
         let label_commit = label_commit.map(|c| (c.replace, Arc::<[LabelMutationOp]>::from(c.ops)));
-        let state = state.clone();
+        let complete = state.bootstrapped && !state.mac_mismatch_fatal;
         Box::pin(async move {
             self.with_retry("commit_app_state", || {
                 let name = name.clone();
                 let data = Arc::clone(&data);
                 let mac_batch = mac_batch.clone();
                 let label_commit = label_commit.clone();
-                let state = state.clone();
                 Box::new(move |conn: &mut SqliteConnection| {
                     conn.transaction(|conn| {
                         apply_sqlite_label_commit(
                             conn,
                             &name,
-                            &state,
+                            version,
+                            complete,
                             label_commit
                                 .as_ref()
                                 .map(|(replace, ops)| (*replace, ops.as_ref())),
