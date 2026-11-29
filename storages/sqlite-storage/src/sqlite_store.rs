@@ -1828,10 +1828,22 @@ impl SqliteStore {
         // Erase the closure before the real body: two dozen read methods
         // through a generic body carrying Diesel's transaction machinery
         // monomorphizes per call site, and that is ~90 KiB of .text.
-        self.read_erased(Box::new(f)).await
+        self.read_erased_with(Box::new(f), false).await
     }
 
-    async fn read_erased<T: Send + 'static>(&self, f: ReadQuery<T>) -> Result<T> {
+    async fn read_consistent<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut SqliteConnection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        self.read_erased_with(Box::new(f), true).await
+    }
+
+    async fn read_erased_with<T: Send + 'static>(
+        &self,
+        f: ReadQuery<T>,
+        exclusive_fallback: bool,
+    ) -> Result<T> {
         // A deferred read transaction is what pins the snapshot, so take one
         // wherever real concurrency sits behind it: reader connections, or a
         // wider write pool on a database where a read transaction cannot lock
@@ -1843,12 +1855,18 @@ impl SqliteStore {
         // it out is both the serialization and the snapshot, so this takes no
         // permit -- adding one would serialize the `spawn_blocking` dispatch that
         // the pool wait currently overlaps, which measured ~25% on p50. With a
-        // wider pool the permit is the only ordering left.
+        // wider pool, single-permit reads can interleave concurrent writers across
+        // queries, so multi-statement consistent reads claim every pool permit.
         let permit = if self.pool.max_size() > 1 {
+            let permits = if exclusive_fallback {
+                self.pool.max_size()
+            } else {
+                1
+            };
             Some(
                 self.db_semaphore
                     .clone()
-                    .acquire_owned()
+                    .acquire_many_owned(permits)
                     .await
                     .map_err(|e| StoreError::Database(Box::new(e)))?,
             )
@@ -3171,10 +3189,11 @@ impl SqliteStore {
     }
 
     pub async fn read_chat_labels_for_device(&self, device_id: i32) -> Result<ChatLabelsView> {
-        // `read_erased` uses `SharedSqlite::read` (deferred read transaction) on WAL
-        // configs and serializes via `db_semaphore` / single connection on shared cache,
-        // so we read all four tables together without starting a second transaction.
-        self.read_query(move |conn| read_sqlite_chat_labels(conn, device_id))
+        // `read_consistent` uses `SharedSqlite::read` (deferred read snapshot) on WAL
+        // configs, the single connection when `pool_size == 1`, or all `db_semaphore`
+        // permits on non-WAL / shared-cache multi-connection pools so writers cannot
+        // commit between the four queries (nor hit SQLITE_LOCKED on shared cache).
+        self.read_consistent(move |conn| read_sqlite_chat_labels(conn, device_id))
             .await
     }
 

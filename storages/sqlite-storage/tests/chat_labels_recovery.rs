@@ -456,3 +456,81 @@ async fn sqlite_corrupt_version_genesis_recovery_clears_stale_labels_and_preserv
     assert_eq!(recovered.labels.len(), 1);
     assert_eq!(recovered.labels[0].id, "6");
 }
+
+#[tokio::test]
+async fn sqlite_shared_cache_pool_reads_are_consistent_under_concurrent_commits() {
+    let fixture = fixture::Fixture::new();
+    let shared_url = format!("file:{}?cache=shared", fixture.url());
+    let config = whatsapp_rust_sqlite_storage::SqliteDatabaseConfig {
+        pool_size: 2,
+        read_pool_size: 0,
+        ..Default::default()
+    };
+    let db = SqliteDatabase::open(&shared_url, config).await.unwrap();
+    let store = db.provision_device(1).await.unwrap();
+    let chat_a: Jid = "12025550111@s.whatsapp.net".parse().unwrap();
+
+    let commit_version = |store: whatsapp_rust_sqlite_storage::SqliteStore,
+                          ver: u64,
+                          label_id: String,
+                          chat: Jid| async move {
+        let ops = vec![
+            LabelMutationOp::UpsertLabel(custom_label(&label_id, &format!("V{ver}"), Some(0))),
+            LabelMutationOp::UpsertMembership(ChatLabelMembership::new(&label_id, chat)),
+        ];
+        store
+            .commit_snapshot_with_labels(
+                "regular",
+                HashState {
+                    version: ver,
+                    hash: [ver as u8; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                &[],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &ops,
+                }),
+            )
+            .await
+            .unwrap();
+    };
+
+    commit_version(store.clone(), 1, "10".into(), chat_a.clone()).await;
+
+    let writer_store = store.clone();
+    let writer_chat = chat_a.clone();
+    let writer = tokio::spawn(async move {
+        for ver in 2..=30u64 {
+            commit_version(
+                writer_store.clone(),
+                ver,
+                format!("{}", ver * 10),
+                writer_chat.clone(),
+            )
+            .await;
+            tokio::task::yield_now().await;
+        }
+    });
+
+    for _ in 0..80 {
+        let view = store.read_chat_labels().await.unwrap();
+        let ChatLabelsSyncState::Synced { version } = view.sync_state else {
+            panic!("expected Synced state, got {:?}", view.sync_state);
+        };
+        let expected_id = format!("{}", version * 10);
+        assert_eq!(view.labels.len(), 1);
+        assert_eq!(view.labels[0].id, expected_id);
+        assert_eq!(
+            view.memberships
+                .iter()
+                .map(|m| m.label_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![expected_id.as_str()]
+        );
+        tokio::task::yield_now().await;
+    }
+
+    writer.await.unwrap();
+}
