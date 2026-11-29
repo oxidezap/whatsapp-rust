@@ -7,6 +7,7 @@ use diesel::result::{DatabaseErrorKind, Error as DieselError};
 use diesel::sqlite::SqliteConnection;
 use diesel::upsert::excluded;
 use log::warn;
+use std::error::Error as StdError;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -26,6 +27,18 @@ use wacore_binary::Jid;
 #[derive(diesel::deserialize::FromSqlRow)]
 #[diesel(sql_type = diesel::sql_types::Binary)]
 struct AppStateIndexMac(Option<[u8; 32]>);
+
+#[cold]
+#[inline(never)]
+pub(crate) fn database_error(error: impl StdError + Send + Sync + 'static) -> StoreError {
+    StoreError::Database(Box::new(error))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn connection_error(error: impl StdError + Send + Sync + 'static) -> StoreError {
+    StoreError::Connection(Box::new(error))
+}
 
 impl diesel::deserialize::FromSql<diesel::sql_types::Binary, diesel::sqlite::Sqlite>
     for AppStateIndexMac
@@ -48,7 +61,7 @@ enum DieselOrStore {
 impl From<DieselOrStore> for StoreError {
     fn from(e: DieselOrStore) -> Self {
         match e {
-            DieselOrStore::Diesel(e) => StoreError::Database(Box::new(e)),
+            DieselOrStore::Diesel(e) => database_error(e),
             DieselOrStore::Store(e) => e,
         }
     }
@@ -83,6 +96,35 @@ fn is_retriable_sqlite_error(error: &DieselError) -> bool {
         }
         _ => false,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn retry_delay(op: &str, error: DieselOrStore, attempt: u32) -> Result<u64> {
+    const MAX_RETRIES: u32 = 5;
+
+    let DieselOrStore::Diesel(error) = error else {
+        return Err(error.into());
+    };
+    if !is_retriable_sqlite_error(&error) {
+        return Err(DieselOrStore::Diesel(error).into());
+    }
+    if attempt == MAX_RETRIES {
+        return Err(StoreError::RetriesExhausted {
+            op: op.to_owned(),
+            attempts: attempt + 1,
+            source: Box::new(error),
+        });
+    }
+    let delay = 10u64 << attempt.min(4);
+    if attempt >= 1 {
+        warn!(
+            "{op} busy/locked, retry {}/{} in {delay}ms: {error}",
+            attempt + 1,
+            MAX_RETRIES + 1
+        );
+    }
+    Ok(delay)
 }
 
 /// Back off between SQLite contention retries with the target's real timer.
@@ -379,8 +421,6 @@ const ACCOUNT_SCOPED_TABLES: &[&str] = &[
     "app_state_mutation_macs",
     "app_state_versions",
     "base_keys",
-    "chat_label_memberships",
-    "chat_labels",
     "device_registry",
     "group_metadata",
     "identities",
@@ -396,6 +436,24 @@ const ACCOUNT_SCOPED_TABLES: &[&str] = &[
     "tc_tokens",
 ];
 
+const LABEL_ENTRIES_TABLE: &str = "chat_label_entries";
+const CREATE_LABEL_ENTRIES: &str = include_str!("chat_label_entries.sql");
+
+fn label_entries_exist(conn: &mut SqliteConnection) -> std::result::Result<bool, DieselError> {
+    use diesel::sql_types::Bool;
+    diesel::select(diesel::dsl::sql::<Bool>(
+        "EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'chat_label_entries')",
+    ))
+    .get_result(conn)
+}
+
+fn account_scoped_tables(
+    conn: &mut SqliteConnection,
+) -> std::result::Result<impl Iterator<Item = &'static str> + use<>, DieselError> {
+    let labels = label_entries_exist(conn)?.then_some(LABEL_ENTRIES_TABLE);
+    Ok(ACCOUNT_SCOPED_TABLES.iter().copied().chain(labels))
+}
+
 /// Check the indexed account ID without materializing credential BLOBs.
 fn device_row_exists(conn: &mut SqliteConnection, device_id: i32) -> Result<bool> {
     use crate::schema::device;
@@ -404,7 +462,7 @@ fn device_row_exists(conn: &mut SqliteConnection, device_id: i32) -> Result<bool
         .filter(device::id.eq(device_id))
         .count()
         .get_result(conn)
-        .map_err(|e| StoreError::Database(Box::new(e)))?;
+        .map_err(database_error)?;
     Ok(count > 0)
 }
 
@@ -422,13 +480,12 @@ fn last_insert_rowid(conn: &mut SqliteConnection) -> std::result::Result<i32, Di
 ///
 /// Raw SQL rather than Diesel's query builder because the table list is runtime
 /// data (a `const &[&str]`). The identifiers are compile-time literals from
-/// [`ACCOUNT_SCOPED_TABLES`], never caller input, so interpolating them is not
-/// an injection surface; the id is bound.
+/// [`account_scoped_tables`], and the id is bound.
 fn purge_account_state(
     conn: &mut SqliteConnection,
     device_id: i32,
 ) -> std::result::Result<(), DieselError> {
-    for table in ACCOUNT_SCOPED_TABLES {
+    for table in account_scoped_tables(conn)? {
         diesel::sql_query(format!("DELETE FROM {table} WHERE device_id = ?"))
             .bind::<diesel::sql_types::Integer, _>(device_id)
             .execute(conn)?;
@@ -522,16 +579,12 @@ fn upsert_app_state_version(
     data: &[u8],
     device_id: i32,
 ) -> std::result::Result<(), DieselError> {
-    diesel::insert_into(app_state_versions::table)
-        .values((
-            app_state_versions::name.eq(name),
-            app_state_versions::state_data.eq(data),
-            app_state_versions::device_id.eq(device_id),
-        ))
-        .on_conflict((app_state_versions::name, app_state_versions::device_id))
-        .do_update()
-        .set(app_state_versions::state_data.eq(data))
-        .execute(conn)?;
+    crate::upsert_queries::UpsertAppStateVersion {
+        name,
+        data,
+        device_id,
+    }
+    .execute(conn)?;
     Ok(())
 }
 
@@ -581,34 +634,18 @@ fn delete_app_state_mutation_macs(
 }
 
 #[inline(never)]
-fn exec_device_sql(
-    conn: &mut SqliteConnection,
-    sql: &'static str,
-    device_id: i32,
-) -> std::result::Result<(), DieselError> {
-    use diesel::sql_types::Integer;
-    diesel::sql_query(sql)
-        .into_boxed::<diesel::sqlite::Sqlite>()
-        .bind::<Integer, _>(device_id)
-        .execute(conn)?;
-    Ok(())
-}
-
-#[inline(never)]
 fn clear_sqlite_chat_labels(
     conn: &mut SqliteConnection,
     device_id: i32,
-) -> std::result::Result<(), DieselError> {
-    exec_device_sql(
-        conn,
-        "DELETE FROM chat_label_memberships WHERE device_id = ?1",
-        device_id,
-    )?;
-    exec_device_sql(
-        conn,
-        "DELETE FROM chat_labels WHERE device_id = ?1",
-        device_id,
-    )
+) -> std::result::Result<bool, DieselError> {
+    let exists = label_entries_exist(conn)?;
+    if exists {
+        diesel::sql_query("DELETE FROM chat_label_entries WHERE device_id = ?1")
+            .into_boxed::<diesel::sqlite::Sqlite>()
+            .bind::<diesel::sql_types::Integer, _>(device_id)
+            .execute(conn)?;
+    }
+    Ok(exists)
 }
 
 #[inline(never)]
@@ -618,7 +655,7 @@ fn delete_sqlite_label_projection(
     name: &str,
 ) -> std::result::Result<(), DieselError> {
     clear_sqlite_chat_labels(conn, device_id)?;
-    diesel::sql_query("UPDATE app_state_versions SET label_version = NULL, label_complete = NULL WHERE name = ?1 AND device_id = ?2")
+    diesel::sql_query("UPDATE app_state_versions SET label_version = NULL, label_flags = NULL WHERE name = ?1 AND device_id = ?2")
         .into_boxed::<diesel::sqlite::Sqlite>()
         .bind::<diesel::sql_types::Text, _>(name)
         .bind::<diesel::sql_types::Integer, _>(device_id)
@@ -642,22 +679,53 @@ struct VersionDataRow {
     state_data: Vec<u8>,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
     label_version: Option<i64>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Bool>)]
-    label_complete: Option<bool>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
+    label_flags: Option<i32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelStorage {
+    Empty,
+    Entries,
+}
+
+impl LabelStorage {
+    fn flags(self, complete: bool) -> i32 {
+        (i32::from(self == Self::Entries) << 1) | i32::from(complete)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StoredLabelState {
+    version: u64,
+    complete: bool,
+    storage: LabelStorage,
 }
 
 impl VersionDataRow {
-    fn label_state(&self) -> Option<(u64, bool)> {
-        Some((self.label_version? as u64, self.label_complete?))
+    fn label_state(&self) -> Option<StoredLabelState> {
+        let flags = self.label_flags?;
+        let storage = match flags {
+            0 | 1 => LabelStorage::Empty,
+            2 | 3 => LabelStorage::Entries,
+            _ => return None,
+        };
+        Some(StoredLabelState {
+            version: self.label_version? as u64,
+            complete: flags & 1 != 0,
+            storage,
+        })
     }
 }
 
 #[derive(diesel::QueryableByName)]
-struct ChatLabelRow {
+struct LabelEntryRow {
     #[diesel(sql_type = diesel::sql_types::Text)]
     label_id: String,
     #[diesel(sql_type = diesel::sql_types::Text)]
-    name: String,
+    chat_jid: String,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
+    name: Option<String>,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
     color: Option<i32>,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
@@ -676,23 +744,13 @@ struct ChatLabelRow {
     action_timestamp_ms: Option<i64>,
 }
 
-#[derive(diesel::QueryableByName)]
-struct ChatLabelMembershipRow {
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    label_id: String,
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    chat_jid: String,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
-    action_timestamp_ms: Option<i64>,
-}
-
 #[inline(never)]
 fn read_sqlite_chat_labels(conn: &mut SqliteConnection, device_id: i32) -> Result<ChatLabelsView> {
     use diesel::sql_types::{Integer, Text};
     use diesel::sqlite::Sqlite;
     (|| -> std::result::Result<ChatLabelsView, DieselError> {
         let version_row: Option<VersionDataRow> = diesel::sql_query(
-            "SELECT state_data, label_version, label_complete FROM app_state_versions WHERE name = ?1 AND device_id = ?2",
+            "SELECT state_data, label_version, label_flags FROM app_state_versions WHERE name = ?1 AND device_id = ?2",
         )
         .into_boxed::<Sqlite>()
         .bind::<Text, _>(wacore::appstate::schemas::WAPatchName::Regular.as_str())
@@ -703,20 +761,35 @@ fn read_sqlite_chat_labels(conn: &mut SqliteConnection, device_id: i32) -> Resul
             .as_ref()
             .and_then(|row| crate::wire::decode_hash_state(&row.state_data).ok());
 
-        let label_state = version_row.as_ref().and_then(VersionDataRow::label_state);
+        let Some(label_state) = version_row.as_ref().and_then(VersionDataRow::label_state) else {
+            return Ok(ChatLabelsView::uninitialized());
+        };
+        let label_position = Some((label_state.version, label_state.complete));
+        if label_state.storage == LabelStorage::Empty
+            || !hash_state.as_ref().is_some_and(|state| state.version == label_state.version)
+        {
+            return Ok(build_chat_labels_view(
+                hash_state.as_ref(),
+                label_position,
+                Vec::new(),
+                Vec::new(),
+            ));
+        }
 
-        let raw_label_rows: Vec<ChatLabelRow> = diesel::sql_query(
-            "SELECT label_id, name, color, predefined_id, order_index, is_active, list_type, \
+        let entries = diesel::sql_query(
+            "SELECT label_id, chat_jid, name, color, predefined_id, order_index, is_active, list_type, \
              is_immutable, mute_end_time_ms, action_timestamp_ms \
-             FROM chat_labels WHERE device_id = ?1",
+             FROM chat_label_entries WHERE device_id = ?1",
         )
         .into_boxed::<Sqlite>()
         .bind::<Integer, _>(device_id)
-        .load(conn)?;
-        let raw_labels: Vec<ChatLabel> = raw_label_rows
-            .into_iter()
-            .map(|row| {
-                let mut label = ChatLabel::new(row.label_id, row.name);
+        .load_iter::<LabelEntryRow, diesel::connection::DefaultLoadingMode>(conn)?;
+        let mut raw_labels = Vec::new();
+        let mut raw_memberships = Vec::new();
+        for row in entries {
+            let row = row?;
+            if let Some(name) = row.name {
+                let mut label = ChatLabel::new(row.label_id, name);
                 label.color = row.color;
                 label.predefined_id = row.predefined_id;
                 label.order_index = row.order_index;
@@ -725,29 +798,20 @@ fn read_sqlite_chat_labels(conn: &mut SqliteConnection, device_id: i32) -> Resul
                 label.is_immutable = row.is_immutable;
                 label.mute_end_time_ms = row.mute_end_time_ms;
                 label.action_timestamp_ms = row.action_timestamp_ms;
-                label
-            })
-            .collect();
-
-        let raw_membership_rows: Vec<ChatLabelMembershipRow> = diesel::sql_query(
-            "SELECT label_id, chat_jid, action_timestamp_ms FROM chat_label_memberships WHERE device_id = ?1",
-        )
-        .into_boxed::<Sqlite>()
-        .bind::<Integer, _>(device_id)
-        .load(conn)?;
-        let raw_memberships: Vec<(String, String, Option<i64>)> = raw_membership_rows
-            .into_iter()
-            .map(|row| (row.label_id, row.chat_jid, row.action_timestamp_ms))
-            .collect();
+                raw_labels.push(label);
+            } else {
+                raw_memberships.push((row.label_id, row.chat_jid, row.action_timestamp_ms));
+            }
+        }
 
         Ok(build_chat_labels_view(
             hash_state.as_ref(),
-            label_state,
+            label_position,
             raw_labels,
             raw_memberships,
         ))
     })()
-    .map_err(|e| StoreError::Database(Box::new(e)))
+    .map_err(database_error)
 }
 
 #[inline(never)]
@@ -756,21 +820,25 @@ fn apply_sqlite_label_commit(
     name: &str,
     commit: Option<(bool, &[LabelMutationOp])>,
     device_id: i32,
-) -> std::result::Result<bool, DieselError> {
+) -> std::result::Result<Option<LabelStorage>, DieselError> {
+    use diesel::connection::SimpleConnection;
     use diesel::sql_types::{BigInt, Bool, Integer, Nullable, Text};
     use diesel::sqlite::Sqlite;
 
     let Some((replace, ops)) = commit else {
-        return Ok(false);
+        return Ok(None);
     };
     if name != wacore::appstate::schemas::WAPatchName::Regular.as_str() {
-        return Ok(false);
+        return Ok(None);
     }
-    if replace {
-        clear_sqlite_chat_labels(conn, device_id)?;
+    let (storage, table_exists) = if replace {
+        (
+            LabelStorage::Empty,
+            clear_sqlite_chat_labels(conn, device_id)?,
+        )
     } else {
         let prev_row: Option<VersionDataRow> = diesel::sql_query(
-            "SELECT state_data, label_version, label_complete FROM app_state_versions WHERE name = ?1 AND device_id = ?2",
+            "SELECT state_data, label_version, label_flags FROM app_state_versions WHERE name = ?1 AND device_id = ?2",
         )
         .into_boxed::<Sqlite>()
         .bind::<Text, _>(name)
@@ -780,31 +848,46 @@ fn apply_sqlite_label_commit(
         let prev_state = prev_row
             .as_ref()
             .and_then(|row| crate::wire::decode_hash_state(&row.state_data).ok());
-        let fresh_genesis = prev_state
+        if prev_state
             .as_ref()
-            .is_none_or(|prev| prev.version == 0 && prev.hash == [0u8; 128]);
-        if fresh_genesis {
-            clear_sqlite_chat_labels(conn, device_id)?;
-        } else if prev_row
-            .as_ref()
-            .and_then(VersionDataRow::label_state)
-            .map(|(version, _)| version)
-            != prev_state.as_ref().map(|p| p.version)
+            .is_none_or(|prev| prev.version == 0 && prev.hash == [0; 128])
         {
+            (
+                LabelStorage::Empty,
+                clear_sqlite_chat_labels(conn, device_id)?,
+            )
+        } else if let Some(meta) = prev_row.as_ref().and_then(VersionDataRow::label_state)
+            && Some(meta.version) == prev_state.as_ref().map(|prev| prev.version)
+        {
+            (meta.storage, meta.storage == LabelStorage::Entries)
+        } else {
             delete_sqlite_label_projection(conn, device_id, name)?;
-            return Ok(false);
+            return Ok(None);
+        }
+    };
+    if storage == LabelStorage::Empty {
+        if !ops.iter().any(|op| {
+            matches!(
+                op,
+                LabelMutationOp::UpsertLabel(_) | LabelMutationOp::UpsertMembership(_)
+            )
+        }) {
+            return Ok(Some(LabelStorage::Empty));
+        }
+        if !table_exists {
+            conn.batch_execute(CREATE_LABEL_ENTRIES)?;
         }
     }
     for op in ops {
         match op {
             LabelMutationOp::UpsertLabel(label) => {
                 diesel::sql_query(
-                    "INSERT INTO chat_labels \
-                     (device_id, label_id, name, color, predefined_id, order_index, is_active, list_type, is_immutable, mute_end_time_ms, action_timestamp_ms) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
-                     ON CONFLICT (device_id, label_id) DO UPDATE SET \
+                    "INSERT INTO chat_label_entries \
+                     (device_id, label_id, chat_jid, name, color, predefined_id, order_index, is_active, list_type, is_immutable, mute_end_time_ms, action_timestamp_ms) \
+                     VALUES (?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+                     ON CONFLICT (device_id, label_id, chat_jid) DO UPDATE SET \
                      name = excluded.name, color = excluded.color, predefined_id = excluded.predefined_id, \
-                     order_index = COALESCE(excluded.order_index, chat_labels.order_index), \
+                     order_index = COALESCE(excluded.order_index, chat_label_entries.order_index), \
                      is_active = excluded.is_active, list_type = excluded.list_type, \
                      is_immutable = excluded.is_immutable, mute_end_time_ms = excluded.mute_end_time_ms, \
                      action_timestamp_ms = excluded.action_timestamp_ms",
@@ -825,22 +908,17 @@ fn apply_sqlite_label_commit(
             }
             LabelMutationOp::DeleteLabel { label_id } => {
                 diesel::sql_query(
-                    "DELETE FROM chat_label_memberships WHERE device_id = ?1 AND label_id = ?2",
+                    "DELETE FROM chat_label_entries WHERE device_id = ?1 AND label_id = ?2",
                 )
                 .into_boxed::<Sqlite>()
                 .bind::<Integer, _>(device_id)
                 .bind::<Text, _>(label_id)
                 .execute(conn)?;
-                diesel::sql_query("DELETE FROM chat_labels WHERE device_id = ?1 AND label_id = ?2")
-                    .into_boxed::<Sqlite>()
-                    .bind::<Integer, _>(device_id)
-                    .bind::<Text, _>(label_id)
-                    .execute(conn)?;
             }
             LabelMutationOp::UpsertMembership(membership) => {
                 let chat_jid = membership.chat_jid.to_string();
                 diesel::sql_query(
-                    "INSERT INTO chat_label_memberships (device_id, label_id, chat_jid, action_timestamp_ms) \
+                    "INSERT INTO chat_label_entries (device_id, label_id, chat_jid, action_timestamp_ms) \
                      VALUES (?1, ?2, ?3, ?4) \
                      ON CONFLICT (device_id, label_id, chat_jid) DO UPDATE SET \
                      action_timestamp_ms = excluded.action_timestamp_ms",
@@ -855,7 +933,7 @@ fn apply_sqlite_label_commit(
             LabelMutationOp::RemoveMembership { label_id, chat_jid } => {
                 let chat_jid = chat_jid.to_string();
                 diesel::sql_query(
-                    "DELETE FROM chat_label_memberships WHERE device_id = ?1 AND label_id = ?2 AND chat_jid = ?3",
+                    "DELETE FROM chat_label_entries WHERE device_id = ?1 AND label_id = ?2 AND chat_jid = ?3",
                 )
                 .into_boxed::<Sqlite>()
                 .bind::<Integer, _>(device_id)
@@ -865,7 +943,7 @@ fn apply_sqlite_label_commit(
             }
         }
     }
-    Ok(true)
+    Ok(Some(LabelStorage::Entries))
 }
 
 /// Eight bound columns per row keep this below SQLite's default 999-parameter
@@ -875,6 +953,12 @@ const MSG_SECRET_INSERT_CHUNK_SIZE: usize = 100;
 /// A read-only closure with its type erased, so the read path monomorphizes
 /// once per return type rather than once per call site.
 type ReadQuery<T> = Box<dyn FnOnce(&mut SqliteConnection) -> Result<T> + Send>;
+
+#[derive(Clone, Copy)]
+enum ReadScope {
+    Query,
+    Snapshot,
+}
 
 /// A unit of work for the write queue, erased for the same reason.
 type BlockingJob<T> = Box<dyn FnOnce() -> Result<T> + Send>;
@@ -1598,11 +1682,9 @@ impl SqliteStore {
                     .test_on_check_out(false)
                     .connection_customizer(Box::new(options))
                     .build(manager)
-                    .map_err(|e| StoreError::Connection(Box::new(e)))?;
+                    .map_err(connection_error)?;
 
-                let mut conn = pool
-                    .get()
-                    .map_err(|e| StoreError::Connection(Box::new(e)))?;
+                let mut conn = pool.get().map_err(connection_error)?;
 
                 // auto_vacuum only takes effect if set before the database has
                 // any page at all, and on a populated database SQLite silently
@@ -1621,11 +1703,11 @@ impl SqliteStore {
                     }
                     let page_count: PageCount = diesel::sql_query("PRAGMA page_count;")
                         .get_result(&mut *conn)
-                        .map_err(|e| StoreError::Database(Box::new(e)))?;
+                        .map_err(database_error)?;
                     if page_count.page_count == 0 {
                         diesel::sql_query("PRAGMA auto_vacuum = INCREMENTAL;")
                             .execute(&mut *conn)
-                            .map_err(|e| StoreError::Database(Box::new(e)))?;
+                            .map_err(database_error)?;
                     }
                 }
 
@@ -1639,7 +1721,7 @@ impl SqliteStore {
                 }
                 let journal_mode = diesel::sql_query("PRAGMA journal_mode = WAL;")
                     .get_result::<JournalMode>(&mut *conn)
-                    .map_err(|e| StoreError::Database(Box::new(e)))?
+                    .map_err(database_error)?
                     .journal_mode;
 
                 crate::migrations::run_pending(&mut conn)?;
@@ -1652,7 +1734,7 @@ impl SqliteStore {
             },
         )
         .await
-        .map_err(|e| StoreError::Database(Box::new(e)))??;
+        .map_err(database_error)??;
         if let Some(barrier) = commit_barrier {
             await_barrier_hook(&Some(barrier)).await?;
         }
@@ -1702,7 +1784,7 @@ impl SqliteStore {
                         .test_on_check_out(false)
                         .connection_customizer(Box::new(read_options))
                         .build(manager)
-                        .map_err(|e| StoreError::Connection(Box::new(e)))?;
+                        .map_err(connection_error)?;
                     // Validate every requested native reader at open, as before:
                     // hook or pragma failures must reject the constructor, not
                     // be deferred until the first message after pairing.
@@ -1710,10 +1792,7 @@ impl SqliteStore {
                     {
                         let mut initial = Vec::with_capacity(read_pool_size as usize);
                         for _ in 0..read_pool_size {
-                            initial.push(
-                                pool.get()
-                                    .map_err(|e| StoreError::Connection(Box::new(e)))?,
-                            );
+                            initial.push(pool.get().map_err(connection_error)?);
                         }
                         drop(initial);
                     }
@@ -1721,7 +1800,7 @@ impl SqliteStore {
                 },
             )
             .await
-            .map_err(|e| StoreError::Database(Box::new(e)))??;
+            .map_err(database_error)??;
             Some(ReadPool {
                 pool,
                 semaphore: Arc::new(tokio::sync::Semaphore::new(read_pool_size as usize)),
@@ -1844,10 +1923,10 @@ impl SqliteStore {
         // Erase the closure before the real body: two dozen read methods
         // through a generic body carrying Diesel's transaction machinery
         // monomorphizes per call site, and that is ~90 KiB of .text.
-        self.read_erased(Box::new(f)).await
+        self.read_erased(Box::new(f), ReadScope::Query).await
     }
 
-    async fn read_erased<T: Send + 'static>(&self, f: ReadQuery<T>) -> Result<T> {
+    async fn read_erased<T: Send + 'static>(&self, f: ReadQuery<T>, scope: ReadScope) -> Result<T> {
         // A deferred read transaction is what pins the snapshot, so take one
         // wherever real concurrency sits behind it: reader connections, or a
         // wider write pool on a database where a read transaction cannot lock
@@ -1861,12 +1940,18 @@ impl SqliteStore {
         // the pool wait currently overlaps, which measured ~25% on p50. With a
         // wider pool the permit is the only ordering left.
         let permit = if self.pool.max_size() > 1 {
+            let permits = match scope {
+                ReadScope::Query => 1,
+                // Shared-cache snapshots would lock out writers. Hold the
+                // whole write queue across all the statements instead.
+                ReadScope::Snapshot => self.pool.max_size(),
+            };
             Some(
                 self.db_semaphore
                     .clone()
-                    .acquire_owned()
+                    .acquire_many_owned(permits)
                     .await
-                    .map_err(|e| StoreError::Database(Box::new(e)))?,
+                    .map_err(database_error)?,
             )
         } else {
             None
@@ -1874,13 +1959,11 @@ impl SqliteStore {
         let pool = self.pool.clone();
         crate::pool::spawn_blocking(move || {
             let _permit = permit;
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             f(&mut conn)
         })
         .await
-        .map_err(|e| StoreError::Database(Box::new(e)))?
+        .map_err(database_error)?
     }
 
     /// The write queue: one permit, so two writers can never deadlock on the
@@ -1902,14 +1985,14 @@ impl SqliteStore {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
         let result = crate::pool::spawn_blocking(move || {
             let res = f();
             drop(permit);
             res
         })
         .await
-        .map_err(|e| StoreError::Database(Box::new(e)))??;
+        .map_err(database_error)??;
         Ok(result)
     }
 
@@ -1932,17 +2015,15 @@ impl SqliteStore {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
         let pool = self.pool.clone();
         let (result, permit) = crate::pool::spawn_blocking(move || -> Result<(T, _)> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let result = f(&mut conn)?;
             Ok((result, permit))
         })
         .await
-        .map_err(|e| StoreError::Database(Box::new(e)))??;
+        .map_err(database_error)??;
         self.await_commit_barrier().await?;
         drop(permit);
         Ok(result)
@@ -2060,8 +2141,6 @@ impl SqliteStore {
     where
         T: wacore::sync_marker::MaybeSend + 'static,
     {
-        const MAX_RETRIES: u32 = 5;
-
         let mut attempt = 0;
         loop {
             let permit = self
@@ -2069,7 +2148,7 @@ impl SqliteStore {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
 
             let pool = self.pool.clone();
             let op = make_op();
@@ -2096,31 +2175,10 @@ impl SqliteStore {
                     barrier?;
                     return Ok(val);
                 }
-                Ok((Err(DieselOrStore::Diesel(e)), permit)) if is_retriable_sqlite_error(&e) => {
+                Ok((Err(error), permit)) => {
                     drop(permit);
-                    if attempt == MAX_RETRIES {
-                        return Err(StoreError::RetriesExhausted {
-                            op: op_name.to_string(),
-                            attempts: attempt + 1,
-                            source: Box::new(e),
-                        });
-                    }
-                    let delay_ms = 10u64 * (1u64 << attempt.min(4));
-                    // Skip the first transient blip; warn from the second retry on so
-                    // sustained busy/locked contention doesn't go unobserved.
-                    if attempt >= 1 {
-                        warn!(
-                            "{op_name} busy/locked, retry {}/{} in {delay_ms}ms: {e}",
-                            attempt + 1,
-                            MAX_RETRIES + 1
-                        );
-                    }
-                    retry_backoff(delay_ms).await;
+                    retry_backoff(retry_delay(op_name, error, attempt)?).await;
                     attempt += 1;
-                }
-                Ok((Err(e), permit)) => {
-                    drop(permit);
-                    return Err(e.into());
                 }
                 Err(e) => return Err(StoreError::Database(Box::new(e))),
             }
@@ -2373,7 +2431,7 @@ impl SqliteStore {
             let rows: Vec<Row> =
                 diesel::sql_query("SELECT id, pn, lid, push_name FROM device ORDER BY id ASC")
                     .load(conn)
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                    .map_err(database_error)?;
 
             Ok(rows
                 .into_iter()
@@ -2439,7 +2497,7 @@ impl SqliteStore {
                 ),
             )));
         }
-        for table in ACCOUNT_SCOPED_TABLES {
+        for table in account_scoped_tables(conn)? {
             #[derive(QueryableByName)]
             struct Count {
                 #[diesel(sql_type=diesel::sql_types::BigInt)]
@@ -2540,7 +2598,7 @@ impl SqliteStore {
                 crate::upsert_queries::LoadDevice { id: device_id }
                     .get_result::<DeviceRow>(conn)
                     .optional()
-                    .map_err(|e| StoreError::Database(Box::new(e)))
+                    .map_err(database_error)
             })
             .await?;
 
@@ -2699,7 +2757,7 @@ impl SqliteStore {
                     .filter(identities::device_id.eq(device_id)),
             )
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -2718,7 +2776,7 @@ impl SqliteStore {
                 .filter(identities::device_id.eq(device_id))
                 .first(conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(res)
         })
         .await
@@ -2737,7 +2795,7 @@ impl SqliteStore {
                 .filter(sessions::device_id.eq(device_id))
                 .first(conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
 
             Ok(res)
         })
@@ -2780,7 +2838,7 @@ impl SqliteStore {
                     .filter(sessions::device_id.eq(device_id)),
             )
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -2801,7 +2859,7 @@ impl SqliteStore {
                 device_id,
             }
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -2820,7 +2878,7 @@ impl SqliteStore {
                 .filter(sender_keys::device_id.eq(device_id))
                 .first(conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(res)
         })
         .await
@@ -2835,7 +2893,7 @@ impl SqliteStore {
                     .filter(sender_keys::device_id.eq(device_id)),
             )
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -2853,16 +2911,14 @@ impl SqliteStore {
         let key_id = key_id.to_vec();
         let res: Option<Vec<u8>> = self
             .with_semaphore(move || -> Result<Option<Vec<u8>>> {
-                let mut conn = pool
-                    .get()
-                    .map_err(|e| StoreError::Connection(Box::new(e)))?;
+                let mut conn = pool.get().map_err(connection_error)?;
                 let res: Option<Vec<u8>> = app_state_keys::table
                     .select(app_state_keys::key_data)
                     .filter(app_state_keys::key_id.eq(&key_id))
                     .filter(app_state_keys::device_id.eq(device_id))
                     .first(&mut *conn)
                     .optional()
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                    .map_err(database_error)?;
                 Ok(res)
             })
             .await?;
@@ -2906,7 +2962,7 @@ impl SqliteStore {
                 .do_update()
                 .set(app_state_keys::key_data.eq(&data))
                 .execute(conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -2921,9 +2977,7 @@ impl SqliteStore {
         let pool = self.pool.clone();
         let res: Option<Vec<u8>> = self
             .with_semaphore(move || -> Result<Option<Vec<u8>>> {
-                let mut conn = pool
-                    .get()
-                    .map_err(|e| StoreError::Connection(Box::new(e)))?;
+                let mut conn = pool.get().map_err(connection_error)?;
                 // Return the latest key whose blob actually decodes. A legacy bincode
                 // row (or a corrupt one) reads as absent via get_sync_key but still
                 // sits in the table with a possibly lexicographically-higher key_id;
@@ -2935,7 +2989,7 @@ impl SqliteStore {
                     .filter(app_state_keys::device_id.eq(device_id))
                     .order(app_state_keys::key_id.desc())
                     .load(&mut *conn)
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                    .map_err(database_error)?;
                 let res = candidates
                     .into_iter()
                     .find(|(_, data)| crate::wire::decode_app_state_sync_key(data).is_ok())
@@ -2960,7 +3014,7 @@ impl SqliteStore {
                     .filter(app_state_versions::device_id.eq(device_id))
                     .first(conn)
                     .optional()
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                    .map_err(database_error)?;
                 Ok(res)
             })
             .await?;
@@ -3031,8 +3085,14 @@ impl SqliteStore {
         state: HashState,
         device_id: i32,
     ) -> Result<()> {
-        self.write_app_state_for_device(name, &state, OwnedAppStateMacBatch::None, None, device_id)
-            .await
+        let name = name.to_owned();
+        let data = Arc::new(crate::wire::encode_hash_state(&state));
+        self.with_retry("set_app_state_version", || {
+            let name = name.clone();
+            let data = Arc::clone(&data);
+            Box::new(move |conn| upsert_app_state_version(conn, &name, &data, device_id))
+        })
+        .await
     }
 
     async fn put_app_state_mutation_macs_for_device(
@@ -3104,7 +3164,10 @@ impl SqliteStore {
         let name = name.to_string();
         let version = state.version;
         let data = Arc::new(crate::wire::encode_hash_state(state));
-        let label_commit = label_commit.map(|c| (c.replace, Arc::<[LabelMutationOp]>::from(c.ops)));
+        let label_commit = label_commit.map(|c| {
+            let ops = (!c.ops.is_empty()).then(|| Arc::<[LabelMutationOp]>::from(c.ops));
+            (c.replace, ops)
+        });
         let complete = state.bootstrapped && !state.mac_mismatch_fatal;
         Box::pin(async move {
             self.with_retry("commit_app_state", || {
@@ -3113,22 +3176,25 @@ impl SqliteStore {
                 let mac_batch = mac_batch.clone();
                 let label_commit = label_commit.clone();
                 Box::new(move |conn: &mut SqliteConnection| {
+                    if label_commit.is_none() && matches!(mac_batch, OwnedAppStateMacBatch::None) {
+                        return upsert_app_state_version(conn, &name, &data, device_id);
+                    }
                     conn.transaction(|conn| {
-                        let label_applied = apply_sqlite_label_commit(
+                        let label_storage = apply_sqlite_label_commit(
                             conn,
                             &name,
                             label_commit
                                 .as_ref()
-                                .map(|(replace, ops)| (*replace, ops.as_ref())),
+                                .map(|(replace, ops)| (*replace, ops.as_deref().unwrap_or_default())),
                             device_id,
                         )?;
                         upsert_app_state_version(conn, &name, &data, device_id)?;
-                        if label_applied {
-                            use diesel::sql_types::{BigInt, Bool, Integer, Text};
-                            diesel::sql_query("UPDATE app_state_versions SET label_version = ?1, label_complete = ?2 WHERE name = ?3 AND device_id = ?4")
+                        if let Some(storage) = label_storage {
+                            use diesel::sql_types::{BigInt, Integer, Text};
+                            diesel::sql_query("UPDATE app_state_versions SET label_version = ?1, label_flags = ?2 WHERE name = ?3 AND device_id = ?4")
                                 .into_boxed::<diesel::sqlite::Sqlite>()
                                 .bind::<BigInt, _>(version as i64)
-                                .bind::<Bool, _>(complete)
+                                .bind::<Integer, _>(storage.flags(complete))
                                 .bind::<Text, _>(&name)
                                 .bind::<Integer, _>(device_id)
                                 .execute(conn)?;
@@ -3206,42 +3272,23 @@ impl SqliteStore {
         device_id: i32,
     ) -> StoreFuture<'_, Result<ChatLabelsView>> {
         Box::pin(async move {
-            if self.reads.is_none() && !self.snapshot_safe && self.pool.max_size() > 1 {
-                // Non-WAL / shared-cache multi-connection pools cannot hold a long-lived
-                // reader transaction without hitting SQLITE_LOCKED on shared cache, so
-                // claim every pool permit around this 4-query read inside this function
-                // alone (keeping generic `read_erased<T>` single-branch).
-                let permits = self
-                    .db_semaphore
-                    .clone()
-                    .acquire_many_owned(self.pool.max_size())
-                    .await
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
-                let pool = self.pool.clone();
-                return crate::pool::spawn_blocking(move || {
-                    let _permits = permits;
-                    let mut conn = pool
-                        .get()
-                        .map_err(|e| StoreError::Connection(Box::new(e)))?;
-                    read_sqlite_chat_labels(&mut conn, device_id)
-                })
-                .await
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
-            }
-            // Route through `read_query::<_, bool>` (already monomorphized) so
+            // Reuse `read_erased::<bool>` so
             // `ChatLabelsView` doesn't stamp out a fresh `read_erased`/`SharedSqlite::read`
             // / `BlockingTask` harness copy in .text.
             let slot: Arc<std::sync::Mutex<Option<ChatLabelsView>>> =
                 Arc::new(std::sync::Mutex::new(None));
             let slot_writer = Arc::clone(&slot);
-            self.read_query(move |conn| -> Result<bool> {
-                let view = read_sqlite_chat_labels(conn, device_id)?;
-                let mut guard = slot_writer
-                    .lock()
-                    .map_err(|_| StoreError::Database("chat labels mutex poisoned".into()))?;
-                *guard = Some(view);
-                Ok(true)
-            })
+            self.read_erased(
+                Box::new(move |conn| -> Result<bool> {
+                    let view = read_sqlite_chat_labels(conn, device_id)?;
+                    let mut guard = slot_writer
+                        .lock()
+                        .map_err(|_| StoreError::Database("chat labels mutex poisoned".into()))?;
+                    *guard = Some(view);
+                    Ok(true)
+                }),
+                ReadScope::Snapshot,
+            )
             .await?;
             let mut guard = slot
                 .lock()
@@ -3268,7 +3315,7 @@ impl SqliteStore {
                 .filter(app_state_mutation_macs::device_id.eq(device_id))
                 .first(conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(res)
         })
         .await
@@ -3302,11 +3349,11 @@ impl SqliteStore {
                     .filter(app_state_mutation_macs::index_mac.eq_any(chunk_slices))
                     .filter(app_state_mutation_macs::device_id.eq(device_id))
                     .load_iter::<(AppStateIndexMac, Vec<u8>), diesel::connection::DefaultLoadingMode>(&mut *conn)
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                    .map_err(database_error)?;
                 // Rows with a non-32-byte index_mac cannot have come from the
                 // 32-byte keys we just queried; skip defensively.
                 for row in rows {
-                    let (AppStateIndexMac(key), value) = row.map_err(|e| StoreError::Database(Box::new(e)))?;
+                    let (AppStateIndexMac(key), value) = row.map_err(database_error)?;
                     if let Some(key) = key {
                         out.insert(key, value);
                     }
@@ -3489,9 +3536,9 @@ impl SignalStore for SqliteStore {
                     .filter(sessions::address.eq_any(chunk.iter().map(|a| a.as_ref())))
                     .filter(sessions::device_id.eq(device_id))
                     .load_iter::<(Arc<str>, Vec<u8>), diesel::connection::DefaultLoadingMode>(conn)
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                    .map_err(database_error)?;
                 for row in rows {
-                    let (address, record) = row.map_err(|e| StoreError::Database(Box::new(e)))?;
+                    let (address, record) = row.map_err(database_error)?;
                     out.push((address, Bytes::from(record)));
                 }
             }
@@ -3513,7 +3560,7 @@ impl SignalStore for SqliteStore {
                     .filter(sessions::device_id.eq(device_id)),
             ))
             .get_result(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(exists)
         })
         .await
@@ -3551,7 +3598,7 @@ impl SignalStore for SqliteStore {
                 .bind::<diesel::sql_types::Text, _>(user)
                 .load::<AddressRow>(conn)
                 .map(|rows| rows.into_iter().map(|row| row.address).collect())
-                .map_err(|e| StoreError::Database(Box::new(e)))
+                .map_err(database_error)
             })
             .await?;
         // Reuse the existing Vec<String> read pipeline rather than generating
@@ -3570,9 +3617,7 @@ impl SignalStore for SqliteStore {
         // re-check, so a stale absent answer skips a migration nothing retries.
         let pool = self.pool.clone();
         self.with_semaphore(move || -> Result<bool> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let conn = &mut *conn;
             let has_session = diesel::select(diesel::dsl::exists(
                 sessions::table
@@ -3584,7 +3629,7 @@ impl SignalStore for SqliteStore {
                     ),
             ))
             .get_result::<bool>(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             if has_session {
                 return Ok(true);
             }
@@ -3598,7 +3643,7 @@ impl SignalStore for SqliteStore {
                     ),
             ))
             .get_result::<bool>(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(has_identity)
         })
         .await
@@ -3733,7 +3778,7 @@ impl SignalStore for SqliteStore {
                 .filter(prekeys::device_id.eq(device_id))
                 .first(conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(res.map(Bytes::from))
         })
         .await
@@ -3755,9 +3800,9 @@ impl SignalStore for SqliteStore {
                     .filter(prekeys::id.eq_any(chunk))
                     .filter(prekeys::device_id.eq(device_id))
                     .load_iter::<(i32, Vec<u8>), diesel::connection::DefaultLoadingMode>(conn)
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                    .map_err(database_error)?;
                 for row in rows {
-                    let (id, key) = row.map_err(|e| StoreError::Database(Box::new(e)))?;
+                    let (id, key) = row.map_err(database_error)?;
                     out.push((id as u32, Bytes::from(key)));
                 }
             }
@@ -3844,7 +3889,7 @@ impl SignalStore for SqliteStore {
                 .filter(prekeys::device_id.eq(device_id))
                 .select(max(prekeys::id))
                 .first(conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(result.unwrap_or(0) as u32)
         })
         .await
@@ -3882,7 +3927,7 @@ impl SignalStore for SqliteStore {
                 .filter(signed_prekeys::device_id.eq(device_id))
                 .first(conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(res)
         })
         .await
@@ -3895,7 +3940,7 @@ impl SignalStore for SqliteStore {
                 .select((signed_prekeys::id, signed_prekeys::record))
                 .filter(signed_prekeys::device_id.eq(device_id))
                 .load(conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(results
                 .into_iter()
                 .map(|(id, record)| (id as u32, record))
@@ -4352,15 +4397,13 @@ impl ProtocolStore for SqliteStore {
         let device_id = self.device_id;
         let group_jid = group_jid.to_string();
         self.with_semaphore(move || -> Result<Vec<(String, bool)>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let rows: Vec<(String, i32)> = sender_key_devices::table
                 .select((sender_key_devices::device_jid, sender_key_devices::has_key))
                 .filter(sender_key_devices::group_jid.eq(&group_jid))
                 .filter(sender_key_devices::device_id.eq(device_id))
                 .load(&mut *conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(rows
                 .into_iter()
                 .map(|(jid, has_key)| (jid, has_key != 0))
@@ -4483,9 +4526,7 @@ impl ProtocolStore for SqliteStore {
         let device_id = self.device_id;
         let lid = lid.to_string();
         self.with_semaphore(move || -> Result<Option<LidPnMappingEntry>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let row: Option<(String, String, i64, String, i64)> = lid_pn_mapping::table
                 .select((
                     lid_pn_mapping::lid,
@@ -4498,7 +4539,7 @@ impl ProtocolStore for SqliteStore {
                 .filter(lid_pn_mapping::device_id.eq(device_id))
                 .first(&mut *conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(row.map(
                 |(lid, phone_number, created_at, learning_source, updated_at)| LidPnMappingEntry {
                     lid,
@@ -4518,9 +4559,7 @@ impl ProtocolStore for SqliteStore {
         let device_id = self.device_id;
         let phone = phone.to_string();
         self.with_semaphore(move || -> Result<Option<LidPnMappingEntry>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let row: Option<(String, String, i64, String, i64)> = lid_pn_mapping::table
                 .select((
                     lid_pn_mapping::lid,
@@ -4534,7 +4573,7 @@ impl ProtocolStore for SqliteStore {
                 .order(lid_pn_mapping::updated_at.desc())
                 .first(&mut *conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(row.map(
                 |(lid, phone_number, created_at, learning_source, updated_at)| LidPnMappingEntry {
                     lid,
@@ -4587,7 +4626,7 @@ impl ProtocolStore for SqliteStore {
         self.with_semaphore(move || -> Result<Vec<LidPnMappingEntry>> {
             let mut conn = pool
                 .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+                .map_err(connection_error)?;
             let rows = lid_pn_mapping::table
                 .select((
                     lid_pn_mapping::lid,
@@ -4598,7 +4637,7 @@ impl ProtocolStore for SqliteStore {
                 ))
                 .filter(lid_pn_mapping::device_id.eq(device_id))
                 .load_iter::<(String, String, i64, String, i64), diesel::connection::DefaultLoadingMode>(&mut *conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             rows.map(|row| {
                 let (lid, phone_number, created_at, learning_source, updated_at) = row?;
                 Ok(LidPnMappingEntry {
@@ -4610,7 +4649,7 @@ impl ProtocolStore for SqliteStore {
                 })
             })
             .collect::<QueryResult<Vec<_>>>()
-            .map_err(|e| StoreError::Database(Box::new(e)))
+            .map_err(database_error)
         })
         .await
     }
@@ -4638,7 +4677,7 @@ impl ProtocolStore for SqliteStore {
                 .do_update()
                 .set(base_keys::base_key.eq(&base_key))
                 .execute(conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -4662,7 +4701,7 @@ impl ProtocolStore for SqliteStore {
                 .filter(base_keys::device_id.eq(device_id))
                 .first(conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(stored_key.as_ref() == Some(&current_base_key))
         })
         .await
@@ -4680,7 +4719,7 @@ impl ProtocolStore for SqliteStore {
                     .filter(base_keys::device_id.eq(device_id)),
             )
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -4719,7 +4758,7 @@ impl ProtocolStore for SqliteStore {
                 raw_id: raw_id_i32,
             }
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -4792,16 +4831,14 @@ impl ProtocolStore for SqliteStore {
         let device_id = self.device_id;
         let user = user.to_string();
         self.with_semaphore(move || -> Result<Option<DeviceListRecord>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let row: Option<DeviceRegistryRow> = device_registry::table
                 .select(DEVICE_REGISTRY_COLUMNS)
                 .filter(device_registry::user_id.eq(&user))
                 .filter(device_registry::device_id.eq(device_id))
                 .first(&mut *conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             row.map(device_registry_row_to_record).transpose()
         })
         .await
@@ -4817,9 +4854,7 @@ impl ProtocolStore for SqliteStore {
         let device_id = self.device_id;
         let users: Vec<String> = users.iter().map(|user| user.to_string()).collect();
         self.with_semaphore(move || -> Result<Vec<DeviceListRecord>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let mut records = Vec::with_capacity(users.len());
             for chunk in users.chunks(ID_PARAM_CHUNK) {
                 let rows: Vec<DeviceRegistryRow> = device_registry::table
@@ -4827,7 +4862,7 @@ impl ProtocolStore for SqliteStore {
                     .filter(device_registry::user_id.eq_any(chunk.iter().map(String::as_str)))
                     .filter(device_registry::device_id.eq(device_id))
                     .load(&mut *conn)
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                    .map_err(database_error)?;
                 for row in rows {
                     records.push(device_registry_row_to_record(row)?);
                 }
@@ -4847,7 +4882,7 @@ impl ProtocolStore for SqliteStore {
                     .filter(device_registry::device_id.eq(device_id)),
             )
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -4863,7 +4898,7 @@ impl ProtocolStore for SqliteStore {
                 .filter(group_metadata::device_id.eq(device_id))
                 .first(conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(row)
         })
         .await
@@ -4889,7 +4924,7 @@ impl ProtocolStore for SqliteStore {
                     group_metadata::updated_at.eq(now),
                 ))
                 .execute(conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -4905,7 +4940,7 @@ impl ProtocolStore for SqliteStore {
                     .filter(group_metadata::device_id.eq(device_id)),
             )
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -4921,9 +4956,7 @@ impl ProtocolStore for SqliteStore {
         let device_id = self.device_id;
         let jid = jid.to_string();
         self.with_semaphore(move || -> Result<Option<TcTokenEntry>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             // The full primary key bounds this lookup without Diesel's bound LIMIT.
             let row: Option<(Vec<u8>, i64, Option<i64>)> = tc_tokens::table
                 .select((
@@ -4935,7 +4968,7 @@ impl ProtocolStore for SqliteStore {
                 .filter(tc_tokens::device_id.eq(device_id))
                 .get_result(&mut *conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(
                 row.map(|(token, token_timestamp, sender_timestamp)| TcTokenEntry {
                     token,
@@ -4958,9 +4991,7 @@ impl ProtocolStore for SqliteStore {
         let device_id = self.device_id;
         let wanted = jids.to_vec();
         self.with_semaphore(move || -> Result<Vec<Option<TcTokenEntry>>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let mut found: std::collections::HashMap<String, TcTokenEntry> =
                 std::collections::HashMap::with_capacity(wanted.len());
             // Chunked so a large tracked set cannot exceed SQLite's bound-
@@ -4976,7 +5007,7 @@ impl ProtocolStore for SqliteStore {
                     .filter(tc_tokens::jid.eq_any(chunk))
                     .filter(tc_tokens::device_id.eq(device_id))
                     .load(&mut *conn)
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                    .map_err(database_error)?;
                 for (jid, token, token_timestamp, sender_timestamp) in rows {
                     found.insert(
                         jid,
@@ -5017,7 +5048,7 @@ impl ProtocolStore for SqliteStore {
                     tc_tokens::updated_at.eq(now),
                 ))
                 .execute(conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -5033,7 +5064,7 @@ impl ProtocolStore for SqliteStore {
                     .filter(tc_tokens::device_id.eq(device_id)),
             )
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -5046,7 +5077,7 @@ impl ProtocolStore for SqliteStore {
                 .select(tc_tokens::jid)
                 .filter(tc_tokens::device_id.eq(device_id))
                 .load(conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(jids)
         })
         .await
@@ -5181,7 +5212,7 @@ impl ProtocolStore for SqliteStore {
                     tc_tokens::updated_at.eq(now),
                 ))
                 .execute(conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -5811,9 +5842,7 @@ impl MsgSecretStore for SqliteStore {
         let sender = sender.to_string();
         let msg_id = msg_id.to_string();
         self.with_semaphore(move || -> Result<Option<StoredMessageSecret>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let row: Option<(Vec<u8>, i64)> = msg_secrets::table
                 .select((msg_secrets::secret, msg_secrets::message_ts))
                 .filter(msg_secrets::chat.eq(&chat))
@@ -5822,7 +5851,7 @@ impl MsgSecretStore for SqliteStore {
                 .filter(msg_secrets::device_id.eq(device_id))
                 .first(&mut *conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             row.map(|(secret, message_ts)| {
                 StoredMessageSecret::from_stored_bytes(&secret, message_ts)
             })
@@ -5939,9 +5968,7 @@ impl DeviceStore for SqliteStore {
         let extra_data = extra_content.map(|b| b.to_vec());
 
         crate::pool::spawn_blocking(move || -> Result<()> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
 
             let timestamp = timestamp.seconds().unwrap_or_else(wacore::time::now_secs);
 
@@ -5954,7 +5981,7 @@ impl DeviceStore for SqliteStore {
 
             diesel::sql_query(query)
                 .execute(&mut *conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
 
             // Save extra content if provided
             if let Some(data) = extra_data {
@@ -5965,7 +5992,7 @@ impl DeviceStore for SqliteStore {
             Ok(())
         })
         .await
-        .map_err(|e| StoreError::Database(Box::new(e)))??;
+        .map_err(database_error)??;
 
         self.await_commit_barrier().await?;
         Ok(())
@@ -12065,7 +12092,11 @@ mod lifecycle_tests {
     /// type. `pragma_table_info` is what makes this track the real schema, so a
     /// column added later is covered without editing the helper.
     fn seed_account_scoped_rows(conn: &mut SqliteConnection, device_id: i32) {
-        for table in ACCOUNT_SCOPED_TABLES {
+        use diesel::connection::SimpleConnection;
+
+        conn.batch_execute(CREATE_LABEL_ENTRIES)
+            .expect("create label entries");
+        for table in account_scoped_tables(conn).expect("account tables") {
             #[derive(QueryableByName)]
             struct Column {
                 #[diesel(sql_type = diesel::sql_types::Text)]
@@ -12121,8 +12152,8 @@ mod lifecycle_tests {
     fn scoped_row_counts(store: &SqliteStore, device_id: i32) -> Vec<(String, i64)> {
         let pool = store.pool.clone();
         let mut conn = pool.get().expect("a connection");
-        ACCOUNT_SCOPED_TABLES
-            .iter()
+        account_scoped_tables(&mut conn)
+            .expect("account tables")
             .map(|table| {
                 #[derive(QueryableByName)]
                 struct Count {
@@ -12136,7 +12167,7 @@ mod lifecycle_tests {
                 .get_result::<Count>(&mut *conn)
                 .unwrap_or_else(|e| panic!("count {table}: {e}"))
                 .n;
-                ((*table).to_string(), n)
+                (table.to_string(), n)
             })
             .collect()
     }
@@ -12159,6 +12190,9 @@ mod lifecycle_tests {
 
         let pool = store.pool.clone();
         let mut conn = pool.get().expect("a connection");
+        use diesel::connection::SimpleConnection;
+        conn.batch_execute(CREATE_LABEL_ENTRIES)
+            .expect("create label entries");
         let found: Vec<TableName> = diesel::sql_query(
             "SELECT m.name AS name FROM sqlite_master AS m \
              WHERE m.type = 'table' \
@@ -12171,9 +12205,9 @@ mod lifecycle_tests {
         .expect("schema scan");
 
         let found: HashSet<String> = found.into_iter().map(|t| t.name).collect();
-        let listed: HashSet<String> = ACCOUNT_SCOPED_TABLES
-            .iter()
-            .map(|t| (*t).to_string())
+        let listed: HashSet<String> = account_scoped_tables(&mut conn)
+            .expect("account tables")
+            .map(str::to_owned)
             .collect();
         assert_eq!(
             found, listed,

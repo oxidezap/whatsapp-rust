@@ -24,7 +24,7 @@ diesel::table! {
         state_data -> Binary,
         device_id -> Integer,
         label_version -> Nullable<BigInt>,
-        label_complete -> Nullable<Bool>,
+        label_flags -> Nullable<Integer>,
     }
 }
 
@@ -35,31 +35,6 @@ diesel::table! {
         base_key -> Binary,
         device_id -> Integer,
         created_at -> Integer,
-    }
-}
-
-diesel::table! {
-    chat_label_memberships (device_id, label_id, chat_jid) {
-        device_id -> Integer,
-        label_id -> Text,
-        chat_jid -> Text,
-        action_timestamp_ms -> Nullable<BigInt>,
-    }
-}
-
-diesel::table! {
-    chat_labels (device_id, label_id) {
-        device_id -> Integer,
-        label_id -> Text,
-        name -> Text,
-        color -> Nullable<Integer>,
-        predefined_id -> Nullable<Integer>,
-        order_index -> Nullable<Integer>,
-        is_active -> Nullable<Bool>,
-        list_type -> Nullable<Integer>,
-        is_immutable -> Nullable<Bool>,
-        mute_end_time_ms -> Nullable<BigInt>,
-        action_timestamp_ms -> Nullable<BigInt>,
     }
 }
 
@@ -206,8 +181,6 @@ diesel::allow_tables_to_appear_in_same_query!(
     app_state_mutation_macs,
     app_state_versions,
     base_keys,
-    chat_label_memberships,
-    chat_labels,
     device,
     device_registry,
     group_metadata,

@@ -24,6 +24,51 @@ fn membership(label_id: &str, chat: &str) -> ChatLabelMembership {
 }
 
 #[tokio::test]
+async fn empty_label_snapshot_needs_no_projection_tables() {
+    #[derive(diesel::QueryableByName)]
+    struct TableCount {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        n: i64,
+    }
+
+    let fixture = fixture::Fixture::new();
+    let db = SqliteDatabase::open(&fixture.url(), Default::default())
+        .await
+        .unwrap();
+    let store = db.provision_device(1).await.unwrap();
+    store
+        .commit_snapshot_with_labels(
+            "regular",
+            HashState {
+                bootstrapped: true,
+                ..Default::default()
+            },
+            &[],
+            Some(LabelCommit {
+                replace: true,
+                ops: &[],
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(store.read_chat_labels().await.unwrap().is_complete_empty());
+
+    let count = db
+        .shared()
+        .read(|conn| {
+            diesel::sql_query(
+                "SELECT count(*) AS n FROM sqlite_schema WHERE name = 'chat_label_entries'",
+            )
+            .get_result::<TableCount>(conn)
+            .map(|row| row.n)
+            .map_err(|e| StoreError::Database(Box::new(e)))
+        })
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[tokio::test]
 async fn label_migration_down_and_up_preserves_collection_version() {
     let fixture = fixture::Fixture::new();
     let db = SqliteDatabase::open(&fixture.url(), Default::default())
@@ -91,7 +136,7 @@ async fn incomplete_label_metadata_invalidates_projection() {
     db.shared()
         .run(|conn| {
             conn.batch_execute(
-                "UPDATE app_state_versions SET label_complete = NULL WHERE name = 'regular'",
+                "UPDATE app_state_versions SET label_flags = NULL WHERE name = 'regular'",
             )
             .map_err(|e| StoreError::Database(Box::new(e)))
         })
@@ -129,10 +174,12 @@ async fn incomplete_label_metadata_invalidates_projection() {
     let count = db
         .shared()
         .run(|conn| {
-            diesel::sql_query("SELECT COUNT(*) AS count FROM chat_labels WHERE device_id = 1")
-                .get_result::<RowCount>(conn)
-                .map(|row| row.count)
-                .map_err(|e| StoreError::Database(Box::new(e)))
+            diesel::sql_query(
+                "SELECT COUNT(*) AS count FROM chat_label_entries WHERE device_id = 1",
+            )
+            .get_result::<RowCount>(conn)
+            .map(|row| row.count)
+            .map_err(|e| StoreError::Database(Box::new(e)))
         })
         .await
         .unwrap();

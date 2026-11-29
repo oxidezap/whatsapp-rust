@@ -4,6 +4,31 @@ use diesel::result::QueryResult;
 use diesel::sql_types::{BigInt, Binary, Bool, Integer, Nullable, Text};
 use diesel::sqlite::Sqlite;
 
+#[derive(QueryId)]
+pub(crate) struct UpsertAppStateVersion<'a> {
+    pub name: &'a str,
+    pub data: &'a [u8],
+    pub device_id: i32,
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertAppStateVersion<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertAppStateVersion<'_> {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        out.unsafe_to_cache_prepared();
+        out.push_sql("INSERT INTO app_state_versions (name, state_data, device_id) VALUES (");
+        out.push_bind_param::<Text, _>(&self.name)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Binary, _>(&self.data)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(
+            ") ON CONFLICT (name, device_id) DO UPDATE SET state_data = excluded.state_data",
+        );
+        Ok(())
+    }
+}
+
 macro_rules! device_upsert {
     ($first:ident: $first_value:ty => $first_sql:ty, $($column:ident: $value:ty => $sql:ty,)*) => {
         pub(crate) struct DeviceWrite<'a, const UPSERT: bool> {

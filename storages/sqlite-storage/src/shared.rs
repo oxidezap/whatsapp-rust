@@ -9,7 +9,10 @@ use diesel::sqlite::SqliteConnection;
 use std::sync::Arc;
 use wacore::store::error::{Result, StoreError};
 
-use crate::sqlite_store::{CommitBarrierHook, SqlitePool, SqliteStore, await_barrier_hook};
+use crate::sqlite_store::{
+    CommitBarrierHook, SqlitePool, SqliteStore, await_barrier_hook, connection_error,
+    database_error,
+};
 
 /// Clonable handle onto a [`SqliteStore`]'s connection pool and serialization
 /// semaphore. Obtained via [`SqliteStore::shared`]. Holding one does not keep any
@@ -91,19 +94,14 @@ impl SharedSqlite {
         F: FnOnce(&mut SqliteConnection) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
-        let permit = semaphore
-            .acquire_owned()
-            .await
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+        let permit = semaphore.acquire_owned().await.map_err(database_error)?;
         let result = crate::pool::spawn_blocking(move || -> Result<(T, _)> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let result = f(&mut conn)?;
             Ok((result, permit))
         })
         .await
-        .map_err(|e| StoreError::Database(Box::new(e)))??;
+        .map_err(database_error)??;
         let (result, permit) = result;
         await_barrier_hook(&commit_barrier).await?;
         drop(permit);
