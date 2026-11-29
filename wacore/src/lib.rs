@@ -82,3 +82,11 @@ pub mod webp;
 pub mod version;
 pub mod xml;
 mod zip;
+
+#[cfg(feature = "voip")]
+wacore_derive::verify_generated_protobuf!(
+    "src/voip/mlow/tables.proto",
+    "src/voip/mlow/tables.desc",
+    "src/voip/mlow/tables.generated.rs",
+    "cargo xt tables-desc",
+);

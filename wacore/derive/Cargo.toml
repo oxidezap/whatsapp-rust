@@ -20,5 +20,12 @@ quote = "1.0"
 sha2 = { workspace = true, optional = true }
 syn = { version = "3.0", features = ["full"] }
 
+[dev-dependencies]
+tempfile = "3"
+
+[[test]]
+name = "protobuf_freshness"
+required-features = ["verify-protobuf"]
+
 [lints]
 workspace = true

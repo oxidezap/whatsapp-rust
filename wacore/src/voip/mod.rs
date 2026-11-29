@@ -5,13 +5,6 @@
 //! tests pass even when both directions are wrong identically, so known-answer vectors are
 //! the only real guard.
 
-wacore_derive::verify_generated_protobuf!(
-    "src/voip/mlow/tables.proto",
-    "src/voip/mlow/tables.desc",
-    "src/voip/mlow/tables.generated.rs",
-    "cargo xt tables-desc",
-);
-
 // RTC app-data envelope encoding moved to the neutral contract so the registry validates a
 // reaction without the engine. Re-exported for the historical path.
 pub use crate::voip_control::app_data;
