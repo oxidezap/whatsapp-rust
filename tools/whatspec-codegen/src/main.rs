@@ -465,9 +465,17 @@ fn build(ir: &Ir, wa_version: &str) -> Result<Vec<Artifact>> {
 }
 
 fn write(root: &Path, artifacts: &[Artifact]) -> Result<()> {
-    for a in artifacts {
+    let prepared = artifacts
+        .iter()
+        .map(|a| {
+            finalize(root, a)
+                .with_context(|| format!("formatting {}", a.path))
+                .map(|content| (a, content))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    for (a, content) in prepared {
         let path = root.join(a.path);
-        let content = finalize(root, a)?;
         // Leave the mtime alone when nothing changed: these files feed build
         // scripts whose rerun-if-changed would otherwise rebuild the workspace.
         if std::fs::read_to_string(&path).is_ok_and(|old| old == content) {
@@ -689,6 +697,47 @@ mod tests {
     fn repo_root_holds_the_workspace_manifest() {
         assert!(repo_root().join("Cargo.toml").is_file());
         assert!(repo_root().join("wacore/src/iq/abprops.rs").is_file());
+    }
+
+    #[test]
+    fn write_keeps_artifacts_unchanged_when_later_formatting_fails() {
+        let root = repo_root()
+            .join("target/whatspec-codegen")
+            .join(format!("write-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("target")).unwrap();
+        std::fs::write(root.join("target/whatspec-codegen"), "blocked").unwrap();
+        let operations = "mex_operations.rs";
+        let shapes = "mex_debug_shapes.rs";
+        std::fs::write(root.join(operations), "fn old_operation() {}\n").unwrap();
+        std::fs::write(root.join(shapes), "struct OldShape;\n").unwrap();
+
+        let result = write(
+            &root,
+            &[
+                Artifact {
+                    path: operations,
+                    content: "fn new_operation() {}\n".into(),
+                    rust: false,
+                },
+                Artifact {
+                    path: shapes,
+                    content: "struct NewShape;\n".into(),
+                    rust: true,
+                },
+            ],
+        );
+        let written_operations = std::fs::read_to_string(root.join(operations)).unwrap();
+        let written_shapes = std::fs::read_to_string(root.join(shapes)).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+
+        let error = result.unwrap_err();
+        assert_eq!(error.to_string(), "formatting mex_debug_shapes.rs");
+        assert!(
+            error.downcast_ref::<std::io::Error>().is_some(),
+            "{error:#}"
+        );
+        assert_eq!(written_operations, "fn old_operation() {}\n");
+        assert_eq!(written_shapes, "struct OldShape;\n");
     }
 
     fn ir_from(files: &[(&str, String)]) -> Ir {
