@@ -27,7 +27,7 @@ pub enum Task {
     WaitForMock,
     /// Reject direct native pool references outside the SQLite platform shim.
     GuardSqliteShim,
-    /// Validate a release version before publishing and emit version/tag outputs.
+    /// Validate published package versions and emit version/tag outputs.
     ReleaseVersion,
     /// Create the requested release tag only if it is absent remotely.
     ReleaseTag,
@@ -380,17 +380,12 @@ pub fn run_task(root: &Path, task: Task) -> Result<()> {
             );
         }
         Task::ReleaseVersion => {
-            let text = std::fs::read_to_string(root.join("Cargo.toml"))?;
-            let version = text
-                .lines()
-                .find(|l| l.starts_with("version"))
-                .and_then(|l| l.split('"').nth(1))
-                .context("package version missing")?;
+            let version = super::package_consumers::release_version(root)?.to_string();
             ensure!(
-                version_valid(version),
+                version_valid(&version),
                 "refusing release: expected MAJOR.MINOR.PATCH[-prerelease], no build metadata"
             );
-            output("version", version)?;
+            output("version", &version)?;
             output("tag", &format!("v{version}"))?;
         }
         Task::ReleaseTag => {

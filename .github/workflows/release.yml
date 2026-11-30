@@ -36,7 +36,7 @@ jobs:
         with:
           toolchain: 1.100.0
 
-      - name: Extract and validate version
+      - name: Validate workspace release versions
         id: version
         run: cargo xt ci workflow release-version
   validate:

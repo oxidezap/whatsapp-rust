@@ -1,12 +1,13 @@
 [package]
 name = "wacore"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version.workspace = true
 authors = ["João Lucas <jlucaso@hotmail.com>"]
 license = "MIT"
 repository = "https://github.com/oxidezap/whatsapp-rust"
 description = "Core WhatsApp protocol implementation without runtime dependencies"
+exclude = ["/src/voip/mlow/testdata/wasm_fe.cbor.zst"]
 # Only the explicit [[bench]] targets below are built; never auto-discover benches/*.rs, so a stray
 # untracked file on a reused CI runner can't get compiled as a phantom bench.
 autobenches = false
