@@ -2142,6 +2142,62 @@ mod tests {
         assert_eq!(stats.gaps_skipped, 0);
     }
 
+    // Packets of a multi-slice picture arrive out of order -- its marker before slices sent
+    // ahead of it, and the next picture's first packet before this one's last -- within the hold.
+    // The picture still comes out whole, once, and the next one after it: no late slice is
+    // discarded as belonging to a picture already completed.
+    #[test]
+    fn a_held_receiver_keeps_reordered_slices_of_a_multislice_picture() {
+        let call_key: Vec<u8> = (0u8..32).collect();
+        let me = "111111111111111:0@lid";
+        let peer = "222222222222222:0@lid";
+        let mut tx = VideoPipeline::new(&video_params(&call_key, me, peer)).unwrap();
+        let mut rx = VideoPipeline::new(&video_params(&call_key, peer, me)).unwrap();
+        // Three slices of one P picture, the middle one fragmented, then a one-slice picture.
+        let slice = |first_mb: u8, len: usize| {
+            let mut nal = vec![0x41, first_mb];
+            nal.extend((0..len).map(|i| (i % 251) as u8 | 1));
+            nal
+        };
+        let annex_b = |nals: &[Vec<u8>]| {
+            nals.iter()
+                .flat_map(|nal| [&[0, 0, 0, 1][..], nal].concat())
+                .collect::<Vec<u8>>()
+        };
+        // `first_mb_in_slice` 0, 1 and 2.
+        let picture = annex_b(&[slice(0x80, 300), slice(0x40, 3_000), slice(0x60, 300)]);
+        let next = annex_b(&[slice(0x80, 200)]);
+        // A picture before them, in order, so the stream is under way.
+        let before = annex_b(&[slice(0x80, 100)]);
+        let mut completed = Vec::new();
+        for packet in tx.protect_video(&before) {
+            let (_, aus, _, _) = rx.unprotect_video_packet_held(&packet, 0).unwrap();
+            completed.extend(aus.into_iter().map(|(_, au, _)| au));
+        }
+        let mut packets = tx.protect_video(&picture);
+        assert!(packets.len() >= 5, "the middle slice spans FU-A fragments");
+        let last = packets.len() - 1;
+        packets.extend(tx.protect_video(&next));
+        // Marker first, then the rest of the picture backwards, with the next picture's packet
+        // ahead of the picture's first.
+        let mut order: Vec<usize> = (0..=last).rev().collect();
+        order.insert(last, last + 1);
+        for (now, index) in (0u64..).zip(order) {
+            completed.extend(
+                rx.unprotect_video_packet_held(&packets[index], now * 5)
+                    .unwrap()
+                    .1
+                    .into_iter()
+                    .map(|(_, au, _)| au),
+            );
+        }
+        assert_eq!(completed, [before, picture, next]);
+        let stats = rx.take_reassembly_stats();
+        assert_eq!(stats.depacketizer.packets_completed_timestamp, 0);
+        assert_eq!(stats.depacketizer.packets_stale_timestamp, 0);
+        assert_eq!(stats.fec.gaps_skipped, 0);
+    }
+
     // A received carrier's audio went out when it arrived; a rebuilt one's never did, and is
     // handed over from reassembly instead.
     #[test]
