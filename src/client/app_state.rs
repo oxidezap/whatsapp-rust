@@ -2808,7 +2808,7 @@ impl Client {
                 .process_prepared_patch_list_tracking_baseline(
                     prepared,
                     true,
-                    &mut baseline_established,
+                    Some(&mut baseline_established),
                 )
                 .await
             {

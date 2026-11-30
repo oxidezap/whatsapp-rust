@@ -1698,7 +1698,7 @@ impl AppStateProcessor {
         prepared: PreparedPatchList,
         validate_macs: bool,
     ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
-        self.process_prepared_patch_list_tracking_baseline(prepared, validate_macs, &mut false)
+        self.process_prepared_patch_list_tracking_baseline(prepared, validate_macs, None)
             .await
     }
 
@@ -1708,7 +1708,7 @@ impl AppStateProcessor {
         &self,
         prepared: PreparedPatchList,
         validate_macs: bool,
-        baseline_established: &mut bool,
+        baseline_established: Option<&mut bool>,
     ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         let PreparedPatchList { list, error } = prepared;
         if let Some(error) = error {
@@ -1821,7 +1821,7 @@ impl AppStateProcessor {
             return Ok((Vec::new(), state, pl));
         }
 
-        Box::pin(self.process_patch_list_tracking_baseline(pl, validate_macs, &mut false)).await
+        Box::pin(self.process_patch_list_tracking_baseline(pl, validate_macs, None)).await
     }
 
     /// Process one patch list whose external blobs have already been inlined.
@@ -1829,13 +1829,14 @@ impl AppStateProcessor {
     /// If a later patch fails after earlier mutations were committed, the error
     /// contains [`AppStateProcessingErrorKind::CommittedMutations`]. Its mutations still require
     /// dispatch, and its state is the last committed cursor.
-    pub async fn process_patch_list(
+    pub fn process_patch_list(
         &self,
         pl: PatchList,
         validate_macs: bool,
-    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
-        self.process_patch_list_tracking_baseline(pl, validate_macs, &mut false)
-            .await
+    ) -> impl Future<Output = Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError>> + '_
+    {
+        // An async wrapper would retain another PatchList across the await.
+        self.process_patch_list_tracking_baseline(pl, validate_macs, None)
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.process_list", level = "debug", skip_all, fields(name = ?pl.name), err(Debug)))]
@@ -1843,7 +1844,7 @@ impl AppStateProcessor {
         &self,
         mut pl: PatchList,
         validate_macs: bool,
-        baseline_established: &mut bool,
+        mut baseline_established: Option<&mut bool>,
     ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         // Arc so each blocking closure's handoff is a refcount bump, not a map copy.
         let keys_map = Arc::new(self.prefetch_keys(&pl).await?);
@@ -1888,7 +1889,9 @@ impl AppStateProcessor {
                 validate_macs,
             ))
             .await?;
-            *baseline_established = true;
+            if let Some(established) = baseline_established.as_deref_mut() {
+                *established = true;
+            }
         }
 
         // WA Web AntiTampering: an unsynced collection (empty ltHash) can only be
@@ -1962,7 +1965,12 @@ impl AppStateProcessor {
             }
         }
         pl.patches = processed_patches;
-        *baseline_established |= starts_at_genesis && patch_count != 0;
+        if starts_at_genesis
+            && patch_count != 0
+            && let Some(established) = baseline_established.as_deref_mut()
+        {
+            *established = true;
+        }
 
         // Handle case where we only have a snapshot and no patches
         if pl.patches.is_empty() && pl.snapshot.is_some() {
@@ -2024,7 +2032,9 @@ impl AppStateProcessor {
                     regular_label_commit(collection_name, empty_genesis, &[]),
                 )
                 .await?;
-            *baseline_established |= empty_genesis;
+            if empty_genesis && let Some(established) = baseline_established {
+                *established = true;
+            }
         }
 
         Ok((progress.new_mutations, progress.state, pl))
