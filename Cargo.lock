@@ -5786,7 +5786,7 @@ dependencies = [
  "buffa-descriptor",
  "bytes",
  "codspeed-divan-compat",
- "hashbrown 0.15.5",
+ "hashbrown 0.17.1",
  "heck",
  "prettyplease 0.3.0",
  "quote",

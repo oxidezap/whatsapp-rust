@@ -27,7 +27,7 @@ protobuf-reference = [
 
 [dependencies]
 bytes = { workspace = true }
-hashbrown = { version = "0.15.5", default-features = false, features = ["default-hasher", "serde"] }
+hashbrown = { version = "0.17.1", default-features = false, features = ["default-hasher", "serde"] }
 serde = { workspace = true }
 serde_repr = { version = "0.1", optional = true }
 thiserror = { workspace = true }
