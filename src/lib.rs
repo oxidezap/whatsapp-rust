@@ -414,6 +414,7 @@ pub(crate) mod test_alloc {
     }
 }
 
+pub use features::ChatLabelsRebuild;
 /// The app-state collections, named as they appear on the wire. Part of the
 /// public surface because [`Client::resync_app_state`] takes them.
 ///
@@ -426,6 +427,9 @@ pub use wacore::client_profile::{ClientProfile, WebSubPlatform};
 pub use wacore::store::traits::StoredMessageSecret;
 /// Optional metrics emission (the `metrics` feature). No-op when the feature is off.
 pub use wacore::telemetry;
+pub use wacore::types::labels::{
+    ChatLabel, ChatLabelMembership, ChatLabelsSyncState, ChatLabelsView,
+};
 pub use wacore::types::message_ref::{
     MessageId, MessageRef, MessageRefError, NewsletterMessageRef, ServerMessageId, StanzaId,
 };

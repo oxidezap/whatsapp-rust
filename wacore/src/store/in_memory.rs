@@ -18,6 +18,9 @@ use crate::appstate::hash::HashState;
 use crate::store::Device;
 use crate::store::error::Result;
 use crate::store::traits::*;
+use crate::types::labels::{
+    ChatLabel, ChatLabelsView, LabelCommit, LabelMutationOp, build_chat_labels_view,
+};
 use async_lock::Mutex;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -435,6 +438,16 @@ impl Equivalent<MsgGroupKey> for MsgGroupKeyRef<'_> {
     }
 }
 
+#[derive(Default)]
+struct InMemoryLabelProjection {
+    /// Materialized `label_edit` definitions from `regular`.
+    chat_labels: HashMap<String, ChatLabel>,
+    /// Materialized `(label_id, chat_jid) -> action_timestamp_ms` from `regular`.
+    chat_label_memberships: HashMap<(String, String), Option<i64>>,
+    /// `(version, complete)` for the materialized `regular` label projection.
+    sync_state: Option<(u64, bool)>,
+}
+
 /// Inner state protected by the mutex.
 #[derive(Default)]
 struct InMemoryState {
@@ -447,10 +460,13 @@ struct InMemoryState {
 
     // --- AppSync ---
     sync_keys: HashMap<Vec<u8>, AppStateSyncKey>,
-    latest_sync_key_id: Option<Vec<u8>>,
+    // Box<[u8]> is 16B vs Vec's 24B so adding `labels: Option<Box<...>>` (8B) keeps
+    // `InMemoryState` at zero net size growth for sessions without label state.
+    latest_sync_key_id: Option<Box<[u8]>>,
     versions: HashMap<String, HashState>,
     /// Raw value MACs indexed by [`MutationMacKey`].
     mutation_macs: MutationMacMap,
+    labels: Option<Box<InMemoryLabelProjection>>,
 
     // --- Protocol ---
     /// Unified per-device sender key tracking: group_jid -> (device_jid -> has_key)
@@ -992,6 +1008,73 @@ impl SignalStore for InMemoryBackend {
 // AppSyncStore
 // ---------------------------------------------------------------------------
 
+fn apply_in_memory_label_commit(
+    s: &mut InMemoryState,
+    name: &str,
+    state: &HashState,
+    prev_version: Option<&HashState>,
+    commit: Option<LabelCommit<'_>>,
+) {
+    let Some(commit) = commit else {
+        return;
+    };
+    if name != crate::appstate::schemas::WAPatchName::Regular.as_str() {
+        return;
+    }
+    let fresh_genesis =
+        prev_version.is_none_or(|prev| prev.version == 0 && prev.hash == [0u8; 128]);
+    if commit.replace || fresh_genesis {
+        if let Some(proj) = s.labels.as_deref_mut() {
+            proj.chat_labels.clear();
+            proj.chat_label_memberships.clear();
+            proj.sync_state = None;
+        }
+    } else if s
+        .labels
+        .as_deref()
+        .and_then(|proj| proj.sync_state.map(|(version, _)| version))
+        != prev_version.map(|prev| prev.version)
+    {
+        s.labels = None;
+        return;
+    }
+    let proj = s
+        .labels
+        .get_or_insert_with(|| Box::new(InMemoryLabelProjection::default()));
+    for op in commit.ops {
+        match op {
+            LabelMutationOp::UpsertLabel(label) => {
+                let mut merged = label.clone();
+                if merged.order_index.is_none()
+                    && let Some(prev) = proj.chat_labels.get(&merged.id)
+                {
+                    merged.order_index = prev.order_index;
+                }
+                proj.chat_labels.insert(merged.id.clone(), merged);
+            }
+            LabelMutationOp::DeleteLabel { label_id } => {
+                proj.chat_labels.remove(label_id);
+                proj.chat_label_memberships
+                    .retain(|(lid, _), _| lid != label_id);
+            }
+            LabelMutationOp::UpsertMembership(membership) => {
+                proj.chat_label_memberships.insert(
+                    (membership.label_id.clone(), membership.chat_jid.to_string()),
+                    membership.action_timestamp_ms,
+                );
+            }
+            LabelMutationOp::RemoveMembership { label_id, chat_jid } => {
+                proj.chat_label_memberships
+                    .remove(&(label_id.clone(), chat_jid.to_string()));
+            }
+        }
+    }
+    proj.sync_state = Some((
+        state.version,
+        state.bootstrapped && !state.mac_mismatch_fatal,
+    ));
+}
+
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl AppSyncStore for InMemoryBackend {
@@ -1002,7 +1085,7 @@ impl AppSyncStore for InMemoryBackend {
     async fn set_sync_key(&self, key_id: &[u8], key: AppStateSyncKey) -> Result<()> {
         let mut s = self.state.lock().await;
         s.sync_keys.insert(key_id.to_vec(), key);
-        s.latest_sync_key_id = Some(key_id.to_vec());
+        s.latest_sync_key_id = Some(Box::from(key_id));
         Ok(())
     }
 
@@ -1011,7 +1094,11 @@ impl AppSyncStore for InMemoryBackend {
     }
 
     async fn delete_version(&self, name: &str) -> Result<()> {
-        self.state.lock().await.versions.remove(name);
+        let mut s = self.state.lock().await;
+        s.versions.remove(name);
+        if name == crate::appstate::schemas::WAPatchName::Regular.as_str() {
+            s.labels = None;
+        }
         Ok(())
     }
 
@@ -1076,7 +1163,40 @@ impl AppSyncStore for InMemoryBackend {
         removed_index_macs: &[Vec<u8>],
         added: &[AppStateMutationMAC],
     ) -> Result<()> {
+        self.commit_patch_with_labels(name, state, removed_index_macs, added, None)
+            .await
+    }
+
+    async fn clear_mutation_macs(&self, name: &str) -> Result<()> {
+        self.state
+            .lock()
+            .await
+            .mutation_macs
+            .retain(|k, _| k.collection.as_ref() != name);
+        Ok(())
+    }
+
+    async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .latest_sync_key_id
+            .as_deref()
+            .map(<[u8]>::to_vec))
+    }
+
+    async fn commit_patch_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        removed_index_macs: &[Vec<u8>],
+        added: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
         let mut s = self.state.lock().await;
+        let prev = s.versions.get(name).cloned();
+        apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
         s.versions.insert(name.to_string(), state);
         for index_mac in removed_index_macs {
             s.mutation_macs.remove(&MutationMacKeyRef {
@@ -1096,17 +1216,68 @@ impl AppSyncStore for InMemoryBackend {
         Ok(())
     }
 
-    async fn clear_mutation_macs(&self, name: &str) -> Result<()> {
-        self.state
-            .lock()
-            .await
-            .mutation_macs
-            .retain(|k, _| k.collection.as_ref() != name);
+    async fn commit_snapshot_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        mutation_macs: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
+        let mut s = self.state.lock().await;
+        let prev = s.versions.get(name).cloned();
+        s.mutation_macs.retain(|k, _| k.collection.as_ref() != name);
+        for m in mutation_macs {
+            s.mutation_macs.insert(
+                MutationMacKey {
+                    collection: name.into(),
+                    index_mac: m.index_mac.as_slice().into(),
+                },
+                m.value_mac.as_slice().into(),
+            );
+        }
+        if label_commit.is_none() && name == crate::appstate::schemas::WAPatchName::Regular.as_str()
+        {
+            s.labels = None;
+        } else {
+            apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
+        }
+        s.versions.insert(name.to_string(), state);
         Ok(())
     }
 
-    async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>> {
-        Ok(self.state.lock().await.latest_sync_key_id.clone())
+    async fn set_version_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
+        let mut s = self.state.lock().await;
+        let prev = s.versions.get(name).cloned();
+        apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
+        s.versions.insert(name.to_string(), state);
+        Ok(())
+    }
+
+    async fn read_chat_labels(&self) -> Result<ChatLabelsView> {
+        let s = self.state.lock().await;
+        let Some(proj) = s.labels.as_deref() else {
+            return Ok(ChatLabelsView::uninitialized());
+        };
+        let hash_state = s
+            .versions
+            .get(crate::appstate::schemas::WAPatchName::Regular.as_str());
+        let raw_labels: Vec<ChatLabel> = proj.chat_labels.values().cloned().collect();
+        let raw_memberships: Vec<(String, String, Option<i64>)> = proj
+            .chat_label_memberships
+            .iter()
+            .map(|((label_id, chat_jid), ts)| (label_id.clone(), chat_jid.clone(), *ts))
+            .collect();
+        Ok(build_chat_labels_view(
+            hash_state,
+            proj.sync_state,
+            raw_labels,
+            raw_memberships,
+        ))
     }
 }
 
@@ -1881,6 +2052,7 @@ impl DeviceStore for InMemoryBackend {
             || !state.sender_keys.is_empty()
             || !state.sync_keys.is_empty()
             || !state.versions.is_empty()
+            || state.labels.is_some()
             || !state.mutation_macs.is_empty()
             || !state.sender_key_devices.is_empty()
             || !state.lid_mappings.is_empty()
@@ -1983,6 +2155,19 @@ impl DeviceStore for InMemoryBackend {
         for (k, v) in &state.mutation_macs {
             bytes += k.collection.len() + k.index_mac.len() + v.len();
         }
+        if let Some(proj) = state.labels.as_deref() {
+            bytes += size_of::<InMemoryLabelProjection>();
+            account!(proj.chat_labels, |k: &String, v: &ChatLabel| {
+                k.capacity() + v.id.capacity() + v.name.capacity()
+            });
+            account!(
+                proj.chat_label_memberships,
+                |(lid, jid): &(String, String), _: &Option<i64>| lid.capacity() + jid.capacity()
+            );
+            if proj.sync_state.is_some() {
+                rows += 1;
+            }
+        }
         account!(
             state.sender_key_devices,
             |k: &String, v: &HashMap<String, bool>| {
@@ -2053,7 +2238,7 @@ impl DeviceStore for InMemoryBackend {
             bytes += size_of::<Device>();
             rows += 1;
         }
-        bytes += state.latest_sync_key_id.as_ref().map_or(0, Vec::capacity);
+        bytes += state.latest_sync_key_id.as_ref().map_or(0, |b| b.len());
 
         crate::stats::StorageResourceReport {
             memory_bytes: Some(bytes as u64),
@@ -4369,5 +4554,52 @@ mod tests {
         assert_eq!(report.memory_bytes, None);
         assert_eq!(report.pages, None);
         assert_eq!(report.total_bytes(), 0, "an absent figure totals as zero");
+    }
+
+    #[tokio::test]
+    async fn resource_report_counts_and_clears_label_projection() {
+        let backend = InMemoryBackend::new();
+        let empty = backend.resource_report().await;
+        assert_eq!(empty.memory_bytes, Some(0));
+        assert_eq!(empty.pages, Some(0));
+
+        let chat_jid: wacore_binary::Jid = "12025550111@s.whatsapp.net".parse().unwrap();
+        let mut label = ChatLabel::new("10", "Customers");
+        label.list_type = Some(5);
+        let ops = [
+            LabelMutationOp::UpsertLabel(label),
+            LabelMutationOp::UpsertMembership(crate::types::labels::ChatLabelMembership::new(
+                "10", chat_jid,
+            )),
+        ];
+        backend
+            .commit_snapshot_with_labels(
+                "regular",
+                HashState {
+                    version: 1,
+                    hash: [1; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                &[],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &ops,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let populated = backend.resource_report().await;
+        assert!(populated.memory_bytes.unwrap() > size_of::<InMemoryLabelProjection>() as u64);
+        assert!(populated.pages.unwrap() >= 4);
+
+        backend.delete_version("regular").await.unwrap();
+        let cleared = backend.resource_report().await;
+        assert_eq!(cleared.pages, Some(0));
+        assert!(
+            populated.memory_bytes.unwrap() - cleared.memory_bytes.unwrap()
+                >= size_of::<InMemoryLabelProjection>() as u64
+        );
     }
 }

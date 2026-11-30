@@ -237,6 +237,29 @@ mod tests {
             self.macs.lock().await.retain(|(n, _), _| n != name);
             Ok(())
         }
+        async fn commit_snapshot_with_labels(
+            &self,
+            name: &str,
+            state: HashState,
+            mutation_macs: &[AppStateMutationMAC],
+            _label_commit: Option<wacore::types::labels::LabelCommit<'_>>,
+        ) -> StoreResult<()> {
+            if *self.fail_clear_macs.lock().await {
+                return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                    "injected clear_mutation_macs failure",
+                )));
+            }
+            let mut versions = self.versions.lock().await;
+            let mut macs = self.macs.lock().await;
+            macs.retain(|(n, _), _| n != name);
+            for m in mutation_macs {
+                macs.insert((name.to_string(), m.index_mac.clone()), m.value_mac.clone());
+            }
+            versions.insert(name.to_string(), state);
+            self.set_version_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
         async fn get_latest_sync_key_id(&self) -> StoreResult<Option<Vec<u8>>> {
             Ok(self.latest_key_id.lock().await.clone())
         }
@@ -3051,6 +3074,68 @@ mod tests {
             snapshot: None,
             snapshot_ref: None,
             error: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_terminal_snapshot_keeps_the_label_projection_partial() {
+        use wacore::types::labels::{ChatLabel, ChatLabelsSyncState, LabelCommit, LabelMutationOp};
+
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let processor =
+            AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
+        let name = WAPatchName::Regular;
+        let label = ChatLabel::new("1", "Work");
+        backend
+            .commit_snapshot_with_labels(
+                name.as_str(),
+                HashState {
+                    version: 10,
+                    hash: [10; 128],
+                    ..Default::default()
+                },
+                &[],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &[LabelMutationOp::UpsertLabel(label.clone())],
+                }),
+            )
+            .await
+            .unwrap();
+        let partial = ChatLabelsSyncState::Partial { version: 10 };
+        assert_eq!(
+            backend.read_chat_labels().await.unwrap().sync_state,
+            partial
+        );
+
+        for has_more_patches in [true, false] {
+            let mut stale = wa::SyncdSnapshot::default();
+            stale.version.get_or_insert_default().version = Some(9);
+            let (mutations, state, reply) = processor
+                .process_patch_list(
+                    PatchList {
+                        has_more_patches,
+                        snapshot: Some(stale),
+                        ..tip_answer(name)
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+            assert!(mutations.is_empty());
+            assert_eq!(state.version, 10);
+            assert!(!state.bootstrapped);
+            if has_more_patches {
+                assert!(reply.error.is_none());
+            } else {
+                assert!(matches!(
+                    reply.error,
+                    Some(CollectionSyncError::Retry { .. })
+                ));
+            }
+            let view = backend.read_chat_labels().await.unwrap();
+            assert_eq!(view.sync_state, partial);
+            assert_eq!(view.labels.as_slice(), std::slice::from_ref(&label));
         }
     }
 

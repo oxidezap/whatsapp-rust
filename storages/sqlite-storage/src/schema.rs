@@ -23,6 +23,8 @@ diesel::table! {
         name -> Text,
         state_data -> Binary,
         device_id -> Integer,
+        label_version -> Nullable<BigInt>,
+        label_flags -> Nullable<Integer>,
     }
 }
 

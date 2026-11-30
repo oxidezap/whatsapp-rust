@@ -95,3 +95,86 @@ fn downstream_consumer_commits_patch_as_one_operation() {
         );
     });
 }
+
+#[test]
+fn downstream_consumer_commits_and_reads_chat_labels() {
+    use wacore::types::labels::{
+        ChatLabel, ChatLabelMembership, ChatLabelsSyncState, LabelCommit, LabelMutationOp,
+    };
+
+    futures::executor::block_on(async {
+        let store = &wacore::store::InMemoryBackend::new();
+        assert_eq!(
+            store.read_chat_labels().await.unwrap().sync_state,
+            ChatLabelsSyncState::Uninitialized
+        );
+        let jid: wacore_binary::Jid = "12025550111@s.whatsapp.net".parse().unwrap();
+        let mut label = ChatLabel::new("5", "Customers");
+        label.list_type = Some(5);
+        let ops = [
+            LabelMutationOp::UpsertLabel(label),
+            LabelMutationOp::UpsertMembership(ChatLabelMembership::new("5", jid.clone())),
+        ];
+        store
+            .commit_snapshot_with_labels(
+                "regular",
+                HashState {
+                    version: 1,
+                    hash: [1; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                &[],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &ops,
+                }),
+            )
+            .await
+            .unwrap();
+        let view = store.read_chat_labels().await.unwrap();
+        assert_eq!(view.sync_state, ChatLabelsSyncState::Synced { version: 1 });
+        assert_eq!(view.labels_for_chat(&jid).len(), 1);
+
+        let replacement = HashState {
+            version: 1,
+            hash: [2; 128],
+            bootstrapped: true,
+            ..Default::default()
+        };
+        store
+            .commit_snapshot_with_labels("regular", replacement.clone(), &[], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.read_chat_labels().await.unwrap().sync_state,
+            ChatLabelsSyncState::Uninitialized
+        );
+        store
+            .commit_snapshot_with_labels(
+                "regular",
+                replacement,
+                &[],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &[],
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(store.read_chat_labels().await.unwrap().is_complete_empty());
+    });
+}
+
+#[cfg(feature = "sdk")]
+#[test]
+fn sdk_reexports_recoverable_chat_label_types() {
+    let _empty = whatsapp_rust::ChatLabelsView::uninitialized();
+    let _: fn(&whatsapp_rust::ChatLabelsView) -> bool = whatsapp_rust::ChatLabelsView::is_synced;
+    let _: fn(&whatsapp_rust::ChatLabelsRebuild) -> bool =
+        whatsapp_rust::ChatLabelsRebuild::is_complete;
+    let _state = whatsapp_rust::ChatLabelsSyncState::Uninitialized;
+    let _label = whatsapp_rust::ChatLabel::new("1", "Test");
+    let _membership =
+        whatsapp_rust::ChatLabelMembership::new("1", "12025550111@s.whatsapp.net".parse().unwrap());
+}

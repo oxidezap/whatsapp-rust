@@ -718,6 +718,19 @@ pub(crate) async fn create_iq_test_client_with_runtime_and_config(
     Arc<Client>,
     Arc<crate::transport::mock::CapturingMockTransport>,
 ) {
+    create_iq_test_client_with_http(backend, runtime, config, Arc::new(MockHttpClient)).await
+}
+
+#[cfg(test)]
+pub(crate) async fn create_iq_test_client_with_http(
+    backend: Arc<dyn Backend>,
+    runtime: Arc<dyn wacore::runtime::Runtime>,
+    config: crate::cache_config::CacheConfig,
+    http: Arc<dyn HttpClient>,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+) {
     use crate::transport::mock::CapturingMockTransportFactory;
     use wacore::handshake::NoiseCipher;
 
@@ -733,7 +746,7 @@ pub(crate) async fn create_iq_test_client_with_runtime_and_config(
         .with_cache_config(config)
         .with_persistence_manager(pm)
         .with_transport_factory_arc(Arc::new(factory))
-        .with_http_client_arc(Arc::new(MockHttpClient))
+        .with_http_client_arc(http)
         .build()
         .await
         .expect("test client should build")
@@ -755,6 +768,18 @@ pub(crate) async fn create_iq_test_client_with_runtime_and_config(
     client.enter_live_mode_for_tests();
 
     (client, transport)
+}
+
+#[cfg(test)]
+pub(crate) fn authenticate_iq_test_client(client: &Client) {
+    use std::sync::atomic::Ordering;
+
+    client.set_logged_in_for_test(true, Ordering::Relaxed);
+    client.authenticated_generation.store(
+        client.connection_generation.load(Ordering::SeqCst),
+        Ordering::SeqCst,
+    );
+    assert!(client.can_reach_server());
 }
 
 /// Buffers what the client announced, so a test can assert that a branch's log

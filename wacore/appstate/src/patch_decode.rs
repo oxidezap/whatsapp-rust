@@ -75,10 +75,17 @@ pub fn parse_patch_list(node: &Node) -> Result<PatchList> {
 /// path reads is either parsed out of a borrowed slice or copied into the
 /// `PatchList` regardless, so it reads the borrowed tree directly.
 pub fn parse_patch_list_ref(node: &NodeRef<'_>) -> Result<PatchList> {
+    parse_sync_patch_list_ref(node).map(|(list, _)| list)
+}
+
+/// Parse a `<sync><collection ...>` response alongside the server's optional
+/// `<collection version="...">` attribute so callers can detect non-empty
+/// collections for which no snapshot was served.
+pub fn parse_sync_patch_list_ref(node: &NodeRef<'_>) -> Result<(PatchList, Option<u64>)> {
     let collection = node
         .get_optional_child_by_tag(&["sync", "collection"]) // naive path descent
         .ok_or(PatchDecodeError::MissingSyncCollection)?;
-    parse_single_collection_ref(collection)
+    parse_single_collection_with_version_ref(collection)
 }
 
 /// Parse all `<collection>` children from a `<sync>` response into PatchLists.
@@ -88,6 +95,21 @@ pub fn parse_patch_list_ref(node: &NodeRef<'_>) -> Result<PatchList> {
 /// Borrowed counterpart of [`parse_patch_lists`], for the same reason as
 /// [`parse_patch_list_ref`].
 pub fn parse_patch_lists_ref(node: &NodeRef<'_>) -> Result<Vec<PatchList>> {
+    iter_sync_patch_lists_ref(node)?
+        .map(|entry| entry.map(|(list, _)| list))
+        .collect()
+}
+
+/// Borrowed counterpart of multi-collection sync parsing that preserves each
+/// collection node's optional `version` attribute alongside its decoded [`PatchList`].
+pub fn parse_sync_patch_lists_ref(node: &NodeRef<'_>) -> Result<Vec<(PatchList, Option<u64>)>> {
+    iter_sync_patch_lists_ref(node)?.collect()
+}
+
+/// Decode collections in response order without an intermediate list.
+pub fn iter_sync_patch_lists_ref(
+    node: &NodeRef<'_>,
+) -> Result<impl Iterator<Item = Result<(PatchList, Option<u64>)>>> {
     let sync_node = if node.tag == "sync" {
         node
     } else {
@@ -95,15 +117,12 @@ pub fn parse_patch_lists_ref(node: &NodeRef<'_>) -> Result<Vec<PatchList>> {
             .ok_or(PatchDecodeError::MissingSyncNode)?
     };
 
-    let Some(children) = sync_node.children() else {
-        return Ok(Vec::new());
-    };
-
-    children
+    Ok(sync_node
+        .children()
+        .unwrap_or_default()
         .iter()
         .filter(|c| c.tag == "collection")
-        .map(parse_single_collection_ref)
-        .collect()
+        .map(parse_single_collection_with_version_ref))
 }
 
 pub fn parse_patch_lists(node: &Node) -> Result<Vec<PatchList>> {
@@ -234,12 +253,18 @@ fn parse_collection_error(
 /// rather than generic over the two node types: the owned and borrowed trees
 /// expose different attribute parsers and content enums, and the shared shape is
 /// three field reads.
-fn parse_single_collection_ref(collection: &NodeRef<'_>) -> Result<PatchList> {
+fn parse_single_collection_with_version_ref(
+    collection: &NodeRef<'_>,
+) -> Result<(PatchList, Option<u64>)> {
     let mut ag = collection.attrs();
     let name_str = ag
         .optional_string("name")
         .ok_or(PatchDecodeError::MissingCollectionName)?;
     let has_more = ag.optional_bool("has_more_patches");
+    let server_version = ag
+        .optional_string("version")
+        .as_deref()
+        .and_then(|s| s.parse::<u64>().ok());
 
     // Check for per-collection error (WA Web: `3JJWKHeu5-P.js:54222-54254`)
     let col_type = ag.optional_string("type");
@@ -280,19 +305,22 @@ fn parse_single_collection_ref(collection: &NodeRef<'_>) -> Result<PatchList> {
         }
     }
 
-    Ok(PatchList {
-        name: WAPatchName::from_str(&name_str).unwrap_or(WAPatchName::Unknown),
-        has_more_patches: has_more,
-        patches,
-        snapshot,
-        snapshot_ref,
-        error: error.or_else(|| {
-            unreadable_snapshot.then(|| CollectionSyncError::Retry {
-                code: 0,
-                text: "unreadable snapshot reference".to_string(),
-            })
-        }),
-    })
+    Ok((
+        PatchList {
+            name: WAPatchName::from_str(&name_str).unwrap_or(WAPatchName::Unknown),
+            has_more_patches: has_more,
+            patches,
+            snapshot,
+            snapshot_ref,
+            error: error.or_else(|| {
+                unreadable_snapshot.then(|| CollectionSyncError::Retry {
+                    code: 0,
+                    text: "unreadable snapshot reference".to_string(),
+                })
+            }),
+        },
+        server_version,
+    ))
 }
 
 /// Borrowed counterpart of [`parse_collection_error`].

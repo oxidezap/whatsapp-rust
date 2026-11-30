@@ -156,6 +156,29 @@ macro_rules! forward_domains {
                 fn delete_mutation_macs<'s, 'a, 'b>(this: &'s Self, name: &'a str, index_macs: &'b [Vec<u8>]) -> Result<()>;
                 fn clear_mutation_macs<'s, 'a>(this: &'s Self, name: &'a str) -> Result<()>;
                 fn get_latest_sync_key_id<'s>(this: &'s Self) -> Result<Option<Vec<u8>>>;
+                fn commit_snapshot_with_labels<'s, 'a, 'b, 'c>(this: &'s Self, name: &'a str, state: HashState, mutation_macs: &'b [AppStateMutationMAC], label_commit: Option<wacore::types::labels::LabelCommit<'c>>) -> Result<()>;
+                fn set_version_with_labels<'s, 'a, 'b>(this: &'s Self, name: &'a str, state: HashState, label_commit: Option<wacore::types::labels::LabelCommit<'b>>) -> Result<()>;
+                fn read_chat_labels<'s>(this: &'s Self) -> Result<wacore::types::labels::ChatLabelsView>;
+            }
+            fn commit_patch_with_labels<'s, 'a, 'b, 'c, 'd, 'async_trait>(
+                &'s self, name: &'a str, state: HashState,
+                removed_index_macs: &'b [Vec<u8>], added: &'c [AppStateMutationMAC],
+                label_commit: Option<wacore::types::labels::LabelCommit<'d>>,
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where 's: 'async_trait, 'a: 'async_trait, 'b: 'async_trait, 'c: 'async_trait, 'd: 'async_trait, Self: 'async_trait {
+                Box::pin(async move {
+                    if !self.legacy {
+                        self.before_call("set_version")?;
+                        if !removed_index_macs.is_empty() { self.before_call("delete_mutation_macs")?; }
+                        if !added.is_empty() { self.before_call("put_mutation_macs")?; }
+                        self.backend.commit_patch_with_labels(name, state, removed_index_macs, added, label_commit).await?;
+                        if self.fail_after_commit.load(Ordering::SeqCst) {
+                            return Err(StoreError::Validation("synthetic post-commit barrier failure".into()));
+                        }
+                        return Ok(());
+                    }
+                    self.commit_patch(name, state, removed_index_macs, added).await
+                })
             }
         }
         impl ProtocolStore for $owner {

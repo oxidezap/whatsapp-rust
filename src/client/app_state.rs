@@ -743,24 +743,62 @@ enum Recovery {
     Failed(AppStateSyncFailure),
 }
 
+#[derive(Clone, Copy, Default)]
+struct CollectionSet(u8);
+
+impl CollectionSet {
+    fn insert(&mut self, name: WAPatchName) -> bool {
+        let mask = 1 << name.reservation_rank();
+        let inserted = self.0 & mask == 0;
+        self.0 |= mask;
+        inserted
+    }
+
+    fn contains(self, name: WAPatchName) -> bool {
+        self.0 & (1 << name.reservation_rank()) != 0
+    }
+}
+
+impl FromIterator<WAPatchName> for CollectionSet {
+    fn from_iter<T: IntoIterator<Item = WAPatchName>>(iter: T) -> Self {
+        let mut set = Self::default();
+        for name in iter {
+            set.insert(name);
+        }
+        set
+    }
+}
+
 fn unaccounted_for(
     name: WAPatchName,
-    responded: &HashSet<WAPatchName>,
-    answered: &HashSet<WAPatchName>,
+    responded: CollectionSet,
+    answered: CollectionSet,
 ) -> Option<Unaccounted> {
     wacore::sync_engine::app_state::unaccounted_for(
-        responded.contains(&name),
-        answered.contains(&name),
+        responded.contains(name),
+        answered.contains(name),
     )
 }
 
-fn app_state_sync_node(collections: Vec<Node>, authoritative: bool) -> Node {
+#[inline(never)]
+fn app_state_sync_query(
+    collections: Vec<Node>,
+    authoritative: bool,
+    timeout: Option<Duration>,
+) -> crate::request::InfoQuery<'static> {
     let builder = NodeBuilder::new("sync").children(collections);
-    if authoritative {
+    let sync = if authoritative {
         builder.attr("data_namespace", "3").build()
     } else {
         builder.build()
-    }
+    };
+    let mut iq = crate::request::InfoQuery::set(
+        "w:sync:app:state",
+        server_jid().clone(),
+        Some(wacore_binary::NodeContent::Nodes(vec![sync])),
+    );
+    iq.timeout = timeout;
+    iq
 }
 fn discard_authoritative_snapshot(
     list: &mut wacore::appstate::patch_decode::PatchList,
@@ -770,6 +808,66 @@ fn discard_authoritative_snapshot(
         list.snapshot = None;
         list.snapshot_ref = None;
     }
+}
+
+#[inline(never)]
+fn mark_unserved_nonzero_snapshot(
+    list: &mut wacore::appstate::patch_decode::PatchList,
+    server_version: Option<u64>,
+    remembered: &mut Option<NonZeroU64>,
+) {
+    *remembered = server_version.and_then(NonZeroU64::new).or(*remembered);
+    if !list.has_more_patches
+        && let Some(version) = *remembered
+    {
+        list.error = Some(wacore::appstate::patch_decode::CollectionSyncError::Retry {
+            code: 0,
+            text: format!(
+                "snapshot requested for {:?} at server v{version} but none was served",
+                list.name
+            ),
+        });
+    }
+}
+
+async fn regular_labels_are_partial(
+    backend: &dyn wacore::store::traits::Backend,
+) -> Result<bool, AppStateSyncFailure> {
+    Ok(matches!(
+        backend.read_chat_labels().await?.sync_state,
+        wacore::types::labels::ChatLabelsSyncState::Partial { .. }
+    ))
+}
+
+async fn has_complete_conflict_baseline(
+    backend: &dyn wacore::store::traits::Backend,
+    name: WAPatchName,
+    replaying_snapshot: bool,
+) -> Result<bool, AppStateSyncFailure> {
+    let state = backend.get_version(name.as_str()).await?;
+    if replaying_snapshot {
+        return Ok(state.is_some_and(|s| s.bootstrapped));
+    }
+    if name == WAPatchName::Regular && regular_labels_are_partial(backend).await? {
+        return Ok(false);
+    }
+    Ok(state.is_some_and(|s| s.has_baseline()))
+}
+
+async fn has_complete_task_conflict_baseline(
+    backend: &dyn wacore::store::traits::Backend,
+    name: WAPatchName,
+    full_sync: bool,
+    baseline_established: bool,
+    new_state: &wacore::appstate::hash::HashState,
+) -> Result<bool, AppStateSyncFailure> {
+    if full_sync {
+        return Ok(baseline_established && new_state.bootstrapped);
+    }
+    if name == WAPatchName::Regular && regular_labels_are_partial(backend).await? {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 impl Client {
@@ -2094,7 +2192,11 @@ impl Client {
         // across pagination for exactly this reason. Rebuilding it per round
         // dispatched page two onward as live changes, which is what a consumer
         // reads `from_full_sync` to tell apart.
-        let mut replaying_snapshot: HashSet<WAPatchName> = HashSet::new();
+        // Keep a nonzero observation across empty pages that omit the version
+        // or report zero.
+        let mut unserved_snapshot_versions =
+            [None; WAPatchName::Unknown.reservation_rank() as usize + 1];
+        let mut replaying_snapshot = CollectionSet::default();
 
         while !pending.is_empty()
             && let Some(iteration) = pages.next_page()
@@ -2122,6 +2224,8 @@ impl Client {
 
             // Build multi-collection IQ, tracking which collections need a snapshot
             let mut collection_nodes = Vec::with_capacity(pending.len());
+            let mut requested = CollectionSet::default();
+            let mut requested_snapshots = CollectionSet::default();
             for &name in &pending {
                 if rebuild
                     && let StandDown::Declined(lost) =
@@ -2146,6 +2250,7 @@ impl Client {
                 let state = stored.unwrap_or_default();
                 if want_snapshot {
                     replaying_snapshot.insert(name);
+                    requested_snapshots.insert(name);
                 }
                 // `version` goes on every node, snapshot request included. WA
                 // Web's `_buildCollectionNodes` emits `version: INT(v ?? 0)`
@@ -2158,6 +2263,7 @@ impl Client {
                         if want_snapshot { "true" } else { "false" },
                     )
                     .attr("version", state.version);
+                requested.insert(name);
                 collection_nodes.push(builder.build());
             }
             rebuild = false;
@@ -2175,16 +2281,11 @@ impl Client {
                 return Ok(());
             }
 
-            let sync_node = app_state_sync_node(collection_nodes, authoritative);
-            let iq = crate::request::InfoQuery {
-                namespace: "w:sync:app:state",
-                query_type: crate::request::InfoQueryType::Set,
-                to: server_jid().clone(),
-                target: None,
-                id: None,
-                content: Some(wacore_binary::NodeContent::Nodes(vec![sync_node])),
-                timeout: Some(Duration::from_secs(30)),
-            };
+            let iq = app_state_sync_query(
+                collection_nodes,
+                authoritative,
+                Some(Duration::from_secs(30)),
+            );
 
             // Before the await, not after: the send is what spends an attempt,
             // and an IQ that errors or times out spent one just as much as one
@@ -2231,46 +2332,46 @@ impl Client {
 
             // Parse the response once here for pre-download; the same parsed
             // lists are handed to the processor below (no second parse).
-            let mut patch_lists =
-                wacore::appstate::patch_decode::parse_patch_lists_ref(resp.get())?;
-
-            // Drop a repeated collection before anything is applied. The
-            // processor persists each list it is handed — mutation MACs and the
-            // version — so two entries for one collection would be applied
-            // twice, and the second could advance the MAC store past the version
-            // the first then writes back, leaving the ltHash disagreeing with
-            // the MACs. A collection outside `pending` is worse still: nothing
-            // reserved it, so applying it can interleave with a concurrent sync
-            // or patch send for that collection, and it dispatches mutations
-            // nobody asked for. Checking after the fact only fixes the
-            // bookkeeping.
-            {
-                let requested: HashSet<WAPatchName> = pending.iter().copied().collect();
-                let mut seen: HashSet<WAPatchName> = HashSet::new();
-                patch_lists.retain(|pl| {
-                    if !requested.contains(&pl.name) {
-                        warn!(
-                            target: "Client/AppState",
-                            "Batched sync: response carried unrequested collection {:?}; dropping it",
-                            pl.name
-                        );
-                        return false;
-                    }
-                    if seen.insert(pl.name) {
-                        return true;
-                    }
+            let parsed_lists =
+                wacore::appstate::patch_decode::iter_sync_patch_lists_ref(resp.get())?;
+            let mut patch_lists = Vec::with_capacity(pending.len());
+            let mut responded = CollectionSet::default();
+            for entry in parsed_lists {
+                let (mut list, server_version) = entry?;
+                // Only accepted entries may change snapshot recovery state or
+                // reach the processor, which commits each list it receives.
+                if !requested.contains(list.name) {
+                    warn!(
+                        target: "Client/AppState",
+                        "Batched sync: response carried unrequested collection {:?}; dropping it",
+                        list.name
+                    );
+                    continue;
+                }
+                if !responded.insert(list.name) {
                     warn!(
                         target: "Client/AppState",
                         "Batched sync: response repeated collection {:?}; dropping the duplicate",
-                        pl.name
+                        list.name
                     );
-                    false
-                });
+                    continue;
+                }
+
+                let remembered =
+                    &mut unserved_snapshot_versions[list.name.reservation_rank() as usize];
+                let served_data = list.error.is_none()
+                    && (list.snapshot.is_some()
+                        || list.snapshot_ref.is_some()
+                        || !list.patches.is_empty());
+                if served_data {
+                    *remembered = None;
+                } else if list.error.is_none() && requested_snapshots.contains(list.name) {
+                    mark_unserved_nonzero_snapshot(&mut list, server_version, remembered);
+                }
+                discard_authoritative_snapshot(&mut list, authoritative);
+                patch_lists.push(list);
             }
 
-            for list in &mut patch_lists {
-                discard_authoritative_snapshot(list, authoritative);
-            }
             let proc = self.get_app_state_processor();
             // Pre-download all external blobs for all collections in the response,
             // concurrently (independent CDN GETs, keyed by directPath).
@@ -2354,12 +2455,6 @@ impl Client {
             // The error still ends the run — after what was applied has been
             // dispatched.
             let mut apply_error = None;
-            // What the response actually carried, captured before the apply
-            // consumes it: a collection that came back and failed to apply is a
-            // different fact from one the server never mentioned, and the two
-            // used to reach the log as the same sentence.
-            let responded: HashSet<WAPatchName> =
-                patch_lists.iter().map(|pl| pl.list().name).collect();
             let mut patch_lists = patch_lists.into_iter();
             loop {
                 let (name, processing) = {
@@ -2405,7 +2500,8 @@ impl Client {
             // the response actually accounted for and reconcile below.
             // Duplicates are already gone, dropped above before anything applied
             // them.
-            let mut answered: HashSet<WAPatchName> = HashSet::new();
+            let mut answered = CollectionSet::default();
+            let mut baseline_error: Option<AppStateSyncFailure> = None;
 
             for (ref mut mutations, ref new_state, ref list) in results {
                 let name = list.name;
@@ -2424,10 +2520,19 @@ impl Client {
                 if let Some(ref error) = list.error {
                     let has_baseline =
                         if matches!(error, CollectionSyncError::Conflict { has_more: false }) {
-                            backend
-                                .get_version(name.as_str())
-                                .await?
-                                .is_some_and(|state| state.has_baseline())
+                            match Box::pin(has_complete_conflict_baseline(
+                                &*backend,
+                                name,
+                                replaying_snapshot.contains(name),
+                            ))
+                            .await
+                            {
+                                Ok(has_baseline) => has_baseline,
+                                Err(err) => {
+                                    baseline_error.get_or_insert(err);
+                                    continue;
+                                }
+                            }
                         } else {
                             false
                         };
@@ -2470,7 +2575,7 @@ impl Client {
                 // the page the snapshot itself arrived on. A `server_sync`
                 // fetching patches for an already-synced collection never enters
                 // the set, which is what keeps it from reading as a full sync.
-                let full_sync = replaying_snapshot.contains(&name);
+                let full_sync = replaying_snapshot.contains(name);
                 Box::pin(self.dispatch_collection_mutations(
                     std::mem::take(mutations),
                     name,
@@ -2507,7 +2612,7 @@ impl Client {
             // and did not fail either; treat it as retryable so it is neither
             // reported as done nor re-asked immediately in this loop.
             for name in pending {
-                match unaccounted_for(name, &responded, &answered) {
+                match unaccounted_for(name, responded, answered) {
                     None => {}
                     Some(Unaccounted::Omitted) => {
                         warn!(
@@ -2533,11 +2638,14 @@ impl Client {
             // mutations already persisted reach their consumer instead of being
             // stranded behind a cursor that has moved past them.
             if let Some((name, error)) = apply_error {
-                let full_sync = replaying_snapshot.contains(&name);
+                let full_sync = replaying_snapshot.contains(name);
                 let error = self
                     .dispatch_committed_mutations_from_error(error, full_sync, full_sync)
                     .await;
                 Box::pin(self.escalate_to_snapshot_recovery(name, &error)).await;
+                return Err(error);
+            }
+            if let Some(error) = baseline_error {
                 return Err(error);
             }
 
@@ -2594,13 +2702,11 @@ impl Client {
         let mut state = stored.unwrap_or_default();
 
         let mut has_more = true;
-        let mut want_snapshot = full_sync;
+        let mut unserved_snapshot_version = None;
+        let mut baseline_established = false;
         // Safety cap to prevent infinite loops if the server keeps returning
         // has_more_patches=true without advancing the version (WA Web uses 500).
         let mut pages = Pagination::default();
-        // Every exit below still falls through to `set_version`: the pages
-        // already applied are durable whether or not the rest arrived. Only
-        // what the caller is told changes.
         let mut outcome = SyncOutcome::Completed;
 
         while has_more {
@@ -2624,6 +2730,7 @@ impl Client {
                 outcome = SyncOutcome::Deferred;
                 break;
             };
+            let want_snapshot = full_sync && !baseline_established;
             debug!(target: "Client/AppState", "Fetching app state patch batch: name={:?} want_snapshot={want_snapshot} version={} full_sync={} has_more_previous={}", name, state.version, full_sync, has_more);
 
             // See the batched builder: `version` is unconditional, matching
@@ -2635,16 +2742,7 @@ impl Client {
                     if want_snapshot { "true" } else { "false" },
                 )
                 .attr("version", state.version);
-            let sync_node = app_state_sync_node(vec![collection_builder.build()], authoritative);
-            let iq = crate::request::InfoQuery {
-                namespace: "w:sync:app:state",
-                query_type: crate::request::InfoQueryType::Set,
-                to: server_jid().clone(),
-                target: None,
-                id: None,
-                content: Some(wacore_binary::NodeContent::Nodes(vec![sync_node])),
-                timeout: None,
-            };
+            let iq = app_state_sync_query(vec![collection_builder.build()], authoritative, None);
 
             let resp = self.send_iq(iq).await?;
             if self.is_terminal() || !self.can_reach_server() {
@@ -2658,7 +2756,17 @@ impl Client {
 
             // Parse the response once here; the same parsed list is handed to the
             // processor below (no second parse).
-            let mut pl = wacore::appstate::patch_decode::parse_patch_list_ref(resp.get())?;
+            let (mut pl, server_version) =
+                wacore::appstate::patch_decode::parse_sync_patch_list_ref(resp.get())?;
+            let served_data = pl.error.is_none()
+                && (pl.snapshot.is_some() || pl.snapshot_ref.is_some() || !pl.patches.is_empty());
+            if want_snapshot && !served_data && pl.error.is_none() {
+                mark_unserved_nonzero_snapshot(
+                    &mut pl,
+                    server_version,
+                    &mut unserved_snapshot_version,
+                );
+            }
             discard_authoritative_snapshot(&mut pl, authoritative);
             debug!(target: "Client/AppState", "Parsed patch list for {:?}: has_snapshot_ref={} has_more_patches={} patches_count={}",
                 name, pl.snapshot_ref.is_some(), pl.has_more_patches, pl.patches.len());
@@ -2696,21 +2804,27 @@ impl Client {
                 return Err(AppStateSyncFailureKind::DecodeKeysMissing(name).into());
             }
 
-            let (mutations, new_state, list) =
-                match proc.process_prepared_patch_list(prepared, true).await {
-                    Ok(applied) => applied,
-                    Err(error) => {
-                        // The single-collection path fails the same way the batched
-                        // one does and deserves the same escalation; without it, a
-                        // collection would recover only when its failure happened to
-                        // arrive in a batch.
-                        let error = self
-                            .dispatch_committed_mutations_from_error(error, full_sync, full_sync)
-                            .await;
-                        self.escalate_to_snapshot_recovery(name, &error).await;
-                        return Err(error);
-                    }
-                };
+            let (mutations, new_state, list) = match proc
+                .process_prepared_patch_list_tracking_baseline(
+                    prepared,
+                    true,
+                    Some(&mut baseline_established),
+                )
+                .await
+            {
+                Ok(applied) => applied,
+                Err(error) => {
+                    // The single-collection path fails the same way the batched
+                    // one does and deserves the same escalation; without it, a
+                    // collection would recover only when its failure happened to
+                    // arrive in a batch.
+                    let error = self
+                        .dispatch_committed_mutations_from_error(error, full_sync, full_sync)
+                        .await;
+                    self.escalate_to_snapshot_recovery(name, &error).await;
+                    return Err(error);
+                }
+            };
             let decode_elapsed = self
                 .runtime
                 .monotonic_time()
@@ -2729,21 +2843,14 @@ impl Client {
             self.request_missing_keys_with_dedup(&missing, APP_STATE_KEY_REQUEST_DEDUP)
                 .await;
 
-            wacore::telemetry::appstate_mutations(mutations.len() as u64);
-            let total = mutations.len();
-            for (position, mut m) in mutations.into_iter().enumerate() {
-                // `new_state`, not `state`: the page just applied produced
-                // this version, and `state` still holds the pre-page cursor
-                // until the assignment below. Logging the old version would
-                // attribute the fresh mutations to the cursor they replaced —
-                // the batched path already reports `new_state.version`.
-                self.dispatch_app_state_mutation(
-                    &mut m,
-                    full_sync,
-                    (name, new_state.version, position + 1, total),
-                )
-                .await;
-            }
+            self.dispatch_collection_mutations(
+                mutations,
+                name,
+                new_state.version,
+                full_sync,
+                full_sync,
+            )
+            .await;
 
             // A collection the server refused advances nothing: the processor
             // returns the state untouched for a list carrying an error
@@ -2759,10 +2866,19 @@ impl Client {
                 use wacore::appstate::patch_decode::CollectionSyncError;
                 match refused {
                     // WA Web reads a conflict with nothing left to come as
-                    // success once it has nothing to push. Raising here would
-                    // send the scheduler back to rediscover the same benign
-                    // answer until its retry budget ran out.
-                    CollectionSyncError::Conflict { has_more: false } => {
+                    // success once it has nothing to push, provided an explicit
+                    // snapshot request actually replayed and any partial baseline
+                    // has already finished bootstrapping.
+                    CollectionSyncError::Conflict { has_more: false }
+                        if Box::pin(has_complete_task_conflict_baseline(
+                            &*backend,
+                            name,
+                            full_sync,
+                            baseline_established,
+                            &new_state,
+                        ))
+                        .await? =>
+                    {
                         debug!(
                             target: "Client/AppState",
                             "{name:?} conflict with no more patches; nothing left to apply"
@@ -2794,9 +2910,11 @@ impl Client {
 
             state = new_state;
             has_more = list.has_more_patches;
-            // After the first batch, never request a snapshot again — only incremental patches.
-            want_snapshot = false;
             debug!(target: "Client/AppState", "After processing batch name={:?} has_more={has_more} new_version={}", name, state.version);
+        }
+
+        if full_sync && (!baseline_established || !state.bootstrapped) {
+            outcome = SyncOutcome::Deferred;
         }
 
         // No version write here. `process_patch_list` persists each page as it
@@ -3192,19 +3310,9 @@ impl Client {
                 .attr("return_snapshot", "false")
                 .children([NodeBuilder::new("patch").bytes(patch_bytes).build()])
                 .build();
-            let sync_node = app_state_sync_node(vec![collection_node], authoritative);
-            let iq = crate::request::InfoQuery {
-                namespace: "w:sync:app:state",
-                query_type: crate::request::InfoQueryType::Set,
-                to: server_jid().clone(),
-                target: None,
-                id: None,
-                content: Some(wacore_binary::NodeContent::Nodes(vec![sync_node])),
-                timeout: None,
-            };
+            let iq = app_state_sync_query(vec![collection_node], authoritative, None);
 
             let resp = self.send_iq(iq).await?;
-            let resp = resp.get().to_owned();
             // Absence and malformation are different answers. A response with no
             // `<sync><collection>` at all carries no per-collection verdict —
             // a transport-level failure would have come back as
@@ -3212,10 +3320,11 @@ impl Client {
             // an accepted patch. A collection that IS present but does not parse
             // may well be carrying the rejection, and manufacturing an empty
             // success from it would drop the mutation exactly as before.
-            let list = match wacore::appstate::patch_decode::parse_patch_list(&resp) {
+            let list = match wacore::appstate::patch_decode::parse_patch_list_ref(resp.get()) {
                 Ok(list) => list,
                 Err(e)
                     if resp
+                        .get()
                         .get_optional_child_by_tag(&["sync", "collection"])
                         .is_none() =>
                 {
@@ -3240,6 +3349,7 @@ impl Client {
                     .into());
                 }
             };
+            drop(resp);
             if Some(list.name) != patch_name {
                 return Err(AppStateSyncFailureKind::PatchCollectionMismatch {
                     requested: collection_name.to_owned(),
@@ -3672,7 +3782,6 @@ impl Client {
                     "Recovered the {name} collection from the primary device: {} record(s)",
                     mutations.len()
                 );
-                wacore::telemetry::appstate_mutations(mutations.len() as u64);
                 // Announced unconditionally, even if the connection has gone in
                 // the meantime. The rows are committed and the collection now
                 // reads as current, so the next sync starts past these records
@@ -3686,15 +3795,14 @@ impl Client {
                 // for exactly the recovery path that exists to unstick a
                 // collection. `full_sync = true`: a recovery replaces the
                 // whole collection, so per-mutation lines stay at TRACE.
-                let total = mutations.len();
-                for (position, mut m) in mutations.into_iter().enumerate() {
-                    self.dispatch_app_state_mutation(
-                        &mut m,
-                        true,
-                        (patch_name, recovery_version, position + 1, total),
-                    )
-                    .await;
-                }
+                self.dispatch_collection_mutations(
+                    mutations,
+                    patch_name,
+                    recovery_version,
+                    true,
+                    true,
+                )
+                .await;
             }
             Ok(wacore::appstate_sync::RecoveryOutcome::Retired) => {
                 info!(
@@ -4529,6 +4637,7 @@ impl Client {
     /// conflict absorb is the exception — it replays a snapshot at TRACE
     /// while keeping `event_full_sync=false` — and calls
     /// `dispatch_app_state_mutation_inner` directly for that.
+    #[cfg(test)]
     pub(crate) async fn dispatch_app_state_mutation(
         &self,
         m: &mut crate::appstate_sync::Mutation,
@@ -7442,7 +7551,6 @@ pub(crate) mod batched_sync_outcome_tests {
 #[cfg(test)]
 mod batched_sync_reconciliation_tests {
     use super::{Unaccounted, unaccounted_for};
-    use std::collections::HashSet;
 
     /// Production symptom: a snapshot whose MAC would not validate stopped the
     /// apply loop, and every collection left over -- `regular_low` first, since
@@ -7450,30 +7558,28 @@ mod batched_sync_reconciliation_tests {
     /// it.
     #[test]
     fn a_collection_that_came_back_and_failed_is_not_blamed_on_the_server() {
-        let responded = HashSet::from([WAPatchName::RegularLow]);
-        let answered = HashSet::new();
+        let responded = [WAPatchName::RegularLow].into_iter().collect();
+        let answered = Default::default();
         assert_eq!(
-            unaccounted_for(WAPatchName::RegularLow, &responded, &answered),
+            unaccounted_for(WAPatchName::RegularLow, responded, answered),
             Some(Unaccounted::NotApplied)
         );
     }
 
     #[test]
     fn a_collection_the_response_never_mentioned_is_an_omission() {
-        let responded = HashSet::from([WAPatchName::Regular]);
-        let answered = HashSet::from([WAPatchName::Regular]);
+        let responded = [WAPatchName::Regular].into_iter().collect();
         assert_eq!(
-            unaccounted_for(WAPatchName::RegularLow, &responded, &answered),
+            unaccounted_for(WAPatchName::RegularLow, responded, responded),
             Some(Unaccounted::Omitted)
         );
     }
 
     #[test]
     fn a_collection_that_applied_is_accounted_for() {
-        let responded = HashSet::from([WAPatchName::RegularLow]);
-        let answered = HashSet::from([WAPatchName::RegularLow]);
+        let responded = [WAPatchName::RegularLow].into_iter().collect();
         assert_eq!(
-            unaccounted_for(WAPatchName::RegularLow, &responded, &answered),
+            unaccounted_for(WAPatchName::RegularLow, responded, responded),
             None
         );
     }
@@ -7617,6 +7723,59 @@ mod duplicate_collection_tests {
 
         assert!(outcome.retryable.is_empty(), "both were answered");
         assert!(outcome.all_synced());
+    }
+
+    #[tokio::test]
+    async fn duplicate_patch_does_not_clear_an_unserved_snapshot_version() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let collection = || NodeBuilder::new("collection").attr("name", "regular");
+        let server = async {
+            let responses = [
+                vec![
+                    collection()
+                        .attr("version", 42u64)
+                        .attr("has_more_patches", "true")
+                        .build(),
+                    collection()
+                        .children([NodeBuilder::new("patches")
+                            .children([NodeBuilder::new("patch")
+                                .bytes(waproto::codec::syncd_patch_to_vec(
+                                    &waproto::whatsapp::SyncdPatch::default(),
+                                ))
+                                .build()])
+                            .build()])
+                        .build(),
+                ],
+                vec![collection().build()],
+            ];
+            for (frame, collections) in responses.into_iter().enumerate() {
+                let request = crate::test_utils::decode_sent_iq(&transport, frame).await;
+                let id = request.get().attrs().optional_string("id").unwrap();
+                let response = NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .attr("id", id.as_ref())
+                    .attr("from", "s.whatsapp.net")
+                    .children([NodeBuilder::new("sync").children_vec(collections).build()])
+                    .build();
+                crate::test_utils::answer_iq(&client, &id, &response).await;
+            }
+        };
+        let sync =
+            client.sync_collections_batched(vec![WAPatchName::Regular], client.sync_scope(None));
+        let (outcome, ()) = tokio::join!(sync, server);
+        let outcome = outcome.unwrap();
+
+        assert_eq!(outcome.retryable, vec![WAPatchName::Regular]);
+        assert!(outcome.synced.is_empty());
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_version("regular")
+                .await
+                .unwrap()
+                .is_none_or(|state| !state.bootstrapped)
+        );
     }
 }
 
@@ -8576,6 +8735,139 @@ mod await_connection_tests {
 #[cfg(test)]
 mod sync_outcome_tests {
     use super::*;
+    use wacore::types::labels::ChatLabelsSyncState;
+
+    async fn answer_empty_snapshot_pages(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        preceding_version: Option<u64>,
+    ) {
+        for (frame, version) in preceding_version.into_iter().chain([0]).enumerate() {
+            let request = crate::test_utils::decode_sent_iq(transport, frame).await;
+            let id = request.get().attrs().optional_string("id").unwrap();
+            let mut collection = NodeBuilder::new("collection")
+                .attr("name", WAPatchName::Regular.as_str())
+                .attr("version", version);
+            if preceding_version.is_some() && frame == 0 {
+                collection = collection.attr("has_more_patches", "true");
+            }
+            let response = NodeBuilder::new("iq")
+                .attr("type", "result")
+                .attr("id", id.as_ref())
+                .attr("from", "s.whatsapp.net")
+                .children([NodeBuilder::new("sync")
+                    .children([collection.build()])
+                    .build()])
+                .build();
+            crate::test_utils::answer_iq(client, &id, &response).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn batched_snapshot_zero_preserves_the_unserved_version() {
+        for preceding_version in [Some(42), None] {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let name = WAPatchName::Regular;
+            let (outcome, ()) = tokio::join!(
+                client.sync_collections_batched(vec![name], client.sync_scope(None)),
+                answer_empty_snapshot_pages(&client, &transport, preceding_version),
+            );
+            let outcome = outcome.unwrap();
+            let view = client
+                .persistence_manager
+                .backend()
+                .read_chat_labels()
+                .await
+                .unwrap();
+            if preceding_version.is_some() {
+                assert_eq!(outcome.retryable, [name]);
+                assert!(outcome.synced.is_empty());
+                assert_eq!(view.sync_state, ChatLabelsSyncState::Uninitialized);
+            } else {
+                assert!(outcome.all_synced());
+                assert!(view.is_complete_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn single_snapshot_zero_preserves_the_unserved_version() {
+        for preceding_version in [Some(42), None] {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            crate::test_utils::authenticate_iq_test_client(&client);
+            let (outcome, ()) = tokio::join!(
+                client.process_app_state_sync_task(WAPatchName::Regular, true),
+                answer_empty_snapshot_pages(&client, &transport, preceding_version),
+            );
+            let view = client
+                .persistence_manager
+                .backend()
+                .read_chat_labels()
+                .await
+                .unwrap();
+            if preceding_version.is_some() {
+                assert!(matches!(
+                    outcome.unwrap_err().kind(),
+                    AppStateSyncFailureKind::SyncRefusedRetryable { .. }
+                ));
+                assert_eq!(view.sync_state, ChatLabelsSyncState::Uninitialized);
+            } else {
+                assert_eq!(outcome.unwrap(), SyncOutcome::Completed);
+                assert!(view.is_complete_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_full_sync_needs_a_new_baseline_after_an_empty_reply() {
+        use wacore::appstate::hash::HashState;
+
+        for stored in [
+            None,
+            Some(HashState {
+                version: 42,
+                hash: [7; 128],
+                bootstrapped: true,
+                ..Default::default()
+            }),
+        ] {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            crate::test_utils::authenticate_iq_test_client(&client);
+            let backend = client.persistence_manager.backend();
+            let name = WAPatchName::Regular;
+            if let Some(state) = &stored {
+                backend
+                    .set_version(name.as_str(), state.clone())
+                    .await
+                    .unwrap();
+            }
+            let server = async {
+                let request = crate::test_utils::decode_sent_iq(&transport, 0).await;
+                let id = request.get().attrs().optional_string("id").unwrap();
+                let response = batch_result(&id, &[(name.as_str(), None)]);
+                crate::test_utils::answer_iq(&client, &id, &response).await;
+            };
+            let (result, ()) = tokio::join!(client.process_app_state_sync_task(name, true), server);
+            let expected = if let Some(state) = &stored {
+                assert_eq!(
+                    backend
+                        .get_version(name.as_str())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .hash,
+                    state.hash
+                );
+                SyncOutcome::Deferred
+            } else {
+                let state = backend.get_version(name.as_str()).await.unwrap().unwrap();
+                assert_eq!(state.version, 0);
+                assert!(state.bootstrapped);
+                SyncOutcome::Completed
+            };
+            assert_eq!(result.unwrap(), expected);
+        }
+    }
 
     /// Sets up a client that can reach the server, so a test can then take one
     /// signal away and see what the guard makes of it.
