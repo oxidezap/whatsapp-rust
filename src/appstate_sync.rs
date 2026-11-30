@@ -3077,6 +3077,68 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn stale_terminal_snapshot_keeps_the_label_projection_partial() {
+        use wacore::types::labels::{ChatLabel, ChatLabelsSyncState, LabelCommit, LabelMutationOp};
+
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let processor =
+            AppStateProcessor::new(backend.clone(), Arc::new(crate::runtime_impl::TokioRuntime));
+        let name = WAPatchName::Regular;
+        let label = ChatLabel::new("1", "Work");
+        backend
+            .commit_snapshot_with_labels(
+                name.as_str(),
+                HashState {
+                    version: 10,
+                    hash: [10; 128],
+                    ..Default::default()
+                },
+                &[],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &[LabelMutationOp::UpsertLabel(label.clone())],
+                }),
+            )
+            .await
+            .unwrap();
+        let partial = ChatLabelsSyncState::Partial { version: 10 };
+        assert_eq!(
+            backend.read_chat_labels().await.unwrap().sync_state,
+            partial
+        );
+
+        for has_more_patches in [true, false] {
+            let mut stale = wa::SyncdSnapshot::default();
+            stale.version.get_or_insert_default().version = Some(9);
+            let (mutations, state, reply) = processor
+                .process_patch_list(
+                    PatchList {
+                        has_more_patches,
+                        snapshot: Some(stale),
+                        ..tip_answer(name)
+                    },
+                    true,
+                )
+                .await
+                .unwrap();
+            assert!(mutations.is_empty());
+            assert_eq!(state.version, 10);
+            assert!(!state.bootstrapped);
+            if has_more_patches {
+                assert!(reply.error.is_none());
+            } else {
+                assert!(matches!(
+                    reply.error,
+                    Some(CollectionSyncError::Retry { .. })
+                ));
+            }
+            let view = backend.read_chat_labels().await.unwrap();
+            assert_eq!(view.sync_state, partial);
+            assert_eq!(view.labels.as_slice(), std::slice::from_ref(&label));
+        }
+    }
+
     /// A baseline that never recorded finishing its bootstrap: a row written
     /// before the flag existed, or one a migration reset.
     async fn seed_unmarked_baseline(backend: &MockBackend, name: WAPatchName) -> HashState {

@@ -1854,11 +1854,6 @@ impl AppStateProcessor {
             .get_version(pl.name.as_str())
             .await?
             .unwrap_or_default();
-        let mut progress = Box::new(PatchListProgress {
-            committed_state: state.clone(),
-            state,
-            new_mutations: Vec::new(),
-        });
         let collection = pl.name;
         let collection_name = pl.name.as_str();
 
@@ -1870,15 +1865,31 @@ impl AppStateProcessor {
         // are requested only at version 0.
         let snapshot_fresh = pl.snapshot.as_ref().is_some_and(|snapshot| {
             let snapshot_version = snapshot.version.as_option().and_then(|v| v.version).unwrap_or(0);
-            if snapshot_is_stale(progress.state.version, snapshot_version) {
+            if snapshot_is_stale(state.version, snapshot_version) {
                 log::warn!(
                     target: "AppState",
                     "Skipping stale snapshot for {collection_name}: incoming v{snapshot_version} <= persisted v{}",
-                    progress.state.version
+                    state.version
                 );
                 return false;
             }
             true
+        });
+        // A discarded snapshot alone carries no progress for an unfinished replay.
+        if !snapshot_fresh && pl.snapshot.is_some() && pl.patches.is_empty() {
+            if !state.bootstrapped && !pl.has_more_patches && pl.error.is_none() {
+                pl.error = Some(CollectionSyncError::Retry {
+                    code: 0,
+                    text: "stale snapshot left bootstrap incomplete".into(),
+                });
+            }
+            return Ok((Vec::new(), state, pl));
+        }
+
+        let mut progress = Box::new(PatchListProgress {
+            committed_state: state.clone(),
+            state,
+            new_mutations: Vec::new(),
         });
         if snapshot_fresh && let Some(snapshot) = pl.snapshot.take() {
             Box::pin(self.apply_patch_list_snapshot(
