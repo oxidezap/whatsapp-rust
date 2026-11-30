@@ -15251,7 +15251,7 @@ async fn msmsg_decrypts_when_secret_is_stored() {
 
     let got = collect_event(
         &client,
-        collector,
+        collector.clone(),
         |e| {
             e.messages().any(|m| {
                 let (msg, info) = (&m.message, &m.info);
@@ -15265,6 +15265,49 @@ async fn msmsg_decrypts_when_secret_is_stored() {
         got.is_some(),
         "msmsg decryption + dispatch must surface Event::Messages"
     );
+    assert!(
+        bot_placeholders(&collector).is_empty(),
+        "a decrypted bot reply must not also leave a placeholder"
+    );
+}
+
+/// The `UndecryptableMessage` events a failed bot reply left, as
+/// `(id, is_unavailable, type, mode)`.
+fn bot_placeholders(
+    collector: &crate::test_utils::TestEventCollector,
+) -> Vec<(
+    String,
+    bool,
+    crate::types::events::UnavailableType,
+    DecryptFailMode,
+)> {
+    collector
+        .events()
+        .iter()
+        .filter_map(|e| match &**e {
+            Event::UndecryptableMessage(u) => Some((
+                u.info.id.to_string(),
+                u.is_unavailable,
+                u.unavailable_type,
+                u.decrypt_fail_mode,
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Waits for the nack of `id` and returns its error code.
+async fn message_nack_code(
+    transport: &crate::transport::mock::CapturingMockTransport,
+    id: &str,
+) -> Option<u32> {
+    for _ in 0..80 {
+        if let Some(code) = find_message_nack_error(&transport.sent(), id) {
+            return Some(code);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    None
 }
 
 /// No secret stored for `target_id` → nack `error=495`, no Message event.
@@ -15318,6 +15361,62 @@ async fn msmsg_without_stored_secret_nacks_495() {
             .all(|e| !e.messages().any(|m| m.info.id == bot_reply_id)),
         "no Message event must be dispatched when decryption failed"
     );
+    // The reply is gone for good once nacked, so the chat must still learn
+    // that it exists (#1243 in ZapFast: replies vanished without a trace).
+    assert_eq!(
+        bot_placeholders(&collector),
+        [(
+            bot_reply_id.to_owned(),
+            false,
+            crate::types::events::UnavailableType::Bot,
+            DecryptFailMode::Show,
+        )],
+        "an unopenable bot reply must leave one Bot placeholder"
+    );
+}
+
+/// A bot reply that cannot be opened keeps the hide its `<enc>` asked for.
+#[tokio::test]
+async fn msmsg_without_stored_secret_keeps_hide_mode() {
+    let (client, transport) = capturing_client("msmsg_nosecret_hide").await;
+    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+
+    let bot_reply_id = "BOT_REPLY_NS_HIDE";
+    let our_pn = "5511000000001@s.whatsapp.net";
+    let ms_msg_proto = encode_message_secret_message(&[0u8; 12], &[0u8; 32]);
+    let node = NodeBuilder::new("message")
+        .attr("from", "867051314767696@bot")
+        .attr("id", bot_reply_id)
+        .attr("type", "text")
+        .children([
+            NodeBuilder::new("meta")
+                .attr("target_id", "OUTBOUND_NS_HIDE")
+                .attr("target_sender_jid", our_pn)
+                .build(),
+            NodeBuilder::new("enc")
+                .attr("type", "msmsg")
+                .attr("v", "2")
+                .attr("decrypt-fail", "hide")
+                .bytes(ms_msg_proto)
+                .build(),
+        ])
+        .build();
+    client
+        .clone()
+        .handle_incoming_message(node_to_arc(node))
+        .await;
+
+    assert_eq!(message_nack_code(&transport, bot_reply_id).await, Some(495));
+    assert_eq!(
+        bot_placeholders(&collector),
+        [(
+            bot_reply_id.to_owned(),
+            false,
+            crate::types::events::UnavailableType::Bot,
+            DecryptFailMode::Hide,
+        )]
+    );
 }
 
 /// Tampered ciphertext → GCM tag fails → nack 495.
@@ -15325,6 +15424,8 @@ async fn msmsg_without_stored_secret_nacks_495() {
 async fn msmsg_with_bad_tag_nacks_495() {
     use wacore::bot_message::{BotMessageContext, encrypt_bot_message};
     let (client, transport) = capturing_client("msmsg_bad_tag").await;
+    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
 
     let chat = "867051314767696@bot";
     let our_pn = "5511000000001@s.whatsapp.net";
@@ -15377,6 +15478,16 @@ async fn msmsg_with_bad_tag_nacks_495() {
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     assert_eq!(code, Some(495));
+    assert_eq!(
+        bot_placeholders(&collector),
+        [(
+            bot_reply_id.to_owned(),
+            false,
+            crate::types::events::UnavailableType::Bot,
+            DecryptFailMode::Show,
+        )],
+        "a bot reply that fails authentication must leave a Bot placeholder"
+    );
 }
 
 /// Bot edit chain: when `<bot edit="inner">` is set, the HKDF msg_id used

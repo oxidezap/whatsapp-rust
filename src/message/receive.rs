@@ -1688,9 +1688,19 @@ impl Client {
         group_outcome.retry_reason = group_outcome
             .retry_reason
             .filter(|_| bot_payloads.is_empty());
+        // A stanza of bot payloads alone has nothing else to stand for it in
+        // the chat when they fail to open.
+        let bot_placeholder =
+            (session_payloads_empty && group_payloads.is_empty()).then_some(decrypt_fail_mode);
         for payload in bot_payloads {
             // Keep the bot-only decrypt frame out of every chat lane future.
-            Box::pin(self.handle_msmsg_payload_in_scope(&info, payload, stanza_origin)).await;
+            Box::pin(self.handle_msmsg_payload_in_scope(
+                &info,
+                payload,
+                stanza_origin,
+                bot_placeholder,
+            ))
+            .await;
         }
 
         // A failing sibling cannot acknowledge content whose commit still owns
