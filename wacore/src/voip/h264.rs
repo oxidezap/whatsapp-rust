@@ -106,6 +106,29 @@ fn first_mb_in_slice(nal: &[u8]) -> Option<u32> {
     Some((1u32 << leading).wrapping_sub(1).wrapping_add(value))
 }
 
+fn stap_only_later_slices(payload: &[u8]) -> bool {
+    let mut rest = &payload[1..];
+    let mut found = false;
+    while !rest.is_empty() {
+        let Some(length) = rest.get(..2) else {
+            return false;
+        };
+        let len = u16::from_be_bytes([length[0], length[1]]) as usize;
+        rest = &rest[2..];
+        let Some(nal) = rest.get(..len) else {
+            return false;
+        };
+        if !matches!(nal_unit_type(nal), 1 | 2 | NAL_TYPE_IDR)
+            || !first_mb_in_slice(nal).is_some_and(|mb| mb > 0)
+        {
+            return false;
+        }
+        found = true;
+        rest = &rest[len..];
+    }
+    found
+}
+
 /// Iterate the NAL units of an Annex-B buffer (start codes stripped, empty NALs skipped).
 pub fn split_annexb(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     SplitAnnexB { data, pos: 0 }
@@ -722,6 +745,7 @@ impl H264Depacketizer {
         // begins with, so they still mark a boundary whose marker was lost.
         let later_slice = match nal_unit_type(payload) {
             1 | 2 | NAL_TYPE_IDR => first_mb_in_slice(payload).is_some_and(|mb| mb > 0),
+            NAL_TYPE_STAP_A => stap_only_later_slices(payload),
             NAL_TYPE_FU_A if payload.get(1).is_some_and(|h| h & 0x80 != 0) => {
                 matches!(payload[1] & 0x1f, 1 | 2 | NAL_TYPE_IDR)
                     && first_mb_in_slice(&payload[1..]).is_some_and(|mb| mb > 0)
@@ -729,6 +753,16 @@ impl H264Depacketizer {
             _ => false,
         };
         if let Some(cur) = self.au_picture.as_mut() {
+            // The preceding picture's sequence boundary still applies while this one is open.
+            if let Some(completed) = self.last_completed
+                && completed.timestamp == cur.timestamp
+                && timestamp == cur.timestamp
+                && (seq.wrapping_sub(completed.last_seq) as i16) <= 0
+            {
+                self.stats.packets_completed_timestamp =
+                    self.stats.packets_completed_timestamp.saturating_add(1);
+                return self.pop_ready();
+            }
             let mut order = cur.order(timestamp, offset_ms);
             // The rest of the picture on its timestamp: the next fragment of its NAL, or a slice
             // immediately after its latest packet. It is the same picture however far its offset
@@ -1844,6 +1878,69 @@ mod tests {
             Some((9000, au_from_nals(&[first])))
         );
         assert_eq!(d.pop_ready(), Some((9000 + 20 * MS, au_from_nals(&[last]))));
+    }
+
+    #[test]
+    fn predecessor_packets_do_not_join_open_successor() {
+        for marker_seq in [10u16, u16::MAX] {
+            let mut d = H264Depacketizer::default();
+            let a = slice(0, 1);
+            let b = slice(0, 2);
+            let later = slice(1, 3);
+            let end = slice(2, 4);
+            assert!(
+                d.push_with_time_offset(marker_seq, 9000, Some(12), &a, true)
+                    .is_some()
+            );
+            assert_eq!(
+                d.push_with_time_offset(marker_seq.wrapping_add(2), 9000, Some(12), &b, false),
+                None
+            );
+            assert_eq!(
+                d.push_with_time_offset(
+                    marker_seq.wrapping_sub(1),
+                    9000,
+                    Some(12),
+                    &slice(1, 9),
+                    false
+                ),
+                None
+            );
+            assert_eq!(
+                d.push_with_time_offset(marker_seq.wrapping_add(1), 9000, Some(12), &later, false),
+                None
+            );
+            assert_eq!(
+                d.push_with_time_offset(marker_seq.wrapping_add(3), 9000, Some(12), &end, true),
+                Some((9001, au_from_nals(&[b, later, end])))
+            );
+        }
+    }
+
+    #[test]
+    fn later_slice_only_stap_cannot_start_shared_timestamp_picture() {
+        let mut d = H264Depacketizer::default();
+        assert!(
+            d.push_with_time_offset(10, 9000, Some(12), &slice(0, 1), true)
+                .is_some()
+        );
+        let later = slice(1, 2);
+        let mut stap = vec![0x78];
+        stap.extend_from_slice(&(later.len() as u16).to_be_bytes());
+        stap.extend_from_slice(&later);
+        assert_eq!(
+            d.push_with_time_offset(12, 9000, Some(12), &stap, true),
+            None
+        );
+        let mut starts = vec![0x78];
+        for nal in [&[0x67, 0x10][..], &slice(0, 3)] {
+            starts.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+            starts.extend_from_slice(nal);
+        }
+        assert!(
+            d.push_with_time_offset(13, 9000, Some(12), &starts, true)
+                .is_some()
+        );
     }
 
     #[test]
