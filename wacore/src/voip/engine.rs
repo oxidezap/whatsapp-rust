@@ -12942,7 +12942,9 @@ mod tests {
         eng.set_peer_video_orientation(3);
         let mut peer = peer_video_pipe();
         let key: Vec<u8> = (0..32).collect();
-        for has_frame_info in [true, false, true] {
+        // The signaling value stands in only until the stream carries frame metadata; after that
+        // a picture without it keeps the last rotation the stream carried.
+        for (has_frame_info, expected) in [(false, 3), (true, 0), (false, 0)] {
             let packet = peer.protect_video(&video_au(100)).pop().unwrap();
             let packet = if has_frame_info {
                 packet
@@ -12959,7 +12961,10 @@ mod tests {
                 })
                 .collect();
             assert_eq!(frames.len(), 1);
-            assert_eq!(frames[0].orientation, if has_frame_info { 0 } else { 3 });
+            assert_eq!(
+                frames[0].orientation, expected,
+                "frame info: {has_frame_info}"
+            );
         }
     }
 
@@ -12974,7 +12979,7 @@ mod tests {
         let keys = e2e_srtp::derive_e2e_keys(&key, &ssrc::format_e2e_srtp_participant_id(PEER_LID))
             .unwrap();
         let au = video_au(100);
-        for info in [Some(3u8), Some(0), None] {
+        for info in [None, Some(3u8), Some(0)] {
             let packet = peer.protect_video(&au).pop().unwrap();
             let mut header = parse_rtp_header(&packet).unwrap();
             let start = rtp::rtp_header_byte_length(&packet).unwrap();
