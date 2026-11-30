@@ -13119,6 +13119,58 @@ mod tests {
     }
 
     #[test]
+    fn rotation_received_after_signaling_is_held_for_the_next_picture() {
+        for group in [false, true] {
+            let (mut eng, key, mut peer) = if group {
+                let (eng, epoch) = group_engine(true);
+                (eng, epoch.to_vec(), group_peer_video(&epoch))
+            } else {
+                let mut eng = engine(true);
+                assert!(eng.enable_video());
+                (eng, (0..32).collect(), peer_video_pipe())
+            };
+            let packets = peer.protect_video(&video_au(3000));
+            assert!(packets.len() > 2);
+            let first = without_video_frame_info(&packets[0], &key);
+            eng.handle_input(1, Input::RelayPacket(&first));
+            let _ = drain(&mut eng);
+            if group {
+                eng.set_participant_video_orientation(PEER_LID.parse().unwrap(), 1);
+            } else {
+                eng.set_peer_video_orientation(1);
+            }
+            let mut frames = Vec::new();
+            for (i, packet) in packets.iter().enumerate().skip(1) {
+                let packet = if i == 1 {
+                    packet.clone()
+                } else {
+                    without_video_frame_info(packet, &key)
+                };
+                eng.handle_input(2, Input::RelayPacket(&packet));
+                frames.extend(drain(&mut eng).0.into_iter().filter_map(|o| match o {
+                    Output::VideoPlayout(frame) => Some(frame),
+                    _ => None,
+                }));
+            }
+            assert_eq!(frames.len(), 1, "group={group}");
+            assert_eq!(frames[0].orientation, 0, "group={group}");
+            let next = peer.protect_video(&video_au(100)).pop().unwrap();
+            let next = without_video_frame_info(&next, &key);
+            eng.handle_input(3, Input::RelayPacket(&next));
+            let frames: Vec<_> = drain(&mut eng)
+                .0
+                .into_iter()
+                .filter_map(|o| match o {
+                    Output::VideoPlayout(frame) => Some(frame),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(frames.len(), 1, "group={group}");
+            assert_eq!(frames[0].orientation, 0, "group={group}");
+        }
+    }
+
+    #[test]
     fn inbound_frame_info_only_overrides_signaling_without_other_extensions() {
         use crate::voip::{e2e_srtp, rtp};
         let mut eng = engine(true);

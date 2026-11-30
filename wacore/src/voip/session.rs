@@ -1592,6 +1592,7 @@ impl VideoPipeline {
                     if rotation.is_some() {
                         *orientation = rotation;
                         self.frame_orientation_explicit = true;
+                        self.inherit_frame_orientation = true;
                     }
                 }
                 Some((timestamp, _)) if (picture.wrapping_sub(timestamp) as i32) <= 0 => {}
