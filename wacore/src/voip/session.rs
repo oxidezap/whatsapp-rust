@@ -785,6 +785,9 @@ pub struct VideoPipeline {
     recv_streams: SrtpRecvStreams,
     depacketizer: H264Depacketizer,
     frame_orientation: Option<(u32, Option<u8>)>,
+    // A signaling change invalidates inheritance but preserves explicit metadata in flight.
+    frame_orientation_explicit: bool,
+    inherit_frame_orientation: bool,
     /// SSRC whose fragments the depacketizer currently holds, once one has authenticated.
     ///
     /// The receive table tracks several SSRCs so a renumbering peer keeps its own rollover counter
@@ -956,6 +959,8 @@ impl VideoPipeline {
             recv_streams: SrtpRecvStreams::default(),
             depacketizer: H264Depacketizer::default(),
             frame_orientation: None,
+            frame_orientation_explicit: false,
+            inherit_frame_orientation: true,
             depacketizer_ssrc: None,
             retired_ssrcs: Vec::new(),
             contender_ssrc: None,
@@ -1160,7 +1165,16 @@ impl VideoPipeline {
     }
 
     pub(crate) fn clear_frame_orientation(&mut self) {
-        self.frame_orientation = None;
+        if self.depacketizer.holds_partial() {
+            if !self.frame_orientation_explicit
+                && let Some((_, orientation)) = self.frame_orientation.as_mut()
+            {
+                *orientation = None;
+            }
+            self.inherit_frame_orientation = false;
+        } else {
+            self.frame_orientation = None;
+        }
     }
 
     pub(crate) fn reset_depacketizer(&mut self) {
@@ -1577,6 +1591,7 @@ impl VideoPipeline {
                 Some((timestamp, ref mut orientation)) if timestamp == picture => {
                     if rotation.is_some() {
                         *orientation = rotation;
+                        self.frame_orientation_explicit = true;
                     }
                 }
                 Some((timestamp, _)) if (picture.wrapping_sub(timestamp) as i32) <= 0 => {}
@@ -1585,7 +1600,14 @@ impl VideoPipeline {
                 // Falling back to the `<video>` stanza there instead made the picture swap
                 // between the two sources twice a second.
                 held => {
-                    let rotation = rotation.or_else(|| held.and_then(|(_, rotation)| rotation));
+                    self.frame_orientation_explicit = rotation.is_some();
+                    let rotation = rotation.or_else(|| {
+                        self.inherit_frame_orientation
+                            .then_some(held)
+                            .flatten()
+                            .and_then(|(_, rotation)| rotation)
+                    });
+                    self.inherit_frame_orientation = true;
                     self.frame_orientation = Some((picture, rotation));
                 }
             }
