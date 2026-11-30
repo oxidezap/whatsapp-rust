@@ -1159,6 +1159,10 @@ impl VideoPipeline {
         self.retired_ssrc_run = 0;
     }
 
+    pub(crate) fn clear_frame_orientation(&mut self) {
+        self.frame_orientation = None;
+    }
+
     pub(crate) fn reset_depacketizer(&mut self) {
         self.inbound_fec.reset();
         self.depacketizer.reset();

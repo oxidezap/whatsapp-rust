@@ -2472,10 +2472,15 @@ impl CallEngine {
         }
     }
 
-    /// Record the peer's device orientation (0..3, ×90°) from a `<video>` stanza; stamped on every
-    /// subsequently reassembled inbound AU.
+    /// Record the peer's device orientation (0..3, ×90°) from a `<video>` stanza.
     pub fn set_peer_video_orientation(&mut self, orientation: u8) {
-        self.peer_video_orientation = orientation & 0x03;
+        let orientation = orientation & 0x03;
+        if self.peer_video_orientation != orientation
+            && let Some(video) = self.media.as_mut().and_then(|media| media.video.as_mut())
+        {
+            video.pipe.clear_frame_orientation();
+        }
+        self.peer_video_orientation = orientation;
     }
 
     /// Record orientation for one authenticated group participant/device.
@@ -2483,9 +2488,13 @@ impl CallEngine {
         let Some(group) = self.group.as_mut() else {
             return;
         };
-        group
-            .video_orientations
-            .insert(participant, orientation & 0x03);
+        let orientation = orientation & 0x03;
+        group.registry.signaling_orientation_changed(
+            &participant,
+            orientation,
+            &group.video_orientations,
+        );
+        group.video_orientations.insert(participant, orientation);
     }
 
     /// Begin the media session with separate monotonic and Unix clocks. RTCP scheduling must not
@@ -12980,6 +12989,63 @@ mod tests {
                 frames[0].orientation, expected,
                 "frame info: {has_frame_info}"
             );
+        }
+    }
+
+    #[test]
+    fn signaling_change_replaces_held_frame_rotation() {
+        for group in [true, false] {
+            let (mut eng, key, mut peer) = if group {
+                let (eng, epoch, peer) = group_with_video_source();
+                (eng, epoch.to_vec(), peer)
+            } else {
+                let mut eng = engine(true);
+                assert!(eng.enable_video());
+                let mut peer = peer_video_pipe();
+                let packet = peer.protect_video(&video_au(100)).pop().unwrap();
+                eng.handle_input(1, Input::RelayPacket(&packet));
+                let _ = drain(&mut eng);
+                (eng, (0..32).collect(), peer)
+            };
+            if group {
+                eng.set_participant_video_orientation(PEER_LID.parse().unwrap(), 1);
+            } else {
+                eng.set_peer_video_orientation(1);
+            }
+            let packet = peer.protect_video(&video_au(100)).pop().unwrap();
+            let packet = without_video_frame_info(&packet, &key);
+            eng.handle_input(2, Input::RelayPacket(&packet));
+            let frames: Vec<_> = drain(&mut eng)
+                .0
+                .into_iter()
+                .filter_map(|output| match output {
+                    Output::VideoPlayout(frame) => Some(frame),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].orientation, 3, "group={group}");
+            let packet = peer.protect_video(&video_au(100)).pop().unwrap();
+            eng.handle_input(3, Input::RelayPacket(&packet));
+            let _ = drain(&mut eng);
+            if group {
+                eng.set_participant_video_orientation(PEER_LID.parse().unwrap(), 1);
+            } else {
+                eng.set_peer_video_orientation(1);
+            }
+            let packet = peer.protect_video(&video_au(100)).pop().unwrap();
+            let packet = without_video_frame_info(&packet, &key);
+            eng.handle_input(4, Input::RelayPacket(&packet));
+            let frames: Vec<_> = drain(&mut eng)
+                .0
+                .into_iter()
+                .filter_map(|output| match output {
+                    Output::VideoPlayout(frame) => Some(frame),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].orientation, 0, "group={group}");
         }
     }
 
