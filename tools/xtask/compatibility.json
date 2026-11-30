@@ -1,6 +1,6 @@
 {
   "phase": "frozen",
-  "baseline": "5482dc752d46ab81913daa3a860bb4ac7d41d3ef",
+  "baseline": "5dd861b7f0b8a5628343dba507131ec37c2d8cef",
   "profiles": [
     {"package":"whatsapp-rust","name":"minimal","defaults":false,"features":[],"wasm":true},
     {"package":"whatsapp-rust","name":"native-default","defaults":true,"features":[],"wasm":false},
