@@ -984,6 +984,17 @@ impl VideoPlaneState {
     }
 }
 
+/// A `<video device_orientation>` as the frame-info rotation bits [`VideoFrame::orientation`]
+/// carries.
+///
+/// The two count quarter turns in opposite directions. WhatsApp's sender writes its
+/// `Rotate90` as bits 3 and `Rotate270` as bits 1 (`tools/oracle-core/tests/video_orientation.rs`),
+/// while the signaling value counts the other way: a phone held still in landscape announced 1 and
+/// stamped its pictures 3 (or the reverse) for a whole call. 0 and 2 read the same either way.
+fn device_orientation_as_frame_rotation(device_orientation: u8) -> u8 {
+    device_orientation.wrapping_neg() & 0x03
+}
+
 /// Hand completed pictures to the application, noting a keyframe that ends a loss.
 fn play_out_video(
     outbox: &mut VecDeque<Output>,
@@ -1005,7 +1016,8 @@ fn play_out_video(
         outbox.push_back(Output::VideoPlayout(VideoFrame {
             data: au,
             keyframe,
-            orientation: orientation.unwrap_or(peer_orientation),
+            orientation: orientation
+                .unwrap_or_else(|| device_orientation_as_frame_rotation(peer_orientation)),
             sender: None,
             device: None,
             pid: None,
@@ -1238,8 +1250,8 @@ pub struct CallEngine {
     foreign_audio_factory: Option<Box<dyn ForeignAudioCodecFactory>>,
     // Media plane (None = control plane only, e.g. esp32).
     media: Option<MediaState>,
-    /// Peer device orientation (0..3, ×90°) from the last `<video device_orientation>`; stamped on
-    /// every reassembled inbound AU so the sink can rotate.
+    /// Peer device orientation (0..3, ×90°) from the last `<video device_orientation>`; stamped,
+    /// as frame rotation bits, on inbound AUs of a stream that has carried no frame metadata.
     peer_video_orientation: u8,
     /// Forward error correction for our video in a 1:1 call. Group calls send none.
     video_fec: VideoFecConfig,
@@ -4029,7 +4041,8 @@ impl CallEngine {
                 self.outbox.push_back(Output::VideoPlayout(VideoFrame {
                     data: access_unit,
                     keyframe,
-                    orientation: frame_orientation.unwrap_or(orientation),
+                    orientation: frame_orientation
+                        .unwrap_or_else(|| device_orientation_as_frame_rotation(orientation)),
                     sender: Some(video.user_jid.clone()),
                     device: Some(video.device_jid.clone()),
                     pid: video.pid,
@@ -10153,7 +10166,8 @@ mod tests {
         for has_frame_info in [true, false] {
             let (mut eng, epoch) = group_engine(true);
             let peer_device = PEER_LID.parse::<Jid>().expect("peer JID");
-            eng.set_participant_video_orientation(peer_device.clone(), 2);
+            // Signaling's 1 is frame rotation 3.
+            eng.set_participant_video_orientation(peer_device.clone(), 1);
             let mut peer = group_peer_video(&epoch);
             let packet = peer
                 .protect_video(&video_au(100))
@@ -10175,7 +10189,7 @@ mod tests {
                 device: Some(device),
                 pid: Some(2),
                 ..
-            }) if *sender == peer_user && *device == peer_device && *orientation == if has_frame_info { 0 } else { 2 }
+            }) if *sender == peer_user && *device == peer_device && *orientation == if has_frame_info { 0 } else { 3 }
         )));
         }
     }
@@ -12944,7 +12958,8 @@ mod tests {
         let key: Vec<u8> = (0..32).collect();
         // The signaling value stands in only until the stream carries frame metadata; after that
         // a picture without it keeps the last rotation the stream carried.
-        for (has_frame_info, expected) in [(false, 3), (true, 0), (false, 0)] {
+        // Signaling's 3 is frame rotation 1: the two count turns in opposite directions.
+        for (has_frame_info, expected) in [(false, 1), (true, 0), (false, 0)] {
             let packet = peer.protect_video(&video_au(100)).pop().unwrap();
             let packet = if has_frame_info {
                 packet
@@ -13004,7 +13019,8 @@ mod tests {
                 .collect();
             assert_eq!(frames.len(), 1);
             assert_eq!(frames[0].data, au);
-            assert_eq!(frames[0].orientation, info.unwrap_or(1));
+            // Signaling's 1 is frame rotation 3.
+            assert_eq!(frames[0].orientation, info.unwrap_or(3));
         }
     }
 
