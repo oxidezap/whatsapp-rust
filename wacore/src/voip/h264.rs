@@ -106,18 +106,20 @@ fn first_mb_in_slice(nal: &[u8]) -> Option<u32> {
     Some((1u32 << leading).wrapping_sub(1).wrapping_add(value))
 }
 
+// Match the unpacker's retained prefix when a length or trailing byte is malformed.
 fn stap_only_later_slices(payload: &[u8]) -> bool {
     let mut rest = &payload[1..];
     let mut found = false;
     while !rest.is_empty() {
         let Some(length) = rest.get(..2) else {
-            return false;
+            break;
         };
         let len = u16::from_be_bytes([length[0], length[1]]) as usize;
         rest = &rest[2..];
-        let Some(nal) = rest.get(..len) else {
-            return false;
-        };
+        if len == 0 || len > rest.len() {
+            break;
+        }
+        let nal = &rest[..len];
         if !matches!(nal_unit_type(nal), 1 | 2 | NAL_TYPE_IDR)
             || !first_mb_in_slice(nal).is_some_and(|mb| mb > 0)
         {
@@ -1914,6 +1916,45 @@ mod tests {
                 d.push_with_time_offset(marker_seq.wrapping_add(3), 9000, Some(12), &end, true),
                 Some((9001, au_from_nals(&[b, later, end])))
             );
+        }
+    }
+
+    #[test]
+    fn malformed_stap_later_slice_prefix_cannot_start_picture() {
+        for suffix in [&[0xff][..], &[0, 0], &[0, 5, 1]] {
+            let mut d = H264Depacketizer::default();
+            assert!(
+                d.push_with_time_offset(10, 9000, Some(12), &slice(0, 1), true)
+                    .is_some()
+            );
+            let later = slice(1, 2);
+            let mut stap = vec![0x78];
+            stap.extend_from_slice(&(later.len() as u16).to_be_bytes());
+            stap.extend_from_slice(&later);
+            stap.extend_from_slice(suffix);
+            assert_eq!(
+                d.push_with_time_offset(11, 9000, Some(12), &stap, true),
+                None,
+                "suffix={suffix:?}"
+            );
+            let mut d = H264Depacketizer::default();
+            assert!(
+                d.push_with_time_offset(10, 9000, Some(12), &slice(0, 1), true)
+                    .is_some()
+            );
+            let nals = [vec![0x67, 0x10], slice(0, 3)];
+            let mut stap = vec![0x78];
+            for nal in &nals {
+                stap.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+                stap.extend_from_slice(nal);
+            }
+            stap.extend_from_slice(suffix);
+            assert_eq!(
+                d.push_with_time_offset(11, 9000, Some(12), &stap, true),
+                Some((9001, au_from_nals(&nals))),
+                "suffix={suffix:?}"
+            );
+            assert_eq!(d.take_stats().payload_unusable, 1);
         }
     }
 
