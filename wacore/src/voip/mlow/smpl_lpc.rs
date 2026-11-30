@@ -768,6 +768,7 @@ mod tests {
         assert!(worst_win < 1e-6, "windowing |dwin|={worst_win:.2e}");
     }
 
+    #[cfg(not(wacore_packaged))]
     #[test]
     fn front_end_matches_shipped_wasm() {
         let records: Value =
