@@ -3809,6 +3809,7 @@ async fn group_decrypt_logs_keep_private_addresses_and_useful_context() {
                     session_payloads: vec![],
                     group_payloads: vec![skmsg_payload_from_bytes(ciphertext)],
                     bot_payloads: vec![],
+                    had_custom_handler: false,
                     device_identity: None,
                     max_sender_retry_count: 0,
                     decrypt_fail_mode: mode,
@@ -8401,6 +8402,7 @@ async fn undecryptable_receive_branch_stays_silent_when_batch_dispatched() {
                 session_payloads: vec![payload],
                 group_payloads: vec![],
                 bot_payloads: vec![],
+                had_custom_handler: false,
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
                 ack_recipient: None,
@@ -8478,6 +8480,7 @@ async fn undecryptable_receive_branch_announces_the_dispatch_it_performs() {
                 session_payloads: vec![payload],
                 group_payloads: vec![],
                 bot_payloads: vec![],
+                had_custom_handler: false,
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
                 ack_recipient: None,
@@ -10788,6 +10791,7 @@ async fn run_unverifiable_companion_adv(
                 session_payloads: vec![payload],
                 group_payloads: vec![],
                 bot_payloads: vec![],
+                had_custom_handler: false,
                 max_sender_retry_count,
                 decrypt_fail_mode: DecryptFailMode::Show,
                 ack_recipient: None,
@@ -10924,6 +10928,7 @@ async fn unverifiable_companion_adv_reports_only_the_failing_enc() {
                 ],
                 group_payloads: vec![enc_payload_at("skmsg", vec![7u8; 16], 2)],
                 bot_payloads: vec![],
+                had_custom_handler: false,
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
                 ack_recipient: None,
@@ -11003,6 +11008,7 @@ async fn process_session_ct(
                 session_payloads: vec![payload],
                 group_payloads: vec![],
                 bot_payloads: vec![],
+                had_custom_handler: false,
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
                 ack_recipient: None,
@@ -11108,6 +11114,7 @@ async fn process_group_classified_with_payloads(
                 session_payloads,
                 group_payloads,
                 bot_payloads,
+                had_custom_handler: false,
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
                 ack_recipient: None,
@@ -15375,6 +15382,71 @@ async fn msmsg_without_stored_secret_nacks_495() {
     );
 }
 
+#[tokio::test]
+async fn failing_msmsg_with_custom_sibling_does_not_emit_bot_placeholder() {
+    let (entered_tx, entered) = async_channel::bounded(1);
+    let (release, release_rx) = async_channel::bounded(1);
+    let (finished_tx, finished) = async_channel::bounded(1);
+    let (client, transport) = capturing_client_configured("msmsg_custom_sibling", |builder| {
+        builder.with_enc_handler(
+            "frskmsg",
+            ControlledEncHandler {
+                entered: entered_tx,
+                release: release_rx,
+                finished: finished_tx,
+                fail: false,
+            },
+        )
+    })
+    .await;
+    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+    let node = NodeBuilder::new("message")
+        .attr("from", "867051314767696@bot")
+        .attr("id", "BOT_CUSTOM")
+        .attr("type", "text")
+        .children([
+            NodeBuilder::new("meta")
+                .attr("target_id", "OUTBOUND")
+                .attr("target_sender_jid", "5511000000001@s.whatsapp.net")
+                .build(),
+            NodeBuilder::new("enc")
+                .attr("type", "frskmsg")
+                .bytes(vec![0; 8])
+                .build(),
+            NodeBuilder::new("enc")
+                .attr("type", "msmsg")
+                .attr("v", "2")
+                .bytes(encode_message_secret_message(&[0; 12], &[0; 32]))
+                .build(),
+        ])
+        .build();
+    client
+        .clone()
+        .handle_incoming_message(node_to_arc(node))
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    release.send(()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), finished.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..80 {
+        if find_message_nack_error(&transport.sent(), "BOT_CUSTOM").is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        find_message_nack_error(&transport.sent(), "BOT_CUSTOM"),
+        Some(495)
+    );
+    assert!(bot_placeholders(&collector).is_empty());
+}
+
 /// A bot reply that cannot be opened keeps the hide its `<enc>` asked for.
 #[tokio::test]
 async fn msmsg_without_stored_secret_keeps_hide_mode() {
@@ -18919,6 +18991,7 @@ async fn a_group_enc_without_a_sender_key_reports_no_sender_key() {
                 session_payloads: vec![],
                 group_payloads: vec![enc_payload_at("skmsg", skmsg, 5)],
                 bot_payloads: vec![],
+                had_custom_handler: false,
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
                 ack_recipient: None,
@@ -18969,6 +19042,7 @@ async fn a_skmsg_skipped_after_a_session_failure_reports_not_attempted() {
                 session_payloads: vec![enc_payload_at("pkmsg", UNPARSEABLE_ENVELOPE.to_vec(), 0)],
                 group_payloads: vec![enc_payload_at("skmsg", vec![0u8; 71], 1)],
                 bot_payloads: vec![],
+                had_custom_handler: false,
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
                 ack_recipient: None,
@@ -19027,6 +19101,7 @@ async fn session_encs_from_a_group_sender_report_not_attempted() {
                 session_payloads: vec![enc_payload_at("msg", vec![0xFF, 0x00, 0x03], 0)],
                 group_payloads: vec![],
                 bot_payloads: vec![],
+                had_custom_handler: false,
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
                 ack_recipient: None,
@@ -19314,6 +19389,7 @@ async fn a_group_envelope_that_does_not_parse_reports_malformed_ciphertext() {
                 // ever looked up.
                 group_payloads: vec![enc_payload_at("skmsg", vec![0x33, 0x01], 0)],
                 bot_payloads: vec![],
+                had_custom_handler: false,
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
                 ack_recipient: None,
@@ -19468,6 +19544,7 @@ async fn a_stanza_abandoned_by_a_teardown_reports_what_it_never_tried() {
                 session_payloads: vec![enc_payload_at("msg", vec![1u8; 40], 1)],
                 group_payloads: vec![enc_payload_at("skmsg", vec![2u8; 40], 2)],
                 bot_payloads: vec![],
+                had_custom_handler: false,
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
                 ack_recipient: None,
@@ -19573,6 +19650,7 @@ async fn a_skmsg_skipped_beside_a_duplicate_is_still_reported() {
                 ],
                 group_payloads: vec![enc_payload_at("skmsg", vec![0u8; 71], 2)],
                 bot_payloads: vec![],
+                had_custom_handler: false,
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
                 ack_recipient: None,
@@ -24408,6 +24486,7 @@ async fn raw_pending_real_stanza_failure_cannot_ack_successful_predecessor() {
                 ],
                 group_payloads: vec![],
                 bot_payloads: vec![],
+                had_custom_handler: false,
                 max_sender_retry_count: 0,
                 decrypt_fail_mode: DecryptFailMode::Show,
                 ack_recipient: None,

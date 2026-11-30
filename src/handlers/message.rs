@@ -812,6 +812,7 @@ mod tests {
             session_payloads: Vec::new(),
             group_payloads: Vec::new(),
             bot_payloads: Vec::new(),
+            had_custom_handler: false,
             max_sender_retry_count: 0,
             decrypt_fail_mode: crate::types::events::DecryptFailMode::default(),
             ack_recipient: None,
