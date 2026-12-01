@@ -494,12 +494,42 @@ impl Client {
     /// outbound `messageSecret` we persisted at send time and runs the
     /// dual-HKDF + AES-GCM open from [`wacore::bot_message`]. Failures
     /// (missing secret, GCM tag fail, malformed proto) nack with code 495.
+    ///
+    /// `placeholder` is the stanza's fail mode when this payload is all the
+    /// stanza carries. A failure then also dispatches an
+    /// [`UndecryptableMessage`](crate::types::events::UndecryptableMessage)
+    /// of type [`Bot`](crate::types::events::UnavailableType::Bot), as the
+    /// Signal paths do for theirs: the nack stops the server replaying it and
+    /// the secret never reaches this device, so without the event the reply
+    /// would vanish with nothing in the chat to say it exists.
     pub(super) async fn handle_msmsg_payload_in_scope(
         self: &Arc<Self>,
         info: &Arc<MessageInfo>,
         payload: EncPayload,
         producer: raw_pending::StanzaOrigin,
+        placeholder: Option<crate::types::events::DecryptFailMode>,
     ) {
+        if !self.open_msmsg_payload(info, payload, producer).await
+            && let Some(mode) = placeholder
+        {
+            self.dispatch_undecryptable_event(
+                Arc::clone(info),
+                false,
+                crate::types::events::UnavailableType::Bot,
+                mode,
+            )
+            .await;
+        }
+    }
+
+    /// [`Self::handle_msmsg_payload_in_scope`]'s decrypt and dispatch. False
+    /// when the payload could not be opened into a message.
+    async fn open_msmsg_payload(
+        self: &Arc<Self>,
+        info: &Arc<MessageInfo>,
+        payload: EncPayload,
+        producer: raw_pending::StanzaOrigin,
+    ) -> bool {
         use wacore::bot_message::{BotMessageContext, decrypt_bot_message};
         use wacore::protocol::nack::NackReason;
 
@@ -523,7 +553,7 @@ impl Client {
                     EncDecryptFailureReason::MalformedCiphertext,
                 );
                 self.spawn_nack(info, NackReason::ParsingError, None);
-                return;
+                return false;
             }
         };
         let (Some(enc_iv), Some(enc_payload)) =
@@ -540,7 +570,7 @@ impl Client {
                 EncDecryptFailureReason::MalformedCiphertext,
             );
             self.spawn_nack(info, NackReason::ParsingError, None);
-            return;
+            return false;
         };
 
         // Target sender (us): meta echoes our LID/PN. Falls back to our LID
@@ -557,7 +587,7 @@ impl Client {
                     EncDecryptFailureReason::NoMessageSecret,
                 );
                 self.spawn_nack(info, NackReason::MissingMessageSecret, None);
-                return;
+                return false;
             }
         };
 
@@ -589,7 +619,7 @@ impl Client {
                     EncDecryptFailureReason::NoMessageSecret,
                 );
                 self.spawn_nack(info, NackReason::MissingMessageSecret, None);
-                return;
+                return false;
             }
         };
 
@@ -707,7 +737,7 @@ impl Client {
                             },
                         );
                         self.spawn_nack(info, NackReason::MissingMessageSecret, None);
-                        return;
+                        return false;
                     }
                 }
             }
@@ -778,7 +808,7 @@ impl Client {
                             msmsg_failure_reason(&primary_err),
                         );
                         self.spawn_nack(info, NackReason::MissingMessageSecret, None);
-                        return;
+                        return false;
                     }
                 },
                 None => {
@@ -793,7 +823,7 @@ impl Client {
                         msmsg_failure_reason(&primary_err),
                     );
                     self.spawn_nack(info, NackReason::MissingMessageSecret, None);
-                    return;
+                    return false;
                 }
             },
         };
@@ -840,7 +870,7 @@ impl Client {
                     stanza: producer,
                     position: enc_index,
                 });
-                return;
+                return false;
             }
         };
 
@@ -856,7 +886,7 @@ impl Client {
                     stanza: producer,
                     position: enc_index,
                 });
-                return;
+                return true;
             }
         };
         self.dispatch_shared_message_with_carrier(
@@ -875,6 +905,7 @@ impl Client {
             ),
         )
         .await;
+        true
     }
 
     /// Resolve `target_sender` for a msmsg stanza: echo from `<meta>` when

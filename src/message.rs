@@ -169,6 +169,7 @@ pub(crate) struct ClassifiedMessage {
     pub session_payloads: Vec<EncPayload>,
     pub group_payloads: Vec<EncPayload>,
     pub bot_payloads: Vec<EncPayload>,
+    pub had_custom_handler: bool,
     pub max_sender_retry_count: u8,
     pub decrypt_fail_mode: crate::types::events::DecryptFailMode,
     /// Stanza `recipient` the parser left off `info` (non-own branches); the
