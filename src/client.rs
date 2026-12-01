@@ -9,14 +9,17 @@ pub mod bench_retry;
 pub use app_state::prefetch_bench::{PrefetchCompletionGate, PrefetchHarness};
 pub(crate) use app_state::{
     AppStateDispatchOutcome, AppStateDownloads, AppStateSyncFailure, BatchedSyncOutcome,
-    BatchedSyncRequest, CriticalSyncPlan, SyncScope, SyncSettles, fingerprint_id, redact_jid,
+    BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome, SyncScope, SyncSettles, fingerprint_id,
+    redact_jid,
 };
 #[cfg(test)]
 pub(crate) use app_state::{SyncHolder, batched_sync_outcome_tests::batch_result};
 #[cfg(any(feature = "bench-harness", test))]
 mod bench_startup;
 mod builder;
+mod connection_scope;
 mod context_impl;
+pub(crate) use connection_scope::BoundConnection;
 mod device_memo_stats;
 mod device_registry;
 pub(crate) mod device_topology;
@@ -1422,7 +1425,7 @@ pub enum ClientError {
     NotLoggedIn,
     #[error("IQ request failed: {0}")]
     Iq(#[from] crate::request::IqError),
-    #[error("connection changed before peer recovery send")]
+    #[error("the connection bound to this operation has retired")]
     StaleConnectionGeneration,
     /// Last-resort catch-all for internal failures threaded through `?` that do
     /// not (yet) have a dedicated variant. Formatting retains known typed

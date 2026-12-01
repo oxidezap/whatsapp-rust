@@ -3,6 +3,9 @@
 #[cfg(feature = "bench-harness")]
 pub(crate) mod prefetch_bench;
 
+#[cfg(test)]
+mod guarded_labels_tests;
+
 use super::*;
 pub(crate) use wacore::sync_engine::app_state::{
     BatchedSyncOutcome, BatchedSyncRequest, BootstrapState, CollectionDisposition,
@@ -26,6 +29,16 @@ impl AppStateSyncFailure {
 
     fn kind(&self) -> &AppStateSyncFailureKind {
         &self.0
+    }
+
+    pub(crate) fn is_stale_connection(&self) -> bool {
+        match self.kind() {
+            AppStateSyncFailureKind::StaleConnection => true,
+            AppStateSyncFailureKind::PatchConflictRecoveryFailed { source, .. } => {
+                source.is_stale_connection()
+            }
+            _ => false,
+        }
     }
 }
 
@@ -112,6 +125,8 @@ pub(crate) enum AppStateSyncFailureKind {
     },
     #[error("app-state patch for {0} not attempted: its bootstrap has not completed")]
     BootstrapIncomplete(String),
+    #[error("the connection bound to the app-state request has retired")]
+    StaleConnection,
     #[error("unreadable app-state patch response for {collection}: {source}")]
     UnreadablePatchResponse {
         collection: String,
@@ -743,6 +758,33 @@ enum Recovery {
     Failed(AppStateSyncFailure),
 }
 
+pub(crate) struct PatchSendOutcome {
+    pub(crate) sync: SyncOutcome,
+    pub(crate) base_version: u64,
+}
+
+async fn wait_for_connection_scope<T>(
+    guard: Option<&BoundConnection<'_>>,
+    future: impl Future<Output = T>,
+) -> Result<T, AppStateSyncFailure> {
+    let Some(guard) = guard else {
+        return Ok(future.await);
+    };
+    guard
+        .ensure_current()
+        .map_err(|_| AppStateSyncFailureKind::StaleConnection)?;
+    let shutdown = wacore::runtime::wait_for_shutdown(&guard.shutdown);
+    futures::pin_mut!(future, shutdown);
+    let value = futures::select_biased! {
+        _ = shutdown.fuse() => return Err(AppStateSyncFailureKind::StaleConnection.into()),
+        value = future.fuse() => value,
+    };
+    guard
+        .ensure_current()
+        .map_err(|_| AppStateSyncFailureKind::StaleConnection)?;
+    Ok(value)
+}
+
 #[derive(Clone, Copy, Default)]
 struct CollectionSet(u8);
 
@@ -1220,6 +1262,7 @@ impl Client {
     async fn fetch_app_state_with_retry_inner(
         &self,
         name: WAPatchName,
+        guard: Option<&BoundConnection<'_>>,
     ) -> Result<SyncOutcome, AppStateSyncFailure> {
         let _t = wacore::telemetry::timer(wacore::telemetry::APPSTATE_SYNC_DURATION);
         let mut attempt = 0u32;
@@ -1228,7 +1271,14 @@ impl Client {
             // full_sync=false lets process_app_state_sync_task auto-detect:
             // version 0 → snapshot (full sync), version > 0 → incremental patches.
             // Matches WA Web which only requests snapshot when version is undefined.
-            let res = self.process_app_state_sync_task(name, false).await;
+            if let Some(guard) = guard {
+                guard
+                    .ensure_current()
+                    .map_err(|_| AppStateSyncFailureKind::StaleConnection)?;
+            }
+            let res = self
+                .process_app_state_sync_task_in_scope(name, false, guard)
+                .await;
             match res {
                 Ok(SyncOutcome::Completed) => {
                     wacore::telemetry::appstate_sync("ok");
@@ -1241,7 +1291,9 @@ impl Client {
                 // replacement connection.
                 Ok(SyncOutcome::Deferred) => {
                     wacore::telemetry::appstate_sync("deferred");
-                    if let Some(client) = self.self_weak.get().and_then(|w| w.upgrade()) {
+                    if guard.is_none()
+                        && let Some(client) = self.self_weak.get().and_then(|w| w.upgrade())
+                    {
                         client.schedule_app_state_task_retry(name, false);
                     }
                     return Ok(SyncOutcome::Deferred);
@@ -2674,6 +2726,21 @@ impl Client {
         name: WAPatchName,
         full_sync: bool,
     ) -> Result<SyncOutcome, AppStateSyncFailure> {
+        self.process_app_state_sync_task_in_scope(name, full_sync, None)
+            .await
+    }
+
+    async fn process_app_state_sync_task_in_scope(
+        &self,
+        name: WAPatchName,
+        full_sync: bool,
+        guard: Option<&BoundConnection<'_>>,
+    ) -> Result<SyncOutcome, AppStateSyncFailure> {
+        if let Some(guard) = guard {
+            guard
+                .ensure_current()
+                .map_err(|_| AppStateSyncFailureKind::StaleConnection)?;
+        }
         let authoritative = self.authoritative_app_state()?;
         if authoritative && full_sync {
             return Err(AppStateSyncFailureKind::AuthoritativeCannotRestoreSnapshot.into());
@@ -2744,7 +2811,15 @@ impl Client {
                 .attr("version", state.version);
             let iq = app_state_sync_query(vec![collection_builder.build()], authoritative, None);
 
-            let resp = self.send_iq(iq).await?;
+            let resp = match guard {
+                Some(guard) => self.send_iq_in_scope(iq, guard).await?,
+                None => self.send_iq(iq).await?,
+            };
+            if let Some(guard) = guard {
+                guard
+                    .ensure_current()
+                    .map_err(|_| AppStateSyncFailureKind::StaleConnection)?;
+            }
             if self.is_terminal() || !self.can_reach_server() {
                 debug!(target: "Client/AppState", "Discarding app state sync response for {name:?}: no usable connection");
                 outcome = SyncOutcome::Deferred;
@@ -2793,6 +2868,10 @@ impl Client {
             } else {
                 Vec::new()
             };
+            // Peer key requests do not carry this connection scope.
+            if !missing.is_empty() && guard.is_some() {
+                return Err(AppStateSyncFailureKind::DecodeKeysMissing(name).into());
+            }
             if !missing.is_empty()
                 && !self
                     .request_keys_and_wait(missing, APP_STATE_KEY_REQUEST_TIMEOUT)
@@ -2802,6 +2881,12 @@ impl Client {
                 // treating the collection as synced; it re-syncs once the share lands.
                 // Pages already decoded this run have their version persisted.
                 return Err(AppStateSyncFailureKind::DecodeKeysMissing(name).into());
+            }
+
+            if let Some(guard) = guard {
+                guard
+                    .ensure_current()
+                    .map_err(|_| AppStateSyncFailureKind::StaleConnection)?;
             }
 
             let (mutations, new_state, list) = match proc
@@ -2821,7 +2906,9 @@ impl Client {
                     let error = self
                         .dispatch_committed_mutations_from_error(error, full_sync, full_sync)
                         .await;
-                    self.escalate_to_snapshot_recovery(name, &error).await;
+                    if guard.is_none() {
+                        self.escalate_to_snapshot_recovery(name, &error).await;
+                    }
                     return Err(error);
                 }
             };
@@ -2840,8 +2927,10 @@ impl Client {
                     Vec::new()
                 }
             };
-            self.request_missing_keys_with_dedup(&missing, APP_STATE_KEY_REQUEST_DEDUP)
-                .await;
+            if guard.is_none() {
+                self.request_missing_keys_with_dedup(&missing, APP_STATE_KEY_REQUEST_DEDUP)
+                    .await;
+            }
 
             self.dispatch_collection_mutations(
                 mutations,
@@ -3217,13 +3306,33 @@ impl Client {
     ///
     /// `400`/`404` are fatal and anything else retryable, per
     /// `WAWebSyncdResponseParser`. All of them are errors here — never `Ok`.
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.send_patch", level = "debug", skip_all, fields(name = %collection_name, count = mutations.len()), err(Debug)))]
+    #[cfg(test)]
     pub(crate) async fn send_app_state_patch(
         &self,
         collection_name: &str,
         mutations: Vec<wa::SyncdMutation>,
     ) -> Result<(), AppStateSyncFailure> {
+        self.send_app_state_patch_in_scope(collection_name, mutations, None)
+            .await
+            .map(|_| ())
+    }
+
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.send_patch", level = "debug", skip_all, fields(name = %collection_name, count = mutations.len()), err(Debug)))]
+    pub(crate) async fn send_app_state_patch_in_scope(
+        &self,
+        collection_name: &str,
+        mutations: Vec<wa::SyncdMutation>,
+        guard: Option<&BoundConnection<'_>>,
+    ) -> Result<PatchSendOutcome, AppStateSyncFailure> {
         use wacore::appstate::patch_decode::CollectionSyncError;
+        if guard.is_some_and(|guard| !std::ptr::eq(self, guard.client)) {
+            return Err(AppStateSyncFailureKind::StaleConnection.into());
+        }
+        if let Some(guard) = guard {
+            guard
+                .ensure_current()
+                .map_err(|_| AppStateSyncFailureKind::StaleConnection)?;
+        }
         let authoritative = self.authoritative_app_state()?;
 
         let patch_name = collection_name.parse::<WAPatchName>().ok();
@@ -3234,7 +3343,7 @@ impl Client {
         // dropping it there would let the next send start from a base the
         // re-sync is about to move, trading a short wait for the 409s this
         // whole path exists to avoid.
-        let _send_guard = self.app_state_send_lock.lock().await;
+        let _send_guard = wait_for_connection_scope(guard, self.app_state_send_lock.lock()).await?;
         // The send lock only orders sends against each other. This one orders
         // the send against the sync worker, which writes the same version and
         // mutation-MAC rows: without it, a conflict response for vN could be
@@ -3245,12 +3354,19 @@ impl Client {
         // the reservation they would otherwise take.
         let _collection_guard = match patch_name {
             Some(name) => Some(
-                self.app_state_syncing
-                    .begin(name, SyncHolder::PatchSend)
-                    .await,
+                wait_for_connection_scope(
+                    guard,
+                    self.app_state_syncing.begin(name, SyncHolder::PatchSend),
+                )
+                .await?,
             ),
             None => None,
         };
+        if let Some(guard) = guard {
+            guard
+                .ensure_current()
+                .map_err(|_| AppStateSyncFailureKind::StaleConnection)?;
+        }
         let proc = self.get_app_state_processor();
 
         // A collection that never synced has nothing to build on: its ltHash is
@@ -3275,7 +3391,7 @@ impl Client {
                 // and then deferred leaves one behind while the collection is
                 // still short of the head, and a patch built on that base is the
                 // 409 this guard exists to avoid.
-                let synced = self.fetch_app_state_with_retry_inner(name).await?;
+                let synced = self.fetch_app_state_with_retry_inner(name, guard).await?;
                 if synced != SyncOutcome::Completed
                     || !backend
                         .get_version(collection_name)
@@ -3291,6 +3407,11 @@ impl Client {
         }
 
         for attempt in 1..=APP_STATE_PATCH_SEND_ATTEMPTS {
+            if let Some(guard) = guard {
+                guard
+                    .ensure_current()
+                    .map_err(|_| AppStateSyncFailureKind::StaleConnection)?;
+            }
             // Cloned per attempt because a conflict rebuilds the patch against
             // the winner's base; verbs carry one or two mutations, and this only
             // runs on the (rare) conflict path after the first attempt.
@@ -3312,7 +3433,10 @@ impl Client {
                 .build();
             let iq = app_state_sync_query(vec![collection_node], authoritative, None);
 
-            let resp = self.send_iq(iq).await?;
+            let resp = match guard {
+                Some(guard) => self.send_iq_in_scope(iq, guard).await?,
+                None => self.send_iq(iq).await?,
+            };
             // Absence and malformation are different answers. A response with no
             // `<sync><collection>` at all carries no per-collection verdict —
             // a transport-level failure would have come back as
@@ -3362,14 +3486,31 @@ impl Client {
                 None => {
                     // Re-sync to pick up whatever else moved while we were sending.
                     // Matches whatsmeow's fetchAppState after a successful send.
-                    if let Some(patch_name) = patch_name
-                        && let Err(e) = self.fetch_app_state_with_retry_inner(patch_name).await
-                    {
-                        log::warn!("Failed to re-sync {collection_name} after patch send: {e}");
-                    }
-                    return Ok(());
+                    let sync = if let Some(patch_name) = patch_name {
+                        match self
+                            .fetch_app_state_with_retry_inner(patch_name, guard)
+                            .await
+                        {
+                            Ok(SyncOutcome::Completed) => SyncOutcome::Completed,
+                            Ok(SyncOutcome::Deferred) => SyncOutcome::Deferred,
+                            Err(e) => {
+                                log::warn!(
+                                    "Failed to re-sync {collection_name} after patch send: {e}"
+                                );
+                                SyncOutcome::Deferred
+                            }
+                        }
+                    } else {
+                        SyncOutcome::Deferred
+                    };
+                    return Ok(PatchSendOutcome { sync, base_version });
                 }
                 Some(CollectionSyncError::Conflict { has_more }) => {
+                    if let Some(guard) = guard {
+                        guard
+                            .ensure_current()
+                            .map_err(|_| AppStateSyncFailureKind::StaleConnection)?;
+                    }
                     warn!(
                         target: "Client/AppState",
                         "Patch for {collection_name} conflicted on v{base_version} \
@@ -3390,6 +3531,7 @@ impl Client {
                             list,
                             has_more,
                             authoritative,
+                            guard,
                         )
                         .await
                     {
@@ -3433,6 +3575,7 @@ impl Client {
         mut list: wacore::appstate::patch_decode::PatchList,
         has_more: bool,
         authoritative: bool,
+        guard: Option<&BoundConnection<'_>>,
     ) -> Recovery {
         discard_authoritative_snapshot(&mut list, authoritative);
         // What the recovery has to move, read before anything can move it.
@@ -3461,6 +3604,9 @@ impl Client {
             let proc = self.get_app_state_processor();
             let prepared =
                 Box::pin(proc.prepare_metadata_validated_patch_list(list, &download)).await;
+            if guard.is_some_and(|guard| guard.ensure_current().is_err()) {
+                return Recovery::Failed(AppStateSyncFailureKind::StaleConnection.into());
+            }
             match proc.process_prepared_patch_list(prepared, true).await {
                 // The third element is the processor's own verdict, and it is
                 // not always agreement: a collection with an empty ltHash and a
@@ -3527,7 +3673,10 @@ impl Client {
                         .into(),
                 );
             };
-            match self.fetch_app_state_with_retry_inner(patch_name).await {
+            match self
+                .fetch_app_state_with_retry_inner(patch_name, guard)
+                .await
+            {
                 // The base is where it was and the re-sync is the only thing that
                 // could have moved it. A snapshot MAC that will not validate
                 // fails this way every time, so the remaining attempts are the
@@ -6183,7 +6332,7 @@ mod send_patch_response_tests {
     /// syncs a collection that never completed one instead of building on it,
     /// and these tests are about what the send does with the server's answer to
     /// a patch, not about reaching that state.
-    async fn seed_collection(client: &Arc<Client>, collection: &str) -> Vec<u8> {
+    pub(super) async fn seed_collection(client: &Arc<Client>, collection: &str) -> Vec<u8> {
         let backend = client.persistence_manager.backend();
         let key_id = b"send-patch-key".to_vec();
         backend
@@ -6212,7 +6361,7 @@ mod send_patch_response_tests {
 
     /// A `<collection>` the server marks as failed, mirroring the shape
     /// `WAWebSyncdResponseParser` reads.
-    fn collection_error_result(request_id: &str, collection: &str, code: &str) -> Node {
+    pub(super) fn collection_error_result(request_id: &str, collection: &str, code: &str) -> Node {
         NodeBuilder::new("iq")
             .attr("type", "result")
             .attr("id", request_id)
@@ -6231,7 +6380,7 @@ mod send_patch_response_tests {
     }
 
     /// A collection the server reports as clean and up to date.
-    fn empty_sync_result(request_id: &str, collection: &str) -> Node {
+    pub(super) fn empty_sync_result(request_id: &str, collection: &str) -> Node {
         NodeBuilder::new("iq")
             .attr("type", "result")
             .attr("id", request_id)
@@ -6247,7 +6396,7 @@ mod send_patch_response_tests {
     /// An IQ-level failure, which `send_iq` raises. A collection-level error is
     /// bucketed into the sync outcome instead, so it is not the shape that makes
     /// a re-sync fail from the caller's point of view.
-    fn iq_error_result(request_id: &str) -> Node {
+    pub(super) fn iq_error_result(request_id: &str) -> Node {
         NodeBuilder::new("iq")
             .attr("type", "error")
             .attr("id", request_id)
