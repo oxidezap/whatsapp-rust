@@ -608,6 +608,17 @@ async fn handle_pair_success<'a>(
                     device.account = Some(Arc::new(signed_identity_for_event.clone()));
                     device.lid = persisted_lid;
                     device.server_has_prekeys = false;
+                    #[cfg(feature = "mobile-core")]
+                    if client.mobile_companion_session().is_some()
+                        && let Some(binding) = device.mobile_session.as_deref()
+                    {
+                        let mut binding = binding.clone();
+                        binding.companion_bootstrap_complete = false;
+                        wacore::store::commands::apply_command_to_device(
+                            &mut device.core,
+                            wacore::store::DeviceCommand::SetMobileSessionBinding(binding),
+                        );
+                    }
                     if !business_name.is_empty() {
                         device.push_name = business_name.clone();
                     }
@@ -1009,6 +1020,169 @@ mod tests {
         assert_eq!(payload.username, Some(15550001111));
         assert!(payload.device_pairing_data.is_unset());
         assert!(!f.transport.sent().is_empty());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    async fn restore_native_client(f: &NativePairFixture) -> Arc<Client> {
+        let restored = Arc::new(
+            crate::store::persistence_manager::PersistenceManager::new(f.stored.clone())
+                .await
+                .unwrap(),
+        );
+        let (restarted, _) = Client::builder()
+            .with_runtime_arc(f.client.runtime.clone())
+            .with_persistence_manager(restored)
+            .with_transport_factory(NativeDialCounter(f.dial_count.clone()))
+            .with_http_client(crate::test_utils::MockHttpClient)
+            .with_mobile_companion_session(f.client.mobile_companion_session().unwrap().clone())
+            .build()
+            .await
+            .unwrap()
+            .into_parts();
+        restarted
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn native_bootstrap_requirement_survives_restart_with_a_known_push_name() {
+        let f = native_pair_fixture().await;
+        let iq = signed_pair_success(&f.client);
+        assert!(handle_iq(&f.client, &iq.as_node_ref()).await);
+        f.client
+            .persistence_manager
+            .process_command(wacore::store::DeviceCommand::SetPushName(
+                "Synthetic known name".into(),
+            ))
+            .await;
+        f.client.persistence_manager.flush().await.unwrap();
+        let restarted = restore_native_client(&f).await;
+        assert!(
+            !restarted
+                .persistence_manager
+                .get_device_snapshot()
+                .push_name
+                .is_empty()
+        );
+        assert!(restarted.needs_initial_full_sync.is_armed());
+        let retired = restarted.sync_scope(None);
+        restarted
+            .connection_generation
+            .fetch_add(1, Ordering::SeqCst);
+        restarted.settle_bootstrap(retired, false);
+        assert!(restarted.needs_initial_full_sync.is_armed());
+        let current = restarted.sync_scope(None);
+        restarted.settle_bootstrap(current, true);
+        assert!(
+            !restarted
+                .persistence_manager
+                .get_device_snapshot()
+                .mobile_session
+                .as_ref()
+                .unwrap()
+                .companion_bootstrap_complete
+        );
+        restarted.settle_bootstrap(current, false);
+        poll_until("durable companion bootstrap publication", || {
+            restarted
+                .persistence_manager
+                .get_device_snapshot()
+                .mobile_session
+                .as_ref()
+                .unwrap()
+                .companion_bootstrap_complete
+        })
+        .await;
+        restarted.persistence_manager.flush().await.unwrap();
+        let settled = restore_native_client(&f).await;
+        assert!(!settled.needs_initial_full_sync.is_armed());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn native_bootstrap_checkpoint_rechecks_retirement_and_account_publication() {
+        use std::sync::atomic::AtomicBool;
+        let f = native_pair_fixture().await;
+        assert!(handle_iq(&f.client, &signed_pair_success(&f.client).as_node_ref()).await);
+        let manager = &f.client.persistence_manager;
+        let expected = manager.get_device_snapshot();
+        let admitted = Arc::new(AtomicBool::new(true));
+        let mut held =
+            Box::pin(manager.modify_device_async(|_| Box::pin(std::future::pending::<()>())));
+        assert!(futures::poll!(held.as_mut()).is_pending());
+        let mut completion = Box::pin(manager.complete_mobile_companion_bootstrap_if(
+            expected.clone(),
+            {
+                let admitted = admitted.clone();
+                move || admitted.load(Ordering::SeqCst)
+            },
+        ));
+        assert!(futures::poll!(completion.as_mut()).is_pending());
+        admitted.store(false, Ordering::SeqCst);
+        drop(held);
+        let before = manager.get_device_snapshot();
+        assert!(!completion.await.unwrap());
+        assert!(Arc::ptr_eq(&before, &manager.get_device_snapshot()));
+        manager
+            .process_command(wacore::store::DeviceCommand::SetAccount(Some(
+                expected.account.as_ref().unwrap().as_ref().clone(),
+            )))
+            .await;
+        manager.flush().await.unwrap();
+        assert!(
+            !manager
+                .complete_mobile_companion_bootstrap_if(expected, || true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !manager
+                .get_device_snapshot()
+                .mobile_session
+                .as_ref()
+                .unwrap()
+                .companion_bootstrap_complete
+        );
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn native_bootstrap_checkpoint_save_failure_keeps_restart_work_pending() {
+        use wacore::store::traits::DeviceStore as _;
+        let f = native_pair_fixture().await;
+        assert!(handle_iq(&f.client, &signed_pair_success(&f.client).as_node_ref()).await);
+        f.fail_save.store(true, Ordering::Release);
+        let manager = &f.client.persistence_manager;
+        assert!(
+            manager
+                .complete_mobile_companion_bootstrap_if(manager.get_device_snapshot(), || true)
+                .await
+                .is_err()
+        );
+        assert!(
+            !f.stored
+                .load()
+                .await
+                .unwrap()
+                .unwrap()
+                .mobile_session
+                .as_ref()
+                .unwrap()
+                .companion_bootstrap_complete
+        );
+        assert!(
+            restore_native_client(&f)
+                .await
+                .needs_initial_full_sync
+                .is_armed()
+        );
+        f.fail_save.store(false, Ordering::Release);
+        manager.flush().await.unwrap();
+        assert!(
+            !restore_native_client(&f)
+                .await
+                .needs_initial_full_sync
+                .is_armed()
+        );
     }
 
     #[cfg(feature = "mobile-core")]

@@ -20,7 +20,7 @@ mod approval;
 #[path = "primary/code.rs"]
 mod code;
 pub(crate) use approval::ApprovalChallengeProfile;
-pub use approval::CompanionApprovalHandler;
+pub use approval::{CompanionApprovalHandler, CompanionApprovalResume};
 use approval::{validate_additional_indexes, validate_pending_continuation};
 pub use code::{CompanionCodeRequest, CompanionCodeRequestId, CompanionInvitation};
 pub(crate) use code::{PrimaryCodeLinking, handle_notification as handle_code_notification};
@@ -28,6 +28,12 @@ pub(crate) use code::{PrimaryCodeLinking, handle_notification as handle_code_not
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum PrimaryManagementError {
+    #[error("code approval was interrupted: {source}")]
+    ApprovalInterrupted {
+        #[source]
+        source: Box<PrimaryManagementError>,
+        resume: Box<CompanionApprovalResume>,
+    },
     #[error("pair-device approval requires a continuation")]
     ApprovalContinuationRequired(Box<PairDeviceContinuation>),
     #[error("the host did not complete the approval challenge before its deadline")]
@@ -634,7 +640,6 @@ impl MobilePrimaryApi<'_> {
         scope
             .ensure_current()
             .map_err(|_| PrimaryManagementError::StaleConnection)?;
-        let code_invitation;
         if matches!(request.invitation, CompanionInvitation::Code { .. })
             && self.state()?.1.pending.is_some()
         {
@@ -642,29 +647,47 @@ impl MobilePrimaryApi<'_> {
                 "resolve the pending approval before starting another code exchange",
             ));
         }
+        let code_invitation = match request.invitation {
+            CompanionInvitation::Qr(_) => None,
+            CompanionInvitation::Code { request_id, code } => Some(
+                self.prepare_code_invitation(request_id, code, request.server, &scope, rng)
+                    .await?,
+            ),
+        };
         let invitation = match request.invitation {
             CompanionInvitation::Qr(qr) => qr,
-            CompanionInvitation::Code { request_id, code } => {
-                code_invitation = self
-                    .prepare_code_invitation(request_id, code, request.server, &scope, rng)
-                    .await?;
-                &code_invitation
+            CompanionInvitation::Code { .. } => {
+                code_invitation
+                    .as_ref()
+                    .ok_or(PrimaryManagementError::Invalid(
+                        "missing authenticated code invitation",
+                    ))?
             }
         };
-        if self.state()?.1.pending.is_some() {
-            self.validate_pending_invitation(invitation)?;
-        } else {
-            self.prepare_qr_locked(
-                invitation,
-                request.timestamp_seconds,
-                request.additional_indexes,
-                rng,
-                Some(&scope),
-            )
-            .await?;
+        let outcome = async {
+            if self.state()?.1.pending.is_some() {
+                self.validate_pending_invitation(invitation)?;
+            } else {
+                self.prepare_qr_locked(
+                    invitation,
+                    request.timestamp_seconds,
+                    request.additional_indexes,
+                    rng,
+                    Some(&scope),
+                )
+                .await?;
+            }
+            self.link_prepared_locked(invitation, &request, &scope, rng)
+                .await
         }
-        self.link_prepared_locked(invitation, &request, &scope, rng)
-            .await
+        .await;
+        match (outcome, code_invitation) {
+            (Err(source), Some(invitation)) => Err(PrimaryManagementError::ApprovalInterrupted {
+                source: Box::new(source),
+                resume: Box::new(CompanionApprovalResume { invitation }),
+            }),
+            (outcome, _) => outcome,
+        }
     }
 
     async fn execute_scoped<S: wacore::iq::spec::IqSpec>(
@@ -3464,6 +3487,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn timestamp_correction_cannot_lower_a_newly_observed_allocation_mark() {
+        use rand::SeedableRng;
+        use wacore_binary::builder::NodeBuilder;
+        let mut wire = Wire::new(crate::test_utils::primary_test_backend()).await;
+        wire.client
+            .mobile_primary()
+            .unwrap()
+            .initialize(7, AdvDefaultEncoding::Omit)
+            .await
+            .unwrap();
+        let (invitation, peer) = continuation_invitation();
+        let mut approval = spawn_continuation_link(wire.client.clone(), invitation);
+        let devices = wire.request(0).await;
+        wire.devices(devices.get(), None).await;
+        let first = wire.request(1).await;
+        wire.reply(
+            first.get(),
+            vec![NodeBuilder::new("retry-ts").attr("ts", "100").build()],
+            false,
+        )
+        .await;
+        let fresh = wire.request(2).await;
+        let snapshot = wire.client.persistence_manager.get_device_snapshot();
+        let advanced = build_signed_companion_identity(
+            &snapshot.identity_key,
+            peer.identity_key.public_key.public_key_bytes(),
+            &peer.adv_secret_key,
+            &IdentityParameters {
+                raw_id: 7,
+                timestamp_seconds: 100,
+                key_index: 9,
+                valid_indexes: &[0, 9],
+                default_encoding: AdvDefaultEncoding::Omit,
+            },
+            &mut rand::rngs::StdRng::seed_from_u64(217149),
+        )
+        .unwrap();
+        wire.devices_snapshot(fresh.get(), Some(&advanced.key_index_list), false)
+            .await;
+        let result = tokio::select! {
+            result = &mut approval => result.unwrap(),
+            sent = wire.request(3) => {
+                wire.reply(sent.get(), vec![NodeBuilder::new("device").attr("jid", "15550000001:2@s.whatsapp.net").build()], false).await;
+                approval.await.unwrap()
+            }
+        };
+        assert!(matches!(
+            result,
+            Err(PrimaryManagementError::Invalid(
+                "unsafe timestamp correction"
+            ))
+        ));
+        assert_eq!(wire.transport.sent_count(), 3);
+        let api = wire.client.mobile_primary().unwrap();
+        assert_eq!(
+            api.pending_stage().unwrap(),
+            Some(PrimaryOperationStage::AwaitingContinuation)
+        );
+        assert!(!api.state().unwrap().1.pending.unwrap().timestamp_corrected);
+        assert_eq!(api.state().unwrap().1.high_water, 9);
+        wire.close().await;
+    }
+
+    #[tokio::test]
     async fn approval_continuation_corrects_timestamp_once_without_allocating_another_index() {
         use wacore_binary::builder::NodeBuilder;
         let mut wire = Wire::new(crate::test_utils::primary_test_backend()).await;
@@ -3542,6 +3629,7 @@ mod tests {
     }
     enum SyntheticApprovalAction {
         Friction,
+        DeclineOnceThenFriction,
         Passkey,
         WrongKind,
         Decline,
@@ -3574,11 +3662,17 @@ mod tests {
                         PairingChallengeKind::Friction
                     }
                 );
-                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let previous = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if let Some(entered) = &self.entered {
                     entered.send(()).await.unwrap();
                 }
                 match self.action {
+                    SyntheticApprovalAction::DeclineOnceThenFriction if previous == 0 => {
+                        Err(PrimaryManagementError::ApprovalChallengeDeclined)
+                    }
+                    SyntheticApprovalAction::DeclineOnceThenFriction => {
+                        Ok(PairingChallengeCompletion::Friction)
+                    }
                     SyntheticApprovalAction::Wait => futures::future::pending().await,
                     SyntheticApprovalAction::Decline => {
                         Err(PrimaryManagementError::ApprovalChallengeDeclined)
@@ -3622,7 +3716,7 @@ mod tests {
             .await
             .unwrap();
         let (invitation, _) = continuation_invitation();
-        let approval = spawn_continuation_link(wire.client.clone(), invitation);
+        let approval = spawn_continuation_link(wire.client.clone(), invitation.clone());
         let devices = wire.request(0).await;
         wire.devices(devices.get(), None).await;
         let first = wire.request(1).await;
@@ -3667,6 +3761,20 @@ mod tests {
             Some(PrimaryOperationStage::AwaitingContinuation)
         );
         assert_eq!(wire.transport.sent().len(), 3);
+        let mut repeated = spawn_continuation_link(wire.client.clone(), invitation);
+        let result = tokio::select! {
+            result = &mut repeated => result.unwrap(),
+            sent = wire.request(3) => {
+                wire.reply(sent.get(), vec![friction_request()], false).await;
+                repeated.await.unwrap()
+            }
+        };
+        assert!(matches!(
+            result,
+            Err(PrimaryManagementError::ApprovalContinuationRequired(_))
+        ));
+        assert_eq!(handler.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(wire.transport.sent_count(), 3);
         wire.close().await;
     }
 
@@ -3768,7 +3876,17 @@ mod tests {
         use wacore::libsignal::protocol::KeyPair;
         use wacore::pair_code::PairCodeUtils;
         use wacore_binary::builder::NodeBuilder;
-        let mut wire = Wire::new(crate::test_utils::primary_test_backend()).await;
+        let handler = std::sync::Arc::new(SyntheticApprovalHandler {
+            calls: 0.into(),
+            entered: None,
+            action: SyntheticApprovalAction::DeclineOnceThenFriction,
+        });
+        let mut wire = Wire::with_approval(
+            crate::test_utils::primary_test_backend(),
+            handler.clone(),
+            std::time::Duration::from_secs(30),
+        )
+        .await;
         wire.client
             .mobile_primary()
             .unwrap()
@@ -3934,8 +4052,61 @@ mod tests {
         )
         .unwrap();
         assert!(!proof.is_empty());
+        wire.reply(upload.get(), vec![friction_request()], false)
+            .await;
+        let error = approval.await.unwrap().unwrap_err();
+        let diagnostic = format!("{error:?}");
+        assert!(!diagnostic.contains(code));
+        assert!(!diagnostic.contains("synthetic-code-request"));
+        let PrimaryManagementError::ApprovalInterrupted { source, resume } = error else {
+            panic!("authenticated code errors must retain their resume capability");
+        };
+        assert!(matches!(
+            *source,
+            PrimaryManagementError::ApprovalChallengeDeclined
+        ));
+        assert_eq!(resume.invitation().adv_secret_key(), &secret);
+        assert!(
+            wire.client
+                .mobile_primary()
+                .unwrap()
+                .pending_code_requests()
+                .unwrap()
+                .is_empty()
+        );
+        let client = wire.client.clone();
+        let approval = tokio::spawn(async move {
+            let server = "s.whatsapp.net".parse().unwrap();
+            client
+                .mobile_primary()
+                .unwrap()
+                .link_companion(
+                    CompanionLinkRequest::builder()
+                        .invitation(resume.invitation())
+                        .server(&server)
+                        .timestamp_seconds(100)
+                        .build(),
+                    &mut rand::rngs::StdRng::seed_from_u64(2171002),
+                )
+                .await
+        });
+        let resumed = wire.next_iq(&mut cursor).await;
+        assert!(
+            resumed
+                .get()
+                .get_optional_child_by_tag(&["pair-device", "challenges", "completed", "friction"])
+                .is_some()
+        );
+        assert_eq!(
+            resumed
+                .get()
+                .get_optional_child_by_tag(&["pair-device", "device-identity"])
+                .unwrap()
+                .content_bytes(),
+            Some(signed)
+        );
         wire.reply(
-            upload.get(),
+            resumed.get(),
             vec![
                 NodeBuilder::new("device")
                     .attr("jid", "15550000001:2@s.whatsapp.net")
@@ -3955,6 +4126,7 @@ mod tests {
         );
         assert!(api.pending_code_requests().unwrap().is_empty());
         assert!(api.companions().unwrap().is_empty());
+        assert_eq!(handler.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         wire.close().await;
     }
 

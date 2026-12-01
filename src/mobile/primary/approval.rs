@@ -8,6 +8,20 @@ use wacore::sync_marker::MaybeSendSync;
 
 const MAX_APPROVAL_EXCHANGES: usize = 4;
 
+/// Owns an authenticated code invitation across a returned approval error.
+/// The ADV secret is zeroized on drop and has no Debug or serialization support.
+pub struct CompanionApprovalResume {
+    pub(super) invitation: CompanionQr,
+}
+
+impl CompanionApprovalResume {
+    /// Reuse this invitation with the original request metadata. The journal
+    /// still rejects ambiguous uploads until the host reconciles their outcome.
+    pub fn invitation(&self) -> &CompanionQr {
+        &self.invitation
+    }
+}
+
 pub(super) fn validate_additional_indexes(indexes: &[u32]) -> Result<(), PrimaryManagementError> {
     if indexes.len() > 4096 {
         return Err(PrimaryManagementError::Invalid(
@@ -177,6 +191,10 @@ impl MobilePrimaryApi<'_> {
                         if challenges.iter().any(|challenge| {
                             !support.contains(challenge.kind())
                                 || answered.contains(challenge.kind())
+                                || pending
+                                    .completed_challenges
+                                    .iter()
+                                    .any(|completed| completed.kind() == challenge.kind())
                         }) {
                             return Err(required(continuation));
                         }
@@ -290,6 +308,14 @@ impl MobilePrimaryApi<'_> {
             .pending
             .as_ref()
             .ok_or(PrimaryManagementError::Invalid("no pending approval"))?;
+        if observed.high_water > pending.key_index {
+            journal.retain_observed_companions(&observed, &accounts);
+            journal.apply_observed(&observed);
+            self.save_in_scope(binding, &journal, Some(scope)).await?;
+            return Err(PrimaryManagementError::Invalid(
+                "unsafe timestamp correction",
+            ));
+        }
         if pending.timestamp_corrected
             || pending.continuation
                 != Some(PairDeviceContinuation::CorrectTimestamp { timestamp_seconds })

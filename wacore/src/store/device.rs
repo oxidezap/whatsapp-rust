@@ -691,6 +691,11 @@ impl Device {
             self.signed_pre_key_id,
             &self.signed_pre_key_signature,
         )?;
+        if binding.companion_bootstrap_complete && pn.is_none() {
+            return Err(super::error::StoreError::Validation(
+                "unpaired companion cannot have completed bootstrap".into(),
+            ));
+        }
         if let Some(pn) = pn {
             match binding.role {
                 super::StoredMobileRole::Primary => super::validate_mobile_primary_pn(pn)?,

@@ -3240,6 +3240,7 @@ mod tests {
         assert_eq!(EventKind::CallLogHistory as u8, 77);
         assert_eq!(EventKind::UnarchiveChatsSettingUpdate as u8, 78);
         assert_eq!(EventKind::LabelSublistUpdate as u8, 79);
+        assert_eq!(EventKind::CompanionCodeRequest as u8, 80);
     }
 
     #[test]

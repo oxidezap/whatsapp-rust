@@ -1524,7 +1524,36 @@ impl Client {
             warn!(target: "Client/AppState", "Initial App State Sync incomplete; bootstrap stays armed");
         } else {
             debug!(target: "Client/AppState", "Initial App State Sync completed.");
+            #[cfg(feature = "mobile-core")]
+            self.checkpoint_mobile_companion_bootstrap(scope);
         }
+    }
+
+    #[cfg(feature = "mobile-core")]
+    fn checkpoint_mobile_companion_bootstrap(&self, scope: SyncScope) {
+        if self.mobile_companion_session().is_none() {
+            return;
+        }
+        let expected = self.persistence_manager.get_device_snapshot();
+        if expected
+            .mobile_session
+            .as_ref()
+            .is_none_or(|binding| binding.companion_bootstrap_complete)
+        {
+            return;
+        }
+        let manager = self.persistence_manager.clone();
+        let generation = self.connection_generation.clone();
+        let gate = self.needs_initial_full_sync.clone();
+        // A lost checkpoint may repeat sync after restart. It must never make a
+        // retired completion clear a newer pairing's durable bootstrap intent.
+        self.runtime.spawn_detached(Box::pin(async move {
+            if let Err(error) = manager.complete_mobile_companion_bootstrap_if(expected, move || {
+                generation.load(Ordering::SeqCst) == scope.generation && !gate.is_armed()
+            }).await {
+                warn!(target: "Client/AppState", "Failed to persist companion bootstrap completion: {}", wacore::diagnostics::ErrorSummary(&error));
+            }
+        }));
     }
 
     /// Whether `scope`'s connection is still the live one, ignoring its deadline.

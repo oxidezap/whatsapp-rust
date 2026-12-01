@@ -285,20 +285,69 @@ impl PersistenceManager {
     {
         let mut next = expected.clone();
         next.primary_state = Some(primary_state);
+        self.update_mobile_binding_if(expected, next, |_| should_commit())
+            .await?
+            .then_some(())
+            .ok_or_else(|| StoreError::InvalidConfig("stale mobile primary publication".into()))
+    }
+
+    #[cfg(feature = "mobile-core")]
+    pub(crate) async fn complete_mobile_companion_bootstrap_if<F>(
+        &self,
+        expected: Arc<Device>,
+        should_commit: F,
+    ) -> Result<bool, StoreError>
+    where
+        F: FnOnce() -> bool + wacore::sync_marker::MaybeSend,
+    {
+        let binding = expected
+            .mobile_session
+            .as_deref()
+            .ok_or_else(|| StoreError::InvalidConfig("missing companion binding".into()))?;
+        if binding.role != wacore::store::StoredMobileRole::Companion {
+            return Err(StoreError::InvalidConfig(
+                "bootstrap checkpoint requires a companion".into(),
+            ));
+        }
+        if binding.companion_bootstrap_complete
+            || expected.account.is_none()
+            || expected.pn.is_none()
+        {
+            return Ok(false);
+        }
+        let mut next = binding.clone();
+        next.companion_bootstrap_complete = true;
+        self.update_mobile_binding_if(binding.clone(), next, move |device| {
+            device.pn == expected.pn
+                && device
+                    .account
+                    .as_ref()
+                    .zip(expected.account.as_ref())
+                    .is_some_and(|(current, old)| Arc::ptr_eq(current, old))
+                && should_commit()
+        })
+        .await
+    }
+
+    async fn update_mobile_binding_if<F>(
+        &self,
+        expected: wacore::store::MobileSessionBinding,
+        next: wacore::store::MobileSessionBinding,
+        should_commit: F,
+    ) -> Result<bool, StoreError>
+    where
+        F: FnOnce(&Device) -> bool + wacore::sync_marker::MaybeSend,
+    {
         next.validate()?;
         {
             let _ownership = self.pending_save.lock().await;
             let device = self.device.write().await;
             device.core.validate_mobile_session()?;
-            if device.mobile_session.as_deref() != Some(&expected) || device.pn.is_none() {
-                return Err(StoreError::InvalidConfig(
-                    "stale mobile primary journal or unregistered identity".into(),
-                ));
-            }
-            if !should_commit() {
-                return Err(StoreError::Validation(
-                    "retired mobile primary operation".into(),
-                ));
+            if device.mobile_session.as_deref() != Some(&expected)
+                || device.pn.is_none()
+                || !should_commit(&device)
+            {
+                return Ok(false);
             }
             let mut mutation = DeviceMutation {
                 manager: self,
@@ -309,7 +358,8 @@ impl PersistenceManager {
                 DeviceCommand::SetMobileSessionBinding(next),
             );
         }
-        self.flush().await
+        self.flush().await?;
+        Ok(true)
     }
 
     /// Serialize primary app-state initialization under this namespace's manager lock.

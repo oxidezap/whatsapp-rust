@@ -598,6 +598,12 @@ impl Client {
         let sent_frame_tap = Arc::new(SentFrameTap::new(core.event_bus.clone()));
         let stream_waiter_count = Arc::new(AtomicUsize::new(0));
         let runtime_cache_config = RuntimeCacheConfig::from(&cache_config);
+        let snapshot = persistence_manager.get_device_snapshot();
+        let mobile_bootstrap_pending = snapshot.pn.is_some()
+            && snapshot.mobile_session.as_ref().is_some_and(|binding| {
+                binding.role == wacore::store::StoredMobileRole::Companion
+                    && !binding.companion_bootstrap_complete
+            });
         let this = Self {
             runtime: runtime.clone(),
             core,
@@ -749,7 +755,9 @@ impl Client {
             pause_generation: AtomicU64::new(0),
             connection_publish: Mutex::new(()),
 
-            needs_initial_full_sync: Arc::new(app_state::BootstrapGate::new(false)),
+            needs_initial_full_sync: Arc::new(app_state::BootstrapGate::new(
+                mobile_bootstrap_pending,
+            )),
 
             app_state_processor: std::sync::OnceLock::new(),
             app_state_key_requests: Mutex::new(HashMap::new()),

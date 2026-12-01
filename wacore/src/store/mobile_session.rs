@@ -28,6 +28,8 @@ pub struct MobileSessionBinding {
     pub role: StoredMobileRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_installation: Option<[u8; 32]>,
+    #[serde(default)]
+    pub companion_bootstrap_complete: bool,
     pub registration_context: Vec<u8>,
     pub registration_checkpoint: Option<Vec<u8>>,
     #[serde(default)]
@@ -43,6 +45,8 @@ struct BindingWire {
     role: StoredMobileRole,
     #[serde(default)]
     companion_installation: Option<[u8; 32]>,
+    #[serde(default)]
+    companion_bootstrap_complete: bool,
     #[serde(deserialize_with = "deserialize_secret_bytes")]
     registration_context: zeroize::Zeroizing<Vec<u8>>,
     #[serde(default, deserialize_with = "deserialize_optional_secret_bytes")]
@@ -161,6 +165,7 @@ impl MobileSessionBinding {
             platform,
             role: StoredMobileRole::Companion,
             companion_installation: Some(installation),
+            companion_bootstrap_complete: false,
             registration_context: Vec::new(),
             registration_checkpoint: None,
             primary_state: None,
@@ -183,6 +188,7 @@ impl MobileSessionBinding {
             platform,
             role: StoredMobileRole::Primary,
             companion_installation: None,
+            companion_bootstrap_complete: false,
             registration_context,
             registration_checkpoint,
             primary_state: None,
@@ -192,9 +198,11 @@ impl MobileSessionBinding {
     }
     pub fn validate(&self) -> Result<()> {
         match self.role {
-            StoredMobileRole::Primary if self.companion_installation.is_some() => {
+            StoredMobileRole::Primary
+                if self.companion_installation.is_some() || self.companion_bootstrap_complete =>
+            {
                 return Err(StoreError::Validation(
-                    "primary binding contains companion installation".into(),
+                    "primary binding contains companion state".into(),
                 ));
             }
             StoredMobileRole::Companion
@@ -267,6 +275,7 @@ impl TryFrom<BindingWire> for MobileSessionBinding {
             platform: v.platform,
             role: v.role,
             companion_installation: v.companion_installation,
+            companion_bootstrap_complete: v.companion_bootstrap_complete,
             registration_context: std::mem::take(&mut *v.registration_context),
             registration_checkpoint: v
                 .registration_checkpoint
@@ -352,13 +361,37 @@ mod tests {
 
     #[test]
     fn companion_binding_cannot_carry_primary_registration_or_hosting_state() {
+        let keys = super::super::Device::new();
         let binding = MobileSessionBinding::companion(
             [1; 32],
-            [2; 32],
+            keys.mobile_identity_hash(),
             StoredMobilePlatform::Android,
             [3; 32],
         )
         .unwrap();
+        let mut legacy = serde_json::to_value(&binding).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("companion_bootstrap_complete");
+        let restored: MobileSessionBinding = serde_json::from_value(legacy).unwrap();
+        assert!(!restored.companion_bootstrap_complete);
+        let mut completed = binding.clone();
+        completed.companion_bootstrap_complete = true;
+        assert!(
+            keys.validate_mobile_session_update(&completed, None, None)
+                .is_err()
+        );
+        let mut primary = MobileSessionBinding::new(
+            [1; 32],
+            keys.mobile_identity_hash(),
+            StoredMobilePlatform::Android,
+            vec![],
+            None,
+        )
+        .unwrap();
+        primary.companion_bootstrap_complete = true;
+        assert!(primary.validate().is_err());
         let bytes = serde_json::to_vec(&binding).unwrap();
         let restored: MobileSessionBinding = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(restored, binding);
