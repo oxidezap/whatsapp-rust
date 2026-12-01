@@ -151,7 +151,7 @@ wasmtime = { version = "48.0.9", default-features = false, features = [
 # Shared dependencies
 smallvec = "1.15"
 smoothutf8 = { version = "0.2.3", default-features = false }
-subtle = { version = "2.6", default-features = false }
+subtle = { version = "2.6", default-features = false, features = ["core_hint_black_box"] }
 thiserror = "2.0.19"
 tokio = { version = "1.53.1", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["attributes"] }

@@ -252,6 +252,17 @@ pub trait SymmetricCryptoProvider: ThreadSafe {
         }
         Ok(mac.finalize().into_bytes().into())
     }
+    /// Signal's chain step: `hmac_sha256(key, [1])` (the message seed) and
+    /// `hmac_sha256(key, [2])` (the next chain key). Backends can override it
+    /// to key the HMAC once for both messages.
+    fn hmac_sha256_chain_step(
+        &self,
+        key: &[u8; 32],
+    ) -> Result<([u8; 32], [u8; 32]), CryptoProviderError> {
+        let seed = zeroize::Zeroizing::new(self.hmac_sha256(key, &[&[1]])?);
+        let next = self.hmac_sha256(key, &[&[2]])?;
+        Ok((*seed, next))
+    }
 }
 /// Creates an owned connection-lifetime AEAD with a prepared key schedule.
 /// Transport selection is independent of one-shot media and Signal primitives.
@@ -292,6 +303,19 @@ impl SymmetricCryptoProvider for RustCryptoProvider {
         buffer: &mut dyn GcmInPlaceBuffer,
     ) -> Result<(), CryptoProviderError> {
         StandardAead(Aes256Gcm::new(key.into())).decrypt_in_place(nonce, aad, buffer)
+    }
+    fn hmac_sha256_chain_step(
+        &self,
+        key: &[u8; 32],
+    ) -> Result<([u8; 32], [u8; 32]), CryptoProviderError> {
+        // The keyed inner and outer pad states are computed once and reused
+        // for the second message.
+        let mut mac = <HmacReset<Sha256> as KeyInit>::new_from_slice(key)
+            .map_err(|_| CryptoProviderError::BadInput)?;
+        mac.update(&[1]);
+        let seed = mac.finalize_reset().into_bytes().into();
+        mac.update(&[2]);
+        Ok((seed, mac.finalize().into_bytes().into()))
     }
 }
 impl TransportAeadFactory for RustCryptoProvider {
@@ -365,6 +389,13 @@ impl<C: crate::engine::CryptoProvider> crate::engine::CryptoProvider for Provide
     fn agreement(&self, private: &[u8; 32], public: &[u8; 32]) -> crate::engine::Result<[u8; 32]> {
         self.crypto.agreement(private, public)
     }
+    fn public_key_and_agreement(
+        &self,
+        private: &[u8; 32],
+        public: &[u8; 32],
+    ) -> crate::engine::Result<([u8; 32], [u8; 32])> {
+        self.crypto.public_key_and_agreement(private, public)
+    }
     fn sign(
         &self,
         private: &[u8; 32],
@@ -387,6 +418,11 @@ impl<C: crate::engine::CryptoProvider> crate::engine::CryptoProvider for Provide
     fn hmac_sha256(&self, key: &[u8], parts: &[&[u8]]) -> crate::engine::Result<[u8; 32]> {
         self.provider
             .hmac_sha256(key, parts)
+            .map_err(|_| crate::engine::Error::Crypto)
+    }
+    fn chain_step(&self, key: &[u8; 32]) -> crate::engine::Result<([u8; 32], [u8; 32])> {
+        self.provider
+            .hmac_sha256_chain_step(key)
             .map_err(|_| crate::engine::Error::Crypto)
     }
     fn hkdf_sha256(
