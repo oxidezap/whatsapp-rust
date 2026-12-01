@@ -63,6 +63,10 @@ pub struct AcknowledgedCompanion {
     device_jid: Jid,
 }
 impl AcknowledgedCompanion {
+    pub fn device_jid(&self) -> &Jid {
+        &self.device_jid
+    }
+
     /// Bind the independently received notification to this exchange before
     /// checking signatures. On failure the host may retry a valid notification.
     pub fn verify(
@@ -181,6 +185,14 @@ impl IqSpec for CompanionProofSpec {
             }
         }
         let selected = selected.ok_or(PrimaryLinkError::CompanionKeyUnavailable { code: None })?;
+        if selected.get_optional_child("error").is_none()
+            && crate::prekeys::companion_identity_bytes(selected)
+                .is_some_and(|proof| proof.len() > 16384)
+        {
+            return Err(PrimaryLinkError::InvalidResponse(
+                "companion proof exceeds size budget",
+            ));
+        }
         let outcome = self
             .request
             .parse_response(response)
@@ -399,6 +411,20 @@ mod tests {
             .spec()
             .parse_response(&response.as_node_ref())
             .unwrap();
+    }
+
+    #[test]
+    fn oversized_companion_proof_is_rejected_before_general_prekey_validation() {
+        let fixture = Fixture::new();
+        let response = fixture.response(vec![
+            fixture.user("99910000000:7@s.whatsapp.net", vec![0; 16385]),
+        ]);
+        assert!(matches!(
+            fixture.spec().parse_response(&response.as_node_ref()),
+            Err(PrimaryLinkError::InvalidResponse(
+                "companion proof exceeds size budget"
+            ))
+        ));
     }
 
     #[test]

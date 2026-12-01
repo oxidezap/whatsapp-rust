@@ -213,7 +213,12 @@ impl PersistenceManager {
         next.validate()?;
         if expected.role != wacore::store::StoredMobileRole::Primary
             || next.role != wacore::store::StoredMobileRole::Primary
-            || expected.environment_hash != next.environment_hash
+        {
+            return Err(StoreError::Validation(
+                "mobile registration requires a primary binding".into(),
+            ));
+        }
+        if expected.environment_hash != next.environment_hash
             || expected.identity_hash != next.identity_hash
             || expected.platform != next.platform
             || expected.role != next.role
@@ -265,25 +270,45 @@ impl PersistenceManager {
         expected: wacore::store::MobileSessionBinding,
         primary_state: Vec<u8>,
     ) -> Result<(), StoreError> {
+        self.update_mobile_primary_state_if(expected, primary_state, || true)
+            .await
+    }
+
+    pub(crate) async fn update_mobile_primary_state_if<F>(
+        &self,
+        expected: wacore::store::MobileSessionBinding,
+        primary_state: Vec<u8>,
+        should_commit: F,
+    ) -> Result<(), StoreError>
+    where
+        F: FnOnce() -> bool + wacore::sync_marker::MaybeSend,
+    {
         let mut next = expected.clone();
         next.primary_state = Some(primary_state);
         next.validate()?;
-        self.modify_device_async(move |device| {
-            Box::pin(async move {
-                device.core.validate_mobile_session()?;
-                if device.mobile_session.as_deref() != Some(&expected) || device.pn.is_none() {
-                    return Err(StoreError::InvalidConfig(
-                        "stale mobile primary journal or unregistered identity".into(),
-                    ));
-                }
-                wacore::store::commands::apply_command_to_device(
-                    &mut device.core,
-                    DeviceCommand::SetMobileSessionBinding(next),
-                );
-                Ok(())
-            })
-        })
-        .await?;
+        {
+            let _ownership = self.pending_save.lock().await;
+            let device = self.device.write().await;
+            device.core.validate_mobile_session()?;
+            if device.mobile_session.as_deref() != Some(&expected) || device.pn.is_none() {
+                return Err(StoreError::InvalidConfig(
+                    "stale mobile primary journal or unregistered identity".into(),
+                ));
+            }
+            if !should_commit() {
+                return Err(StoreError::Validation(
+                    "retired mobile primary operation".into(),
+                ));
+            }
+            let mut mutation = DeviceMutation {
+                manager: self,
+                device,
+            };
+            wacore::store::commands::apply_command_to_device(
+                &mut mutation.device.core,
+                DeviceCommand::SetMobileSessionBinding(next),
+            );
+        }
         self.flush().await
     }
 
@@ -714,7 +739,8 @@ impl PersistenceManager {
             && (current.environment_hash != binding.environment_hash
                 || current.identity_hash != binding.identity_hash
                 || current.platform != binding.platform
-                || current.role != binding.role)
+                || current.role != binding.role
+                || current.companion_installation != binding.companion_installation)
         {
             return Err(StoreError::Validation(
                 "mobile session binding changed".into(),
@@ -832,6 +858,77 @@ mod tests {
     use crate::runtime_impl::TokioRuntime;
     use wacore::store::traits::DeviceStore;
     use wacore::time::Instant;
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn companion_installation_cannot_be_rebound_by_a_device_command() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let (session, keys) = crate::MobileCompanionSession::synthetic_fixture();
+        session.provision(backend.clone(), keys).await.unwrap();
+        let manager = PersistenceManager::new(backend.clone()).await.unwrap();
+        let before = manager.get_device_snapshot();
+        let mut changed = before.mobile_session.as_deref().unwrap().clone();
+        changed.companion_installation = Some([9; 32]);
+        assert!(
+            manager
+                .try_process_command(DeviceCommand::SetMobileSessionBinding(changed))
+                .await
+                .is_err()
+        );
+        assert!(Arc::ptr_eq(&before, &manager.get_device_snapshot()));
+        manager.flush().await.unwrap();
+        assert_eq!(
+            backend.load().await.unwrap().unwrap().mobile_session,
+            before.mobile_session
+        );
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn conditional_primary_publication_rechecks_after_waiting_for_the_device_lock() {
+        use std::sync::atomic::AtomicUsize;
+        let (client, _) = crate::test_utils::create_primary_iq_test_client_with_backend(
+            crate::test_utils::primary_test_backend(),
+        )
+        .await;
+        let manager = &client.persistence_manager;
+        manager.flush().await.unwrap();
+        let binding = manager
+            .get_device_snapshot()
+            .mobile_session
+            .as_deref()
+            .unwrap()
+            .clone();
+        let current = Arc::new(AtomicBool::new(true));
+        let checks = Arc::new(AtomicUsize::new(0));
+        let mut held =
+            Box::pin(manager.modify_device_async(|_| Box::pin(std::future::pending::<()>())));
+        assert!(futures::poll!(held.as_mut()).is_pending());
+        let mut update = Box::pin(manager.update_mobile_primary_state_if(binding, vec![1], {
+            let current = current.clone();
+            let checks = checks.clone();
+            move || {
+                checks.fetch_add(1, Ordering::SeqCst);
+                current.load(Ordering::SeqCst)
+            }
+        }));
+        assert!(futures::poll!(update.as_mut()).is_pending());
+        assert_eq!(checks.load(Ordering::SeqCst), 0);
+        current.store(false, Ordering::SeqCst);
+        drop(held);
+        let before = manager.get_device_snapshot();
+        assert!(update.await.is_err());
+        assert_eq!(checks.load(Ordering::SeqCst), 1);
+        assert!(Arc::ptr_eq(&before, &manager.get_device_snapshot()));
+        assert!(
+            before
+                .mobile_session
+                .as_ref()
+                .unwrap()
+                .primary_state
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn shared_default_props_detach_before_snapshot_publication() {

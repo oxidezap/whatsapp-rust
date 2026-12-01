@@ -947,6 +947,18 @@ mod mobile_transport_tests {
             .unwrap();
     }
 
+    fn decode_native_node(
+        frame: &Bytes,
+        key: &NoiseCipher,
+        counter: u32,
+    ) -> wacore_binary::OwnedNodeRef {
+        let mut plaintext = unframe(frame).to_vec();
+        key.decrypt_in_place_with_counter(counter, &mut plaintext)
+            .unwrap();
+        let bytes = wacore_binary::util::unpack(&plaintext).unwrap();
+        wacore_binary::OwnedNodeRef::new(bytes.into_owned()).unwrap()
+    }
+
     #[tokio::test]
     async fn native_companion_client_pairs_restores_and_reconnects_without_web_metadata() {
         use crate::Client;
@@ -1053,7 +1065,11 @@ mod mobile_transport_tests {
                 )
                 .await;
                 let ack = f.outbound.recv().await.unwrap();
-                assert!(!ack.is_empty());
+                let ack = decode_native_node(&ack, &keys.write, 0);
+                assert_eq!(ack.get().tag, "iq");
+                assert_eq!(ack.get().get_attr("type").unwrap().as_str(), "result");
+                assert_eq!(ack.get().get_attr("id").unwrap().as_str(), "native-refs");
+                assert_eq!(ack.get().get_attr("to").unwrap().as_str(), "s.whatsapp.net");
                 *phase.lock().unwrap() = "QR publication";
                 poll_until("native QR publication", || {
                     events
@@ -1082,12 +1098,7 @@ mod mobile_transport_tests {
                 )
                 .await;
                 let response = f.outbound.recv().await.unwrap();
-                let mut plaintext = unframe(&response).to_vec();
-                keys.write
-                    .decrypt_in_place_with_counter(1, &mut plaintext)
-                    .unwrap();
-                let bytes = wacore_binary::util::unpack(&plaintext).unwrap();
-                let node = wacore_binary::OwnedNodeRef::new(bytes.into_owned()).unwrap();
+                let node = decode_native_node(&response, &keys.write, 1);
                 assert!(
                     node.get()
                         .get_optional_child_by_tag(&["pair-device-sign"])
@@ -1303,11 +1314,11 @@ mod mobile_transport_tests {
             let bounded = wacore::runtime::timeout(
                 &*f.runtime,
                 NOISE_HANDSHAKE_RESPONSE_TIMEOUT + std::time::Duration::from_secs(1),
-                handshake,
+                async { futures::join!(handshake, peer) },
             );
-            let (result, _) = futures::join!(bounded, peer);
+            let result = bounded.await;
             assert!(
-                matches!(result, Ok(Err(HandshakeError::Timeout))),
+                matches!(result, Ok((Err(HandshakeError::Timeout), ()))),
                 "write {stall_on} escaped the handshake deadline"
             );
             assert_eq!(transport.writes.load(Ordering::Relaxed), stall_on + 1);

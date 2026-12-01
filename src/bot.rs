@@ -848,6 +848,7 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     /// Use a registered mobile primary with an explicit transport factory.
     /// Supply its clocked runtime with `with_runtime_arc`; shared client validation
     /// checks the clock, credentials and environment when the bot is built.
+    /// The last mobile session setter replaces the role, session and transport.
     #[cfg(feature = "mobile-core")]
     pub fn with_mobile_session(
         mut self,
@@ -862,6 +863,7 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     }
 
     /// Link as a native mobile companion using the shared QR/pairing flow.
+    /// The last mobile session setter replaces the role, session and transport.
     #[cfg(feature = "mobile-core")]
     pub fn with_mobile_companion_session(
         mut self,
@@ -1907,6 +1909,41 @@ mod tests {
                     "primary sessions cannot request companion pairing codes"
                 )
             ))
+        ));
+        assert!(backend.load().await.unwrap().is_none());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn native_companion_bot_rejects_invalid_code_metadata_before_initializing_storage() {
+        use crate::store::traits::DeviceStore as _;
+        let (source, _) = crate::test_utils::create_primary_iq_test_client_with_backend(
+            crate::test_utils::primary_test_backend(),
+        )
+        .await;
+        let backend = crate::test_utils::primary_test_backend();
+        let (session, _) = crate::MobileCompanionSession::synthetic_fixture();
+        let result = Bot::builder()
+            .with_backend_arc(backend.clone())
+            .with_mobile_companion_session(
+                Arc::new(session),
+                Arc::new(crate::transport::mock::MockTransportFactory::new()),
+            )
+            .with_runtime_arc(source.runtime.clone())
+            .with_http_client(MockHttpClient)
+            .with_pair_code(PairCodeOptions {
+                phone_number: "99910000000".into(),
+                ..Default::default()
+            })
+            .build()
+            .await;
+        assert!(matches!(
+            result,
+            Err(BotBuilderError::Client(ClientBuilderError::MobileSession(
+                wacore::mobile::MobileSessionError::InvalidProfile(
+                    "native pairing display required"
+                )
+            )))
         ));
         assert!(backend.load().await.unwrap().is_none());
     }

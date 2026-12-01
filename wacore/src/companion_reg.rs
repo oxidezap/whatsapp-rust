@@ -18,7 +18,7 @@ impl CompanionQrPlatform {
     pub const ANDROID_AMBIGUOUS: Self = Self(b'f');
 
     pub fn from_wire_byte(value: u8) -> Option<Self> {
-        (value.is_ascii_alphanumeric() && value != b'0').then_some(Self(value))
+        matches!(value, b'1'..=b'9' | b'a'..=b'm').then_some(Self(value))
     }
 
     pub const fn wire_byte(self) -> u8 {

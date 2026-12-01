@@ -212,10 +212,27 @@ pub struct RegisteredMobileSession {
     app_state_key: Option<crate::mobile_primary::PrimaryAppStateKeyInput>,
     primary_identity_policy: Option<wacore::send::PrimaryDeviceIdentityPolicy>,
     self_identity_profile: wacore::mobile::primary::PrimarySelfIdentityProfile,
+    approval_challenges: Option<crate::mobile_primary::ApprovalChallengeProfile>,
 }
 
 #[bon::bon]
 impl RegisteredMobileSession {
+    pub fn with_approval_challenges(
+        mut self,
+        handler: Arc<dyn crate::mobile_primary::CompanionApprovalHandler>,
+        timeout: std::time::Duration,
+    ) -> Result<Self, MobileSessionError> {
+        self.approval_challenges = Some(crate::mobile_primary::ApprovalChallengeProfile::new(
+            handler, timeout,
+        )?);
+        Ok(self)
+    }
+
+    pub(crate) fn approval_challenges(
+        &self,
+    ) -> Option<&crate::mobile_primary::ApprovalChallengeProfile> {
+        self.approval_challenges.as_ref()
+    }
     /// Select app-state behavior explicitly before primary sync or mutation operations.
     /// Login alone does not require this profile.
     pub fn with_app_state_policy(mut self, policy: MobileAppStatePolicy) -> Self {
@@ -359,6 +376,7 @@ impl RegisteredMobileSession {
             primary_identity_policy: None,
             self_identity_profile:
                 wacore::mobile::primary::PrimarySelfIdentityProfile::RequireDeviceSignature,
+            approval_challenges: None,
         })
     }
 
@@ -519,6 +537,10 @@ impl MobileConnectionConfiguration {
 impl wacore::stats::HeapSize for RegisteredMobileSession {
     fn heap_bytes(&self) -> usize {
         self.connection.heap_bytes()
+            + self
+                .approval_challenges
+                .as_ref()
+                .map_or(0, |profile| profile.heap_bytes())
     }
 }
 

@@ -301,7 +301,10 @@ pub fn validate_mobile_primary_pn(pn: &wacore_binary::Jid) -> Result<()> {
 }
 
 pub fn validate_mobile_companion_pn(pn: &wacore_binary::Jid) -> Result<()> {
+    use wacore_binary::jid::JidExt as _;
     if pn.device == 0
+        || pn.device > u16::from(u8::MAX)
+        || pn.is_hosted()
         || pn.agent != 0
         || pn.integrator != 0
         || pn.server != wacore_binary::Server::Pn
@@ -376,6 +379,7 @@ mod tests {
         for valid in [
             "99910000000:1@s.whatsapp.net",
             "99910000000:7@s.whatsapp.net",
+            "99910000000:255@s.whatsapp.net",
         ] {
             validate_mobile_companion_pn(&valid.parse().unwrap()).unwrap();
         }
@@ -383,6 +387,8 @@ mod tests {
             "99910000000@s.whatsapp.net",
             "09991000000:1@s.whatsapp.net",
             "99910000000:1@lid",
+            "99910000000:256@s.whatsapp.net",
+            "99910000000:99@s.whatsapp.net",
         ] {
             assert!(validate_mobile_companion_pn(&invalid.parse().unwrap()).is_err());
         }

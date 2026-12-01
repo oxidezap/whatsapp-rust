@@ -14,6 +14,7 @@ fn disposition(kind: EventKind) -> Option<bool> {
         | PairingQrCode
         | PairingCode
         | PairingCodeRefresh
+        | CompanionCodeRequest
         | QrScannedWithoutMultidevice
         | ClientOutdated
         | UndecryptableMessage

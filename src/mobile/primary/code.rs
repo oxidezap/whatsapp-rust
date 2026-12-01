@@ -14,6 +14,7 @@ const MAX_PENDING_CODE_REQUESTS: usize = 8;
 
 /// A primary approves either a scanned QR or a request emitted by
 /// `Event::CompanionCodeRequest`. Code text is deliberately absent from Debug.
+#[derive(Clone, Copy)]
 pub enum CompanionInvitation<'a> {
     Qr(&'a CompanionQr),
     Code {
@@ -110,6 +111,7 @@ struct ActiveCodeRequest {
     claim: PairCodeClaim,
     deadline: Instant,
     finish: async_channel::Sender<CompanionCodeFinish>,
+    send_started: bool,
 }
 
 impl InboxState {
@@ -200,10 +202,10 @@ impl CodeInbox {
         ),
         PrimaryManagementError,
     > {
+        let mut state = self.lock();
         scope
             .ensure_current()
             .map_err(|_| PrimaryManagementError::StaleConnection)?;
-        let mut state = self.lock();
         state.expire(scope, now);
         if state.active.is_some() {
             return Err(PrimaryManagementError::CodeRequestUnavailable);
@@ -213,11 +215,10 @@ impl CodeInbox {
             .iter()
             .position(|request| request.id == id)
             .ok_or(PrimaryManagementError::CodeRequestUnavailable)?;
-        let mut request = state
+        let request = state
             .pending
             .remove(index)
             .ok_or(PrimaryManagementError::CodeRequestUnavailable)?;
-        request.attempts += 1;
         let hello = Arc::clone(&request.hello);
         let claim = PairCodeClaim::next();
         let (finish, receiver) = async_channel::bounded(4);
@@ -226,6 +227,7 @@ impl CodeInbox {
             claim,
             deadline: now + PairCodeUtils::primary_hello_pair_success_timeout(),
             finish,
+            send_started: false,
         });
         Ok((
             hello,
@@ -246,6 +248,33 @@ struct CodeReservation<'a> {
 }
 
 impl CodeReservation<'_> {
+    fn begin_send(
+        &self,
+        scope: &BoundConnection<'_>,
+        now: Instant,
+    ) -> Result<(), PrimaryManagementError> {
+        scope
+            .ensure_current()
+            .map_err(|_| PrimaryManagementError::StaleConnection)?;
+        let mut state = self.inbox.lock();
+        let active = state
+            .active
+            .as_mut()
+            .ok_or(PrimaryManagementError::CodeRequestUnavailable)?;
+        if active.claim != self.claim
+            || active.deadline <= now
+            || !active.request.connection.matches(scope)
+        {
+            return Err(PrimaryManagementError::CodeRequestUnavailable);
+        }
+        // Cancellation after handing over to the send path may leave bytes on the wire.
+        if !active.send_started {
+            active.request.attempts += 1;
+            active.send_started = true;
+        }
+        Ok(())
+    }
+
     fn consume(mut self) {
         self.return_pending = false;
     }
@@ -360,62 +389,66 @@ impl MobilePrimaryApi<'_> {
         rng.fill(&mut salt);
         rng.fill(&mut iv);
         let wrapped = *invitation.wrapped_ephemeral();
-        let exchange = async {
-            let hello = wacore::runtime::blocking(&*self.client.runtime, move || {
-                code.prepare_primary_hello(&wrapped, &ephemeral, &salt, &iv)
-            })
-            .await?;
-            scope
-                .ensure_current()
-                .map_err(|_| PrimaryManagementError::StaleConnection)?;
-            let platform = invitation
-                .platform()
-                .map_or_else(|| "link-code".to_owned(), |value| value.to_string());
-            let exchange = self
-                .send_code_hello_in_scope(
-                    server,
-                    invitation.reference(),
-                    invitation.noise_public_key(),
-                    &platform,
-                    hello,
-                    Some(scope),
-                )
+        let invitation = {
+            let exchange = async {
+                let hello = wacore::runtime::blocking(&*self.client.runtime, move || {
+                    code.prepare_primary_hello(&wrapped, &ephemeral, &salt, &iv)
+                })
                 .await?;
-            for _ in 0..8 {
-                let finish = receiver
-                    .recv()
-                    .await
-                    .map_err(|_| PrimaryManagementError::StaleConnection)?;
                 scope
                     .ensure_current()
                     .map_err(|_| PrimaryManagementError::StaleConnection)?;
+                let platform = invitation
+                    .platform()
+                    .map_or_else(|| "link-code".to_owned(), |value| value.to_string());
                 self.client.mobile_primary()?;
-                match exchange.authenticate_finish(
-                    &self.client.persistence_manager.get_device_snapshot(),
-                    finish.reference().as_bytes(),
-                    finish.identity_public_key(),
-                    finish.wrapped_bundle(),
-                ) {
-                    Ok(invitation) => return Ok(invitation),
-                    Err(PrimaryManagementError::Crypto(_)) => continue,
-                    Err(error) => return Err(error),
+                reservation.begin_send(scope, self.client.runtime.monotonic_time())?;
+                let exchange = self
+                    .send_code_hello_in_scope(
+                        server,
+                        invitation.reference(),
+                        invitation.noise_public_key(),
+                        &platform,
+                        hello,
+                        Some(scope),
+                    )
+                    .await?;
+                for _ in 0..8 {
+                    let finish = receiver
+                        .recv()
+                        .await
+                        .map_err(|_| PrimaryManagementError::StaleConnection)?;
+                    scope
+                        .ensure_current()
+                        .map_err(|_| PrimaryManagementError::StaleConnection)?;
+                    self.client.mobile_primary()?;
+                    match exchange.authenticate_finish(
+                        &self.client.persistence_manager.get_device_snapshot(),
+                        finish.reference().as_bytes(),
+                        finish.identity_public_key(),
+                        finish.wrapped_bundle(),
+                    ) {
+                        Ok(invitation) => return Ok(invitation),
+                        Err(PrimaryManagementError::Crypto(_)) => continue,
+                        Err(error) => return Err(error),
+                    }
                 }
+                Err(PrimaryManagementError::Crypto(
+                    PrimaryLinkError::Authentication,
+                ))
+            };
+            let closed = wacore::runtime::wait_for_shutdown(&scope.shutdown);
+            let deadline = wacore::runtime::timeout(
+                &*self.client.runtime,
+                PairCodeUtils::primary_hello_pair_success_timeout(),
+                exchange,
+            );
+            use futures::FutureExt as _;
+            futures::pin_mut!(closed, deadline);
+            futures::select_biased! {
+                _ = closed.fuse() => return Err(PrimaryManagementError::StaleConnection),
+                result = deadline.fuse() => result.map_err(|_| PrimaryManagementError::CodeExchangeTimedOut)??,
             }
-            Err(PrimaryManagementError::Crypto(
-                PrimaryLinkError::Authentication,
-            ))
-        };
-        let closed = wacore::runtime::wait_for_shutdown(&scope.shutdown);
-        let deadline = wacore::runtime::timeout(
-            &*self.client.runtime,
-            PairCodeUtils::primary_hello_pair_success_timeout(),
-            exchange,
-        );
-        use futures::FutureExt as _;
-        futures::pin_mut!(closed, deadline);
-        let invitation = futures::select_biased! {
-            _ = closed.fuse() => return Err(PrimaryManagementError::StaleConnection),
-            result = deadline.fuse() => result.map_err(|_| PrimaryManagementError::CodeExchangeTimedOut)??,
         };
         reservation.consume();
         Ok(invitation)
@@ -529,8 +562,14 @@ mod tests {
             replacement.claim
         );
         drop(replacement);
-        for _ in 1..PairCodeUtils::max_primary_hello_attempts() {
+        for _ in 0..8 {
             let (_, _, reservation) = inbox.claim(&scope, next.request_id, now).unwrap();
+            drop(reservation);
+        }
+        assert_eq!(inbox.lock().pending[0].attempts, 0);
+        for _ in 0..PairCodeUtils::max_primary_hello_attempts() {
+            let (_, _, reservation) = inbox.claim(&scope, next.request_id, now).unwrap();
+            reservation.begin_send(&scope, now).unwrap();
             drop(reservation);
         }
         assert!(matches!(

@@ -2022,7 +2022,9 @@ impl Client {
                 }
                 state.invalidate_authentication();
                 if matches!(failure, MobileConnectionFailure::PrimaryAppState) {
-                    self.session_state.status.fetch_or(SessionState::PRIMARY_APP_STATE_FAILURE, Ordering::Relaxed);
+                    self.session_state
+                        .status
+                        .fetch_or(SessionState::PRIMARY_APP_STATE_FAILURE, Ordering::Relaxed);
                 }
                 true
             });

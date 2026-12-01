@@ -245,6 +245,7 @@ impl Default for ClientBuilder {
 
 impl ClientBuilder {
     /// Select a registered primary-mobile profile. Supply an explicit mobile transport factory.
+    /// The last mobile session setter replaces the previous role and session.
     #[cfg(feature = "mobile-core")]
     pub fn with_mobile_session(mut self, session: Arc<crate::RegisteredMobileSession>) -> Self {
         self.extensions_mut().mobile_session =
@@ -252,6 +253,7 @@ impl ClientBuilder {
         self
     }
 
+    /// Select a native companion profile. The last mobile session setter wins.
     #[cfg(feature = "mobile-core")]
     pub fn with_mobile_companion_session(
         mut self,

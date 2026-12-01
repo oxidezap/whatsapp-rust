@@ -48,6 +48,7 @@ impl MobileCompanionSession {
                 "companion device is assigned by pairing",
             ));
         }
+        options.validate()?;
         profile.validate_companion_props(&device_props)?;
         let connection = MobileConnectionConfiguration::new(
             environment,
@@ -284,6 +285,25 @@ mod tests {
     use super::*;
     use crate::store::traits::DeviceStore as _;
     use wacore::store::{DeviceCommand, InMemoryBackend};
+
+    #[test]
+    fn native_companion_rejects_static_invalid_options_before_provisioning() {
+        let (session, _) = MobileCompanionSession::synthetic_fixture();
+        let result = MobileCompanionSession::builder()
+            .environment(session.environment().clone())
+            .profile(session.profile().clone())
+            .options(MobileLoginOptions::builder().push_name(" ".into()).build())
+            .identity(session.identity)
+            .device_props(session.device_props().unwrap())
+            .qr_platform(session.qr_platform())
+            .prologue(session.prologue())
+            .ephemeral_keys(session.connection.ephemeral_keys.clone())
+            .build();
+        assert!(matches!(
+            result,
+            Err(MobileSessionError::InvalidProfile("push_name"))
+        ));
+    }
 
     pub(super) fn configuration(device: &Device, environment: &str) -> MobileCompanionSession {
         let source = super::super::tests::config(device, environment);

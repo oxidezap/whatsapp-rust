@@ -11,7 +11,7 @@ use wacore::libsignal::protocol::KeyPair;
 use wacore_binary::NodeRef;
 use wacore_binary::{Jid, SERVER_JID};
 
-#[cfg(test)]
+#[cfg(all(test, feature = "mobile-core"))]
 pub(crate) use tests::signed_pair_success;
 pub use wacore::companion_reg::{
     CompanionQrPlatform, CompanionWebClientType, NATIVE_CAMERA_DEEP_LINK_PREFIX,
@@ -82,6 +82,38 @@ impl Client {
 pub(crate) async fn handle_iq(client: &Arc<Client>, node: &NodeRef<'_>) -> bool {
     let shutdown = client.connection_shutdown_signal();
     handle_iq_scoped(client, node, &shutdown).await
+}
+
+async fn reject_pair_success_input<F>(
+    client: &Arc<Client>,
+    socket: &Arc<crate::socket::NoiseSocket>,
+    request_id: &str,
+    error: PairError,
+    shutdown: &wacore::runtime::ShutdownSignal,
+    stopped: &F,
+) where
+    F: Fn() -> bool + wacore::sync_marker::MaybeSendSync,
+{
+    if stopped() {
+        return;
+    }
+    client.core.event_bus.dispatch(Event::PairError(error));
+    if stopped() {
+        return;
+    }
+    let response = PairUtils::build_pair_error_node(request_id, 400, "bad-request");
+    let sent = client
+        .send_node_on_socket_observed(response, None, socket.clone())
+        .fuse();
+    let closed = wacore::runtime::wait_for_shutdown(shutdown).fuse();
+    let terminal = client.shutdown_signal();
+    let terminal = wacore::runtime::wait_for_shutdown(&terminal).fuse();
+    futures::pin_mut!(sent, closed, terminal);
+    futures::select_biased! {
+        _ = closed => {},
+        _ = terminal => {},
+        result = sent => if let Err(error) = result { warn!("Failed to reject pair-success: {error}"); },
+    }
 }
 
 #[cfg_attr(
@@ -363,9 +395,62 @@ async fn handle_pair_success<'a>(
         }
     };
 
+    let business_name = success_node
+        .get_optional_child("biz")
+        .and_then(|node| node.get_attr("name"))
+        .map(|value| value.as_str().into_owned())
+        .unwrap_or_default();
+    let platform = success_node
+        .get_optional_child("platform")
+        .and_then(|node| node.get_attr("name"))
+        .map(|value| value.as_str().into_owned())
+        .unwrap_or_default();
+    if client.is_native_mobile()
+        && (success_node.get_children_by_tag("device").count() != 1
+            || success_node.get_children_by_tag("device-identity").count() != 1)
+    {
+        // The legacy PairError payload requires JIDs even when parsing failed.
+        let error = PairError::builder()
+            .id(Jid::default())
+            .lid(Jid::default())
+            .business_name(business_name)
+            .platform(platform)
+            .error("invalid native pair-success field set".into())
+            .build();
+        reject_pair_success_input(
+            client,
+            &socket,
+            &req_id,
+            error,
+            connection_shutdown,
+            &stopped,
+        )
+        .await;
+        return;
+    }
+
     let device_identity_bytes = match PairUtils::extract_device_identity_bytes(success_node) {
         Some(b) => b,
         None => {
+            if client.is_native_mobile() {
+                let error = PairError::builder()
+                    .id(Jid::default())
+                    .lid(Jid::default())
+                    .business_name(business_name)
+                    .platform(platform)
+                    .error("invalid native device-identity content".into())
+                    .build();
+                reject_pair_success_input(
+                    client,
+                    &socket,
+                    &req_id,
+                    error,
+                    connection_shutdown,
+                    &stopped,
+                )
+                .await;
+                return;
+            }
             let error_node = PairUtils::build_pair_error_node(&req_id, 500, "internal-error");
             if let Err(e) = client
                 .send_node_on_socket_observed(error_node, None, socket.clone())
@@ -378,24 +463,6 @@ async fn handle_pair_success<'a>(
         }
     };
 
-    let business_name = success_node
-        .get_optional_child_by_tag(&["biz"])
-        .map(|n| {
-            n.get_attr("name")
-                .map(|v| v.as_str().into_owned())
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
-
-    let platform = success_node
-        .get_optional_child_by_tag(&["platform"])
-        .map(|n| {
-            n.get_attr("name")
-                .map(|v| v.as_str().into_owned())
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
-
     // For jid and lid, parse them together to handle errors correctly
     let (jid, lid) = if let Some(device_node) = success_node.get_optional_child_by_tag(&["device"])
     {
@@ -404,6 +471,22 @@ async fn handle_pair_success<'a>(
             && (parser.required_jid("jid").is_err() || parser.optional_jid_result("lid").is_err())
         {
             warn!("Rejected native companion pairing with malformed device identifiers");
+            let error = PairError::builder()
+                .id(Jid::default())
+                .lid(Jid::default())
+                .business_name(business_name)
+                .platform(platform)
+                .error("invalid native paired device identifiers".into())
+                .build();
+            reject_pair_success_input(
+                client,
+                &socket,
+                &req_id,
+                error,
+                connection_shutdown,
+                &stopped,
+            )
+            .await;
             return;
         }
         let parsed_jid = parser.optional_jid("jid").unwrap_or_default();
@@ -479,6 +562,23 @@ async fn handle_pair_success<'a>(
                 )
             {
                 warn!("Rejected native companion paired identity: {error}");
+                drop(pair_code_state);
+                let error = PairError::builder()
+                    .id(jid)
+                    .lid(lid)
+                    .business_name(business_name)
+                    .platform(platform)
+                    .error("invalid native paired identity proof".into())
+                    .build();
+                reject_pair_success_input(
+                    client,
+                    &socket,
+                    &req_id,
+                    error,
+                    connection_shutdown,
+                    &stopped,
+                )
+                .await;
                 return;
             }
 
@@ -515,6 +615,9 @@ async fn handle_pair_success<'a>(
                     true
                 })
                 .await;
+            if committed {
+                client.needs_initial_full_sync.arm_for_pairing(generation);
+            }
             if committed && let Some(tx) = qr_cancellation.take() {
                 let _ = tx.try_send(());
             }
@@ -617,11 +720,6 @@ async fn handle_pair_success<'a>(
                     }
                 }))
                 .detach();
-
-            // --- START: FIX ---
-            // Set the flag to trigger a full sync on the next successful connection.
-            client.needs_initial_full_sync.arm_for_pairing(generation);
-            // --- END: FIX ---
 
             client.expect_session_disconnect();
 
@@ -877,6 +975,7 @@ mod tests {
         let mut pairing = Box::pin(handle_iq_scoped(client, &node, &shutdown));
         assert!(futures::poll!(pairing.as_mut()).is_pending());
         assert!(f.entered.try_recv().is_ok());
+        assert!(client.needs_initial_full_sync.is_armed());
         assert!(
             client
                 .persistence_manager
@@ -893,6 +992,10 @@ mod tests {
         assert!(pairing.await);
         let restored = f.stored.load().await.unwrap().unwrap();
         assert!(restored.account.is_some());
+        assert_eq!(
+            restored.pn.as_ref().unwrap().to_string(),
+            "15550001111:1@s.whatsapp.net"
+        );
         assert!(restored.lid.is_none());
         let payload = waproto::codec::client_payload_decode(
             &client
@@ -903,6 +1006,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(payload.device, Some(1));
+        assert_eq!(payload.username, Some(15550001111));
         assert!(payload.device_pairing_data.is_unset());
         assert!(!f.transport.sent().is_empty());
     }
@@ -1004,6 +1108,93 @@ mod tests {
         ));
         assert_eq!(f.dial_count.load(Ordering::Acquire), 0);
         assert!(f.transport.sent().is_empty());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn malformed_native_pair_success_reports_an_error_without_publishing_credentials() {
+        enum InvalidPairing {
+            MissingId,
+            WrongLidSlot,
+            DuplicateDevice,
+            MissingProof,
+        }
+        for invalid in [
+            InvalidPairing::MissingId,
+            InvalidPairing::WrongLidSlot,
+            InvalidPairing::DuplicateDevice,
+            InvalidPairing::MissingProof,
+        ] {
+            let f = native_pair_fixture().await;
+            let events = Arc::new(TestEventCollector::default());
+            f.client.subscribe_handler(events.clone()).detach();
+            let mut iq = signed_pair_success(&f.client);
+            let Some(wacore_binary::NodeContent::Nodes(children)) = &mut iq.content else {
+                panic!("IQ children")
+            };
+            let Some(wacore_binary::NodeContent::Nodes(children)) = &mut children[0].content else {
+                panic!("success children")
+            };
+            match invalid {
+                InvalidPairing::MissingId => children
+                    .iter_mut()
+                    .find(|node| node.tag == "device")
+                    .unwrap()
+                    .attrs
+                    .0
+                    .retain(|(name, _)| name.as_ref() != "jid"),
+                InvalidPairing::WrongLidSlot => children
+                    .iter_mut()
+                    .find(|node| node.tag == "device")
+                    .unwrap()
+                    .attrs
+                    .insert("lid", "99900000000:2@lid"),
+                InvalidPairing::DuplicateDevice => {
+                    let duplicate = children
+                        .iter()
+                        .find(|node| node.tag == "device")
+                        .unwrap()
+                        .clone();
+                    children.push(duplicate);
+                }
+                InvalidPairing::MissingProof => {
+                    children.retain(|node| node.tag != "device-identity")
+                }
+            }
+            assert!(handle_iq(&f.client, &iq.as_node_ref()).await);
+            assert!(
+                events
+                    .events()
+                    .iter()
+                    .any(|event| matches!(&**event, Event::PairError(_)))
+            );
+            assert!(
+                !events
+                    .events()
+                    .iter()
+                    .any(|event| matches!(&**event, Event::PairSuccess(_)))
+            );
+            assert!(
+                f.client
+                    .persistence_manager
+                    .get_device_snapshot()
+                    .pn
+                    .is_none()
+            );
+            assert!(
+                f.client
+                    .persistence_manager
+                    .get_device_snapshot()
+                    .account
+                    .is_none()
+            );
+            let response = crate::test_utils::decode_sent_iq(&f.transport, 0).await;
+            assert_eq!(response.get().get_attr("type").unwrap().as_str(), "error");
+            assert_eq!(
+                response.get().get_attr("id").unwrap().as_str(),
+                "signed-success"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

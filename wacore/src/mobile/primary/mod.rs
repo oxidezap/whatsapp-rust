@@ -5,6 +5,7 @@
 //! it is not evidence of official server acceptance. Hosts own entropy, time,
 //! request delivery and durable publication of the resulting device state.
 
+mod approval;
 mod exchange;
 mod identity;
 mod iq;
@@ -12,6 +13,11 @@ mod notification;
 mod pair_code;
 mod qr;
 
+pub use approval::{
+    CompanionPairingMethod, PairDeviceContinuation, PairDeviceOutcome, PairingChallenge,
+    PairingChallengeCompletion, PairingChallengeKind, PairingChallengeResponse,
+    PairingChallengeSupport, PairingLocation, validate_pairing_timestamp,
+};
 pub use exchange::{
     AcknowledgedCompanion, CompanionProofSpec, PendingCompanion, VerifiedCompanion,
 };
@@ -22,8 +28,8 @@ pub use identity::{
     verify_companion_proof,
 };
 pub use iq::{
-    PairDeviceAcknowledgement, PairDevicePem, PairDeviceSpec, PrimaryHelloSpec,
-    PublishKeyIndexListSpec, RemoveAllCompanionsSpec, RemovePrimaryCompanionSpec,
+    PairDeviceAcknowledgement, PairDeviceExchangeSpec, PairDevicePem, PairDeviceSpec,
+    PrimaryHelloSpec, PublishKeyIndexListSpec, RemoveAllCompanionsSpec, RemovePrimaryCompanionSpec,
     derive_companion_pem_key,
 };
 pub use notification::{CompanionCodeFinish, CompanionCodeHello, PrimaryCodeNotification};
@@ -33,6 +39,10 @@ pub use qr::CompanionQr;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum PrimaryLinkError {
+    #[error("pair-device approval requires a continuation")]
+    ApprovalContinuationRequired,
+    #[error("unsupported pairing challenge")]
+    UnsupportedPairingChallenge,
     #[error("invalid companion QR: {0}")]
     InvalidQr(&'static str),
     #[error("invalid primary linking input: {0}")]

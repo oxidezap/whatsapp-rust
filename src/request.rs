@@ -454,6 +454,16 @@ impl Client {
         query: InfoQuery<'_>,
         guard: &crate::client::BoundConnection<'_>,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
+        self.send_iq_in_scope_tracked(query, guard, &std::sync::atomic::AtomicBool::new(false))
+            .await
+    }
+
+    pub(crate) async fn send_iq_in_scope_tracked(
+        &self,
+        query: InfoQuery<'_>,
+        guard: &crate::client::BoundConnection<'_>,
+        attempted: &std::sync::atomic::AtomicBool,
+    ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
         if !std::ptr::eq(self, guard.client) {
             return Err(IqError::NotConnected);
         }
@@ -469,8 +479,17 @@ impl Client {
                     .socket
                     .upgrade()
                     .ok_or(ClientError::StaleConnectionGeneration)?;
-                self.send_node_observed_in_scope(node, None, guard.generation, socket)
-                    .await
+                // Once enqueue may have begun, cancellation cannot prove the
+                // peer did not receive bytes. The generation rejection occurs
+                // synchronously before enqueue and is safe to classify as unsent.
+                attempted.store(true, Ordering::Release);
+                let result = self
+                    .send_node_observed_in_scope(node, None, guard.generation, socket)
+                    .await;
+                if matches!(result, Err(ClientError::StaleConnectionGeneration)) {
+                    attempted.store(false, Ordering::Release);
+                }
+                result
             }),
             None,
             IqResponsePolicy::Raw,

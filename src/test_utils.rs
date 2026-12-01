@@ -1070,6 +1070,7 @@ async fn primary_client_with_factory_and_app_state_policy(
         factory,
         app_state_policy,
         wacore::send::PrimaryDeviceIdentityPolicy::Omit,
+        None,
     )
     .await
 }
@@ -1080,6 +1081,10 @@ async fn primary_client_with_factory_and_identity_policy(
     factory: Arc<dyn crate::transport::TransportFactory>,
     app_state_policy: Option<crate::MobileAppStatePolicy>,
     identity_policy: wacore::send::PrimaryDeviceIdentityPolicy,
+    approval: Option<(
+        Arc<dyn crate::mobile_primary::CompanionApprovalHandler>,
+        std::time::Duration,
+    )>,
 ) -> Arc<Client> {
     use crate::{ClockedRuntime, RegisteredMobileSession};
     use wacore::mobile::{
@@ -1161,6 +1166,10 @@ async fn primary_client_with_factory_and_identity_policy(
         Some(policy) => session.with_app_state_policy(policy),
         None => session,
     };
+    let session = match approval {
+        Some((handler, timeout)) => session.with_approval_challenges(handler, timeout).unwrap(),
+        None => session,
+    };
     persistence.flush().await.unwrap();
     Client::builder()
         .with_runtime_arc(runtime)
@@ -1189,6 +1198,7 @@ pub(crate) async fn primary_startup_client_with_identity_policy(
         Arc::new(MockTransportFactory::new()),
         None,
         policy,
+        None,
     )
     .await
 }
@@ -1210,6 +1220,29 @@ pub(crate) async fn create_primary_iq_test_client_with_backend(
     Arc<crate::transport::mock::CapturingMockTransport>,
 ) {
     create_primary_iq_test_client_with_app_state_policy(backend, None).await
+}
+
+#[cfg(all(test, feature = "mobile-core"))]
+pub(crate) async fn create_primary_iq_test_client_with_approval(
+    backend: Arc<dyn Backend>,
+    handler: Arc<dyn crate::mobile_primary::CompanionApprovalHandler>,
+    timeout: std::time::Duration,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+) {
+    let factory = crate::transport::mock::CapturingMockTransportFactory::new();
+    let transport = factory.transport();
+    let client = primary_client_with_factory_and_identity_policy(
+        backend,
+        Arc::new(factory),
+        None,
+        wacore::send::PrimaryDeviceIdentityPolicy::Omit,
+        Some((handler, timeout)),
+    )
+    .await;
+    install_iq_test_socket(&client, transport.clone());
+    (client, transport)
 }
 
 #[cfg(all(test, feature = "mobile-core"))]

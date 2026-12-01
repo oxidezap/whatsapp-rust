@@ -36,7 +36,7 @@ pub enum MobileSessionError {
     InvalidVersion,
     #[error("invalid mobile primary account identifier")]
     InvalidUsername,
-    #[error("a primary mobile login cannot advertise a companion device number")]
+    #[error("mobile device number does not match the selected session")]
     InvalidDevice,
     #[error("invalid or reused Noise key material")]
     InvalidKeyMaterial,
@@ -402,9 +402,7 @@ impl MobileLoginProfile {
         &self,
         options: &MobileLoginOptions,
     ) -> Result<wa::ClientPayload, MobileSessionError> {
-        if let Some(name) = &options.push_name {
-            text(name, "push_name")?;
-        }
+        options.validate()?;
         let mut payload = wa::ClientPayload::default();
         payload.user_agent = waproto::protobuf::MessageField::some(self.user_agent.clone());
         payload.passive = options.passive;
@@ -474,6 +472,14 @@ impl crate::stats::HeapSize for MobileLoginOptions {
 }
 
 impl MobileLoginOptions {
+    /// Validate metadata that does not depend on the assigned device identity.
+    pub fn validate(&self) -> Result<(), MobileSessionError> {
+        if let Some(name) = &self.push_name {
+            text(name, "push_name")?;
+        }
+        Ok(())
+    }
+
     pub fn device(&self) -> Option<u32> {
         self.device
     }

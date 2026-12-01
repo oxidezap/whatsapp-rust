@@ -1055,7 +1055,6 @@ pub enum Event {
     PairingCodeRefresh(PairingCodeRefresh),
     PairingCodeError(PairingCodeError),
     PairingQrCodesExhausted(PairingQrCodesExhausted),
-    CompanionCodeRequest(CompanionCodeRequest),
     QrScannedWithoutMultidevice(QrScannedWithoutMultidevice),
     ClientOutdated(ClientOutdated),
 
@@ -1309,6 +1308,7 @@ pub enum Event {
 
     /// A chat's sublist entry was upserted or removed (`label_sublist`).
     LabelSublistUpdate(LabelSublistUpdate),
+    CompanionCodeRequest(CompanionCodeRequest),
 }
 
 /// Payload for [`Event::PairPasskeyRequest`].
@@ -3244,8 +3244,11 @@ mod tests {
 
     #[test]
     fn event_kind_list_is_discriminant_ordered() {
-        assert_eq!(EventKind::ALL.len(), 80);
-        assert_eq!(EventKind::ALL.last(), Some(&EventKind::LabelSublistUpdate));
+        assert_eq!(EventKind::ALL.len(), 81);
+        assert_eq!(
+            EventKind::ALL.last(),
+            Some(&EventKind::CompanionCodeRequest)
+        );
         assert!(EventKind::ALL.len() <= EventKind::CAPACITY as usize);
         for (i, &kind) in EventKind::ALL.iter().enumerate() {
             assert_eq!(kind as u8 as usize, i);
