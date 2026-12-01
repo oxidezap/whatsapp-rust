@@ -41,9 +41,11 @@ impl ChatLabel {
         }
     }
 
-    /// Construct an active custom chat list. Reserve a positive decimal ID
-    /// and coordinate allocation across writers. IDs are
-    /// account-wide upsert keys, not server-allocated creation tokens.
+    /// Construct an active custom chat list with a caller-supplied ID.
+    /// This sets the type and activity fields; it neither allocates nor validates
+    /// the ID. IDs are account-wide upsert keys. For new lists, reserve positive
+    /// decimal IDs and coordinate allocation across writers. Keep existing IDs
+    /// unchanged when updating a definition.
     pub fn custom(id: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
             list_type: Some(LIST_TYPE_CUSTOM),

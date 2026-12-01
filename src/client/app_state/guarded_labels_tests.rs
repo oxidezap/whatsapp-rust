@@ -109,6 +109,7 @@ async fn guarded_definition_write_preserves_metadata_and_field_presence() {
         }
         label.action_timestamp_ms = Some(1);
         let expected = label.clone();
+        let earliest = client.runtime.wall_time_millis();
         let task = {
             let client = Arc::clone(&client);
             tokio::spawn(async move { client.labels().guard().unwrap().write_label(&label).await })
@@ -137,7 +138,12 @@ async fn guarded_definition_write_preserves_metadata_and_field_presence() {
         assert_eq!(decoded.index, ["label_edit", "42"]);
         let value = decoded.action_value.as_ref().unwrap();
         assert_eq!(value.label_edit_action.deleted, Some(false));
-        assert_ne!(value.timestamp, expected.action_timestamp_ms);
+        let latest = client.runtime.wall_time_millis();
+        assert!(
+            value
+                .timestamp
+                .is_some_and(|timestamp| (earliest..=latest).contains(&timestamp))
+        );
         let ops = wacore::appstate_sync::extract_label_ops(&[decoded]);
         let [wacore::types::labels::LabelMutationOp::UpsertLabel(actual)] = ops.as_slice() else {
             panic!("one label definition")
@@ -168,16 +174,28 @@ async fn guarded_definition_write_preserves_metadata_and_field_presence() {
 async fn guarded_label_write_waiting_for_send_lock_rejects_new_connection() {
     let (client, transport) = seeded_client().await;
     let lock = client.app_state_send_lock.lock().await;
-    let labels = client.labels();
-    let guard = labels.guard().unwrap();
-    let label = crate::ChatLabel::custom("42", "Work");
-    let mut operation = Box::pin(guard.write_label(&label));
-    assert!(futures::poll!(operation.as_mut()).is_pending());
+    let (reached, waiting) = futures::channel::oneshot::channel();
+    *client.app_state_send_wait_checkpoint.lock().unwrap() = Some(reached);
+    let operation = {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move {
+            let labels = client.labels();
+            let guard = labels.guard().unwrap();
+            guard
+                .write_label(&crate::ChatLabel::custom("42", "Work"))
+                .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), waiting)
+        .await
+        .unwrap()
+        .unwrap();
     advance_generation(&client);
     let replacement = replace_socket(&client);
     drop(lock);
     let result = tokio::time::timeout(Duration::from_secs(2), operation)
         .await
+        .unwrap()
         .unwrap();
     assert!(matches!(result, Err(AppStateError::StaleConnection)));
     assert!(transport.sent().is_empty());
