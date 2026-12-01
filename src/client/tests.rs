@@ -3920,6 +3920,8 @@ fn client_size_pins_runtime_cache_config_saving() {
     // Pool coordination lives behind an Arc; only the resolved width adds
     // a word to Client compared with the original single-permit design.
     expected += size_of::<usize>();
+    // This checkpoint exists only in test builds and must not raise the production base.
+    expected += size_of::<std::sync::Mutex<Option<oneshot::Sender<()>>>>();
     eprintln!(
         "Client={} B; retry/decrypt/handler slots={retry_slot}/{decrypt_slot}/{handler_slot} B; previous slots={legacy_slots} B; current slots={slots} B",
         size_of::<Client>()
