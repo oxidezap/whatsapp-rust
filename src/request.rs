@@ -449,6 +449,40 @@ impl Client {
         self.send_iq_inner(query, IqResponsePolicy::Raw, &[]).await
     }
 
+    pub(crate) async fn send_iq_in_scope(
+        &self,
+        query: InfoQuery<'_>,
+        guard: &crate::client::BoundConnection<'_>,
+    ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
+        if !std::ptr::eq(self, guard.client) {
+            return Err(IqError::NotConnected);
+        }
+        let (timeout, req_id, node) = self.prepare_iq_node(query, &[]);
+        let send = self.send_and_wait_iq(
+            req_id,
+            timeout,
+            Box::pin(async {
+                guard
+                    .ensure_current()
+                    .map_err(|_| ClientError::StaleConnectionGeneration)?;
+                let socket = guard
+                    .socket
+                    .upgrade()
+                    .ok_or(ClientError::StaleConnectionGeneration)?;
+                self.send_node_observed_in_scope(node, None, guard.generation, socket)
+                    .await
+            }),
+            None,
+            IqResponsePolicy::Raw,
+        );
+        let shutdown = wacore::runtime::wait_for_shutdown(&guard.shutdown);
+        futures::pin_mut!(send, shutdown);
+        futures::select_biased! {
+            result = send.fuse() => result,
+            _ = shutdown.fuse() => Err(IqError::NotConnected),
+        }
+    }
+
     // Typed execution defers only the outcome counter until its parser finishes;
     // tracing, wire observers and the measured exchange remain shared with raw IQs.
     // A rejection can be a normal typed outcome (e.g. a missing picture); only
@@ -478,17 +512,7 @@ impl Client {
         #[cfg(feature = "tracing")]
         self.record_identity_on_current_span("wa.iq", module_path!());
 
-        let iq_timeout = query.timeout.unwrap_or(DEFAULT_IQ_TIMEOUT);
-        let req_id = query
-            .id
-            .clone()
-            .unwrap_or_else(|| self.generate_request_id());
-
-        let request_utils = self.get_request_utils();
-        let node = with_iq_attributes(
-            request_utils.build_iq_node(query, Some(req_id.clone())),
-            attributes,
-        );
+        let (iq_timeout, req_id, node) = self.prepare_iq_node(query, attributes);
 
         self.send_and_wait_iq(
             req_id,
@@ -498,6 +522,24 @@ impl Client {
             policy,
         )
         .await
+    }
+
+    fn prepare_iq_node(
+        &self,
+        query: InfoQuery<'_>,
+        attributes: IqAttributes,
+    ) -> (Duration, String, Node) {
+        let timeout = query.timeout.unwrap_or(DEFAULT_IQ_TIMEOUT);
+        let req_id = query
+            .id
+            .clone()
+            .unwrap_or_else(|| self.generate_request_id());
+        let node = with_iq_attributes(
+            self.get_request_utils()
+                .build_iq_node(query, Some(req_id.clone())),
+            attributes,
+        );
+        (timeout, req_id, node)
     }
 
     /// Sends a fully constructed IQ stanza and waits for its matching response.

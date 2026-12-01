@@ -38,6 +38,10 @@ pub enum AppStateError {
     /// could be sent or answered.
     #[error("no usable connection for the app-state request")]
     NotConnected,
+    /// The connection captured by a guarded operation has retired. A patch
+    /// already sent on that connection may still have been accepted.
+    #[error("the connection bound to the app-state request has retired")]
+    StaleConnection,
     /// Encoding, key lookup, or sending the app-state patch failed.
     #[error("{0}")]
     Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
@@ -1035,9 +1039,51 @@ impl Client {
         version: i32,
         operation: wa::syncd_mutation::SyncdOperation,
     ) -> Result<(), AppStateError> {
+        self.send_app_state_mutation_in_scope(collection, index, value, version, operation, None)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn send_app_state_mutation_in_scope(
+        &self,
+        collection: &str,
+        index: &[u8],
+        value: &wa::SyncActionValue,
+        version: i32,
+        operation: wa::syncd_mutation::SyncdOperation,
+        guard: Option<&crate::client::BoundConnection<'_>>,
+    ) -> Result<crate::client::PatchSendOutcome, AppStateError> {
+        if let Some(guard) = guard {
+            guard
+                .ensure_current()
+                .map_err(|_| AppStateError::StaleConnection)?;
+        }
+        let mutations = self
+            .encode_app_state_mutations(std::iter::once((index, value, version, operation)))
+            .await;
+        if let Some(guard) = guard {
+            guard
+                .ensure_current()
+                .map_err(|_| AppStateError::StaleConnection)?;
+        }
+        let mutations = mutations?;
+        self.send_encoded_app_state_mutations(collection, mutations, guard)
+            .await
+    }
+
+    pub(crate) async fn encode_app_state_mutations<'a>(
+        &self,
+        actions: impl ExactSizeIterator<
+            Item = (
+                &'a [u8],
+                &'a wa::SyncActionValue,
+                i32,
+                wa::syncd_mutation::SyncdOperation,
+            ),
+        > + Send,
+    ) -> Result<Vec<wa::SyncdMutation>, AppStateError> {
         use rand::Rng;
         use wacore::appstate::encode::encode_record;
-
         let proc = self.get_app_state_processor();
         let key_id = proc
             .backend
@@ -1051,16 +1097,41 @@ impl Client {
             .get_app_state_key(&key_id)
             .await
             .map_err(|e| AppStateError::Internal(Box::new(e)))?;
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let mut mutations = Vec::with_capacity(actions.len());
+        for (index, value, version, operation) in actions {
+            let mut iv = [0u8; 16];
+            rng.fill_bytes(&mut iv);
+            let (mutation, _) =
+                encode_record(operation, index, value, &keys, &key_id, &iv, version);
+            mutations.push(mutation);
+        }
+        Ok(mutations)
+    }
 
-        let mut iv = [0u8; 16];
-        rand::make_rng::<rand::rngs::StdRng>().fill_bytes(&mut iv);
-
-        let (mutation, _) = encode_record(operation, index, value, &keys, &key_id, &iv, version);
-
-        // This cold metadata transaction must not expose its recovery future's
-        // nested layout through every public action and downstream host.
-        Box::pin(self.send_app_state_patch(collection, vec![mutation])).await?;
-        Ok(())
+    pub(crate) async fn send_encoded_app_state_mutations(
+        &self,
+        collection: &str,
+        mutations: Vec<wa::SyncdMutation>,
+        guard: Option<&crate::client::BoundConnection<'_>>,
+    ) -> Result<crate::client::PatchSendOutcome, AppStateError> {
+        // Keep the metadata transaction out of public action future layouts.
+        let result =
+            Box::pin(self.send_app_state_patch_in_scope(collection, mutations, guard)).await;
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                if guard.is_some() && error.is_stale_connection() {
+                    return Err(AppStateError::StaleConnection);
+                }
+                if let Some(guard) = guard {
+                    guard
+                        .ensure_current()
+                        .map_err(|_| AppStateError::StaleConnection)?;
+                }
+                Err(error.into())
+            }
+        }
     }
 
     /// Send any app-state (syncd) `Set` action, driven by a generated

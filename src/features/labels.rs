@@ -242,9 +242,236 @@ pub struct Labels<'a> {
     client: &'a Client,
 }
 
+/// Label reads and writes bound to one authenticated connection of this client.
+///
+/// Obtain this before reading the view used to validate a write. Once the
+/// connection retires, create a new guard and validate again. A stale error
+/// never means a patch was sent on the replacement connection. A patch already
+/// sent on the old connection may have been accepted, including when a timeout
+/// or cancellation prevents its answer from reaching the caller. Reconcile the
+/// view before deciding whether to retry.
+pub struct GuardedLabels<'a> {
+    pub(crate) scope: crate::client::BoundConnection<'a>,
+}
+
+/// Whether the accepted label patch was followed by a complete app-state sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LabelWriteOutcome {
+    /// The follow-up sync completed and the verified label projection advanced
+    /// past the patch's base version on the captured connection.
+    Synced,
+    /// The patch was accepted, but the projection was not verified as current.
+    /// Reconcile the view before treating the write as visible or retrying it.
+    SyncPending,
+}
+
+/// One chat-label association to apply in a guarded batch.
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum ChatLabelChange<'a> {
+    /// Add one association.
+    Add {
+        label_id: &'a str,
+        chat_jid: &'a Jid,
+    },
+    /// Remove one association.
+    Remove {
+        label_id: &'a str,
+        chat_jid: &'a Jid,
+    },
+}
+
+impl GuardedLabels<'_> {
+    /// Read the persisted view while this guard is current. This does not fetch
+    /// changes from the server; a synced view can predate this connection.
+    pub async fn view(&self) -> Result<ChatLabelsView, AppStateError> {
+        self.ensure_current()?;
+        let view = self.scope.client.labels().view().await;
+        self.ensure_current()?;
+        view
+    }
+
+    /// Create or update a label on the captured connection.
+    pub async fn create_label(
+        &self,
+        label_id: &str,
+        name: &str,
+        color: i32,
+    ) -> Result<LabelWriteOutcome, AppStateError> {
+        let outcome = self
+            .scope
+            .client
+            .labels()
+            .create_label_in_scope(label_id, name, color, Some(self))
+            .await?;
+        Ok(self.confirm_write(outcome).await)
+    }
+
+    /// Delete a label on the captured connection.
+    pub async fn delete_label(&self, label_id: &str) -> Result<LabelWriteOutcome, AppStateError> {
+        let outcome = self
+            .scope
+            .client
+            .labels()
+            .delete_label_in_scope(label_id, Some(self))
+            .await?;
+        Ok(self.confirm_write(outcome).await)
+    }
+
+    /// Associate a label with a chat on the captured connection.
+    pub async fn add_chat_label(
+        &self,
+        label_id: &str,
+        chat_jid: &Jid,
+    ) -> Result<LabelWriteOutcome, AppStateError> {
+        let outcome = self
+            .scope
+            .client
+            .labels()
+            .send_association(label_id, chat_jid, true, Some(self))
+            .await?;
+        Ok(self.confirm_write(outcome).await)
+    }
+
+    /// Remove a chat association on the captured connection.
+    pub async fn remove_chat_label(
+        &self,
+        label_id: &str,
+        chat_jid: &Jid,
+    ) -> Result<LabelWriteOutcome, AppStateError> {
+        let outcome = self
+            .scope
+            .client
+            .labels()
+            .send_association(label_id, chat_jid, false, Some(self))
+            .await?;
+        Ok(self.confirm_write(outcome).await)
+    }
+
+    /// Apply distinct chat-label changes in one app-state patch.
+    ///
+    /// Returns `InvalidRequest` for an empty batch or repeated wire indexes.
+    pub async fn apply_chat_labels(
+        &self,
+        changes: &[ChatLabelChange<'_>],
+    ) -> Result<LabelWriteOutcome, AppStateError> {
+        self.ensure_current()?;
+        if changes.is_empty() {
+            return Err(AppStateError::InvalidRequest(
+                "label batch cannot be empty".into(),
+            ));
+        }
+        let mut seen = std::collections::HashSet::with_capacity(changes.len());
+        let mut indexes = Vec::with_capacity(changes.len());
+        for change in changes {
+            let (label_id, chat_jid, labeled) = match *change {
+                ChatLabelChange::Add { label_id, chat_jid } => (label_id, chat_jid, true),
+                ChatLabelChange::Remove { label_id, chat_jid } => (label_id, chat_jid, false),
+            };
+            if label_id.is_empty() {
+                return Err(AppStateError::InvalidRequest(
+                    "label_id cannot be empty".into(),
+                ));
+            }
+            let chat = chat_jid.to_string();
+            if !seen.insert((label_id, chat.clone())) {
+                return Err(AppStateError::InvalidRequest(
+                    "duplicate label association in batch".into(),
+                ));
+            }
+            indexes.push((
+                crate::features::chat_actions::build_action_index(
+                    &schemas::LABEL_JID,
+                    &[label_id, &chat],
+                )?,
+                labeled,
+            ));
+        }
+        let now = self.scope.client.runtime.wall_time_millis();
+        let added = association_value(true, now);
+        let removed = association_value(false, now);
+        let mutations = self
+            .scope
+            .client
+            .encode_app_state_mutations(indexes.iter().map(|(index, labeled)| {
+                (
+                    index.as_slice(),
+                    if *labeled { &added } else { &removed },
+                    schemas::LABEL_JID.version as i32,
+                    wa::syncd_mutation::SyncdOperation::SET,
+                )
+            }))
+            .await;
+        self.ensure_current()?;
+        let outcome = self
+            .scope
+            .client
+            .send_encoded_app_state_mutations(
+                schemas::LABEL_JID.collection.as_str(),
+                mutations?,
+                Some(&self.scope),
+            )
+            .await?;
+        Ok(self.confirm_write(outcome).await)
+    }
+
+    async fn confirm_write(&self, outcome: crate::client::PatchSendOutcome) -> LabelWriteOutcome {
+        if outcome.sync != wacore::sync_engine::app_state::SyncOutcome::Completed
+            || self.ensure_current().is_err()
+        {
+            return LabelWriteOutcome::SyncPending;
+        }
+        let view = self
+            .scope
+            .client
+            .persistence_manager
+            .read_chat_labels()
+            .await;
+        let version = match view {
+            Ok(view) => view.verified_version(),
+            Err(error) => {
+                log::warn!(
+                    "Unable to verify the label projection after an accepted patch: {}",
+                    wacore::diagnostics::ErrorSummary(&error)
+                );
+                None
+            }
+        };
+        if self.ensure_current().is_ok()
+            && version.is_some_and(|version| version > outcome.base_version)
+        {
+            LabelWriteOutcome::Synced
+        } else {
+            LabelWriteOutcome::SyncPending
+        }
+    }
+
+    pub(crate) fn ensure_current(&self) -> Result<(), AppStateError> {
+        self.scope
+            .ensure_current()
+            .map_err(|_| AppStateError::StaleConnection)
+    }
+}
+
 impl<'a> Labels<'a> {
     pub(crate) fn new(client: &'a Client) -> Self {
         Self { client }
+    }
+
+    /// Bind label operations to the current authenticated connection. Capture
+    /// this before reading or validating state, and discard it after reconnect.
+    pub fn guard(&self) -> Result<GuardedLabels<'a>, AppStateError> {
+        let scope = self
+            .client
+            .capture_connection_scope()
+            .map_err(|error| match error {
+                crate::client::ClientError::StaleConnectionGeneration => {
+                    AppStateError::StaleConnection
+                }
+                _ => AppStateError::NotConnected,
+            })?;
+        Ok(GuardedLabels { scope })
     }
 
     /// Read custom chat labels and current chat memberships at the persisted,
@@ -290,6 +517,18 @@ impl<'a> Labels<'a> {
         name: &str,
         color: i32,
     ) -> Result<(), AppStateError> {
+        self.create_label_in_scope(label_id, name, color, None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn create_label_in_scope(
+        &self,
+        label_id: &str,
+        name: &str,
+        color: i32,
+        guard: Option<&GuardedLabels<'_>>,
+    ) -> Result<crate::client::PatchSendOutcome, AppStateError> {
         if label_id.is_empty() {
             return Err(AppStateError::InvalidRequest(
                 "label_id cannot be empty".into(),
@@ -318,14 +557,21 @@ impl<'a> Labels<'a> {
             proto.timestamp = Some(self.client.runtime.wall_time_millis());
             proto
         };
-        self.client
-            .send_app_state_action(&schemas::LABEL_EDIT, &[label_id], &value)
+        self.send_label_action(&schemas::LABEL_EDIT, &[label_id], &value, guard)
             .await
     }
 
     /// Delete a label. Chats keep their association rows; WA Web prunes them
     /// from the local DB on receipt of the delete.
     pub async fn delete_label(&self, label_id: &str) -> Result<(), AppStateError> {
+        self.delete_label_in_scope(label_id, None).await.map(|_| ())
+    }
+
+    async fn delete_label_in_scope(
+        &self,
+        label_id: &str,
+        guard: Option<&GuardedLabels<'_>>,
+    ) -> Result<crate::client::PatchSendOutcome, AppStateError> {
         if label_id.is_empty() {
             return Err(AppStateError::InvalidRequest(
                 "label_id cannot be empty".into(),
@@ -342,8 +588,7 @@ impl<'a> Labels<'a> {
             proto.timestamp = Some(self.client.runtime.wall_time_millis());
             proto
         };
-        self.client
-            .send_app_state_action(&schemas::LABEL_EDIT, &[label_id], &value)
+        self.send_label_action(&schemas::LABEL_EDIT, &[label_id], &value, guard)
             .await
     }
 
@@ -353,7 +598,9 @@ impl<'a> Labels<'a> {
         label_id: &str,
         chat_jid: &Jid,
     ) -> Result<(), AppStateError> {
-        self.send_association(label_id, chat_jid, true).await
+        self.send_association(label_id, chat_jid, true, None)
+            .await
+            .map(|_| ())
     }
 
     /// Remove a label association from a chat.
@@ -362,7 +609,9 @@ impl<'a> Labels<'a> {
         label_id: &str,
         chat_jid: &Jid,
     ) -> Result<(), AppStateError> {
-        self.send_association(label_id, chat_jid, false).await
+        self.send_association(label_id, chat_jid, false, None)
+            .await
+            .map(|_| ())
     }
 
     /// Associate a label with a single message.
@@ -404,7 +653,8 @@ impl<'a> Labels<'a> {
         label_id: &str,
         chat_jid: &Jid,
         labeled: bool,
-    ) -> Result<(), AppStateError> {
+        guard: Option<&GuardedLabels<'_>>,
+    ) -> Result<crate::client::PatchSendOutcome, AppStateError> {
         if label_id.is_empty() {
             return Err(AppStateError::InvalidRequest(
                 "label_id cannot be empty".into(),
@@ -418,11 +668,31 @@ impl<'a> Labels<'a> {
             redact_jid(chat_jid),
         );
         let chat = chat_jid.to_string();
+        self.send_label_action(
+            &schemas::LABEL_JID,
+            &[label_id, chat.as_str()],
+            &association_value(labeled, self.client.runtime.wall_time_millis()),
+            guard,
+        )
+        .await
+    }
+
+    async fn send_label_action(
+        &self,
+        schema: &schemas::Schema,
+        args: &[&str],
+        value: &wa::SyncActionValue,
+        guard: Option<&GuardedLabels<'_>>,
+    ) -> Result<crate::client::PatchSendOutcome, AppStateError> {
+        let index = crate::features::chat_actions::build_action_index(schema, args)?;
         self.client
-            .send_app_state_action(
-                &schemas::LABEL_JID,
-                &[label_id, chat.as_str()],
-                &association_value(labeled, self.client.runtime.wall_time_millis()),
+            .send_app_state_mutation_in_scope(
+                schema.collection.as_str(),
+                &index,
+                value,
+                schema.version as i32,
+                wa::syncd_mutation::SyncdOperation::SET,
+                guard.map(|guard| &guard.scope),
             )
             .await
     }
