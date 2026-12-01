@@ -1029,8 +1029,7 @@ impl Client {
     }
 
     /// Encode a single app-state mutation (stamped with the action schema
-    /// `version`) and send it as a patch on `collection`. Shared by the
-    /// chat-action and label features.
+    /// `version`) and send it as a patch on `collection` for chat actions.
     pub(crate) async fn send_app_state_mutation(
         &self,
         collection: &str,
