@@ -4,6 +4,7 @@ use aes::Aes256;
 use aes::cipher::{Block, BlockModeEncrypt, KeyIvInit};
 use rand::RngExt;
 use rand::rng;
+use std::borrow::Cow;
 use std::io::{Read, Write};
 
 /// Errors that can occur during media encryption.
@@ -205,6 +206,14 @@ impl MediaEncryptor {
     ) -> Result<EncryptedMediaInfo, MediaEncryptionError> {
         self.pad_and_encrypt(out, &mut keep_in_place)
             .expect("a Vec destination performs no I/O");
+        self.append_mac(out, single_window_sidecar)
+    }
+
+    fn append_mac(
+        mut self,
+        out: &mut Vec<u8>,
+        single_window_sidecar: bool,
+    ) -> Result<EncryptedMediaInfo, MediaEncryptionError> {
         // For one window, the file MAC and sidecar share IV + ciphertext.
         // The sidecar alone also hashes the appended file MAC.
         let sidecar = single_window_sidecar.then(|| self.hmac.clone());
@@ -294,16 +303,19 @@ impl MediaEncryptor {
         for batch in data.chunks(ENCRYPT_BATCH) {
             let start = staging.len();
             staging.extend_from_slice(batch);
-            let staged = &mut staging[start..];
-            cbc_encrypt_blocks(&mut self.cbc, staged);
-            self.hmac.update(staged);
-            self.sha256_enc.update(staged);
-            if let Some(sc) = &mut self.sidecar {
-                sc.push(staged);
-            }
+            self.encrypt_batch_in_place(&mut staging[start..]);
             deliver(staging, start)?;
         }
         Ok(())
+    }
+
+    fn encrypt_batch_in_place(&mut self, batch: &mut [u8]) {
+        cbc_encrypt_blocks(&mut self.cbc, batch);
+        self.hmac.update(batch);
+        self.sha256_enc.update(batch);
+        if let Some(sidecar) = &mut self.sidecar {
+            sidecar.push(batch);
+        }
     }
 
     fn pad_and_encrypt(
@@ -637,6 +649,27 @@ pub fn encrypt_media_with_key_and_sidecar(
     media_key: Option<&[u8; 32]>,
     sidecar: Option<bool>,
 ) -> Result<EncryptedMedia, MediaEncryptionError> {
+    encrypt_buffered(Cow::Borrowed(plaintext), media_type, media_key, sidecar)
+}
+
+/// Encrypt an owned media buffer, using its allocation for the upload body.
+/// The buffer is resized as needed for PKCS#7 padding and the trailing MAC.
+/// The sidecar override follows [`encrypt_media_with_key_and_sidecar`].
+pub fn encrypt_media_owned(
+    plaintext: Vec<u8>,
+    media_type: MediaType,
+    media_key: Option<&[u8; 32]>,
+    sidecar: Option<bool>,
+) -> Result<EncryptedMedia, MediaEncryptionError> {
+    encrypt_buffered(Cow::Owned(plaintext), media_type, media_key, sidecar)
+}
+
+fn encrypt_buffered(
+    plaintext: Cow<'_, [u8]>,
+    media_type: MediaType,
+    media_key: Option<&[u8; 32]>,
+    sidecar: Option<bool>,
+) -> Result<EncryptedMedia, MediaEncryptionError> {
     let want_sidecar = sidecar.unwrap_or_else(|| media_type_uses_sidecar(media_type));
     let upload_len = encrypted_len(plaintext.len());
     let single_window_sidecar = want_sidecar && upload_len <= SIDECAR_CHUNK;
@@ -645,11 +678,33 @@ pub fn encrypt_media_with_key_and_sidecar(
         Some(key) => MediaEncryptor::with_key_and_sidecar(*key, media_type, streaming_sidecar)?,
         None => MediaEncryptor::new_with_sidecar(media_type, streaming_sidecar)?,
     };
-    // Exact up front: the doubling ladder from an empty Vec copied a 16 MiB
-    // video twice over on its way to 32 MiB of capacity.
-    let mut data_to_upload = Vec::with_capacity(upload_len);
-    enc.update(plaintext, &mut data_to_upload);
-    let info = enc.finalize_buffer(&mut data_to_upload, single_window_sidecar)?;
+    let (data_to_upload, info) = match plaintext {
+        Cow::Borrowed(plaintext) => {
+            let mut out = Vec::with_capacity(upload_len);
+            enc.update(plaintext, &mut out);
+            let info = enc.finalize_buffer(&mut out, single_window_sidecar)?;
+            (out, info)
+        }
+        Cow::Owned(mut buffer) => {
+            let len = buffer.len();
+            if buffer.capacity() > upload_len {
+                // The HTTP body may outlive encryption across retries.
+                buffer.shrink_to(upload_len);
+            } else {
+                buffer.reserve_exact(upload_len - len);
+            }
+            enc.sha256_plain.update(&buffer);
+            enc.file_length = len as u64;
+
+            let padded_len = upload_len - MEDIA_MAC_LEN;
+            buffer.resize(padded_len, (padded_len - len) as u8);
+            for batch in buffer.chunks_mut(ENCRYPT_BATCH) {
+                enc.encrypt_batch_in_place(batch);
+            }
+            let info = enc.append_mac(&mut buffer, single_window_sidecar)?;
+            (buffer, info)
+        }
+    };
     Ok(EncryptedMedia {
         data_to_upload,
         media_key: info.media_key,
@@ -664,6 +719,41 @@ mod tests {
     use super::*;
     use crate::download::DownloadUtils;
     use std::io::Cursor;
+
+    #[test]
+    fn owned_media_matches_borrowed_and_reuses_sized_buffer() {
+        let key = [7; 32];
+        for len in [0, 1, 15, 16, 17, 127, 128, 129, 65_519, 65_520, 131_075] {
+            let plaintext = payload(len, 3);
+            for (media_type, sidecar) in [
+                (MediaType::Video, None),
+                (MediaType::Video, Some(false)),
+                (MediaType::Image, None),
+                (MediaType::Image, Some(true)),
+            ] {
+                let expected =
+                    encrypt_media_with_key_and_sidecar(&plaintext, media_type, Some(&key), sidecar)
+                        .unwrap();
+                let upload_len = encrypted_len(len);
+                for capacity in [len, upload_len, upload_len + 4096] {
+                    let mut input = Vec::with_capacity(capacity);
+                    input.extend_from_slice(&plaintext);
+                    let ptr = input.as_ptr();
+                    let actual =
+                        encrypt_media_owned(input, media_type, Some(&key), sidecar).unwrap();
+                    assert_eq!(actual.data_to_upload, expected.data_to_upload);
+                    assert_eq!(actual.media_key, expected.media_key);
+                    assert_eq!(actual.file_sha256, expected.file_sha256);
+                    assert_eq!(actual.file_enc_sha256, expected.file_enc_sha256);
+                    assert_eq!(actual.streaming_sidecar, expected.streaming_sidecar);
+                    assert_eq!(actual.data_to_upload.capacity(), upload_len);
+                    if capacity == upload_len {
+                        assert_eq!(actual.data_to_upload.as_ptr(), ptr);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn encrypted_len_matches_encryptor_output() {
