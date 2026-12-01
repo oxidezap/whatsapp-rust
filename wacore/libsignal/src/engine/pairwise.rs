@@ -524,7 +524,7 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
             let receiving_root = Zeroizing::new(receiving_root);
             let chain = Chain::new(message.ratchet, None, receiving);
             let authenticated = self.authenticate_receive(session, &chain, message)?;
-            // Rejected packets must not consume fresh randomness or do the reply DH.
+            // Authenticate before drawing fresh randomness or doing the reply DH.
             let (fresh, root, sending) = self.fresh_root_step(&receiving_root, &message.ratchet)?;
             (
                 ReceiverUpdate::Ratchet {
