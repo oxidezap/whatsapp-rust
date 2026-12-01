@@ -785,6 +785,9 @@ pub struct VideoPipeline {
     recv_streams: SrtpRecvStreams,
     depacketizer: H264Depacketizer,
     frame_orientation: Option<(u32, Option<u8>)>,
+    // A signaling change invalidates inheritance but preserves explicit metadata in flight.
+    frame_orientation_explicit: bool,
+    inherit_frame_orientation: bool,
     /// SSRC whose fragments the depacketizer currently holds, once one has authenticated.
     ///
     /// The receive table tracks several SSRCs so a renumbering peer keeps its own rollover counter
@@ -956,6 +959,8 @@ impl VideoPipeline {
             recv_streams: SrtpRecvStreams::default(),
             depacketizer: H264Depacketizer::default(),
             frame_orientation: None,
+            frame_orientation_explicit: false,
+            inherit_frame_orientation: true,
             depacketizer_ssrc: None,
             retired_ssrcs: Vec::new(),
             contender_ssrc: None,
@@ -1157,6 +1162,19 @@ impl VideoPipeline {
         self.contender_ssrc = None;
         self.packets_since_stream_change = 0;
         self.retired_ssrc_run = 0;
+    }
+
+    pub(crate) fn clear_frame_orientation(&mut self) {
+        if self.depacketizer.holds_partial() {
+            if !self.frame_orientation_explicit
+                && let Some((_, orientation)) = self.frame_orientation.as_mut()
+            {
+                *orientation = None;
+            }
+            self.inherit_frame_orientation = false;
+        } else {
+            self.frame_orientation = None;
+        }
     }
 
     pub(crate) fn reset_depacketizer(&mut self) {
@@ -1573,10 +1591,26 @@ impl VideoPipeline {
                 Some((timestamp, ref mut orientation)) if timestamp == picture => {
                     if rotation.is_some() {
                         *orientation = rotation;
+                        self.frame_orientation_explicit = true;
+                        self.inherit_frame_orientation = true;
                     }
                 }
                 Some((timestamp, _)) if (picture.wrapping_sub(timestamp) as i32) <= 0 => {}
-                _ => self.frame_orientation = Some((picture, rotation)),
+                // A peer leaves the extension off some pictures while its camera stays where it
+                // was, so a new picture without one keeps the rotation the last one carried.
+                // Falling back to the `<video>` stanza there instead made the picture swap
+                // between the two sources twice a second.
+                held => {
+                    self.frame_orientation_explicit = rotation.is_some();
+                    let rotation = rotation.or_else(|| {
+                        self.inherit_frame_orientation
+                            .then_some(held)
+                            .flatten()
+                            .and_then(|(_, rotation)| rotation)
+                    });
+                    self.inherit_frame_orientation = true;
+                    self.frame_orientation = Some((picture, rotation));
+                }
             }
         }
         // Ready AUs are drained after every push, so at most the previous unmarked
@@ -2722,9 +2756,45 @@ mod tests {
         let packet = protect_srtp_packet(&tx.send_keys, &header, 0, WARP_MI_TAG_LEN, &[0x65, 0x88]);
         assert_eq!(
             rx.unprotect_video_packet(&packet).unwrap().1[0].2,
-            None,
-            "an absent extension must not inherit the previous camera rotation"
+            Some(3),
+            "a picture without the extension keeps the rotation the last one carried"
         );
+    }
+
+    // A phone held still in landscape leaves the frame-info extension off some pictures. Those
+    // keep the rotation the pictures around them carry instead of falling back to the signaling
+    // value, which made the remote picture swap between 90 and 270 degrees twice a second.
+    #[test]
+    fn pictures_without_the_extension_hold_the_last_rotation() {
+        let key = [42u8; 32];
+        let a = "111111111111111:0@lid";
+        let b = "222222222222222:0@lid";
+        let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
+        let mut rx = VideoPipeline::new(&video_params(&key, b, a)).unwrap();
+        let mut send = |info: Option<u8>| {
+            let mut header = tx.rtp.next_video_packet(true, info.unwrap_or(0));
+            if info.is_none() {
+                header.video_extension = None;
+            }
+            let packet =
+                protect_srtp_packet(&tx.send_keys, &header, 0, WARP_MI_TAG_LEN, &[0x65, 0x88]);
+            let completed = rx.unprotect_video_packet(&packet).unwrap().1;
+            assert_eq!(completed.len(), 1);
+            completed[0].2
+        };
+        assert_eq!(
+            send(None),
+            None,
+            "nothing to hold before the first extension"
+        );
+        let rotations: Vec<_> = [Some(3), None, Some(3), None, None, Some(3)]
+            .into_iter()
+            .map(&mut send)
+            .collect();
+        assert_eq!(rotations, [Some(3); 6]);
+        // A real turn still shows at once, and is what holds from then on.
+        assert_eq!(send(Some(0)), Some(0));
+        assert_eq!(send(None), Some(0));
     }
 
     // A picture an iPhone sent on its predecessor's RTP timestamp, told apart by a media time
@@ -2767,7 +2837,8 @@ mod tests {
             (Some(0), None, Some(0)),
             (None, Some(3), Some(3)),
             (Some(1), Some(1), Some(1)),
-            (None, None, None),
+            // No extension on either packet: the previous picture's rotation holds.
+            (None, None, Some(1)),
         ]
         .into_iter()
         .enumerate()
