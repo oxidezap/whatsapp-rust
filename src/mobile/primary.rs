@@ -612,6 +612,11 @@ impl MobilePrimaryApi<'_> {
     /// The returned device is acknowledged, not proof-confirmed. Bootstrap can
     /// fetch its proof, or the host can call `confirm_from_server` explicitly.
     /// Interrupted uploads remain in the journal and must be reconciled before retry.
+    /// After an authenticated code exchange, every preparation or approval failure
+    /// returns [`PrimaryManagementError::ApprovalInterrupted`], including connection,
+    /// storage and validation failures. Match its `source` for the original error
+    /// and retain `resume` to retry with [`CompanionApprovalResume::invitation`].
+    /// Code-exchange failures and QR errors retain their direct variants.
     pub async fn link_companion<R: Rng + CryptoRng>(
         &self,
         request: CompanionLinkRequest<'_>,

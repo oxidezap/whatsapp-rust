@@ -12,7 +12,7 @@ use wacore_binary::NodeRef;
 use wacore_binary::{Jid, SERVER_JID};
 
 #[cfg(all(test, feature = "mobile-core"))]
-pub(crate) use tests::signed_pair_success;
+pub(crate) use tests::{native_pair_test_client, signed_pair_success};
 pub use wacore::companion_reg::{
     CompanionQrPlatform, CompanionWebClientType, NATIVE_CAMERA_DEEP_LINK_PREFIX,
 };
@@ -597,6 +597,8 @@ async fn handle_pair_success<'a>(
                     if stopped() {
                         return false;
                     }
+                    // Block this connection's sync completions before publishing the new account.
+                    client.needs_initial_full_sync.arm_for_pairing(generation);
                     let account_changed =
                         device.pn.as_ref().is_none_or(|prev| prev.user != jid.user);
                     if let Some(migrated) =
@@ -626,9 +628,6 @@ async fn handle_pair_success<'a>(
                     true
                 })
                 .await;
-            if committed {
-                client.needs_initial_full_sync.arm_for_pairing(generation);
-            }
             if committed && let Some(tx) = qr_cancellation.take() {
                 let _ = tx.try_send(());
             }
@@ -918,6 +917,11 @@ mod tests {
             self.0.fetch_add(1, Ordering::Relaxed);
             Err("synthetic dial reached".into())
         }
+    }
+
+    #[cfg(feature = "mobile-core")]
+    pub(crate) async fn native_pair_test_client() -> Arc<Client> {
+        native_pair_fixture().await.client
     }
 
     #[cfg(feature = "mobile-core")]

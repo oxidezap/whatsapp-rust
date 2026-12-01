@@ -935,6 +935,73 @@ mod tests {
 
     #[cfg(feature = "mobile-core")]
     #[tokio::test]
+    async fn pairing_publication_already_blocks_same_generation_bootstrap_completion() {
+        use crate::Client;
+        use std::sync::Weak;
+        use std::task::{Context, Wake, Waker};
+
+        struct PublicationProbe {
+            client: Weak<Client>,
+            generation: u64,
+            observed: AtomicBool,
+            completion_admitted: AtomicBool,
+        }
+        impl Wake for PublicationProbe {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                let client = self.client.upgrade().unwrap();
+                assert!(
+                    client
+                        .persistence_manager
+                        .get_device_snapshot()
+                        .account
+                        .is_some()
+                );
+                self.completion_admitted.store(
+                    client
+                        .needs_initial_full_sync
+                        .settle(self.generation, false),
+                    Ordering::SeqCst,
+                );
+                self.observed.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let client = crate::pair::native_pair_test_client().await;
+        let probe = Arc::new(PublicationProbe {
+            client: Arc::downgrade(&client),
+            generation: client.connection_generation.load(Ordering::SeqCst),
+            observed: AtomicBool::new(false),
+            completion_admitted: AtomicBool::new(true),
+        });
+        let waker = Waker::from(probe.clone());
+        let mut listener = Box::pin(client.persistence_manager.save_notify.listen());
+        assert!(
+            listener
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        let iq = crate::pair::signed_pair_success(&client);
+        assert!(crate::pair::handle_iq(&client, &iq.as_node_ref()).await);
+        assert!(probe.observed.load(Ordering::SeqCst));
+        assert!(!probe.completion_admitted.load(Ordering::SeqCst));
+        assert!(client.needs_initial_full_sync.is_armed());
+        assert!(
+            !client
+                .persistence_manager
+                .get_device_snapshot()
+                .mobile_session
+                .as_ref()
+                .unwrap()
+                .companion_bootstrap_complete
+        );
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
     async fn conditional_primary_publication_rechecks_after_waiting_for_the_device_lock() {
         use std::sync::atomic::AtomicUsize;
         let (client, _) = crate::test_utils::create_primary_iq_test_client_with_backend(
