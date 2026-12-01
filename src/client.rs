@@ -2394,6 +2394,9 @@ pub struct Client {
     /// are user-paced, so there is nothing to gain from finer granularity.
     /// Inline: only ever locked via `&self` on the `Arc`-held `Client`.
     pub(crate) app_state_send_lock: Mutex<()>,
+    #[cfg(test)]
+    pub(crate) app_state_send_wait_checkpoint:
+        std::sync::Mutex<Option<futures::channel::oneshot::Sender<()>>>,
     /// The state behind snapshot recoveries from the primary, built when the
     /// first recovery reply arrives. Most clients never receive one, so they
     /// pay for this cell and nothing else; what it holds, and why, is on
