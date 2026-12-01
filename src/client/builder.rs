@@ -251,6 +251,13 @@ impl ClientBuilder {
         self
     }
 
+    #[cfg(feature = "mobile-core")]
+    pub(crate) fn has_mobile_session(&self) -> bool {
+        self.extensions
+            .as_deref()
+            .is_some_and(|extensions| extensions.mobile_session.is_some())
+    }
+
     /// Create an empty builder. All four platform dependencies are required.
     pub fn new() -> Self {
         Self {

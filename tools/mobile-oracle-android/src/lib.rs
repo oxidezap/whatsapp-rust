@@ -18,6 +18,20 @@ use std::{
 mod client_payload;
 mod scenarios;
 
+const CONFIGURATION_LIMIT: usize = 64 * 1024;
+
+fn read_configuration(reader: impl Read) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(CONFIGURATION_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= CONFIGURATION_LIMIT,
+        "configuration size budget"
+    );
+    Ok(bytes)
+}
+
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -179,8 +193,7 @@ fn run(env: &mut Env<'_>, args: JObjectArray<'_, JString<'_>>) -> Result<Value> 
     );
     let path = args.get_element(env, 0)?.try_to_string(env)?;
     let path = private_path(&path)?;
-    ensure!(path.metadata()?.len() <= 65536, "configuration size budget");
-    let config_bytes = std::fs::read(path)?;
+    let config_bytes = read_configuration(File::open(path)?)?;
     let config: Value = serde_json::from_slice(&config_bytes)?;
     let scenario = required(&config, "scenario")?;
     let mut calls = Calls { env };
@@ -283,5 +296,20 @@ impl std::error::Error for NativeError {}
 impl From<jni::errors::Error> for NativeError {
     fn from(error: jni::errors::Error) -> Self {
         Self(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configuration_read_enforces_the_limit_on_consumed_bytes() {
+        let exact = vec![b' '; CONFIGURATION_LIMIT];
+        assert_eq!(read_configuration(exact.as_slice()).unwrap(), exact);
+        let mut over = std::io::Cursor::new(vec![b' '; CONFIGURATION_LIMIT + 32]);
+        assert!(read_configuration(&mut over).is_err());
+        assert_eq!(over.position(), CONFIGURATION_LIMIT as u64 + 1);
+        assert!(read_configuration(std::io::repeat(b' ')).is_err());
     }
 }

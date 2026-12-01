@@ -77,6 +77,9 @@ pub use wacore::pair_code::{PairCodeError, PairCodeOptions, PairCodeRejection};
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum PairError {
+    #[error("a primary mobile session cannot request companion login")]
+    PrimarySession,
+
     #[error("{0}")]
     PairCode(#[from] PairCodeError),
 
@@ -284,6 +287,15 @@ impl Client {
         self: &Arc<Self>,
         options: PairCodeOptions,
     ) -> Result<String, PairError> {
+        if self.is_mobile_primary()
+            || self
+                .persistence_manager
+                .get_device_snapshot()
+                .mobile_session
+                .is_some()
+        {
+            return Err(PairError::PrimarySession);
+        }
         // Strip non-digit characters from phone number (allows "+1-555-123-4567" format)
         let phone_number: String = options
             .phone_number
@@ -1205,6 +1217,41 @@ async fn handle_refresh_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn mobile_primary_cannot_start_companion_pairing() {
+        let (client, transport) = crate::test_utils::create_primary_iq_test_client_with_backend(
+            crate::test_utils::primary_test_backend(),
+        )
+        .await;
+        let before = client.persistence_manager.get_device_snapshot();
+        let request = client.pair_with_code(PairCodeOptions {
+            phone_number: "99910000000".into(),
+            ..Default::default()
+        });
+        futures::pin_mut!(request);
+        let result = futures::poll!(&mut request);
+        assert!(
+            matches!(
+                result,
+                std::task::Poll::Ready(Err(PairError::PrimarySession))
+            ),
+            "a primary must reject companion pairing before starting work"
+        );
+        assert!(transport.sent().is_empty());
+        assert!(matches!(
+            *client.pair_code_state.lock().await,
+            PairCodeState::Idle
+        ));
+        assert_eq!(
+            client
+                .persistence_manager
+                .get_device_snapshot()
+                .adv_secret_key,
+            before.adv_secret_key
+        );
+    }
 
     /// Pin the five arms against `WASmaxInMdIqMixinErrors.parseIqMixinErrors`,
     /// the complete set WA Web's `companion_hello` response parser accepts, so a

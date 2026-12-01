@@ -18,9 +18,34 @@ flow uses WebSocket; it does not qualify Android companion login over native TCP
 
 A registered mobile primary uses `RegisteredMobileSession`, its native protocol
 profile and an explicit transport. It can approve other companions through
-`client.mobile_primary().link_companion`, documented in
+`client.mobile_primary()?.link_companion`, documented in
 [mobile_primary.md](mobile_primary.md). These role choices must not silently
 replace each other's credentials or attempt phone registration during QR login.
+
+`BotBuilder::with_mobile_session(session, transport_factory)` exposes the same
+registered-primary configuration through the high-level bot API. It requires an
+explicit `Arc<dyn TransportFactory>` and replaces the builder's WebSocket
+transport. Supply a clocked runtime sharing the backend's clock and the intended
+media HTTP client. `ClientBuilder` remains the single point of validation.
+Do not combine primary configuration with `with_pair_code`, which requests
+companion login. Primary companion approval uses `mobile_primary()` instead.
+
+```rust,ignore
+let bot = Bot::builder()
+    .with_backend_arc(backend)
+    .with_mobile_session(Arc::new(session), transport_factory)
+    .with_runtime_arc(runtime)
+    .with_http_client_arc(media_http)
+    .on_message(|context| async move {
+        handle_message(context).await;
+    })
+    .build()
+    .await?;
+```
+
+Complete and durably publish registration before constructing the bot. Release
+the registration driver first so it does not retain another persistence writer
+for that account. Setting the bot's mobile profile never requests an OTP.
 
 Bind registration and login to one `MobileEnvironment`, with explicit
 registration and connection endpoints and trust roots. The SDK requires a

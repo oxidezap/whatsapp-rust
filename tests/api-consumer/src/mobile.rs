@@ -129,6 +129,20 @@ pub fn bind_state<T>(environment: &MobileEnvironment, state: T) -> EnvironmentBo
     environment.bind(state)
 }
 
+pub fn primary_bot_builder(
+    backend: std::sync::Arc<dyn whatsapp_rust::store::Backend>,
+    session: std::sync::Arc<whatsapp_rust::RegisteredMobileSession>,
+    transport: std::sync::Arc<dyn whatsapp_rust::transport::TransportFactory>,
+    runtime: std::sync::Arc<dyn whatsapp_rust::Runtime>,
+    http: std::sync::Arc<dyn whatsapp_rust::http::HttpClient>,
+) -> whatsapp_rust::bot::BotBuilder<whatsapp_rust::bot::Provided, whatsapp_rust::bot::Provided, whatsapp_rust::bot::Provided, whatsapp_rust::bot::Provided> {
+    whatsapp_rust::bot::Bot::builder()
+        .with_backend_arc(backend)
+        .with_mobile_session(session, transport)
+        .with_runtime_arc(runtime)
+        .with_http_client_arc(http)
+}
+
 #[cfg(feature = "mobile-ports")]
 pub async fn approve_companion<R: rand::Rng + rand::CryptoRng>(
     client: &whatsapp_rust::Client,
