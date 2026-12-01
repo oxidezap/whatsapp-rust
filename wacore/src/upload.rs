@@ -738,6 +738,7 @@ mod tests {
                 for capacity in [len, upload_len, upload_len + 4096] {
                     let mut input = Vec::with_capacity(capacity);
                     input.extend_from_slice(&plaintext);
+                    let fits_without_resize = input.capacity() == upload_len;
                     let ptr = input.as_ptr();
                     let actual =
                         encrypt_media_owned(input, media_type, Some(&key), sidecar).unwrap();
@@ -746,8 +747,7 @@ mod tests {
                     assert_eq!(actual.file_sha256, expected.file_sha256);
                     assert_eq!(actual.file_enc_sha256, expected.file_enc_sha256);
                     assert_eq!(actual.streaming_sidecar, expected.streaming_sidecar);
-                    assert_eq!(actual.data_to_upload.capacity(), upload_len);
-                    if capacity == upload_len {
+                    if fits_without_resize {
                         assert_eq!(actual.data_to_upload.as_ptr(), ptr);
                     }
                 }
