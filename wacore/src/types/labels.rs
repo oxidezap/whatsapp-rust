@@ -41,6 +41,17 @@ impl ChatLabel {
         }
     }
 
+    /// Construct an active custom chat list. Reserve a positive decimal ID
+    /// and coordinate allocation across writers. IDs are
+    /// account-wide upsert keys, not server-allocated creation tokens.
+    pub fn custom(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            list_type: Some(LIST_TYPE_CUSTOM),
+            is_active: Some(true),
+            ..Self::new(id, name)
+        }
+    }
+
     /// Returns `true` when this label represents a custom user-created label/list.
     ///
     /// Includes modern `ListType::CUSTOM` (`5`) entries as well as legacy/SDK-created
@@ -337,6 +348,22 @@ pub fn build_chat_labels_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_list_is_active_with_explicit_custom_type() {
+        let label = ChatLabel::custom("42", "Work");
+        assert_eq!(label.id, "42");
+        assert_eq!(label.name, "Work");
+        assert!(label.is_custom());
+        assert_eq!(
+            label.list_type_enum(),
+            Some(wa::sync_action_value::label_edit_action::ListType::CUSTOM)
+        );
+        assert_eq!(label.is_active, Some(true));
+        assert_eq!(label.color, None);
+        assert_eq!(label.predefined_id, None);
+        assert_eq!(label.order_index, None);
+    }
 
     #[test]
     fn mixed_ids_sort_with_total_order_and_mac_mismatch_stays_partial() {

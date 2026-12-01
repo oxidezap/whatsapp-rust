@@ -62,6 +62,12 @@ async fn retired_guard_rejects_all_label_operations() {
         Err(AppStateError::StaleConnection)
     ));
     assert!(matches!(
+        guard
+            .write_label(&crate::ChatLabel::new("a", "Example"))
+            .await,
+        Err(AppStateError::StaleConnection)
+    ));
+    assert!(matches!(
         guard.delete_label("a").await,
         Err(AppStateError::StaleConnection)
     ));
@@ -86,13 +92,86 @@ async fn retired_guard_rejects_all_label_operations() {
 }
 
 #[tokio::test]
+async fn guarded_definition_write_preserves_metadata_and_field_presence() {
+    for list_type in [Some(5), Some(0), None] {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let key_id = seed_collection(&client, "regular").await;
+        let mut label = crate::ChatLabel::new("42", "Renamed list");
+        if list_type.is_some() {
+            label.color = Some(0);
+            label.predefined_id = Some(0);
+            label.order_index = Some(17);
+            label.is_active = Some(false);
+            label.list_type = list_type;
+            label.is_immutable = Some(false);
+            label.mute_end_time_ms = Some(0);
+        }
+        label.action_timestamp_ms = Some(1);
+        let expected = label.clone();
+        let task = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { client.labels().guard().unwrap().write_label(&label).await })
+        };
+        let iq = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        let node = iq.get().to_owned();
+        let id = node.attrs().optional_string("id").unwrap().into_owned();
+        let patch = node
+            .get_optional_child_by_tag(&["sync", "collection", "patch"])
+            .unwrap();
+        let wacore_binary::NodeContent::Bytes(bytes) = patch.content.as_ref().unwrap() else {
+            panic!("patch bytes")
+        };
+        let patch = waproto::codec::syncd_patch_decode(bytes).unwrap();
+        assert_eq!(patch.mutations.len(), 1);
+        let mutation = &patch.mutations[0];
+        let keys = wacore::appstate::expand_app_state_keys(&[5u8; 32]);
+        let (decoded, _) = wacore::appstate::decode_record(
+            mutation.operation.unwrap().as_known().unwrap(),
+            mutation.record.as_option().unwrap(),
+            &keys,
+            &key_id,
+            true,
+        )
+        .unwrap();
+        assert_eq!(decoded.index, ["label_edit", "42"]);
+        let value = decoded.action_value.as_ref().unwrap();
+        assert_eq!(value.label_edit_action.deleted, Some(false));
+        assert_ne!(value.timestamp, expected.action_timestamp_ms);
+        let ops = wacore::appstate_sync::extract_label_ops(&[decoded]);
+        let [wacore::types::labels::LabelMutationOp::UpsertLabel(actual)] = ops.as_slice() else {
+            panic!("one label definition")
+        };
+        let mut expected = expected;
+        expected.action_timestamp_ms = actual.action_timestamp_ms;
+        assert_eq!(actual, &expected);
+        crate::test_utils::answer_iq(&client, &id, &empty_sync_result(&id, "regular")).await;
+        let resync = crate::test_utils::decode_sent_iq(&transport, 1).await;
+        let id = resync
+            .get()
+            .attrs()
+            .optional_string("id")
+            .unwrap()
+            .into_owned();
+        crate::test_utils::answer_iq(&client, &id, &iq_error_result(&id)).await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            Ok(crate::LabelWriteOutcome::SyncPending)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn guarded_label_write_waiting_for_send_lock_rejects_new_connection() {
     let (client, transport) = seeded_client().await;
     let lock = client.app_state_send_lock.lock().await;
     let labels = client.labels();
     let guard = labels.guard().unwrap();
-    let chat = "1234567@s.whatsapp.net".parse().unwrap();
-    let mut operation = Box::pin(guard.add_chat_label("label", &chat));
+    let label = crate::ChatLabel::custom("42", "Work");
+    let mut operation = Box::pin(guard.write_label(&label));
     assert!(futures::poll!(operation.as_mut()).is_pending());
     advance_generation(&client);
     let replacement = replace_socket(&client);
