@@ -390,8 +390,7 @@ impl Chain {
                 .ok_or(Error::Duplicate)?;
             return Ok(ChainAdvance {
                 message: self.skipped[position].clone(),
-                consumed: Some(position),
-                advanced: None,
+                update: ChainUpdate::Consume(position),
             });
         }
         if index - self.index > future_limit {
@@ -413,8 +412,11 @@ impl Chain {
         *next_key = advanced;
         Ok(ChainAdvance {
             message,
-            consumed: None,
-            advanced: Some((next_index, *next_key, skipped)),
+            update: ChainUpdate::Advance {
+                index: next_index,
+                key: next_key,
+                skipped,
+            },
         })
     }
     pub(crate) fn push_skipped(&mut self, key: MessageKey) {
@@ -435,28 +437,33 @@ impl Chain {
 }
 pub(crate) struct ChainAdvance {
     pub message: MessageKey,
-    consumed: Option<usize>,
-    advanced: Option<(u32, [u8; 32], Vec<MessageKey>)>,
+    pub update: ChainUpdate,
 }
-impl ChainAdvance {
-    pub fn commit(mut self, chain: &mut Chain) {
-        if let Some(position) = self.consumed {
-            chain.skipped.swap_remove_back(position);
-        }
-        if let Some((index, mut key, skipped)) = self.advanced.take() {
-            chain.index = index;
-            chain.key = key;
-            key.zeroize();
-            for message in skipped {
-                chain.push_skipped(message);
+pub(crate) enum ChainUpdate {
+    Consume(usize),
+    Advance {
+        index: u32,
+        key: zeroize::Zeroizing<[u8; 32]>,
+        skipped: Vec<MessageKey>,
+    },
+}
+impl ChainUpdate {
+    pub fn apply(self, chain: &mut Chain) {
+        match self {
+            Self::Consume(position) => {
+                chain.skipped.swap_remove_back(position);
             }
-        }
-    }
-}
-impl Drop for ChainAdvance {
-    fn drop(&mut self) {
-        if let Some((_, key, _)) = &mut self.advanced {
-            key.zeroize();
+            Self::Advance {
+                index,
+                key,
+                skipped,
+            } => {
+                chain.index = index;
+                chain.key = *key;
+                for message in skipped {
+                    chain.push_skipped(message);
+                }
+            }
         }
     }
 }

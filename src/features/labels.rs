@@ -24,7 +24,7 @@ use wacore::types::events::{
     Event, LabelAssociationUpdate, LabelEditUpdate, LabelSublistChange, LabelSublistUpdate,
     MessageLabelAssociationUpdate,
 };
-use wacore::types::labels::ChatLabelsView;
+use wacore::types::labels::{ChatLabel, ChatLabelsView};
 use wacore_binary::Jid;
 use waproto::whatsapp as wa;
 
@@ -292,7 +292,8 @@ impl GuardedLabels<'_> {
         view
     }
 
-    /// Create or update a label on the captured connection.
+    /// Write a legacy name/color definition on the captured connection.
+    /// Use [`Self::write_label`] to retain list metadata when renaming.
     pub async fn create_label(
         &self,
         label_id: &str,
@@ -304,6 +305,41 @@ impl GuardedLabels<'_> {
             .client
             .labels()
             .create_label_in_scope(label_id, name, color, Some(self))
+            .await?;
+        Ok(self.confirm_write(outcome).await)
+    }
+
+    /// Create or replace the complete label definition on the captured connection.
+    ///
+    /// Clone the label from [`Self::view`], edit its fields and write it back to
+    /// rename without dropping metadata. Optional fields preserve their presence
+    /// on the wire. An unknown `list_type` returns `InvalidRequest` before I/O.
+    /// `action_timestamp_ms` is read metadata, replaced with the current action time.
+    ///
+    /// For a new list, use [`ChatLabel::custom`]. This is an upsert by ID, so
+    /// coordinate ID allocation with other writers to avoid replacing a list.
+    /// Returns [`AppStateError::StaleConnection`] if the captured connection
+    /// retires before the patch is accepted. Reconcile before retrying.
+    ///
+    /// ```no_run
+    /// # async fn rename(client: &whatsapp_rust::Client, id: &str, name: &str)
+    /// # -> Result<Option<whatsapp_rust::LabelWriteOutcome>, whatsapp_rust::AppStateError> {
+    /// let guard = client.labels().guard()?;
+    /// let view = guard.view().await?;
+    /// let Some(mut label) = view.label(id).cloned() else {
+    ///     return Ok(None);
+    /// };
+    /// label.name = name.to_owned();
+    /// guard.write_label(&label).await.map(Some)
+    /// # }
+    /// ```
+    pub async fn write_label(&self, label: &ChatLabel) -> Result<LabelWriteOutcome, AppStateError> {
+        self.ensure_current()?;
+        let outcome = self
+            .scope
+            .client
+            .labels()
+            .write_label_in_scope(label, Some(self))
             .await?;
         Ok(self.confirm_write(outcome).await)
     }
@@ -508,9 +544,13 @@ impl<'a> Labels<'a> {
         Ok(ChatLabelsRebuild { view, report })
     }
 
-    /// Create or update a label. App state is an upsert keyed by `label_id`, so
-    /// this both creates a new label and renames/recolors an existing one.
-    /// `color` is a WhatsApp color index.
+    /// Write a legacy name/color definition, replacing the entry keyed by `label_id`.
+    /// Use [`Self::write_label`] with [`ChatLabel::custom`] for a chat list, or
+    /// with a definition read from [`Self::view`] to retain metadata on rename.
+    ///
+    /// `color` is a palette index, not RGB. Legacy Android/iPhone palettes have
+    /// indices `0..=19`; the newer list-pill palette has `0..=21`, reserving `0`
+    /// and `10` for AI lists. Appearance depends on the receiving client's UI.
     pub async fn create_label(
         &self,
         label_id: &str,
@@ -529,35 +569,71 @@ impl<'a> Labels<'a> {
         color: i32,
         guard: Option<&GuardedLabels<'_>>,
     ) -> Result<crate::client::PatchSendOutcome, AppStateError> {
-        if label_id.is_empty() {
+        let mut label = ChatLabel::new(label_id, name);
+        label.color = Some(color);
+        self.write_label_in_scope(&label, guard).await
+    }
+
+    /// Create or replace a complete label definition. Use [`Self::guard`] before
+    /// reading the definition used to validate a write across reconnects.
+    /// See [`GuardedLabels::write_label`] for field and allocation semantics.
+    pub async fn write_label(&self, label: &ChatLabel) -> Result<(), AppStateError> {
+        self.write_label_in_scope(label, None).await.map(|_| ())
+    }
+
+    async fn write_label_in_scope(
+        &self,
+        label: &ChatLabel,
+        guard: Option<&GuardedLabels<'_>>,
+    ) -> Result<crate::client::PatchSendOutcome, AppStateError> {
+        if let Some(guard) = guard {
+            guard.ensure_current()?;
+        }
+        if label.id.is_empty() {
             return Err(AppStateError::InvalidRequest(
                 "label_id cannot be empty".into(),
             ));
         }
-        if name.is_empty() {
+        if label.name.is_empty() {
             return Err(AppStateError::InvalidRequest(
                 "label name cannot be empty".into(),
             ));
         }
-        // Don't log the label name (user content); the fingerprinted id/color are enough to trace.
+        let list_type = label
+            .list_type
+            .map(|_| {
+                label.list_type_enum().ok_or_else(|| {
+                    AppStateError::InvalidRequest(
+                        "unknown label list_type cannot be encoded".into(),
+                    )
+                })
+            })
+            .transpose()?;
         debug!(
-            "Setting label {} (name_len={}, color={color})",
-            fingerprint_id(label_id),
-            name.len()
+            "Setting label {} (name_len={}, color={:?})",
+            fingerprint_id(&label.id),
+            label.name.len(),
+            label.color,
         );
         let value = {
             let mut proto = wa::SyncActionValue::default();
             proto.label_edit_action = waproto::protobuf::MessageField::some({
                 let mut proto = wa::sync_action_value::LabelEditAction::default();
-                proto.name = Some(name.to_string());
-                proto.color = Some(color);
+                proto.name = Some(label.name.clone());
+                proto.color = label.color;
+                proto.predefined_id = label.predefined_id;
                 proto.deleted = Some(false);
+                proto.order_index = label.order_index;
+                proto.is_active = label.is_active;
+                proto.r#type = list_type;
+                proto.is_immutable = label.is_immutable;
+                proto.mute_end_time_ms = label.mute_end_time_ms;
                 proto
             });
             proto.timestamp = Some(self.client.runtime.wall_time_millis());
             proto
         };
-        self.send_label_action(&schemas::LABEL_EDIT, &[label_id], &value, guard)
+        self.send_label_action(&schemas::LABEL_EDIT, &[&label.id], &value, guard)
             .await
     }
 
@@ -1117,6 +1193,19 @@ mod tests {
 
         let err = client.labels().create_label("5", "", 0).await.unwrap_err();
         assert!(err.to_string().contains("label name cannot be empty"));
+
+        let mut unknown_type = ChatLabel::custom("5", "Work");
+        unknown_type.list_type = Some(12345);
+        for label in [
+            ChatLabel::custom("", "Work"),
+            ChatLabel::custom("5", ""),
+            unknown_type,
+        ] {
+            assert!(matches!(
+                client.labels().write_label(&label).await,
+                Err(AppStateError::InvalidRequest(_))
+            ));
+        }
 
         assert!(client.labels().delete_label("").await.is_err());
         assert!(client.labels().add_chat_label("", &jid).await.is_err());
@@ -1697,7 +1786,7 @@ mod tests {
                 Some(wacore::types::labels::LabelCommit {
                     replace: true,
                     ops: &[wacore::types::labels::LabelMutationOp::UpsertLabel(
-                        crate::ChatLabel::new("99", "Stale"),
+                        ChatLabel::new("99", "Stale"),
                     )],
                 }),
             )

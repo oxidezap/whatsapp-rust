@@ -31,9 +31,22 @@ async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore +
     identities: &mut I,
     consumed_prekey: Option<PreKeyId>,
 ) -> Result<IdentityChange> {
+    let change = accept_received_identity(&candidate, address, identities).await?;
+    // The original session remains recoverable until the identity step succeeds.
+    *checkout.record_mut() = candidate;
+    checkout.commit_received_in_place(consumed_prekey).await?;
+    Ok(change)
+}
+
+#[inline(never)]
+async fn accept_received_identity<I: IdentityKeyStore + ?Sized>(
+    record: &SessionRecord,
+    address: &ProtocolAddress,
+    identities: &mut I,
+) -> Result<IdentityChange> {
     // Authentication selects the session, including an archive-only record.
     // Its identity governs trust and the identity row update.
-    let remote = candidate
+    let remote = record
         .session_state()
         .ok_or_else(|| SignalProtocolError::SessionNotFound(address.clone().into()))?
         .remote_identity_key()?
@@ -43,11 +56,7 @@ async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore +
             address.clone().into(),
         ));
     }
-    let change = save_identity(identities, address, &remote).await?;
-    // The original session remains recoverable until the identity step succeeds.
-    *checkout.record_mut() = candidate;
-    checkout.commit_received_in_place(consumed_prekey).await?;
-    Ok(change)
+    save_identity(identities, address, &remote).await
 }
 pub async fn process_prekey_bundle<
     S: SessionStore + ?Sized,
@@ -722,6 +731,12 @@ pub async fn message_decrypt_signal_with_provider<
 ) -> Result<DecryptionResult> {
     message_decrypt_signal_using(provider, message, address, sessions, identities, rng).await
 }
+
+enum SignalReceiveUpdate {
+    Current(engine::pairwise::ReceiveUpdate),
+    Archived(SessionRecord),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn message_decrypt_signal_using<
     S: SessionStore + ?Sized,
@@ -739,17 +754,48 @@ async fn message_decrypt_signal_using<
     let mut checkout = SessionCheckout::load(sessions, address)
         .await?
         .ok_or_else(|| SignalProtocolError::SessionNotFound(address.clone().into()))?;
-    let mut candidate = checkout.record().clone();
-    if candidate.session_state().is_none() && candidate.previous_session_count() == 0 {
-        return Err(SignalProtocolError::SessionNotFound(address.clone().into()));
+    let (plaintext, update) = {
+        let record = checkout.record();
+        if record.session_state().is_none() && record.previous_session_count() == 0 {
+            return Err(SignalProtocolError::SessionNotFound(address.clone().into()));
+        }
+        let to_protocol_error =
+            |error| message_error(error, CiphertextMessageType::Whisper, 0, message.counter());
+        let view =
+            engine::wire::SignalMessageView::decode(&message.bytes).map_err(to_protocol_error)?;
+        let mut random = RandomAdapter(rng);
+        let mut engine = engine::Engine::new(&crypto, &mut random);
+        match record
+            .session_state()
+            .map_or(Err(engine::Error::MissingKey), |state| {
+                engine.prepare_receive(&state.inner, &view)
+            }) {
+            Ok(prepared) => (
+                prepared.plaintext,
+                SignalReceiveUpdate::Current(prepared.update),
+            ),
+            Err(failure) if record.previous_session_count() != 0 => {
+                let mut candidate = record.clone();
+                let plaintext = candidate
+                    .operate(|record| engine.decrypt_previous(record, &view, None, failure))
+                    .map_err(to_protocol_error)?;
+                (plaintext, SignalReceiveUpdate::Archived(candidate))
+            }
+            Err(failure) => return Err(to_protocol_error(failure)),
+        }
+    };
+    let selected = match &update {
+        SignalReceiveUpdate::Current(_) => checkout.record(),
+        SignalReceiveUpdate::Archived(candidate) => candidate,
+    };
+    accept_received_identity(selected, address, identities).await?;
+    match update {
+        SignalReceiveUpdate::Current(update) => {
+            checkout.record_mut().commit_current_receive(update)
+        }
+        SignalReceiveUpdate::Archived(candidate) => *checkout.record_mut() = candidate,
     }
-    let mut random = RandomAdapter(rng);
-    let plaintext = candidate
-        .operate(|record| engine::Engine::new(&crypto, &mut random).decrypt(record, &message.bytes))
-        .map_err(|error| {
-            message_error(error, CiphertextMessageType::Whisper, 0, message.counter())
-        })?;
-    commit_received_session(&mut checkout, candidate, address, identities, None).await?;
+    checkout.commit_received_in_place(None).await?;
     Ok(DecryptionResult {
         plaintext,
         consumed_prekey_id: None,

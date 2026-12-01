@@ -3373,7 +3373,19 @@ impl Client {
         // dropping it there would let the next send start from a base the
         // re-sync is about to move, trading a short wait for the 409s this
         // whole path exists to avoid.
-        let _send_guard = wait_for_connection_scope(guard, self.app_state_send_lock.lock()).await?;
+        let send_lock = self.app_state_send_lock.lock();
+        futures::pin_mut!(send_lock);
+        #[cfg(test)]
+        let send_lock = futures::future::poll_fn(|cx| {
+            let result = send_lock.as_mut().poll(cx);
+            if result.is_pending()
+                && let Some(reached) = self.app_state_send_wait_checkpoint.lock().unwrap().take()
+            {
+                let _ = reached.send(());
+            }
+            result
+        });
+        let _send_guard = wait_for_connection_scope(guard, send_lock).await?;
         // The send lock only orders sends against each other. This one orders
         // the send against the sync worker, which writes the same version and
         // mutation-MAC rows: without it, a conflict response for vN could be

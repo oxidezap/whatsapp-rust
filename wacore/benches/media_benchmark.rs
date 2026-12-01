@@ -15,8 +15,8 @@ use divan::counter::BytesCount;
 use divan::{Bencher, black_box};
 use wacore::download::{DownloadUtils, MediaType};
 use wacore::upload::{
-    MediaEncryptor, encrypt_media_streaming_with_key, encrypt_media_with_key_and_sidecar,
-    encrypted_len,
+    MediaEncryptor, encrypt_media_owned, encrypt_media_streaming_with_key,
+    encrypt_media_with_key_and_sidecar, encrypted_len,
 };
 
 fn main() {
@@ -29,7 +29,11 @@ const MEDIA_KEY: [u8; 32] = [0x3C; 32];
 /// Deterministic payload. Content does not affect AES or SHA-256 cost, but a
 /// fixed pattern keeps runs comparable.
 fn payload(len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(len);
+    payload_with_capacity(len, len)
+}
+
+fn payload_with_capacity(len: usize, capacity: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(capacity);
     let mut x: u32 = 0x9E37_79B9;
     for _ in 0..len {
         x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -93,6 +97,27 @@ fn media_encrypt_video_10mb_buffered_api(bencher: Bencher) {
             .expect("buffered encryption"),
         )
     });
+}
+
+// A caller gives Client::upload ownership of a plaintext buffer. Exercise an
+// exact-sized input, one with room for padding and the MAC, and one with slack.
+#[divan::bench(args = [0, 26, MB])]
+fn media_encrypt_video_10mb_owned(bencher: Bencher, spare: usize) {
+    let len = 10 * MB;
+    bencher
+        .counter(BytesCount::new(len))
+        .with_inputs(|| payload_with_capacity(len, len + spare))
+        .bench_local_values(|plaintext| {
+            black_box(
+                encrypt_media_owned(
+                    black_box(plaintext),
+                    MediaType::Video,
+                    Some(&MEDIA_KEY),
+                    None,
+                )
+                .expect("buffered encryption"),
+            )
+        });
 }
 
 /// The streaming upload path: 8 KiB reads, encrypt, flush whole runs to the
