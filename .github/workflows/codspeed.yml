@@ -272,8 +272,8 @@ jobs:
           SHARD_TARGETS: ${{ steps.targets.outputs.args }}
         with:
           mode: simulation,memory
-          runner-version: "5.4.2"
-          # v5.4 defaults; keep allocation stacks and RSS explicit. RSS requires
+          runner-version: "5.8.0"
+          # Keep allocation stacks and RSS explicit. RSS requires
           # Linux >= 6.8 and is distinct from peak allocated heap memory.
           disable-memory-capture-stack: "false"
           disable-memory-track-physical: "false"
@@ -407,5 +407,5 @@ jobs:
           RUST_LOG: warn
         with:
           mode: simulation
-          runner-version: "5.4.2"
+          runner-version: "5.8.0"
           run: cargo codspeed run -p bench-integration
