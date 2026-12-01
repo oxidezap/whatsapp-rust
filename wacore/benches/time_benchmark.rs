@@ -107,10 +107,13 @@ fn serialize_message_info(bencher: Bencher) {
 fn format_log_clock(bencher: Bencher) {
     let at = from_millis(1_700_000_000_123).unwrap();
     bencher
+        .counter(ItemsCount::new(BATCH))
         .with_inputs(|| String::with_capacity(16))
         .bench_refs(|out| {
-            out.clear();
-            write!(out, "{}", black_box(at).display_hms()).unwrap();
-            black_box(out.as_bytes());
+            for _ in 0..BATCH {
+                out.clear();
+                write!(out, "{}", black_box(at).display_hms()).unwrap();
+                black_box(out.as_bytes());
+            }
         });
 }
