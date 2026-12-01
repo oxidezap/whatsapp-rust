@@ -375,3 +375,39 @@ mod tests {
         assert!(option_hashes.is_empty());
     }
 }
+
+pub async fn guarded_labels(
+    client: &Client,
+    first: &whatsapp_rust::wacore_binary::Jid,
+    second: &whatsapp_rust::wacore_binary::Jid,
+) -> Result<Option<whatsapp_rust::LabelWriteOutcome>, whatsapp_rust::AppStateError> {
+    let labels = client.labels();
+    let guard = labels.guard()?;
+    let view = guard.view().await?;
+    if !view.is_synced() || view.label("5").is_none() {
+        return Ok(None);
+    }
+    let result = guard
+        .apply_chat_labels(&[
+            whatsapp_rust::ChatLabelChange::Add {
+                label_id: "5",
+                chat_jid: first,
+            },
+            whatsapp_rust::ChatLabelChange::Remove {
+                label_id: "5",
+                chat_jid: second,
+            },
+        ])
+        .await?;
+    Ok(Some(result))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn guarded_labels_future_is_send(
+    client: &Client,
+    first: &whatsapp_rust::wacore_binary::Jid,
+    second: &whatsapp_rust::wacore_binary::Jid,
+) {
+    fn assert_send<T: Send>(_: T) {}
+    assert_send(guarded_labels(client, first, second));
+}
