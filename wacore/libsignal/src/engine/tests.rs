@@ -239,7 +239,7 @@ fn closed_receiver_keeps_skipped_keys_and_distinguishes_unreceived_counters() {
     });
     let pending = chain.plan(&RustCrypto, 3, PEER_FUTURE_LIMIT).unwrap();
     assert_eq!(pending.message.index(), 3);
-    pending.commit(&mut chain);
+    pending.update.apply(&mut chain);
     for index in [0, 3, 4] {
         assert!(matches!(
             chain.plan(&RustCrypto, index, PEER_FUTURE_LIMIT),
@@ -274,7 +274,7 @@ fn delayed_key_consumption_preserves_duplicate_selection_and_sibling_state() {
                     .expanded(&RustCrypto)
                     .unwrap()
         );
-        plan.commit(&mut chain);
+        plan.update.apply(&mut chain);
         assert_eq!(
             chain
                 .skipped
@@ -621,7 +621,16 @@ fn warm_ratchets_keep_exactly_five_receiver_slots() {
         };
         reserve(sender);
         let message = engine.encrypt(sender, &[turn]).unwrap();
+        let chains = &receiver.current.as_ref().unwrap().receivers;
+        let full = chains.len() == MAX_RECEIVER_CHAINS;
+        let storage = chains.as_ptr();
         assert_eq!(engine.decrypt(receiver, &message).unwrap(), [turn]);
+        if full {
+            assert_eq!(
+                receiver.current.as_ref().unwrap().receivers.as_ptr(),
+                storage
+            );
+        }
     }
 
     for record in [alice, bob] {

@@ -12,6 +12,24 @@ pub trait RandomSource {
 pub trait CryptoProvider {
     fn public_key(&self, private: &[u8; 32]) -> Result<[u8; 32]>;
     fn agreement(&self, private: &[u8; 32], public: &[u8; 32]) -> Result<[u8; 32]>;
+    /// Perform the agreements in input order. The output must be discarded on error.
+    fn agreement_batch<const N: usize>(
+        &self,
+        pairs: &[(&[u8; 32], &[u8; 32]); N],
+        output: &mut [[u8; 32]; N],
+    ) -> Result<()>
+    where
+        Self: Sized,
+    {
+        for ((private, public), shared) in pairs.iter().zip(output) {
+            *shared = self.agreement(private, public)?;
+            if bool::from(shared.ct_eq(&[0; 32])) {
+                return Err(Error::Crypto);
+            }
+        }
+        Ok(())
+    }
+
     /// Return `public_key(private)` and `agreement(private, public)`.
     /// Providers can override this to share work between the two.
     fn public_key_and_agreement(

@@ -1643,6 +1643,49 @@ fn ordinary_archived_identity_is_selected_before_trust_and_saved_without_rotatio
     })
 }
 #[test]
+fn ordinary_receive_reuses_checked_out_receiver_storage() {
+    run(async {
+        let mut f = established_signal_fixture(914).await;
+        let mut sessions = checkout_store();
+        let mut record = f.b_sessions.0.remove(&f.aa).unwrap();
+        let receivers = &mut record.session_state_mut().unwrap().inner.receivers;
+        receivers.reserve_exact(1);
+        let storage = receivers.as_ptr();
+        *sessions.record.lock().unwrap() = Some(record);
+
+        for plaintext in [b"new ratchet".as_slice(), b"known chain"] {
+            sessions
+                .completion
+                .store(false, portable_atomic::Ordering::Release);
+            let CiphertextMessage::SignalMessage(message) =
+                message_encrypt(plaintext, &f.ba, &mut f.a_sessions, &mut f.a)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected ordinary message");
+            };
+            let result =
+                message_decrypt_signal(&message, &f.aa, &mut sessions, &mut f.b, &mut f.rng)
+                    .await
+                    .unwrap();
+            assert_eq!(result.plaintext, plaintext);
+            let record = sessions.record.lock().unwrap();
+            assert_eq!(
+                record
+                    .as_ref()
+                    .unwrap()
+                    .session_state()
+                    .unwrap()
+                    .inner
+                    .receivers
+                    .as_ptr(),
+                storage
+            );
+        }
+    })
+}
+
+#[test]
 fn ordinary_identity_save_error_keeps_full_record_and_packet_replayable() {
     run(async {
         let mut f = established_signal_fixture(912).await;
