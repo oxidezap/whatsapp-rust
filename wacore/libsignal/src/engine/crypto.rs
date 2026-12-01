@@ -12,7 +12,9 @@ pub trait RandomSource {
 pub trait CryptoProvider {
     fn public_key(&self, private: &[u8; 32]) -> Result<[u8; 32]>;
     fn agreement(&self, private: &[u8; 32], public: &[u8; 32]) -> Result<[u8; 32]>;
-    /// Perform the agreements in input order. The output must be discarded on error.
+    /// On success, each output slot contains the corresponding nonzero shared secret.
+    /// Return [`Error::Crypto`] if any agreement produces an all-zero secret.
+    /// Discard the output on error.
     fn agreement_batch<const N: usize>(
         &self,
         pairs: &[(&[u8; 32], &[u8; 32]); N],

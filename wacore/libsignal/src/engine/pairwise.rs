@@ -7,7 +7,7 @@ use crate::engine::{
     state::*,
     wire::{self, PreKeySignalMessage, PreKeySignalMessageView, SignalMessage, SignalMessageView},
 };
-use subtle::ConstantTimeEq;
+use subtle::{Choice, ConstantTimeEq};
 use zeroize::{Zeroize, Zeroizing};
 #[derive(Clone)]
 pub struct InitiatorParameters {
@@ -125,12 +125,18 @@ fn initial_secrets<C: CryptoProvider>(
         crypto.agreement_batch(&pairs, shared)?;
         3
     };
+    let transcript = &input[..=shared_count];
+    let has_zero = transcript[1..]
+        .iter()
+        .fold(Choice::from(0), |found, secret| {
+            found | secret.ct_eq(&[0; 32])
+        });
+    if bool::from(has_zero) {
+        return Err(Error::Crypto);
+    }
+
     let mut expanded = [0; 64];
-    crypto.hkdf_sha256_zero_salt(
-        input[..=shared_count].as_flattened(),
-        b"WhisperText",
-        &mut expanded,
-    )?;
+    crypto.hkdf_sha256_zero_salt(transcript.as_flattened(), b"WhisperText", &mut expanded)?;
     let mut root = [0; 32];
     let mut chain = [0; 32];
     root.copy_from_slice(&expanded[..32]);
@@ -554,4 +560,81 @@ fn matches_selection(session: &SessionState, selection: Option<(u32, [u8; 32])>)
     selection.is_none_or(|(version, base)| {
         session.version == version && session.alice_base_key == Some(base)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct BatchProvider(Option<usize>);
+
+    impl CryptoProvider for BatchProvider {
+        fn agreement_batch<const N: usize>(
+            &self,
+            _: &[(&[u8; 32], &[u8; 32]); N],
+            output: &mut [[u8; 32]; N],
+        ) -> Result<()> {
+            output.fill([1; 32]);
+            if let Some(slot) = self.0 {
+                output[slot].fill(0);
+            }
+            Ok(())
+        }
+
+        fn hkdf_sha256(&self, _: &[u8], _: &[u8], _: &[u8], output: &mut [u8]) -> Result<()> {
+            output.fill(7);
+            Ok(())
+        }
+
+        fn public_key(&self, _: &[u8; 32]) -> Result<[u8; 32]> {
+            unreachable!("the X3DH transcript does not generate public keys")
+        }
+
+        fn agreement(&self, _: &[u8; 32], _: &[u8; 32]) -> Result<[u8; 32]> {
+            unreachable!("the X3DH transcript uses the batch override")
+        }
+
+        fn sign(&self, _: &[u8; 32], _: &[u8], _: &mut dyn RandomSource) -> Result<[u8; 64]> {
+            unreachable!("the X3DH transcript does not sign")
+        }
+
+        fn verify(&self, _: &[u8; 32], _: &[u8], _: &[u8; 64]) -> Result<()> {
+            unreachable!("the X3DH transcript does not verify signatures")
+        }
+
+        fn sha256(&self, _: &[u8]) -> [u8; 32] {
+            unreachable!("the X3DH transcript uses HKDF")
+        }
+
+        fn hmac_sha256(&self, _: &[u8], _: &[&[u8]]) -> Result<[u8; 32]> {
+            unreachable!("the X3DH transcript uses HKDF")
+        }
+
+        fn encrypt_cbc(&self, _: &[u8; 32], _: &[u8; 16], _: &[u8]) -> Result<Vec<u8>> {
+            unreachable!("the X3DH transcript does not encrypt messages")
+        }
+
+        fn decrypt_cbc(&self, _: &[u8; 32], _: &[u8; 16], _: &[u8]) -> Result<Vec<u8>> {
+            unreachable!("the X3DH transcript does not decrypt messages")
+        }
+    }
+
+    #[test]
+    fn x3dh_rejects_zero_output_from_batch_override() {
+        let private = [3; 32];
+        let public = [9; 32];
+        let pair = (&private, &public);
+        for one_time in [None, Some(pair)] {
+            assert_eq!(
+                initial_secrets(&BatchProvider(None), [pair; 3], one_time),
+                Ok(([7; 32], [7; 32]))
+            );
+            for slot in 0..(3 + usize::from(one_time.is_some())) {
+                assert_eq!(
+                    initial_secrets(&BatchProvider(Some(slot)), [pair; 3], one_time),
+                    Err(Error::Crypto)
+                );
+            }
+        }
+    }
 }
