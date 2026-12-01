@@ -433,6 +433,13 @@ impl SessionRecord {
         operation.complete(result.is_ok());
         result
     }
+    pub(crate) fn commit_current_receive(&mut self, update: engine::pairwise::ReceiveUpdate) {
+        let state = self
+            .current
+            .as_mut()
+            .expect("current session selected for receive");
+        self.pending_reservation |= update.commit(&mut state.inner, &mut self.inner.reservation);
+    }
     pub fn alice_base_key(&self) -> Result<Vec<u8>> {
         let state = self.current.as_ref().ok_or_else(|| {
             SignalProtocolError::InvalidSessionStructure("current state absent".into())

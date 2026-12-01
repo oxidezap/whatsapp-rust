@@ -389,6 +389,14 @@ impl<C: crate::engine::CryptoProvider> crate::engine::CryptoProvider for Provide
     fn agreement(&self, private: &[u8; 32], public: &[u8; 32]) -> crate::engine::Result<[u8; 32]> {
         self.crypto.agreement(private, public)
     }
+    fn agreement_batch<const N: usize>(
+        &self,
+        pairs: &[(&[u8; 32], &[u8; 32]); N],
+        output: &mut [[u8; 32]; N],
+    ) -> crate::engine::Result<()> {
+        self.crypto.agreement_batch(pairs, output)
+    }
+
     fn public_key_and_agreement(
         &self,
         private: &[u8; 32],

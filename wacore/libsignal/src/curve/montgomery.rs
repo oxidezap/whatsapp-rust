@@ -46,6 +46,29 @@ impl MontgomeryPoint {
     pub(crate) fn mul_clamped(self, bytes: [u8; 32]) -> Self {
         self.mul_clamped_projective(bytes).as_affine()
     }
+    pub(crate) fn mul_clamped_batch<const N: usize>(
+        pairs: &[(&[u8; 32], &[u8; 32]); N],
+        output: &mut [[u8; 32]; N],
+    ) -> bool {
+        let mut numerators = Zeroizing::new([FieldElement::ZERO; N]);
+        let mut denominators = Zeroizing::new([FieldElement::ZERO; N]);
+        for (i, (&private, &public)) in pairs.iter().copied().enumerate() {
+            let product = Self(public).mul_clamped_projective(private);
+            // An affine result is zero iff its numerator or denominator is
+            // zero. Reject it before doing any of the remaining ladders.
+            if bool::from(product.U.is_zero() | product.W.is_zero()) {
+                return false;
+            }
+            numerators[i] = product.U;
+            denominators[i] = product.W;
+        }
+        FieldElement::invert_batch(&mut denominators);
+        for (i, shared) in output.iter_mut().enumerate() {
+            *shared = (&numerators[i] * &denominators[i]).to_bytes();
+        }
+        true
+    }
+
     fn mul_clamped_projective(self, mut bytes: [u8; 32]) -> ProjectivePoint {
         bytes[0] &= 248;
         bytes[31] = (bytes[31] & 127) | 64;

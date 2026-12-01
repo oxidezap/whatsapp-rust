@@ -491,12 +491,7 @@ impl Client {
             let media_key = options.media_key;
             let sidecar = options.streaming_sidecar;
             let enc = wacore::runtime::blocking(&*self.runtime, move || {
-                wacore::upload::encrypt_media_with_key_and_sidecar(
-                    &data,
-                    media_type,
-                    media_key.as_ref(),
-                    sidecar,
-                )
+                wacore::upload::encrypt_media_owned(data, media_type, media_key.as_ref(), sidecar)
             })
             .await?;
 

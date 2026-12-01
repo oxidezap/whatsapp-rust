@@ -59,3 +59,7 @@ harness = false
 [[bench]]
 name = "curve_benchmark"
 harness = false
+
+[[bench]]
+name = "x3dh_benchmark"
+harness = false
