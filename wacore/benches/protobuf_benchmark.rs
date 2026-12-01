@@ -1,11 +1,29 @@
 #![allow(clippy::disallowed_methods)]
 
 use divan::black_box;
+use divan::counter::ItemsCount;
 use waproto::protobuf::{Message as _, MessageView as _, ViewEncode as _};
 use waproto::whatsapp as wa;
 
 fn main() {
     divan::main();
+}
+
+/// Codec calls per measured iteration.
+///
+/// CodSpeed's simulation runs one iteration, and a single call here costs only
+/// a few microseconds, so a lone cold pass is mostly simulated cache misses,
+/// whose classification follows the host CPU of the runner. Repeating the call
+/// over the same input makes the warm instruction cost dominate. Each output is
+/// dropped before the next call, so the Memory peak stays that of one call.
+const BATCH: usize = 256;
+
+fn bench_batched<O>(bencher: divan::Bencher, op: impl Fn() -> O + Sync) {
+    bencher.counter(ItemsCount::new(BATCH)).bench(|| {
+        for _ in 0..BATCH {
+            black_box(op());
+        }
+    });
 }
 
 fn message_wire(shape: &str) -> Vec<u8> {
@@ -133,7 +151,7 @@ macro_rules! codec_case {
             #[divan::bench]
             fn owned_sdk(bencher: divan::Bencher) {
                 let wire = wire();
-                bencher.bench(|| {
+                bench_batched(bencher, || {
                     black_box(
                         <$model as waproto::protobuf::Message>::decode_from_slice(black_box(&wire))
                             .expect("valid owned fixture"),
@@ -144,7 +162,7 @@ macro_rules! codec_case {
             #[divan::bench]
             fn view_sdk(bencher: divan::Bencher) {
                 let wire = wire();
-                bencher.bench(|| {
+                bench_batched(bencher, || {
                     black_box(
                         <$view as waproto::protobuf::MessageView>::decode_view(black_box(&wire))
                             .expect("valid view fixture"),
@@ -163,7 +181,7 @@ macro_rules! codec_case {
             let wire = wire();
             let value = <$view as waproto::protobuf::MessageView>::decode_view(&wire)
                 .expect("valid view fixture");
-            bencher.bench(|| {
+            bench_batched(bencher, || {
                 black_box(waproto::protobuf::ViewEncode::encode_to_vec(black_box(&value)))
             });
         }
@@ -175,7 +193,7 @@ macro_rules! codec_case {
             let wire = wire();
             let value = <$model as waproto::protobuf::Message>::decode_from_slice(&wire)
                 .expect("valid owned fixture");
-            bencher.bench(|| {
+            bench_batched(bencher, || {
                 black_box(waproto::protobuf::Message::encode_to_vec(black_box(&value)))
             });
         }
@@ -226,7 +244,7 @@ mod fragmented {
         let mut wire = vec![0x0a, 0x8e, 0];
         wire.extend_from_slice(b"synthetic text");
         wa::Message::decode_from_slice(&wire).expect("valid fragmented fixture");
-        bencher.bench(|| {
+        bench_batched(bencher, || {
             let mut input = wire[..2].chain(&wire[2..]);
             black_box(wa::Message::decode(black_box(&mut input)).expect("valid fragmented fixture"))
         });
@@ -236,7 +254,7 @@ mod fragmented {
 #[divan::bench(args = ["text", "text_context", "media", "oneof"])]
 fn message_owned_sdk(bencher: divan::Bencher, shape: &str) {
     let wire = message_wire(shape);
-    bencher.bench(|| {
+    bench_batched(bencher, || {
         black_box(wa::Message::decode_from_slice(black_box(&wire)).expect("valid message fixture"))
     });
 }
@@ -244,7 +262,7 @@ fn message_owned_sdk(bencher: divan::Bencher, shape: &str) {
 #[divan::bench(args = ["text", "text_context", "media"])]
 fn message_view_sdk(bencher: divan::Bencher, shape: &str) {
     let wire = message_wire(shape);
-    bencher.bench(|| {
+    bench_batched(bencher, || {
         black_box(wa::MessageView::decode_view(black_box(&wire)).expect("valid message fixture"))
     });
 }
@@ -253,13 +271,13 @@ fn message_view_sdk(bencher: divan::Bencher, shape: &str) {
 fn message_encode_sdk(bencher: divan::Bencher, shape: &str) {
     let wire = message_wire(shape);
     let message = wa::Message::decode_from_slice(&wire).expect("valid message fixture");
-    bencher.bench(|| black_box(black_box(&message).encode_to_vec()));
+    bench_batched(bencher, || black_box(&message).encode_to_vec());
 }
 
 #[divan::bench]
 fn sync_owned_sdk(bencher: divan::Bencher) {
     let wire = sync_wire();
-    bencher.bench(|| {
+    bench_batched(bencher, || {
         black_box(
             wa::SyncActionData::decode_from_slice(black_box(&wire)).expect("valid sync fixture"),
         )
@@ -271,7 +289,7 @@ fn sync_view_sdk(bencher: divan::Bencher) {
     let wire = sync_wire();
     let view = wa::SyncActionDataView::decode_view(&wire).expect("valid sync fixture");
     assert_eq!(view.encode_to_vec(), wire);
-    bencher.bench(|| {
+    bench_batched(bencher, || {
         black_box(
             wa::SyncActionDataView::decode_view(black_box(&wire)).expect("valid sync fixture"),
         )
