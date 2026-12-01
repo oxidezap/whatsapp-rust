@@ -645,53 +645,27 @@ impl MobilePrimaryApi<'_> {
         scope
             .ensure_current()
             .map_err(|_| PrimaryManagementError::StaleConnection)?;
-        if matches!(request.invitation, CompanionInvitation::Code { .. })
-            && self.state()?.1.pending.is_some()
-        {
-            return Err(PrimaryManagementError::Invalid(
-                "resolve the pending approval before starting another code exchange",
-            ));
-        }
-        let code_invitation = match request.invitation {
-            CompanionInvitation::Qr(_) => None,
-            CompanionInvitation::Code { request_id, code } => Some(
-                self.prepare_code_invitation(request_id, code, request.server, &scope, rng)
-                    .await?,
-            ),
-        };
-        let invitation = match request.invitation {
-            CompanionInvitation::Qr(qr) => qr,
-            CompanionInvitation::Code { .. } => {
-                code_invitation
-                    .as_ref()
-                    .ok_or(PrimaryManagementError::Invalid(
-                        "missing authenticated code invitation",
-                    ))?
+        match request.invitation {
+            CompanionInvitation::Qr(invitation) => {
+                self.link_invitation_locked(invitation, &request, &scope, rng)
+                    .await
             }
-        };
-        let outcome = async {
-            if self.state()?.1.pending.is_some() {
-                self.validate_pending_invitation(invitation)?;
-            } else {
-                self.prepare_qr_locked(
-                    invitation,
-                    request.timestamp_seconds,
-                    request.additional_indexes,
-                    rng,
-                    Some(&scope),
-                )
-                .await?;
+            CompanionInvitation::Code { request_id, code } => {
+                if self.state()?.1.pending.is_some() {
+                    return Err(PrimaryManagementError::Invalid(
+                        "resolve the pending approval before starting another code exchange",
+                    ));
+                }
+                let invitation = self
+                    .prepare_code_invitation(request_id, code, request.server, &scope, rng)
+                    .await?;
+                self.link_invitation_locked(&invitation, &request, &scope, rng)
+                    .await
+                    .map_err(|source| PrimaryManagementError::ApprovalInterrupted {
+                        source: Box::new(source),
+                        resume: Box::new(CompanionApprovalResume { invitation }),
+                    })
             }
-            self.link_prepared_locked(invitation, &request, &scope, rng)
-                .await
-        }
-        .await;
-        match (outcome, code_invitation) {
-            (Err(source), Some(invitation)) => Err(PrimaryManagementError::ApprovalInterrupted {
-                source: Box::new(source),
-                resume: Box::new(CompanionApprovalResume { invitation }),
-            }),
-            (outcome, _) => outcome,
         }
     }
 
@@ -2888,6 +2862,14 @@ mod tests {
         received: u32,
     }
     impl Wire {
+        async fn initialize_primary(&self) {
+            self.client
+                .mobile_primary()
+                .unwrap()
+                .initialize(7, AdvDefaultEncoding::Omit)
+                .await
+                .unwrap();
+        }
         async fn new(backend: std::sync::Arc<dyn crate::store::Backend>) -> Self {
             let (client, transport) =
                 crate::test_utils::create_primary_iq_test_client_with_backend(backend).await;
@@ -3086,12 +3068,7 @@ mod tests {
         use wacore_binary::builder::NodeBuilder;
         for conflicting in [false, true] {
             let mut wire = Wire::new(crate::test_utils::primary_test_backend()).await;
-            wire.client
-                .mobile_primary()
-                .unwrap()
-                .initialize(7, AdvDefaultEncoding::Omit)
-                .await
-                .unwrap();
+            wire.initialize_primary().await;
             let (invitation, peer) = continuation_invitation();
             let client = wire.client.clone();
             let prepare = tokio::spawn(async move {
@@ -3195,12 +3172,7 @@ mod tests {
             backend.gate = Some(gate);
             backend.gate_once = true;
             let mut wire = Wire::new(Arc::new(backend)).await;
-            wire.client
-                .mobile_primary()
-                .unwrap()
-                .initialize(7, AdvDefaultEncoding::Omit)
-                .await
-                .unwrap();
+            wire.initialize_primary().await;
             let (invitation, _) = continuation_invitation();
             let client = wire.client.clone();
             let prepare = tokio::spawn(async move {
@@ -3273,12 +3245,7 @@ mod tests {
         use wacore::protocol::ProtocolNode;
         use wacore_binary::builder::NodeBuilder;
         let mut wire = Wire::new(crate::test_utils::primary_test_backend()).await;
-        wire.client
-            .mobile_primary()
-            .unwrap()
-            .initialize(7, AdvDefaultEncoding::Omit)
-            .await
-            .unwrap();
+        wire.initialize_primary().await;
         let mut rng = rand::rngs::StdRng::seed_from_u64(2174);
         let peer = DeviceState {
             identity_key: KeyPair::generate(&mut rng),
@@ -3496,12 +3463,7 @@ mod tests {
         use rand::SeedableRng;
         use wacore_binary::builder::NodeBuilder;
         let mut wire = Wire::new(crate::test_utils::primary_test_backend()).await;
-        wire.client
-            .mobile_primary()
-            .unwrap()
-            .initialize(7, AdvDefaultEncoding::Omit)
-            .await
-            .unwrap();
+        wire.initialize_primary().await;
         let (invitation, peer) = continuation_invitation();
         let mut approval = spawn_continuation_link(wire.client.clone(), invitation);
         let devices = wire.request(0).await;
@@ -3559,12 +3521,7 @@ mod tests {
     async fn approval_continuation_corrects_timestamp_once_without_allocating_another_index() {
         use wacore_binary::builder::NodeBuilder;
         let mut wire = Wire::new(crate::test_utils::primary_test_backend()).await;
-        wire.client
-            .mobile_primary()
-            .unwrap()
-            .initialize(7, AdvDefaultEncoding::Omit)
-            .await
-            .unwrap();
+        wire.initialize_primary().await;
         let (invitation, peer) = continuation_invitation();
         let approval = spawn_continuation_link(wire.client.clone(), invitation);
         let devices = wire.request(0).await;
@@ -3714,12 +3671,7 @@ mod tests {
             std::time::Duration::from_secs(30),
         )
         .await;
-        wire.client
-            .mobile_primary()
-            .unwrap()
-            .initialize(7, AdvDefaultEncoding::Omit)
-            .await
-            .unwrap();
+        wire.initialize_primary().await;
         let (invitation, _) = continuation_invitation();
         let approval = spawn_continuation_link(wire.client.clone(), invitation.clone());
         let devices = wire.request(0).await;
@@ -3787,12 +3739,7 @@ mod tests {
     async fn approval_continuation_without_a_handler_is_durable_and_can_be_cancelled() {
         let backend = crate::test_utils::primary_test_backend();
         let mut wire = Wire::new(backend.clone()).await;
-        wire.client
-            .mobile_primary()
-            .unwrap()
-            .initialize(7, AdvDefaultEncoding::Omit)
-            .await
-            .unwrap();
+        wire.initialize_primary().await;
         let (invitation, _) = continuation_invitation();
         let approval = spawn_continuation_link(wire.client.clone(), invitation);
         let devices = wire.request(0).await;
@@ -3841,12 +3788,7 @@ mod tests {
         });
         let mut wire =
             Wire::with_approval(backend, handler, std::time::Duration::from_secs(1)).await;
-        wire.client
-            .mobile_primary()
-            .unwrap()
-            .initialize(7, AdvDefaultEncoding::Omit)
-            .await
-            .unwrap();
+        wire.initialize_primary().await;
         let (invitation, _) = continuation_invitation();
         let approval = spawn_continuation_link(wire.client.clone(), invitation);
         let devices = wire.request(0).await;
@@ -3892,12 +3834,7 @@ mod tests {
             std::time::Duration::from_secs(30),
         )
         .await;
-        wire.client
-            .mobile_primary()
-            .unwrap()
-            .initialize(7, AdvDefaultEncoding::Omit)
-            .await
-            .unwrap();
+        wire.initialize_primary().await;
         let events = std::sync::Arc::new(crate::test_utils::TestEventCollector::default());
         wire.client.subscribe_handler(events.clone()).detach();
         let mut rng = rand::rngs::StdRng::seed_from_u64(2171001);
@@ -4149,12 +4086,7 @@ mod tests {
             std::time::Duration::from_secs(30),
         )
         .await;
-        wire.client
-            .mobile_primary()
-            .unwrap()
-            .initialize(7, AdvDefaultEncoding::Omit)
-            .await
-            .unwrap();
+        wire.initialize_primary().await;
         let (invitation, _) = continuation_invitation();
         let approval = spawn_continuation_link(wire.client.clone(), invitation);
         let devices = wire.request(0).await;
@@ -4248,12 +4180,7 @@ mod tests {
                 std::time::Duration::from_secs(30),
             )
             .await;
-            wire.client
-                .mobile_primary()
-                .unwrap()
-                .initialize(7, AdvDefaultEncoding::Omit)
-                .await
-                .unwrap();
+            wire.initialize_primary().await;
             let (invitation, _) = continuation_invitation();
             let approval = spawn_continuation_link(wire.client.clone(), invitation);
             let devices = wire.request(0).await;
@@ -4290,12 +4217,7 @@ mod tests {
         use wacore_binary::builder::NodeBuilder;
         let backend = crate::test_utils::primary_test_backend();
         let mut wire = Wire::new(backend.clone()).await;
-        wire.client
-            .mobile_primary()
-            .unwrap()
-            .initialize(7, AdvDefaultEncoding::Omit)
-            .await
-            .unwrap();
+        wire.initialize_primary().await;
         let (invitation, _) = continuation_invitation();
         let approval = spawn_continuation_link(wire.client.clone(), invitation.clone());
         let devices = wire.request(0).await;
@@ -4370,12 +4292,7 @@ mod tests {
     async fn approval_continuation_method_change_is_not_an_ack_or_an_implicit_new_link() {
         use wacore_binary::builder::NodeBuilder;
         let mut wire = Wire::new(crate::test_utils::primary_test_backend()).await;
-        wire.client
-            .mobile_primary()
-            .unwrap()
-            .initialize(7, AdvDefaultEncoding::Omit)
-            .await
-            .unwrap();
+        wire.initialize_primary().await;
         let (invitation, _) = continuation_invitation();
         let approval = spawn_continuation_link(wire.client.clone(), invitation);
         let devices = wire.request(0).await;
@@ -4427,12 +4344,7 @@ mod tests {
         use wacore_binary::builder::NodeBuilder;
 
         let mut wire = Wire::new(crate::test_utils::primary_test_backend()).await;
-        wire.client
-            .mobile_primary()
-            .unwrap()
-            .initialize(7, AdvDefaultEncoding::Omit)
-            .await
-            .unwrap();
+        wire.initialize_primary().await;
         let mut rng = rand::rngs::StdRng::seed_from_u64(2171);
         let peer = KeyPair::generate(&mut rng);
         let noise = KeyPair::generate(&mut rng);
@@ -4524,12 +4436,7 @@ mod tests {
         use wacore_binary::builder::NodeBuilder;
         let backend = crate::test_utils::primary_test_backend();
         let mut wire = Wire::new(backend.clone()).await;
-        wire.client
-            .mobile_primary()
-            .unwrap()
-            .initialize(7, AdvDefaultEncoding::Omit)
-            .await
-            .unwrap();
+        wire.initialize_primary().await;
         let mut rng = rand::rngs::StdRng::seed_from_u64(173);
         let companion = DeviceState {
             identity_key: KeyPair::generate(&mut rng),
@@ -5040,12 +4947,7 @@ mod tests {
         use wacore_binary::builder::NodeBuilder;
         for advertised_only in [false, true] {
             let mut wire = Wire::new(crate::test_utils::primary_test_backend()).await;
-            wire.client
-                .mobile_primary()
-                .unwrap()
-                .initialize(7, AdvDefaultEncoding::Omit)
-                .await
-                .unwrap();
+            wire.initialize_primary().await;
             let mut rng = rand::rngs::StdRng::seed_from_u64(190);
             let peer = DeviceState {
                 identity_key: KeyPair::generate(&mut rng),

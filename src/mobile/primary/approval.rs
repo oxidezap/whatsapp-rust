@@ -150,13 +150,25 @@ impl MobilePrimaryApi<'_> {
         Ok(pending)
     }
 
-    pub(super) async fn link_prepared_locked<R: Rng + CryptoRng>(
+    pub(super) async fn link_invitation_locked<R: Rng + CryptoRng>(
         &self,
         invitation: &CompanionQr,
         request: &CompanionLinkRequest<'_>,
         scope: &BoundConnection<'_>,
         rng: &mut R,
     ) -> Result<Jid, PrimaryManagementError> {
+        if self.state()?.1.pending.is_some() {
+            self.validate_pending_invitation(invitation)?;
+        } else {
+            self.prepare_qr_locked(
+                invitation,
+                request.timestamp_seconds,
+                request.additional_indexes,
+                rng,
+                Some(scope),
+            )
+            .await?;
+        }
         let profile = self
             .client
             .primary_mobile_session()
