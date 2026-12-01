@@ -124,6 +124,7 @@ pub struct RegisteredMobileSession {
     self_identity_profile: wacore::mobile::primary::PrimarySelfIdentityProfile,
 }
 
+#[bon::bon]
 impl RegisteredMobileSession {
     /// Select app-state behavior explicitly before primary sync or mutation operations.
     /// Login alone does not require this profile.
@@ -247,6 +248,7 @@ impl RegisteredMobileSession {
         self.app_state_key.as_ref()
     }
 
+    #[builder(start_fn = builder, finish_fn = build)]
     pub fn new(
         environment: MobileEnvironment,
         profile: MobileLoginProfile,

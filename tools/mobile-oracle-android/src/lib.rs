@@ -15,6 +15,7 @@ use std::{
     path::Path,
 };
 
+mod client_payload;
 mod scenarios;
 
 fn digest(bytes: &[u8]) -> String {
@@ -25,12 +26,14 @@ fn hash_file(path: &Path, limit: u64) -> Result<String> {
         path.is_file() && path.metadata()?.len() <= limit,
         "file budget"
     );
-    let mut file = File::open(path)?;
+    hash_reader(File::open(path)?, limit)
+}
+fn hash_reader(mut reader: impl Read, limit: u64) -> Result<String> {
     let mut h = Sha256::new();
     let mut bytes = [0u8; 16384];
     let mut total = 0;
     loop {
-        let n = file.read(&mut bytes)?;
+        let n = reader.read(&mut bytes)?;
         if n == 0 {
             break;
         }
@@ -177,7 +180,8 @@ fn run(env: &mut Env<'_>, args: JObjectArray<'_, JString<'_>>) -> Result<Value> 
     let path = args.get_element(env, 0)?.try_to_string(env)?;
     let path = private_path(&path)?;
     ensure!(path.metadata()?.len() <= 65536, "configuration size budget");
-    let config: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let config_bytes = std::fs::read(path)?;
+    let config: Value = serde_json::from_slice(&config_bytes)?;
     let scenario = required(&config, "scenario")?;
     let mut calls = Calls { env };
     let vm_key = calls.s("java.vm.name")?;
@@ -210,6 +214,7 @@ fn run(env: &mut Env<'_>, args: JObjectArray<'_, JString<'_>>) -> Result<Value> 
         "decompress" => scenarios::superpack(&mut calls, &config, true)?,
         "curve" => scenarios::curve(&mut calls, &config)?,
         "form" => scenarios::form(&mut calls, &apk)?,
+        "client-payload" => client_payload::run(&mut calls, &config, &apk)?,
         _ => bail!("unknown offline scenario"),
     };
     if scenario == "crypto" {
@@ -228,6 +233,8 @@ fn run(env: &mut Env<'_>, args: JObjectArray<'_, JString<'_>>) -> Result<Value> 
         report["dex_sha256"] = json!(hex::encode(h.finalize()));
     }
     report["driver"] = json!("rust_jni");
+    report["apk_sha256"] = json!(required(&config, "apk_sha256")?);
+    report["configuration_sha256"] = json!(digest(&config_bytes));
     report["schema_version"] = json!(1);
     report["stubs"] = json!([]);
     report["application_lifecycle"] = json!("not_run");

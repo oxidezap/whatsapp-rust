@@ -243,20 +243,27 @@ impl FrameDecoder {
         }
     }
 
-    pub fn decode_frame(&mut self) -> Option<BytesMut> {
+    /// Declared payload length once the complete prefix has arrived.
+    /// Callers with a narrower protocol budget can reject it before reassembly.
+    pub fn pending_frame_len(&self) -> Option<usize> {
         if self.buffer.len() < FRAME_LENGTH_SIZE {
             return None;
         }
+        Some(
+            ((self.buffer[0] as usize) << 16)
+                | ((self.buffer[1] as usize) << 8)
+                | (self.buffer[2] as usize),
+        )
+    }
 
+    pub fn decode_frame(&mut self) -> Option<BytesMut> {
         // The 3-byte length caps frame_len at 0xFFFFFF (= FRAME_MAX_SIZE - 1), so an
         // oversize read is structurally impossible; the size limit is enforced on
         // send (encode_frame_into) and WA Web's convertBufferedToFrames likewise
         // trusts the decoded length. A previous `frame_len > FRAME_MAX_SIZE` branch
         // here was dead, and its handling (advancing only the 3 length bytes, leaving
         // the payload to be misread as the next length) would have desynced the stream.
-        let frame_len = ((self.buffer[0] as usize) << 16)
-            | ((self.buffer[1] as usize) << 8)
-            | (self.buffer[2] as usize);
+        let frame_len = self.pending_frame_len()?;
 
         if self.buffer.len() < FRAME_LENGTH_SIZE + frame_len {
             // The length prefix is known before the payload is, so a large frame
@@ -316,6 +323,22 @@ impl Default for FrameDecoder {
 mod tests {
     use super::*;
     use crate::state::NoiseCipher;
+
+    #[test]
+    fn declared_length_tracks_fragmented_and_coalesced_frames_without_consuming() {
+        let mut decoder = FrameDecoder::new();
+        decoder.feed(&[0, 0]);
+        assert_eq!(decoder.pending_frame_len(), None);
+        decoder.feed(&[3, b'a', b'b']);
+        assert_eq!(decoder.pending_frame_len(), Some(3));
+        assert!(decoder.decode_frame().is_none());
+        assert_eq!(decoder.buffered_len(), 5);
+        decoder.feed(&[b'c', 0, 0, 0]);
+        assert_eq!(decoder.decode_frame().unwrap().as_ref(), b"abc");
+        assert_eq!(decoder.pending_frame_len(), Some(0));
+        assert!(decoder.decode_frame().unwrap().is_empty());
+        assert_eq!(decoder.pending_frame_len(), None);
+    }
 
     #[test]
     fn idle_burst_detaches_a_small_read_from_the_old_buffer() {

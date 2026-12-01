@@ -9,6 +9,19 @@ the maintained target checks.
 
 ## Host configuration
 
+QR login uses the existing companion flow, including its QR rotation, pairing
+proof verification and durable credentials. It keeps the account's primary phone
+registered. Use the normal `Bot::builder` and `on_qr_code` path, as in
+`examples/demo.rs`, with a separate companion storage namespace. Enabling
+`mobile-core` does not switch that client into the primary role. This companion
+flow uses WebSocket; it does not qualify Android companion login over native TCP.
+
+A registered mobile primary uses `RegisteredMobileSession`, its native protocol
+profile and an explicit transport. It can approve other companions through
+`client.mobile_primary().link_companion`, documented in
+[mobile_primary.md](mobile_primary.md). These role choices must not silently
+replace each other's credentials or attempt phone registration during QR login.
+
 Bind registration and login to one `MobileEnvironment`, with explicit
 registration and connection endpoints and trust roots. The SDK requires a
 transport factory; it must not select a Web transport or production endpoint
@@ -30,6 +43,12 @@ signature and rejects an invalid present device signature. Certificate expiry
 policy also stays strict by default. The explicit legacy `IfPresent` profile
 permits an absent expiry without changing the environment root, signature or
 static-key checks; a present expiry must remain valid.
+
+`RegisteredMobileSession::builder()` provides named required inputs and delegates
+to the same validated constructor as `new`. Retain the explicit profile and
+policy selections. `MobileLoginOptions::paa_link` preserves absence, `false` and
+`true`; it does not choose a login default. The APK payload oracle checks its
+encoding separately from execution of the official login factory.
 
 A fresh primary also needs host-generated `PrimaryAppStateKeyInput`
 or an existing validated app-state key in storage before connecting.

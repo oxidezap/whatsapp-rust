@@ -59,14 +59,26 @@ pub async fn do_mobile_handshake(
     .map_err(HandshakeError::Mobile)?;
     let hello = handshake.client_hello();
     let framed = wacore::framing::encode_frame(&hello, Some(session.prologue().as_bytes()))?;
-    transport.send(bytes::Bytes::from(framed)).await?;
-    let mut decoder = wacore::framing::FrameDecoder::new();
-    let response = recv_frame(&runtime, transport_events, &mut decoder).await?;
-    let outcome = handshake
-        .receive_server_hello(&response, read_time()?)
-        .map_err(HandshakeError::Mobile)?;
-    let finish = wacore::framing::encode_frame(&outcome.client_finish, None)?;
-    transport.send(bytes::Bytes::from(finish)).await?;
+    let exchange = async {
+        transport.send(bytes::Bytes::from(framed)).await?;
+        let mut decoder = wacore::framing::FrameDecoder::new();
+        let response = wacore::handshake::runner::recv_frame_with_limit(
+            &runtime,
+            transport_events,
+            &mut decoder,
+            MobileXxHandshake::MAX_SERVER_HELLO_SIZE,
+        )
+        .await?;
+        let outcome = handshake
+            .receive_server_hello(&response, read_time()?)
+            .map_err(HandshakeError::Mobile)?;
+        let finish = wacore::framing::encode_frame(&outcome.client_finish, None)?;
+        transport.send(bytes::Bytes::from(finish)).await?;
+        Ok::<_, HandshakeError>(outcome)
+    };
+    let outcome = wacore::runtime::timeout(&*runtime, NOISE_HANDSHAKE_RESPONSE_TIMEOUT, exchange)
+        .await
+        .map_err(|_| HandshakeError::Timeout)??;
     Ok(Arc::new(NoiseSocket::with_observers(
         runtime,
         transport,
@@ -855,6 +867,96 @@ mod mobile_transport_tests {
                 Err(HandshakeError::Mobile(MobileSessionError::MalformedClock))
             ));
             assert!(f.outbound.try_recv().is_err());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_sdk_rejects_oversized_response_from_fragmented_length_prefix() {
+        let mut f = fixture().await;
+        for byte in [2, 0, 1] {
+            f.incoming
+                .send(TransportEvent::DataReceived(Bytes::from(vec![byte])))
+                .await
+                .unwrap();
+        }
+        let result = do_mobile_handshake(
+            f.runtime.clone(),
+            &f.pm,
+            f.transport.clone(),
+            &mut f.events,
+            Default::default(),
+            &f.config,
+            0,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(HandshakeError::Framing(
+                wacore::noise::NoiseError::FrameTooLarge {
+                    max: 131072,
+                    got: 131073
+                }
+            ))
+        ));
+        assert_eq!(f.outbound.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mobile_sdk_deadline_bounds_both_transport_writes() {
+        struct StalledWrite {
+            outbound: async_channel::Sender<Bytes>,
+            stall_on: usize,
+            writes: std::sync::atomic::AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl Transport for StalledWrite {
+            async fn send(
+                &self,
+                bytes: Bytes,
+            ) -> std::result::Result<(), crate::transport::TransportError> {
+                let index = self.writes.fetch_add(1, Ordering::Relaxed);
+                self.outbound.send(bytes).await?;
+                if index == self.stall_on {
+                    futures::future::pending().await
+                } else {
+                    Ok(())
+                }
+            }
+            async fn disconnect(&self) {}
+        }
+        for stall_on in [0, 1] {
+            let mut f = fixture().await;
+            let (outbound, sent) = async_channel::bounded(8);
+            let transport = Arc::new(StalledWrite {
+                outbound,
+                stall_on,
+                writes: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let handshake = do_mobile_handshake(
+                f.runtime.clone(),
+                &f.pm,
+                transport.clone(),
+                &mut f.events,
+                Default::default(),
+                &f.config,
+                0,
+            );
+            let peer = async {
+                if stall_on == 1 {
+                    peer_hello(&sent, &f.incoming, false).await;
+                }
+            };
+            let bounded = wacore::runtime::timeout(
+                &*f.runtime,
+                NOISE_HANDSHAKE_RESPONSE_TIMEOUT + std::time::Duration::from_secs(1),
+                handshake,
+            );
+            let (result, _) = futures::join!(bounded, peer);
+            assert!(
+                matches!(result, Ok(Err(HandshakeError::Timeout))),
+                "write {stall_on} escaped the handshake deadline"
+            );
+            assert_eq!(transport.writes.load(Ordering::Relaxed), stall_on + 1);
         }
     }
 

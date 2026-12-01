@@ -22,6 +22,7 @@ tempfile = "3"
 
 [dev-dependencies]
 hmac = { workspace = true }
+waproto = { path = "../../waproto" }
 
 [lints]
 workspace = true

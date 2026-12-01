@@ -411,6 +411,19 @@ impl PreparedBootstrapHistory {
     }
 }
 
+/// A QR approval request for an initialized primary hosting journal.
+/// The invitation contains a one-time secret and must not be logged.
+#[derive(bon::Builder)]
+pub struct CompanionLinkRequest<'a> {
+    invitation: &'a CompanionQr,
+    server: &'a Jid,
+    timestamp_seconds: u64,
+    #[builder(default = &[])]
+    additional_indexes: &'a [u32],
+    client_props: Option<wa::ClientPairingProps>,
+    pem: Option<PairDevicePem>,
+}
+
 pub struct MobilePrimaryApi<'a> {
     client: &'a Client,
 }
@@ -478,6 +491,31 @@ impl Client {
     }
 }
 impl MobilePrimaryApi<'_> {
+    /// Prepare and upload one QR approval under the primary operation lock.
+    /// The returned device is acknowledged, not proof-confirmed. Use `confirm`
+    /// with the companion's proof before dispatching bootstrap or history.
+    /// Interrupted uploads remain in the journal and must be reconciled before retry.
+    pub async fn link_companion<R: Rng + CryptoRng>(
+        &self,
+        request: CompanionLinkRequest<'_>,
+        rng: &mut R,
+    ) -> Result<Jid, PrimaryManagementError> {
+        let _operation_guard = self
+            .client
+            .persistence_manager
+            .mobile_primary_operation_guard()
+            .await;
+        self.prepare_qr_locked(
+            request.invitation,
+            request.timestamp_seconds,
+            request.additional_indexes,
+            rng,
+        )
+        .await?;
+        self.upload_prepared_locked(request.server, request.client_props, request.pem)
+            .await
+    }
+
     fn state(
         &self,
     ) -> Result<(MobileSessionBinding, PrimaryJournal, Vec<Jid>), PrimaryManagementError> {
@@ -531,6 +569,12 @@ impl MobilePrimaryApi<'_> {
         raw_id: u32,
         encoding: AdvDefaultEncoding,
     ) -> Result<(), PrimaryManagementError> {
+        let _operation_guard = self
+            .client
+            .persistence_manager
+            .mobile_primary_operation_guard()
+            .await;
+        self.client.persistence_manager.flush().await?;
         let snapshot = self.client.persistence_manager.get_device_snapshot();
         let binding = snapshot
             .mobile_session
@@ -576,6 +620,24 @@ impl MobilePrimaryApi<'_> {
             .persistence_manager
             .mobile_primary_operation_guard()
             .await;
+        self.prepare_qr_locked(qr, timestamp_seconds, live_indexes, rng)
+            .await
+    }
+
+    async fn prepare_qr_locked<R: Rng + CryptoRng>(
+        &self,
+        qr: &CompanionQr,
+        timestamp_seconds: u64,
+        live_indexes: &[u32],
+        rng: &mut R,
+    ) -> Result<u32, PrimaryManagementError> {
+        self.client.persistence_manager.flush().await?;
+        let (_, journal, _) = self.state()?;
+        if journal.pending.is_some() || journal.maintenance.is_some() {
+            return Err(PrimaryManagementError::Invalid(
+                "pending operation or capacity",
+            ));
+        }
         let observed = self.query_current_devices().await?;
         let (binding, mut journal, accounts) = self.state()?;
         if journal.pending.is_some() || journal.maintenance.is_some() {
@@ -742,6 +804,15 @@ impl MobilePrimaryApi<'_> {
             .persistence_manager
             .mobile_primary_operation_guard()
             .await;
+        self.upload_prepared_locked(server, client_props, pem).await
+    }
+
+    async fn upload_prepared_locked(
+        &self,
+        server: &Jid,
+        client_props: Option<wa::ClientPairingProps>,
+        pem: Option<PairDevicePem>,
+    ) -> Result<Jid, PrimaryManagementError> {
         self.client.persistence_manager.flush().await?;
         let (binding, mut journal, accounts) = self.state()?;
         let pending = journal
@@ -955,6 +1026,12 @@ impl MobilePrimaryApi<'_> {
     }
     /// Only an unsent prepared approval can be cancelled locally. Its index stays spent.
     pub async fn cancel_prepared(&self) -> Result<(), PrimaryManagementError> {
+        let _operation_guard = self
+            .client
+            .persistence_manager
+            .mobile_primary_operation_guard()
+            .await;
+        self.client.persistence_manager.flush().await?;
         let (binding, mut journal, _) = self.state()?;
         if journal
             .pending
@@ -2509,6 +2586,101 @@ mod tests {
                 .unwrap();
         }
     }
+    #[tokio::test]
+    async fn qr_link_api_serializes_approval_and_retains_unconfirmed_result() {
+        use rand::SeedableRng;
+        use wacore::libsignal::protocol::KeyPair;
+        use wacore_binary::builder::NodeBuilder;
+
+        let mut wire = Wire::new(crate::test_utils::primary_test_backend()).await;
+        wire.client
+            .mobile_primary()
+            .unwrap()
+            .initialize(7, AdvDefaultEncoding::Omit)
+            .await
+            .unwrap();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(2171);
+        let peer = KeyPair::generate(&mut rng);
+        let noise = KeyPair::generate(&mut rng);
+        let qr = CompanionQr::from_parts(
+            "synthetic-api-reference",
+            *noise.public_key.public_key_bytes(),
+            *peer.public_key.public_key_bytes(),
+            [7; 32],
+            "1",
+        )
+        .unwrap();
+        let client = wire.client.clone();
+        let approval = tokio::spawn(async move {
+            let server = "s.whatsapp.net".parse().unwrap();
+            client
+                .mobile_primary()
+                .unwrap()
+                .link_companion(
+                    CompanionLinkRequest::builder()
+                        .invitation(&qr)
+                        .server(&server)
+                        .timestamp_seconds(100)
+                        .build(),
+                    &mut rng,
+                )
+                .await
+        });
+        let request = wire.request(0).await;
+        wire.devices(request.get(), None).await;
+        let request = wire.request(1).await;
+        assert!(request.get().get_optional_child("pair-device").is_some());
+        let api = wire.client.mobile_primary().unwrap();
+        let mut cancel = Box::pin(api.cancel_prepared());
+        assert!(futures::poll!(&mut cancel).is_pending());
+        drop(cancel);
+        wire.reply(
+            request.get(),
+            vec![
+                NodeBuilder::new("device")
+                    .attr("jid", "15550000001:2@s.whatsapp.net")
+                    .build(),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(
+            approval.await.unwrap().unwrap(),
+            "15550000001:2@s.whatsapp.net".parse::<Jid>().unwrap()
+        );
+        let api = wire.client.mobile_primary().unwrap();
+        assert_eq!(
+            api.pending_stage().unwrap(),
+            Some(PrimaryOperationStage::Acknowledged)
+        );
+        assert!(api.companions().unwrap().is_empty());
+
+        let qr = CompanionQr::from_parts(
+            "another-reference",
+            *noise.public_key.public_key_bytes(),
+            *peer.public_key.public_key_bytes(),
+            [8; 32],
+            "1",
+        )
+        .unwrap();
+        let server = "s.whatsapp.net".parse().unwrap();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(2172);
+        assert!(
+            api.link_companion(
+                CompanionLinkRequest::builder()
+                    .invitation(&qr)
+                    .server(&server)
+                    .timestamp_seconds(101)
+                    .build(),
+                &mut rng
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(wire.transport.sent().len(), 2);
+        assert_eq!(api.state().unwrap().1.high_water, 1);
+    }
+
     #[tokio::test]
     async fn ambiguous_upload_requires_proof_and_ambiguous_revoke_recovers_from_fresh_wire_snapshot()
      {

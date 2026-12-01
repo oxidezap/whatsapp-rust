@@ -57,6 +57,7 @@ pub fn exercise_login_payload() -> Result<(), Box<dyn std::error::Error>> {
         .device(0)
         .passive(false)
         .pull(false)
+        .paa_link(false)
         .build()
         .with_session_id(Some(42))
         .with_connect_attempt_count(Some(3))
@@ -69,17 +70,18 @@ pub fn exercise_login_payload() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(payload.lc, Some(7));
     assert_eq!(payload.passive, Some(false));
     assert_eq!(payload.pull, Some(false));
+    assert_eq!(payload.paa_link, Some(false));
     assert!(payload.web_info.is_unset());
     let encoded = profile.encode_payload(99910000000, &options)?;
-    let session = RegisteredMobileSession::new(
-        mock_environment(4443)?,
-        profile,
-        options,
-        99910000000,
-        RegistrationIdentity::from_public_keys(&[3; 32], &[4; 32]),
-        MobileNoisePrologue::new(3),
-        Arc::new(NoConnectionEntropy),
-    )?
+    let session = RegisteredMobileSession::builder()
+        .environment(mock_environment(4443)?)
+        .profile(profile)
+        .options(options)
+        .username(99910000000)
+        .identity(RegistrationIdentity::from_public_keys(&[3; 32], &[4; 32]))
+        .prologue(MobileNoisePrologue::new(3))
+        .ephemeral_keys(Arc::new(NoConnectionEntropy))
+        .build()?
     .with_primary_identity_policy(PrimaryDeviceIdentityPolicy::Omit);
     assert_eq!(session.encode_payload()?, encoded);
     Ok(())
@@ -125,6 +127,22 @@ pub fn mock_environment(port: u16) -> Result<MobileEnvironment, MobileConfigurat
 
 pub fn bind_state<T>(environment: &MobileEnvironment, state: T) -> EnvironmentBound<T> {
     environment.bind(state)
+}
+
+#[cfg(feature = "mobile-ports")]
+pub async fn approve_companion<R: rand::Rng + rand::CryptoRng>(
+    client: &whatsapp_rust::Client,
+    invitation: &whatsapp_rust::mobile::primary::CompanionQr,
+    server: &whatsapp_rust::Jid,
+    timestamp_seconds: u64,
+    rng: &mut R,
+) -> Result<whatsapp_rust::Jid, whatsapp_rust::mobile_primary::PrimaryManagementError> {
+    let request = whatsapp_rust::mobile_primary::CompanionLinkRequest::builder()
+        .invitation(invitation)
+        .server(server)
+        .timestamp_seconds(timestamp_seconds)
+        .build();
+    client.mobile_primary()?.link_companion(request, rng).await
 }
 
 pub fn workflow(

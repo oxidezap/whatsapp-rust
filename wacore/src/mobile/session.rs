@@ -20,7 +20,6 @@ use zeroize::Zeroizing;
 
 const MAX_TEXT: usize = 256;
 const MAX_PAYLOAD: usize = 64 * 1024;
-const MAX_SERVER_HELLO: usize = 128 * 1024;
 const MAX_CERTIFICATE: usize = 16 * 1024;
 
 #[derive(Debug, Error)]
@@ -287,6 +286,7 @@ impl MobileLoginProfile {
         payload.traffic_anonymization = options.traffic_anonymization;
         payload.connection_sequence_info = options.connection_sequence_info;
         payload.lid_db_migrated = options.lid_db_migrated;
+        payload.paa_link = options.paa_link;
         Ok(payload)
     }
 
@@ -322,6 +322,7 @@ pub struct MobileLoginOptions {
     traffic_anonymization: Option<cp::TrafficAnonymization>,
     connection_sequence_info: Option<i32>,
     lid_db_migrated: Option<bool>,
+    paa_link: Option<bool>,
 }
 
 impl crate::stats::HeapSize for MobileLoginOptions {
@@ -550,6 +551,8 @@ pub struct MobileXxHandshakeOutcome {
 }
 
 impl MobileXxHandshake {
+    pub const MAX_SERVER_HELLO_SIZE: usize = 128 * 1024;
+
     pub fn new(
         static_key: KeyPair,
         ephemeral_key: KeyPair,
@@ -591,7 +594,7 @@ impl MobileXxHandshake {
         response: &[u8],
         now_secs: u64,
     ) -> Result<MobileXxHandshakeOutcome, MobileSessionError> {
-        if response.len() > MAX_SERVER_HELLO {
+        if response.len() > Self::MAX_SERVER_HELLO_SIZE {
             return Err(MobileSessionError::SizeLimit);
         }
         let (ephemeral, encrypted_static, encrypted_certificate) =
@@ -758,6 +761,23 @@ mod tests {
         assert_eq!(payload.device, Some(0));
         assert_eq!(payload.passive, Some(false));
         assert_eq!(payload.pull, Some(false));
+    }
+
+    #[test]
+    fn paa_link_preserves_absent_false_and_true_on_the_wire() {
+        let profile = profile(MobilePlatform::Android);
+        let baseline = profile
+            .encode_payload(19_990_000_001, &MobileLoginOptions::default())
+            .unwrap();
+        for value in [None, Some(false), Some(true)] {
+            let options = MobileLoginOptions::builder().maybe_paa_link(value).build();
+            let encoded = profile.encode_payload(19_990_000_001, &options).unwrap();
+            let mut expected = baseline.clone();
+            if let Some(value) = value {
+                scalar(&mut expected, 44, u64::from(value));
+            }
+            assert_eq!(encoded, expected);
+        }
     }
 
     #[test]

@@ -2990,6 +2990,7 @@ dependencies = [
  "tempfile",
  "url",
  "wacore",
+ "waproto",
  "zeroize",
  "zip",
 ]

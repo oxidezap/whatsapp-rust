@@ -13,21 +13,33 @@ Initialize a fresh hosting journal once with
 subsequent runs. The account epoch and signed protobuf field-presence profile
 are explicit inputs; initialization must not silently replace an existing epoch.
 
-For QR approval, parse `CompanionQr`, reserve the approval, upload it, then
-confirm the companion's signed proof:
+For QR approval, parse `CompanionQr` and use `CompanionLinkRequest` to prepare
+and upload the approval under one operation lock. Confirm the companion's signed
+proof separately:
 
 ```rust,ignore
 let primary = client.mobile_primary()?;
 let invitation = CompanionQr::parse(qr_text)?;
-primary.prepare_qr(&invitation, timestamp_seconds, &[], rng).await?;
-let device = primary.upload_prepared(server, client_props).await?;
+let request = CompanionLinkRequest::builder()
+    .invitation(&invitation)
+    .server(server)
+    .timestamp_seconds(timestamp_seconds)
+    .maybe_client_props(client_props)
+    .build();
+let device = primary.link_companion(request, rng).await?;
 primary.confirm(invitation.reference().as_bytes(), &device, proof).await?;
 ```
 
-Here the empty slice supplies no additional host-known valid indexes. The SDK
-still queries a fresh complete device list and authenticates its signed indexes.
+The request defaults to no additional host-known valid indexes. The SDK still
+queries a fresh complete device list and authenticates its signed indexes.
 Select `client_props`, server JID and optional `PairDevicePem` from the intended
-profile; `upload_prepared_with_pem` adds explicitly supplied PEM fields.
+profile; the request's `pem` builder method adds explicitly supplied PEM fields.
+An acknowledged JID is not a proof-confirmed companion. Interrupted operations
+remain journaled. Use `pending_stage` and the existing recovery operations before
+starting another approval. The separate `prepare_qr`, `upload_prepared` and
+`upload_prepared_with_pem` operations remain available for staged host workflows.
+Initialization and cancellation share the approval lock and settle retained
+persistence work before inspecting the journal.
 `derive_companion_pem_key` supplies the pure derivation without choosing a TTL,
 key identifier, algorithm or version.
 
