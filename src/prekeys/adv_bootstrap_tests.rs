@@ -1,4 +1,39 @@
 use super::*;
+
+#[cfg(feature = "mobile-core")]
+#[tokio::test]
+async fn mobile_primary_uses_its_bound_identity_as_its_own_account_anchor() {
+    let (client, transport) = crate::test_utils::create_primary_iq_test_client_with_backend(
+        crate::test_utils::primary_test_backend(),
+    )
+    .await;
+    let snapshot = client.persistence_manager.get_device_snapshot();
+    assert!(snapshot.account.is_none());
+    let expected = *snapshot.identity_key.public_key.public_key_bytes();
+    assert_eq!(
+        client
+            .cached_adv_account_identity(snapshot.pn.as_ref().unwrap())
+            .await
+            .unwrap(),
+        Some(expected)
+    );
+    let mut changed = expected;
+    changed[0] ^= 1;
+    client
+        .signal_cache
+        .put_identity(
+            &snapshot.pn.as_ref().unwrap().to_protocol_address(),
+            &changed,
+        )
+        .await;
+    assert!(matches!(
+        client
+            .cached_adv_account_identity(snapshot.pn.as_ref().unwrap())
+            .await,
+        Err(CachedAdvIdentityError::InvalidStored)
+    ));
+    assert!(transport.sent().is_empty());
+}
 use crate::test_utils::{
     create_iq_test_client, decode_sent_iq, node_to_owned_ref, poll_until, wait_for_lock_waiter,
 };

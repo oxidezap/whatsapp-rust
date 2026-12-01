@@ -247,15 +247,35 @@ impl ClientBuilder {
     /// Select a registered primary-mobile profile. Supply an explicit mobile transport factory.
     #[cfg(feature = "mobile-core")]
     pub fn with_mobile_session(mut self, session: Arc<crate::RegisteredMobileSession>) -> Self {
-        self.extensions_mut().mobile_session = Some(session);
+        self.extensions_mut().mobile_session =
+            Some(crate::mobile_session::MobileSession::Primary(session));
         self
     }
 
     #[cfg(feature = "mobile-core")]
-    pub(crate) fn has_mobile_session(&self) -> bool {
+    pub fn with_mobile_companion_session(
+        mut self,
+        session: Arc<crate::MobileCompanionSession>,
+    ) -> Self {
+        self.extensions_mut().mobile_session =
+            Some(crate::mobile_session::MobileSession::Companion(session));
+        self
+    }
+
+    #[cfg(feature = "mobile-core")]
+    pub(crate) fn has_primary_mobile_session(&self) -> bool {
         self.extensions
             .as_deref()
-            .is_some_and(|extensions| extensions.mobile_session.is_some())
+            .and_then(|extensions| extensions.mobile_session.as_ref())
+            .is_some_and(|session| session.primary().is_some())
+    }
+
+    #[cfg(feature = "mobile-core")]
+    pub(crate) fn mobile_companion_session(&self) -> Option<&Arc<crate::MobileCompanionSession>> {
+        self.extensions
+            .as_deref()
+            .and_then(|extensions| extensions.mobile_session.as_ref())
+            .and_then(|session| session.companion())
     }
 
     /// Create an empty builder. All four platform dependencies are required.
@@ -1176,7 +1196,7 @@ impl Drop for ClientConstructionGuard {
 #[derive(Default)]
 pub(super) struct ClientExtensions {
     #[cfg(feature = "mobile-core")]
-    pub(super) mobile_session: Option<Arc<crate::RegisteredMobileSession>>,
+    pub(super) mobile_session: Option<crate::mobile_session::MobileSession>,
     pub(super) inbound_durability_hook: Option<Arc<dyn InboundDurabilityHook>>,
     pub(super) history_sync_capture_hook: Option<Arc<dyn HistorySyncCaptureHook>>,
     pub(super) history_sync_durability_hook: Option<Arc<dyn HistorySyncDurabilityHook>>,

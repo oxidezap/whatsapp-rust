@@ -723,17 +723,39 @@ impl Client {
         use wacore::types::jid::JidExt;
         let primary = wacore::types::jid::adv_account_jid(jid);
         let backend = self.persistence_manager.backend();
-        if let Some(identity) = self
+        let cached: Option<[u8; 32]> = match self
             .signal_cache
             .get_identity(&primary.to_protocol_address(), &*backend)
             .await?
         {
-            return Ok(Some(
+            Some(identity) => Some(
                 identity
                     .as_ref()
                     .try_into()
                     .map_err(|_| CachedAdvIdentityError::InvalidStored)?,
-            ));
+            ),
+            None => None,
+        };
+        #[cfg(feature = "mobile-core")]
+        if let Some(session) = self.primary_mobile_session() {
+            let snapshot = self.persistence_manager.get_device_snapshot();
+            let is_self = [snapshot.pn.as_ref(), snapshot.lid.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|own| own.user == primary.user && own.server == primary.server);
+            if is_self {
+                session
+                    .validate_device(&snapshot)
+                    .map_err(|_| CachedAdvIdentityError::InvalidPaired)?;
+                let trusted = *snapshot.identity_key.public_key.public_key_bytes();
+                if cached.is_some_and(|cached| cached != trusted) {
+                    return Err(CachedAdvIdentityError::InvalidStored);
+                }
+                return Ok(Some(trusted));
+            }
+        }
+        if cached.is_some() {
+            return Ok(cached);
         }
         let snapshot = self.persistence_manager.get_device_snapshot();
         let is_self = [snapshot.pn.as_ref(), snapshot.lid.as_ref()]

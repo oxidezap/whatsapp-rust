@@ -14,6 +14,7 @@ pub enum StoredMobilePlatform {
 #[serde(rename_all = "snake_case")]
 pub enum StoredMobileRole {
     Primary,
+    Companion,
 }
 
 /// Registration context may contain credentials; its Debug representation is redacted.
@@ -25,6 +26,8 @@ pub struct MobileSessionBinding {
     pub identity_hash: [u8; 32],
     pub platform: StoredMobilePlatform,
     pub role: StoredMobileRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_installation: Option<[u8; 32]>,
     pub registration_context: Vec<u8>,
     pub registration_checkpoint: Option<Vec<u8>>,
     #[serde(default)]
@@ -38,6 +41,8 @@ struct BindingWire {
     identity_hash: [u8; 32],
     platform: StoredMobilePlatform,
     role: StoredMobileRole,
+    #[serde(default)]
+    companion_installation: Option<[u8; 32]>,
     #[serde(deserialize_with = "deserialize_secret_bytes")]
     registration_context: zeroize::Zeroizing<Vec<u8>>,
     #[serde(default, deserialize_with = "deserialize_optional_secret_bytes")]
@@ -143,6 +148,27 @@ where
     deserializer.deserialize_option(OptionalSecretBytes)
 }
 impl MobileSessionBinding {
+    pub fn companion(
+        environment_hash: [u8; 32],
+        identity_hash: [u8; 32],
+        platform: StoredMobilePlatform,
+        installation: [u8; 32],
+    ) -> Result<Self> {
+        let value = Self {
+            schema_version: 1,
+            environment_hash,
+            identity_hash,
+            platform,
+            role: StoredMobileRole::Companion,
+            companion_installation: Some(installation),
+            registration_context: Vec::new(),
+            registration_checkpoint: None,
+            primary_state: None,
+        };
+        value.validate()?;
+        Ok(value)
+    }
+
     pub fn new(
         environment_hash: [u8; 32],
         identity_hash: [u8; 32],
@@ -156,6 +182,7 @@ impl MobileSessionBinding {
             identity_hash,
             platform,
             role: StoredMobileRole::Primary,
+            companion_installation: None,
             registration_context,
             registration_checkpoint,
             primary_state: None,
@@ -164,6 +191,32 @@ impl MobileSessionBinding {
         Ok(value)
     }
     pub fn validate(&self) -> Result<()> {
+        match self.role {
+            StoredMobileRole::Primary if self.companion_installation.is_some() => {
+                return Err(StoreError::Validation(
+                    "primary binding contains companion installation".into(),
+                ));
+            }
+            StoredMobileRole::Companion
+                if self
+                    .companion_installation
+                    .is_none_or(|hash| hash == [0; 32]) =>
+            {
+                return Err(StoreError::Validation(
+                    "missing companion installation binding".into(),
+                ));
+            }
+            _ => {}
+        }
+        if self.role == StoredMobileRole::Companion
+            && (!self.registration_context.is_empty()
+                || self.registration_checkpoint.is_some()
+                || self.primary_state.is_some())
+        {
+            return Err(StoreError::Validation(
+                "companion binding contains primary state".into(),
+            ));
+        }
         if self
             .primary_state
             .as_ref()
@@ -213,6 +266,7 @@ impl TryFrom<BindingWire> for MobileSessionBinding {
             identity_hash: v.identity_hash,
             platform: v.platform,
             role: v.role,
+            companion_installation: v.companion_installation,
             registration_context: std::mem::take(&mut *v.registration_context),
             registration_checkpoint: v
                 .registration_checkpoint
@@ -241,6 +295,23 @@ pub fn validate_mobile_primary_pn(pn: &wacore_binary::Jid) -> Result<()> {
     {
         return Err(StoreError::Validation(
             "invalid canonical mobile primary identity".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub fn validate_mobile_companion_pn(pn: &wacore_binary::Jid) -> Result<()> {
+    if pn.device == 0
+        || pn.agent != 0
+        || pn.integrator != 0
+        || pn.server != wacore_binary::Server::Pn
+        || pn.user.is_empty()
+        || pn.user.len() > 15
+        || pn.user.starts_with('0')
+        || !pn.user.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(StoreError::Validation(
+            "invalid mobile companion identity".into(),
         ));
     }
     Ok(())
@@ -275,6 +346,85 @@ impl MobileDeviceKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn companion_binding_cannot_carry_primary_registration_or_hosting_state() {
+        let binding = MobileSessionBinding::companion(
+            [1; 32],
+            [2; 32],
+            StoredMobilePlatform::Android,
+            [3; 32],
+        )
+        .unwrap();
+        let bytes = serde_json::to_vec(&binding).unwrap();
+        let restored: MobileSessionBinding = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(restored, binding);
+        assert_eq!(restored.role, StoredMobileRole::Companion);
+        let mut wrong = binding.clone();
+        wrong.registration_context.push(1);
+        assert!(wrong.validate().is_err());
+        let mut wrong = binding.clone();
+        wrong.registration_checkpoint = Some(vec![1]);
+        assert!(wrong.validate().is_err());
+        let mut wrong = binding;
+        wrong.primary_state = Some(vec![1]);
+        assert!(wrong.validate().is_err());
+    }
+
+    #[test]
+    fn companion_addresses_require_a_nonzero_device_and_matching_lid_slot() {
+        for valid in [
+            "99910000000:1@s.whatsapp.net",
+            "99910000000:7@s.whatsapp.net",
+        ] {
+            validate_mobile_companion_pn(&valid.parse().unwrap()).unwrap();
+        }
+        for invalid in [
+            "99910000000@s.whatsapp.net",
+            "09991000000:1@s.whatsapp.net",
+            "99910000000:1@lid",
+        ] {
+            assert!(validate_mobile_companion_pn(&invalid.parse().unwrap()).is_err());
+        }
+        let keys = super::super::Device::new();
+        let binding = MobileSessionBinding::companion(
+            [1; 32],
+            keys.mobile_identity_hash(),
+            StoredMobilePlatform::Android,
+            [3; 32],
+        )
+        .unwrap();
+        let mut device = super::super::Device::from_mobile_keys(
+            binding,
+            keys.registration_id,
+            keys.noise_key,
+            keys.identity_key,
+            keys.signed_pre_key,
+            keys.signed_pre_key_id,
+            keys.signed_pre_key_signature,
+            keys.adv_secret_key,
+        )
+        .unwrap();
+        for command in [
+            super::super::DeviceCommand::SetId(Some(
+                "99910000000:7@s.whatsapp.net".parse().unwrap(),
+            )),
+            super::super::DeviceCommand::SetLid(Some("99900000000:7@lid".parse().unwrap())),
+        ] {
+            super::super::commands::apply_command_to_device_at(&mut device, command, 0);
+        }
+        device.validate_mobile_session().unwrap();
+        let wrong_lid = "99900000000:8@lid".parse().unwrap();
+        assert!(
+            device
+                .validate_mobile_session_update(
+                    device.mobile_session.as_deref().unwrap(),
+                    device.pn.as_ref(),
+                    Some(&wrong_lid)
+                )
+                .is_err()
+        );
+    }
     #[test]
     fn primary_pn_is_canonical_e164_without_an_invented_minimum() {
         for value in ["1@s.whatsapp.net", "123456789012345@s.whatsapp.net"] {

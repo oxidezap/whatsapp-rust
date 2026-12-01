@@ -1575,8 +1575,7 @@ impl Client {
                         let own = device.pn.as_ref().ok_or("missing primary account")?;
                         let identity: &[u8; 32] = device.identity_key.public_key.public_key_bytes();
                         let profile = self
-                            .mobile_session
-                            .as_ref()
+                            .primary_mobile_session()
                             .ok_or("missing primary session profile")?
                             .self_identity_profile();
                         wacore::mobile::primary::validate_primary_account_identity_with_profile(
@@ -1701,7 +1700,7 @@ impl Client {
 
             check_generation!();
             #[cfg(feature = "mobile-core")]
-            if let Some(session) = &client_clone.mobile_session {
+            if let Some(session) = client_clone.primary_mobile_session() {
                 if let Err(error) = client_clone
                     .ensure_primary_app_state_key(session.app_state_key())
                     .await
@@ -1948,7 +1947,7 @@ impl Client {
             // SnapshotCompatible profile retains the shared bootstrap exchange.
             // Peer snapshot recovery still rejects a primary asking itself.
             #[cfg(feature = "mobile-core")]
-            let snapshot_bootstrap = client_clone.mobile_session.as_ref().is_some_and(|session| {
+            let snapshot_bootstrap = client_clone.primary_mobile_session().is_some_and(|session| {
                 session.app_state_policy()
                     == Some(crate::MobileAppStatePolicy::SnapshotCompatible)
             });
@@ -2001,17 +2000,30 @@ impl Client {
     /// A local bootstrap failure is retryable; retire only its authenticated socket.
     #[cfg(feature = "mobile-core")]
     async fn fail_primary_app_state_startup(self: &Arc<Self>, generation: u64) {
+        self.fail_mobile_connection(generation, MobileConnectionFailure::PrimaryAppState)
+            .await;
+    }
+
+    #[cfg(feature = "mobile-core")]
+    pub(crate) async fn fail_mobile_connection(
+        &self,
+        generation: u64,
+        failure: MobileConnectionFailure<'_>,
+    ) {
         let transport = {
             let _publish = self.connection_publish.lock().await;
             let transport = self.transport.lock().await.clone();
             let failed = self.session_state.transition(Ordering::SeqCst, |state| {
-                if state.snapshot().generation().get() != generation {
+                if state.snapshot().generation().get() != generation
+                    || matches!(&failure, MobileConnectionFailure::PairingPersistence(expected)
+                        if !self.get_noise_socket().is_ok_and(|current| Arc::ptr_eq(&current, expected)))
+                {
                     return false;
                 }
                 state.invalidate_authentication();
-                self.session_state
-                    .status
-                    .fetch_or(SessionState::PRIMARY_APP_STATE_FAILURE, Ordering::Relaxed);
+                if matches!(failure, MobileConnectionFailure::PrimaryAppState) {
+                    self.session_state.status.fetch_or(SessionState::PRIMARY_APP_STATE_FAILURE, Ordering::Relaxed);
+                }
                 true
             });
             if !failed {

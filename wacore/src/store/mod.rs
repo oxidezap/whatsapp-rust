@@ -7,7 +7,7 @@ pub mod in_memory;
 pub mod mobile_session;
 pub use mobile_session::{
     MobileDeviceKeys, MobileSessionBinding, StoredMobilePlatform, StoredMobileRole,
-    validate_mobile_primary_pn,
+    validate_mobile_companion_pn, validate_mobile_primary_pn,
 };
 pub mod persistence;
 pub mod signal_cache;

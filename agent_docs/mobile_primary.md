@@ -14,8 +14,8 @@ subsequent runs. The account epoch and signed protobuf field-presence profile
 are explicit inputs; initialization must not silently replace an existing epoch.
 
 For QR approval, parse `CompanionQr` and use `CompanionLinkRequest` to prepare
-and upload the approval under one operation lock. Confirm the companion's signed
-proof separately:
+and upload the approval under one operation lock and connection scope. Fetch and
+verify the companion's signed proof before sending bootstrap or history:
 
 ```rust,ignore
 let primary = client.mobile_primary()?;
@@ -27,7 +27,7 @@ let request = CompanionLinkRequest::builder()
     .maybe_client_props(client_props)
     .build();
 let device = primary.link_companion(request, rng).await?;
-primary.confirm(invitation.reference().as_bytes(), &device, proof).await?;
+primary.confirm_from_server(invitation.reference().as_bytes(), &device).await?;
 ```
 
 The request defaults to no additional host-known valid indexes. The SDK still
@@ -43,18 +43,31 @@ persistence work before inspecting the journal.
 `derive_companion_pem_key` supplies the pure derivation without choosing a TTL,
 key identifier, algorithm or version.
 
-For phone-code approval, the host supplies the authenticated companion hello,
-code, fresh ephemeral key, salt and IV to `prepare_primary_hello`. Pass the result
-with the invitation reference, companion noise key and platform to
-`send_code_hello`. It returns an in-memory `PrimaryCodeExchange`. Route the
-matching finish to `prepare_code_finish`, then use the same upload and proof
-confirmation steps as QR. Keep notification routing bound to the authenticated
-session and exchange; the exchange itself cannot be serialized or logged.
+Primary-side code notifications enter a bounded, connection-scoped inbox and emit
+`Event::CompanionCodeRequest` without references, keys or code text. The host
+obtains the code from the user and passes `CompanionInvitation::Code` with the
+request ID to the same `link_companion` operation. `pending_code_requests`
+recovers unclaimed requests if a handler missed the event. The inbox admits at
+most eight requests, deduplicates references without extending their local
+window and registers the finish receiver before transmitting primary hello.
+Retirement clears its state and wakes the active exchange. Cancellation can
+return an unexpired invitation for a bounded manual retry; a stale claim cannot
+clear its successor. A validated code type keeps malformed input from consuming
+an attempt, and PBKDF2 runs through the supplied blocking runtime port.
+
+The existing `send_code_hello` and `prepare_code_finish` APIs remain available to
+advanced hosts that own routing. They share reference/account binding and finish
+authentication with the high-level flow. Their in-memory exchange cannot be
+serialized or logged.
 
 An upload result assigns a device JID. `confirm` additionally requires the exact
 reference, issued identity details, trusted account signature, companion
 signature and a fresh authenticated device/index observation. An IQ result alone
-must not publish a proof-confirmed companion.
+must not publish a proof-confirmed companion. `confirm_from_server` obtains the
+peer's signed identity through the existing prekey IQ. Bootstrap invokes this
+strict confirmation when needed, including a cold Signal cache. Unavailable
+prekeys leave the approval acknowledged and retryable; they never weaken proof
+requirements or turn a server result into peer confirmation.
 
 ## Device indexes and approval recovery
 

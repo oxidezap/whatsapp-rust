@@ -15,10 +15,22 @@ use zeroize::Zeroizing;
 
 const MAX_JOURNAL_BYTES: usize = 64 * 1024;
 const MAX_TRACKED_COMPANIONS: usize = 128;
+#[path = "primary/code.rs"]
+mod code;
+pub use code::{CompanionCodeRequest, CompanionCodeRequestId, CompanionInvitation};
+pub(crate) use code::{PrimaryCodeLinking, handle_notification as handle_code_notification};
 
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum PrimaryManagementError {
+    #[error("primary connection is not authenticated")]
+    NotConnected,
+    #[error("the primary connection that received the invitation has retired")]
+    StaleConnection,
+    #[error("the code request is unavailable, expired or already claimed")]
+    CodeRequestUnavailable,
+    #[error("the companion did not complete the code exchange before its deadline")]
+    CodeExchangeTimedOut,
     #[error("invalid primary operation: {0}")]
     Invalid(&'static str),
     #[error("{0}")]
@@ -41,6 +53,13 @@ impl std::fmt::Debug for PrimaryManagementError {
 impl PrimaryManagementError {
     fn protocol<E: std::error::Error + Send + Sync + 'static>(error: E) -> Self {
         Self::Protocol(Box::new(error))
+    }
+
+    fn connection(error: crate::client::ClientError) -> Self {
+        match error {
+            crate::client::ClientError::StaleConnectionGeneration => Self::StaleConnection,
+            _ => Self::NotConnected,
+        }
     }
 }
 
@@ -89,6 +108,32 @@ pub enum PrimaryOperationStage {
     UploadAttempted,
     Acknowledged,
     Verified,
+}
+
+pub struct PendingCompanionApproval {
+    reference: Vec<u8>,
+    device: Option<Jid>,
+    peer_identity: [u8; 32],
+    key_index: u32,
+    stage: PrimaryOperationStage,
+}
+
+impl PendingCompanionApproval {
+    pub fn reference(&self) -> &[u8] {
+        &self.reference
+    }
+    pub fn device_jid(&self) -> Option<&Jid> {
+        self.device.as_ref()
+    }
+    pub fn peer_identity(&self) -> &[u8; 32] {
+        &self.peer_identity
+    }
+    pub fn key_index(&self) -> u32 {
+        self.key_index
+    }
+    pub fn stage(&self) -> PrimaryOperationStage {
+        self.stage
+    }
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -366,6 +411,36 @@ impl PrimaryCodeExchange {
     pub fn reference(&self) -> &str {
         &self.reference
     }
+
+    fn authenticate_finish(
+        &self,
+        device: &wacore::store::Device,
+        reference: &[u8],
+        identity: &[u8; 32],
+        wrapped_bundle: &[u8],
+    ) -> Result<CompanionQr, PrimaryManagementError> {
+        if !bool::from(self.reference.as_bytes().ct_eq(reference))
+            || device
+                .mobile_session
+                .as_ref()
+                .is_none_or(|binding| binding.identity_hash != self.identity_hash)
+            || device.mobile_identity_hash() != self.identity_hash
+        {
+            return Err(PrimaryManagementError::Invalid(
+                "code exchange reference or account",
+            ));
+        }
+        let secret = self
+            .hello
+            .complete(wrapped_bundle, identity, &device.identity_key)?;
+        Ok(CompanionQr::from_parts(
+            &self.reference,
+            self.companion_noise,
+            *identity,
+            *secret,
+            &self.platform,
+        )?)
+    }
 }
 struct PrimaryDeviceSnapshot {
     advertised_indexes: Vec<u32>,
@@ -373,6 +448,13 @@ struct PrimaryDeviceSnapshot {
     live_indexes: Vec<u32>,
     high_water: u32,
     key_index_timestamp: u64,
+}
+
+struct CompanionConfirmation {
+    binding: MobileSessionBinding,
+    journal: PrimaryJournal,
+    observed: PrimaryDeviceSnapshot,
+    key_index: u32,
 }
 
 /// An explicitly prepared external-history descriptor. It contains a media key;
@@ -415,7 +497,8 @@ impl PreparedBootstrapHistory {
 /// The invitation contains a one-time secret and must not be logged.
 #[derive(bon::Builder)]
 pub struct CompanionLinkRequest<'a> {
-    invitation: &'a CompanionQr,
+    #[builder(into)]
+    invitation: CompanionInvitation<'a>,
     server: &'a Jid,
     timestamp_seconds: u64,
     #[builder(default = &[])]
@@ -430,8 +513,7 @@ pub struct MobilePrimaryApi<'a> {
 impl Client {
     pub fn mobile_primary(&self) -> Result<MobilePrimaryApi<'_>, PrimaryManagementError> {
         let session = self
-            .mobile_session
-            .as_ref()
+            .primary_mobile_session()
             .ok_or(PrimaryManagementError::Invalid(
                 "mobile-primary session required",
             ))?;
@@ -491,29 +573,80 @@ impl Client {
     }
 }
 impl MobilePrimaryApi<'_> {
-    /// Prepare and upload one QR approval under the primary operation lock.
-    /// The returned device is acknowledged, not proof-confirmed. Use `confirm`
-    /// with the companion's proof before dispatching bootstrap or history.
+    /// Approve a QR or a code request on its captured primary connection.
+    /// The returned device is acknowledged, not proof-confirmed. Bootstrap can
+    /// fetch its proof, or the host can call `confirm_from_server` explicitly.
     /// Interrupted uploads remain in the journal and must be reconciled before retry.
     pub async fn link_companion<R: Rng + CryptoRng>(
         &self,
         request: CompanionLinkRequest<'_>,
         rng: &mut R,
     ) -> Result<Jid, PrimaryManagementError> {
-        let _operation_guard = self
+        let scope = self
+            .client
+            .capture_connection_scope()
+            .map_err(PrimaryManagementError::connection)?;
+        use futures::FutureExt as _;
+        let operation = self
             .client
             .persistence_manager
             .mobile_primary_operation_guard()
-            .await;
+            .fuse();
+        let closed = wacore::runtime::wait_for_shutdown(&scope.shutdown).fuse();
+        futures::pin_mut!(operation, closed);
+        let _operation_guard = futures::select_biased! {
+            _ = closed => return Err(PrimaryManagementError::StaleConnection),
+            guard = operation => guard,
+        };
+        scope
+            .ensure_current()
+            .map_err(|_| PrimaryManagementError::StaleConnection)?;
+        let code_invitation;
+        let invitation = match request.invitation {
+            CompanionInvitation::Qr(qr) => qr,
+            CompanionInvitation::Code { request_id, code } => {
+                code_invitation = self
+                    .prepare_code_invitation(request_id, code, request.server, &scope, rng)
+                    .await?;
+                &code_invitation
+            }
+        };
         self.prepare_qr_locked(
-            request.invitation,
+            invitation,
             request.timestamp_seconds,
             request.additional_indexes,
             rng,
         )
         .await?;
-        self.upload_prepared_locked(request.server, request.client_props, request.pem)
+        self.upload_prepared_locked(
+            request.server,
+            request.client_props,
+            request.pem,
+            Some(&scope),
+        )
+        .await
+    }
+
+    async fn execute_scoped<S: wacore::iq::spec::IqSpec<Error = PrimaryLinkError>>(
+        &self,
+        spec: S,
+        scope: &crate::client::BoundConnection<'_>,
+    ) -> Result<S::Response, PrimaryManagementError> {
+        let response = self
+            .client
+            .send_iq_in_scope(spec.build_iq(), scope)
             .await
+            .map_err(|error| {
+                if scope.ensure_current().is_err() {
+                    PrimaryManagementError::StaleConnection
+                } else {
+                    PrimaryManagementError::protocol(error)
+                }
+            })?;
+        scope
+            .ensure_current()
+            .map_err(|_| PrimaryManagementError::StaleConnection)?;
+        spec.parse_response(response.get()).map_err(Into::into)
     }
 
     fn state(
@@ -606,6 +739,22 @@ impl MobilePrimaryApi<'_> {
     }
     pub fn pending_stage(&self) -> Result<Option<PrimaryOperationStage>, PrimaryManagementError> {
         Ok(self.state()?.1.pending.map(|v| v.stage))
+    }
+
+    pub fn pending_approval(
+        &self,
+    ) -> Result<Option<PendingCompanionApproval>, PrimaryManagementError> {
+        Ok(self
+            .state()?
+            .1
+            .pending
+            .map(|pending| PendingCompanionApproval {
+                reference: pending.reference,
+                device: pending.device_jid,
+                peer_identity: pending.peer_identity,
+                key_index: pending.key_index,
+                stage: pending.stage,
+            }))
     }
     /// Burn a unique key index durably before network upload. Concurrent callers lose CAS.
     pub async fn prepare_qr<R: Rng + CryptoRng>(
@@ -712,6 +861,21 @@ impl MobilePrimaryApi<'_> {
         platform: &str,
         hello: PrimaryHello,
     ) -> Result<PrimaryCodeExchange, PrimaryManagementError> {
+        self.send_code_hello_in_scope(server, reference, companion_noise, platform, hello, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_code_hello_in_scope(
+        &self,
+        server: &Jid,
+        reference: &str,
+        companion_noise: &[u8; 32],
+        platform: &str,
+        hello: PrimaryHello,
+        scope: Option<&crate::client::BoundConnection<'_>>,
+    ) -> Result<PrimaryCodeExchange, PrimaryManagementError> {
+        self.client.mobile_primary()?;
         if reference.is_empty()
             || reference.len() > 4096
             || platform.is_empty()
@@ -729,15 +893,20 @@ impl MobilePrimaryApi<'_> {
             .as_ref()
             .ok_or(PrimaryManagementError::Invalid("mobile binding"))?
             .identity_hash;
-        self.client
-            .execute(PrimaryHelloSpec::new(
-                server,
-                reference.as_bytes(),
-                hello.wrapped_ephemeral(),
-                identity,
-            )?)
-            .await
-            .map_err(PrimaryManagementError::protocol)?;
+        let spec = PrimaryHelloSpec::new(
+            server,
+            reference.as_bytes(),
+            hello.wrapped_ephemeral(),
+            identity,
+        )?;
+        match scope {
+            Some(scope) => self.execute_scoped(spec, scope).await?,
+            None => self
+                .client
+                .execute(spec)
+                .await
+                .map_err(PrimaryManagementError::protocol)?,
+        }
         Ok(PrimaryCodeExchange {
             hello,
             reference: reference.to_owned(),
@@ -760,26 +929,12 @@ impl MobilePrimaryApi<'_> {
         rng: &mut R,
     ) -> Result<u32, PrimaryManagementError> {
         let snapshot = self.client.persistence_manager.get_device_snapshot();
-        if !bool::from(exchange.reference.as_bytes().ct_eq(notification_reference))
-            || snapshot
-                .mobile_session
-                .as_ref()
-                .is_none_or(|v| v.identity_hash != exchange.identity_hash)
-        {
-            return Err(PrimaryManagementError::Invalid(
-                "code exchange reference or account",
-            ));
-        }
-        let secret =
-            exchange
-                .hello
-                .complete(wrapped_bundle, companion_identity, &snapshot.identity_key)?;
-        let invitation = CompanionQr::from_parts(
-            &exchange.reference,
-            exchange.companion_noise,
-            *companion_identity,
-            *secret,
-            &exchange.platform,
+        self.client.mobile_primary()?;
+        let invitation = exchange.authenticate_finish(
+            &snapshot,
+            notification_reference,
+            companion_identity,
+            wrapped_bundle,
         )?;
         self.prepare_qr(&invitation, timestamp_seconds, live_indexes, rng)
             .await
@@ -804,7 +959,8 @@ impl MobilePrimaryApi<'_> {
             .persistence_manager
             .mobile_primary_operation_guard()
             .await;
-        self.upload_prepared_locked(server, client_props, pem).await
+        self.upload_prepared_locked(server, client_props, pem, None)
+            .await
     }
 
     async fn upload_prepared_locked(
@@ -812,6 +968,7 @@ impl MobilePrimaryApi<'_> {
         server: &Jid,
         client_props: Option<wa::ClientPairingProps>,
         pem: Option<PairDevicePem>,
+        scope: Option<&crate::client::BoundConnection<'_>>,
     ) -> Result<Jid, PrimaryManagementError> {
         self.client.persistence_manager.flush().await?;
         let (binding, mut journal, accounts) = self.state()?;
@@ -843,11 +1000,14 @@ impl MobilePrimaryApi<'_> {
         };
         pending.stage = PrimaryOperationStage::UploadAttempted;
         self.save(binding, &journal).await?;
-        let acknowledged = self
-            .client
-            .execute(spec)
-            .await
-            .map_err(PrimaryManagementError::protocol)?;
+        let acknowledged = match scope {
+            Some(scope) => self.execute_scoped(spec, scope).await?,
+            None => self
+                .client
+                .execute(spec)
+                .await
+                .map_err(PrimaryManagementError::protocol)?,
+        };
         let (binding, mut journal, _) = self.state()?;
         let pending = journal
             .pending
@@ -874,33 +1034,79 @@ impl MobilePrimaryApi<'_> {
             .persistence_manager
             .mobile_primary_operation_guard()
             .await;
-        let observed = self.query_current_devices().await?;
-        let (binding, mut journal, accounts) = self.state()?;
+        let (context, acknowledged) = self.prepare_confirmation(reference, device).await?;
+        let verified = acknowledged.verify(reference, device, proof)?;
+        self.finish_confirmation(context, verified).await
+    }
+
+    /// Fetch the companion's signed identity through the existing prekey IQ,
+    /// preserving the same invitation, device-list and signature requirements.
+    pub async fn confirm_from_server(
+        &self,
+        reference: &[u8],
+        device: &Jid,
+    ) -> Result<(), PrimaryManagementError> {
+        let _operation_guard = self
+            .client
+            .persistence_manager
+            .mobile_primary_operation_guard()
+            .await;
+        self.confirm_from_server_locked(reference, device).await
+    }
+
+    async fn confirm_from_server_locked(
+        &self,
+        reference: &[u8],
+        device: &Jid,
+    ) -> Result<(), PrimaryManagementError> {
+        let (context, acknowledged) = self.prepare_confirmation(reference, device).await?;
+        let snapshot = self.client.persistence_manager.get_device_snapshot();
+        let spec = CompanionProofSpec::new(
+            acknowledged,
+            reference,
+            snapshot.identity_key.public_key.public_key_bytes(),
+        )?;
+        let verified = self
+            .client
+            .execute(spec)
+            .await
+            .map_err(PrimaryManagementError::protocol)?;
+        self.finish_confirmation(context, verified).await
+    }
+
+    async fn prepare_confirmation(
+        &self,
+        reference: &[u8],
+        device: &Jid,
+    ) -> Result<(CompanionConfirmation, AcknowledgedCompanion), PrimaryManagementError> {
+        self.client.persistence_manager.flush().await?;
+        let (binding, journal, accounts) = self.state()?;
         let pending = journal
             .pending
-            .as_mut()
+            .as_ref()
             .ok_or(PrimaryManagementError::Invalid("no pending operation"))?;
+        if !bool::from(pending.reference.as_slice().ct_eq(reference)) {
+            return Err(PrimaryManagementError::Invalid(
+                "approval reference mismatch",
+            ));
+        }
         if !matches!(
             pending.stage,
             PrimaryOperationStage::Acknowledged | PrimaryOperationStage::UploadAttempted
         ) {
             return Err(PrimaryManagementError::Invalid("upload not attempted"));
         }
-        if pending.device_jid.as_ref().is_some_and(|jid| jid != device) {
+        if pending
+            .device_jid
+            .as_ref()
+            .is_some_and(|jid| !same_owned_device_slot(jid, device, &accounts))
+        {
             return Err(PrimaryManagementError::Invalid(
                 "acknowledged device mismatch",
             ));
         }
-        if !observed
-            .devices
-            .iter()
-            .any(|(jid, index)| jid == device && *index == pending.key_index)
-        {
-            return Err(PrimaryManagementError::Invalid(
-                "companion absent from authenticated device snapshot",
-            ));
-        }
-        let verified = PendingCompanion::new(
+        let key_index = pending.key_index;
+        let acknowledged = PendingCompanion::new(
             &pending.reference,
             &accounts,
             &pending.peer_identity,
@@ -909,13 +1115,42 @@ impl MobilePrimaryApi<'_> {
                 key_index_list: pending.signed_indexes.clone(),
             },
         )?
-        .acknowledge(device)?
-        .verify(reference, device, proof)?;
+        .acknowledge(device)?;
+        let observed = self.query_current_devices().await?;
+        if !observed.devices.iter().any(|(jid, index)| {
+            same_owned_device_slot(jid, device, &accounts) && *index == key_index
+        }) {
+            return Err(PrimaryManagementError::Invalid(
+                "companion absent from authenticated device snapshot",
+            ));
+        }
+        Ok((
+            CompanionConfirmation {
+                binding,
+                journal,
+                observed,
+                key_index,
+            },
+            acknowledged,
+        ))
+    }
+
+    async fn finish_confirmation(
+        &self,
+        context: CompanionConfirmation,
+        verified: VerifiedCompanion,
+    ) -> Result<(), PrimaryManagementError> {
+        let CompanionConfirmation {
+            binding,
+            mut journal,
+            observed,
+            key_index,
+        } = context;
         journal.companions.push(HostedCompanion {
             device_jid: verified.device_jid().clone(),
             peer_identity: *verified.peer_identity(),
             signed_identity: verified.signed_identity().to_vec(),
-            key_index: pending.key_index,
+            key_index,
             history_sent: false,
             app_state_sent: false,
             history_cursors: Vec::new(),
@@ -927,6 +1162,31 @@ impl MobilePrimaryApi<'_> {
             .max(observed.key_index_timestamp);
         journal.pending = None;
         self.save(binding, &journal).await
+    }
+
+    async fn confirmed_state(
+        &self,
+        device: &Jid,
+    ) -> Result<(MobileSessionBinding, PrimaryJournal, Vec<Jid>), PrimaryManagementError> {
+        let state = self.state()?;
+        validate_owned(device, &state.2)?;
+        if state
+            .1
+            .companions
+            .iter()
+            .any(|record| &record.device_jid == device)
+        {
+            return Ok(state);
+        }
+        let reference = state
+            .1
+            .pending
+            .as_ref()
+            .ok_or(PrimaryManagementError::Invalid("unconfirmed device"))?
+            .reference
+            .clone();
+        self.confirm_from_server_locked(&reference, device).await?;
+        self.state()
     }
     /// Query and authenticate a complete current account device list. Signed
     /// indexes for untracked companions are retained during later publications.
@@ -1630,7 +1890,7 @@ impl MobilePrimaryApi<'_> {
         }
         let media_key_fingerprint =
             prepared.map(|value| Sha256::digest(value.upload.media_key).into());
-        let (_, journal, accounts) = self.state()?;
+        let (_, journal, accounts) = self.confirmed_state(device).await?;
         validate_owned(device, &accounts)?;
         let record = journal
             .companions
@@ -1679,8 +1939,7 @@ impl MobilePrimaryApi<'_> {
         if !record.app_state_sent {
             let session = self
                 .client
-                .mobile_session
-                .as_ref()
+                .primary_mobile_session()
                 .ok_or(PrimaryManagementError::Invalid("mobile session"))?;
             let (_, current, _) = self.state()?;
             let selected = match current.maintenance.as_ref() {
@@ -2433,6 +2692,7 @@ mod tests {
         async fn new(backend: std::sync::Arc<dyn crate::store::Backend>) -> Self {
             let (client, transport) =
                 crate::test_utils::create_primary_iq_test_client_with_backend(backend).await;
+            crate::test_utils::authenticate_iq_test_client(&client);
             let (events, receiver) = async_channel::bounded(8);
             *client.transport_events.lock().await = Some(receiver);
             let reader_client = client.clone();
@@ -2469,6 +2729,10 @@ mod tests {
                 .attr("type", if error { "error" } else { "result" })
                 .children(children)
                 .build();
+            self.send(response).await;
+        }
+
+        async fn send(&mut self, response: wacore_binary::Node) {
             let mut packed = wacore_binary::marshal::marshal(&response).unwrap();
             let cipher = wacore::handshake::NoiseCipher::new(&[0; 32]).unwrap();
             cipher
@@ -2481,6 +2745,18 @@ mod tests {
                 ))
                 .await
                 .unwrap();
+        }
+
+        async fn next_iq(&self, cursor: &mut usize) -> std::sync::Arc<wacore_binary::OwnedNodeRef> {
+            for _ in 0..16 {
+                let request = self.request(*cursor).await;
+                *cursor += 1;
+                if request.get().tag == "iq" {
+                    return request;
+                }
+                assert_eq!(request.get().tag, "ack");
+            }
+            panic!("too many acknowledgements before primary IQ")
         }
         async fn devices(&mut self, request: &wacore_binary::NodeRef<'_>, signed: Option<&[u8]>) {
             self.devices_snapshot(request, signed, signed.is_some())
@@ -2586,6 +2862,384 @@ mod tests {
                 .unwrap();
         }
     }
+    #[tokio::test]
+    async fn bootstrap_fetches_and_verifies_the_companion_proof_then_opens_a_cold_signal_session() {
+        use rand::SeedableRng;
+        use wacore::iq::prekeys::PreKeyBundleUserNode;
+        use wacore::libsignal::protocol::{IdentityKey, KeyPair, PreKeyBundle};
+        use wacore::pair::{DeviceState, PairUtils};
+        use wacore::protocol::ProtocolNode;
+        use wacore_binary::builder::NodeBuilder;
+        let mut wire = Wire::new(crate::test_utils::primary_test_backend()).await;
+        wire.client
+            .mobile_primary()
+            .unwrap()
+            .initialize(7, AdvDefaultEncoding::Omit)
+            .await
+            .unwrap();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(2174);
+        let peer = DeviceState {
+            identity_key: KeyPair::generate(&mut rng),
+            noise_key: KeyPair::generate(&mut rng),
+            adv_secret_key: [7; 32],
+        };
+        let invitation = CompanionQr::from_parts(
+            "automatic-proof-reference",
+            *peer.noise_key.public_key.public_key_bytes(),
+            *peer.identity_key.public_key.public_key_bytes(),
+            peer.adv_secret_key,
+            "1",
+        )
+        .unwrap();
+        let client = wire.client.clone();
+        let approval = tokio::spawn(async move {
+            let server = "s.whatsapp.net".parse().unwrap();
+            client
+                .mobile_primary()
+                .unwrap()
+                .link_companion(
+                    CompanionLinkRequest::builder()
+                        .invitation(&invitation)
+                        .server(&server)
+                        .timestamp_seconds(100)
+                        .build(),
+                    &mut rand::rngs::StdRng::seed_from_u64(2175),
+                )
+                .await
+        });
+        let request = wire.request(0).await;
+        wire.devices(request.get(), None).await;
+        let request = wire.request(1).await;
+        let (_, journal, _) = wire.client.mobile_primary().unwrap().state().unwrap();
+        let pending = journal.pending.unwrap();
+        let (proof, _) = PairUtils::do_pair_crypto(&peer, &pending.issued_identity).unwrap();
+        wire.reply(
+            request.get(),
+            vec![
+                NodeBuilder::new("device")
+                    .attr("jid", "15550000001:2@s.whatsapp.net")
+                    .build(),
+            ],
+            false,
+        )
+        .await;
+        let device = approval.await.unwrap().unwrap();
+        let pending_view = wire
+            .client
+            .mobile_primary()
+            .unwrap()
+            .pending_approval()
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending_view.reference(), b"automatic-proof-reference");
+        assert_eq!(pending_view.device_jid(), Some(&device));
+        assert_eq!(pending_view.stage(), PrimaryOperationStage::Acknowledged);
+        let client = wire.client.clone();
+        let target = device.clone();
+        let confirmation = tokio::spawn(async move {
+            client
+                .mobile_primary()
+                .unwrap()
+                .confirm_from_server(b"automatic-proof-reference", &target)
+                .await
+        });
+        let request = wire.request(2).await;
+        wire.devices(request.get(), Some(&pending.signed_indexes))
+            .await;
+        let request = wire.request(3).await;
+        wire.reply(
+            request.get(),
+            vec![
+                NodeBuilder::new("list")
+                    .children([NodeBuilder::new("user")
+                        .attr("jid", device.to_string())
+                        .children([NodeBuilder::new("error").attr("code", "406").build()])
+                        .build()])
+                    .build(),
+            ],
+            false,
+        )
+        .await;
+        assert!(confirmation.await.unwrap().is_err());
+        assert_eq!(
+            wire.client
+                .mobile_primary()
+                .unwrap()
+                .pending_stage()
+                .unwrap(),
+            Some(PrimaryOperationStage::Acknowledged)
+        );
+        assert!(
+            wire.client
+                .mobile_primary()
+                .unwrap()
+                .companions()
+                .unwrap()
+                .is_empty()
+        );
+        let skey = KeyPair::generate(&mut rng);
+        let signature = peer
+            .identity_key
+            .private_key
+            .calculate_signature(&skey.public_key.serialize(), &mut rng)
+            .unwrap();
+        let bundle = PreKeyBundle::new(
+            1,
+            2u32.into(),
+            None,
+            1u32.into(),
+            skey.public_key,
+            signature,
+            IdentityKey::new(peer.identity_key.public_key),
+        )
+        .unwrap();
+        let user = PreKeyBundleUserNode::from_bundle(device.clone(), &bundle, Some(proof))
+            .unwrap()
+            .into_node();
+        wire.client
+            .ensure_primary_app_state_key(Some(
+                &PrimaryAppStateKeyInput::new([0, 0, 0, 0, 0, 1], [7; 32], 7, 1000).unwrap(),
+            ))
+            .await
+            .unwrap();
+        let client = wire.client.clone();
+        let target = device.clone();
+        let bootstrap = tokio::spawn(async move {
+            client
+                .mobile_primary()
+                .unwrap()
+                .bootstrap(&target, &initial_history())
+                .await
+        });
+        let request = wire.request(4).await;
+        wire.devices(request.get(), Some(&pending.signed_indexes))
+            .await;
+        for index in [5, 6] {
+            let request = wire.request(index).await;
+            let key = request.get().get_optional_child("key").unwrap();
+            assert_eq!(key.get_children_by_tag("user").count(), 1);
+            wire.reply(
+                request.get(),
+                vec![NodeBuilder::new("list").children([user.clone()]).build()],
+                false,
+            )
+            .await;
+        }
+        let history = wire.request(7).await;
+        let app_state = wire.request(8).await;
+        for message in [&history, &app_state] {
+            assert_eq!(message.get().tag, "message");
+            assert_eq!(
+                message.get().attrs().optional_jid("to"),
+                Some(device.clone())
+            );
+            assert!(message.get().get_optional_child("enc").is_some());
+        }
+        bootstrap.await.unwrap().unwrap();
+        let api = wire.client.mobile_primary().unwrap();
+        assert!(api.pending_approval().unwrap().is_none());
+        let companions = api.companions().unwrap();
+        assert_eq!(companions.len(), 1);
+        assert!(companions[0].bootstrap_dispatch_complete());
+        assert!(api.state().unwrap().1.maintenance.is_none());
+    }
+
+    #[tokio::test]
+    async fn code_link_api_routes_notifications_and_authenticates_early_finish_before_upload() {
+        use rand::SeedableRng;
+        use wacore::libsignal::protocol::KeyPair;
+        use wacore::pair_code::PairCodeUtils;
+        use wacore_binary::builder::NodeBuilder;
+        let mut wire = Wire::new(crate::test_utils::primary_test_backend()).await;
+        wire.client
+            .mobile_primary()
+            .unwrap()
+            .initialize(7, AdvDefaultEncoding::Omit)
+            .await
+            .unwrap();
+        let events = std::sync::Arc::new(crate::test_utils::TestEventCollector::default());
+        wire.client.subscribe_handler(events.clone()).detach();
+        let mut rng = rand::rngs::StdRng::seed_from_u64(2171001);
+        let ephemeral = KeyPair::generate(&mut rng);
+        let identity = KeyPair::generate(&mut rng);
+        let noise = KeyPair::generate(&mut rng);
+        let code = "12345678";
+        let wrapped =
+            PairCodeUtils::encrypt_ephemeral_pub(ephemeral.public_key.public_key_bytes(), code);
+        let notification = |id: &str, registration: wacore_binary::Node| {
+            NodeBuilder::new("notification")
+                .attr("from", "s.whatsapp.net")
+                .attr("type", "link_code_companion_reg")
+                .attr("id", id)
+                .children([registration])
+                .build()
+        };
+        wire.send(notification(
+            "synthetic-hello",
+            NodeBuilder::new("link_code_companion_reg")
+                .attr("stage", "companion_hello")
+                .children([
+                    NodeBuilder::new("link_code_pairing_ref")
+                        .bytes(b"synthetic-code-request".to_vec())
+                        .build(),
+                    NodeBuilder::new("link_code_pairing_wrapped_companion_ephemeral_pub")
+                        .bytes(wrapped)
+                        .build(),
+                    NodeBuilder::new("companion_server_auth_key_pub")
+                        .bytes(noise.public_key.public_key_bytes().to_vec())
+                        .build(),
+                    NodeBuilder::new("companion_platform_id")
+                        .bytes(b"e".to_vec())
+                        .build(),
+                    NodeBuilder::new("companion_platform_display")
+                        .bytes(b"Synthetic phone".to_vec())
+                        .build(),
+                ])
+                .build(),
+        ))
+        .await;
+        crate::test_utils::poll_until("primary code invitation", || {
+            events.events().iter().any(|event| {
+                matches!(
+                    &**event,
+                    crate::types::events::Event::CompanionCodeRequest(_)
+                )
+            })
+        })
+        .await;
+        let pending = wire
+            .client
+            .mobile_primary()
+            .unwrap()
+            .pending_code_requests()
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].display.as_deref(), Some("Synthetic phone"));
+        let request_id = pending[0].request_id;
+        let encoded = serde_json::to_string(&pending[0]).unwrap();
+        assert!(!encoded.contains("synthetic-code-request"));
+        assert!(!encoded.contains(code));
+        let client = wire.client.clone();
+        let approval = tokio::spawn(async move {
+            let server = "s.whatsapp.net".parse().unwrap();
+            client
+                .mobile_primary()
+                .unwrap()
+                .link_companion(
+                    CompanionLinkRequest::builder()
+                        .invitation(CompanionInvitation::Code { request_id, code })
+                        .server(&server)
+                        .timestamp_seconds(100)
+                        .build(),
+                    &mut rng,
+                )
+                .await
+        });
+        let mut cursor = 0;
+        let primary_hello = wire.next_iq(&mut cursor).await;
+        let registration = primary_hello
+            .get()
+            .get_optional_child("link_code_companion_reg")
+            .unwrap();
+        assert_eq!(
+            registration.get_attr("stage").unwrap().as_str(),
+            "primary_hello"
+        );
+        let primary_ephemeral = PairCodeUtils::decrypt_primary_ephemeral_pub(
+            registration
+                .get_optional_child("link_code_pairing_wrapped_primary_ephemeral_pub")
+                .unwrap()
+                .content_bytes()
+                .unwrap(),
+            code,
+        )
+        .unwrap();
+        let primary_identity: &[u8; 32] = registration
+            .get_optional_child("primary_identity_pub")
+            .unwrap()
+            .content_bytes()
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (bundle, secret) = PairCodeUtils::prepare_key_bundle(
+            &ephemeral,
+            &primary_ephemeral,
+            primary_identity,
+            &identity,
+        )
+        .unwrap();
+        for (id, reference, corrupt) in [
+            ("foreign-finish", "other-reference", false),
+            ("bad-finish", "synthetic-code-request", true),
+            ("valid-finish", "synthetic-code-request", false),
+        ] {
+            let mut candidate = bundle.clone();
+            if corrupt {
+                candidate[155] ^= 1;
+            }
+            wire.send(notification(
+                id,
+                NodeBuilder::new("link_code_companion_reg")
+                    .attr("stage", "companion_finish")
+                    .children([
+                        NodeBuilder::new("link_code_pairing_ref")
+                            .bytes(reference.as_bytes().to_vec())
+                            .build(),
+                        NodeBuilder::new("link_code_pairing_wrapped_key_bundle")
+                            .bytes(candidate)
+                            .build(),
+                        NodeBuilder::new("companion_identity_public")
+                            .bytes(identity.public_key.public_key_bytes().to_vec())
+                            .build(),
+                    ])
+                    .build(),
+            ))
+            .await;
+        }
+        wire.reply(primary_hello.get(), vec![], false).await;
+        let devices = wire.next_iq(&mut cursor).await;
+        wire.devices(devices.get(), None).await;
+        let upload = wire.next_iq(&mut cursor).await;
+        let signed = upload
+            .get()
+            .get_optional_child_by_tag(&["pair-device", "device-identity"])
+            .unwrap()
+            .content_bytes()
+            .unwrap();
+        let (proof, _) = wacore::pair::PairUtils::do_pair_crypto(
+            &wacore::pair::DeviceState {
+                identity_key: identity,
+                noise_key: noise,
+                adv_secret_key: secret,
+            },
+            signed,
+        )
+        .unwrap();
+        assert!(!proof.is_empty());
+        wire.reply(
+            upload.get(),
+            vec![
+                NodeBuilder::new("device")
+                    .attr("jid", "15550000001:2@s.whatsapp.net")
+                    .build(),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(
+            approval.await.unwrap().unwrap(),
+            "15550000001:2@s.whatsapp.net".parse::<Jid>().unwrap()
+        );
+        let api = wire.client.mobile_primary().unwrap();
+        assert_eq!(
+            api.pending_stage().unwrap(),
+            Some(PrimaryOperationStage::Acknowledged)
+        );
+        assert!(api.pending_code_requests().unwrap().is_empty());
+        assert!(api.companions().unwrap().is_empty());
+        wire.close().await;
+    }
+
     #[tokio::test]
     async fn qr_link_api_serializes_approval_and_retains_unconfirmed_result() {
         use rand::SeedableRng;

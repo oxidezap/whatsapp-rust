@@ -123,12 +123,20 @@ impl Client {
         use wacore::send::SenderIdentityRole;
         let snapshot = self.persistence_manager.get_device_snapshot();
         #[cfg(feature = "mobile-core")]
-        if let Some(session) = &self.mobile_session {
+        if let Some(session) = self.primary_mobile_session() {
             return if session.validate_device(&snapshot).is_ok() {
                 session
                     .primary_identity_policy()
                     .map(SenderIdentityRole::MobilePrimary)
                     .unwrap_or(SenderIdentityRole::Unknown)
+            } else {
+                SenderIdentityRole::Unknown
+            };
+        }
+        #[cfg(feature = "mobile-core")]
+        if let Some(session) = self.mobile_companion_session() {
+            return if session.validate_device(&snapshot).is_ok() {
+                SenderIdentityRole::Companion
             } else {
                 SenderIdentityRole::Unknown
             };

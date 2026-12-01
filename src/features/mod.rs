@@ -154,8 +154,9 @@ pub use tctoken::{TcToken, TcTokenError};
 
 #[cfg(feature = "mobile-core")]
 pub use mobile_api::{
-    MobileAppStatePolicy, MobileEphemeralKeyProvider, MobileLoginAttempt,
-    MobileLoginOptionsProvider, MobileMediaHttpProfile, PrimaryDeviceIdentityPolicy,
-    PrimarySelfIdentityProfile, RegisteredMobileSession, RegistrationLoginPhoneIdMapping, mobile,
-    mobile_primary, mobile_registration, mobile_session, validate_registration_login_profile,
+    MobileAppStatePolicy, MobileCompanionProvisionError, MobileCompanionSession,
+    MobileEphemeralKeyProvider, MobileLoginAttempt, MobileLoginOptionsProvider,
+    MobileMediaHttpProfile, PrimaryDeviceIdentityPolicy, PrimarySelfIdentityProfile,
+    RegisteredMobileSession, RegistrationLoginPhoneIdMapping, mobile, mobile_primary,
+    mobile_registration, mobile_session, validate_registration_login_profile,
 };

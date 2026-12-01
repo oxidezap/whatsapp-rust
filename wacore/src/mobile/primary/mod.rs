@@ -8,10 +8,13 @@
 mod exchange;
 mod identity;
 mod iq;
+mod notification;
 mod pair_code;
 mod qr;
 
-pub use exchange::{AcknowledgedCompanion, PendingCompanion, VerifiedCompanion};
+pub use exchange::{
+    AcknowledgedCompanion, CompanionProofSpec, PendingCompanion, VerifiedCompanion,
+};
 pub use identity::{
     AdvDefaultEncoding, IdentityParameters, PrimarySelfIdentityProfile, SignedCompanionIdentity,
     build_signed_companion_identity, build_signed_key_index_list, next_companion_key_index,
@@ -23,7 +26,8 @@ pub use iq::{
     PublishKeyIndexListSpec, RemoveAllCompanionsSpec, RemovePrimaryCompanionSpec,
     derive_companion_pem_key,
 };
-pub use pair_code::{PrimaryHello, prepare_primary_hello};
+pub use notification::{CompanionCodeFinish, CompanionCodeHello, PrimaryCodeNotification};
+pub use pair_code::{CompanionPairingCode, PrimaryHello, prepare_primary_hello};
 pub use qr::CompanionQr;
 
 #[derive(Debug, thiserror::Error)]
@@ -37,6 +41,8 @@ pub enum PrimaryLinkError {
     Authentication,
     #[error("invalid primary linking response: {0}")]
     InvalidResponse(&'static str),
+    #[error("companion key bundle is unavailable ({code:?})")]
+    CompanionKeyUnavailable { code: Option<u16> },
     #[error("invalid Curve25519 key or signature")]
     Curve(#[from] crate::libsignal::protocol::CurveError),
     #[error("invalid primary linking protobuf")]

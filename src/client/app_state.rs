@@ -919,7 +919,7 @@ impl Client {
     // retain snapshot bootstrap, so the host must select a profile explicitly.
     fn authoritative_app_state(&self) -> Result<bool, AppStateSyncFailure> {
         #[cfg(feature = "mobile-core")]
-        if let Some(session) = &self.mobile_session {
+        if let Some(session) = self.primary_mobile_session() {
             session.validate_device(&self.persistence_manager.get_device_snapshot())?;
             return match session.app_state_policy() {
                 Some(crate::MobileAppStatePolicy::AuthoritativeZapo) => Ok(true),
@@ -934,7 +934,8 @@ impl Client {
             .persistence_manager
             .get_device_snapshot()
             .mobile_session
-            .is_some()
+            .as_ref()
+            .is_some_and(|binding| binding.role == wacore::store::StoredMobileRole::Primary)
         {
             return Err(AppStateSyncFailureKind::PolicyRequired(
                 "primary app-state requires a configured mobile session",

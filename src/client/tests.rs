@@ -3824,10 +3824,8 @@ fn client_size_pins_runtime_cache_config_saving() {
     }
     #[cfg(feature = "mobile-core")]
     {
-        // These are separate fields, not an independently aligned tuple. In
-        // the x86_64 test layout the four-byte handshake counter fits existing
-        // scalar/tail padding; only the shared pointer extends Client.
-        expected += size_of::<Option<Arc<crate::RegisteredMobileSession>>>();
+        // Count the primary/companion discriminant together with its session handle.
+        expected += size_of::<Option<crate::mobile_session::MobileSession>>();
     }
     #[cfg(feature = "bench-harness")]
     {

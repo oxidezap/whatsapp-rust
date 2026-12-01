@@ -6,8 +6,94 @@ use wacore::mobile::{
     MobileEnvironment, MobileLoginOptions, MobileLoginProfile, MobileNoisePrologue,
     MobileNoiseTrust, MobileSessionError, RegistrationIdentity,
 };
-use wacore::store::{Device, StoredMobilePlatform};
+use wacore::store::{Device, StoredMobilePlatform, StoredMobileRole};
 use wacore::sync_marker::MaybeSendSync;
+
+#[path = "mobile/companion_session.rs"]
+mod companion;
+pub use companion::{MobileCompanionProvisionError, MobileCompanionSession};
+
+#[derive(Clone)]
+pub(crate) enum MobileSession {
+    Primary(Arc<RegisteredMobileSession>),
+    Companion(Arc<MobileCompanionSession>),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MobileSessionRef<'a> {
+    Primary(&'a RegisteredMobileSession),
+    Companion(&'a MobileCompanionSession),
+}
+
+impl MobileSession {
+    pub(crate) fn primary(&self) -> Option<&Arc<RegisteredMobileSession>> {
+        match self {
+            Self::Primary(session) => Some(session),
+            Self::Companion(_) => None,
+        }
+    }
+    pub(crate) fn companion(&self) -> Option<&Arc<MobileCompanionSession>> {
+        match self {
+            Self::Companion(session) => Some(session),
+            Self::Primary(_) => None,
+        }
+    }
+    pub(crate) fn view(&self) -> MobileSessionRef<'_> {
+        match self {
+            Self::Primary(session) => MobileSessionRef::Primary(session),
+            Self::Companion(session) => MobileSessionRef::Companion(session),
+        }
+    }
+    pub(crate) fn validate_device(&self, device: &Device) -> Result<(), MobileSessionError> {
+        self.view().validate_device(device)
+    }
+    pub(crate) fn media_http_profile(&self) -> Option<&wacore::download::MobileMediaHttpProfile> {
+        self.view().configuration().media_http_profile.as_deref()
+    }
+}
+
+impl<'a> MobileSessionRef<'a> {
+    fn configuration(self) -> &'a MobileConnectionConfiguration {
+        match self {
+            Self::Primary(session) => &session.connection,
+            Self::Companion(session) => &session.connection,
+        }
+    }
+    pub(crate) fn validate_device(self, device: &Device) -> Result<(), MobileSessionError> {
+        match self {
+            Self::Primary(session) => session.validate_device(device),
+            Self::Companion(session) => session.validate_device(device),
+        }
+    }
+    pub(crate) fn encode_attempt_payload(
+        self,
+        device: &Device,
+        attempt: u32,
+    ) -> Result<Vec<u8>, MobileSessionError> {
+        match self {
+            Self::Primary(session) => session.encode_attempt_payload(device, attempt),
+            Self::Companion(session) => session.encode_attempt_payload(device, attempt),
+        }
+    }
+    pub(crate) fn prologue(self) -> MobileNoisePrologue {
+        self.configuration().prologue
+    }
+    pub(crate) fn trust(self) -> MobileNoiseTrust {
+        self.configuration().trust
+    }
+    pub(crate) fn fresh_ephemeral_key(self) -> Result<KeyPair, MobileSessionError> {
+        self.configuration().ephemeral_keys.generate()
+    }
+}
+
+impl wacore::stats::HeapSize for MobileSession {
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Primary(session) => session.heap_bytes(),
+            Self::Companion(session) => session.heap_bytes(),
+        }
+    }
+}
 
 /// Hosts provide fresh ephemeral keys on every connection, including reconnects.
 /// Implementations must use their host's cryptographic entropy source.
@@ -105,20 +191,24 @@ pub enum MobileAppStatePolicy {
     AuthoritativeZapo,
 }
 
-/// Immutable connection profile bound to one account, key identity and environment.
-/// No Web defaults, ambient entropy, or endpoint discovery are applied.
-pub struct RegisteredMobileSession {
+struct MobileConnectionConfiguration {
     media_http_profile: Option<Arc<wacore::download::MobileMediaHttpProfile>>,
-    app_state_policy: Option<MobileAppStatePolicy>,
     environment: MobileEnvironment,
     profile: MobileLoginProfile,
     options: MobileLoginOptions,
     options_provider: Option<Arc<dyn MobileLoginOptionsProvider>>,
-    username: u64,
-    identity: RegistrationIdentity,
     prologue: MobileNoisePrologue,
     trust: MobileNoiseTrust,
     ephemeral_keys: Arc<dyn MobileEphemeralKeyProvider>,
+}
+
+/// Immutable primary profile bound to one account, key identity and environment.
+/// No Web defaults, ambient entropy, or endpoint discovery are applied.
+pub struct RegisteredMobileSession {
+    connection: MobileConnectionConfiguration,
+    app_state_policy: Option<MobileAppStatePolicy>,
+    username: u64,
+    identity: RegistrationIdentity,
     app_state_key: Option<crate::mobile_primary::PrimaryAppStateKeyInput>,
     primary_identity_policy: Option<wacore::send::PrimaryDeviceIdentityPolicy>,
     self_identity_profile: wacore::mobile::primary::PrimarySelfIdentityProfile,
@@ -156,7 +246,7 @@ impl RegisteredMobileSession {
         mut self,
         policy: wacore::mobile::MobileCertificateExpiryPolicy,
     ) -> Self {
-        self.trust = self.trust.with_expiry_policy(policy);
+        self.connection.trust = self.connection.trust.with_expiry_policy(policy);
         self
     }
 
@@ -196,7 +286,7 @@ impl RegisteredMobileSession {
         mut self,
         provider: Arc<dyn MobileLoginOptionsProvider>,
     ) -> Self {
-        self.options_provider = Some(provider);
+        self.connection.options_provider = Some(provider);
         self
     }
 
@@ -206,17 +296,12 @@ impl RegisteredMobileSession {
         zero_based_attempt: u32,
     ) -> Result<Vec<u8>, MobileSessionError> {
         self.validate_device(device)?;
-        let options = match &self.options_provider {
-            Some(provider) => provider.options(
-                MobileLoginAttempt {
-                    device,
-                    zero_based_attempt,
-                },
-                &self.options,
-            )?,
-            None => self.options.clone(),
-        };
-        self.profile.encode_payload(self.username, &options)
+        let options = self
+            .connection
+            .attempt_options(device, zero_based_attempt)?;
+        self.connection
+            .profile
+            .encode_payload(self.username, &options)
     }
 
     /// Select primary device-identity attachment explicitly for the qualified profile.
@@ -259,19 +344,17 @@ impl RegisteredMobileSession {
         ephemeral_keys: Arc<dyn MobileEphemeralKeyProvider>,
     ) -> Result<Self, MobileSessionError> {
         profile.build_payload(username, &options)?;
-        let trust = MobileNoiseTrust::new(*environment.trust().noise_root())?;
         Ok(Self {
-            media_http_profile: None,
+            connection: MobileConnectionConfiguration::new(
+                environment,
+                profile,
+                options,
+                prologue,
+                ephemeral_keys,
+            )?,
             app_state_policy: None,
-            environment,
-            profile,
-            options,
-            options_provider: None,
             username,
             identity,
-            prologue,
-            trust,
-            ephemeral_keys,
             app_state_key: None,
             primary_identity_policy: None,
             self_identity_profile:
@@ -284,35 +367,37 @@ impl RegisteredMobileSession {
         mut self,
         profile: Arc<wacore::download::MobileMediaHttpProfile>,
     ) -> Self {
-        self.media_http_profile = Some(profile);
+        self.connection.media_http_profile = Some(profile);
         self
     }
     pub fn media_http_profile(&self) -> Option<&wacore::download::MobileMediaHttpProfile> {
-        self.media_http_profile.as_deref()
+        self.connection.media_http_profile.as_deref()
     }
 
     pub fn environment(&self) -> &MobileEnvironment {
-        &self.environment
+        &self.connection.environment
     }
     pub fn profile(&self) -> &MobileLoginProfile {
-        &self.profile
+        &self.connection.profile
     }
     pub fn username(&self) -> u64 {
         self.username
     }
     pub fn prologue(&self) -> MobileNoisePrologue {
-        self.prologue
+        self.connection.prologue
     }
     pub fn trust(&self) -> MobileNoiseTrust {
-        self.trust
+        self.connection.trust
     }
     pub fn fresh_ephemeral_key(&self) -> Result<KeyPair, MobileSessionError> {
-        self.ephemeral_keys.generate()
+        self.connection.ephemeral_keys.generate()
     }
     /// Encode configured fields for offline inspection without invoking the host policy.
     /// Connections use `encode_attempt_payload` with a validated snapshot and attempt counter.
     pub fn encode_payload(&self) -> Result<Vec<u8>, MobileSessionError> {
-        self.profile.encode_payload(self.username, &self.options)
+        self.connection
+            .profile
+            .encode_payload(self.username, &self.connection.options)
     }
 
     /// Fail before sending any bytes when persisted credentials belong elsewhere.
@@ -322,9 +407,8 @@ impl RegisteredMobileSession {
                 "primary_identity_policy",
             ));
         }
-        device
-            .validate_mobile_session()
-            .map_err(|_| MobileSessionError::InvalidKeyMaterial)?;
+        self.connection
+            .validate_binding(device, self.identity, StoredMobileRole::Primary)?;
         let pn = device
             .pn
             .as_ref()
@@ -333,13 +417,64 @@ impl RegisteredMobileSession {
             || pn.device != 0
             || pn.agent != 0
             || pn.integrator != 0
-            || pn.user.as_str() != self.username.to_string()
+            || pn.user.parse::<u64>().ok() != Some(self.username)
         {
             return Err(MobileSessionError::InvalidUsername);
         }
+        Ok(())
+    }
+}
+
+impl MobileConnectionConfiguration {
+    fn new(
+        environment: MobileEnvironment,
+        profile: MobileLoginProfile,
+        options: MobileLoginOptions,
+        prologue: MobileNoisePrologue,
+        ephemeral_keys: Arc<dyn MobileEphemeralKeyProvider>,
+    ) -> Result<Self, MobileSessionError> {
+        let trust = MobileNoiseTrust::new(*environment.trust().noise_root())?;
+        Ok(Self {
+            media_http_profile: None,
+            environment,
+            profile,
+            options,
+            options_provider: None,
+            prologue,
+            trust,
+            ephemeral_keys,
+        })
+    }
+
+    fn attempt_options(
+        &self,
+        device: &Device,
+        zero_based_attempt: u32,
+    ) -> Result<MobileLoginOptions, MobileSessionError> {
+        match &self.options_provider {
+            Some(provider) => provider.options(
+                MobileLoginAttempt {
+                    device,
+                    zero_based_attempt,
+                },
+                &self.options,
+            ),
+            None => Ok(self.options.clone()),
+        }
+    }
+
+    fn validate_binding(
+        &self,
+        device: &Device,
+        identity: RegistrationIdentity,
+        role: StoredMobileRole,
+    ) -> Result<(), MobileSessionError> {
+        device
+            .validate_mobile_session()
+            .map_err(|_| MobileSessionError::InvalidKeyMaterial)?;
         let identity_key: [u8; 32] = *device.identity_key.public_key.public_key_bytes();
         let noise_key: [u8; 32] = *device.noise_key.public_key.public_key_bytes();
-        if RegistrationIdentity::from_public_keys(&identity_key, &noise_key) != self.identity {
+        if RegistrationIdentity::from_public_keys(&identity_key, &noise_key) != identity {
             return Err(MobileSessionError::InvalidKeyMaterial);
         }
         let binding = device
@@ -349,7 +484,21 @@ impl RegisteredMobileSession {
         binding
             .validate()
             .map_err(|_| MobileSessionError::InvalidProfile("mobile_session"))?;
-        let expected_platform = match self.profile.user_agent().platform {
+        if binding.environment_hash != *self.environment.binding().as_bytes()
+            || binding.identity_hash != *identity.as_bytes()
+            || binding.platform != self.stored_platform()?
+            || binding.role != role
+            || role == StoredMobileRole::Companion
+                && binding.companion_installation
+                    != Some(self.profile.companion_installation_binding())
+        {
+            return Err(MobileSessionError::InvalidProfile("mobile_session_binding"));
+        }
+        Ok(())
+    }
+
+    fn stored_platform(&self) -> Result<StoredMobilePlatform, MobileSessionError> {
+        Ok(match self.profile.user_agent().platform {
             Some(waproto::whatsapp::client_payload::user_agent::Platform::ANDROID) => {
                 StoredMobilePlatform::Android
             }
@@ -363,18 +512,17 @@ impl RegisteredMobileSession {
                 StoredMobilePlatform::IosBusiness
             }
             _ => return Err(MobileSessionError::InvalidProfile("platform")),
-        };
-        if binding.environment_hash != *self.environment.binding().as_bytes()
-            || binding.identity_hash != *self.identity.as_bytes()
-            || binding.platform != expected_platform
-        {
-            return Err(MobileSessionError::InvalidProfile("mobile_session_binding"));
-        }
-        Ok(())
+        })
     }
 }
 
 impl wacore::stats::HeapSize for RegisteredMobileSession {
+    fn heap_bytes(&self) -> usize {
+        self.connection.heap_bytes()
+    }
+}
+
+impl wacore::stats::HeapSize for MobileConnectionConfiguration {
     fn heap_bytes(&self) -> usize {
         let arc_header = 2 * size_of::<usize>();
         self.environment.heap_bytes()
@@ -408,7 +556,7 @@ mod tests {
             Err(MobileSessionError::InvalidKeyMaterial)
         }
     }
-    fn config(device: &Device, env_id: &str) -> RegisteredMobileSession {
+    pub(super) fn config(device: &Device, env_id: &str) -> RegisteredMobileSession {
         config_with_noise_root(device, env_id, [2; 32])
     }
     fn config_with_noise_root(
@@ -460,9 +608,9 @@ mod tests {
         let mut push_name = String::with_capacity(4096);
         push_name.push_str("synthetic");
         let push_capacity = push_name.capacity();
-        session.options = MobileLoginOptions::builder().push_name(push_name).build();
+        session.connection.options = MobileLoginOptions::builder().push_name(push_name).build();
         assert_eq!(session.heap_bytes(), before + push_capacity);
-        assert!(session.profile.app_version().heap_bytes() >= 3 * size_of::<u32>());
+        assert!(session.profile().app_version().heap_bytes() >= 3 * size_of::<u32>());
 
         let before_media = session.heap_bytes();
         let mut route = String::with_capacity(4096);

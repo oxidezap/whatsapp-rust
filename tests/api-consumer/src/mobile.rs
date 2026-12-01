@@ -82,7 +82,7 @@ pub fn exercise_login_payload() -> Result<(), Box<dyn std::error::Error>> {
         .prologue(MobileNoisePrologue::new(3))
         .ephemeral_keys(Arc::new(NoConnectionEntropy))
         .build()?
-    .with_primary_identity_policy(PrimaryDeviceIdentityPolicy::Omit);
+        .with_primary_identity_policy(PrimaryDeviceIdentityPolicy::Omit);
     assert_eq!(session.encode_payload()?, encoded);
     Ok(())
 }
@@ -135,7 +135,12 @@ pub fn primary_bot_builder(
     transport: std::sync::Arc<dyn whatsapp_rust::transport::TransportFactory>,
     runtime: std::sync::Arc<dyn whatsapp_rust::Runtime>,
     http: std::sync::Arc<dyn whatsapp_rust::http::HttpClient>,
-) -> whatsapp_rust::bot::BotBuilder<whatsapp_rust::bot::Provided, whatsapp_rust::bot::Provided, whatsapp_rust::bot::Provided, whatsapp_rust::bot::Provided> {
+) -> whatsapp_rust::bot::BotBuilder<
+    whatsapp_rust::bot::Provided,
+    whatsapp_rust::bot::Provided,
+    whatsapp_rust::bot::Provided,
+    whatsapp_rust::bot::Provided,
+> {
     whatsapp_rust::bot::Bot::builder()
         .with_backend_arc(backend)
         .with_mobile_session(session, transport)
@@ -197,6 +202,13 @@ mod tests {
     fn registration_uses_only_supplied_host_ports() {
         futures::executor::block_on(runtime_fixture::exercise_durable_registration())
             .expect("synthetic registration and durable restore");
+    }
+
+    #[cfg(feature = "mobile-ports")]
+    #[test]
+    fn native_companion_provisions_and_encodes_without_registration_or_native_ports() {
+        futures::executor::block_on(runtime_fixture::exercise_native_companion())
+            .expect("native companion provisioning through isolated public APIs");
     }
 
     #[test]

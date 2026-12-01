@@ -9,12 +9,24 @@ the maintained target checks.
 
 ## Host configuration
 
-QR login uses the existing companion flow, including its QR rotation, pairing
-proof verification and durable credentials. It keeps the account's primary phone
-registered. Use the normal `Bot::builder` and `on_qr_code` path, as in
-`examples/demo.rs`, with a separate companion storage namespace. Enabling
-`mobile-core` does not switch that client into the primary role. This companion
-flow uses WebSocket; it does not qualify Android companion login over native TCP.
+Both companion roles keep the account's primary phone registered. The normal
+`Bot::builder` and `on_qr_code` path uses WebSocket. Native companion login uses
+`MobileCompanionSession` with explicit phone DeviceProps, application version,
+QR platform and transport. Provision caller-supplied keys in a fresh dedicated
+namespace before building that client. Neither path performs phone registration.
+Native companion credentials pin their environment, keys and installation IDs;
+restoration verifies both ADV signatures and the assigned nonzero device slot.
+
+`BotBuilder::with_mobile_companion_session(session, transport_factory)` uses the
+shared QR and code handlers with native metadata. Code login additionally
+requires an explicit pairing display. The native pair-success handler validates
+the proposed identities and persists credentials before `pair-device-sign`.
+Connection retirement cancels acknowledgement, retains an initiated save, and
+the next native connect settles it before opening a transport. Replies retain
+their original socket even if another socket replaces it at the same generation.
+The native lifecycle test runs encrypted XX, QR publication, signed pairing,
+restore and 515 recycle through the SDK. It is synthetic protocol evidence,
+not authenticated acceptance by the production phone service.
 
 A registered mobile primary uses `RegisteredMobileSession`, its native protocol
 profile and an explicit transport. It can approve other companions through

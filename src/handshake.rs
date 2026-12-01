@@ -29,6 +29,28 @@ pub async fn do_mobile_handshake(
     session: &crate::mobile_session::RegisteredMobileSession,
     zero_based_attempt: u32,
 ) -> Result<Arc<NoiseSocket>> {
+    do_mobile_handshake_for_session(
+        runtime,
+        persistence_manager,
+        transport,
+        transport_events,
+        observers,
+        crate::mobile_session::MobileSessionRef::Primary(session),
+        zero_based_attempt,
+    )
+    .await
+}
+
+#[cfg(feature = "mobile-core")]
+pub(crate) async fn do_mobile_handshake_for_session(
+    runtime: Arc<dyn Runtime>,
+    persistence_manager: &PersistenceManager,
+    transport: Arc<dyn Transport>,
+    transport_events: &mut async_channel::Receiver<TransportEvent>,
+    observers: crate::socket::noise_socket::SendObservers,
+    session: crate::mobile_session::MobileSessionRef<'_>,
+    zero_based_attempt: u32,
+) -> Result<Arc<NoiseSocket>> {
     use wacore::mobile::MobileSessionError;
     use wacore::mobile::MobileXxHandshake;
     let clock = runtime
@@ -558,10 +580,13 @@ mod mobile_transport_tests {
         runtime: Arc<dyn Runtime>,
     }
     async fn fixture() -> Fixture {
+        let clock: Arc<dyn wacore::time::Clock> = Arc::new(Clock(100_000));
         let pm = Arc::new(
-            PersistenceManager::new(crate::test_utils::create_test_backend().await)
-                .await
-                .unwrap(),
+            PersistenceManager::new(Arc::new(
+                wacore::store::InMemoryBackend::new().with_clock(clock.clone()),
+            ))
+            .await
+            .unwrap(),
         );
         pm.process_command(DeviceCommand::SetId(Some(
             "12345@s.whatsapp.net".parse().unwrap(),
@@ -626,7 +651,7 @@ mod mobile_transport_tests {
             events,
             runtime: Arc::new(wacore::runtime::ClockedRuntime::new(
                 Arc::new(crate::TokioRuntime),
-                Arc::new(Clock(100_000)),
+                clock,
             )),
         }
     }
@@ -692,11 +717,25 @@ mod mobile_transport_tests {
         incoming: &async_channel::Sender<TransportEvent>,
         mismatch: bool,
     ) -> (NoiseState, KeyPair) {
+        peer_response_for_attempt(first, incoming, mismatch, 44).await
+    }
+
+    async fn peer_response_for_attempt(
+        first: Bytes,
+        incoming: &async_channel::Sender<TransportEvent>,
+        mismatch: bool,
+        expected_ephemeral: u8,
+    ) -> (NoiseState, KeyPair) {
         assert_eq!(&first[..4], &[b'W', b'A', 5, 3]);
         let hello = waproto::codec::handshake_message_decode(unframe(&first[4..])).unwrap();
         assert_eq!(
             hello.client_hello.ephemeral.as_deref(),
-            Some(key(44).public_key.public_key_bytes().as_slice())
+            Some(
+                key(expected_ephemeral)
+                    .public_key
+                    .public_key_bytes()
+                    .as_slice()
+            )
         );
         let client =
             PublicKey::from_djb_public_key_bytes(hello.client_hello.ephemeral.as_ref().unwrap())
@@ -824,6 +863,321 @@ mod mobile_transport_tests {
             ))
         ));
         assert!(f.outbound.try_recv().is_err());
+    }
+
+    type TransportAttempt = (Arc<dyn Transport>, async_channel::Receiver<TransportEvent>);
+    struct Attempts(std::sync::Mutex<std::collections::VecDeque<TransportAttempt>>);
+
+    #[async_trait::async_trait]
+    impl crate::transport::TransportFactory for Attempts {
+        async fn create_transport(
+            &self,
+        ) -> std::result::Result<TransportAttempt, crate::transport::TransportError> {
+            self.0
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| "unexpected native transport attempt".into())
+        }
+    }
+
+    struct CountHttp(Arc<std::sync::atomic::AtomicUsize>);
+    #[async_trait::async_trait]
+    impl crate::http::HttpClient for CountHttp {
+        async fn execute(
+            &self,
+            _: crate::http::HttpRequest,
+        ) -> std::result::Result<crate::http::HttpResponse, crate::http::HttpError> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err(crate::http::HttpError::adapter(std::io::Error::other(
+                "native login must not fetch Web metadata",
+            )))
+        }
+    }
+
+    async fn complete_native_peer(
+        outbound: &async_channel::Receiver<Bytes>,
+        incoming: &async_channel::Sender<TransportEvent>,
+        expected_ephemeral: u8,
+        expected_static: &[u8; 32],
+    ) -> (wa::ClientPayload, wacore::noise::NoiseKeys) {
+        let (mut noise, ephemeral) = peer_response_for_attempt(
+            outbound.recv().await.unwrap(),
+            incoming,
+            false,
+            expected_ephemeral,
+        )
+        .await;
+        let finish = outbound.recv().await.unwrap();
+        let finish = waproto::codec::handshake_message_decode(unframe(&finish)).unwrap();
+        let client_static = noise
+            .decrypt(finish.client_finish.r#static.as_ref().unwrap())
+            .unwrap();
+        assert_eq!(client_static, expected_static);
+        noise
+            .mix_key(
+                &ephemeral
+                    .private_key
+                    .calculate_agreement(
+                        &PublicKey::from_djb_public_key_bytes(&client_static).unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap();
+        let payload = noise
+            .decrypt(finish.client_finish.payload.as_ref().unwrap())
+            .unwrap();
+        (
+            waproto::codec::client_payload_decode(&payload).unwrap(),
+            noise.split().unwrap(),
+        )
+    }
+
+    async fn send_native_node(
+        incoming: &async_channel::Sender<TransportEvent>,
+        key: &NoiseCipher,
+        counter: u32,
+        node: wacore_binary::Node,
+    ) {
+        let plaintext = wacore_binary::marshal::marshal(&node).unwrap();
+        let encrypted = key.encrypt_with_counter(counter, &plaintext).unwrap();
+        incoming
+            .send(TransportEvent::DataReceived(Bytes::from(frame(&encrypted))))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn native_companion_client_pairs_restores_and_reconnects_without_web_metadata() {
+        use crate::Client;
+        use crate::test_utils::{TestEventCollector, poll_until};
+        use crate::types::events::Event;
+        use wacore::companion_reg::CompanionQrPlatform;
+        use wacore_binary::builder::NodeBuilder;
+        let phase = std::sync::Mutex::new("initial provisioning");
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let f = fixture().await;
+            let device = f.pm.get_device_snapshot();
+            let expected_static = *device.noise_key.public_key.public_key_bytes();
+            let identity = RegistrationIdentity::from_public_keys(
+                device.identity_key.public_key.public_key_bytes(),
+                &expected_static,
+            );
+            let mut props = wa::DeviceProps::default();
+            props.os = Some("Synthetic Android phone".into());
+            let mut version = wa::device_props::AppVersion::default();
+            version.primary = Some(2);
+            version.secondary = Some(26);
+            version.tertiary = Some(1);
+            props.version = waproto::protobuf::MessageField::some(version);
+            props.platform_type = Some(wa::device_props::PlatformType::ANDROID_PHONE);
+            let session = Arc::new(
+                crate::MobileCompanionSession::builder()
+                    .environment(f.config.environment().clone())
+                    .profile(f.config.profile().clone())
+                    .options(MobileLoginOptions::default())
+                    .identity(identity)
+                    .device_props(props)
+                    .qr_platform(CompanionQrPlatform::ANDROID_PHONE)
+                    .prologue(f.config.prologue())
+                    .ephemeral_keys(Arc::new(Ephemeral(std::sync::atomic::AtomicU8::new(44))))
+                    .build()
+                    .unwrap(),
+            );
+            let backend = Arc::new(
+                wacore::store::InMemoryBackend::new()
+                    .with_clock(f.runtime.instance_clock().unwrap().clone()),
+            );
+            session
+                .provision(
+                    backend.clone(),
+                    wacore::store::MobileDeviceKeys {
+                        registration_id: device.registration_id,
+                        noise_key: device.noise_key.clone(),
+                        identity_key: device.identity_key.clone(),
+                        signed_pre_key: device.signed_pre_key.clone(),
+                        signed_pre_key_id: device.signed_pre_key_id,
+                        signed_pre_key_signature: device.signed_pre_key_signature,
+                        adv_secret_key: device.adv_secret_key,
+                    },
+                )
+                .await
+                .unwrap();
+            let persistence = Arc::new(PersistenceManager::new(backend).await.unwrap());
+            let backend = persistence.get_device_snapshot().backend.clone();
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let factory = Arc::new(Attempts(std::sync::Mutex::new(
+                std::collections::VecDeque::from([(f.transport, f.events)]),
+            )));
+            let client = Client::builder()
+                .with_runtime_arc(f.runtime.clone())
+                .with_persistence_manager(persistence)
+                .with_transport_factory_arc(factory.clone())
+                .with_http_client(CountHttp(calls.clone()))
+                .with_mobile_companion_session(session.clone())
+                .build()
+                .await
+                .unwrap()
+                .into_client();
+            let events = Arc::new(TestEventCollector::default());
+            client.subscribe_handler(events.clone()).detach();
+            *phase.lock().unwrap() = "first Noise handshake";
+            let driving = async {
+                client
+                    .connect()
+                    .await
+                    .unwrap()
+                    .read_until_disconnected()
+                    .await
+            };
+            let peer = async {
+                let (payload, keys) =
+                    complete_native_peer(&f.outbound, &f.incoming, 44, &expected_static).await;
+                assert!(payload.device_pairing_data.is_set());
+                assert_eq!(payload.username, None);
+                *phase.lock().unwrap() = "pair-device acknowledgement";
+                send_native_node(
+                    &f.incoming,
+                    &keys.read,
+                    0,
+                    NodeBuilder::new("iq")
+                        .attr("from", "s.whatsapp.net")
+                        .attr("id", "native-refs")
+                        .attr("type", "set")
+                        .children([NodeBuilder::new("pair-device")
+                            .children([NodeBuilder::new("ref")
+                                .bytes(b"synthetic-native-ref".to_vec())
+                                .build()])
+                            .build()])
+                        .build(),
+                )
+                .await;
+                let ack = f.outbound.recv().await.unwrap();
+                assert!(!ack.is_empty());
+                *phase.lock().unwrap() = "QR publication";
+                poll_until("native QR publication", || {
+                    events
+                        .events()
+                        .iter()
+                        .any(|event| matches!(&**event, Event::PairingQrCode(_)))
+                })
+                .await;
+                let event = events
+                    .events()
+                    .into_iter()
+                    .find(|event| matches!(&**event, Event::PairingQrCode(_)))
+                    .unwrap();
+                let Event::PairingQrCode(qr) = &*event else {
+                    unreachable!()
+                };
+                assert_eq!(qr.code.rsplit(',').next(), Some("e"));
+                let parsed = primary::CompanionQr::parse(&qr.code).unwrap();
+                assert_eq!(parsed.noise_public_key(), &expected_static);
+                *phase.lock().unwrap() = "pair-device-sign acknowledgement";
+                send_native_node(
+                    &f.incoming,
+                    &keys.read,
+                    1,
+                    crate::pair::signed_pair_success(&client),
+                )
+                .await;
+                let response = f.outbound.recv().await.unwrap();
+                let mut plaintext = unframe(&response).to_vec();
+                keys.write
+                    .decrypt_in_place_with_counter(1, &mut plaintext)
+                    .unwrap();
+                let bytes = wacore_binary::util::unpack(&plaintext).unwrap();
+                let node = wacore_binary::OwnedNodeRef::new(bytes.into_owned()).unwrap();
+                assert!(
+                    node.get()
+                        .get_optional_child_by_tag(&["pair-device-sign"])
+                        .is_some()
+                );
+                assert!(backend.load().await.unwrap().unwrap().account.is_some());
+                send_native_node(
+                    &f.incoming,
+                    &keys.read,
+                    2,
+                    NodeBuilder::new("stream:error").attr("code", "515").build(),
+                )
+                .await;
+                *phase.lock().unwrap() = "first connection cleanup";
+            };
+            let (ended, ()) = futures::join!(driving, peer);
+            assert!(ended.is_none());
+            assert!(
+                events
+                    .events()
+                    .iter()
+                    .any(|event| matches!(&**event, Event::PairSuccess(_)))
+            );
+            *phase.lock().unwrap() = "first client shutdown";
+            assert!(client.shutdown().await.device.is_ok());
+            drop(client);
+            let restored = Arc::new(PersistenceManager::new(backend).await.unwrap());
+            session
+                .validate_device(&restored.get_device_snapshot())
+                .unwrap();
+            let client = Client::builder()
+                .with_runtime_arc(f.runtime.clone())
+                .with_persistence_manager(restored)
+                .with_transport_factory_arc(factory.clone())
+                .with_http_client(CountHttp(calls.clone()))
+                .with_mobile_companion_session(session)
+                .build()
+                .await
+                .unwrap()
+                .into_client();
+            for ephemeral in [45, 46] {
+                *phase.lock().unwrap() = if ephemeral == 45 {
+                    "restored handshake and 515"
+                } else {
+                    "handshake after 515"
+                };
+                let (send, outbound) = async_channel::bounded(8);
+                let (incoming, events) = async_channel::bounded(32);
+                factory
+                    .0
+                    .lock()
+                    .unwrap()
+                    .push_back((Arc::new(Capture(send)), events));
+                let peer = async {
+                    let (payload, keys) =
+                        complete_native_peer(&outbound, &incoming, ephemeral, &expected_static)
+                            .await;
+                    assert_eq!(payload.username, Some(15_550_001_111));
+                    assert_eq!(payload.device, Some(1));
+                    assert!(payload.device_pairing_data.is_unset());
+                    if ephemeral == 45 {
+                        send_native_node(
+                            &incoming,
+                            &keys.read,
+                            0,
+                            NodeBuilder::new("stream:error").attr("code", "515").build(),
+                        )
+                        .await;
+                    }
+                };
+                let drive = async {
+                    let connection = client.connect().await.unwrap();
+                    if ephemeral == 45 {
+                        assert!(connection.read_until_disconnected().await.is_none());
+                    }
+                };
+                futures::join!(drive, peer);
+            }
+            assert_eq!(calls.load(Ordering::Acquire), 0);
+            assert!(factory.0.lock().unwrap().is_empty());
+            *phase.lock().unwrap() = "final shutdown";
+            assert!(client.shutdown().await.device.is_ok());
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "native companion lifecycle timed out during {}",
+                *phase.lock().unwrap()
+            )
+        });
     }
     #[tokio::test]
     async fn mobile_sdk_missing_clock_rejects_without_transport_io() {

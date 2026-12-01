@@ -377,7 +377,7 @@ fn validate_signed_list(bytes: &[u8], timestamp: u64) -> Result<(), PrimaryLinkE
     }
     Ok(())
 }
-fn result(response: &NodeRef<'_>) -> Result<(), PrimaryLinkError> {
+pub(super) fn result(response: &NodeRef<'_>) -> Result<(), PrimaryLinkError> {
     if response.tag != "iq" || response.attrs().optional_string("type").as_deref() != Some("result")
     {
         return Err(PrimaryLinkError::InvalidResponse("expected IQ result"));

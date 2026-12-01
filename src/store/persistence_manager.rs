@@ -211,7 +211,9 @@ impl PersistenceManager {
     ) -> Result<(), StoreError> {
         expected.validate()?;
         next.validate()?;
-        if expected.environment_hash != next.environment_hash
+        if expected.role != wacore::store::StoredMobileRole::Primary
+            || next.role != wacore::store::StoredMobileRole::Primary
+            || expected.environment_hash != next.environment_hash
             || expected.identity_hash != next.identity_hash
             || expected.platform != next.platform
             || expected.role != next.role
@@ -294,7 +296,12 @@ impl PersistenceManager {
     ) -> Result<Vec<u8>, StoreError> {
         let device = self.device.write().await;
         device.core.validate_mobile_session()?;
-        if device.pn.is_none() {
+        if device.pn.is_none()
+            || device
+                .mobile_session
+                .as_ref()
+                .is_none_or(|binding| binding.role != wacore::store::StoredMobileRole::Primary)
+        {
             return Err(StoreError::InvalidConfig(
                 "primary app-state initialization requires registered identity".into(),
             ));

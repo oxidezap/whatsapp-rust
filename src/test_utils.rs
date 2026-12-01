@@ -732,7 +732,6 @@ pub(crate) async fn create_iq_test_client_with_http(
     Arc<crate::transport::mock::CapturingMockTransport>,
 ) {
     use crate::transport::mock::CapturingMockTransportFactory;
-    use wacore::handshake::NoiseCipher;
 
     let pm = Arc::new(
         PersistenceManager::new(backend)
@@ -752,6 +751,16 @@ pub(crate) async fn create_iq_test_client_with_http(
         .expect("test client should build")
         .into_parts();
 
+    install_iq_test_socket(&client, transport.clone());
+    (client, transport)
+}
+
+#[cfg(test)]
+pub(crate) fn install_iq_test_socket(
+    client: &Arc<Client>,
+    transport: Arc<crate::transport::mock::CapturingMockTransport>,
+) {
+    use wacore::handshake::NoiseCipher;
     // Wired to the client's own observers like the real socket is, so per-frame
     // bookkeeping and sent-frame forwarding are part of what tests observe.
     let noise_socket = crate::socket::NoiseSocket::with_observers(
@@ -766,8 +775,6 @@ pub(crate) async fn create_iq_test_client_with_http(
     client.set_connected_for_test(true);
     client.set_driver_running_for_test(true, std::sync::atomic::Ordering::Release);
     client.enter_live_mode_for_tests();
-
-    (client, transport)
 }
 
 #[cfg(test)]

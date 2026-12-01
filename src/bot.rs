@@ -861,6 +861,20 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
         self.cast()
     }
 
+    /// Link as a native mobile companion using the shared QR/pairing flow.
+    #[cfg(feature = "mobile-core")]
+    pub fn with_mobile_companion_session(
+        mut self,
+        session: Arc<crate::MobileCompanionSession>,
+        transport: Arc<dyn crate::transport::TransportFactory>,
+    ) -> BotBuilder<B, Provided, H, R> {
+        self.client_builder = self
+            .client_builder
+            .with_mobile_companion_session(session)
+            .with_transport_factory_arc(transport);
+        self.cast()
+    }
+
     /// Share an already-erased transport without wrapping it in another Arc.
     pub fn with_transport_factory_arc(
         mut self,
@@ -1735,7 +1749,16 @@ impl BotBuilder<Provided, Provided, Provided, Provided> {
     )]
     async fn build_graph(self) -> Result<Bot, BotBuilderError> {
         #[cfg(feature = "mobile-core")]
-        if self.client_builder.has_mobile_session() && self.pair_code_options.is_some() {
+        if let (Some(session), Some(options)) = (
+            self.client_builder.mobile_companion_session(),
+            self.pair_code_options.as_ref(),
+        ) {
+            session
+                .pairing_metadata(options)
+                .map_err(ClientBuilderError::MobileSession)?;
+        }
+        #[cfg(feature = "mobile-core")]
+        if self.client_builder.has_primary_mobile_session() && self.pair_code_options.is_some() {
             return Err(ClientBuilderError::MobileSessionConfiguration(
                 "primary sessions cannot request companion pairing codes",
             )
@@ -1821,7 +1844,7 @@ mod tests {
         let backend = crate::test_utils::primary_test_backend();
         let (source, transport) =
             crate::test_utils::create_primary_iq_test_client_with_backend(backend.clone()).await;
-        let session = source.mobile_session.as_ref().unwrap().clone();
+        let session = source.primary_mobile_session().unwrap().clone();
         let factory: Arc<dyn crate::transport::TransportFactory> =
             Arc::new(crate::transport::mock::MockTransportFactory::new());
         let build = |runtime| {
@@ -1837,7 +1860,7 @@ mod tests {
         let client = bot.client();
         assert!(client.is_mobile_primary());
         assert!(Arc::ptr_eq(
-            client.mobile_session.as_ref().unwrap(),
+            client.primary_mobile_session().unwrap(),
             &session
         ));
         assert!(Arc::ptr_eq(&client.transport_factory, &factory));
@@ -1866,7 +1889,7 @@ mod tests {
         let result = Bot::builder()
             .with_backend_arc(backend.clone())
             .with_mobile_session(
-                source.mobile_session.as_ref().unwrap().clone(),
+                source.primary_mobile_session().unwrap().clone(),
                 Arc::new(crate::transport::mock::MockTransportFactory::new()),
             )
             .with_runtime_arc(source.runtime.clone())

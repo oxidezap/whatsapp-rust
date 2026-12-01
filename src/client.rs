@@ -1465,6 +1465,12 @@ pub enum ConnectStage {
     Ready,
 }
 
+#[cfg(feature = "mobile-core")]
+pub(crate) enum MobileConnectionFailure<'a> {
+    PrimaryAppState,
+    PairingPersistence(&'a Arc<NoiseSocket>),
+}
+
 impl std::fmt::Display for ConnectStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let stage = match self {
@@ -1482,6 +1488,9 @@ impl std::fmt::Display for ConnectStage {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ConnectError {
+    #[cfg(feature = "mobile-core")]
+    #[error("failed to persist mobile credentials before connecting")]
+    Persistence(#[source] crate::store::error::StoreError),
     #[cfg(feature = "mobile-core")]
     #[error("{0}")]
     PrimaryMobile(#[from] crate::mobile_primary::PrimaryManagementError),
@@ -1583,7 +1592,7 @@ impl ConnectError {
         match self {
             ConnectError::Timeout { .. } => true,
             #[cfg(feature = "mobile-core")]
-            ConnectError::PrimaryMobile(_) => false,
+            ConnectError::PrimaryMobile(_) | ConnectError::Persistence(_) => false,
             ConnectError::Handshake(handshake) => handshake.is_timeout(),
             ConnectError::InvalidSessionRole
             | ConnectError::AlreadyConnected
@@ -2131,7 +2140,7 @@ pub struct Client {
     /// change under an in-flight handshake.
     pub(crate) noise_cert_policy: wacore::handshake::NoiseCertPolicy,
     #[cfg(feature = "mobile-core")]
-    pub(crate) mobile_session: Option<Arc<crate::RegisteredMobileSession>>,
+    pub(crate) mobile_session: Option<crate::mobile_session::MobileSession>,
     /// Reserved XX attempts per client; failed pre-dial attempts do not advance it.
     #[cfg(feature = "mobile-core")]
     pub(crate) mobile_handshake_attempts: AtomicU32,

@@ -7,6 +7,43 @@ use waproto::whatsapp as wa;
 /// Concatenate with `make_qr_data` output to get a scannable deep-link URL.
 pub const NATIVE_CAMERA_DEEP_LINK_PREFIX: &str = "https://wa.me/settings/linked_devices#";
 
+/// Validated QR platform byte. Native profiles select their pinned identifier
+/// explicitly instead of inheriting Web's Android-to-Chrome mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompanionQrPlatform(u8);
+
+impl CompanionQrPlatform {
+    pub const ANDROID_PHONE: Self = Self(b'e');
+    pub const ANDROID_TABLET: Self = Self(b'd');
+    pub const ANDROID_AMBIGUOUS: Self = Self(b'f');
+
+    pub fn from_wire_byte(value: u8) -> Option<Self> {
+        (value.is_ascii_alphanumeric() && value != b'0').then_some(Self(value))
+    }
+
+    pub const fn wire_byte(self) -> u8 {
+        self.0
+    }
+}
+
+impl From<CompanionWebClientType> for CompanionQrPlatform {
+    fn from(value: CompanionWebClientType) -> Self {
+        Self(value.wire_byte())
+    }
+}
+
+impl std::fmt::Display for CompanionQrPlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", char::from(self.0))
+    }
+}
+
+impl serde::Serialize for CompanionQrPlatform {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_char(char::from(self.wire_byte()))
+    }
+}
+
 /// Web codes follow `WAWebCompanionRegClientUtils.DEVICE_PLATFORM`.
 /// Android letters need server-side attestation, so they're reachable
 /// only through explicit opt-in.

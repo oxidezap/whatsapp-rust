@@ -177,7 +177,7 @@ impl Default for PairCodeOptions {
 }
 
 /// Identity of one `pair_with_code` request, minted per call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub struct PairCodeClaim(u64);
 
 impl PairCodeClaim {

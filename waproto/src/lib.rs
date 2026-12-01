@@ -667,8 +667,22 @@ pub mod codec {
     }
 
     #[inline(never)]
+    pub fn client_payload_decode(
+        bytes: &[u8],
+    ) -> Result<whatsapp::ClientPayload, crate::protobuf::DecodeError> {
+        whatsapp::ClientPayload::decode_from_slice(bytes)
+    }
+
+    #[inline(never)]
     pub fn device_props_to_vec(props: &whatsapp::DeviceProps) -> Vec<u8> {
         props.encode_to_vec()
+    }
+
+    #[inline(never)]
+    pub fn device_props_decode(
+        bytes: &[u8],
+    ) -> Result<whatsapp::DeviceProps, crate::protobuf::DecodeError> {
+        whatsapp::DeviceProps::decode_from_slice(bytes)
     }
 
     #[inline(never)]
