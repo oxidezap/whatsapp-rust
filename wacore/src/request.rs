@@ -244,11 +244,13 @@ impl RequestUtils {
 
     pub fn generate_request_id(&self) -> String {
         let count = self.id_counter.fetch_add(1, Ordering::Relaxed);
-        format!(
-            "{unique_id}-{count}",
-            unique_id = self.unique_id,
-            count = count
-        )
+        let mut buffer = itoa::Buffer::new();
+        let count = buffer.format(count);
+        let mut id = String::with_capacity(self.unique_id.len() + 1 + count.len());
+        id.push_str(&self.unique_id);
+        id.push('-');
+        id.push_str(count);
+        id
     }
 
     pub fn generate_message_id(&self, user_jid: Option<&Jid>) -> String {
@@ -315,7 +317,11 @@ impl RequestUtils {
 
     pub fn build_iq_node(&self, query: InfoQuery<'_>, req_id: Option<String>) -> Node {
         let id = req_id.unwrap_or_else(|| self.generate_request_id());
+        Self::build_iq_node_with_id(query, id.into())
+    }
 
+    /// Build an IQ stanza with the selected ID.
+    pub fn build_iq_node_with_id(query: InfoQuery<'_>, id: wacore_binary::CompactString) -> Node {
         let mut builder = NodeBuilder::new("iq")
             .attr("id", id)
             .attr("xmlns", query.namespace)
