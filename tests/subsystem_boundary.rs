@@ -11,6 +11,8 @@
 //!
 //! What it does not reach: the subsystem calling into core internals that exist
 //! only for it, and anything outside this crate's `src/`.
+//! Pure wacore protocol names may share vocabulary with an SDK subsystem.
+//! Exact protocol atoms are exempt; feature gates, paths and state names are not.
 //! `Event` variants and payload types stay in `wacore` unconditionally to preserve public construction and persisted interest bits, so a green run here does not claim the disabled build carries
 //! zero bytes of the subsystem, only zero code, state and branches of its own.
 
@@ -21,6 +23,8 @@ struct Cuttable {
     name: &'static str,
     /// The directory that owns the subsystem. Never scanned.
     owns: &'static str,
+    protocol_identifiers: &'static [&'static str],
+    protocol_literals: &'static [&'static str],
     /// Core files allowed to name it, with the number of lines that may.
     budget: &'static [(&'static str, usize)],
 }
@@ -47,6 +51,8 @@ fn is_declaration(line: &str, name: &str) -> bool {
 const CUTTABLE: &[Cuttable] = &[Cuttable {
     name: "passkey",
     owns: "src/passkey",
+    protocol_identifiers: &["PasskeyCreate", "ShortcakeWithPasskeys"],
+    protocol_literals: &["passkey-create", "shortcake-with-passkeys"],
     budget: &[
         // `pub mod passkey;` with its feature gate and its docs.rs attribute.
         ("src/lib.rs", 3),
@@ -54,6 +60,27 @@ const CUTTABLE: &[Cuttable] = &[Cuttable {
         ("src/client/subsystem.rs", 2),
     ],
 }];
+
+fn names_subsystem(line: &str, subsystem: &Cuttable) -> bool {
+    if std::iter::once(subsystem.name)
+        .chain(subsystem.protocol_literals.iter().copied())
+        .any(|feature| names_feature(line, feature))
+    {
+        return true;
+    }
+    let line = subsystem
+        .protocol_literals
+        .iter()
+        .fold(line.to_owned(), |line, atom| {
+            line.replace(&format!("\"{atom}\""), "\"\"")
+        });
+    // Keep non-ASCII suffixes attached so they cannot disguise a state identifier.
+    line.split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_')
+        .any(|word| {
+            !subsystem.protocol_identifiers.contains(&word)
+                && word.to_lowercase().contains(subsystem.name)
+        })
+}
 
 /// A subsystem the cut rule calls *coupled but disciplined*: it cannot leave the
 /// core, so it keeps gates there, and the only thing worth guarding is that the
@@ -210,7 +237,7 @@ fn the_core_does_not_name_a_cuttable_subsystem() {
             let named: Vec<(usize, &str)> = source
                 .lines()
                 .enumerate()
-                .filter(|(_, line)| line.to_lowercase().contains(subsystem.name))
+                .filter(|(_, line)| names_subsystem(line, subsystem))
                 .map(|(index, line)| (index + 1, line))
                 .collect();
             let hits: Vec<usize> = named.iter().map(|(number, _)| *number).collect();
@@ -324,5 +351,33 @@ mod shape {
                 "{line:?} is coupling, not a declaration"
             );
         }
+    }
+}
+
+#[test]
+fn protocol_vocabulary_does_not_exempt_subsystem_coupling() {
+    let subsystem = &CUTTABLE[0];
+    for line in [
+        "PairingChallengeKind::PasskeyCreate",
+        "CompanionPairingMethod::ShortcakeWithPasskeys",
+        "NodeBuilder::new(\"passkey-create\")",
+        "NodeBuilder::new(\"shortcake-with-passkeys\")",
+    ] {
+        assert!(!names_subsystem(line, subsystem), "{line}");
+    }
+    for line in [
+        "#[cfg(feature = \"passkey\")]",
+        "#[cfg(feature = \"passkey-create\")]",
+        "#[cfg(feature = \"shortcake-with-passkeys\")]",
+        "pub use crate::passkey::Passkey;",
+        "let state = self.subsystem::<crate::passkey::PasskeyCreate>();",
+        "passkey_state: Mutex<State>",
+        "struct PasskeyCreateCache;",
+        "struct PasskeyCreate缓存;",
+        "struct PasskeyCreate\u{301}Cache;",
+        "// passkey needs the event bus here",
+        "NodeBuilder::new(\"passkey-create\"); // passkey needs state",
+    ] {
+        assert!(names_subsystem(line, subsystem), "{line}");
     }
 }

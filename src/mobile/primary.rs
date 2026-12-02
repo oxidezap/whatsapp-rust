@@ -3592,7 +3592,7 @@ mod tests {
     enum SyntheticApprovalAction {
         Friction,
         DeclineOnceThenFriction,
-        Passkey,
+        PasskeyCreate,
         WrongKind,
         Decline,
         Wait,
@@ -3600,7 +3600,7 @@ mod tests {
     impl CompanionApprovalHandler for SyntheticApprovalHandler {
         fn support(&self) -> PairingChallengeSupport {
             PairingChallengeSupport::default().with(
-                if matches!(self.action, SyntheticApprovalAction::Passkey) {
+                if matches!(self.action, SyntheticApprovalAction::PasskeyCreate) {
                     PairingChallengeKind::PasskeyCreate
                 } else {
                     PairingChallengeKind::Friction
@@ -3618,7 +3618,7 @@ mod tests {
             Box::pin(async move {
                 assert_eq!(
                     challenge.kind(),
-                    if matches!(self.action, SyntheticApprovalAction::Passkey) {
+                    if matches!(self.action, SyntheticApprovalAction::PasskeyCreate) {
                         PairingChallengeKind::PasskeyCreate
                     } else {
                         PairingChallengeKind::Friction
@@ -3639,7 +3639,7 @@ mod tests {
                     SyntheticApprovalAction::Decline => {
                         Err(PrimaryManagementError::ApprovalChallengeDeclined)
                     }
-                    SyntheticApprovalAction::Passkey | SyntheticApprovalAction::WrongKind => {
+                    SyntheticApprovalAction::PasskeyCreate | SyntheticApprovalAction::WrongKind => {
                         Ok(PairingChallengeCompletion::PasskeyCreate { created: true })
                     }
                     SyntheticApprovalAction::Friction => Ok(PairingChallengeCompletion::Friction),
@@ -3733,6 +3733,177 @@ mod tests {
         assert_eq!(handler.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(wire.transport.sent_count(), 3);
         wire.close().await;
+    }
+
+    #[tokio::test]
+    async fn approval_continuation_checkpoints_each_success_before_later_work() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use wacore_binary::builder::NodeBuilder;
+
+        struct PartialHandler {
+            calls: AtomicUsize,
+            fail_store: Option<Arc<AtomicBool>>,
+        }
+        impl CompanionApprovalHandler for PartialHandler {
+            fn support(&self) -> PairingChallengeSupport {
+                PairingChallengeSupport::default()
+                    .with(PairingChallengeKind::PasskeyCreate)
+                    .with(PairingChallengeKind::Friction)
+            }
+            fn complete<'a>(
+                &'a self,
+                _: &'a Client,
+                challenge: &'a PairingChallenge,
+            ) -> wacore::runtime::BoxFuture<
+                'a,
+                Result<PairingChallengeCompletion, PrimaryManagementError>,
+            > {
+                Box::pin(async move {
+                    let previous = self.calls.fetch_add(1, Ordering::SeqCst);
+                    match challenge {
+                        PairingChallenge::PasskeyCreate { .. } => {
+                            if let Some(fail) = &self.fail_store {
+                                fail.store(true, Ordering::SeqCst);
+                            }
+                            Ok(PairingChallengeCompletion::PasskeyCreate { created: true })
+                        }
+                        PairingChallenge::Friction { .. }
+                            if previous == 1 && self.fail_store.is_none() =>
+                        {
+                            Err(PrimaryManagementError::ApprovalChallengeDeclined)
+                        }
+                        PairingChallenge::Friction { .. } => {
+                            Ok(PairingChallengeCompletion::Friction)
+                        }
+                        _ => Err(PrimaryManagementError::Invalid(
+                            "unexpected synthetic challenge",
+                        )),
+                    }
+                })
+            }
+        }
+
+        for storage_failure in [false, true] {
+            let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+            probe.backend = crate::test_utils::primary_test_backend();
+            let fail = Arc::new(AtomicBool::new(false));
+            probe.fail_before_method = Some(("save", fail.clone()));
+            let backend: Arc<dyn crate::store::Backend> = Arc::new(probe);
+            let handler = Arc::new(PartialHandler {
+                calls: 0.into(),
+                fail_store: storage_failure.then(|| fail.clone()),
+            });
+            let mut wire = Wire::with_approval(
+                backend.clone(),
+                handler.clone(),
+                std::time::Duration::from_secs(30),
+            )
+            .await;
+            wire.initialize_primary().await;
+            let (invitation, _) = continuation_invitation();
+            let approval = spawn_continuation_link(wire.client.clone(), invitation.clone());
+            let devices = wire.request(0).await;
+            wire.devices(devices.get(), None).await;
+            let first = wire.request(1).await;
+            wire.reply(
+                first.get(),
+                vec![
+                    NodeBuilder::new("retry-after-challenges")
+                        .children([
+                            NodeBuilder::new("passkey-create")
+                                .attr("created", "0")
+                                .build(),
+                            NodeBuilder::new("friction").attr("variant", "1").build(),
+                        ])
+                        .build(),
+                ],
+                false,
+            )
+            .await;
+            let error = approval.await.unwrap().unwrap_err();
+            assert!(if storage_failure {
+                matches!(error, PrimaryManagementError::Store(_))
+            } else {
+                matches!(error, PrimaryManagementError::ApprovalChallengeDeclined)
+            });
+            let expected = vec![PairingChallengeCompletion::PasskeyCreate { created: true }];
+            let journal = wire.client.mobile_primary().unwrap().state().unwrap().1;
+            let pending = journal.pending.unwrap();
+            assert_eq!(pending.stage, PrimaryOperationStage::AwaitingContinuation);
+            assert_eq!(pending.completed_challenges, expected);
+            assert!(
+                matches!(pending.continuation, Some(PairDeviceContinuation::CompleteChallenges { ref challenges }) if challenges.len() == 1 && challenges[0].kind() == PairingChallengeKind::Friction)
+            );
+            if storage_failure {
+                assert!(matches!(
+                    spawn_continuation_link(wire.client.clone(), invitation.clone())
+                        .await
+                        .unwrap(),
+                    Err(PrimaryManagementError::Store(_))
+                ));
+                assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
+                fail.store(false, Ordering::SeqCst);
+            }
+            wire.client.persistence_manager.flush().await.unwrap();
+            let saved = backend.load().await.unwrap().unwrap();
+            let persisted: PrimaryJournal = serde_json::from_slice(
+                saved
+                    .mobile_session
+                    .as_ref()
+                    .unwrap()
+                    .primary_state
+                    .as_deref()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(persisted.pending.unwrap().completed_challenges, expected);
+            wire.close().await;
+            let mut restored =
+                Wire::with_approval(backend, handler.clone(), std::time::Duration::from_secs(30))
+                    .await;
+            let resumed = spawn_continuation_link(restored.client.clone(), invitation);
+            let sent = restored.request(0).await;
+            assert!(
+                sent.get()
+                    .get_optional_child_by_tag(&[
+                        "pair-device",
+                        "challenges",
+                        "completed",
+                        "passkey-create"
+                    ])
+                    .is_some()
+            );
+            assert!(
+                sent.get()
+                    .get_optional_child_by_tag(&[
+                        "pair-device",
+                        "challenges",
+                        "completed",
+                        "friction"
+                    ])
+                    .is_some()
+            );
+            restored
+                .reply(
+                    sent.get(),
+                    vec![
+                        NodeBuilder::new("device")
+                            .attr("jid", "15550000001:2@s.whatsapp.net")
+                            .build(),
+                    ],
+                    false,
+                )
+                .await;
+            resumed.await.unwrap().unwrap();
+            assert_eq!(
+                handler.calls.load(Ordering::SeqCst),
+                if storage_failure { 2 } else { 3 }
+            );
+            restored.close().await;
+        }
     }
 
     #[tokio::test]
@@ -4073,12 +4244,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approval_continuation_uses_the_supplied_passkey_handler_and_requires_an_ack() {
+    async fn approval_continuation_uses_the_supplied_credential_handler_and_requires_an_ack() {
         use wacore_binary::builder::NodeBuilder;
         let handler = std::sync::Arc::new(SyntheticApprovalHandler {
             calls: 0.into(),
             entered: None,
-            action: SyntheticApprovalAction::Passkey,
+            action: SyntheticApprovalAction::PasskeyCreate,
         });
         let mut wire = Wire::with_approval(
             crate::test_utils::primary_test_backend(),

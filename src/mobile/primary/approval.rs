@@ -31,10 +31,10 @@ pub(super) fn validate_additional_indexes(indexes: &[u32]) -> Result<(), Primary
     Ok(())
 }
 
-/// A host must back each advertised capability with its real passkey flow or
+/// A host must back each advertised capability with its real credential flow or
 /// confirmation UI. This callback runs under the approval operation lock; do
 /// not re-enter primary mutation APIs from it. Dropping the future does not
-/// prove that platform work or a separate passkey registration was undone.
+/// prove that platform work or a separate credential registration was undone.
 pub trait CompanionApprovalHandler: MaybeSendSync + 'static {
     fn support(&self) -> PairingChallengeSupport;
     fn complete<'a>(
@@ -158,6 +158,7 @@ impl MobilePrimaryApi<'_> {
         rng: &mut R,
     ) -> Result<Jid, PrimaryManagementError> {
         if self.state()?.1.pending.is_some() {
+            self.client.persistence_manager.flush().await?;
             self.validate_pending_invitation(invitation)?;
         } else {
             self.prepare_qr_locked(
@@ -200,18 +201,27 @@ impl MobilePrimaryApi<'_> {
                         let Some(profile) = profile else {
                             return Err(required(continuation));
                         };
-                        if challenges.iter().any(|challenge| {
-                            !support.contains(challenge.kind())
-                                || answered.contains(challenge.kind())
-                                || pending
+                        let outstanding: Vec<_> = challenges
+                            .iter()
+                            .filter(|challenge| {
+                                !pending
                                     .completed_challenges
                                     .iter()
                                     .any(|completed| completed.kind() == challenge.kind())
-                        }) {
+                            })
+                            .collect();
+                        if outstanding.is_empty()
+                            || outstanding.iter().any(|challenge| {
+                                !support.contains(challenge.kind())
+                                    || answered.contains(challenge.kind())
+                            })
+                        {
                             return Err(required(continuation));
                         }
-                        let mut completions = Vec::with_capacity(challenges.len());
-                        for challenge in challenges {
+                        for challenge in outstanding {
+                            scope
+                                .ensure_current()
+                                .map_err(|_| PrimaryManagementError::StaleConnection)?;
                             let work = wacore::runtime::timeout(
                                 &*self.client.runtime,
                                 profile.timeout,
@@ -233,15 +243,11 @@ impl MobilePrimaryApi<'_> {
                                 ));
                             }
                             answered = answered.with(challenge.kind());
-                            completions.push(completion);
+                            self.store_challenge_completion(
+                                invitation, challenge, completion, scope,
+                            )
+                            .await?;
                         }
-                        self.store_challenge_completions(
-                            invitation,
-                            &continuation,
-                            completions,
-                            scope,
-                        )
-                        .await?;
                     }
                     _ => return Err(required(continuation)),
                 }
@@ -271,11 +277,11 @@ impl MobilePrimaryApi<'_> {
         )?))
     }
 
-    async fn store_challenge_completions(
+    async fn store_challenge_completion(
         &self,
         invitation: &CompanionQr,
-        expected: &PairDeviceContinuation,
-        completions: Vec<PairingChallengeCompletion>,
+        expected: &PairingChallenge,
+        completion: PairingChallengeCompletion,
         scope: &BoundConnection<'_>,
     ) -> Result<(), PrimaryManagementError> {
         self.client.persistence_manager.flush().await?;
@@ -285,19 +291,32 @@ impl MobilePrimaryApi<'_> {
             .pending
             .as_mut()
             .ok_or(PrimaryManagementError::Invalid("no pending approval"))?;
-        if pending.continuation.as_ref() != Some(expected) {
+        let Some(PairDeviceContinuation::CompleteChallenges { challenges }) =
+            pending.continuation.as_mut()
+        else {
+            return Err(PrimaryManagementError::Invalid(
+                "approval continuation changed",
+            ));
+        };
+        if !challenges.contains(expected) {
             return Err(PrimaryManagementError::Invalid(
                 "approval continuation changed",
             ));
         }
-        for completion in completions {
-            pending
+        pending
+            .completed_challenges
+            .retain(|old| old.kind() != completion.kind());
+        pending.completed_challenges.push(completion);
+        challenges.retain(|challenge| {
+            !pending
                 .completed_challenges
-                .retain(|old| old.kind() != completion.kind());
-            pending.completed_challenges.push(completion);
+                .iter()
+                .any(|completed| completed.kind() == challenge.kind())
+        });
+        if challenges.is_empty() {
+            pending.continuation = None;
+            pending.stage = PrimaryOperationStage::Prepared;
         }
-        pending.continuation = None;
-        pending.stage = PrimaryOperationStage::Prepared;
         self.save_in_scope(binding, &journal, Some(scope)).await
     }
 
