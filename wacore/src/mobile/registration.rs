@@ -458,10 +458,13 @@ impl RegistrationWorkflow {
         &mut self,
         token: RegistrationCommitToken,
     ) -> Result<(), RegistrationError> {
-        if self.checkpoint.stage != RegistrationStage::Verified {
+        if !matches!(self.checkpoint.stage, RegistrationStage::Verified) {
             return Err(RegistrationError::InvalidTransition);
         }
-        if self.pending_persistence() != Some(token) {
+        if token.checkpoint_time_ms != self.checkpoint.last_time_ms
+            || token.attempt.sequence != self.checkpoint.attempts
+            || token.attempt.context != self.context
+        {
             return Err(RegistrationError::StaleCompletion);
         }
         self.checkpoint.stage = RegistrationStage::Registered;
