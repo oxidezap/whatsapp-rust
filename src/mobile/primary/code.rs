@@ -15,6 +15,7 @@ const MAX_PENDING_CODE_REQUESTS: usize = 8;
 /// A primary approves either a scanned QR or a request emitted by
 /// `Event::CompanionCodeRequest`. Code text is deliberately absent from Debug.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub enum CompanionInvitation<'a> {
     Qr(&'a CompanionQr),
     Code {
@@ -186,6 +187,7 @@ impl CodeInbox {
                 }
                 None
             }
+            _ => None,
         }
     }
 

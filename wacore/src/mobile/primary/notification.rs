@@ -63,6 +63,7 @@ impl CompanionCodeFinish {
 
 /// The primary-side stages of the code exchange. These bytes are not authority
 /// to link a device until the user-supplied code authenticates the finish.
+#[non_exhaustive]
 pub enum PrimaryCodeNotification {
     Hello(CompanionCodeHello),
     Finish(CompanionCodeFinish),
