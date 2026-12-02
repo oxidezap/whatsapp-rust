@@ -1,6 +1,4 @@
-use super::traits::StanzaHandler;
 use crate::client::{ChatLane, Client, NotificationScope, QueuedChatMessage};
-use async_trait::async_trait;
 use log::warn;
 use std::sync::Arc;
 use wacore::stanza::wire_tags::StanzaTag;
@@ -195,23 +193,6 @@ impl MessageHandler {
         }
 
         true
-    }
-}
-
-#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-impl StanzaHandler for MessageHandler {
-    fn tag(&self) -> &'static str {
-        StanzaTag::Message.as_str()
-    }
-
-    async fn handle(
-        &self,
-        client: Arc<Client>,
-        node: Arc<wacore_binary::OwnedNodeRef>,
-        cancelled: &mut bool,
-    ) -> bool {
-        Self::handle_inline(client, node, cancelled).await
     }
 }
 

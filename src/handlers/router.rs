@@ -1,260 +1,33 @@
+use super::basic::{FailureHandler, StreamErrorHandler, SuccessHandler};
+use super::call::CallHandler;
+use super::chatstate::ChatstateHandler;
+use super::ib::IbHandler;
 use super::traits::StanzaHandler;
-use crate::client::Client;
-use std::collections::HashMap;
-use std::sync::Arc;
-/// Central router for dispatching XML stanzas to their appropriate handlers.
-///
-/// The router maintains a registry of handlers keyed by XML tag and efficiently
-/// dispatches incoming nodes to the correct handler based on the node's tag.
-pub(crate) struct StanzaRouter {
-    /// Map of XML tag -> handler for fast lookups
-    handlers: HashMap<&'static str, Arc<dyn StanzaHandler>>,
+use wacore::stanza::wire_tags::StanzaTag;
+
+pub(crate) fn fallback_handler(tag: Option<StanzaTag>) -> Option<&'static dyn StanzaHandler> {
+    Some(match tag? {
+        StanzaTag::Call => &CallHandler,
+        StanzaTag::ChatState => &ChatstateHandler,
+        StanzaTag::Failure => &FailureHandler,
+        StanzaTag::InfoBanner => &IbHandler,
+        StanzaTag::StreamError => &StreamErrorHandler,
+        StanzaTag::Success => &SuccessHandler,
+        _ => return None,
+    })
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("Handler for tag '{tag}' already registered")]
-pub struct DuplicateHandlerError {
-    pub tag: &'static str,
-}
-
-impl StanzaRouter {
-    /// Create a new empty router.
-    pub(crate) fn new() -> Self {
-        Self {
-            handlers: HashMap::new(),
-        }
-    }
-
-    /// Try to register a handler for a specific XML tag.
-    ///
-    /// Returns an error if a handler is already registered for the same tag.
-    #[allow(dead_code)]
-    pub(crate) fn try_register(
-        &mut self,
-        handler: Arc<dyn StanzaHandler>,
-    ) -> Result<(), DuplicateHandlerError> {
-        let tag = handler.tag();
-        match self.handlers.entry(tag) {
-            std::collections::hash_map::Entry::Occupied(_) => Err(DuplicateHandlerError { tag }),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                entry.insert(handler);
-                Ok(())
-            }
-        }
-    }
-
-    /// Register a handler for a specific XML tag.
-    ///
-    /// # Arguments
-    /// * `handler` - The handler implementation to register
-    ///
-    /// # Panics
-    /// Panics if a handler is already registered for the same tag to prevent
-    /// accidental overwrites during initialization.
-    pub(crate) fn register(&mut self, handler: Arc<dyn StanzaHandler>) {
-        if let Err(e) = self.try_register(handler) {
-            panic!("{}", e);
-        }
-    }
-
-    /// Dispatch a node to its appropriate handler.
-    ///
-    /// # Arguments
-    /// * `client` - Arc reference to the client instance
-    /// * `node` - Arc-wrapped owned Node (avoids cloning)
-    ///
-    /// # Returns
-    /// Returns `true` if a handler was found and successfully processed the node,
-    /// `false` if no handler was registered for the node's tag or the handler
-    /// indicated it couldn't process the node.
-    pub(crate) async fn dispatch(
-        &self,
-        client: Arc<Client>,
-        node: Arc<wacore_binary::OwnedNodeRef>,
-        cancelled: &mut bool,
-    ) -> bool {
-        if let Some(handler) = self.handlers.get(node.tag()) {
-            handler.handle(client, node, cancelled).await
-        } else {
-            false
-        }
-    }
-
-    /// Whether this client models `tag` at all.
-    ///
-    /// A tag with no handler is one [`dispatch`](Self::dispatch) would report
-    /// unhandled, which is what makes the caller nack it.
-    pub(crate) fn models(&self, tag: &str) -> bool {
-        self.handlers.contains_key(tag)
-    }
-
-    /// Get the number of registered handlers (useful for testing).
-    #[cfg(test)]
-    fn handler_count(&self) -> usize {
-        self.handlers.len()
-    }
-}
-
-impl Default for StanzaRouter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::test_utils::MockHttpClient;
-    use std::sync::Arc;
-    use wacore_binary::OwnedNodeRef;
-    use wacore_binary::{Attrs, Node, NodeContent};
-
-    #[derive(Debug)]
-    struct MockHandler {
-        tag: &'static str,
-        handled: std::sync::atomic::AtomicBool,
-    }
-
-    impl MockHandler {
-        fn new(tag: &'static str) -> Self {
-            Self {
-                tag,
-                handled: std::sync::atomic::AtomicBool::new(false),
-            }
-        }
-
-        fn was_handled(&self) -> bool {
-            self.handled.load(std::sync::atomic::Ordering::SeqCst)
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl StanzaHandler for MockHandler {
-        fn tag(&self) -> &'static str {
-            self.tag
-        }
-
-        async fn handle(
-            &self,
-            _client: Arc<Client>,
-            _node: Arc<OwnedNodeRef>,
-            _cancelled: &mut bool,
-        ) -> bool {
-            self.handled
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            true
-        }
-    }
-
-    use crate::test_utils::node_to_owned_ref;
-
-    #[test]
-    fn test_router_registration() {
-        let mut router = StanzaRouter::new();
-        let handler = Arc::new(MockHandler::new("test"));
-
-        router.register(handler);
-        assert_eq!(router.handler_count(), 1);
-    }
-
-    #[test]
-    fn test_router_try_register() {
-        let mut router = StanzaRouter::new();
-        let handler1 = Arc::new(MockHandler::new("test"));
-        let handler2 = Arc::new(MockHandler::new("test"));
-
-        assert!(router.try_register(handler1.clone()).is_ok());
-        let err = router.try_register(handler2.clone()).unwrap_err();
-        assert_eq!(err.tag, "test");
-        assert_eq!(router.handler_count(), 1);
-
-        // Ensure the original handler is preserved upon rejected duplicate registration
-        let registered = router.handlers.get("test").unwrap();
-        assert!(Arc::ptr_eq(
-            registered,
-            &(handler1 as Arc<dyn StanzaHandler>)
-        ));
-    }
-
-    #[test]
-    #[should_panic(expected = "Handler for tag 'test' already registered")]
-    fn test_router_double_registration_panics() {
-        let mut router = StanzaRouter::new();
-        let handler1 = Arc::new(MockHandler::new("test"));
-        let handler2 = Arc::new(MockHandler::new("test"));
-
-        router.register(handler1);
-        router.register(handler2); // Should panic
-    }
-
-    #[tokio::test]
-    async fn test_router_dispatch_found() {
-        let mut router = StanzaRouter::new();
-        let handler = Arc::new(MockHandler::new("test"));
-        let handler_ref = handler.clone();
-
-        router.register(handler);
-
-        let mut attrs = Attrs::new();
-        attrs.insert("id".to_string(), "test-id".to_string());
-        let raw_node = Node::new("test", attrs, Some(NodeContent::String("test".into())));
-        let node = node_to_owned_ref(&raw_node);
-
-        use crate::store::persistence_manager::PersistenceManager;
-
-        let backend = crate::test_utils::create_test_backend().await;
-        let pm = PersistenceManager::new(backend)
-            .await
-            .expect("persistence manager should initialize");
-        let transport = Arc::new(crate::transport::mock::MockTransportFactory::new());
-        let http_client = Arc::new(MockHttpClient);
-        let (client, _rx) = Client::builder()
-            .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-            .with_persistence_manager(Arc::new(pm))
-            .with_transport_factory_arc(transport)
-            .with_http_client_arc(http_client)
-            .build()
-            .await
-            .expect("test client should build")
-            .into_parts();
-
-        let mut cancelled = false;
-        let result = router.dispatch(client, node, &mut cancelled).await;
-
-        assert!(result);
-        assert!(handler_ref.was_handled());
-    }
-
-    #[tokio::test]
-    async fn test_router_dispatch_not_found() {
-        let router = StanzaRouter::new();
-
-        let mut attrs = Attrs::new();
-        attrs.insert("id".to_string(), "test-id".to_string());
-        let raw_node = Node::new("unknown", attrs, Some(NodeContent::String("test".into())));
-        let node = node_to_owned_ref(&raw_node);
-
-        use crate::store::persistence_manager::PersistenceManager;
-
-        let backend = crate::test_utils::create_test_backend().await;
-        let pm = PersistenceManager::new(backend)
-            .await
-            .expect("persistence manager should initialize");
-        let transport = Arc::new(crate::transport::mock::MockTransportFactory::new());
-        let http_client = Arc::new(MockHttpClient);
-        let (client, _rx) = Client::builder()
-            .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-            .with_persistence_manager(Arc::new(pm))
-            .with_transport_factory_arc(transport)
-            .with_http_client_arc(http_client)
-            .build()
-            .await
-            .expect("test client should build")
-            .into_parts();
-
-        let mut cancelled = false;
-        let result = router.dispatch(client, node, &mut cancelled).await;
-
-        assert!(!result);
-    }
+// An interceptor that claims an unmodeled stanza may owe an ACK instead of a NACK.
+pub(crate) fn models(tag: Option<StanzaTag>) -> bool {
+    matches!(
+        tag,
+        Some(
+            StanzaTag::Ack
+                | StanzaTag::Iq
+                | StanzaTag::Message
+                | StanzaTag::Notification
+                | StanzaTag::Presence
+                | StanzaTag::Receipt
+        )
+    ) || fallback_handler(tag).is_some()
 }

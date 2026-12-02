@@ -6,7 +6,6 @@ use async_trait::async_trait;
 use log::debug;
 use std::sync::Arc;
 use wacore::iq::chatstate::{ChatstateParseError, ChatstateSource, ChatstateStanza};
-use wacore::stanza::wire_tags::StanzaTag;
 use wacore::types::presence::ChatActivity;
 use wacore_binary::Jid;
 
@@ -83,10 +82,6 @@ pub(crate) struct ChatstateHandler;
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl StanzaHandler for ChatstateHandler {
-    fn tag(&self) -> &'static str {
-        StanzaTag::ChatState.as_str()
-    }
-
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(name = "wa.recv.chatstate", level = "debug", skip_all)

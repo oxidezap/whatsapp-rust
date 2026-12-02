@@ -9,9 +9,6 @@ use wacore_binary::OwnedNodeRef;
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub(crate) trait StanzaHandler: Send + Sync {
-    /// Returns the XML tag this handler is responsible for (e.g., "message", "iq").
-    fn tag(&self) -> &'static str;
-
     /// Asynchronously handle the incoming node.
     ///
     /// # Arguments

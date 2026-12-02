@@ -716,7 +716,8 @@ impl Client {
             || info.source.is_self_fanout()
     }
 
-    pub(crate) async fn handle_receipt(self: &Arc<Self>, node: Arc<OwnedNodeRef>) {
+    #[cfg(test)]
+    async fn handle_receipt(self: &Arc<Self>, node: Arc<OwnedNodeRef>) {
         self.handle_receipt_inline(node);
     }
 
