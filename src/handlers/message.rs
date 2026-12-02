@@ -29,6 +29,7 @@ const LANE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60
 pub(crate) struct MessageHandler;
 
 impl MessageHandler {
+    #[cfg(any(test, feature = "bench-harness"))]
     pub(crate) async fn handle_inline(
         client: Arc<Client>,
         node: Arc<wacore_binary::OwnedNodeRef>,
