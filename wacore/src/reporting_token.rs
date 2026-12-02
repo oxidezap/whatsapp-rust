@@ -615,23 +615,24 @@ fn collect_reporting_token_pieces(
                 }
                 pos = value_end;
 
-                if let Some(entry) = entry {
-                    let nested_fields = if entry.is_message {
-                        Some(REPORTING_FIELDS)
-                    } else {
-                        entry.subfields
-                    };
-                    if let Some(fields) = nested_fields {
-                        if let Some(bytes) = serialize_reporting_token_fields(
-                            &data[value_start..value_end],
-                            fields,
-                            Some(tag),
-                        ) {
-                            extracted.push((field_number, Piece::Owned(bytes)));
-                        }
-                    } else {
-                        extracted.push((field_number, Piece::Borrowed(field_start..pos)));
-                    }
+                let Some(entry) = entry else {
+                    continue;
+                };
+                let nested_fields = if entry.is_message {
+                    Some(REPORTING_FIELDS)
+                } else {
+                    entry.subfields
+                };
+                let Some(fields) = nested_fields else {
+                    extracted.push((field_number, Piece::Borrowed(field_start..pos)));
+                    continue;
+                };
+                if let Some(bytes) = serialize_reporting_token_fields(
+                    &data[value_start..value_end],
+                    fields,
+                    Some(tag),
+                ) {
+                    extracted.push((field_number, Piece::Owned(bytes)));
                 }
             }
             _ => {
