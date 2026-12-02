@@ -12,6 +12,7 @@ pub enum StoredMobilePlatform {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum StoredMobileRole {
     Primary,
     Companion,
@@ -20,6 +21,7 @@ pub enum StoredMobileRole {
 /// Registration context may contain credentials; its Debug representation is redacted.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "BindingWire")]
+#[non_exhaustive]
 pub struct MobileSessionBinding {
     pub schema_version: u32,
     pub environment_hash: [u8; 32],

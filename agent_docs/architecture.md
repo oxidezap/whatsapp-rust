@@ -123,6 +123,11 @@ Use the SDK's dependency re-exports to avoid version mismatches. Do not remove
 public paths or change construction without updating isolated consumers and
 providing a migration.
 
+Intentional API changes enter the compatibility policy's `preparing` phase with
+no baseline. Keep the profile matrix and candidate consumer controls intact.
+Release remains blocked until reviewed production profiles and an immutable RC
+baseline are frozen; preparation does not claim patch compatibility.
+
 Runtime, transport, HTTP, storage, durability hooks and neutral media ports remain
 open implementation points. Required trait methods and tighter thread bounds
 break implementers. Add defaults only when absence has an honest, safe meaning;
