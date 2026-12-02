@@ -1783,10 +1783,13 @@ impl Client {
         let group_metadata_freshness = options.group_metadata_freshness;
         let device_freshness = options.device_freshness;
         let sent_at = SendInstant::from_runtime(&self.runtime);
-        let request_id = match options.message_id {
-            Some(id) => id.into_string(),
-            None => self.generate_message_id_at(sent_at.unix_secs_u64()),
-        };
+        let request_id = options.message_id.unwrap_or_else(|| {
+            let device = self.persistence_manager.get_device_snapshot();
+            wacore::request::RequestUtils::typed_message_id_at(
+                device.pn.as_ref(),
+                sent_at.unix_secs_u64(),
+            )
+        });
         // Both paths below consume `to`, so save a copy for the result. The id
         // is not copied: it is lent to the pipeline as `&str` and moved into
         // the result once the send returns.
@@ -1829,12 +1832,12 @@ impl Client {
             let stanza = NodeBuilder::new("message")
                 .attr("to", to)
                 .attr("type", stanza_type)
-                .attr("id", &request_id)
+                .attr("id", request_id.as_str())
                 .children(children)
                 .build();
             self.send_node(stanza).await?;
             return Ok(SendResult {
-                message_id: crate::MessageId::try_from(request_id)?,
+                message_id: request_id,
                 to: result_to,
                 recipient_fanout: None,
                 message,
@@ -1856,7 +1859,7 @@ impl Client {
                 &message,
                 SendPipelineOptions {
                     sent_at: Some(sent_at),
-                    request_id: Some(&request_id),
+                    request_id: Some(request_id.as_str()),
                     edit,
                     extra_stanza_nodes: extra_nodes,
                     stanza_type: stanza_type_override,
@@ -1868,7 +1871,7 @@ impl Client {
             )
             .await?;
         Ok(SendResult {
-            message_id: crate::MessageId::try_from(request_id)?,
+            message_id: request_id,
             to: result_to,
             recipient_fanout,
             message,
