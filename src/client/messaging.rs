@@ -155,6 +155,16 @@ impl Client {
         {
             return Err(ClientError::StaleConnectionGeneration);
         }
+        self.send_node_on_socket_observed(node, observer, socket)
+            .await
+    }
+
+    pub(crate) async fn send_node_on_socket_observed(
+        &self,
+        node: Node,
+        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        socket: Arc<NoiseSocket>,
+    ) -> Result<(), ClientError> {
         let plaintext = self.marshal_node_for_send(node)?;
         wacore_binary::util::check_plain_payload(&plaintext).map_err(SocketError::Marshal)?;
         let receiver = socket

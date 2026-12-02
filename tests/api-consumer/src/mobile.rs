@@ -57,6 +57,7 @@ pub fn exercise_login_payload() -> Result<(), Box<dyn std::error::Error>> {
         .device(0)
         .passive(false)
         .pull(false)
+        .paa_link(false)
         .build()
         .with_session_id(Some(42))
         .with_connect_attempt_count(Some(3))
@@ -69,18 +70,19 @@ pub fn exercise_login_payload() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(payload.lc, Some(7));
     assert_eq!(payload.passive, Some(false));
     assert_eq!(payload.pull, Some(false));
+    assert_eq!(payload.paa_link, Some(false));
     assert!(payload.web_info.is_unset());
     let encoded = profile.encode_payload(99910000000, &options)?;
-    let session = RegisteredMobileSession::new(
-        mock_environment(4443)?,
-        profile,
-        options,
-        99910000000,
-        RegistrationIdentity::from_public_keys(&[3; 32], &[4; 32]),
-        MobileNoisePrologue::new(3),
-        Arc::new(NoConnectionEntropy),
-    )?
-    .with_primary_identity_policy(PrimaryDeviceIdentityPolicy::Omit);
+    let session = RegisteredMobileSession::builder()
+        .environment(mock_environment(4443)?)
+        .profile(profile)
+        .options(options)
+        .username(99910000000)
+        .identity(RegistrationIdentity::from_public_keys(&[3; 32], &[4; 32]))
+        .prologue(MobileNoisePrologue::new(3))
+        .ephemeral_keys(Arc::new(NoConnectionEntropy))
+        .build()?
+        .with_primary_identity_policy(PrimaryDeviceIdentityPolicy::Omit);
     assert_eq!(session.encode_payload()?, encoded);
     Ok(())
 }
@@ -127,6 +129,41 @@ pub fn bind_state<T>(environment: &MobileEnvironment, state: T) -> EnvironmentBo
     environment.bind(state)
 }
 
+pub fn primary_bot_builder(
+    backend: std::sync::Arc<dyn whatsapp_rust::store::Backend>,
+    session: std::sync::Arc<whatsapp_rust::RegisteredMobileSession>,
+    transport: std::sync::Arc<dyn whatsapp_rust::transport::TransportFactory>,
+    runtime: std::sync::Arc<dyn whatsapp_rust::Runtime>,
+    http: std::sync::Arc<dyn whatsapp_rust::http::HttpClient>,
+) -> whatsapp_rust::bot::BotBuilder<
+    whatsapp_rust::bot::Provided,
+    whatsapp_rust::bot::Provided,
+    whatsapp_rust::bot::Provided,
+    whatsapp_rust::bot::Provided,
+> {
+    whatsapp_rust::bot::Bot::builder()
+        .with_backend_arc(backend)
+        .with_mobile_session(session, transport)
+        .with_runtime_arc(runtime)
+        .with_http_client_arc(http)
+}
+
+#[cfg(feature = "mobile-ports")]
+pub async fn approve_companion<R: rand::Rng + rand::CryptoRng>(
+    client: &whatsapp_rust::Client,
+    invitation: &whatsapp_rust::mobile::primary::CompanionQr,
+    server: &whatsapp_rust::Jid,
+    timestamp_seconds: u64,
+    rng: &mut R,
+) -> Result<whatsapp_rust::Jid, whatsapp_rust::mobile_primary::PrimaryManagementError> {
+    let request = whatsapp_rust::mobile_primary::CompanionLinkRequest::builder()
+        .invitation(invitation)
+        .server(server)
+        .timestamp_seconds(timestamp_seconds)
+        .build();
+    client.mobile_primary()?.link_companion(request, rng).await
+}
+
 pub fn workflow(
     environment: &MobileEnvironment,
     identity: RegistrationIdentity,
@@ -165,6 +202,13 @@ mod tests {
     fn registration_uses_only_supplied_host_ports() {
         futures::executor::block_on(runtime_fixture::exercise_durable_registration())
             .expect("synthetic registration and durable restore");
+    }
+
+    #[cfg(feature = "mobile-ports")]
+    #[test]
+    fn native_companion_provisions_and_encodes_without_registration_or_native_ports() {
+        futures::executor::block_on(runtime_fixture::exercise_native_companion())
+            .expect("native companion provisioning through isolated public APIs");
     }
 
     #[test]

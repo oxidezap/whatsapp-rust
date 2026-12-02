@@ -130,6 +130,22 @@ impl PairUtils {
         ref_str: &str,
         client_type: CompanionWebClientType,
     ) -> String {
+        Self::make_qr_data_with_platform(
+            noise_public_key,
+            identity_public_key,
+            adv_secret_key,
+            ref_str,
+            client_type.into(),
+        )
+    }
+
+    pub fn make_qr_data_with_platform(
+        noise_public_key: &PublicKey,
+        identity_public_key: &PublicKey,
+        adv_secret_key: &[u8; 32],
+        ref_str: &str,
+        client_type: crate::companion_reg::CompanionQrPlatform,
+    ) -> String {
         let noise_b64 = BASE64_STANDARD.encode(noise_public_key.public_key_bytes());
         let identity_b64 = BASE64_STANDARD.encode(identity_public_key.public_key_bytes());
         let adv_b64 = BASE64_STANDARD.encode(adv_secret_key);

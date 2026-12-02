@@ -288,14 +288,39 @@ pub async fn recv_frame(
     transport_events: &mut async_channel::Receiver<TransportEvent>,
     frame_decoder: &mut crate::framing::FrameDecoder,
 ) -> Result<bytes::BytesMut> {
+    recv_frame_with_limit(
+        runtime,
+        transport_events,
+        frame_decoder,
+        crate::framing::FRAME_MAX_SIZE - 1,
+    )
+    .await
+}
+
+/// Apply a handshake-specific payload budget as soon as its prefix is available.
+pub async fn recv_frame_with_limit(
+    runtime: &Arc<dyn Runtime>,
+    transport_events: &mut async_channel::Receiver<TransportEvent>,
+    frame_decoder: &mut crate::framing::FrameDecoder,
+    max_payload_len: usize,
+) -> Result<bytes::BytesMut> {
     let assemble = async {
         loop {
+            if let Some(got) = frame_decoder.pending_frame_len()
+                && got > max_payload_len
+            {
+                return Err(NoiseError::FrameTooLarge {
+                    max: max_payload_len,
+                    got,
+                }
+                .into());
+            }
+            if let Some(frame) = frame_decoder.decode_frame() {
+                return Ok(frame);
+            }
             match transport_events.recv().await {
                 Ok(TransportEvent::DataReceived(data)) => {
                     frame_decoder.feed_owned(data);
-                    if let Some(frame) = frame_decoder.decode_frame() {
-                        return Ok(frame);
-                    }
                 }
                 Ok(TransportEvent::Connected) => continue,
                 Ok(TransportEvent::Disconnected(reason)) => {

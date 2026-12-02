@@ -29,6 +29,13 @@ pub struct PreKeyFetchOutcome {
 
 pub struct PreKeyUtils;
 
+pub(crate) fn companion_identity_bytes<'a>(node: &'a NodeRef<'_>) -> Option<&'a [u8]> {
+    let keys = node.get_optional_child("keys").unwrap_or(node);
+    node.get_optional_child("device-identity")
+        .or_else(|| keys.get_optional_child("device-identity"))
+        .and_then(|node| node.content_bytes())
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("<list> not found in pre-key response")]
 pub struct MissingPreKeyList;
@@ -451,13 +458,7 @@ impl PreKeyUtils {
         // primary identity from the store (`account_identity`). Invalid → reject
         // the bundle. A missing certificate or primary identity also fails closed.
         if jid.device != 0 {
-            let device_identity = node
-                .get_optional_child("device-identity")
-                .or_else(|| keys_node.get_optional_child("device-identity"))
-                .and_then(|n| match n.content.as_ref() {
-                    Some(NodeContentRef::Bytes(b)) => Some(b),
-                    _ => None,
-                });
+            let device_identity = companion_identity_bytes(node);
             match device_identity {
                 Some(di) => match crate::adv::validate_adv_with_identity_key(
                     di,

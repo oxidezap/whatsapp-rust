@@ -77,6 +77,12 @@ pub use wacore::pair_code::{PairCodeError, PairCodeOptions, PairCodeRejection};
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum PairError {
+    #[cfg(feature = "mobile-core")]
+    #[error("{0}")]
+    MobileProfile(#[from] wacore::mobile::MobileSessionError),
+    #[error("a primary mobile session cannot request companion login")]
+    PrimarySession,
+
     #[error("{0}")]
     PairCode(#[from] PairCodeError),
 
@@ -284,6 +290,23 @@ impl Client {
         self: &Arc<Self>,
         options: PairCodeOptions,
     ) -> Result<String, PairError> {
+        if self.is_mobile_primary()
+            || self
+                .persistence_manager
+                .get_device_snapshot()
+                .mobile_session
+                .as_ref()
+                .is_some_and(|binding| binding.role == wacore::store::StoredMobileRole::Primary)
+        {
+            return Err(PairError::PrimarySession);
+        }
+        #[cfg(feature = "mobile-core")]
+        let native_metadata = self
+            .mobile_companion_session()
+            .map(|session| session.pairing_metadata(&options))
+            .transpose()?;
+        #[cfg(not(feature = "mobile-core"))]
+        let native_metadata: Option<(wacore::companion_reg::CompanionQrPlatform, &str)> = None;
         // Strip non-digit characters from phone number (allows "+1-555-123-4567" format)
         let phone_number: String = options
             .phone_number
@@ -333,6 +356,15 @@ impl Client {
         let claim = wacore::pair_code::PairCodeClaim::next();
         {
             let mut state = self.pair_code_state.lock().await;
+            #[cfg(feature = "mobile-core")]
+            if self.mobile_companion_session().is_some()
+                && self.persistence_manager.get_device_snapshot().pn.is_some()
+            {
+                return Err(wacore::mobile::MobileSessionError::InvalidProfile(
+                    "native companion is already paired",
+                )
+                .into());
+            }
             if state.is_outstanding(requested_at) {
                 return Err(PairCodeError::CodeAlreadyOutstanding {
                     remaining: state.live_flow_remaining(requested_at).unwrap_or_default(),
@@ -376,9 +408,14 @@ impl Client {
         })
         .await;
 
-        let (platform_id, platform_display) =
-            resolve_companion_platform(&options, &device_snapshot.device_props);
-        let platform_id_str = platform_id.to_string();
+        let (platform_id_str, platform_display) = match native_metadata {
+            Some((platform, display)) => (platform.to_string(), display.to_owned()),
+            None => {
+                let (platform, display) =
+                    resolve_companion_platform(&options, &device_snapshot.device_props);
+                (platform.to_string(), display)
+            }
+        };
 
         // Warn when a branding `DeviceProps::os` gets coerced to "Linux", so a
         // consumer sees why it didn't ride through (the pair-code server rejects a
@@ -390,7 +427,8 @@ impl Client {
             .display_os
             .as_deref()
             .is_some_and(|o| !o.trim().is_empty());
-        if !os_overridden
+        if native_metadata.is_none()
+            && !os_overridden
             && let Some(os) = device_snapshot.device_props.os.as_deref()
             && !os.trim().is_empty()
             && CompanionOs::classify(os).is_none()
@@ -605,6 +643,11 @@ pub(crate) async fn handle_pair_code_notification_scoped(
     shutdown: &wacore::runtime::ShutdownSignal,
 ) -> bool {
     if shutdown.is_fired() {
+        return true;
+    }
+    #[cfg(feature = "mobile-core")]
+    if client.is_mobile_primary() {
+        crate::mobile_primary::handle_code_notification(client, node, shutdown);
         return true;
     }
     let Some(reg_node) = node.get_optional_child_by_tag(&["link_code_companion_reg"]) else {
@@ -1205,6 +1248,41 @@ async fn handle_refresh_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn mobile_primary_cannot_start_companion_pairing() {
+        let (client, transport) = crate::test_utils::create_primary_iq_test_client_with_backend(
+            crate::test_utils::primary_test_backend(),
+        )
+        .await;
+        let before = client.persistence_manager.get_device_snapshot();
+        let request = client.pair_with_code(PairCodeOptions {
+            phone_number: "99910000000".into(),
+            ..Default::default()
+        });
+        futures::pin_mut!(request);
+        let result = futures::poll!(&mut request);
+        assert!(
+            matches!(
+                result,
+                std::task::Poll::Ready(Err(PairError::PrimarySession))
+            ),
+            "a primary must reject companion pairing before starting work"
+        );
+        assert!(transport.sent().is_empty());
+        assert!(matches!(
+            *client.pair_code_state.lock().await,
+            PairCodeState::Idle
+        ));
+        assert_eq!(
+            client
+                .persistence_manager
+                .get_device_snapshot()
+                .adv_secret_key,
+            before.adv_secret_key
+        );
+    }
 
     /// Pin the five arms against `WASmaxInMdIqMixinErrors.parseIqMixinErrors`,
     /// the complete set WA Web's `companion_hello` response parser accepts, so a

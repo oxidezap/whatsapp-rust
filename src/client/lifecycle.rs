@@ -178,11 +178,36 @@ impl Drop for Client {
 }
 
 impl Client {
+    #[cfg(feature = "mobile-core")]
+    pub(crate) fn primary_mobile_session(&self) -> Option<&Arc<crate::RegisteredMobileSession>> {
+        self.mobile_session
+            .as_ref()
+            .and_then(|session| session.primary())
+    }
+
+    #[cfg(feature = "mobile-core")]
+    pub(crate) fn mobile_companion_session(&self) -> Option<&Arc<crate::MobileCompanionSession>> {
+        self.mobile_session
+            .as_ref()
+            .and_then(|session| session.companion())
+    }
+
+    pub(crate) fn is_native_mobile(&self) -> bool {
+        #[cfg(feature = "mobile-core")]
+        {
+            self.mobile_session.is_some()
+        }
+        #[cfg(not(feature = "mobile-core"))]
+        {
+            false
+        }
+    }
+
     /// Whether this client was explicitly configured as a registered mobile primary.
     pub fn is_mobile_primary(&self) -> bool {
         #[cfg(feature = "mobile-core")]
         {
-            self.mobile_session.is_some()
+            self.primary_mobile_session().is_some()
         }
         #[cfg(not(feature = "mobile-core"))]
         {
@@ -573,6 +598,12 @@ impl Client {
         let sent_frame_tap = Arc::new(SentFrameTap::new(core.event_bus.clone()));
         let stream_waiter_count = Arc::new(AtomicUsize::new(0));
         let runtime_cache_config = RuntimeCacheConfig::from(&cache_config);
+        let snapshot = persistence_manager.get_device_snapshot();
+        let mobile_bootstrap_pending = snapshot.pn.is_some()
+            && snapshot.mobile_session.as_ref().is_some_and(|binding| {
+                binding.role == wacore::store::StoredMobileRole::Companion
+                    && !binding.companion_bootstrap_complete
+            });
         let this = Self {
             runtime: runtime.clone(),
             core,
@@ -724,7 +755,9 @@ impl Client {
             pause_generation: AtomicU64::new(0),
             connection_publish: Mutex::new(()),
 
-            needs_initial_full_sync: Arc::new(app_state::BootstrapGate::new(false)),
+            needs_initial_full_sync: Arc::new(app_state::BootstrapGate::new(
+                mobile_bootstrap_pending,
+            )),
 
             app_state_processor: std::sync::OnceLock::new(),
             app_state_key_requests: Mutex::new(HashMap::new()),
@@ -1566,7 +1599,7 @@ impl Client {
             .get_device_snapshot()
             .mobile_session
             .is_some()
-            != self.is_mobile_primary()
+            != self.is_native_mobile()
         {
             return Err(ConnectError::InvalidSessionRole);
         }
@@ -1600,7 +1633,18 @@ impl Client {
         let attempt = self.begin_connection_attempt()?;
         let _guard = scopeguard::guard(attempt, |ticket| self.finish_connection_attempt(ticket));
         #[cfg(feature = "mobile-core")]
-        if let Some(session) = &self.mobile_session {
+        if self.is_native_mobile() {
+            let flush = self.persistence_manager.flush().fuse();
+            let shutdown = self.shutdown_signal();
+            let stopped = wacore::runtime::wait_for_shutdown(&shutdown).fuse();
+            futures::pin_mut!(flush, stopped);
+            futures::select_biased! {
+                _ = stopped => return Err(ConnectError::Shutdown),
+                result = flush => result.map_err(ConnectError::Persistence)?,
+            }
+        }
+        #[cfg(feature = "mobile-core")]
+        if let Some(session) = self.primary_mobile_session() {
             self.ensure_primary_app_state_key(session.app_state_key())
                 .await?;
         }
@@ -1660,7 +1704,7 @@ impl Client {
         // Without this, a dead network blocks on the OS TCP SYN timeout (~60-75s).
         // Version fetch is also wrapped so a hung HTTP request doesn't block connect().
         let version_future = rt_timeout(&*self.runtime, TRANSPORT_CONNECT_TIMEOUT, async {
-            if self.is_mobile_primary() {
+            if self.is_native_mobile() {
                 return Ok(None);
             }
             crate::version::resolve_and_update_version_on(
@@ -1687,7 +1731,7 @@ impl Client {
             result
         };
 
-        if self.is_mobile_primary() {
+        if self.is_native_mobile() {
             debug!("Connecting registered mobile transport with explicit application version");
         } else {
             debug!("Connecting WebSocket and fetching latest client version in parallel...");
@@ -1716,7 +1760,7 @@ impl Client {
             // A source that hangs until the timeout is unreachable, just more
             // slowly, so it settles for the same fallback a refused one does
             // rather than failing the connect a blocked host would survive.
-            Err(_) if self.is_mobile_primary() => {
+            Err(_) if self.is_native_mobile() => {
                 return Err(ConnectError::Timeout {
                     stage: ConnectStage::VersionFetch,
                     timeout: TRANSPORT_CONNECT_TIMEOUT,
@@ -1769,14 +1813,14 @@ impl Client {
                                 ),
                             )
                         })?;
-                    return handshake::do_mobile_handshake(
+                    return handshake::do_mobile_handshake_for_session(
                         self.runtime.clone(),
                         &self.persistence_manager,
                         transport.clone(),
                         &mut transport_events,
                         crate::socket::noise_socket::SendObservers::with_stats(self.stats.clone())
                             .with_sent_frames(self.sent_frame_tap.clone()),
-                        session,
+                        session.view(),
                         attempt,
                     )
                     .await;
@@ -1924,7 +1968,8 @@ impl Client {
                     .persistence_manager
                     .get_device_snapshot()
                     .mobile_session
-                    .is_some()
+                    .as_ref()
+                    .is_some_and(|binding| binding.role == wacore::store::StoredMobileRole::Primary)
             {
                 DeregistrationOutcome::NotAttempted(DeregistrationSkipReason::MobilePrimary)
             } else if !self.is_socket_connected() {

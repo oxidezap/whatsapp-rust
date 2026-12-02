@@ -1,133 +1,103 @@
 # Mobile primary companion hosting
 
-The `mobile-core` SDK exposes `Client::mobile_primary()` for a registered,
-bound primary session. Its crypto and IQ primitives live in
-`wacore::mobile::primary`; the SDK composes them with existing persistence,
-Signal encryption and transport paths. Follow [mobile_api.md](mobile_api.md)
-for session, clock, trust and media configuration.
+`Client::mobile_primary()` composes `wacore::mobile::primary` crypto and IQ
+contracts with shared persistence, Signal and transport. Keep application examples
+in the [consumer guide](https://github.com/oxidezap/whatsapp-rust-docs/blob/main/guides/mobile-sessions.mdx#host-linked-companions)
+and session constraints in [mobile_api.md](mobile_api.md).
 
 ## Approval flow
 
-Initialize a fresh hosting journal once with
-`initialize(account_raw_id, AdvDefaultEncoding)`. Restore its existing state on
-subsequent runs. The account epoch and signed protobuf field-presence profile
-are explicit inputs; initialization must not silently replace an existing epoch.
+Initialization must not replace an existing account epoch or protobuf
+field-presence profile. Serialize it, cancellation and QR/code approval through
+the manager's operation lock. Settle retained saves before journal recovery or
+wire work. Capture the connection before waiting for the lock, and revalidate
+under publication locks and after awaits; an old operation must not write through
+a replacement socket.
 
-For QR approval, parse `CompanionQr`, reserve the approval, upload it, then
-confirm the companion's signed proof:
+QR and authenticated code invitations use one preparation/approval path. Code
+notifications have a bounded connection-scoped inbox, deduplicate references
+without extending expiry and install their finish receiver before primary hello.
+Retain admitted-reference hashes for the connection. Bound that history and reject
+new admissions when full; evicting old hashes would reopen their expiry or budget.
+Events expose request IDs and display metadata, never references, keys or code text.
+Validate connection ownership under the inbox lock before expiry or claim.
+Malformed codes and unsent cancellation consume no attempts. Handoff to the
+sender may be ambiguous and consumes one. Retired claims cannot prune or clear
+successors. PBKDF2 belongs in the runtime's blocking port. Staged APIs must reuse
+the same reference/account binding and finish authentication.
 
-```rust,ignore
-let primary = client.mobile_primary()?;
-let invitation = CompanionQr::parse(qr_text)?;
-primary.prepare_qr(&invitation, timestamp_seconds, &[], rng).await?;
-let device = primary.upload_prepared(server, client_props).await?;
-primary.confirm(invitation.reference().as_bytes(), &device, proof).await?;
-```
+An authenticated code exchange returns a protected invitation capability with
+every later preparation or approval error. Preserve the typed source, zeroize
+its secret on drop and never serialize or log it. QR callers retain their own
+invitation. An interrupted code exchange or a dropped future without a returned
+capability requires explicit recovery, not an invented replacement secret.
 
-Here the empty slice supplies no additional host-known valid indexes. The SDK
-still queries a fresh complete device list and authenticates its signed indexes.
-Select `client_props`, server JID and optional `PairDevicePem` from the intended
-profile; `upload_prepared_with_pem` adds explicitly supplied PEM fields.
-`derive_companion_pem_key` supplies the pure derivation without choosing a TTL,
-key identifier, algorithm or version.
+Model acknowledgements, timestamp corrections, method changes and challenges
+separately. A continuation cannot authorize a linked device. Bound exchanges,
+correct time at most once without changing the clock, and require real host
+capabilities for challenges. Durable completion markers must prevent the same
+confirmation from running again across calls. Unknown write outcomes retain
+`UploadAttempted`; only proven unsent attempts may return to `Prepared`.
 
-For phone-code approval, the host supplies the authenticated companion hello,
-code, fresh ephemeral key, salt and IV to `prepare_primary_hello`. Pass the result
-with the invitation reference, companion noise key and platform to
-`send_code_hello`. It returns an in-memory `PrimaryCodeExchange`. Route the
-matching finish to `prepare_code_finish`, then use the same upload and proof
-confirmation steps as QR. Keep notification routing bound to the authenticated
-session and exchange; the exchange itself cannot be serialized or logged.
-
-An upload result assigns a device JID. `confirm` additionally requires the exact
-reference, issued identity details, trusted account signature, companion
-signature and a fresh authenticated device/index observation. An IQ result alone
-must not publish a proof-confirmed companion.
+An ACK assigns a JID without confirming its identity. Confirmation requires the
+original reference, issued identity, both signatures and a fresh signed
+device/index observation. Use the existing prekey IQ for server proofs; missing
+prekeys leave the ACK retryable without weakening verification or resubmitting it.
 
 ## Device indexes and approval recovery
 
-The allocation high-water mark is durable and monotonic. A cancelled or abandoned
-index stays spent. It can remain the signed list's `current_index` after it leaves
-`valid_indexes`; these fields have different purposes. Fresh device snapshots
-preserve other devices' valid indexes, and publication rejects timestamp
-regression or detected topology drift. There is no server-side compare-and-swap
-guarantee. A companion's PN and LID addresses can name the same owned device
-slot. Reconcile these aliases using the authenticated account mappings and key
-index; revocation excludes that index from every signed-list source and removes
-its local records without rewriting another device's proof address.
+Keep allocation high-water marks durable and monotonic. Cancelled or abandoned
+indexes stay spent. `current_index` can exceed entries in `valid_indexes`; the
+fields are not interchangeable. Preserve other devices' signed indexes and reject
+timestamp regression or topology drift. If a correction observes a higher
+allocation mark than its reserved index, retain the higher mark and stop.
+There is no server-side compare-and-swap guarantee.
 
-Use `pending_stage()` to inspect an interrupted approval. `cancel_prepared` only
-cancels an unsent prepared operation. After an upload was attempted,
-`settle_unsuccessful_approval` releases its active slot while retaining a bounded
-public recovery tombstone. Its observation distinguishes an advertised device,
-an advertised index without a device, and an index not advertised in the queried
-snapshots. None proves that a delayed result can never land.
+Owned PN/LID aliases must agree on key index. Use aliases to validate the slot,
+but preserve the acknowledged JID as proof and dispatch target. Without an ACK,
+the independently authenticated recovery target is authoritative. Revocation must
+exclude the owned index from all signed-list sources and remove its local records
+without rewriting another device's proof address.
 
-Inspect `abandoned_approvals()` and use `recover_abandoned_approval` for a late
-result with the original reference, peer identity, proof and fresh device/index
-binding. Explicit `revoke` can remove an authenticated own device even when it
-was not locally proof-confirmed. `revoke_all` includes hosted devices.
-`reconcile` refreshes observed topology without rewinding the allocation mark or
-inventing a companion proof.
+Only unsent preparations and known continuations can be cancelled directly.
+Ambiguous uploads require observation and bounded public recovery tombstones.
+Distinguish an advertised device, an advertised index without a device and an
+index absent from the queried snapshots; none proves a delayed result impossible.
+Late recovery retains the original reference, peer, proof and fresh topology.
+Discard UI continuation and completion data when archiving an approval, including
+friction coordinates. Keep the recovery stage valid and preserve signed material.
+Revocation may remove authenticated owned devices without local proof confirmation,
+including hosted devices. Reconciliation cannot invent proof or rewind allocation.
 
-Revocation and index publication retain maintenance intent across interruption.
-Use `resume_maintenance` after settling the transport outcome. When account
-topology changed, `refresh_maintenance_indexes` re-signs against a new snapshot
-before retry. Do not discard recovery records to work around journal capacity.
+Retain maintenance intent and re-sign against fresh topology before retrying a
+changed index publication. Never discard unresolved records to evade capacity.
 
 ## Bootstrap and history ownership
 
-`bootstrap(device, history)` accepts an explicit initial-bootstrap payload with
-chunk order zero and progress 100. Invalid metadata is rejected before reserving
-an intent. Buffered bootstrap payloads have a local size limit; ordinary small
-payloads are sent inline.
+Initial bootstrap requires chunk order zero and progress 100, validated before
+reserving intent. Keep buffered history bounded. External history
+requires a protected prepared descriptor bound to the compressed payload hash and
+length. Reuse the shared streaming uploader for larger exports and retain the
+actual history type, chunk order and progress. Do not re-upload or change paths
+under an existing ambiguous notification.
 
-For external history, first call
-`prepare_external_bootstrap_history(history, media_key)`. Retain the returned
-`PreparedBootstrapHistory` in protected host storage before calling
-`bootstrap_with_uploaded_history`. Its `upload_descriptor()` contains the media
-key and upload metadata. After restoration, reconstruct it with
-`PreparedBootstrapHistory::from_uploaded(history, upload)`; this checks the
-compressed payload's hash and length. Retry with the original descriptor, even
-if a later CDN lookup would return another path. Dispatch never silently
-re-uploads or rebinds a changed notification under an old message ID.
+Assign durable message IDs and exact payload bindings before peer sends. Recovery
+settles pending persistence and reuses those IDs; legacy ambiguous records missing
+required IDs fail explicitly. Stable IDs alone promise no remote deduplication.
 
-For larger exports, compose the existing `Client::upload_stream` encrypted-source
-API with `send_uploaded_history_chunk`. Supply the actual `PrimaryHistoryChunk`
-type, chunk order and progress from the host's export cursor. Retain each upload
-descriptor for ambiguous retries. The journal checkpoints the chunk hash and
-cursor; it does not manufacture full-account-history completion.
-
-History and app-state peer messages receive durable message IDs and exact payload
-bindings before sending. Recovery settles retained persistence futures before
-network work and reuses those IDs. Older ambiguous records missing required IDs
-fail explicitly instead of minting replacements. Stable IDs do not establish a
-stronger remote delivery or deduplication guarantee than the protocol provides.
-
-`HostedCompanion::bootstrap_dispatch_complete()` means both send paths returned
-and their local progress was checkpointed. It does not mean the companion applied
-them or received all account history. Preserve that distinction in events and UI.
-
-`cancel_unsent_bootstrap` can release an intent only before a peer payload was
-bound. For an interrupted or partly dispatched operation, `abandon_dispatch`
-archives its IDs, hashes and honest progress while releasing management actions.
-`resume_abandoned_dispatch` restores that exact operation before the original
-bootstrap/history call is retried. Explicit revocation remains available; an
-abandoned dispatch must not automatically restart with fresh IDs.
+`bootstrap_dispatch_complete()` describes returned send paths and checkpointed
+local progress, not peer application or complete account history. Cancel only
+unbound intents. Partial dispatch recovery must preserve its original target,
+peer identity, index, IDs, hashes and progress. It must not restart implicitly
+under an alias or with fresh IDs. Keep explicit revocation available.
 
 ## Encryption contract
 
-Primary bootstrap/history sends pass the proof-confirmed peer identity into the
-shared send pipeline. Immediately before encryption, that pipeline checks both
-the current Signal cache and session remote key while holding the per-address
-session lock. An earlier preflight check cannot replace this condition: inbound
-processing or another send may change the session between checks.
+Use the shared send pipeline. Under the per-address session lock immediately
+before encryption, verify the proof-confirmed peer against both the Signal cache
+and session remote key. Preflight checks cannot replace this guard. Read identities
+through the same cache/backend context; a disk read or forced flush cannot stand
+in for an identity that exists only in write-behind cache.
 
-Identity reads must use the Signal cache with the same backend context. Newly
-established identities can exist only in write-behind cache; forcing a disk flush
-or reading the backend directly is not an equivalent identity check.
-
-Keep profile choices tied to pinned evidence and use
-[mobile_testing.md](mobile_testing.md) and [mobile_oracle.md](mobile_oracle.md)
-for validation. Primitive compatibility and synthetic fixtures alone do not
-establish acceptance by an official mobile service.
+Use [mobile_testing.md](mobile_testing.md) and
+[mobile_oracle.md](mobile_oracle.md) to qualify changes against pinned evidence.

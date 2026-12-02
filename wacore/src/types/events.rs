@@ -322,6 +322,7 @@ pub enum EventKind {
     CallLogHistory,
     UnarchiveChatsSettingUpdate,
     LabelSublistUpdate,
+    CompanionCodeRequest,
     // Append new kinds here. The list and capacity guard are generated/derived.
 }
 }
@@ -1307,6 +1308,7 @@ pub enum Event {
 
     /// A chat's sublist entry was upserted or removed (`label_sublist`).
     LabelSublistUpdate(LabelSublistUpdate),
+    CompanionCodeRequest(CompanionCodeRequest),
 }
 
 /// Payload for [`Event::PairPasskeyRequest`].
@@ -1387,6 +1389,7 @@ impl Event {
             Event::PairingCodeRefresh(_) => EventKind::PairingCodeRefresh,
             Event::PairingCodeError(_) => EventKind::PairingCodeError,
             Event::PairingQrCodesExhausted(_) => EventKind::PairingQrCodesExhausted,
+            Event::CompanionCodeRequest(_) => EventKind::CompanionCodeRequest,
             Event::QrScannedWithoutMultidevice(_) => EventKind::QrScannedWithoutMultidevice,
             Event::ClientOutdated(_) => EventKind::ClientOutdated,
             Event::Messages(_) => EventKind::Messages,
@@ -1696,6 +1699,31 @@ pub struct PairingCode {
     /// The 8-character pairing code to display.
     pub code: String,
     /// Approximate validity duration (~180 seconds).
+    pub timeout: std::time::Duration,
+}
+
+/// An identifier for a primary-side request in this process. It is not a
+/// pairing reference or authorization token and cannot survive a reconnect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct CompanionCodeRequestId(crate::pair_code::PairCodeClaim);
+
+impl CompanionCodeRequestId {
+    pub fn fresh() -> Self {
+        Self(crate::pair_code::PairCodeClaim::next())
+    }
+}
+
+/// A companion asked this primary to approve a code. The host obtains the code
+/// from the user and submits this ID to its primary link API. No reference,
+/// Noise key, wrapped key or code is exposed in the event.
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct CompanionCodeRequest {
+    pub request_id: CompanionCodeRequestId,
+    pub platform: Option<crate::companion_reg::CompanionQrPlatform>,
+    pub display: Option<String>,
+    /// Remaining local admission window, not a service expiry guarantee.
     pub timeout: std::time::Duration,
 }
 
@@ -3212,12 +3240,16 @@ mod tests {
         assert_eq!(EventKind::CallLogHistory as u8, 77);
         assert_eq!(EventKind::UnarchiveChatsSettingUpdate as u8, 78);
         assert_eq!(EventKind::LabelSublistUpdate as u8, 79);
+        assert_eq!(EventKind::CompanionCodeRequest as u8, 80);
     }
 
     #[test]
     fn event_kind_list_is_discriminant_ordered() {
-        assert_eq!(EventKind::ALL.len(), 80);
-        assert_eq!(EventKind::ALL.last(), Some(&EventKind::LabelSublistUpdate));
+        assert_eq!(EventKind::ALL.len(), 81);
+        assert_eq!(
+            EventKind::ALL.last(),
+            Some(&EventKind::CompanionCodeRequest)
+        );
         assert!(EventKind::ALL.len() <= EventKind::CAPACITY as usize);
         for (i, &kind) in EventKind::ALL.iter().enumerate() {
             assert_eq!(kind as u8 as usize, i);

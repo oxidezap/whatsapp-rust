@@ -691,12 +691,23 @@ impl Device {
             self.signed_pre_key_id,
             &self.signed_pre_key_signature,
         )?;
+        if binding.companion_bootstrap_complete && pn.is_none() {
+            return Err(super::error::StoreError::Validation(
+                "unpaired companion cannot have completed bootstrap".into(),
+            ));
+        }
         if let Some(pn) = pn {
-            super::validate_mobile_primary_pn(pn)?;
+            match binding.role {
+                super::StoredMobileRole::Primary => super::validate_mobile_primary_pn(pn)?,
+                super::StoredMobileRole::Companion => super::validate_mobile_companion_pn(pn)?,
+            }
         }
         if lid.is_some_and(|v| {
             v.server != wacore_binary::Server::Lid
-                || v.device != 0
+                || match binding.role {
+                    super::StoredMobileRole::Primary => v.device != 0,
+                    super::StoredMobileRole::Companion => pn.is_none_or(|pn| pn.device != v.device),
+                }
                 || v.agent != 0
                 || v.integrator != 0
                 || v.user.is_empty()
@@ -911,18 +922,7 @@ impl Device {
         );
         let build_hash = crate::crypto::md5_digest(version_str.as_bytes());
 
-        let reg_data = {
-            let mut proto = wa::client_payload::DevicePairingRegistrationData::default();
-            proto.e_regid = Some(self.registration_id.to_be_bytes().to_vec());
-            proto.e_keytype = Some(vec![5]);
-            proto.e_ident = Some(self.identity_key.public_key.public_key_bytes().to_vec());
-            proto.e_skey_id = Some(self.signed_pre_key_id.to_be_bytes()[1..].to_vec());
-            proto.e_skey_val = Some(self.signed_pre_key.public_key.public_key_bytes().to_vec());
-            proto.e_skey_sig = Some(self.signed_pre_key_signature.to_vec());
-            proto.build_hash = Some(build_hash.to_vec());
-            proto.device_props = Some(device_props_bytes);
-            proto
-        };
+        let reg_data = self.companion_registration_data(&build_hash, device_props_bytes);
 
         payload.device_pairing_data = waproto::protobuf::MessageField::some(reg_data);
         payload.passive = Some(false);
@@ -934,6 +934,23 @@ impl Device {
         }
 
         payload
+    }
+
+    pub(crate) fn companion_registration_data(
+        &self,
+        build_hash: &[u8; 16],
+        device_props: Vec<u8>,
+    ) -> wa::client_payload::DevicePairingRegistrationData {
+        let mut data = wa::client_payload::DevicePairingRegistrationData::default();
+        data.e_regid = Some(self.registration_id.to_be_bytes().to_vec());
+        data.e_keytype = Some(vec![5]);
+        data.e_ident = Some(self.identity_key.public_key.public_key_bytes().to_vec());
+        data.e_skey_id = Some(self.signed_pre_key_id.to_be_bytes()[1..].to_vec());
+        data.e_skey_val = Some(self.signed_pre_key.public_key.public_key_bytes().to_vec());
+        data.e_skey_sig = Some(self.signed_pre_key_signature.to_vec());
+        data.build_hash = Some(build_hash.to_vec());
+        data.device_props = Some(device_props);
+        data
     }
 }
 

@@ -1,12 +1,14 @@
 use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{Jid, Node, NodeContent, NodeRef};
+use waproto::protobuf::Message as _;
 use waproto::whatsapp as wa;
 
 use crate::iq::spec::IqSpec;
 use crate::request::InfoQuery;
 
 use super::{
-    PrimaryLinkError, SignedCompanionIdentity, bounded_text, validate_accounts, validate_companion,
+    PairDeviceContinuation, PairDeviceOutcome, PairingChallengeResponse, PrimaryLinkError,
+    SignedCompanionIdentity, bounded_text, validate_accounts, validate_companion,
 };
 
 /// An upload result only assigns a device address; callers must still obtain
@@ -18,6 +20,7 @@ pub struct PairDeviceAcknowledgement {
 
 /// Explicit optional PEM profile from the pinned mobile references. No TTL,
 /// key identifier, algorithm or version is selected implicitly.
+#[derive(Clone)]
 pub struct PairDevicePem {
     key: zeroize::Zeroizing<[u8; 32]>,
     ttl_seconds: u64,
@@ -76,6 +79,7 @@ pub struct PairDeviceSpec {
     timestamp_seconds: u64,
     client_props: Option<wa::ClientPairingProps>,
     pem: Option<PairDevicePem>,
+    challenges: Option<PairingChallengeResponse>,
 }
 
 impl PairDeviceSpec {
@@ -95,6 +99,14 @@ impl PairDeviceSpec {
             return Err(PrimaryLinkError::InvalidInput("signed companion identity"));
         }
         waproto::codec::adv_signed_device_identity_hmac_decode(&identity.device_identity)?;
+        if client_props
+            .as_ref()
+            .is_some_and(|props| !matches!(props.try_encoded_len(), Ok(0..=16384)))
+        {
+            return Err(PrimaryLinkError::InvalidInput(
+                "client pairing properties size",
+            ));
+        }
         Ok(Self {
             server: server.clone(),
             own_accounts: own_accounts.to_vec(),
@@ -104,6 +116,7 @@ impl PairDeviceSpec {
             timestamp_seconds,
             client_props,
             pem: None,
+            challenges: None,
         })
     }
 }
@@ -112,6 +125,36 @@ impl PairDeviceSpec {
     pub fn with_pem(mut self, pem: PairDevicePem) -> Self {
         self.pem = Some(pem);
         self
+    }
+
+    pub fn with_challenges(mut self, challenges: PairingChallengeResponse) -> Self {
+        self.challenges = Some(challenges);
+        self
+    }
+
+    pub fn into_exchange(self) -> PairDeviceExchangeSpec {
+        PairDeviceExchangeSpec(self)
+    }
+}
+
+/// The same request and trust checks with the native continuation response contract.
+pub struct PairDeviceExchangeSpec(PairDeviceSpec);
+
+impl IqSpec for PairDeviceExchangeSpec {
+    type Response = PairDeviceOutcome;
+    type Error = PrimaryLinkError;
+    fn build_iq(&self) -> InfoQuery<'static> {
+        self.0.build_iq()
+    }
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        result(response)?;
+        match PairDeviceContinuation::parse(response)? {
+            Some(continuation) => Ok(PairDeviceOutcome::Continue(continuation)),
+            None => self
+                .0
+                .parse_response(response)
+                .map(PairDeviceOutcome::Acknowledged),
+        }
     }
 }
 impl IqSpec for PairDeviceSpec {
@@ -152,6 +195,11 @@ impl IqSpec for PairDeviceSpec {
                     .build(),
             );
         }
+        if let Some(challenges) = &self.challenges
+            && let Some(node) = challenges.node()
+        {
+            children.push(node);
+        }
         query(
             &self.server,
             NodeBuilder::new("pair-device").children(children).build(),
@@ -159,6 +207,9 @@ impl IqSpec for PairDeviceSpec {
     }
     fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
         result(response)?;
+        if PairDeviceContinuation::parse(response)?.is_some() {
+            return Err(PrimaryLinkError::ApprovalContinuationRequired);
+        }
         let mut candidates = Vec::new();
         for child in response.children().unwrap_or_default() {
             if child.tag == "device" {
@@ -377,7 +428,7 @@ fn validate_signed_list(bytes: &[u8], timestamp: u64) -> Result<(), PrimaryLinkE
     }
     Ok(())
 }
-fn result(response: &NodeRef<'_>) -> Result<(), PrimaryLinkError> {
+pub(super) fn result(response: &NodeRef<'_>) -> Result<(), PrimaryLinkError> {
     if response.tag != "iq" || response.attrs().optional_string("type").as_deref() != Some("result")
     {
         return Err(PrimaryLinkError::InvalidResponse("expected IQ result"));

@@ -845,6 +845,38 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
         self.client_builder.options()
     }
 
+    /// Use a registered mobile primary with an explicit transport factory.
+    /// Supply its clocked runtime with `with_runtime_arc`; shared client validation
+    /// checks the clock, credentials and environment when the bot is built.
+    /// The last mobile session setter replaces the role, session and transport.
+    #[cfg(feature = "mobile-core")]
+    pub fn with_mobile_session(
+        mut self,
+        session: Arc<crate::RegisteredMobileSession>,
+        transport: Arc<dyn crate::transport::TransportFactory>,
+    ) -> BotBuilder<B, Provided, H, R> {
+        self.client_builder = self
+            .client_builder
+            .with_mobile_session(session)
+            .with_transport_factory_arc(transport);
+        self.cast()
+    }
+
+    /// Link as a native mobile companion using the shared QR/pairing flow.
+    /// The last mobile session setter replaces the role, session and transport.
+    #[cfg(feature = "mobile-core")]
+    pub fn with_mobile_companion_session(
+        mut self,
+        session: Arc<crate::MobileCompanionSession>,
+        transport: Arc<dyn crate::transport::TransportFactory>,
+    ) -> BotBuilder<B, Provided, H, R> {
+        self.client_builder = self
+            .client_builder
+            .with_mobile_companion_session(session)
+            .with_transport_factory_arc(transport);
+        self.cast()
+    }
+
     /// Share an already-erased transport without wrapping it in another Arc.
     pub fn with_transport_factory_arc(
         mut self,
@@ -1718,6 +1750,22 @@ impl BotBuilder<Provided, Provided, Provided, Provided> {
         tracing::instrument(name = "wa.bot.build", level = "debug", skip_all, err(Debug))
     )]
     async fn build_graph(self) -> Result<Bot, BotBuilderError> {
+        #[cfg(feature = "mobile-core")]
+        if let (Some(session), Some(options)) = (
+            self.client_builder.mobile_companion_session(),
+            self.pair_code_options.as_ref(),
+        ) {
+            session
+                .pairing_metadata(options)
+                .map_err(ClientBuilderError::MobileSession)?;
+        }
+        #[cfg(feature = "mobile-core")]
+        if self.client_builder.has_primary_mobile_session() && self.pair_code_options.is_some() {
+            return Err(ClientBuilderError::MobileSessionConfiguration(
+                "primary sessions cannot request companion pairing codes",
+            )
+            .into());
+        }
         // Typestate guarantees the backend and embedded platform dependencies are present.
         let Some(backend) = self.backend else {
             unreachable!("typestate guarantees all required fields are Provided")
@@ -1727,7 +1775,15 @@ impl BotBuilder<Provided, Provided, Provided, Provided> {
 
         // Note: For multi-account mode, select the backend with SqliteDatabase::store()
         // before passing it to with_backend_arc()
-        let persistence_manager = Arc::new(PersistenceManager::new(backend).await?);
+        let manager = if self.client_builder.has_mobile_session() {
+            PersistenceManager::restore(backend).await?.ok_or(
+                ClientBuilderError::MobileSessionConfiguration("mobile namespace not provisioned"),
+            )?
+        } else {
+            PersistenceManager::new(backend).await?
+        };
+        self.client_builder.validate_persisted_session(&manager)?;
+        let persistence_manager = Arc::new(manager);
 
         // Apply initial push name if specified (for deterministic mock server phone assignment)
         if let Some(name) = self.initial_push_name {
@@ -1791,6 +1847,156 @@ mod tests {
     use crate::http::{HttpClient, HttpRequest, HttpResponse};
     use crate::store::SqliteStore;
     use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn mobile_primary_bot_preserves_profile_and_requires_its_clock() {
+        let backend = crate::test_utils::primary_test_backend();
+        let (source, transport) =
+            crate::test_utils::create_primary_iq_test_client_with_backend(backend.clone()).await;
+        let session = source.primary_mobile_session().unwrap().clone();
+        let factory: Arc<dyn crate::transport::TransportFactory> =
+            Arc::new(crate::transport::mock::MockTransportFactory::new());
+        let build = |runtime| {
+            Bot::builder()
+                .with_backend_arc(backend.clone())
+                .with_mobile_session(session.clone(), factory.clone())
+                .with_runtime_arc(runtime)
+                .with_http_client(MockHttpClient)
+                .on_message(|_context| async {})
+        };
+
+        let bot = build(source.runtime.clone()).build().await.unwrap();
+        let client = bot.client();
+        assert!(client.is_mobile_primary());
+        assert!(Arc::ptr_eq(
+            client.primary_mobile_session().unwrap(),
+            &session
+        ));
+        assert!(Arc::ptr_eq(&client.transport_factory, &factory));
+        assert_eq!(
+            client.sending_identity_role(),
+            source.sending_identity_role()
+        );
+        assert!(matches!(
+            build(Arc::new(TokioRuntime)).build().await,
+            Err(BotBuilderError::Client(
+                ClientBuilderError::MobileSessionConfiguration("missing instance clock")
+            ))
+        ));
+        assert!(transport.sent().is_empty());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn mobile_primary_bot_rejects_companion_pairing_before_initializing_storage() {
+        use crate::store::traits::DeviceStore as _;
+        let (source, _) = crate::test_utils::create_primary_iq_test_client_with_backend(
+            crate::test_utils::primary_test_backend(),
+        )
+        .await;
+        let backend = crate::test_utils::primary_test_backend();
+        let result = Bot::builder()
+            .with_backend_arc(backend.clone())
+            .with_mobile_session(
+                source.primary_mobile_session().unwrap().clone(),
+                Arc::new(crate::transport::mock::MockTransportFactory::new()),
+            )
+            .with_runtime_arc(source.runtime.clone())
+            .with_http_client(MockHttpClient)
+            .with_pair_code(PairCodeOptions {
+                phone_number: "99910000000".into(),
+                ..Default::default()
+            })
+            .build()
+            .await;
+        assert!(matches!(
+            result,
+            Err(BotBuilderError::Client(
+                ClientBuilderError::MobileSessionConfiguration(
+                    "primary sessions cannot request companion pairing codes"
+                )
+            ))
+        ));
+        assert!(backend.load().await.unwrap().is_none());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn failed_companion_bot_build_does_not_block_later_provisioning() {
+        let (source, _) = crate::test_utils::create_primary_iq_test_client_with_backend(
+            crate::test_utils::primary_test_backend(),
+        )
+        .await;
+        let backend = create_test_sqlite_backend().await;
+        let (session, keys) = crate::MobileCompanionSession::synthetic_fixture();
+        let session = Arc::new(session);
+        let result = Bot::builder()
+            .with_backend_arc(backend.clone())
+            .with_mobile_companion_session(
+                session.clone(),
+                Arc::new(crate::transport::mock::MockTransportFactory::new()),
+            )
+            .with_runtime_arc(source.runtime.clone())
+            .with_http_client(MockHttpClient)
+            .build()
+            .await;
+        assert!(matches!(
+            result,
+            Err(BotBuilderError::Client(
+                ClientBuilderError::MobileSessionConfiguration("mobile namespace not provisioned")
+            ))
+        ));
+        assert!(
+            !backend.exists().await.unwrap(),
+            "failed build must not create a placeholder"
+        );
+        session.provision(backend.clone(), keys).await.unwrap();
+        assert!(
+            backend
+                .load()
+                .await
+                .unwrap()
+                .unwrap()
+                .mobile_session
+                .is_some()
+        );
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn native_companion_bot_rejects_invalid_code_metadata_before_initializing_storage() {
+        use crate::store::traits::DeviceStore as _;
+        let (source, _) = crate::test_utils::create_primary_iq_test_client_with_backend(
+            crate::test_utils::primary_test_backend(),
+        )
+        .await;
+        let backend = crate::test_utils::primary_test_backend();
+        let (session, _) = crate::MobileCompanionSession::synthetic_fixture();
+        let result = Bot::builder()
+            .with_backend_arc(backend.clone())
+            .with_mobile_companion_session(
+                Arc::new(session),
+                Arc::new(crate::transport::mock::MockTransportFactory::new()),
+            )
+            .with_runtime_arc(source.runtime.clone())
+            .with_http_client(MockHttpClient)
+            .with_pair_code(PairCodeOptions {
+                phone_number: "99910000000".into(),
+                ..Default::default()
+            })
+            .build()
+            .await;
+        assert!(matches!(
+            result,
+            Err(BotBuilderError::Client(ClientBuilderError::MobileSession(
+                wacore::mobile::MobileSessionError::InvalidProfile(
+                    "native pairing display required"
+                )
+            )))
+        ));
+        assert!(backend.load().await.unwrap().is_none());
+    }
 
     // Mock HTTP client for testing
     #[derive(Debug, Clone)]

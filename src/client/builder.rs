@@ -245,10 +245,70 @@ impl Default for ClientBuilder {
 
 impl ClientBuilder {
     /// Select a registered primary-mobile profile. Supply an explicit mobile transport factory.
+    /// The last mobile session setter replaces the previous role and session.
     #[cfg(feature = "mobile-core")]
     pub fn with_mobile_session(mut self, session: Arc<crate::RegisteredMobileSession>) -> Self {
-        self.extensions_mut().mobile_session = Some(session);
+        self.extensions_mut().mobile_session =
+            Some(crate::mobile_session::MobileSession::Primary(session));
         self
+    }
+
+    /// Select a native companion profile. The last mobile session setter wins.
+    #[cfg(feature = "mobile-core")]
+    pub fn with_mobile_companion_session(
+        mut self,
+        session: Arc<crate::MobileCompanionSession>,
+    ) -> Self {
+        self.extensions_mut().mobile_session =
+            Some(crate::mobile_session::MobileSession::Companion(session));
+        self
+    }
+
+    #[cfg(feature = "mobile-core")]
+    pub(crate) fn has_primary_mobile_session(&self) -> bool {
+        self.mobile_session()
+            .is_some_and(|session| session.primary().is_some())
+    }
+
+    #[cfg(feature = "mobile-core")]
+    pub(crate) fn mobile_companion_session(&self) -> Option<&Arc<crate::MobileCompanionSession>> {
+        self.mobile_session()
+            .and_then(|session| session.companion())
+    }
+
+    #[cfg(feature = "mobile-core")]
+    fn mobile_session(&self) -> Option<&crate::mobile_session::MobileSession> {
+        self.extensions
+            .as_deref()
+            .and_then(|extensions| extensions.mobile_session.as_ref())
+    }
+
+    pub(crate) fn has_mobile_session(&self) -> bool {
+        #[cfg(feature = "mobile-core")]
+        {
+            self.mobile_session().is_some()
+        }
+        #[cfg(not(feature = "mobile-core"))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn validate_persisted_session(
+        &self,
+        manager: &PersistenceManager,
+    ) -> Result<(), ClientBuilderError> {
+        let snapshot = manager.get_device_snapshot();
+        if snapshot.mobile_session.is_some() != self.has_mobile_session() {
+            return Err(ClientBuilderError::MobileSessionConfiguration(
+                "persisted role mismatch",
+            ));
+        }
+        #[cfg(feature = "mobile-core")]
+        if let Some(session) = self.mobile_session() {
+            session.validate_device(&snapshot)?;
+        }
+        Ok(())
     }
 
     /// Create an empty builder. All four platform dependencies are required.
@@ -734,27 +794,9 @@ impl ClientBuilder {
                 .as_ref()
                 .cloned()
                 .ok_or(ClientBuilderError::MissingPersistenceManager)?;
-            let persisted_mobile = persistence_manager
-                .get_device_snapshot()
-                .mobile_session
-                .is_some();
+            self.validate_persisted_session(&persistence_manager)?;
             #[cfg(feature = "mobile-core")]
-            let mobile = self
-                .extensions
-                .as_deref()
-                .and_then(|extensions| extensions.mobile_session.as_ref());
-            #[cfg(feature = "mobile-core")]
-            let configured_mobile = mobile.is_some();
-            #[cfg(not(feature = "mobile-core"))]
-            let configured_mobile = false;
-            if persisted_mobile != configured_mobile {
-                return Err(ClientBuilderError::MobileSessionConfiguration(
-                    "persisted role mismatch",
-                ));
-            }
-            #[cfg(feature = "mobile-core")]
-            if let Some(session) = mobile {
-                session.validate_device(&persistence_manager.get_device_snapshot())?;
+            if self.has_mobile_session() {
                 let clock = runtime.instance_clock().ok_or(
                     ClientBuilderError::MobileSessionConfiguration("missing instance clock"),
                 )?;
@@ -1169,7 +1211,7 @@ impl Drop for ClientConstructionGuard {
 #[derive(Default)]
 pub(super) struct ClientExtensions {
     #[cfg(feature = "mobile-core")]
-    pub(super) mobile_session: Option<Arc<crate::RegisteredMobileSession>>,
+    pub(super) mobile_session: Option<crate::mobile_session::MobileSession>,
     pub(super) inbound_durability_hook: Option<Arc<dyn InboundDurabilityHook>>,
     pub(super) history_sync_capture_hook: Option<Arc<dyn HistorySyncCaptureHook>>,
     pub(super) history_sync_durability_hook: Option<Arc<dyn HistorySyncDurabilityHook>>,

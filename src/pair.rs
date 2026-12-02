@@ -11,7 +11,11 @@ use wacore::libsignal::protocol::KeyPair;
 use wacore_binary::NodeRef;
 use wacore_binary::{Jid, SERVER_JID};
 
-pub use wacore::companion_reg::{CompanionWebClientType, NATIVE_CAMERA_DEEP_LINK_PREFIX};
+#[cfg(all(test, feature = "mobile-core"))]
+pub(crate) use tests::{native_pair_test_client, signed_pair_success};
+pub use wacore::companion_reg::{
+    CompanionQrPlatform, CompanionWebClientType, NATIVE_CAMERA_DEEP_LINK_PREFIX,
+};
 pub use wacore::pair::{DeviceState, PairCryptoError, PairUtils};
 
 #[derive(thiserror::Error)]
@@ -80,6 +84,38 @@ pub(crate) async fn handle_iq(client: &Arc<Client>, node: &NodeRef<'_>) -> bool 
     handle_iq_scoped(client, node, &shutdown).await
 }
 
+async fn reject_pair_success_input<F>(
+    client: &Arc<Client>,
+    socket: &Arc<crate::socket::NoiseSocket>,
+    request_id: &str,
+    error: PairError,
+    shutdown: &wacore::runtime::ShutdownSignal,
+    stopped: &F,
+) where
+    F: Fn() -> bool + wacore::sync_marker::MaybeSendSync,
+{
+    if stopped() {
+        return;
+    }
+    client.core.event_bus.dispatch(Event::PairError(error));
+    if stopped() {
+        return;
+    }
+    let response = PairUtils::build_pair_error_node(request_id, 400, "bad-request");
+    let sent = client
+        .send_node_on_socket_observed(response, None, socket.clone())
+        .fuse();
+    let closed = wacore::runtime::wait_for_shutdown(shutdown).fuse();
+    let terminal = client.shutdown_signal();
+    let terminal = wacore::runtime::wait_for_shutdown(&terminal).fuse();
+    futures::pin_mut!(sent, closed, terminal);
+    futures::select_biased! {
+        _ = closed => {},
+        _ = terminal => {},
+        result = sent => if let Err(error) = result { warn!("Failed to reject pair-success: {error}"); },
+    }
+}
+
 #[cfg_attr(
     feature = "tracing",
     tracing::instrument(name = "wa.pair.handle_iq", level = "debug", skip_all)
@@ -89,6 +125,9 @@ pub(crate) async fn handle_iq_scoped(
     node: &NodeRef<'_>,
     connection_shutdown: &wacore::runtime::ShutdownSignal,
 ) -> bool {
+    if client.is_mobile_primary() {
+        return false;
+    }
     // Server JID is "s.whatsapp.net" (no @ prefix for server-only JIDs)
     if node.get_attr("from").is_none_or(|v| v != SERVER_JID) {
         return false;
@@ -190,7 +229,22 @@ pub(crate) async fn handle_iq_scoped(
                                     }
                                     let snapshot =
                                         client_clone.persistence_manager.get_device_snapshot();
-                                    let code = make_qr_data(&snapshot, &pairing_ref);
+                                    #[cfg(feature = "mobile-core")]
+                                    let native_platform = client_clone
+                                        .mobile_companion_session()
+                                        .map(|session| session.qr_platform());
+                                    #[cfg(not(feature = "mobile-core"))]
+                                    let native_platform: Option<CompanionQrPlatform> = None;
+                                    let code = match native_platform {
+                                        Some(platform) => PairUtils::make_qr_data_with_platform(
+                                            &snapshot.noise_key.public_key,
+                                            &snapshot.identity_key.public_key,
+                                            &snapshot.adv_secret_key,
+                                            &pairing_ref,
+                                            platform,
+                                        ),
+                                        None => make_qr_data(&snapshot, &pairing_ref),
+                                    };
                                     client_clone.core.event_bus.dispatch(Event::PairingQrCode(
                                         crate::types::events::PairingQrCode::builder()
                                             .code(code)
@@ -316,7 +370,18 @@ async fn handle_pair_success<'a>(
     connection_shutdown: &wacore::runtime::ShutdownSignal,
 ) {
     let terminal_shutdown = client.shutdown_signal();
-    let stopped = || connection_shutdown.is_fired() || terminal_shutdown.is_fired();
+    let generation = client.connection_generation.load(Ordering::SeqCst);
+    let Ok(socket) = client.get_noise_socket() else {
+        return;
+    };
+    let stopped = || {
+        connection_shutdown.is_fired()
+            || terminal_shutdown.is_fired()
+            || client.connection_generation.load(Ordering::SeqCst) != generation
+            || !client
+                .get_noise_socket()
+                .is_ok_and(|current| Arc::ptr_eq(&current, &socket))
+    };
     if stopped() {
         return;
     }
@@ -330,11 +395,67 @@ async fn handle_pair_success<'a>(
         }
     };
 
+    let business_name = success_node
+        .get_optional_child("biz")
+        .and_then(|node| node.get_attr("name"))
+        .map(|value| value.as_str().into_owned())
+        .unwrap_or_default();
+    let platform = success_node
+        .get_optional_child("platform")
+        .and_then(|node| node.get_attr("name"))
+        .map(|value| value.as_str().into_owned())
+        .unwrap_or_default();
+    if client.is_native_mobile()
+        && (success_node.get_children_by_tag("device").count() != 1
+            || success_node.get_children_by_tag("device-identity").count() != 1)
+    {
+        // The legacy PairError payload requires JIDs even when parsing failed.
+        let error = PairError::builder()
+            .id(Jid::default())
+            .lid(Jid::default())
+            .business_name(business_name)
+            .platform(platform)
+            .error("invalid native pair-success field set".into())
+            .build();
+        reject_pair_success_input(
+            client,
+            &socket,
+            &req_id,
+            error,
+            connection_shutdown,
+            &stopped,
+        )
+        .await;
+        return;
+    }
+
     let device_identity_bytes = match PairUtils::extract_device_identity_bytes(success_node) {
         Some(b) => b,
         None => {
+            if client.is_native_mobile() {
+                let error = PairError::builder()
+                    .id(Jid::default())
+                    .lid(Jid::default())
+                    .business_name(business_name)
+                    .platform(platform)
+                    .error("invalid native device-identity content".into())
+                    .build();
+                reject_pair_success_input(
+                    client,
+                    &socket,
+                    &req_id,
+                    error,
+                    connection_shutdown,
+                    &stopped,
+                )
+                .await;
+                return;
+            }
             let error_node = PairUtils::build_pair_error_node(&req_id, 500, "internal-error");
-            if let Err(e) = client.send_node(error_node).await {
+            if let Err(e) = client
+                .send_node_on_socket_observed(error_node, None, socket.clone())
+                .await
+            {
                 error!("Failed to send pair error node: {e}");
             }
             error!("pair-success is missing device-identity");
@@ -342,33 +463,42 @@ async fn handle_pair_success<'a>(
         }
     };
 
-    let business_name = success_node
-        .get_optional_child_by_tag(&["biz"])
-        .map(|n| {
-            n.get_attr("name")
-                .map(|v| v.as_str().into_owned())
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
-
-    let platform = success_node
-        .get_optional_child_by_tag(&["platform"])
-        .map(|n| {
-            n.get_attr("name")
-                .map(|v| v.as_str().into_owned())
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
-
     // For jid and lid, parse them together to handle errors correctly
     let (jid, lid) = if let Some(device_node) = success_node.get_optional_child_by_tag(&["device"])
     {
         let mut parser = device_node.attrs();
+        if client.is_native_mobile()
+            && (parser.required_jid("jid").is_err() || parser.optional_jid_result("lid").is_err())
+        {
+            warn!("Rejected native companion pairing with malformed device identifiers");
+            let error = PairError::builder()
+                .id(Jid::default())
+                .lid(Jid::default())
+                .business_name(business_name)
+                .platform(platform)
+                .error("invalid native paired device identifiers".into())
+                .build();
+            reject_pair_success_input(
+                client,
+                &socket,
+                &req_id,
+                error,
+                connection_shutdown,
+                &stopped,
+            )
+            .await;
+            return;
+        }
         let parsed_jid = parser.optional_jid("jid").unwrap_or_default();
         let parsed_lid = parser.optional_jid("lid").unwrap_or_default();
         (parsed_jid, parsed_lid)
     } else {
         (Jid::default(), Jid::default())
+    };
+    let persisted_lid = if client.is_native_mobile() && lid.user.is_empty() {
+        None
+    } else {
+        Some(lid.clone())
     };
 
     // Taken before the secret is read, not just before the state is written: a
@@ -422,6 +552,36 @@ async fn handle_pair_success<'a>(
                 }
             };
 
+            #[cfg(feature = "mobile-core")]
+            if let Some(session) = client.mobile_companion_session()
+                && let Err(error) = session.validate_pairing_identity(
+                    &device_snapshot,
+                    &jid,
+                    persisted_lid.as_ref(),
+                    &signed_identity_for_event,
+                )
+            {
+                warn!("Rejected native companion paired identity: {error}");
+                drop(pair_code_state);
+                let error = PairError::builder()
+                    .id(jid)
+                    .lid(lid)
+                    .business_name(business_name)
+                    .platform(platform)
+                    .error("invalid native paired identity proof".into())
+                    .build();
+                reject_pair_success_input(
+                    client,
+                    &socket,
+                    &req_id,
+                    error,
+                    connection_shutdown,
+                    &stopped,
+                )
+                .await;
+                return;
+            }
+
             let mut qr_cancellation = client.pairing_cancellation_tx.lock().await;
             if stopped() {
                 return;
@@ -437,6 +597,8 @@ async fn handle_pair_success<'a>(
                     if stopped() {
                         return false;
                     }
+                    // Block this connection's sync completions before publishing the new account.
+                    client.needs_initial_full_sync.arm_for_pairing(generation);
                     let account_changed =
                         device.pn.as_ref().is_none_or(|prev| prev.user != jid.user);
                     if let Some(migrated) =
@@ -446,8 +608,19 @@ async fn handle_pair_success<'a>(
                     }
                     device.pn = Some(jid.clone());
                     device.account = Some(Arc::new(signed_identity_for_event.clone()));
-                    device.lid = Some(lid.clone());
+                    device.lid = persisted_lid;
                     device.server_has_prekeys = false;
+                    #[cfg(feature = "mobile-core")]
+                    if client.mobile_companion_session().is_some()
+                        && let Some(binding) = device.mobile_session.as_deref()
+                    {
+                        let mut binding = binding.clone();
+                        binding.companion_bootstrap_complete = false;
+                        wacore::store::commands::apply_command_to_device(
+                            &mut device.core,
+                            wacore::store::DeviceCommand::SetMobileSessionBinding(binding),
+                        );
+                    }
                     if !business_name.is_empty() {
                         device.push_name = business_name.clone();
                     }
@@ -459,9 +632,48 @@ async fn handle_pair_success<'a>(
                 let _ = tx.try_send(());
             }
             drop(qr_cancellation);
-            drop(pair_code_state);
+            let native_pairing_guard = client.is_native_mobile().then_some(pair_code_state);
             if !committed || stopped() {
                 return;
+            }
+
+            #[cfg(feature = "mobile-core")]
+            if client.mobile_companion_session().is_some() {
+                let flush = client.persistence_manager.flush().fuse();
+                let closed = wacore::runtime::wait_for_shutdown(connection_shutdown).fuse();
+                let terminal = wacore::runtime::wait_for_shutdown(&terminal_shutdown).fuse();
+                futures::pin_mut!(flush, closed, terminal);
+                let result = futures::select_biased! {
+                    _ = closed => return,
+                    _ = terminal => return,
+                    result = flush => result,
+                };
+                if let Err(error) = result {
+                    drop(native_pairing_guard);
+                    error!(
+                        "Unable to persist native companion credentials: {}",
+                        wacore::diagnostics::ErrorSummary(&error)
+                    );
+                    client.core.event_bus.dispatch(Event::PairError(
+                        PairError::builder()
+                            .id(jid)
+                            .lid(lid)
+                            .business_name(business_name)
+                            .platform(platform)
+                            .error("failed to persist native companion credentials".into())
+                            .build(),
+                    ));
+                    client
+                        .fail_mobile_connection(
+                            generation,
+                            crate::client::MobileConnectionFailure::PairingPersistence(&socket),
+                        )
+                        .await;
+                    return;
+                }
+                if stopped() {
+                    return;
+                }
             }
 
             // Add the own LID-PN mapping to the cache so that when sending DMs to self,
@@ -494,10 +706,14 @@ async fn handle_pair_success<'a>(
                 key_index,
             );
 
-            if let Err(e) = client.send_node(response_node).await {
+            if let Err(e) = client
+                .send_node_on_socket_observed(response_node, None, socket.clone())
+                .await
+            {
                 error!("Failed to send pair-device-sign: {e}");
                 return;
             }
+            drop(native_pairing_guard);
 
             if stopped() {
                 return;
@@ -514,13 +730,6 @@ async fn handle_pair_success<'a>(
                     }
                 }))
                 .detach();
-
-            // --- START: FIX ---
-            // Set the flag to trigger a full sync on the next successful connection.
-            client
-                .needs_initial_full_sync
-                .arm_for_pairing(client.connection_generation.load(Ordering::SeqCst));
-            // --- END: FIX ---
 
             client.expect_session_disconnect();
 
@@ -544,7 +753,10 @@ async fn handle_pair_success<'a>(
             drop(pair_code_state);
             error!("Pairing crypto failed: {e}");
             let error_node = PairUtils::build_pair_error_node(&req_id, e.code, e.text);
-            if let Err(send_err) = client.send_node(error_node).await {
+            if let Err(send_err) = client
+                .send_node_on_socket_observed(error_node, None, socket.clone())
+                .await
+            {
                 error!("Failed to send pair error node: {send_err}");
             }
 
@@ -616,7 +828,7 @@ mod tests {
 
     // Primary-side fixture messages have decode-only production codecs.
     #[allow(clippy::disallowed_methods)]
-    fn signed_pair_success(client: &Client) -> Node {
+    pub(crate) fn signed_pair_success(client: &Client) -> Node {
         use hmac::{KeyInit, Mac};
         use waproto::protobuf::Message;
         use waproto::whatsapp as wa;
@@ -673,6 +885,494 @@ mod tests {
                 ])
                 .build()])
             .build()
+    }
+
+    #[cfg(feature = "mobile-core")]
+    struct NativePairFixture {
+        client: Arc<Client>,
+        transport: Arc<crate::transport::mock::CapturingMockTransport>,
+        stored: Arc<wacore::store::InMemoryBackend>,
+        gate_enabled: Arc<std::sync::atomic::AtomicBool>,
+        fail_save: Arc<std::sync::atomic::AtomicBool>,
+        release: async_channel::Sender<()>,
+        entered: async_channel::Receiver<()>,
+        dial_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(feature = "mobile-core")]
+    struct NativeDialCounter(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[cfg(feature = "mobile-core")]
+    #[async_trait::async_trait]
+    impl crate::transport::TransportFactory for NativeDialCounter {
+        async fn create_transport(
+            &self,
+        ) -> Result<
+            (
+                Arc<dyn crate::transport::Transport>,
+                async_channel::Receiver<crate::transport::TransportEvent>,
+            ),
+            crate::transport::TransportError,
+        > {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Err("synthetic dial reached".into())
+        }
+    }
+
+    #[cfg(feature = "mobile-core")]
+    pub(crate) async fn native_pair_test_client() -> Arc<Client> {
+        native_pair_fixture().await.client
+    }
+
+    #[cfg(feature = "mobile-core")]
+    async fn native_pair_fixture() -> NativePairFixture {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        let stored = crate::test_utils::primary_test_backend();
+        let (mut backend, _) = ProbeBackend::new();
+        backend.backend = stored.clone();
+        let gate_enabled = Arc::new(AtomicBool::new(false));
+        backend.gate_enabled = Some(gate_enabled.clone());
+        let fail_save = Arc::new(AtomicBool::new(false));
+        backend.fail_before_method = Some(("save", fail_save.clone()));
+        let (release, gate) = async_channel::bounded(1);
+        backend.gate = Some(gate);
+        let (started, entered) = async_channel::bounded(1);
+        backend.entered = Some(started);
+        let backend: Arc<dyn crate::store::Backend> = Arc::new(backend);
+        let (session, keys) = crate::MobileCompanionSession::synthetic_fixture();
+        session.provision(backend.clone(), keys).await.unwrap();
+        let clock = backend.clock().unwrap().clone();
+        let persistence = Arc::new(
+            crate::store::persistence_manager::PersistenceManager::new(backend)
+                .await
+                .unwrap(),
+        );
+        let transport = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+        let dial_count = Arc::new(AtomicUsize::new(0));
+        let (client, _receiver) = Client::builder()
+            .with_runtime_arc(Arc::new(crate::ClockedRuntime::new(
+                Arc::new(crate::TokioRuntime),
+                clock,
+            )))
+            .with_persistence_manager(persistence)
+            .with_transport_factory(NativeDialCounter(dial_count.clone()))
+            .with_http_client(crate::test_utils::MockHttpClient)
+            .with_mobile_companion_session(Arc::new(session))
+            .build()
+            .await
+            .unwrap()
+            .into_parts();
+        crate::test_utils::install_iq_test_socket(&client, transport.clone());
+        client.persistence_manager.flush().await.unwrap();
+        NativePairFixture {
+            client,
+            transport,
+            stored,
+            gate_enabled,
+            fail_save,
+            release,
+            entered,
+            dial_count,
+        }
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn native_pair_success_waits_for_credentials_before_acknowledging() {
+        use wacore::store::traits::DeviceStore as _;
+        let f = native_pair_fixture().await;
+        let client = &f.client;
+        f.gate_enabled.store(true, Ordering::Release);
+        let iq = signed_pair_success(client);
+        let node = iq.as_node_ref();
+        let shutdown = client.connection_shutdown_signal();
+        let mut pairing = Box::pin(handle_iq_scoped(client, &node, &shutdown));
+        assert!(futures::poll!(pairing.as_mut()).is_pending());
+        assert!(f.entered.try_recv().is_ok());
+        assert!(client.needs_initial_full_sync.is_armed());
+        assert!(
+            client
+                .persistence_manager
+                .get_device_snapshot()
+                .account
+                .is_some()
+        );
+        assert!(
+            f.transport.sent().is_empty(),
+            "pair-device-sign must wait for durable credentials"
+        );
+        assert!(f.stored.load().await.unwrap().unwrap().account.is_none());
+        f.release.send(()).await.unwrap();
+        assert!(pairing.await);
+        let restored = f.stored.load().await.unwrap().unwrap();
+        assert!(restored.account.is_some());
+        assert_eq!(
+            restored.pn.as_ref().unwrap().to_string(),
+            "15550001111:1@s.whatsapp.net"
+        );
+        assert!(restored.lid.is_none());
+        let payload = waproto::codec::client_payload_decode(
+            &client
+                .mobile_companion_session()
+                .unwrap()
+                .encode_payload(&restored)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(payload.device, Some(1));
+        assert_eq!(payload.username, Some(15550001111));
+        assert!(payload.device_pairing_data.is_unset());
+        assert!(!f.transport.sent().is_empty());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    async fn restore_native_client(f: &NativePairFixture) -> Arc<Client> {
+        let restored = Arc::new(
+            crate::store::persistence_manager::PersistenceManager::new(f.stored.clone())
+                .await
+                .unwrap(),
+        );
+        let (restarted, _) = Client::builder()
+            .with_runtime_arc(f.client.runtime.clone())
+            .with_persistence_manager(restored)
+            .with_transport_factory(NativeDialCounter(f.dial_count.clone()))
+            .with_http_client(crate::test_utils::MockHttpClient)
+            .with_mobile_companion_session(f.client.mobile_companion_session().unwrap().clone())
+            .build()
+            .await
+            .unwrap()
+            .into_parts();
+        restarted
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn native_bootstrap_requirement_survives_restart_with_a_known_push_name() {
+        let f = native_pair_fixture().await;
+        let iq = signed_pair_success(&f.client);
+        assert!(handle_iq(&f.client, &iq.as_node_ref()).await);
+        f.client
+            .persistence_manager
+            .process_command(wacore::store::DeviceCommand::SetPushName(
+                "Synthetic known name".into(),
+            ))
+            .await;
+        f.client.persistence_manager.flush().await.unwrap();
+        let restarted = restore_native_client(&f).await;
+        assert!(
+            !restarted
+                .persistence_manager
+                .get_device_snapshot()
+                .push_name
+                .is_empty()
+        );
+        assert!(restarted.needs_initial_full_sync.is_armed());
+        let retired = restarted.sync_scope(None);
+        restarted
+            .connection_generation
+            .fetch_add(1, Ordering::SeqCst);
+        restarted.settle_bootstrap(retired, false);
+        assert!(restarted.needs_initial_full_sync.is_armed());
+        let current = restarted.sync_scope(None);
+        restarted.settle_bootstrap(current, true);
+        assert!(
+            !restarted
+                .persistence_manager
+                .get_device_snapshot()
+                .mobile_session
+                .as_ref()
+                .unwrap()
+                .companion_bootstrap_complete
+        );
+        restarted.settle_bootstrap(current, false);
+        poll_until("durable companion bootstrap publication", || {
+            restarted
+                .persistence_manager
+                .get_device_snapshot()
+                .mobile_session
+                .as_ref()
+                .unwrap()
+                .companion_bootstrap_complete
+        })
+        .await;
+        restarted.persistence_manager.flush().await.unwrap();
+        let settled = restore_native_client(&f).await;
+        assert!(!settled.needs_initial_full_sync.is_armed());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn native_bootstrap_checkpoint_rechecks_retirement_and_account_publication() {
+        use std::sync::atomic::AtomicBool;
+        let f = native_pair_fixture().await;
+        assert!(handle_iq(&f.client, &signed_pair_success(&f.client).as_node_ref()).await);
+        let manager = &f.client.persistence_manager;
+        let expected = manager.get_device_snapshot();
+        let admitted = Arc::new(AtomicBool::new(true));
+        let mut held =
+            Box::pin(manager.modify_device_async(|_| Box::pin(std::future::pending::<()>())));
+        assert!(futures::poll!(held.as_mut()).is_pending());
+        let mut completion = Box::pin(manager.complete_mobile_companion_bootstrap_if(
+            expected.clone(),
+            {
+                let admitted = admitted.clone();
+                move || admitted.load(Ordering::SeqCst)
+            },
+        ));
+        assert!(futures::poll!(completion.as_mut()).is_pending());
+        admitted.store(false, Ordering::SeqCst);
+        drop(held);
+        let before = manager.get_device_snapshot();
+        assert!(!completion.await.unwrap());
+        assert!(Arc::ptr_eq(&before, &manager.get_device_snapshot()));
+        manager
+            .process_command(wacore::store::DeviceCommand::SetAccount(Some(
+                expected.account.as_ref().unwrap().as_ref().clone(),
+            )))
+            .await;
+        manager.flush().await.unwrap();
+        assert!(
+            !manager
+                .complete_mobile_companion_bootstrap_if(expected, || true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !manager
+                .get_device_snapshot()
+                .mobile_session
+                .as_ref()
+                .unwrap()
+                .companion_bootstrap_complete
+        );
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn native_bootstrap_checkpoint_save_failure_keeps_restart_work_pending() {
+        use wacore::store::traits::DeviceStore as _;
+        let f = native_pair_fixture().await;
+        assert!(handle_iq(&f.client, &signed_pair_success(&f.client).as_node_ref()).await);
+        f.fail_save.store(true, Ordering::Release);
+        let manager = &f.client.persistence_manager;
+        assert!(
+            manager
+                .complete_mobile_companion_bootstrap_if(manager.get_device_snapshot(), || true)
+                .await
+                .is_err()
+        );
+        assert!(
+            !f.stored
+                .load()
+                .await
+                .unwrap()
+                .unwrap()
+                .mobile_session
+                .as_ref()
+                .unwrap()
+                .companion_bootstrap_complete
+        );
+        assert!(
+            restore_native_client(&f)
+                .await
+                .needs_initial_full_sync
+                .is_armed()
+        );
+        f.fail_save.store(false, Ordering::Release);
+        manager.flush().await.unwrap();
+        assert!(
+            !restore_native_client(&f)
+                .await
+                .needs_initial_full_sync
+                .is_armed()
+        );
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn native_pair_save_failure_keeps_credentials_and_sends_no_success() {
+        use wacore::store::traits::DeviceStore as _;
+        let f = native_pair_fixture().await;
+        let events = Arc::new(TestEventCollector::default());
+        f.client.subscribe_handler(events.clone()).detach();
+        f.fail_save.store(true, Ordering::Release);
+        let iq = signed_pair_success(&f.client);
+        assert!(handle_iq(&f.client, &iq.as_node_ref()).await);
+        assert!(f.client.connection_shutdown_signal().is_fired());
+        assert!(f.transport.sent().is_empty());
+        assert!(f.stored.load().await.unwrap().unwrap().account.is_none());
+        assert!(
+            f.client
+                .persistence_manager
+                .get_device_snapshot()
+                .account
+                .is_some()
+        );
+        assert!(
+            events
+                .events()
+                .iter()
+                .any(|event| matches!(&**event, Event::PairError(_)))
+        );
+        assert!(
+            !events
+                .events()
+                .iter()
+                .any(|event| matches!(&**event, Event::PairSuccess(_)))
+        );
+        f.fail_save.store(false, Ordering::Release);
+        f.client.persistence_manager.flush().await.unwrap();
+        let restored = f.stored.load().await.unwrap().unwrap();
+        f.client
+            .mobile_companion_session()
+            .unwrap()
+            .validate_device(&restored)
+            .unwrap();
+        assert!(restored.account.is_some());
+        assert!(f.transport.sent().is_empty());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn native_pair_save_cancellation_and_socket_replacement_never_ack_on_new_socket() {
+        use wacore::store::traits::DeviceStore as _;
+        for close in [true, false] {
+            let f = native_pair_fixture().await;
+            f.gate_enabled.store(true, Ordering::Release);
+            let iq = signed_pair_success(&f.client);
+            let node = iq.as_node_ref();
+            let shutdown = f.client.connection_shutdown_signal();
+            let mut pairing = Box::pin(handle_iq_scoped(&f.client, &node, &shutdown));
+            assert!(futures::poll!(pairing.as_mut()).is_pending());
+            assert!(f.entered.try_recv().is_ok());
+            if close {
+                f.client.notify_connection_shutdown();
+                f.client.reset_connection_shutdown();
+            }
+            let replacement = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+            crate::test_utils::install_iq_test_socket(&f.client, replacement.clone());
+            if close {
+                assert!(pairing.await);
+                assert!(f.stored.load().await.unwrap().unwrap().account.is_none());
+                f.release.send(()).await.unwrap();
+                f.client.persistence_manager.flush().await.unwrap();
+            } else {
+                f.release.send(()).await.unwrap();
+                assert!(pairing.await);
+            }
+            assert!(!f.client.connection_shutdown_signal().is_fired());
+            assert!(f.transport.sent().is_empty());
+            assert!(replacement.sent().is_empty());
+            assert!(f.stored.load().await.unwrap().unwrap().account.is_some());
+        }
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn native_connect_refuses_storage_failure_before_dialing() {
+        let f = native_pair_fixture().await;
+        let _outcome = f.client.cleanup_connection_state().await;
+        f.client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetPushName(
+                "Synthetic".into(),
+            ))
+            .await;
+        f.fail_save.store(true, Ordering::Release);
+        assert!(matches!(
+            f.client.connect().await,
+            Err(crate::ConnectError::Persistence(_))
+        ));
+        assert_eq!(f.dial_count.load(Ordering::Acquire), 0);
+        assert!(f.transport.sent().is_empty());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn malformed_native_pair_success_reports_an_error_without_publishing_credentials() {
+        enum InvalidPairing {
+            MissingId,
+            WrongLidSlot,
+            DuplicateDevice,
+            MissingProof,
+        }
+        for invalid in [
+            InvalidPairing::MissingId,
+            InvalidPairing::WrongLidSlot,
+            InvalidPairing::DuplicateDevice,
+            InvalidPairing::MissingProof,
+        ] {
+            let f = native_pair_fixture().await;
+            let events = Arc::new(TestEventCollector::default());
+            f.client.subscribe_handler(events.clone()).detach();
+            let mut iq = signed_pair_success(&f.client);
+            let Some(wacore_binary::NodeContent::Nodes(children)) = &mut iq.content else {
+                panic!("IQ children")
+            };
+            let Some(wacore_binary::NodeContent::Nodes(children)) = &mut children[0].content else {
+                panic!("success children")
+            };
+            match invalid {
+                InvalidPairing::MissingId => children
+                    .iter_mut()
+                    .find(|node| node.tag == "device")
+                    .unwrap()
+                    .attrs
+                    .0
+                    .retain(|(name, _)| name.as_ref() != "jid"),
+                InvalidPairing::WrongLidSlot => children
+                    .iter_mut()
+                    .find(|node| node.tag == "device")
+                    .unwrap()
+                    .attrs
+                    .insert("lid", "99900000000:2@lid"),
+                InvalidPairing::DuplicateDevice => {
+                    let duplicate = children
+                        .iter()
+                        .find(|node| node.tag == "device")
+                        .unwrap()
+                        .clone();
+                    children.push(duplicate);
+                }
+                InvalidPairing::MissingProof => {
+                    children.retain(|node| node.tag != "device-identity")
+                }
+            }
+            assert!(handle_iq(&f.client, &iq.as_node_ref()).await);
+            assert!(
+                events
+                    .events()
+                    .iter()
+                    .any(|event| matches!(&**event, Event::PairError(_)))
+            );
+            assert!(
+                !events
+                    .events()
+                    .iter()
+                    .any(|event| matches!(&**event, Event::PairSuccess(_)))
+            );
+            assert!(
+                f.client
+                    .persistence_manager
+                    .get_device_snapshot()
+                    .pn
+                    .is_none()
+            );
+            assert!(
+                f.client
+                    .persistence_manager
+                    .get_device_snapshot()
+                    .account
+                    .is_none()
+            );
+            let response = crate::test_utils::decode_sent_iq(&f.transport, 0).await;
+            assert_eq!(response.get().get_attr("type").unwrap().as_str(), "error");
+            assert_eq!(
+                response.get().get_attr("id").unwrap().as_str(),
+                "signed-success"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]
