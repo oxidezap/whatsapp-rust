@@ -92,6 +92,15 @@ impl HttpClient for MockHttp {
         ));
         assert!(request.url.starts_with("http://mock.invalid/mobile/"));
         assert!(request.body.as_ref().unwrap().starts_with(b"ENC="));
+        if matches!(
+            restored.stage(),
+            RegistrationStage::OutcomeUnknown {
+                operation: RegistrationOperation::SubmitConsent,
+                ..
+            }
+        ) {
+            assert_eq!(request.url, "http://mock.invalid/mobile/consent");
+        }
         assert_eq!(
             request.headers.get("request_token").map(String::as_str),
             Some(UUID)
@@ -240,6 +249,147 @@ impl Fixture {
         (client, http)
     }
 }
+
+#[tokio::test]
+async fn app_store_consent_survives_restore_and_resumes_the_same_explicit_submission() {
+    use wacore::mobile::registration_wire::RegistrationAppStoreAgeStatus;
+    let fixture = Fixture::new();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    let (mut client, http) = fixture.client(vec![
+        Reply::Ready(br#"{"status":"ok","reason":"consent","pending":"app_store_age","login":"99901000001"}"#),
+        Reply::Ready(br#"{"status":"fail","reason":"incorrect"}"#),
+        Reply::Deferred(reply_rx),
+    ]).await;
+    let builder = fixture.builder();
+    let fresh = || EphemeralRegistrationKey::from_bytes([22; 32]);
+    let requirement = RegistrationConsentRequirement::AppStoreAge;
+    client.await_external_code().await.unwrap();
+    let gate = client
+        .submit_code(
+            &builder,
+            "123456",
+            Some(UUID),
+            &fixture.fields,
+            fresh(),
+            POLICY,
+            &TestProof,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        gate.decision,
+        RegistrationResponseDecision::ConsentRequired(requirement)
+    );
+    assert_eq!(client.pending_consent().unwrap().requirement(), requirement);
+    assert!(client.registered_account().is_err());
+    assert!(http.backend.load().await.unwrap().unwrap().pn.is_none());
+    let clock = client.clock.clone();
+    drop(client);
+    let store = Arc::new(PersistenceManager::new(http.backend.clone()).await.unwrap());
+    let (mut client, _) = MobileRegistrationClient::restore_persisted(
+        store,
+        environment(),
+        http.clone(),
+        clock,
+        Arc::new(TestRuntime),
+    )
+    .unwrap();
+    assert_eq!(
+        client.stage(),
+        RegistrationStage::AwaitingConsent(requirement)
+    );
+    assert!(matches!(
+        client
+            .submit_code(
+                &builder,
+                "123456",
+                Some(UUID),
+                &fixture.fields,
+                fresh(),
+                POLICY,
+                &TestProof,
+            )
+            .await,
+        Err(MobileRegistrationError::Workflow(
+            RegistrationError::InvalidTransition
+        ))
+    ));
+    assert_eq!(http.calls.load(Ordering::SeqCst), 1);
+    let answer = |client: &MobileRegistrationClient| {
+        let Some(PendingRegistrationConsent::AppStoreAge(request)) = client.pending_consent()
+        else {
+            panic!("Android app store age request");
+        };
+        request.answer(
+            RegistrationAppStoreAgeSignal::builder()
+                .status(RegistrationAppStoreAgeStatus::Verified)
+                .install_id("synthetic-install-id")
+                .build()
+                .unwrap(),
+        )
+    };
+    let stale = answer(&client);
+    let refused = client
+        .submit_consent(
+            answer(&client),
+            Some(UUID),
+            &fixture.fields,
+            fresh(),
+            POLICY,
+            &TestProof,
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.decision, RegistrationResponseDecision::Rejected);
+    assert_eq!(
+        refused.stage,
+        RegistrationStage::AwaitingConsent(requirement)
+    );
+    assert!(matches!(
+        client
+            .submit_consent(
+                stale,
+                Some(UUID),
+                &fixture.fields,
+                fresh(),
+                POLICY,
+                &TestProof
+            )
+            .await,
+        Err(MobileRegistrationError::StaleConsent)
+    ));
+    assert_eq!(http.calls.load(Ordering::SeqCst), 2);
+
+    let mut exchange = Box::pin(client.submit_consent(
+        answer(&client),
+        Some(UUID),
+        &fixture.fields,
+        fresh(),
+        POLICY,
+        &TestProof,
+    ));
+    assert!(futures::poll!(exchange.as_mut()).is_pending());
+    drop(exchange);
+    assert_eq!(http.calls.load(Ordering::SeqCst), 3);
+    assert!(client.recovery_required());
+    assert!(client.registered_account().is_err());
+    reply_tx
+        .send(br#"{"status":"ok","login":"99901000001"}"#)
+        .unwrap();
+    let result = client.resume_pending().await.unwrap().unwrap();
+    assert_eq!(result.stage, RegistrationStage::Registered);
+    assert!(client.pending_consent().is_none());
+    let stored = http.backend.load().await.unwrap().unwrap();
+    assert_eq!(stored.pn.as_ref().unwrap().user, "99901000001");
+    let binding = stored.mobile_session.as_ref().unwrap();
+    let material = decode_material(&DriverContext::decode(binding).unwrap()).unwrap();
+    let encoded = material.encode().unwrap();
+    let encoded = std::str::from_utf8(&encoded).unwrap();
+    assert!(!encoded.contains("synthetic-install-id"));
+    assert!(!encoded.contains("123456"));
+    assert_eq!(http.calls.load(Ordering::SeqCst), 3);
+}
+
 #[tokio::test]
 async fn wire_workflow_persists_keys_before_dispatch_and_identity_before_success() {
     {

@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 
 use super::{RESPONSE_LIMIT, RegistrationEndpointPath, RegistrationWireError, VerificationMethod};
+use crate::mobile::RegistrationConsentRequirement;
 
 #[derive(Clone, PartialEq, Eq, crate::WireEnum)]
 pub enum RegistrationResponseStatus {
@@ -255,6 +256,7 @@ pub enum RegistrationResponseDecision {
     RateLimited,
     NoRoute,
     RequiredInput,
+    ConsentRequired(RegistrationConsentRequirement),
     Blocked,
     Rejected,
     Unknown,
@@ -444,18 +446,49 @@ impl RegistrationResponse {
     }
 
     pub fn decision(&self, endpoint: RegistrationEndpointPath) -> RegistrationResponseDecision {
+        use RegistrationConsentRequirement as Requirement;
         use RegistrationResponseDecision as D;
-        if self.blocked {
+        let reason = self.reason.as_deref().unwrap_or("");
+        if self.blocked
+            || endpoint == RegistrationEndpointPath::Consent && reason == "blocked"
+            || matches!(
+                reason,
+                "underage_blocked" | "impossible_blocked" | "parent_blocked"
+            )
+        {
             return D::Blocked;
         }
-        // A finalisation input gate cannot be promoted by a success-like status.
-        if self.pending.is_some() || self.reason.as_deref() == Some("consent") {
+        let consent = match (self.pending.as_deref(), reason) {
+            (
+                _,
+                "consent_minor"
+                | "consent_parent_linking_ineligible"
+                | "consent_parent_linking_already_registered",
+            )
+            | (Some("youth_consent" | "parent_verification"), _) => {
+                Some(Requirement::ParentOrGuardian)
+            }
+            (Some("dob"), _) => Some(Requirement::DateOfBirth),
+            (Some("app_store_age"), _) => Some(Requirement::AppStoreAge),
+            (Some(_), "consent") => Some(Requirement::Unrecognized),
+            (None, "consent") => Some(Requirement::Unspecified),
+            _ => None,
+        };
+        if let Some(requirement) = consent {
+            return D::ConsentRequired(requirement);
+        }
+        if self.pending.is_some()
+            || endpoint == RegistrationEndpointPath::Consent
+                && self
+                    .unknown
+                    .get("paa_pending")
+                    .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+        {
             return D::RequiredInput;
         }
         if self.challenge.is_some() {
             return D::ChallengeRequired;
         }
-        let reason = self.reason.as_deref().unwrap_or("");
         if ["2fa_required", "security_code", "two_factor_required"]
             .iter()
             .any(|v| reason.eq_ignore_ascii_case(v))
@@ -508,6 +541,15 @@ impl RegistrationResponse {
                 RegistrationEndpointPath::Exist => {
                     if matches!(self.status, Some(RegistrationResponseStatus::Ok)) {
                         D::AccountRecognized
+                    } else {
+                        D::Unknown
+                    }
+                }
+                RegistrationEndpointPath::Consent => {
+                    if matches!(self.status, Some(RegistrationResponseStatus::Ok))
+                        && self.login.is_some()
+                    {
+                        D::Registered
                     } else {
                         D::Unknown
                     }
@@ -594,8 +636,51 @@ mod tests {
         .unwrap();
         assert_eq!(
             r.decision(RegistrationEndpointPath::Register),
-            RegistrationResponseDecision::RequiredInput
+            RegistrationResponseDecision::ConsentRequired(
+                RegistrationConsentRequirement::AppStoreAge
+            )
         );
+    }
+
+    #[test]
+    fn consent_requires_a_completed_login_and_surfaces_follow_up_steps() {
+        use RegistrationConsentRequirement as C;
+        use RegistrationResponseDecision as D;
+        for (json, decision) in [
+            (
+                r#"{"status":"fail","reason":"consent","pending":"dob"}"#,
+                D::ConsentRequired(C::DateOfBirth),
+            ),
+            (
+                r#"{"status":"fail","reason":"consent"}"#,
+                D::ConsentRequired(C::Unspecified),
+            ),
+            (
+                r#"{"status":"fail","reason":"consent","pending":"future"}"#,
+                D::ConsentRequired(C::Unrecognized),
+            ),
+            (
+                r#"{"status":"ok","pending":"parent_verification","login":"99901000001"}"#,
+                D::ConsentRequired(C::ParentOrGuardian),
+            ),
+            (
+                r#"{"status":"fail","reason":"underage_blocked","pending":"dob"}"#,
+                D::Blocked,
+            ),
+            (
+                r#"{"status":"ok","login":"99901000001","paa_pending":"linking"}"#,
+                D::RequiredInput,
+            ),
+            (r#"{"status":"ok"}"#, D::Unknown),
+            (r#"{"status":"sent","login":"99901000001"}"#, D::Unknown),
+            (r#"{"status":"ok","login":"99901000001"}"#, D::Registered),
+        ] {
+            let response = RegistrationResponse::parse(json.as_bytes()).unwrap();
+            assert_eq!(
+                response.decision(RegistrationEndpointPath::Consent),
+                decision
+            );
+        }
     }
     #[test]
     fn negative_wait_sentinels_are_preserved_without_becoming_delays() {

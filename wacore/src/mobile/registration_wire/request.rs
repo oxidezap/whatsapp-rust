@@ -4,9 +4,11 @@ use std::fmt;
 use zeroize::Zeroizing;
 
 use super::{
-    Base64Padding, EphemeralRegistrationKey, FIELD_LIMIT, RegistrationEndpointPath,
-    RegistrationEnvelope, RegistrationForm, RegistrationWireError, header_value,
+    Base64Padding, EphemeralRegistrationKey, FIELD_LIMIT, RegistrationConsentAnswer,
+    RegistrationEndpointPath, RegistrationEnvelope, RegistrationForm, RegistrationWireError,
+    header_value,
 };
+use crate::mobile::RegistrationConsentRequirement;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, crate::WireEnum)]
 pub enum VerificationMethod {
@@ -506,6 +508,51 @@ impl<'a> RegistrationRequestBuilder<'a> {
         )
     }
 
+    /// Build the consent exchange without resubmitting a verification code.
+    pub fn submit_consent(
+        &self,
+        answer: &RegistrationConsentAnswer<'_>,
+        request_token: Option<&str>,
+        extras: &RegistrationForm,
+    ) -> Result<RegistrationRequest, RegistrationWireError> {
+        if answer.requirement() == RegistrationConsentRequirement::AppStoreAge
+            && !self.platform().is_android()
+        {
+            return Err(RegistrationWireError::InvalidField(
+                "Android app store age signal on non-Android profile",
+            ));
+        }
+        for field in [
+            "code",
+            "method",
+            "token",
+            "security_code",
+            "context",
+            "dob",
+            "android_age_status",
+            "age_error",
+            "age_lower_bound",
+            "age_upper_bound",
+            "android_last_approval_date",
+            "android_install_id",
+        ] {
+            if extras.contains(field) || self.common.platform_fields.contains(field) {
+                return Err(RegistrationWireError::InvalidField(
+                    "reserved consent field",
+                ));
+            }
+        }
+        let mut fields = answer.fields()?;
+        fields.append(extras)?;
+        self.build(
+            RegistrationEndpointPath::Consent,
+            request_token,
+            None,
+            None,
+            &fields,
+        )
+    }
+
     fn common_form(&self, include_token: bool) -> Result<RegistrationForm, RegistrationWireError> {
         let c = &self.common;
         let mut form = RegistrationForm::new();
@@ -571,8 +618,11 @@ impl<'a> RegistrationRequestBuilder<'a> {
         code: Option<&str>,
         extras: &RegistrationForm,
     ) -> Result<RegistrationRequest, RegistrationWireError> {
-        let uses_token = endpoint != RegistrationEndpointPath::Exist
-            && (endpoint != RegistrationEndpointPath::Register || self.encoding.token_on_register);
+        let uses_token = match endpoint {
+            RegistrationEndpointPath::Exist | RegistrationEndpointPath::Consent => false,
+            RegistrationEndpointPath::Register => self.encoding.token_on_register,
+            _ => true,
+        };
         let mut form = self.common_form(uses_token)?;
         if let Some(method) = method {
             form.push_wire("method", method.as_str())?;
@@ -1148,6 +1198,89 @@ mod tests {
             code_order: vec![],
             register_order: vec![],
         }
+    }
+
+    #[test]
+    fn consent_uses_its_own_encrypted_route_and_keeps_answer_out_of_the_url() {
+        use crate::mobile::registration_wire::{
+            RegistrationAppStoreAgeSignal, RegistrationAppStoreAgeStatus, RegistrationBirthDate,
+        };
+        let fields = RegistrationForm::new();
+        let profile = profile(vec![]).unwrap();
+        let encoding = encoding();
+        let builder =
+            RegistrationRequestBuilder::new(&profile, &encoding, common(&fields)).unwrap();
+        let answer = RegistrationConsentAnswer::AppStoreAge(
+            RegistrationAppStoreAgeSignal::builder()
+                .status(RegistrationAppStoreAgeStatus::Verified)
+                .lower_bound(18)
+                .upper_bound(24)
+                .install_id("synthetic+install")
+                .build()
+                .unwrap(),
+        );
+        let request = builder
+            .submit_consent(&answer, Some(UUID), &fields)
+            .unwrap();
+        assert_eq!(request.endpoint().as_str(), "/consent");
+        let parts: Vec<_> = request.plaintext().split('&').collect();
+        for value in [
+            "context=app_store_age",
+            "age_lower_bound=18",
+            "age_upper_bound=24",
+            "android_age_status=verified",
+            "android_install_id=synthetic%2Binstall",
+        ] {
+            assert!(parts.contains(&value), "missing {value}");
+        }
+        assert!(
+            !parts
+                .iter()
+                .any(|part| part.starts_with("code=") || part.starts_with("token="))
+        );
+        let sealed = request
+            .seal(EphemeralRegistrationKey::from_bytes([7; 32]), &[9; 32])
+            .unwrap();
+        assert!(sealed.query().is_none());
+
+        assert!(RegistrationBirthDate::date(2001, 2, 29).is_err());
+        assert!(RegistrationBirthDate::date(2000, 4, 31).is_err());
+        assert!(RegistrationBirthDate::year(0).is_err());
+        assert!(
+            RegistrationAppStoreAgeSignal::builder()
+                .status(RegistrationAppStoreAgeStatus::Declared)
+                .lower_bound(24)
+                .upper_bound(18)
+                .build()
+                .is_err()
+        );
+        for (date, value) in [
+            (RegistrationBirthDate::year(2000).unwrap(), "2000"),
+            (
+                RegistrationBirthDate::date(2000, 2, 29).unwrap(),
+                "2000-02-29",
+            ),
+        ] {
+            let request = builder
+                .submit_consent(
+                    &RegistrationConsentAnswer::DateOfBirth(date),
+                    Some(UUID),
+                    &fields,
+                )
+                .unwrap();
+            assert!(
+                request
+                    .plaintext()
+                    .ends_with(&format!("context=dob&dob={value}"))
+            );
+        }
+        let mut injected = RegistrationForm::new();
+        injected.push_wire("code", "123456").unwrap();
+        assert!(
+            builder
+                .submit_consent(&answer, Some(UUID), &injected)
+                .is_err()
+        );
     }
     #[test]
     fn rejects_transport_headers_and_metadata_exhaustion() {
