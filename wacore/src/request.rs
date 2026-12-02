@@ -267,6 +267,21 @@ impl RequestUtils {
     /// `RequestUtils` (and clone the unique id inside it) just to name a
     /// message.
     pub fn message_id_at(user_jid: Option<&Jid>, unix_secs: u64) -> String {
+        String::from_utf8(Self::message_id_bytes(user_jid, unix_secs).to_vec())
+            .expect("generated message IDs contain only ASCII")
+    }
+
+    /// Generate a typed message ID without an intermediate `String`.
+    pub fn typed_message_id_at(
+        user_jid: Option<&Jid>,
+        unix_secs: u64,
+    ) -> crate::types::message_ref::MessageId {
+        let bytes = Self::message_id_bytes(user_jid, unix_secs);
+        let id = std::str::from_utf8(&bytes).expect("generated message IDs contain only ASCII");
+        crate::types::message_ref::MessageId::new(id).expect("generated message IDs are nonempty")
+    }
+
+    fn message_id_bytes(user_jid: Option<&Jid>, unix_secs: u64) -> [u8; 22] {
         // Fed straight into the digest instead of through a staging Vec: this
         // runs once per outgoing message and the input is never needed as a
         // contiguous buffer.
@@ -288,14 +303,12 @@ impl RequestUtils {
         const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
         let hash = hasher.finalize();
-        let truncated = &hash[..9];
-
-        // WA Web message IDs are "3EB0" + 18 hex chars (9-byte truncated hash)
-        let mut id = String::with_capacity(22);
-        id.push_str("3EB0");
-        for &b in truncated {
-            id.push(HEX_UPPER[(b >> 4) as usize] as char);
-            id.push(HEX_UPPER[(b & 0x0F) as usize] as char);
+        // WA Web message IDs are "3EB0" + 18 hex chars (9-byte truncated hash).
+        let mut id = *b"3EB0000000000000000000";
+        let (hex_pairs, _) = id[4..].as_chunks_mut::<2>();
+        for (&byte, pair) in hash.iter().zip(hex_pairs) {
+            pair[0] = HEX_UPPER[(byte >> 4) as usize];
+            pair[1] = HEX_UPPER[(byte & 0x0f) as usize];
         }
         id
     }
