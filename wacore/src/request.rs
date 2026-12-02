@@ -305,7 +305,8 @@ impl RequestUtils {
         let hash = hasher.finalize();
         // WA Web message IDs are "3EB0" + 18 hex chars (9-byte truncated hash).
         let mut id = *b"3EB0000000000000000000";
-        for (&byte, pair) in hash.iter().zip(id[4..].chunks_exact_mut(2)) {
+        let (hex_pairs, _) = id[4..].as_chunks_mut::<2>();
+        for (&byte, pair) in hash.iter().zip(hex_pairs) {
             pair[0] = HEX_UPPER[(byte >> 4) as usize];
             pair[1] = HEX_UPPER[(byte & 0x0f) as usize];
         }
