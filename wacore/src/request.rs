@@ -319,16 +319,20 @@ impl RequestUtils {
     }
 
     pub fn parse_iq_response(&self, response_node: &NodeRef<'_>) -> Result<(), IqError> {
+        Self::parse_iq_response_node(response_node)
+    }
+
+    /// Validate an IQ response envelope without request ID generator state.
+    pub fn parse_iq_response_node(response_node: &NodeRef<'_>) -> Result<(), IqError> {
         if response_node.tag == "stream:error" || response_node.tag == "xmlstreamend" {
             return Err(IqError::Disconnected(Box::new(response_node.to_owned())));
         }
 
-        let response_type = response_node.get_attr("type");
-
-        if response_type
-            .as_ref()
-            .is_some_and(|res_type| res_type.as_str() == "error")
-        {
+        let response_type = response_node.get_attr("type").map(|value| value.as_str());
+        if response_type.as_deref() == Some("result") {
+            return Ok(());
+        }
+        if response_type.as_deref() == Some("error") {
             let error_child = response_node.get_optional_child_by_tag(&["error"]);
             if let Some(error_node) = error_child {
                 let mut parser = error_node.attrs();
@@ -362,12 +366,9 @@ impl RequestUtils {
             });
         }
 
-        let got = response_type.map(|res_type| res_type.to_string());
-        if got.as_deref() != Some("result") {
-            return Err(IqError::UnexpectedResponseType { got });
-        }
-
-        Ok(())
+        Err(IqError::UnexpectedResponseType {
+            got: response_type.map(std::borrow::Cow::into_owned),
+        })
     }
 }
 
