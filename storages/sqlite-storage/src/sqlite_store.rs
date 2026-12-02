@@ -2782,7 +2782,7 @@ impl SqliteStore {
                 .select(identities::key)
                 .filter(identities::address.eq(address))
                 .filter(identities::device_id.eq(device_id))
-                .first(conn)
+                .get_result(conn)
                 .optional()
                 .map_err(database_error)?;
             Ok(res)
@@ -2797,11 +2797,13 @@ impl SqliteStore {
     ) -> Result<Option<Vec<u8>>> {
         let address_for_query = address.to_string();
         self.read_query(move |conn| {
+            // A full primary key identifies at most one row. Avoid binding a
+            // LIMIT here so SQLite can reuse the prepared statement.
             let res: Option<Vec<u8>> = sessions::table
                 .select(sessions::record)
                 .filter(sessions::address.eq(address_for_query))
                 .filter(sessions::device_id.eq(device_id))
-                .first(conn)
+                .get_result(conn)
                 .optional()
                 .map_err(database_error)?;
 
@@ -2884,7 +2886,7 @@ impl SqliteStore {
                 .select(sender_keys::record)
                 .filter(sender_keys::address.eq(address))
                 .filter(sender_keys::device_id.eq(device_id))
-                .first(conn)
+                .get_result(conn)
                 .optional()
                 .map_err(database_error)?;
             Ok(res)
@@ -3789,7 +3791,7 @@ impl SignalStore for SqliteStore {
                 .select(prekeys::key)
                 .filter(prekeys::id.eq(id as i32))
                 .filter(prekeys::device_id.eq(device_id))
-                .first(conn)
+                .get_result(conn)
                 .optional()
                 .map_err(database_error)?;
             Ok(res.map(Bytes::from))
@@ -3938,7 +3940,7 @@ impl SignalStore for SqliteStore {
                 .select(signed_prekeys::record)
                 .filter(signed_prekeys::id.eq(id as i32))
                 .filter(signed_prekeys::device_id.eq(device_id))
-                .first(conn)
+                .get_result(conn)
                 .optional()
                 .map_err(database_error)?;
             Ok(res)
