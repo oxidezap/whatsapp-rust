@@ -616,43 +616,18 @@ fn collect_reporting_token_pieces(
                 pos = value_end;
 
                 if let Some(entry) = entry {
-                    if entry.is_message {
-                        if let Some(nested) = extract_reporting_token_content(
+                    let nested_fields = if entry.is_message {
+                        Some(REPORTING_FIELDS)
+                    } else {
+                        entry.subfields
+                    };
+                    if let Some(fields) = nested_fields {
+                        if let Some(bytes) = serialize_reporting_token_fields(
                             &data[value_start..value_end],
-                            REPORTING_FIELDS,
-                        )
-                        .filter(|n| !n.is_empty())
-                        {
-                            let mut tag_buf = [0u8; MAX_VARINT_LEN];
-                            let tag_len = encode_varint_to_buf(tag, &mut tag_buf);
-                            let mut len_buf = [0u8; MAX_VARINT_LEN];
-                            let len_len = encode_varint_to_buf(nested.len() as u64, &mut len_buf);
-
-                            let mut field_bytes =
-                                Vec::with_capacity(tag_len + len_len + nested.len());
-                            field_bytes.extend_from_slice(&tag_buf[..tag_len]);
-                            field_bytes.extend_from_slice(&len_buf[..len_len]);
-                            field_bytes.extend(nested);
-                            extracted.push((field_number, Piece::Owned(field_bytes)));
-                        }
-                    } else if let Some(subfields) = entry.subfields {
-                        if let Some(nested) = extract_reporting_token_content(
-                            &data[value_start..value_end],
-                            subfields,
-                        )
-                        .filter(|n| !n.is_empty())
-                        {
-                            let mut tag_buf = [0u8; MAX_VARINT_LEN];
-                            let tag_len = encode_varint_to_buf(tag, &mut tag_buf);
-                            let mut len_buf = [0u8; MAX_VARINT_LEN];
-                            let len_len = encode_varint_to_buf(nested.len() as u64, &mut len_buf);
-
-                            let mut field_bytes =
-                                Vec::with_capacity(tag_len + len_len + nested.len());
-                            field_bytes.extend_from_slice(&tag_buf[..tag_len]);
-                            field_bytes.extend_from_slice(&len_buf[..len_len]);
-                            field_bytes.extend(nested);
-                            extracted.push((field_number, Piece::Owned(field_bytes)));
+                            fields,
+                            Some(tag),
+                        ) {
+                            extracted.push((field_number, Piece::Owned(bytes)));
                         }
                     } else {
                         extracted.push((field_number, Piece::Borrowed(field_start..pos)));
@@ -684,10 +659,30 @@ pub fn extract_reporting_token_content(
     data: &[u8],
     whitelist: &[ReportingField],
 ) -> Option<Vec<u8>> {
+    serialize_reporting_token_fields(data, whitelist, None)
+}
+
+fn serialize_reporting_token_fields(
+    data: &[u8],
+    whitelist: &[ReportingField],
+    outer_tag: Option<u64>,
+) -> Option<Vec<u8>> {
     let pieces = collect_reporting_token_pieces(data, whitelist)?;
 
-    let total_len: usize = pieces.iter().map(|(_, piece)| piece.len()).sum();
-    let mut result = Vec::with_capacity(total_len);
+    let mut total_len: usize = pieces.iter().map(|(_, piece)| piece.len()).sum();
+    let mut result = if let Some(tag) = outer_tag {
+        let mut tag_buf = [0u8; MAX_VARINT_LEN];
+        let mut len_buf = [0u8; MAX_VARINT_LEN];
+        let tag_len = encode_varint_to_buf(tag, &mut tag_buf);
+        let len_len = encode_varint_to_buf(total_len as u64, &mut len_buf);
+        total_len += tag_len + len_len;
+        let mut result = Vec::with_capacity(total_len);
+        result.extend_from_slice(&tag_buf[..tag_len]);
+        result.extend_from_slice(&len_buf[..len_len]);
+        result
+    } else {
+        Vec::with_capacity(total_len)
+    };
     for (_, piece) in pieces {
         match piece {
             Piece::Borrowed(range) => result.extend_from_slice(&data[range]),
