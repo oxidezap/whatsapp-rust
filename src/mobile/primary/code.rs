@@ -11,6 +11,7 @@ use wacore::time::Instant;
 pub use wacore::types::events::{CompanionCodeRequest, CompanionCodeRequestId};
 
 const MAX_PENDING_CODE_REQUESTS: usize = 8;
+const MAX_SEEN_CODE_REQUESTS: usize = 256;
 
 /// A primary approves either a scanned QR or a request emitted by
 /// `Event::CompanionCodeRequest`. Code text is deliberately absent from Debug.
@@ -55,8 +56,9 @@ impl Subsystem for PrimaryCodeLinking {
             .iter()
             .chain(state.active.iter().map(|active| &active.request));
         let mut count = 0;
-        let mut bytes =
-            size_of::<CodeInbox>() + state.pending.capacity() * size_of::<CodeRequest>();
+        let mut bytes = size_of::<CodeInbox>()
+            + state.pending.capacity() * size_of::<CodeRequest>()
+            + state.seen.capacity() * size_of::<[u8; 32]>();
         for request in records {
             count += 1;
             bytes += size_of::<CompanionCodeHello>() + request.hello.heap_bytes();
@@ -72,6 +74,8 @@ pub(crate) struct CodeInbox(Mutex<InboxState>);
 struct InboxState {
     pending: VecDeque<CodeRequest>,
     active: Option<ActiveCodeRequest>,
+    connection: Option<ConnectionStamp>,
+    seen: Vec<[u8; 32]>,
 }
 
 struct ConnectionStamp {
@@ -81,6 +85,13 @@ struct ConnectionStamp {
 }
 
 impl ConnectionStamp {
+    fn capture(scope: &BoundConnection<'_>) -> Self {
+        Self {
+            generation: scope.generation,
+            socket: scope.socket.clone(),
+            shutdown: scope.shutdown.clone(),
+        }
+    }
     fn matches(&self, scope: &BoundConnection<'_>) -> bool {
         !self.shutdown.is_fired()
             && self.generation == scope.generation
@@ -117,12 +128,50 @@ struct ActiveCodeRequest {
 
 impl InboxState {
     fn expire(&mut self, scope: &BoundConnection<'_>, now: Instant) {
+        if self
+            .connection
+            .as_ref()
+            .is_none_or(|connection| !connection.matches(scope))
+        {
+            self.pending.clear();
+            self.active = None;
+            self.seen.clear();
+            self.connection = Some(ConnectionStamp::capture(scope));
+        }
         self.pending
             .retain(|request| request.expires > now && request.connection.matches(scope));
-        if self.active.as_ref().is_some_and(|active| {
-            active.deadline <= now || !active.request.connection.matches(scope)
-        }) {
-            self.active = None;
+        if let Some(active) = &self.active
+            && (active.deadline <= now || !active.request.connection.matches(scope))
+        {
+            let claim = active.claim;
+            self.release(claim, true, scope, now);
+        }
+    }
+
+    fn release(
+        &mut self,
+        claim: PairCodeClaim,
+        requeue: bool,
+        scope: &BoundConnection<'_>,
+        now: Instant,
+    ) {
+        if self
+            .active
+            .as_ref()
+            .is_none_or(|active| active.claim != claim)
+        {
+            return;
+        }
+        let Some(active) = self.active.take() else {
+            return;
+        };
+        if requeue
+            && active.request.expires > now
+            && active.request.attempts < PairCodeUtils::max_primary_hello_attempts()
+            && active.request.connection.matches(scope)
+            && scope.ensure_current().is_ok()
+        {
+            self.pending.push_front(active.request);
         }
     }
 }
@@ -147,24 +196,19 @@ impl CodeInbox {
         state.expire(scope, now);
         match notification {
             PrimaryCodeNotification::Hello(hello) => {
-                if state
-                    .pending
-                    .iter()
-                    .chain(state.active.iter().map(|active| &active.request))
-                    .any(|request| request.hello.reference() == hello.reference())
+                let digest: [u8; 32] = Sha256::digest(hello.reference().as_bytes()).into();
+                if state.seen.contains(&digest)
+                    || state.seen.len() >= MAX_SEEN_CODE_REQUESTS
                     || state.pending.len() + usize::from(state.active.is_some())
                         >= MAX_PENDING_CODE_REQUESTS
                 {
                     return None;
                 }
+                state.seen.push(digest);
                 let request = CodeRequest {
                     id: CompanionCodeRequestId::fresh(),
                     hello: Arc::new(hello),
-                    connection: ConnectionStamp {
-                        generation: scope.generation,
-                        socket: scope.socket.clone(),
-                        shutdown: scope.shutdown.clone(),
-                    },
+                    connection: ConnectionStamp::capture(scope),
                     expires: now + PairCodeUtils::code_validity(),
                     attempts: 0,
                 };
@@ -193,7 +237,7 @@ impl CodeInbox {
 
     fn claim<'a>(
         &'a self,
-        scope: &BoundConnection<'_>,
+        scope: &'a BoundConnection<'a>,
         id: CompanionCodeRequestId,
         now: Instant,
     ) -> Result<
@@ -224,10 +268,12 @@ impl CodeInbox {
         let hello = Arc::clone(&request.hello);
         let claim = PairCodeClaim::next();
         let (finish, receiver) = async_channel::bounded(4);
+        let deadline =
+            (now + PairCodeUtils::primary_hello_pair_success_timeout()).min(request.expires);
         state.active = Some(ActiveCodeRequest {
             request,
             claim,
-            deadline: now + PairCodeUtils::primary_hello_pair_success_timeout(),
+            deadline,
             finish,
             send_started: false,
         });
@@ -238,6 +284,8 @@ impl CodeInbox {
                 inbox: self,
                 claim,
                 return_pending: true,
+                scope,
+                deadline,
             },
         ))
     }
@@ -247,28 +295,35 @@ struct CodeReservation<'a> {
     inbox: &'a CodeInbox,
     claim: PairCodeClaim,
     return_pending: bool,
+    scope: &'a BoundConnection<'a>,
+    deadline: Instant,
 }
 
 impl CodeReservation<'_> {
-    fn begin_send(
+    fn active<'s>(
         &self,
-        scope: &BoundConnection<'_>,
+        state: &'s mut InboxState,
         now: Instant,
-    ) -> Result<(), PrimaryManagementError> {
-        scope
+    ) -> Result<&'s mut ActiveCodeRequest, PrimaryManagementError> {
+        self.scope
             .ensure_current()
             .map_err(|_| PrimaryManagementError::StaleConnection)?;
-        let mut state = self.inbox.lock();
         let active = state
             .active
             .as_mut()
             .ok_or(PrimaryManagementError::CodeRequestUnavailable)?;
         if active.claim != self.claim
             || active.deadline <= now
-            || !active.request.connection.matches(scope)
+            || !active.request.connection.matches(self.scope)
         {
             return Err(PrimaryManagementError::CodeRequestUnavailable);
         }
+        Ok(active)
+    }
+
+    fn begin_send(&self, now: Instant) -> Result<(), PrimaryManagementError> {
+        let mut state = self.inbox.lock();
+        let active = self.active(&mut state, now)?;
         // Cancellation after handing over to the send path may leave bytes on the wire.
         if !active.send_started {
             active.request.attempts += 1;
@@ -277,30 +332,22 @@ impl CodeReservation<'_> {
         Ok(())
     }
 
-    fn consume(mut self) {
+    fn consume(mut self) -> Result<(), PrimaryManagementError> {
+        let mut state = self.inbox.lock();
+        self.active(&mut state, self.scope.client.runtime.monotonic_time())?;
         self.return_pending = false;
+        Ok(())
     }
 }
 
 impl Drop for CodeReservation<'_> {
     fn drop(&mut self) {
-        let mut state = self.inbox.lock();
-        if state
-            .active
-            .as_ref()
-            .is_none_or(|active| active.claim != self.claim)
-        {
-            return;
-        }
-        let Some(active) = state.active.take() else {
-            return;
-        };
-        if self.return_pending
-            && !active.request.connection.shutdown.is_fired()
-            && active.request.attempts < PairCodeUtils::max_primary_hello_attempts()
-        {
-            state.pending.push_front(active.request);
-        }
+        self.inbox.lock().release(
+            self.claim,
+            self.return_pending,
+            self.scope,
+            self.scope.client.runtime.monotonic_time(),
+        );
     }
 }
 
@@ -404,7 +451,7 @@ impl MobilePrimaryApi<'_> {
                     .platform()
                     .map_or_else(|| "link-code".to_owned(), |value| value.to_string());
                 self.client.mobile_primary()?;
-                reservation.begin_send(scope, self.client.runtime.monotonic_time())?;
+                reservation.begin_send(self.client.runtime.monotonic_time())?;
                 let exchange = self
                     .send_code_hello_in_scope(
                         server,
@@ -442,7 +489,9 @@ impl MobilePrimaryApi<'_> {
             let closed = wacore::runtime::wait_for_shutdown(&scope.shutdown);
             let deadline = wacore::runtime::timeout(
                 &*self.client.runtime,
-                PairCodeUtils::primary_hello_pair_success_timeout(),
+                reservation
+                    .deadline
+                    .saturating_duration_since(self.client.runtime.monotonic_time()),
                 exchange,
             );
             use futures::FutureExt as _;
@@ -452,7 +501,7 @@ impl MobilePrimaryApi<'_> {
                 result = deadline.fuse() => result.map_err(|_| PrimaryManagementError::CodeExchangeTimedOut)??,
             }
         };
-        reservation.consume();
+        reservation.consume()?;
         Ok(invitation)
     }
 }
@@ -571,13 +620,118 @@ mod tests {
         assert_eq!(inbox.lock().pending[0].attempts, 0);
         for _ in 0..PairCodeUtils::max_primary_hello_attempts() {
             let (_, _, reservation) = inbox.claim(&scope, next.request_id, now).unwrap();
-            reservation.begin_send(&scope, now).unwrap();
+            reservation.begin_send(now).unwrap();
             drop(reservation);
         }
         assert!(matches!(
             inbox.claim(&scope, next.request_id, now),
             Err(PrimaryManagementError::CodeRequestUnavailable)
         ));
+    }
+
+    #[tokio::test]
+    async fn expired_active_claim_requeues_before_old_reservation_drop() {
+        for sent in [false, true] {
+            let client = client().await;
+            let scope = client.capture_connection_scope().unwrap();
+            let inbox = CodeInbox::default();
+            let now = client.runtime.monotonic_time();
+            let event = inbox.receive(&scope, hello("claim-expiry"), now).unwrap();
+            let (_, _, old) = inbox.claim(&scope, event.request_id, now).unwrap();
+            if sent {
+                old.begin_send(now).unwrap();
+            }
+            let later = now + PairCodeUtils::primary_hello_pair_success_timeout();
+            inbox.lock().expire(&scope, later);
+            assert_eq!(inbox.lock().pending.len(), 1);
+            let (_, _, replacement) = inbox.claim(&scope, event.request_id, later).unwrap();
+            assert!(matches!(
+                old.consume(),
+                Err(PrimaryManagementError::CodeRequestUnavailable)
+            ));
+            assert_eq!(
+                inbox.lock().active.as_ref().unwrap().claim,
+                replacement.claim
+            );
+            assert_eq!(
+                inbox.lock().active.as_ref().unwrap().request.attempts,
+                u32::from(sent)
+            );
+            drop(replacement);
+        }
+    }
+
+    #[tokio::test]
+    async fn reference_history_is_bounded_and_resets_only_with_the_connection() {
+        let client = client().await;
+        let scope = client.capture_connection_scope().unwrap();
+        let inbox = CodeInbox::default();
+        let now = client.runtime.monotonic_time();
+        for index in 0..MAX_SEEN_CODE_REQUESTS {
+            let arrival = now + PairCodeUtils::code_validity() * index as u32;
+            assert!(
+                inbox
+                    .receive(&scope, hello(&format!("seen-{index}")), arrival)
+                    .is_some()
+            );
+        }
+        assert_eq!(inbox.lock().seen.len(), MAX_SEEN_CODE_REQUESTS);
+        let later = now + PairCodeUtils::code_validity() * MAX_SEEN_CODE_REQUESTS as u32;
+        assert!(
+            inbox
+                .receive(&scope, hello("overflow-history"), later)
+                .is_none()
+        );
+        assert!(inbox.receive(&scope, hello("seen-0"), later).is_none());
+        crate::test_utils::install_iq_test_socket(
+            &client,
+            Arc::new(crate::transport::mock::CapturingMockTransport::new()),
+        );
+        let current = client.capture_connection_scope().unwrap();
+        assert!(inbox.receive(&current, hello("seen-0"), later).is_some());
+        assert_eq!(inbox.lock().seen.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn late_claim_cannot_extend_the_original_request_deadline() {
+        let client = client().await;
+        let scope = client.capture_connection_scope().unwrap();
+        let inbox = CodeInbox::default();
+        let now = client.runtime.monotonic_time();
+        let event = inbox.receive(&scope, hello("late-claim"), now).unwrap();
+        let expires = now + PairCodeUtils::code_validity();
+        let (_, _, claim) = inbox
+            .claim(
+                &scope,
+                event.request_id,
+                expires - std::time::Duration::from_secs(1),
+            )
+            .unwrap();
+        assert_eq!(claim.deadline, expires);
+        assert!(matches!(
+            claim.begin_send(expires),
+            Err(PrimaryManagementError::CodeRequestUnavailable)
+        ));
+    }
+
+    #[tokio::test]
+    async fn expired_reference_cannot_restart_its_admission_window() {
+        let client = client().await;
+        let scope = client.capture_connection_scope().unwrap();
+        let inbox = CodeInbox::default();
+        let now = client.runtime.monotonic_time();
+        inbox
+            .receive(&scope, hello("replayed-expired"), now)
+            .unwrap();
+        assert!(
+            inbox
+                .receive(
+                    &scope,
+                    hello("replayed-expired"),
+                    now + PairCodeUtils::code_validity()
+                )
+                .is_none()
+        );
     }
 
     #[tokio::test]
