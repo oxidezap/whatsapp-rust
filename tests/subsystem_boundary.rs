@@ -12,7 +12,8 @@
 //! What it does not reach: the subsystem calling into core internals that exist
 //! only for it, and anything outside this crate's `src/`.
 //! Pure wacore protocol names may share vocabulary with an SDK subsystem.
-//! Exact protocol atoms are exempt; feature gates, paths and state names are not.
+//! Qualified protocol variants and wire atoms are exempt; declarations, feature
+//! gates, subsystem paths and state names are not.
 //! `Event` variants and payload types stay in `wacore` unconditionally to preserve public construction and persisted interest bits, so a green run here does not claim the disabled build carries
 //! zero bytes of the subsystem, only zero code, state and branches of its own.
 
@@ -23,7 +24,7 @@ struct Cuttable {
     name: &'static str,
     /// The directory that owns the subsystem. Never scanned.
     owns: &'static str,
-    protocol_identifiers: &'static [&'static str],
+    protocol_variants: &'static [(&'static str, &'static str)],
     protocol_literals: &'static [&'static str],
     /// Core files allowed to name it, with the number of lines that may.
     budget: &'static [(&'static str, usize)],
@@ -51,7 +52,12 @@ fn is_declaration(line: &str, name: &str) -> bool {
 const CUTTABLE: &[Cuttable] = &[Cuttable {
     name: "passkey",
     owns: "src/passkey",
-    protocol_identifiers: &["PasskeyCreate", "ShortcakeWithPasskeys"],
+    protocol_variants: &[
+        ("PairingChallengeKind", "PasskeyCreate"),
+        ("PairingChallengeCompletion", "PasskeyCreate"),
+        ("PairingChallenge", "PasskeyCreate"),
+        ("CompanionPairingMethod", "ShortcakeWithPasskeys"),
+    ],
     protocol_literals: &["passkey-create", "shortcake-with-passkeys"],
     budget: &[
         // `pub mod passkey;` with its feature gate and its docs.rs attribute.
@@ -60,6 +66,11 @@ const CUTTABLE: &[Cuttable] = &[Cuttable {
         ("src/client/subsystem.rs", 2),
     ],
 }];
+
+fn identifier_separator(c: char) -> bool {
+    // Keep non-ASCII suffixes attached so they cannot disguise a state identifier.
+    c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_'
+}
 
 fn names_subsystem(line: &str, subsystem: &Cuttable) -> bool {
     if std::iter::once(subsystem.name)
@@ -74,12 +85,19 @@ fn names_subsystem(line: &str, subsystem: &Cuttable) -> bool {
         .fold(line.to_owned(), |line, atom| {
             line.replace(&format!("\"{atom}\""), "\"\"")
         });
-    // Keep non-ASCII suffixes attached so they cannot disguise a state identifier.
-    line.split(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && c != '_')
-        .any(|word| {
-            !subsystem.protocol_identifiers.contains(&word)
-                && word.to_lowercase().contains(subsystem.name)
-        })
+    let mut offset = 0;
+    line.split(identifier_separator).any(|word| {
+        let prefix = &line[..offset];
+        offset += word.len() + 1;
+        let owner = prefix
+            .trim_end()
+            .strip_suffix("::")
+            .map(str::trim_end)
+            .and_then(|path| path.rsplit(identifier_separator).next());
+        let protocol_variant =
+            owner.is_some_and(|owner| subsystem.protocol_variants.contains(&(owner, word)));
+        !protocol_variant && word.to_lowercase().contains(subsystem.name)
+    })
 }
 
 /// A subsystem the cut rule calls *coupled but disciplined*: it cannot leave the
@@ -372,6 +390,11 @@ fn protocol_vocabulary_does_not_exempt_subsystem_coupling() {
         "pub use crate::passkey::Passkey;",
         "let state = self.subsystem::<crate::passkey::PasskeyCreate>();",
         "passkey_state: Mutex<State>",
+        "struct PasskeyCreate;",
+        "enum ShortcakeWithPasskeys { State }",
+        "field: PasskeyCreate,",
+        "Other::PasskeyCreate",
+        "MyPairingChallengeKind::PasskeyCreate",
         "struct PasskeyCreateCache;",
         "struct PasskeyCreate缓存;",
         "struct PasskeyCreate\u{301}Cache;",

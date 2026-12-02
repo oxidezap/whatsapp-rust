@@ -3592,7 +3592,7 @@ mod tests {
     enum SyntheticApprovalAction {
         Friction,
         DeclineOnceThenFriction,
-        PasskeyCreate,
+        CredentialCreation,
         WrongKind,
         Decline,
         Wait,
@@ -3600,7 +3600,7 @@ mod tests {
     impl CompanionApprovalHandler for SyntheticApprovalHandler {
         fn support(&self) -> PairingChallengeSupport {
             PairingChallengeSupport::default().with(
-                if matches!(self.action, SyntheticApprovalAction::PasskeyCreate) {
+                if matches!(self.action, SyntheticApprovalAction::CredentialCreation) {
                     PairingChallengeKind::PasskeyCreate
                 } else {
                     PairingChallengeKind::Friction
@@ -3618,7 +3618,7 @@ mod tests {
             Box::pin(async move {
                 assert_eq!(
                     challenge.kind(),
-                    if matches!(self.action, SyntheticApprovalAction::PasskeyCreate) {
+                    if matches!(self.action, SyntheticApprovalAction::CredentialCreation) {
                         PairingChallengeKind::PasskeyCreate
                     } else {
                         PairingChallengeKind::Friction
@@ -3639,7 +3639,8 @@ mod tests {
                     SyntheticApprovalAction::Decline => {
                         Err(PrimaryManagementError::ApprovalChallengeDeclined)
                     }
-                    SyntheticApprovalAction::PasskeyCreate | SyntheticApprovalAction::WrongKind => {
+                    SyntheticApprovalAction::CredentialCreation
+                    | SyntheticApprovalAction::WrongKind => {
                         Ok(PairingChallengeCompletion::PasskeyCreate { created: true })
                     }
                     SyntheticApprovalAction::Friction => Ok(PairingChallengeCompletion::Friction),
@@ -4249,7 +4250,7 @@ mod tests {
         let handler = std::sync::Arc::new(SyntheticApprovalHandler {
             calls: 0.into(),
             entered: None,
-            action: SyntheticApprovalAction::PasskeyCreate,
+            action: SyntheticApprovalAction::CredentialCreation,
         });
         let mut wire = Wire::with_approval(
             crate::test_utils::primary_test_backend(),
