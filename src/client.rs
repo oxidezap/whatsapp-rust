@@ -2205,8 +2205,7 @@ pub struct Client {
     pub(crate) media_reuploads:
         std::sync::Mutex<HashMap<String, crate::features::MediaReuploadInFlight>>,
 
-    pub(crate) unique_id: String,
-    pub(crate) id_counter: Arc<AtomicU64>,
+    pub(crate) request_utils: wacore::request::RequestUtils,
 
     pub(crate) unified_session: crate::unified_session::UnifiedSessionManager,
 

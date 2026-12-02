@@ -652,8 +652,10 @@ impl Client {
             node_waiter_count: Arc::new(AtomicUsize::new(0)),
             sent_node_waiters: Arc::new(std::sync::Mutex::new(Vec::new())),
             sent_node_waiter_count: Arc::new(AtomicUsize::new(0)),
-            unique_id: format!("{}.{}", unique_id_bytes[0], unique_id_bytes[1]),
-            id_counter: Arc::new(AtomicU64::new(0)),
+            request_utils: wacore::request::RequestUtils::new(format!(
+                "{}.{}",
+                unique_id_bytes[0], unique_id_bytes[1]
+            )),
             unified_session: crate::unified_session::UnifiedSessionManager::new(),
 
             signal_cache: Arc::new(cache_config.signal_cache_max_entries.map_or_else(

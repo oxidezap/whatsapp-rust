@@ -362,7 +362,7 @@ impl IqError {
 
 impl Client {
     pub(crate) fn generate_request_id(&self) -> String {
-        self.get_request_utils().generate_request_id()
+        self.request_utils.generate_request_id()
     }
 
     /// Generate a content identifier in the WhatsApp protocol format.
@@ -383,10 +383,6 @@ impl Client {
         // Associated function on purpose: building a RequestUtils here cloned
         // the unique id per message, and the derivation never reads it.
         RequestUtils::message_id_at(device_snapshot.pn.as_ref(), unix_secs)
-    }
-
-    fn get_request_utils(&self) -> RequestUtils {
-        RequestUtils::with_counter(self.unique_id.clone(), self.id_counter.clone())
     }
 
     /// Sends a custom IQ (Info/Query) stanza to the WhatsApp server.
@@ -554,7 +550,7 @@ impl Client {
             .clone()
             .unwrap_or_else(|| self.generate_request_id());
         let node = with_iq_attributes(
-            self.get_request_utils()
+            self.request_utils
                 .build_iq_node(query, Some(req_id.clone())),
             attributes,
         );
@@ -654,7 +650,7 @@ impl Client {
                 PreparedIq::Query(iq) => {
                     req_id = iq.id.get_or_insert(req_id).clone();
                     with_iq_attributes(
-                        self.get_request_utils()
+                        self.request_utils
                             .build_iq_node((**iq).clone(), Some(req_id.clone())),
                         attributes,
                     )
@@ -745,28 +741,29 @@ impl Client {
 
         let attributes = spec.additional_iq_attributes();
         let (tx, rx) = futures::channel::oneshot::channel::<Result<S::Response, IqError>>();
-        let request_utils = self.get_request_utils();
         let sink: StreamSink = Box::new(move |response| {
             let outcome = match response {
                 StreamedResponse::Stream(stream) => consume_streamed(&spec, stream),
-                StreamedResponse::Node(node) => match request_utils.parse_iq_response(node.get()) {
-                    // One parser for both deliveries: the tree was decoded
-                    // from exactly these node bytes, so a stream over them
-                    // yields what the read loop would have, and the spec's
-                    // tree parser is never compiled into this path.
-                    Ok(()) => {
-                        let bytes = node.backing_bytes();
-                        let mut stream = wacore_binary::NodeStream::from_node_bytes(&bytes);
-                        match stream.open() {
-                            Ok(Some(_)) => consume_streamed(&spec, &mut stream),
-                            Ok(None) => {
-                                Err(IqError::ParseError(Box::new(IqInputError::MissingRoot)))
+                StreamedResponse::Node(node) => {
+                    match RequestUtils::parse_iq_response_node(node.get()) {
+                        // One parser for both deliveries: the tree was decoded
+                        // from exactly these node bytes, so a stream over them
+                        // yields what the read loop would have, and the spec's
+                        // tree parser is never compiled into this path.
+                        Ok(()) => {
+                            let bytes = node.backing_bytes();
+                            let mut stream = wacore_binary::NodeStream::from_node_bytes(&bytes);
+                            match stream.open() {
+                                Ok(Some(_)) => consume_streamed(&spec, &mut stream),
+                                Ok(None) => {
+                                    Err(IqError::ParseError(Box::new(IqInputError::MissingRoot)))
+                                }
+                                Err(e) => Err(IqError::ParseError(e.into())),
                             }
-                            Err(e) => Err(IqError::ParseError(e.into())),
                         }
+                        Err(e) => Err(IqError::from_response(e, node)),
                     }
-                    Err(e) => Err(IqError::from_response(e, node)),
-                },
+                }
             };
             // A receiver gone away is a cancelled request; nothing to report.
             let _ = tx.send(outcome);
@@ -782,8 +779,7 @@ impl Client {
                 let timeout = iq.timeout.unwrap_or(DEFAULT_IQ_TIMEOUT);
                 iq.id = Some(req_id.clone());
                 let node = with_iq_attributes(
-                    self.get_request_utils()
-                        .build_iq_node(iq, Some(req_id.clone())),
+                    self.request_utils.build_iq_node(iq, Some(req_id.clone())),
                     attributes,
                 );
                 (timeout, Box::pin(async move { self.send_node(node).await }))
@@ -878,10 +874,7 @@ impl Client {
                 {
                     return Ok(response_node);
                 }
-                match self
-                    .get_request_utils()
-                    .parse_iq_response(response_node.get())
-                {
+                match self.request_utils.parse_iq_response(response_node.get()) {
                     Ok(()) => Ok(response_node),
                     Err(e) => Err(IqError::from_response(e, &response_node)),
                 }
@@ -1181,6 +1174,19 @@ mod tests {
             assert!(client.response_waiters_guard().is_empty());
             assert_eq!(client.stream_waiter_count.load(Ordering::Acquire), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn validating_a_successful_iq_response_does_not_allocate() {
+        let client = crate::test_utils::create_test_client().await;
+        let response = NodeBuilder::new(IQ_TAG).attr("type", "result").build();
+        let response = response.as_node_ref();
+        assert_eq!(
+            crate::test_alloc::min_live((0, 0), || {
+                client.request_utils.parse_iq_response(&response)
+            }),
+            (0, 0)
+        );
     }
 
     #[tokio::test]
