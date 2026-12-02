@@ -102,11 +102,6 @@ const EXEMPT: &[(&str, &str)] = &[
          extension host; fixed for the client's lifetime, not workload-driven",
     ),
     (
-        "stanza_router",
-        "one handler per protocol tag, populated by `create_stanza_router` at \
-         construction and never written again",
-    ),
-    (
         "device_topology",
         "the changed-users log is a fixed-length ring (TOPOLOGY_LOG_CAPACITY); \
          overflow degrades memos to a recompute rather than retaining more",
