@@ -443,12 +443,13 @@ impl RegistrationWorkflow {
     /// clock update invalidates an older write's token. This scopes completion;
     /// it does not prove or perform a storage write.
     pub fn pending_persistence(&self) -> Option<RegistrationCommitToken> {
-        (self.checkpoint.stage == RegistrationStage::Verified).then_some(RegistrationCommitToken {
+        let (checkpoint_time_ms, sequence, context) = self.persistence_binding()?;
+        Some(RegistrationCommitToken {
             attempt: AttemptToken {
-                sequence: self.checkpoint.attempts,
-                context: self.context,
+                sequence,
+                context: *context,
             },
-            checkpoint_time_ms: self.checkpoint.last_time_ms,
+            checkpoint_time_ms,
         })
     }
 
@@ -458,17 +459,25 @@ impl RegistrationWorkflow {
         &mut self,
         token: RegistrationCommitToken,
     ) -> Result<(), RegistrationError> {
-        if !matches!(self.checkpoint.stage, RegistrationStage::Verified) {
+        let Some((checkpoint_time_ms, sequence, context)) = self.persistence_binding() else {
             return Err(RegistrationError::InvalidTransition);
-        }
-        if token.checkpoint_time_ms != self.checkpoint.last_time_ms
-            || token.attempt.sequence != self.checkpoint.attempts
-            || token.attempt.context != self.context
+        };
+        if token.checkpoint_time_ms != checkpoint_time_ms
+            || token.attempt.sequence != sequence
+            || &token.attempt.context != context
         {
             return Err(RegistrationError::StaleCompletion);
         }
         self.checkpoint.stage = RegistrationStage::Registered;
         Ok(())
+    }
+
+    fn persistence_binding(&self) -> Option<(u64, u32, &[u8; 32])> {
+        (self.checkpoint.stage == RegistrationStage::Verified).then_some((
+            self.checkpoint.last_time_ms,
+            self.checkpoint.attempts,
+            &self.context,
+        ))
     }
 
     fn pending_operation(
