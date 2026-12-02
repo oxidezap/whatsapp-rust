@@ -1775,7 +1775,15 @@ impl BotBuilder<Provided, Provided, Provided, Provided> {
 
         // Note: For multi-account mode, select the backend with SqliteDatabase::store()
         // before passing it to with_backend_arc()
-        let persistence_manager = Arc::new(PersistenceManager::new(backend).await?);
+        let manager = if self.client_builder.has_mobile_session() {
+            PersistenceManager::restore(backend).await?.ok_or(
+                ClientBuilderError::MobileSessionConfiguration("persisted role mismatch"),
+            )?
+        } else {
+            PersistenceManager::new(backend).await?
+        };
+        self.client_builder.validate_persisted_session(&manager)?;
+        let persistence_manager = Arc::new(manager);
 
         // Apply initial push name if specified (for deterministic mock server phone assignment)
         if let Some(name) = self.initial_push_name {
@@ -1911,6 +1919,43 @@ mod tests {
             ))
         ));
         assert!(backend.load().await.unwrap().is_none());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn failed_companion_bot_build_does_not_block_later_provisioning() {
+        let (source, _) = crate::test_utils::create_primary_iq_test_client_with_backend(
+            crate::test_utils::primary_test_backend(),
+        )
+        .await;
+        let backend = create_test_sqlite_backend().await;
+        let (session, keys) = crate::MobileCompanionSession::synthetic_fixture();
+        let session = Arc::new(session);
+        let result = Bot::builder()
+            .with_backend_arc(backend.clone())
+            .with_mobile_companion_session(
+                session.clone(),
+                Arc::new(crate::transport::mock::MockTransportFactory::new()),
+            )
+            .with_runtime_arc(source.runtime.clone())
+            .with_http_client(MockHttpClient)
+            .build()
+            .await;
+        assert!(result.is_err());
+        assert!(
+            !backend.exists().await.unwrap(),
+            "failed build must not create a placeholder"
+        );
+        session.provision(backend.clone(), keys).await.unwrap();
+        assert!(
+            backend
+                .load()
+                .await
+                .unwrap()
+                .unwrap()
+                .mobile_session
+                .is_some()
+        );
     }
 
     #[cfg(feature = "mobile-core")]

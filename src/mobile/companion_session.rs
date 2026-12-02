@@ -86,7 +86,7 @@ impl MobileCompanionSession {
         keys: MobileDeviceKeys,
     ) -> Result<(), MobileCompanionProvisionError> {
         let device = keys.into_device(self.binding()?)?;
-        self.validate_device(&device)?;
+        self.encode_payload(&device)?;
         backend.initialize_mobile_device(&device).await?;
         Ok(())
     }
@@ -343,6 +343,39 @@ mod tests {
             signed_pre_key_signature: device.signed_pre_key_signature,
             adv_secret_key: device.adv_secret_key,
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_first_payload_cannot_leave_provisioned_keys() {
+        let (source, keys) = MobileCompanionSession::synthetic_fixture();
+        let mut props = source.device_props().unwrap();
+        props.device_name = Some("x".repeat(64 * 1024));
+        let excess = props.try_encoded_len().unwrap() as usize - 64 * 1024;
+        props
+            .device_name
+            .as_mut()
+            .unwrap()
+            .truncate(64 * 1024 - excess);
+        assert_eq!(props.try_encoded_len().unwrap(), 64 * 1024);
+        let session = MobileCompanionSession::builder()
+            .environment(source.environment().clone())
+            .profile(source.profile().clone())
+            .options(MobileLoginOptions::default())
+            .identity(source.identity)
+            .device_props(props)
+            .qr_platform(source.qr_platform())
+            .prologue(source.prologue())
+            .ephemeral_keys(source.connection.ephemeral_keys.clone())
+            .build()
+            .unwrap();
+        let backend = Arc::new(InMemoryBackend::new());
+        assert!(matches!(
+            session.provision(backend.clone(), keys).await,
+            Err(MobileCompanionProvisionError::Profile(
+                MobileSessionError::SizeLimit
+            ))
+        ));
+        assert!(backend.load().await.unwrap().is_none());
     }
 
     #[tokio::test]

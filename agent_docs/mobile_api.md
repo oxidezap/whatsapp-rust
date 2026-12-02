@@ -17,6 +17,9 @@ hosts companions. Share ClientBuilder validation, pairing handlers, IQ execution
 Signal and persistence across these roles. QR login must not register a phone,
 replace another role's credentials or load a mobile namespace as Web, including
 when mobile support is disabled.
+Mobile bot construction restores existing credentials without creating a default
+row. Validate the stored role before applying startup metadata. Provisioning must
+validate the complete static registration payload before committing supplied keys.
 
 Native profiles bind explicit environment trust, endpoints, application metadata,
 Noise prologue, key provider and installation IDs. Never infer a primary identity

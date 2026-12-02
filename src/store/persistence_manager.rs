@@ -129,21 +129,21 @@ impl PersistenceManager {
             debug!("PersistenceManager: Created device row with id={id}.");
         }
 
-        debug!("PersistenceManager: Attempting to load device data via Backend.");
-        let device_data_opt = backend.load().await?;
+        match Self::restore(backend.clone()).await? {
+            Some(manager) => Ok(manager),
+            None => Ok(Self::with_device(backend.clone(), Device::new(backend))),
+        }
+    }
 
-        let device = if let Some(serializable_device) = device_data_opt {
-            debug!("PersistenceManager: Loaded existing device data. Initializing Device.");
-            Device {
-                core: serializable_device,
-                backend: backend.clone(),
-            }
-        } else {
-            debug!("PersistenceManager: No data yet; initializing default Device in memory.");
-            Device::new(backend.clone())
+    pub(crate) async fn restore(backend: Arc<dyn Backend>) -> Result<Option<Self>, StoreError> {
+        let Some(core) = backend.load().await? else {
+            return Ok(None);
         };
-
-        Ok(Self::with_device(backend, device))
+        let device = Device {
+            core,
+            backend: backend.clone(),
+        };
+        Ok(Some(Self::with_device(backend, device)))
     }
 
     fn with_device(backend: Arc<dyn Backend>, device: Device) -> Self {
