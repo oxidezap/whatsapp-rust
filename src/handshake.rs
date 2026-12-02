@@ -1099,6 +1099,16 @@ mod mobile_transport_tests {
                 .await;
                 let response = f.outbound.recv().await.unwrap();
                 let node = decode_native_node(&response, &keys.write, 1);
+                assert_eq!(node.get().tag.as_ref(), "iq");
+                assert_eq!(node.get().get_attr("type").unwrap().as_str(), "result");
+                assert_eq!(
+                    node.get().get_attr("id").unwrap().as_str(),
+                    "signed-success"
+                );
+                assert_eq!(
+                    node.get().get_attr("to").unwrap().as_str(),
+                    "s.whatsapp.net"
+                );
                 assert!(
                     node.get()
                         .get_optional_child_by_tag(&["pair-device-sign"])

@@ -30,13 +30,18 @@ pub struct MobileSessionBinding {
     pub role: StoredMobileRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub companion_installation: Option<[u8; 32]>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub companion_bootstrap_complete: bool,
     pub registration_context: Vec<u8>,
     pub registration_checkpoint: Option<Vec<u8>>,
     #[serde(default)]
     pub primary_state: Option<Vec<u8>>,
 }
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BindingWire {
@@ -360,6 +365,33 @@ impl MobileDeviceKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn primary_json_retains_the_legacy_field_set() {
+        let binding = MobileSessionBinding::new(
+            [1; 32],
+            [2; 32],
+            StoredMobilePlatform::Android,
+            vec![1],
+            None,
+        )
+        .unwrap();
+        let value = serde_json::to_value(&binding).unwrap();
+        assert!(
+            !value
+                .as_object()
+                .unwrap()
+                .contains_key("companion_bootstrap_complete")
+        );
+        assert!(
+            !value
+                .as_object()
+                .unwrap()
+                .contains_key("companion_installation")
+        );
+        let restored: MobileSessionBinding = serde_json::from_value(value).unwrap();
+        assert_eq!(restored, binding);
+    }
 
     #[test]
     fn companion_binding_cannot_carry_primary_registration_or_hosting_state() {

@@ -17,6 +17,8 @@ a replacement socket.
 QR and authenticated code invitations use one preparation/approval path. Code
 notifications have a bounded connection-scoped inbox, deduplicate references
 without extending expiry and install their finish receiver before primary hello.
+Retain admitted-reference hashes for the connection. Bound that history and reject
+new admissions when full; evicting old hashes would reopen their expiry or budget.
 Events expose request IDs and display metadata, never references, keys or code text.
 Validate connection ownership under the inbox lock before expiry or claim.
 Malformed codes and unsent cancellation consume no attempts. Handoff to the
@@ -62,6 +64,8 @@ Ambiguous uploads require observation and bounded public recovery tombstones.
 Distinguish an advertised device, an advertised index without a device and an
 index absent from the queried snapshots; none proves a delayed result impossible.
 Late recovery retains the original reference, peer, proof and fresh topology.
+Discard UI continuation and completion data when archiving an approval, including
+friction coordinates. Keep the recovery stage valid and preserve signed material.
 Revocation may remove authenticated owned devices without local proof confirmation,
 including hosted devices. Reconciliation cannot invent proof or rewind allocation.
 

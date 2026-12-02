@@ -1338,13 +1338,21 @@ impl MobilePrimaryApi<'_> {
         {
             return Ok(state);
         }
-        let reference = state
+        let pending = state
             .1
             .pending
             .as_ref()
-            .ok_or(PrimaryManagementError::Invalid("unconfirmed device"))?
-            .reference
-            .clone();
+            .ok_or(PrimaryManagementError::Invalid("unconfirmed device"))?;
+        if pending
+            .device_jid
+            .as_ref()
+            .is_some_and(|acknowledged| acknowledged != device)
+        {
+            return Err(PrimaryManagementError::Invalid(
+                "bootstrap the acknowledged companion address",
+            ));
+        }
+        let reference = pending.reference.clone();
         self.confirm_from_server_locked(&reference, device).await?;
         self.state()
     }
@@ -1529,10 +1537,15 @@ impl MobilePrimaryApi<'_> {
                 "approval changed or recovery capacity reached",
             ));
         }
-        let pending = journal
+        let mut pending = journal
             .pending
             .take()
             .ok_or(PrimaryManagementError::Invalid("approval changed"))?;
+        pending.continuation = None;
+        pending.completed_challenges.clear();
+        if pending.stage == PrimaryOperationStage::AwaitingContinuation {
+            pending.stage = PrimaryOperationStage::UploadAttempted;
+        }
         journal.abandoned.push(AbandonedApproval { pending });
         journal.apply_observed(&second);
         self.save(binding, &journal).await?;
@@ -3117,6 +3130,20 @@ mod tests {
                     "10000000001@lid".parse().unwrap(),
                 )))
                 .await;
+            let alias = "10000000001:2@lid".parse().unwrap();
+            let mut bootstrap = Box::pin(api.confirmed_state(&alias));
+            assert!(matches!(
+                futures::poll!(bootstrap.as_mut()),
+                std::task::Poll::Ready(Err(PrimaryManagementError::Invalid(
+                    "bootstrap the acknowledged companion address"
+                )))
+            ));
+            drop(bootstrap);
+            assert_eq!(wire.transport.sent_count(), 2);
+            assert_eq!(
+                api.pending_stage().unwrap(),
+                Some(PrimaryOperationStage::Acknowledged)
+            );
             let client = wire.client.clone();
             let confirm = tokio::spawn(async move {
                 client
@@ -3905,6 +3932,102 @@ mod tests {
             );
             restored.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn abandoning_a_continuation_discards_location_without_losing_recovery() {
+        use crate::store::traits::DeviceStore as _;
+        let backend = crate::test_utils::primary_test_backend();
+        let mut wire = Wire::new(backend.clone()).await;
+        wire.initialize_primary().await;
+        let (invitation, peer) = continuation_invitation();
+        let reference = invitation.reference().as_bytes().to_vec();
+        let link = spawn_continuation_link(wire.client.clone(), invitation);
+        let request = wire.request(0).await;
+        wire.devices(request.get(), None).await;
+        let request = wire.request(1).await;
+        wire.reply(request.get(), vec![friction_request()], false)
+            .await;
+        assert!(link.await.unwrap().is_err());
+        let pending = wire
+            .client
+            .mobile_primary()
+            .unwrap()
+            .state()
+            .unwrap()
+            .1
+            .pending
+            .unwrap();
+        assert!(
+            matches!(pending.continuation, Some(PairDeviceContinuation::CompleteChallenges { ref challenges }) if matches!(challenges[0], PairingChallenge::Friction { location: Some(_) }))
+        );
+        let (proof, _) =
+            wacore::pair::PairUtils::do_pair_crypto(&peer, &pending.issued_identity).unwrap();
+        let client = wire.client.clone();
+        let settle = tokio::spawn(async move {
+            client
+                .mobile_primary()
+                .unwrap()
+                .settle_unsuccessful_approval()
+                .await
+        });
+        for index in [2, 3] {
+            let request = wire.request(index).await;
+            wire.devices(request.get(), None).await;
+        }
+        settle.await.unwrap().unwrap();
+        let saved = backend.load().await.unwrap().unwrap();
+        let bytes = saved
+            .mobile_session
+            .as_ref()
+            .unwrap()
+            .primary_state
+            .as_ref()
+            .unwrap();
+        assert!(!String::from_utf8_lossy(bytes).contains("location"));
+        let archived: PrimaryJournal = serde_json::from_slice(bytes).unwrap();
+        archived.validate().unwrap();
+        assert_eq!(archived.abandoned.len(), 1);
+        wire.close().await;
+        let mut restored = Wire::new(backend).await;
+        let client = restored.client.clone();
+        let recover = tokio::spawn(async move {
+            client
+                .mobile_primary()
+                .unwrap()
+                .recover_abandoned_approval(
+                    1,
+                    &reference,
+                    &"15550000001:2@s.whatsapp.net".parse().unwrap(),
+                    &proof,
+                )
+                .await
+        });
+        let request = restored.request(0).await;
+        restored
+            .devices(request.get(), Some(&pending.signed_indexes))
+            .await;
+        recover.await.unwrap().unwrap();
+        assert_eq!(
+            restored
+                .client
+                .mobile_primary()
+                .unwrap()
+                .companions()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            restored
+                .client
+                .mobile_primary()
+                .unwrap()
+                .abandoned_approvals()
+                .unwrap()
+                .is_empty()
+        );
+        restored.close().await;
     }
 
     #[tokio::test]
