@@ -13,11 +13,16 @@
 //! These references are implementation evidence, not current APK qualification.
 //! No production destination, current version, token or server key is assumed.
 
+mod consent;
 mod envelope;
 mod form;
 mod request;
 mod response;
 
+pub use consent::{
+    RegistrationAppStoreAgeSignal, RegistrationAppStoreAgeStatus, RegistrationBirthDate,
+    RegistrationConsentAnswer,
+};
 pub use envelope::{EphemeralRegistrationKey, RegistrationEnvelope};
 pub use form::{Base64Padding, RegistrationForm};
 pub use request::{
@@ -46,6 +51,8 @@ pub enum RegistrationEndpointPath {
     Challenge,
     #[wire = "/security"]
     Security,
+    #[wire = "/consent"]
+    Consent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

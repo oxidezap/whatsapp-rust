@@ -12,11 +12,12 @@ use std::time::Duration;
 use base64::Engine as _;
 use futures::future::{Either, select};
 use wacore::mobile::{
-    AttemptToken, MobileEnvironment, RegistrationCheckpoint, RegistrationError,
-    RegistrationIdentity, RegistrationOperation, RegistrationOutcome, RegistrationPolicy,
-    RegistrationRunId, RegistrationStage, RegistrationWorkflow,
+    AttemptToken, MobileEnvironment, RegistrationCheckpoint, RegistrationConsentRequirement,
+    RegistrationError, RegistrationIdentity, RegistrationOperation, RegistrationOutcome,
+    RegistrationPolicy, RegistrationRunId, RegistrationStage, RegistrationWorkflow,
     registration_wire::{
         AttestationPolicy, BodyAttestation, CodeRequestPlan, EphemeralRegistrationKey,
+        RegistrationAppStoreAgeSignal, RegistrationBirthDate, RegistrationConsentAnswer,
         RegistrationDeliveryHints, RegistrationEndpointPath, RegistrationForm,
         RegistrationMaterial, RegistrationMaterialPersistence, RegistrationRequest,
         RegistrationRequestBuilder, RegistrationResponse, RegistrationResponseDecision,
@@ -74,6 +75,8 @@ pub enum MobileRegistrationError {
     MissingIdentity,
     #[error("registration attestation provider failed")]
     Attestation,
+    #[error("the consent answer is for an earlier prompt or another registration run")]
+    StaleConsent,
 }
 
 impl std::fmt::Debug for MobileRegistrationError {
@@ -89,6 +92,60 @@ pub struct MobileRegistrationResult {
     pub response: RegistrationResponse,
     pub decision: RegistrationResponseDecision,
     pub stage: RegistrationStage,
+}
+
+/// The application can present a typed request to the user or to its Android
+/// integration. Unsupported requirements have no submission method.
+#[non_exhaustive]
+pub enum PendingRegistrationConsent {
+    DateOfBirth(RegistrationDateOfBirthRequest),
+    AppStoreAge(RegistrationAppStoreAgeRequest),
+    #[non_exhaustive]
+    Unsupported(RegistrationConsentRequirement),
+}
+
+impl PendingRegistrationConsent {
+    pub fn requirement(&self) -> RegistrationConsentRequirement {
+        match self {
+            Self::DateOfBirth(_) => RegistrationConsentRequirement::DateOfBirth,
+            Self::AppStoreAge(_) => RegistrationConsentRequirement::AppStoreAge,
+            Self::Unsupported(requirement) => *requirement,
+        }
+    }
+}
+
+/// A request the application answers with the date or year entered by the user.
+pub struct RegistrationDateOfBirthRequest(AttemptToken);
+/// A request the application answers with its Android app store integration.
+pub struct RegistrationAppStoreAgeRequest(AttemptToken);
+
+/// A user answer bound to a specific pending request. It contains personal data
+/// and deliberately does not implement Debug or serialization.
+#[must_use]
+pub struct RegistrationConsentSubmission<'a> {
+    token: AttemptToken,
+    answer: RegistrationConsentAnswer<'a>,
+}
+
+impl RegistrationDateOfBirthRequest {
+    pub fn answer(self, date: RegistrationBirthDate) -> RegistrationConsentSubmission<'static> {
+        RegistrationConsentSubmission {
+            token: self.0,
+            answer: RegistrationConsentAnswer::DateOfBirth(date),
+        }
+    }
+}
+
+impl RegistrationAppStoreAgeRequest {
+    pub fn answer(
+        self,
+        signal: RegistrationAppStoreAgeSignal<'_>,
+    ) -> RegistrationConsentSubmission<'_> {
+        RegistrationConsentSubmission {
+            token: self.0,
+            answer: RegistrationConsentAnswer::AppStoreAge(signal),
+        }
+    }
 }
 
 const REGISTRATION_CONTEXT_LIMIT: usize = 64 * 1024;
@@ -441,6 +498,27 @@ impl MobileRegistrationClient {
             stage => stage,
         }
     }
+
+    /// A durable pending step that the application can present to the user
+    /// or pass to its platform integration. Reading it never sends a request.
+    pub fn pending_consent(&self) -> Option<PendingRegistrationConsent> {
+        if self.recovery_required() {
+            return None;
+        }
+        let RegistrationStage::AwaitingConsent(requirement) = self.stage() else {
+            return None;
+        };
+        let token = self.workflow.pending_consent_token()?;
+        Some(match requirement {
+            RegistrationConsentRequirement::DateOfBirth => {
+                PendingRegistrationConsent::DateOfBirth(RegistrationDateOfBirthRequest(token))
+            }
+            RegistrationConsentRequirement::AppStoreAge => {
+                PendingRegistrationConsent::AppStoreAge(RegistrationAppStoreAgeRequest(token))
+            }
+            _ => PendingRegistrationConsent::Unsupported(requirement),
+        })
+    }
     /// A canceled or failed store/HTTP operation must be settled before another operation.
     pub fn recovery_required(&self) -> bool {
         self.recovering
@@ -640,6 +718,40 @@ impl MobileRegistrationClient {
             RegistrationOperation::SubmitPin,
             request,
             builder,
+            None,
+            ephemeral,
+            policy,
+            attestation,
+        )
+        .await
+    }
+
+    /// Send the answer collected for the server's current consent requirement.
+    /// The application owns user interaction and truthful platform evidence.
+    /// Neither the supplied answer nor the previous OTP is written to the
+    /// checkpoint. Unknown or parental requirements cannot use this exchange.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_consent(
+        &mut self,
+        submission: RegistrationConsentSubmission<'_>,
+        request_token: Option<&str>,
+        extras: &RegistrationForm,
+        ephemeral: EphemeralRegistrationKey,
+        policy: AttestationPolicy,
+        attestation: &dyn RegistrationAttestation,
+    ) -> Result<MobileRegistrationResult, MobileRegistrationError> {
+        self.available()?;
+        if self.workflow.pending_consent_token() != Some(submission.token) {
+            return Err(MobileRegistrationError::StaleConsent);
+        }
+        let material = self.registration_material()?;
+        let builder = material.builder()?;
+        self.check_builder(&builder)?;
+        let request = builder.submit_consent(&submission.answer, request_token, extras)?;
+        self.execute(
+            RegistrationOperation::SubmitConsent,
+            request,
+            &builder,
             None,
             ephemeral,
             policy,
@@ -933,12 +1045,25 @@ impl MobileRegistrationClient {
                 .as_ref()
                 .map(RegistrationDeliveryContext::method)
         });
+        let wait_ms = || {
+            response
+                .wait_hint_seconds(preferred_method)
+                .unwrap_or(0)
+                .checked_mul(1000)
+                .ok_or(MobileRegistrationError::UnknownResponse)
+        };
         let outcome = match decision {
             RegistrationResponseDecision::AccountKeysDiffer
             | RegistrationResponseDecision::AccountRecognized => RegistrationOutcome::Ready,
             RegistrationResponseDecision::CodeSent => RegistrationOutcome::NeedsCode,
             RegistrationResponseDecision::ChallengeRequired => RegistrationOutcome::NeedsChallenge,
             RegistrationResponseDecision::PinRequired => RegistrationOutcome::NeedsPin,
+            RegistrationResponseDecision::ConsentRequired(requirement) => {
+                RegistrationOutcome::NeedsConsent {
+                    requirement,
+                    delay_ms: wait_ms()?,
+                }
+            }
             RegistrationResponseDecision::Registered => RegistrationOutcome::Verified,
             RegistrationResponseDecision::RateLimited => RegistrationOutcome::RetryAfter {
                 delay_ms: response
@@ -949,11 +1074,7 @@ impl MobileRegistrationClient {
             RegistrationResponseDecision::NoRoute
             | RegistrationResponseDecision::RequiredInput
             | RegistrationResponseDecision::Rejected => RegistrationOutcome::RetryAfter {
-                delay_ms: response
-                    .wait_hint_seconds(preferred_method)
-                    .unwrap_or(0)
-                    .checked_mul(1000)
-                    .ok_or(MobileRegistrationError::UnknownResponse)?,
+                delay_ms: wait_ms()?,
             },
             RegistrationResponseDecision::Blocked => RegistrationOutcome::Rejected,
             _ => return Err(MobileRegistrationError::UnknownResponse),
