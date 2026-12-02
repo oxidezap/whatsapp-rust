@@ -746,6 +746,7 @@ impl MobileRegistrationClient {
         }
         let material = self.registration_material()?;
         let builder = material.builder()?;
+        self.check_builder(&builder)?;
         let request = builder.submit_consent(&submission.answer, request_token, extras)?;
         self.execute(
             RegistrationOperation::SubmitConsent,

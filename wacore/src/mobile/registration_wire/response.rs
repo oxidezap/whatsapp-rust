@@ -482,7 +482,8 @@ impl RegistrationResponse {
                 && self
                     .unknown
                     .get("paa_pending")
-                    .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| !value.is_empty())
         {
             return D::RequiredInput;
         }
@@ -670,6 +671,14 @@ mod tests {
             (
                 r#"{"status":"ok","login":"99901000001","paa_pending":"linking"}"#,
                 D::RequiredInput,
+            ),
+            (
+                r#"{"status":"ok","login":"99901000001","paa_pending":false}"#,
+                D::Registered,
+            ),
+            (
+                r#"{"status":"ok","login":"99901000001","paa_pending":0}"#,
+                D::Registered,
             ),
             (r#"{"status":"ok"}"#, D::Unknown),
             (r#"{"status":"sent","login":"99901000001"}"#, D::Unknown),

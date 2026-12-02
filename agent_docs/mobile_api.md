@@ -86,13 +86,10 @@ only after a consent response confirms a canonical login and the account
 identity is durable. Keep unsupported requirements visible for the host.
 Never persist the user's consent answer.
 
-Android APK `2.26.47.78` traces `dob` and `app_store_age` to a separate
-`/v2/consent` request. The relevant call paths are `X/4of.A01` and `X/59N`
-through `KotlinRegistrationBridge.A06` and the `X/MC9` route table. The
+Send `dob` and `app_store_age` on the separate `/v2/consent` route. The
 application supplies the user's birth date or data from its Android app store
 integration. Parental and unrecognized requests need their own integration.
-Keep the answer in the encrypted body. APK inspection and synthetic tests
-establish the request shape, not service acceptance of a submitted answer.
+Keep the answer in the encrypted body.
 
 The registered-account factory validates shared platform, version, OS, locale
 and any supplied Android manufacturer. Registration model IDs and login marketing

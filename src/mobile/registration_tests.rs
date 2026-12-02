@@ -255,14 +255,35 @@ async fn app_store_consent_survives_restore_and_resumes_the_same_explicit_submis
     use wacore::mobile::registration_wire::RegistrationAppStoreAgeStatus;
     let fixture = Fixture::new();
     let (reply_tx, reply_rx) = oneshot::channel();
-    let (mut client, http) = fixture.client(vec![
-        Reply::Ready(br#"{"status":"ok","reason":"consent","pending":"app_store_age","login":"99901000001"}"#),
-        Reply::Ready(br#"{"status":"fail","reason":"incorrect"}"#),
-        Reply::Deferred(reply_rx),
-    ]).await;
+    const CONSENT_GATE: &[u8] = concat!(
+        r#"{"status":"ok","reason":"consent","#,
+        r#""pending":"app_store_age","login":"99901000001"}"#,
+    )
+    .as_bytes();
+    let (mut client, http) = fixture
+        .client(vec![
+            Reply::Ready(CONSENT_GATE),
+            Reply::Ready(br#"{"status":"fail","reason":"incorrect"}"#),
+            Reply::Deferred(reply_rx),
+        ])
+        .await;
     let builder = fixture.builder();
-    let fresh = || EphemeralRegistrationKey::from_bytes([22; 32]);
+    let ephemeral = |seed| EphemeralRegistrationKey::from_bytes([seed; 32]);
     let requirement = RegistrationConsentRequirement::AppStoreAge;
+    let assert_input_not_persisted = |binding: &MobileSessionBinding| {
+        let checkpoint = binding.registration_checkpoint.as_deref().unwrap();
+        let material = decode_material(&DriverContext::decode(binding).unwrap()).unwrap();
+        let material = material.encode().unwrap();
+        for bytes in [
+            checkpoint,
+            &binding.registration_context,
+            material.as_slice(),
+        ] {
+            let text = std::str::from_utf8(bytes).unwrap();
+            assert!(!text.contains("synthetic-install-id"));
+            assert!(!text.contains("123456"));
+        }
+    };
     client.await_external_code().await.unwrap();
     let gate = client
         .submit_code(
@@ -270,7 +291,7 @@ async fn app_store_consent_survives_restore_and_resumes_the_same_explicit_submis
             "123456",
             Some(UUID),
             &fixture.fields,
-            fresh(),
+            ephemeral(21),
             POLICY,
             &TestProof,
         )
@@ -282,7 +303,9 @@ async fn app_store_consent_survives_restore_and_resumes_the_same_explicit_submis
     );
     assert_eq!(client.pending_consent().unwrap().requirement(), requirement);
     assert!(client.registered_account().is_err());
-    assert!(http.backend.load().await.unwrap().unwrap().pn.is_none());
+    let stored = http.backend.load().await.unwrap().unwrap();
+    assert!(stored.pn.is_none());
+    assert_input_not_persisted(stored.mobile_session.as_ref().unwrap());
     let clock = client.clock.clone();
     drop(client);
     let store = Arc::new(PersistenceManager::new(http.backend.clone()).await.unwrap());
@@ -305,7 +328,7 @@ async fn app_store_consent_survives_restore_and_resumes_the_same_explicit_submis
                 "123456",
                 Some(UUID),
                 &fixture.fields,
-                fresh(),
+                ephemeral(22),
                 POLICY,
                 &TestProof,
             )
@@ -334,7 +357,7 @@ async fn app_store_consent_survives_restore_and_resumes_the_same_explicit_submis
             answer(&client),
             Some(UUID),
             &fixture.fields,
-            fresh(),
+            ephemeral(23),
             POLICY,
             &TestProof,
         )
@@ -351,7 +374,7 @@ async fn app_store_consent_survives_restore_and_resumes_the_same_explicit_submis
                 stale,
                 Some(UUID),
                 &fixture.fields,
-                fresh(),
+                ephemeral(24),
                 POLICY,
                 &TestProof
             )
@@ -364,7 +387,7 @@ async fn app_store_consent_survives_restore_and_resumes_the_same_explicit_submis
         answer(&client),
         Some(UUID),
         &fixture.fields,
-        fresh(),
+        ephemeral(25),
         POLICY,
         &TestProof,
     ));
@@ -373,6 +396,8 @@ async fn app_store_consent_survives_restore_and_resumes_the_same_explicit_submis
     assert_eq!(http.calls.load(Ordering::SeqCst), 3);
     assert!(client.recovery_required());
     assert!(client.registered_account().is_err());
+    let stored = http.backend.load().await.unwrap().unwrap();
+    assert_input_not_persisted(stored.mobile_session.as_ref().unwrap());
     reply_tx
         .send(br#"{"status":"ok","login":"99901000001"}"#)
         .unwrap();
@@ -381,12 +406,7 @@ async fn app_store_consent_survives_restore_and_resumes_the_same_explicit_submis
     assert!(client.pending_consent().is_none());
     let stored = http.backend.load().await.unwrap().unwrap();
     assert_eq!(stored.pn.as_ref().unwrap().user, "99901000001");
-    let binding = stored.mobile_session.as_ref().unwrap();
-    let material = decode_material(&DriverContext::decode(binding).unwrap()).unwrap();
-    let encoded = material.encode().unwrap();
-    let encoded = std::str::from_utf8(&encoded).unwrap();
-    assert!(!encoded.contains("synthetic-install-id"));
-    assert!(!encoded.contains("123456"));
+    assert_input_not_persisted(stored.mobile_session.as_ref().unwrap());
     assert_eq!(http.calls.load(Ordering::SeqCst), 3);
 }
 
