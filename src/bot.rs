@@ -1777,7 +1777,7 @@ impl BotBuilder<Provided, Provided, Provided, Provided> {
         // before passing it to with_backend_arc()
         let manager = if self.client_builder.has_mobile_session() {
             PersistenceManager::restore(backend).await?.ok_or(
-                ClientBuilderError::MobileSessionConfiguration("persisted role mismatch"),
+                ClientBuilderError::MobileSessionConfiguration("mobile namespace not provisioned"),
             )?
         } else {
             PersistenceManager::new(backend).await?
@@ -1941,7 +1941,12 @@ mod tests {
             .with_http_client(MockHttpClient)
             .build()
             .await;
-        assert!(result.is_err());
+        assert!(matches!(
+            result,
+            Err(BotBuilderError::Client(
+                ClientBuilderError::MobileSessionConfiguration("mobile namespace not provisioned")
+            ))
+        ));
         assert!(
             !backend.exists().await.unwrap(),
             "failed build must not create a placeholder"
