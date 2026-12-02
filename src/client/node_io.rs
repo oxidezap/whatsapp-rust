@@ -930,7 +930,7 @@ impl Client {
             // Same identity requirement as the nack path: without `id` and
             // `from` there is nothing to address.
             let ack = deferred_ack_node.or_else(|| {
-                (!self.stanza_router.models(nr.tag.as_ref())
+                (!crate::handlers::router::models(tag)
                     && nr.get_attr("id").is_some()
                     && nr.get_attr("from").is_some())
                 .then(|| Arc::clone(&node))
@@ -958,8 +958,6 @@ impl Client {
             return;
         }
 
-        // Bypass async_trait's boxed future for the hot built-in handlers while
-        // retaining router registration for direct router callers.
         match tag {
             Some(StanzaTag::Iq) => {
                 Box::pin(crate::handlers::iq::IqHandler::handle_scoped(
@@ -1008,11 +1006,18 @@ impl Client {
                 // stanzas still use the earlier deferred-ACK path.
                 cancelled = true;
             }
+            Some(StanzaTag::Presence) => {
+                crate::handlers::presence::handle_presence(self, nr);
+            }
             _ => {
-                let handled = self
-                    .stanza_router
-                    .dispatch(self.clone(), Arc::clone(&node), &mut cancelled)
-                    .await;
+                let handled = match crate::handlers::router::fallback_handler(tag) {
+                    Some(handler) => {
+                        handler
+                            .handle(self.clone(), Arc::clone(&node), &mut cancelled)
+                            .await
+                    }
+                    None => false,
+                };
                 if !handled {
                     warn!(
                         "Received unknown top-level node: {}",

@@ -3766,7 +3766,8 @@ async fn runtime_cache_config_honors_disabled_recent_cache() {
 /// the runtime-retained `RuntimeCacheConfig` (456 B down to 136 B on the
 /// structs). A struct-level delta alone does not prove the per-client saving,
 /// since neighbor-field padding could absorb part of it. The current fixed
-/// client layout is 3256 B after removing the unused Device copy, before
+/// client layout is 3208 B after removing the unused Device copy and the
+/// per-client stanza router, before
 /// feature-sized fields and the 56 B pending
 /// call-offer tracker. The tracker is needed even without the VoIP subsystem:
 /// a terminate must cancel an offer paused on identity learning. It retains
@@ -3785,8 +3786,8 @@ async fn runtime_cache_config_honors_disabled_recent_cache() {
 fn client_size_pins_runtime_cache_config_saving() {
     use std::mem::size_of;
 
-    // Fixed part after removing the duplicate chatstate RwLock<Arc<[handler]>>
-    // table (32 inline bytes on this target); its count remains one pointer.
+    // The fixed part excludes the duplicate chatstate table and the 48-byte
+    // stanza router replaced by static dispatch.
     // Every size-varying attachment is measured in this same build and stacked
     // on top, so only an unaccounted layout move trips the assert.
     // The original fixed base included a 1032 B Device copy in CoreClient.
@@ -3794,9 +3795,9 @@ fn client_size_pins_runtime_cache_config_saving() {
     // the SDK now retains only the same event bus. Future core Device layout
     // changes must not change this SDK budget.
     #[cfg(target_os = "windows")]
-    let base: usize = 4280;
+    let base: usize = 4232;
     #[cfg(not(target_os = "windows"))]
-    let base: usize = 4288;
+    let base: usize = 4240;
     let mut expected = (base - 1032)
         + size_of::<subsystem::Subsystems>()
         + size_of::<crate::handlers::call::pending_offers::PendingOffers>()
@@ -3829,9 +3830,7 @@ fn client_size_pins_runtime_cache_config_saving() {
     }
     #[cfg(feature = "bench-harness")]
     {
-        // Only the benchmark carries this one-pointer attachment (4368 ->
-        // 4376 B on x86_64 defaults). The fixed base and production budgets
-        // stay unchanged, just as for the other feature-sized attachments.
+        // Only the benchmark carries this one-pointer attachment.
         expected += size_of::<Arc<bench_startup::StartupTasks>>();
     }
     expected += size_of::<AppStateDownloads>();

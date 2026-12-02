@@ -2653,9 +2653,6 @@ pub struct Client {
     /// pointer unchanged.
     pub(crate) skdm_warm_memo: Cache<Jid, SkdmWarmMemoEntry>,
 
-    /// Router for dispatching stanzas to their appropriate handlers
-    pub(crate) stanza_router: crate::handlers::router::StanzaRouter,
-
     /// Missing IB capabilities already warned about, retained across reconnects.
     pub(crate) unsupported_ib_warnings: AtomicU8,
 

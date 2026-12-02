@@ -1013,41 +1013,6 @@ impl Client {
             warn!("Failed {context}: {err}");
         }
     }
-
-    /// Create and configure the stanza router with all the handlers.
-    pub(crate) fn create_stanza_router() -> crate::handlers::router::StanzaRouter {
-        use crate::handlers::{
-            basic::{AckHandler, FailureHandler, StreamErrorHandler, SuccessHandler},
-            chatstate::ChatstateHandler,
-            ib::IbHandler,
-            iq::IqHandler,
-            message::MessageHandler,
-            notification::NotificationHandler,
-            receipt::ReceiptHandler,
-            router::StanzaRouter,
-        };
-
-        let mut router = StanzaRouter::new();
-
-        // Register all handlers
-        router.register(Arc::new(MessageHandler));
-        router.register(Arc::new(ReceiptHandler));
-        router.register(Arc::new(IqHandler));
-        router.register(Arc::new(SuccessHandler));
-        router.register(Arc::new(FailureHandler));
-        router.register(Arc::new(StreamErrorHandler));
-        router.register(Arc::new(IbHandler));
-        router.register(Arc::new(NotificationHandler));
-        router.register(Arc::new(AckHandler));
-        router.register(Arc::new(ChatstateHandler));
-
-        router.register(Arc::new(crate::handlers::call::CallHandler));
-
-        // Register unimplemented handlers
-        router.register(Arc::new(crate::handlers::presence::PresenceHandler));
-
-        router
-    }
 }
 
 #[cfg(test)]

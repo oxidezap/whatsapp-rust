@@ -45,7 +45,6 @@ use crate::client::CallError;
 use crate::client::Client;
 
 use super::traits::StanzaHandler;
-use wacore::stanza::wire_tags::StanzaTag;
 
 #[cfg(test)]
 mod identity_tests;
@@ -60,10 +59,6 @@ pub(crate) struct CallHandler;
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl StanzaHandler for CallHandler {
-    fn tag(&self) -> &'static str {
-        StanzaTag::Call.as_str()
-    }
-
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(name = "wa.recv.call", level = "debug", skip_all)

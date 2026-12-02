@@ -1,6 +1,4 @@
-use super::traits::StanzaHandler;
 use crate::client::{ChatLane, Client, NotificationScope, QueuedChatMessage};
-use async_trait::async_trait;
 use log::warn;
 use std::sync::Arc;
 use wacore::stanza::wire_tags::StanzaTag;
@@ -31,6 +29,7 @@ const LANE_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60
 pub(crate) struct MessageHandler;
 
 impl MessageHandler {
+    #[cfg(any(test, feature = "bench-harness"))]
     pub(crate) async fn handle_inline(
         client: Arc<Client>,
         node: Arc<wacore_binary::OwnedNodeRef>,
@@ -195,23 +194,6 @@ impl MessageHandler {
         }
 
         true
-    }
-}
-
-#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-impl StanzaHandler for MessageHandler {
-    fn tag(&self) -> &'static str {
-        StanzaTag::Message.as_str()
-    }
-
-    async fn handle(
-        &self,
-        client: Arc<Client>,
-        node: Arc<wacore_binary::OwnedNodeRef>,
-        cancelled: &mut bool,
-    ) -> bool {
-        Self::handle_inline(client, node, cancelled).await
     }
 }
 
