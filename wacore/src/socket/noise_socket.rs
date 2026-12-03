@@ -89,22 +89,17 @@ impl std::error::Error for SharedSendFailure {
     }
 }
 
-/// The action taken for an observed frame before the writer consumes a nonce.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SendFramePolicy {
-    Batch,
-    /// Flush through this frame before evaluating any later observer.
-    FlushAfter,
-    /// Reject the frame before encryption.
-    Discard,
-}
-
 /// Per-frame ownership transferred to the socket job, not to its waiter.
 /// Implementations can release an unsent/failed reservation in `Drop`.
 pub trait SendObserver: crate::sync_marker::MaybeSendSync {
-    /// Evaluated in queue order, before the writer encrypts the frame.
-    fn frame_policy(&self) -> SendFramePolicy {
-        SendFramePolicy::Batch
+    /// Reject this frame before the writer consumes a nonce.
+    fn should_discard(&self) -> bool {
+        false
+    }
+
+    /// Flush through this frame before evaluating any later observer.
+    fn flush_after(&self) -> bool {
+        false
     }
 
     /// Called immediately before the frame's transport write begins.
@@ -308,11 +303,8 @@ impl NoiseSocket {
             observed.clear();
             out_buf.clear();
 
-            let mut batch_wire_len = 0usize;
-            let mut encrypt_failure: Option<(oneshot::Sender<SendResult>, EncryptSendError)> = None;
-
             let mut job = first_job;
-            loop {
+            let encrypt_failure = loop {
                 let ObservedSendJob {
                     job:
                         SendJob {
@@ -321,10 +313,10 @@ impl NoiseSocket {
                         },
                     observer,
                 } = job;
-                let policy = observer
+                if observer
                     .as_ref()
-                    .map_or(SendFramePolicy::Batch, |observer| observer.frame_policy());
-                if policy == SendFramePolicy::Discard {
+                    .is_some_and(|observer| observer.should_discard())
+                {
                     let _ = response_tx.send(Err(EncryptSendError::cancelled()));
                 } else {
                     // Cloned before the plaintext is consumed, dropped again if the
@@ -337,10 +329,13 @@ impl NoiseSocket {
                         .await
                     {
                         Ok(wire_len) => {
-                            batch_wire_len += wire_len;
+                            let flush_after = observer.as_ref().is_some_and(|o| o.flush_after());
                             waiters.push((response_tx, wire_len, observer));
                             if let Some(plaintext) = to_observe {
                                 observed.push(plaintext);
+                            }
+                            if flush_after {
+                                break None;
                             }
                         }
                         Err(err) => {
@@ -348,18 +343,15 @@ impl NoiseSocket {
                             // any earlier frames in the batch are intact and can
                             // still be sent. Stop packing more work in, deliver
                             // the error to this caller, and flush what we have.
-                            encrypt_failure = Some((response_tx, err));
-                            break;
+                            break Some((response_tx, err));
                         }
-                    }
-                    if policy == SendFramePolicy::FlushAfter {
-                        break;
                     }
                 }
 
                 // Batch ceiling: flush now rather than growing indefinitely.
+                let batch_wire_len = out_buf.len();
                 if waiters.len() >= MAX_BATCH_FRAMES || batch_wire_len >= MAX_BATCH_WIRE_BYTES {
-                    break;
+                    break None;
                 }
 
                 // Opportunistically drain any frames that arrived while we were
@@ -374,16 +366,17 @@ impl NoiseSocket {
                             && batch_wire_len + estimated_wire > MAX_BATCH_WIRE_BYTES
                         {
                             carry_over = Some(next);
-                            break;
+                            break None;
                         }
                         job = next;
                     }
-                    Err(_) => break,
+                    Err(_) => break None,
                 }
-            }
+            };
 
             // Flush the batch to the transport.
-            let transport_result = if !out_buf.is_empty() {
+            let batch_wire_len = out_buf.len();
+            let transport_result = if batch_wire_len != 0 {
                 // split().freeze() yields an immutable Bytes over the packed
                 // frames without copying, leaving `out_buf` empty with its
                 // capacity intact for the next batch.
@@ -677,8 +670,8 @@ mod tests {
 
         struct Cancel(Arc<AtomicBool>);
         impl SendObserver for Cancel {
-            fn frame_policy(&self) -> SendFramePolicy {
-                SendFramePolicy::FlushAfter
+            fn flush_after(&self) -> bool {
+                true
             }
             fn sending(&self) {
                 self.0.store(true, Ordering::Release);
@@ -688,12 +681,8 @@ mod tests {
 
         struct Repair(Arc<AtomicBool>);
         impl SendObserver for Repair {
-            fn frame_policy(&self) -> SendFramePolicy {
-                if self.0.load(Ordering::Acquire) {
-                    SendFramePolicy::Discard
-                } else {
-                    SendFramePolicy::Batch
-                }
+            fn should_discard(&self) -> bool {
+                self.0.load(Ordering::Acquire)
             }
             fn sending(&self) {}
             fn sent(&self) {}

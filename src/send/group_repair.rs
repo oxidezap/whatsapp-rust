@@ -76,13 +76,8 @@ pub(crate) struct GroupSendSnapshot {
 pub(super) struct RepairPublication(pub Arc<futures::future::AbortHandle>);
 
 impl wacore::socket::noise_socket::SendObserver for RepairPublication {
-    fn frame_policy(&self) -> wacore::socket::noise_socket::SendFramePolicy {
-        use wacore::socket::noise_socket::SendFramePolicy;
-        if self.0.is_aborted() {
-            SendFramePolicy::Discard
-        } else {
-            SendFramePolicy::Batch
-        }
+    fn should_discard(&self) -> bool {
+        self.0.is_aborted()
     }
 
     fn sending(&self) {}

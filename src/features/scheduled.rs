@@ -430,13 +430,8 @@ struct ScheduledWriteObserver {
 }
 
 impl wacore::socket::noise_socket::SendObserver for ScheduledWriteObserver {
-    fn frame_policy(&self) -> wacore::socket::noise_socket::SendFramePolicy {
-        use wacore::socket::noise_socket::SendFramePolicy;
-        if self.cancel.is_some() {
-            SendFramePolicy::FlushAfter
-        } else {
-            SendFramePolicy::Batch
-        }
+    fn flush_after(&self) -> bool {
+        self.cancel.is_some()
     }
 
     fn sending(&self) {
