@@ -9409,6 +9409,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_history_sync_sends_a_peer_request_to_the_primary() {
+        let client = crate::test_utils::create_test_client_with_name("full_history_sync").await;
+        let peer: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
+        seed_pn(&client, "12025550123:2@s.whatsapp.net").await;
+        seed_peer_send_state(&client, &peer).await;
+        client.enter_live_mode_for_tests();
+
+        let request_id = client.generate_message_id();
+        let waiter = client.wait_for_sent_node(
+            crate::client::NodeFilter::tag("message").attr("id", request_id.as_str()),
+        );
+        assert!(
+            client
+                .request_full_history_sync_with_id(None, None, &request_id)
+                .await
+                .is_err()
+        );
+
+        let node = tokio::time::timeout(std::time::Duration::from_secs(1), waiter)
+            .await
+            .expect("sent node should be captured")
+            .expect("sent node waiter should resolve");
+        assert_eq!(node.attrs().optional_jid("to").unwrap(), peer);
+        assert_eq!(
+            node.attrs().optional_string("category").unwrap().as_ref(),
+            "peer"
+        );
+        assert_eq!(
+            node.attrs()
+                .optional_string("push_priority")
+                .unwrap()
+                .as_ref(),
+            "high"
+        );
+        assert!(node.attrs().optional_string("privacy_sensitive").is_none());
+    }
+
+    #[tokio::test]
     async fn stanza_type_override_sets_wire_type_attr() {
         let client = crate::test_utils::create_test_client_with_name("stanza_type_override").await;
         let peer: Jid = "100000000000003@s.whatsapp.net".parse().unwrap();

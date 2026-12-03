@@ -2969,9 +2969,7 @@ pub struct LabelSublistUpdate {
 
 /// The primary phone's answer to a `FULL_HISTORY_SYNC_ON_DEMAND` peer data
 /// operation (`PeerDataOperationResult.fullHistorySyncOnDemandRequestResponse`).
-///
-/// This reports whether the primary accepted the request, not that history
-/// arrived: history it shares is delivered later as [`Event::HistorySync`].
+/// The primary delivers any shared history separately as [`Event::HistorySync`].
 #[derive(Debug, Clone, Serialize, bon::Builder)]
 #[non_exhaustive]
 pub struct FullHistorySyncOnDemandResponse {
