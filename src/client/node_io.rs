@@ -593,31 +593,33 @@ impl Client {
     /// Process an already-decrypted node under the read loop's original connection.
     /// This can be spawned concurrently since it doesn't depend on noise protocol state.
     /// The node is wrapped in Arc to avoid cloning when passing through handlers.
-    async fn process_decrypted_node_scoped(
-        self: &Arc<Self>,
+    fn process_decrypted_node_scoped<'a>(
+        self: &'a Arc<Self>,
         node: wacore_binary::OwnedNodeRef,
-        shutdown: &wacore::runtime::ShutdownSignal,
-    ) {
+        shutdown: &'a wacore::runtime::ShutdownSignal,
+    ) -> impl Future<Output = ()> + 'a {
         // A detached handler may first be polled after the next connection starts.
-        if shutdown.is_fired() {
-            return;
-        }
-        // ACKs need shared ownership only for opt-in raw/node observers. The
-        // usual response-waiter path borrows the node and can skip the Arc.
-        if node.tag() == StanzaTag::Ack.as_str()
+        let shared = if shutdown.is_fired() {
+            None
+        } else if node.tag() == StanzaTag::Ack.as_str()
             && !self.raw_node_forwarding_enabled()
             && self.node_waiter_count.load(Ordering::Acquire) == 0
             && !self.offline_sync_metrics.active.load(Ordering::Acquire)
         {
+            // The usual response-waiter path borrows the node and can skip the Arc.
             use crate::logging::StanzaSummary;
             debug!(target: "Client/Recv", "{}", StanzaSummary::from(node.get()));
             self.handle_ack_response_owned(node);
-            return;
+            None
+        } else {
+            Some(Arc::new(node))
+        };
+        // Keep the decoded node's inline storage out of the reader's future.
+        async move {
+            if let Some(node) = shared {
+                self.process_node_scoped(node, shutdown, true).await;
+            }
         }
-
-        // Wrap in Arc once - all handlers will share this same allocation
-        let node_arc = Arc::new(node);
-        self.process_node_scoped(node_arc, shutdown, true).await;
     }
 
     /// Process a node wrapped in Arc. Handlers receive the Arc and can share/store it cheaply.
