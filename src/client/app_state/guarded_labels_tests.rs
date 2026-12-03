@@ -26,6 +26,20 @@ fn spawn_guarded_add(
     })
 }
 
+fn spawn_guarded_rebuild(
+    client: &Arc<Client>,
+) -> tokio::task::JoinHandle<Result<crate::ChatLabelsRebuild, AppStateError>> {
+    let client = Arc::clone(client);
+    tokio::spawn(async move {
+        client
+            .labels()
+            .guard()
+            .unwrap()
+            .rebuild_if_uninitialized()
+            .await
+    })
+}
+
 fn advance_generation(client: &Client) {
     let next = client.connection_generation.fetch_add(1, Ordering::SeqCst) + 1;
     client
@@ -55,6 +69,10 @@ async fn retired_guard_rejects_all_label_operations() {
     advance_generation(&client);
     assert!(matches!(
         guard.view().await,
+        Err(AppStateError::StaleConnection)
+    ));
+    assert!(matches!(
+        guard.rebuild_if_uninitialized().await,
         Err(AppStateError::StaleConnection)
     ));
     assert!(matches!(
@@ -89,6 +107,141 @@ async fn retired_guard_rejects_all_label_operations() {
         Err(AppStateError::StaleConnection)
     ));
     assert!(transport.sent().is_empty());
+}
+
+#[tokio::test]
+async fn concurrent_guarded_label_rebuilds_request_one_snapshot() {
+    let (client, transport) = seeded_client().await;
+    let labels = client.labels();
+    let guard = labels.guard().unwrap();
+    assert_eq!(
+        guard.view().await.unwrap().sync_state,
+        crate::ChatLabelsSyncState::Uninitialized
+    );
+    let first = spawn_guarded_rebuild(&client);
+    let sent = crate::test_utils::decode_sent_iq(&transport, 0).await;
+    let collection = sent
+        .get()
+        .get_optional_child_by_tag(&["sync", "collection"])
+        .unwrap();
+    assert_eq!(
+        collection.attrs().optional_string("name").as_deref(),
+        Some("regular")
+    );
+    assert_eq!(
+        collection.attrs().optional_string("version").as_deref(),
+        Some("0")
+    );
+    assert_eq!(
+        collection
+            .attrs()
+            .optional_string("return_snapshot")
+            .as_deref(),
+        Some("true")
+    );
+
+    let second = spawn_guarded_rebuild(&client);
+    crate::test_utils::poll_until("second rebuild waiting for the collection", || {
+        client.app_state_syncing.released.total_listeners() > 0
+    })
+    .await;
+
+    let id = sent.get().attrs().optional_string("id").unwrap();
+    crate::test_utils::answer_iq(&client, &id, &empty_sync_result(&id, "regular")).await;
+    let first = first.await.unwrap().unwrap();
+    let second = second.await.unwrap().unwrap();
+    assert_eq!(first.report.synced, [WAPatchName::Regular]);
+    assert!(first.is_complete());
+    assert_eq!(second.view, first.view);
+    assert_eq!(second.report, AppStateResyncReport::default());
+    assert!(second.is_complete());
+    assert_eq!(transport.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn guarded_label_rebuild_leaves_a_partial_projection_intact() {
+    let (client, transport) = seeded_client().await;
+    let backend = client.persistence_manager.backend();
+    backend
+        .set_version_with_labels(
+            "regular",
+            wacore::appstate::hash::HashState {
+                version: 8,
+                ..Default::default()
+            },
+            Some(wacore::types::labels::LabelCommit {
+                replace: true,
+                ops: &[],
+            }),
+        )
+        .await
+        .unwrap();
+
+    let labels = client.labels();
+    let guard = labels.guard().unwrap();
+    let result = guard.rebuild_if_uninitialized().await.unwrap();
+    assert_eq!(
+        result.view.sync_state,
+        crate::ChatLabelsSyncState::Partial { version: 8 }
+    );
+    assert_eq!(result.report, AppStateResyncReport::default());
+    assert!(!result.is_complete());
+    assert!(transport.sent().is_empty());
+}
+
+#[tokio::test]
+async fn guarded_label_rebuild_retired_while_waiting_leaves_the_baseline_intact() {
+    let (client, transport) = seeded_client().await;
+    let held = client
+        .app_state_syncing
+        .try_begin_as(WAPatchName::Regular, SyncHolder::Sync)
+        .unwrap();
+    let rebuild = spawn_guarded_rebuild(&client);
+    crate::test_utils::poll_until("rebuild waiting for the collection", || {
+        client.app_state_syncing.released.total_listeners() > 0
+    })
+    .await;
+
+    advance_generation(&client);
+    let replacement = replace_socket(&client);
+    drop(held);
+
+    assert!(matches!(
+        rebuild.await.unwrap(),
+        Err(AppStateError::StaleConnection)
+    ));
+    let baseline = client
+        .persistence_manager
+        .backend()
+        .get_version("regular")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(baseline.version, 7);
+    assert!(baseline.bootstrapped);
+    assert!(transport.sent().is_empty());
+    assert!(replacement.sent().is_empty());
+}
+
+#[tokio::test]
+async fn guarded_label_rebuild_discards_a_reply_from_a_retired_connection() {
+    let (client, transport) = seeded_client().await;
+    let rebuild = spawn_guarded_rebuild(&client);
+    let sent = crate::test_utils::decode_sent_iq(&transport, 0).await;
+    let id = sent.get().attrs().optional_string("id").unwrap();
+    advance_generation(&client);
+    let replacement = replace_socket(&client);
+    crate::test_utils::answer_iq(&client, &id, &empty_sync_result(&id, "regular")).await;
+
+    assert!(matches!(
+        rebuild.await.unwrap(),
+        Err(AppStateError::StaleConnection)
+    ));
+    assert_eq!(
+        client.labels().view().await.unwrap().sync_state,
+        crate::ChatLabelsSyncState::Uninitialized
+    );
+    assert!(replacement.sent().is_empty());
 }
 
 #[tokio::test]
