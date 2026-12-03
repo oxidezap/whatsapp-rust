@@ -172,8 +172,6 @@ impl Scheduled<'_> {
             return Err(ScheduledError::EmptyRevealKeyId);
         }
         let key = self.client.message_ref_addon_key(target).await?;
-        self.client
-            .cancel_group_message_repair(target.chat(), target.id().as_str());
         let mut protocol = wa::message::ProtocolMessage::default();
         protocol.key = Some(key).into();
         protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_UNSCHEDULE);
@@ -193,6 +191,13 @@ impl Scheduled<'_> {
                 None,
             )
             .await?;
+        if matches!(
+            acknowledgement,
+            ScheduledAcknowledgement::Accepted | ScheduledAcknowledgement::Indeterminate
+        ) {
+            self.client
+                .cancel_group_message_repair(target.chat(), target.id().as_str());
+        }
         Ok(UnscheduledSendResult {
             send,
             acknowledgement,

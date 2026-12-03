@@ -11339,6 +11339,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scheduled_unschedule_preserves_repairs_until_it_can_reach_the_wire() {
+        use crate::{MessageId, MessageRef, ScheduledAcknowledgement};
+
+        for fail_during_write in [false, true] {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+            let id = MessageId::new("SCHEDULE-TO-CANCEL").unwrap();
+            let generation = client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+            let (_, repair) =
+                client
+                    .pending_group_device_resync
+                    .start_message(generation, &peer, id.as_str());
+            let target = MessageRef::new(&peer, id, None, true).unwrap();
+
+            if fail_during_write {
+                transport.fail_next_sends(1);
+            } else {
+                *client.noise_socket.lock().unwrap() = None;
+            }
+
+            let outcome = client.scheduled().unschedule(&target, "test-key").await;
+            if fail_during_write {
+                assert_eq!(
+                    outcome.unwrap().acknowledgement,
+                    ScheduledAcknowledgement::Indeterminate
+                );
+                assert_eq!(transport.failed_sends(), 1);
+            } else {
+                assert!(outcome.is_err());
+            }
+            assert_eq!(repair.is_aborted(), fail_during_write);
+        }
+    }
+
+    #[tokio::test]
     async fn scheduled_dm_phash_resend_preserves_publication_and_targets_only_the_missed_device() {
         use crate::features::scheduled::{ScheduledKind, ScheduledRetry, ScheduledWire};
 
