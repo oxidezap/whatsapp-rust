@@ -2876,7 +2876,7 @@ impl Client {
                 }
             }
             let mut adapter = self.signal_adapter().with_session_fence(guards);
-            wacore::send::prepare_dm_stanza(
+            wacore::send::prepare_dm_resend_stanza(
                 &*self.runtime,
                 &mut adapter.as_signal_stores(),
                 self,
@@ -11345,72 +11345,83 @@ mod tests {
         let (client, _) = crate::test_utils::create_iq_test_client().await;
         crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, peer_lid) = seed_dm_wire_namespace_state(&client).await;
-        let missed = peer_lid.with_device(2);
-        crate::test_utils::seed_peer_session(&client, &missed).await;
-        let id = "SCHEDULE-DELTA";
-        let key_id = "synthetic-reveal-id";
-        let mut message = wa::Message::default();
-        message.image_message.get_or_insert_default().caption = Some("later".into());
-        let sealed = wacore::scheduled::seal(message, key_id.into(), &mut rand::rng()).unwrap();
-        let scheduled_at = client.runtime.wall_time_secs() + 7200;
-        let key = sealed.reveal_key;
-        let repair = ScheduledDmRepair {
-            generation: client
-                .connection_generation
-                .load(std::sync::atomic::Ordering::Acquire),
-            identity: group_repair::GroupIdentitySnapshot::capture(&client),
-            message: Arc::new(sealed.message),
-            wire: ScheduledWire::new(
-                ScheduledRetry {
-                    kind: ScheduledKind::Image,
-                    scheduled_at,
-                },
-                sealed.reporting_content,
-                sealed.message_secret,
-            ),
-            key: key.clone(),
-        };
-        let capture =
-            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
-        client
-            .resend_scheduled_dm(&peer, &peer_lid, id, vec![missed.clone()], repair)
-            .await
-            .unwrap();
-        let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
-            .await
+        let own_companion = client
+            .persistence_manager
+            .get_device_snapshot()
+            .lid
+            .as_ref()
             .unwrap()
-            .unwrap();
-        assert_eq!(
-            stanza.attrs().optional_string("type").as_deref(),
-            Some("media")
-        );
-        assert_eq!(
-            stanza.attrs().optional_string("device_fanout").as_deref(),
-            Some("false")
-        );
-        let participants = stanza
-            .get_optional_child("participants")
-            .unwrap()
-            .children()
-            .unwrap();
-        assert_eq!(participants.len(), 1);
-        assert_eq!(participants[0].attrs().optional_jid("jid"), Some(missed));
-        let enc = participants[0].get_optional_child("enc").unwrap();
-        assert_eq!(
-            enc.attrs().optional_string("mediatype").as_deref(),
-            Some("image")
-        );
-        let meta = stanza.get_optional_child("meta").unwrap();
-        assert_eq!(meta.attrs().optional_u64("st"), Some(scheduled_at as u64));
-        let node = meta.get_optional_child("key").unwrap();
-        assert_eq!(
-            node.attrs().optional_string("rkid").as_deref(),
-            Some(key_id)
-        );
-        let NodeContent::Bytes(bytes) = node.content.as_ref().unwrap() else {
-            panic!("expected a binary key");
-        };
-        assert_eq!(bytes.as_slice(), key.as_bytes());
+            .with_device(2);
+        for (id, missed) in [
+            ("SCHEDULE-DELTA-PEER", peer_lid.with_device(2)),
+            ("SCHEDULE-DELTA-OWN", own_companion),
+        ] {
+            crate::test_utils::seed_peer_session(&client, &missed).await;
+            let key_id = "synthetic-reveal-id";
+            let mut message = wa::Message::default();
+            message.image_message.get_or_insert_default().caption = Some("later".into());
+            let sealed = wacore::scheduled::seal(message, key_id.into(), &mut rand::rng()).unwrap();
+            let scheduled_at = client.runtime.wall_time_secs() + 7200;
+            let key = sealed.reveal_key;
+            let repair = ScheduledDmRepair {
+                generation: client
+                    .connection_generation
+                    .load(std::sync::atomic::Ordering::Acquire),
+                identity: group_repair::GroupIdentitySnapshot::capture(&client),
+                message: Arc::new(sealed.message),
+                wire: ScheduledWire::new(
+                    ScheduledRetry {
+                        kind: ScheduledKind::Image,
+                        scheduled_at,
+                    },
+                    sealed.reporting_content,
+                    sealed.message_secret,
+                ),
+                key: key.clone(),
+            };
+            let capture =
+                client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
+            client
+                .resend_scheduled_dm(&peer, &peer_lid, id, vec![missed.clone()], repair)
+                .await
+                .unwrap();
+            let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stanza.attrs().optional_string("type").as_deref(),
+                Some("media")
+            );
+            assert_eq!(
+                stanza.attrs().optional_string("device_fanout").as_deref(),
+                Some("false")
+            );
+            assert_eq!(stanza.attrs().optional_jid("to"), Some(peer_lid.clone()));
+            let participants = stanza
+                .get_optional_child("participants")
+                .unwrap()
+                .children()
+                .unwrap();
+            assert_eq!(participants.len(), 1);
+            assert_eq!(participants[0].attrs().optional_jid("jid"), Some(missed));
+            let enc = participants[0].get_optional_child("enc").unwrap();
+            assert_eq!(
+                enc.attrs().optional_string("mediatype").as_deref(),
+                Some("image")
+            );
+            let meta = stanza.get_optional_child("meta").unwrap();
+            assert_eq!(meta.attrs().optional_u64("st"), Some(scheduled_at as u64));
+            let node = meta.get_optional_child("key").unwrap();
+            assert_eq!(
+                node.attrs().optional_string("rkid").as_deref(),
+                Some(key_id)
+            );
+            let NodeContent::Bytes(bytes) = node.content.as_ref().unwrap() else {
+                panic!("expected a binary key");
+            };
+            assert_eq!(bytes.as_slice(), key.as_bytes());
+        }
     }
 
     /// Group repair retains a group snapshot rather than taking the DM retry route.

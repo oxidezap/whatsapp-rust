@@ -1,6 +1,7 @@
 //! 1:1 (DM) stanza preparation and DM retry stanzas.
 
 use super::*;
+use std::future::Future;
 
 fn is_exact_dm_sender_device(device_jid: &Jid, own_jid: &Jid, own_lid: Option<&Jid>) -> bool {
     (device_jid.is_same_user_as(own_jid) && device_jid.device == own_jid.device)
@@ -229,15 +230,37 @@ pub struct DmStanzaRequest<'a> {
     pub pre_encoded: Option<&'a [u8]>,
 }
 
-#[cfg_attr(
-    feature = "tracing",
-    tracing::instrument(name = "wa.send.dm_prepare", level = "debug", skip_all, err(Debug))
-)]
-pub async fn prepare_dm_stanza(
+pub fn prepare_dm_stanza(
     runtime: &dyn Runtime,
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
+) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
+    prepare_dm_stanza_inner(runtime, stores, resolver, request, false)
+}
+
+/// Prepare a device-list resend to an existing chat, including a delta
+/// containing only the sender's linked devices.
+#[doc(hidden)]
+pub fn prepare_dm_resend_stanza(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    request: DmStanzaRequest<'_>,
+) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
+    prepare_dm_stanza_inner(runtime, stores, resolver, request, true)
+}
+
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(name = "wa.send.dm_prepare", level = "debug", skip_all, err(Debug))
+)]
+async fn prepare_dm_stanza_inner(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    request: DmStanzaRequest<'_>,
+    allow_own_only: bool,
 ) -> Result<PreparedDmStanza, DmStanzaError> {
     let sender_role = resolver.sender_identity_role();
     sender_role.validate()?;
@@ -379,10 +402,9 @@ pub async fn prepare_dm_stanza(
             )
             .into());
         }
-    } else if !to_jid.matches_user_or_lid(own_jid, own_lid) {
-        // No recipient half at all. For a self-chat that is the normal shape
-        // (every resolved device is ours, and the own-devices copy IS the
-        // message); for anyone else the fan-out lost them.
+    } else if !to_jid.matches_user_or_lid(own_jid, own_lid)
+        && (!allow_own_only || own_other_devices.is_empty())
+    {
         return Err(NoRecipientDeviceError::Unresolved.into());
     }
 
@@ -403,10 +425,8 @@ pub async fn prepare_dm_stanza(
         unreached_devices.extend(summary.dropped_devices);
     }
 
-    // Only reachable for a self-chat now (the recipient half returns above):
-    // every own device failed, and an empty <participants> would silently drop
-    // the message. WA Web's encryptAndSendUserMsg rejects an empty success set
-    // too, though it does not distinguish the two halves.
+    // An own-device-only fan-out still needs a ciphertext before publishing
+    // the stanza. WA Web's encryptAndSendUserMsg also rejects an empty success set.
     if participant_nodes.is_empty() && total_devices > 0 {
         return Err(DmStanzaError::NoOwnDevice(total_devices));
     }
