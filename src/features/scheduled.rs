@@ -390,14 +390,14 @@ pub(crate) struct ScheduledRetry {
 }
 
 impl ScheduledRetry {
-    pub(crate) fn encode(self, message: &wa::Message) -> Arc<Vec<u8>> {
+    pub(crate) fn encode(self, message: &wa::Message) -> Vec<u8> {
         let mut cache = waproto::protobuf::SizeCache::new();
         let size = waproto::codec::message_compute_size(message, &mut cache);
         let mut bytes = Vec::with_capacity(size + 10);
         bytes.extend_from_slice(&[0, self.kind as u8]);
         bytes.extend_from_slice(&self.scheduled_at.to_be_bytes());
         waproto::codec::message_write_to(message, &mut cache, &mut bytes);
-        Arc::new(bytes)
+        bytes
     }
 
     pub(crate) fn split(bytes: &[u8]) -> (Option<Self>, &[u8]) {

@@ -640,7 +640,9 @@ impl Client {
             )
             .await?;
         if self.cache_config.recent_messages_enabled {
-            self.recent_messages.insert(key, bytes).await;
+            self.recent_messages
+                .insert(key, std::sync::Arc::new(bytes))
+                .await;
         }
         Ok(())
     }
