@@ -412,6 +412,9 @@ pub struct MsgMetaInfo {
     /// `v` attr on `<reporting_token>`. WA Web defaults to 1 when missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reporting_token_version: Option<i64>,
+    /// Schedule information accompanying a conditional-reveal envelope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<Box<crate::scheduled::ScheduledMessageMetadata>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -564,6 +567,9 @@ impl crate::stats::HeapSize for MsgMetaInfo {
             .sum::<usize>()
             + spilled(&self.reporting_tag)
             + spilled(&self.reporting_token)
+            + self.scheduled.as_ref().map_or(0, |metadata| {
+                size_of_val(metadata.as_ref()) + metadata.reveal_key_id.heap_bytes()
+            })
     }
 }
 

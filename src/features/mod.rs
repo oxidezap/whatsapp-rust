@@ -31,6 +31,7 @@ mod profile;
 pub(crate) mod quick_replies;
 mod reaction;
 mod rotate_key;
+pub(crate) mod scheduled;
 mod signal;
 mod stanza;
 pub(crate) mod status;
@@ -71,6 +72,10 @@ pub use community::{
 pub use chatstate::{ChatActivity, ChatStateError, Chatstate};
 
 pub use comments::Comments;
+pub use scheduled::{
+    Scheduled, ScheduledAcknowledgement, ScheduledCryptoError, ScheduledError, ScheduledMessage,
+    ScheduledMessageMetadata, ScheduledRevealKey, ScheduledSendResult, UnscheduledSendResult,
+};
 
 pub use contacts::{
     ContactError, Contacts, IsOnWhatsAppResult, USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH, UserInfo,

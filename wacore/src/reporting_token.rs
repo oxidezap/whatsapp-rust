@@ -452,7 +452,8 @@ pub fn derive_reporting_token_key(
     derive_reporting_token_key_from_info(message_secret, info.as_bytes())
 }
 
-fn derive_reporting_token_key_for_jids(
+#[doc(hidden)]
+pub fn derive_reporting_token_key_for_jids(
     message_secret: &[u8],
     stanza_id: &str,
     sender_jid: &Jid,

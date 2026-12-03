@@ -1,0 +1,432 @@
+use crate::send::{SendAckContext, SendError, SendInstant, SendPipelineOptions, SendResult};
+use crate::{Client, Jid, MessageRef, MessageRefError, Server};
+use std::{sync::Arc, time::Duration};
+use wacore::iq::abprops::{AbDefault, AbProp, web};
+use wacore::reporting_token::{
+    REPORTING_TOKEN_VERSION, ReportingTokenResult, build_reporting_node, calculate_reporting_token,
+    derive_reporting_token_key_for_jids,
+};
+use wacore::scheduled;
+use wacore::send::{StanzaType, media_type_from_message, stanza_type_from_message};
+use wacore::types::message::EditAttribute;
+use wacore_binary::{JidExt, Node, NodeContent, NodeRef};
+use waproto::whatsapp as wa;
+
+pub use wacore::scheduled::{
+    ScheduledCryptoError, ScheduledMessage, ScheduledMessageMetadata, ScheduledRevealKey,
+};
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ScheduledError {
+    #[error("scheduled messages require a direct user chat or group")]
+    UnsupportedChat,
+    #[error("only text, photos and videos can be scheduled")]
+    UnsupportedMessage,
+    #[error("scheduled message sending is disabled for this account")]
+    Disabled,
+    #[error("scheduled photo and video sending is disabled for this account")]
+    MediaDisabled,
+    #[error("scheduled time must be between {min} and {max} seconds from now")]
+    OutsideWindow { min: u64, max: u64 },
+    #[error("reveal key ID must not be empty")]
+    EmptyRevealKeyId,
+    #[error("a scheduled send already holds this stanza ID")]
+    AckAlreadyPending,
+    #[error(transparent)]
+    Target(#[from] MessageRefError),
+    #[error(transparent)]
+    Crypto(#[from] ScheduledCryptoError),
+    #[error(transparent)]
+    Send(#[from] SendError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ScheduledAcknowledgement {
+    Accepted,
+    Rejected {
+        code: String,
+    },
+    /// The send reached the transport without a conclusive server response.
+    Indeterminate,
+}
+
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct ScheduledSendResult {
+    pub send: SendResult,
+    pub metadata: ScheduledMessageMetadata,
+    pub acknowledgement: ScheduledAcknowledgement,
+    author: Option<Jid>,
+}
+
+impl ScheduledSendResult {
+    /// Reference to the original message, including the group author used on the wire.
+    pub fn message_ref(&self) -> Result<MessageRef<'_>, MessageRefError> {
+        MessageRef::new(
+            &self.send.to,
+            self.send.message_id.clone(),
+            self.author.as_ref(),
+            true,
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct UnscheduledSendResult {
+    pub send: SendResult,
+    pub acknowledgement: ScheduledAcknowledgement,
+}
+
+pub struct Scheduled<'a> {
+    client: &'a Client,
+}
+
+impl Client {
+    pub fn scheduled(&self) -> Scheduled<'_> {
+        Scheduled { client: self }
+    }
+}
+
+impl Scheduled<'_> {
+    /// Schedule a text, photo or video in a direct chat or group. `send_at`
+    /// is a Unix timestamp in seconds. Persist the returned key and envelope
+    /// if you need to open the message on a subsequent post notification.
+    pub async fn schedule(
+        &self,
+        to: impl Into<Jid>,
+        message: wa::Message,
+        send_at: u64,
+    ) -> Result<ScheduledSendResult, ScheduledError> {
+        let to = to.into();
+        validate_chat(&to)?;
+        let (stanza_type, media_type) = classify(&message)?;
+        let props = self.client.ab_props().snapshot().await;
+        if props.get_bool(web::SCHEDULED_MESSAGES_SENDER_ENABLED) != Some(true) {
+            return Err(ScheduledError::Disabled);
+        }
+        if (message.image_message.is_set() || message.video_message.is_set())
+            && props.get_bool(web::SCHEDULED_MESSAGES_PHOTO_VIDEO_SENDER_ENABLED) != Some(true)
+        {
+            return Err(ScheduledError::MediaDisabled);
+        }
+
+        let sent_at = SendInstant::from_runtime(&self.client.runtime);
+        validate_time(sent_at.unix_secs_u64(), send_at, &props)?;
+
+        let id = reveal_key_id();
+        let sealed = scheduled::seal(message, id.clone(), &mut rand::rng())?;
+        let node = scheduled::schedule_meta(send_at, &id, &sealed.reveal_key);
+        let wire = ScheduledWire {
+            media_type,
+            reporting_content: sealed.reporting_content,
+            message_secret: sealed.message_secret,
+        };
+        let (send, acknowledgement, author) = self
+            .send(
+                to,
+                sealed.message,
+                PublishedSchedule {
+                    sent_at,
+                    node,
+                    stanza_type,
+                    edit: None,
+                    content: Some(wire),
+                },
+            )
+            .await?;
+        Ok(ScheduledSendResult {
+            send,
+            metadata: ScheduledMessageMetadata::new(id, send_at, sealed.reveal_key),
+            acknowledgement,
+            author,
+        })
+    }
+
+    /// Cancel an already scheduled message using its original own-message
+    /// reference and the reveal key ID returned when it was scheduled.
+    pub async fn unschedule(
+        &self,
+        target: &MessageRef<'_>,
+        reveal_key_id: &str,
+    ) -> Result<UnscheduledSendResult, ScheduledError> {
+        target.require_chat_operation()?;
+        validate_chat(target.chat())?;
+        if !target.from_me() {
+            return Err(MessageRefError::UnsupportedOrigin.into());
+        }
+        if reveal_key_id.is_empty() {
+            return Err(ScheduledError::EmptyRevealKeyId);
+        }
+        let key = self.client.message_ref_addon_key(target).await?;
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.key = Some(key).into();
+        protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_UNSCHEDULE);
+        let mut message = wa::Message::default();
+        message.protocol_message = Some(protocol).into();
+        let (send, acknowledgement, _) = self
+            .send(
+                target.chat().clone(),
+                message,
+                PublishedSchedule {
+                    sent_at: SendInstant::from_runtime(&self.client.runtime),
+                    node: scheduled::unschedule_meta(reveal_key_id),
+                    stanza_type: StanzaType::Text,
+                    edit: Some(EditAttribute::SenderRevoke),
+                    content: None,
+                },
+            )
+            .await?;
+        Ok(UnscheduledSendResult {
+            send,
+            acknowledgement,
+        })
+    }
+
+    async fn send(
+        &self,
+        to: Jid,
+        message: wa::Message,
+        publication: PublishedSchedule,
+    ) -> Result<(SendResult, ScheduledAcknowledgement, Option<Jid>), ScheduledError> {
+        let client = self.client;
+        let message = Arc::new(message);
+        let message_id = client.new_message_id_at(publication.sent_at);
+        let (ack, generation) = client
+            .try_register_ack_waiter(message_id.as_str())
+            .ok_or(ScheduledError::AckAlreadyPending)?;
+        let _guard = crate::request::ResponseWaiterGuard::new(
+            client.response_waiters.clone(),
+            message_id.as_str().to_owned(),
+            generation,
+        );
+        let mut author = None;
+        let capture_author = to.is_group() && publication.content.is_some();
+        let mut ack_context = SendAckContext {
+            expected_phash: None,
+            scheduled: publication.content,
+        };
+        let recipient_fanout = client
+            .send_message_impl(
+                to.clone(),
+                &message,
+                SendPipelineOptions {
+                    sent_at: Some(publication.sent_at),
+                    request_id: Some(message_id.as_str()),
+                    edit: publication.edit,
+                    extra_stanza_nodes: vec![publication.node],
+                    stanza_type: Some(publication.stanza_type),
+                    caller_ack: Some(&mut ack_context),
+                    creation_sender: capture_author.then_some(&mut author),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let acknowledgement =
+            match wacore::runtime::timeout(&*client.runtime, Duration::from_secs(30), ack).await {
+                Ok(Ok(ack)) => parse_ack(
+                    ack.get(),
+                    message_id.as_str(),
+                    ack_context.expected_phash.as_deref(),
+                ),
+                _ => ScheduledAcknowledgement::Indeterminate,
+            };
+        Ok((
+            SendResult {
+                message_id,
+                to,
+                recipient_fanout,
+                message,
+            },
+            acknowledgement,
+            author,
+        ))
+    }
+}
+
+struct PublishedSchedule {
+    sent_at: SendInstant,
+    node: Node,
+    stanza_type: StanzaType,
+    edit: Option<EditAttribute>,
+    content: Option<ScheduledWire>,
+}
+
+pub(crate) struct ScheduledWire {
+    media_type: Option<&'static str>,
+    reporting_content: Option<Vec<u8>>,
+    message_secret: [u8; 32],
+}
+
+impl ScheduledWire {
+    #[cold]
+    pub(crate) fn apply(
+        &self,
+        stanza: &mut Node,
+        id: &str,
+        group: Option<&Jid>,
+        own: Option<&Jid>,
+    ) -> Option<[u8; 32]> {
+        let remote = match group {
+            Some(group) => Some(group.clone()),
+            None => stanza.attrs().optional_jid("to"),
+        };
+        let Some(NodeContent::Nodes(children)) = &mut stanza.content else {
+            return None;
+        };
+        if let Some(media) = self.media_type {
+            apply_media_type(children, media, group.is_some());
+        }
+        if let (Some(content), Some(sender), Some(remote)) = (
+            self.reporting_content.as_deref(),
+            group.or(own),
+            remote.as_ref(),
+        ) && let Ok(key) =
+            derive_reporting_token_key_for_jids(&self.message_secret, id, sender, remote)
+            && let Ok(token) = calculate_reporting_token(&key, content)
+        {
+            children.push(build_reporting_node(&ReportingTokenResult {
+                message_secret: self.message_secret,
+                reporting_token: token,
+                version: REPORTING_TOKEN_VERSION,
+            }));
+        }
+        Some(self.message_secret)
+    }
+}
+
+fn apply_media_type(children: &mut [Node], media: &'static str, group: bool) {
+    for child in children {
+        match child.tag.as_ref() {
+            "enc" => {
+                child.attrs.insert("mediatype", media);
+            }
+            // The group's pairwise copies carry only sender key distribution.
+            "participants" if !group => {
+                if let Some(NodeContent::Nodes(devices)) = &mut child.content {
+                    for device in devices {
+                        if let Some(NodeContent::Nodes(content)) = &mut device.content {
+                            apply_media_type(content, media, true);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn reveal_key_id() -> String {
+    use rand::RngExt;
+
+    let mut bytes: [u8; 16] = rand::rng().random();
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(36);
+    for (index, byte) in bytes.into_iter().enumerate() {
+        if matches!(index, 4 | 6 | 8 | 10) {
+            encoded.push('-');
+        }
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0xf)]));
+    }
+    encoded
+}
+
+fn validate_chat(to: &Jid) -> Result<(), ScheduledError> {
+    if matches!(to.server, Server::Group | Server::Pn | Server::Lid)
+        && to.device == 0
+        && !to.user.is_empty()
+        && !to.is_bot()
+    {
+        Ok(())
+    } else {
+        Err(ScheduledError::UnsupportedChat)
+    }
+}
+
+fn classify(message: &wa::Message) -> Result<(StanzaType, Option<&'static str>), ScheduledError> {
+    if message.protocol_message.is_set() || message.conditional_reveal_message.is_set() {
+        return Err(ScheduledError::UnsupportedMessage);
+    }
+    let media_type = media_type_from_message(message);
+    let stanza_type = stanza_type_from_message(message);
+    let text = message.conversation.is_some() || message.extended_text_message.is_set();
+    let photo_or_video = message.image_message.is_set() || message.video_message.is_set();
+    if stanza_type == StanzaType::Text.as_wire() && text && media_type.is_none() {
+        return Ok((StanzaType::Text, None));
+    }
+    let supported_media = match media_type {
+        Some("image" | "video" | "gif") => photo_or_video,
+        Some("url") => message.extended_text_message.is_set(),
+        _ => false,
+    };
+    if stanza_type == StanzaType::Media.as_wire() && supported_media {
+        return Ok((StanzaType::Media, media_type));
+    }
+    Err(ScheduledError::UnsupportedMessage)
+}
+
+fn validate_time(
+    now: u64,
+    send_at: u64,
+    props: &wacore::store::ab_props::AbPropsSnapshot,
+) -> Result<(), ScheduledError> {
+    const fn default_seconds(prop: AbProp) -> u64 {
+        match prop.default {
+            AbDefault::Int(value) => value as u64,
+            _ => panic!("schedule duration must be an integer"),
+        }
+    }
+    const MIN: AbProp = web::SCHEDULED_MESSAGES_WINDOW_DURATION_MIN_SECONDS;
+    const MAX: AbProp = web::SCHEDULED_MESSAGES_WINDOW_DURATION_MAX_SECONDS;
+    let min = props
+        .get_int(MIN)
+        .and_then(|value| u64::try_from(value).ok())
+        .unwrap_or(default_seconds(MIN));
+    let max = props
+        .get_int(MAX)
+        .and_then(|value| u64::try_from(value).ok())
+        .unwrap_or(default_seconds(MAX));
+    let (min, max) = if min <= max {
+        (min, max)
+    } else {
+        (default_seconds(MIN), default_seconds(MAX))
+    };
+    if send_at > now && (min..=max).contains(&(send_at - now)) {
+        Ok(())
+    } else {
+        Err(ScheduledError::OutsideWindow { min, max })
+    }
+}
+
+fn parse_ack(
+    ack: &NodeRef<'_>,
+    id: &str,
+    expected_phash: Option<&str>,
+) -> ScheduledAcknowledgement {
+    let mut attrs = ack.attrs();
+    if ack.tag != "ack"
+        || attrs.optional_string("id").as_deref() != Some(id)
+        || attrs.optional_string("class").as_deref() != Some("message")
+    {
+        return ScheduledAcknowledgement::Indeterminate;
+    }
+    if let Some(code) = attrs
+        .optional_string("code")
+        .or_else(|| attrs.optional_string("error"))
+    {
+        ScheduledAcknowledgement::Rejected {
+            code: code.into_owned(),
+        }
+    } else if let Some(phash) = attrs.optional_string("phash")
+        && expected_phash.is_some_and(|expected| expected != phash)
+    {
+        ScheduledAcknowledgement::Indeterminate
+    } else {
+        ScheduledAcknowledgement::Accepted
+    }
+}

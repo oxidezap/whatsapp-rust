@@ -1075,6 +1075,11 @@ mod group_direct_tests {
     }
 }
 
+pub(crate) struct SendAckContext {
+    pub(crate) expected_phash: Option<wacore_binary::CompactString>,
+    pub(crate) scheduled: Option<crate::features::scheduled::ScheduledWire>,
+}
+
 #[derive(Default)]
 pub(crate) struct SendPipelineOptions<'a> {
     /// Instant this operation is stamped with, when the caller already sampled
@@ -1107,8 +1112,8 @@ pub(crate) struct SendPipelineOptions<'a> {
     pub(crate) group_direct_recipients: Option<&'a [Jid]>,
     /// An ACK-gated, group-wide notice sent after its bundle was accepted.
     pub(crate) group_history_notice: bool,
-    /// Capture the exact fanout phash before registering an ACK waiter.
-    pub(crate) history_expected_phash: Option<&'a mut Option<wacore_binary::CompactString>>,
+    /// Capture the fanout phash when the caller owns the ACK waiter.
+    pub(crate) caller_ack: Option<&'a mut SendAckContext>,
     /// Capture the identity actually selected by the encryption branch, not a
     /// later metadata lookup that can change namespaces after the send.
     pub(crate) creation_sender: Option<&'a mut Option<Jid>>,
@@ -1638,6 +1643,14 @@ pub(crate) fn build_edit_message(
 }
 
 impl Client {
+    pub(crate) fn new_message_id_at(&self, sent_at: SendInstant) -> crate::MessageId {
+        let device = self.persistence_manager.get_device_snapshot();
+        wacore::request::RequestUtils::typed_message_id_at(
+            device.pn.as_ref(),
+            sent_at.unix_secs_u64(),
+        )
+    }
+
     /// Canonical send entry point. All content shortcuts use this implementation.
     ///
     /// Newsletter content remains plaintext; status uses the dedicated facade.
@@ -1783,13 +1796,9 @@ impl Client {
         let group_metadata_freshness = options.group_metadata_freshness;
         let device_freshness = options.device_freshness;
         let sent_at = SendInstant::from_runtime(&self.runtime);
-        let request_id = options.message_id.unwrap_or_else(|| {
-            let device = self.persistence_manager.get_device_snapshot();
-            wacore::request::RequestUtils::typed_message_id_at(
-                device.pn.as_ref(),
-                sent_at.unix_secs_u64(),
-            )
-        });
+        let request_id = options
+            .message_id
+            .unwrap_or_else(|| self.new_message_id_at(sent_at));
         // Both paths below consume `to`, so save a copy for the result. The id
         // is not copied: it is lent to the pipeline as `&str` and moved into
         // the result once the send returns.
@@ -2817,7 +2826,10 @@ impl Client {
             request_id.clone(),
             ack_generation,
         );
-        let mut expected_phash = None;
+        let mut ack_context = SendAckContext {
+            expected_phash: None,
+            scheduled: None,
+        };
         let recipient_fanout = match self
             .send_message_impl(
                 to.clone(),
@@ -2829,7 +2841,7 @@ impl Client {
                     // The normal group branch also computes a phash; the
                     // ACK-capture path below must not replace our waiter.
                     group_history_notice: recipients.is_none(),
-                    history_expected_phash: Some(&mut expected_phash),
+                    caller_ack: Some(&mut ack_context),
                     group_metadata_freshness: crate::cache::Freshness::Refresh,
                     device_freshness: crate::cache::Freshness::Refresh,
                     ..Default::default()
@@ -2850,12 +2862,9 @@ impl Client {
         )
         .await;
         let acknowledgement = match ack_result {
-            Ok(Ok(ack)) => parse_group_direct_ack(
-                &ack,
-                &request_id,
-                to,
-                expected_phash.as_ref().map(|phash| phash.as_str()),
-            ),
+            Ok(Ok(ack)) => {
+                parse_group_direct_ack(&ack, &request_id, to, ack_context.expected_phash.as_deref())
+            }
             Ok(Err(_)) | Err(_) => GroupDirectAcknowledgement::Indeterminate,
         };
         Ok(GroupDirectSendOutcome {
@@ -2994,7 +3003,7 @@ impl Client {
             borrowed_message_id,
             group_direct_recipients,
             group_history_notice,
-            history_expected_phash,
+            caller_ack,
             mut creation_sender,
         } = options;
         // Callers that already stamped their message hand the instant down; the
@@ -3094,7 +3103,7 @@ impl Client {
         // single-future layout.
         let SendBranchOutput {
             node: stanza_to_send,
-            msg_secret: outbound_msg_secret,
+            msg_secret: mut outbound_msg_secret,
             group_sender_identity: outbound_group_sender_identity,
             skdm_update,
             distribution_guard,
@@ -3164,7 +3173,7 @@ impl Client {
         // rather than transmit an advance we couldn't save.
         let pending_stanza = stanza_to_send.begin_commit();
         let confirmation = self.confirm_signal_state_pre_wire().await?;
-        let stanza_to_send = pending_stanza.confirm(confirmation).into_payload();
+        let mut stanza_to_send = pending_stanza.confirm(confirmation).into_payload();
 
         // A borrowed id must not register a phash ack-waiter: the waiter map is
         // keyed by outer stanza id, so it would overwrite the original send's
@@ -3194,12 +3203,21 @@ impl Client {
         {
             return Err(SendInternalError::ConnectionChangedDuringGroupPrepare.into());
         }
-        let awaiting_history_ack = history_expected_phash.is_some();
-        if let Some(slot) = history_expected_phash {
-            *slot = ack_phash.clone();
+        let caller_handles_ack = caller_ack.is_some();
+        if let Some(context) = caller_ack {
+            context.expected_phash = ack_phash.clone();
+            if let Some(scheduled) = &context.scheduled {
+                let device = self.persistence_manager.get_device_snapshot();
+                outbound_msg_secret = scheduled.apply(
+                    &mut stanza_to_send,
+                    request_id,
+                    to.is_group().then_some(&to),
+                    device.pn.as_ref(),
+                );
+            }
         }
         let ack_message_id = if !borrowed_message_id
-            && !awaiting_history_ack
+            && !caller_handles_ack
             && let Some(phash) = ack_phash
         {
             // Group refresh and message resend have separate lifetimes.
@@ -3251,7 +3269,6 @@ impl Client {
 
         // Server expects the outer `to` as the broadcast chat even though
         // encryption targeted the author's devices (mirrors incoming `from`).
-        let mut stanza_to_send = stanza_to_send;
         if is_status_addon {
             stanza_to_send.attrs.insert("to", Jid::status_broadcast());
         }
@@ -5242,6 +5259,7 @@ mod tests {
 
         async fn deliver_ack(&self, message_id: &str, phash: Option<&str>) -> bool {
             let mut builder = NodeBuilder::new("ack")
+                .attr("class", "message")
                 .attr("id", message_id)
                 .attr("from", "s.whatsapp.net");
             if let Some(phash) = phash {
@@ -5309,6 +5327,200 @@ mod tests {
         fn frame_len(&self, index: usize) -> usize {
             self.transport.sent()[index].len()
         }
+    }
+
+    #[tokio::test]
+    async fn scheduled_dm_text_retains_key_on_negative_ack() {
+        use crate::{ScheduledAcknowledgement, ScheduledMessage};
+        use wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED;
+
+        let (client, _) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        let scheduled = client.scheduled();
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").with_child("meta"));
+        let (result, stanza) = tokio::join!(
+            scheduled.schedule(
+                peer,
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200
+            ),
+            async {
+                let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let id = stanza.attrs().optional_string("id").unwrap();
+                let ack = NodeBuilder::new("ack")
+                    .attr("class", "message")
+                    .attr("id", id.as_ref())
+                    .attr("error", "419")
+                    .build();
+                assert!(
+                    client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack))
+                );
+                stanza
+            },
+        );
+        let result = result.unwrap();
+        assert_eq!(
+            result.acknowledgement,
+            ScheduledAcknowledgement::Rejected { code: "419".into() }
+        );
+        assert_eq!(
+            stanza.attrs().optional_string("type").as_deref(),
+            Some("text")
+        );
+        let envelope = ScheduledMessage::from_message(&result.send.message).unwrap();
+        let id = envelope.reveal_key_id().as_bytes();
+        assert_eq!(id.len(), 36);
+        assert_eq!(id[14], b'4');
+        assert!(matches!(id[19], b'8' | b'9' | b'a' | b'b'));
+        assert_eq!(
+            envelope
+                .open(result.metadata.reveal_key.as_ref().unwrap())
+                .unwrap()
+                .conversation
+                .as_deref(),
+            Some("later")
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_group_video_and_unschedule_use_web_stanzas() {
+        use crate::{ScheduledAcknowledgement, ScheduledMessage};
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let fixture = GroupSendFixture::new_lid(2).await;
+        let client = &fixture.client;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [
+                    (web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into()),
+                    (
+                        web::SCHEDULED_MESSAGES_PHOTO_VIDEO_SENDER_ENABLED.code,
+                        "true".into(),
+                    ),
+                    (
+                        web::SCHEDULED_MESSAGES_WINDOW_DURATION_MIN_SECONDS.code,
+                        "5".into(),
+                    ),
+                    (
+                        web::SCHEDULED_MESSAGES_WINDOW_DURATION_MAX_SECONDS.code,
+                        "20".into(),
+                    ),
+                ]
+                .into_iter(),
+            )
+            .await;
+        let mut message = wa::Message::default();
+        message.video_message.get_or_insert_default().caption = Some("future video".into());
+        let scheduled_at = client.runtime.wall_time_secs_u64() + 10;
+        let scheduled = client.scheduled();
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").with_child("meta"));
+        let (result, stanza) = tokio::join!(
+            scheduled.schedule(fixture.group.clone(), message, scheduled_at),
+            async {
+                let stanza = tokio::time::timeout(Duration::from_secs(3), capture)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let id = stanza.attrs().optional_string("id").unwrap();
+                assert!(fixture.deliver_ack(&id, None).await);
+                stanza
+            },
+        );
+        let result = result.unwrap();
+        assert_eq!(result.acknowledgement, ScheduledAcknowledgement::Accepted);
+        assert_eq!(
+            stanza.attrs().optional_string("type").as_deref(),
+            Some("media")
+        );
+        let enc = stanza.get_optional_child("enc").unwrap();
+        assert_eq!(
+            enc.attrs().optional_string("mediatype").as_deref(),
+            Some("video")
+        );
+        assert_eq!(
+            enc.attrs().optional_string("decrypt-fail").as_deref(),
+            Some("hide")
+        );
+        assert!(stanza.get_optional_child("reporting").is_some());
+        let meta = stanza.get_optional_child("meta").unwrap();
+        assert_eq!(meta.attrs().optional_u64("st"), Some(scheduled_at));
+        let node = meta.get_optional_child("key").unwrap();
+        let envelope = ScheduledMessage::from_message(&result.send.message).unwrap();
+        let key_id = envelope.reveal_key_id();
+        assert_eq!(
+            node.attrs().optional_string("rkid").as_deref(),
+            Some(key_id)
+        );
+        let key = result.metadata.reveal_key.as_ref().unwrap();
+        let NodeContent::Bytes(wire_key) = node.content.as_ref().unwrap() else {
+            panic!("reveal key must be binary");
+        };
+        assert_eq!(&wire_key[..], key.as_bytes());
+        assert_eq!(
+            envelope
+                .open(key)
+                .unwrap()
+                .video_message
+                .as_option()
+                .unwrap()
+                .caption
+                .as_deref(),
+            Some("future video")
+        );
+
+        let original = result.message_ref().unwrap();
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("edit", "7"));
+        let (cancelled, stanza) = tokio::join!(scheduled.unschedule(&original, key_id), async {
+            let stanza = tokio::time::timeout(Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            let id = stanza.attrs().optional_string("id").unwrap();
+            assert!(fixture.deliver_ack(&id, None).await);
+            stanza
+        },);
+        let cancelled = cancelled.unwrap();
+        assert_eq!(
+            cancelled.acknowledgement,
+            ScheduledAcknowledgement::Accepted
+        );
+        assert_ne!(cancelled.send.message_id, result.send.message_id);
+        let protocol = cancelled.send.message.protocol_message.as_option().unwrap();
+        assert_eq!(
+            protocol.r#type,
+            Some(wa::message::protocol_message::Type::MESSAGE_UNSCHEDULE)
+        );
+        let target = protocol.key.as_option().unwrap();
+        assert_eq!(target.id.as_deref(), Some(original.id().as_str()));
+        assert_eq!(target.from_me, Some(true));
+        assert_eq!(
+            target.participant.as_deref(),
+            Some(fixture.own_sending.to_non_ad_string().as_str())
+        );
+        let meta = stanza.get_optional_child("meta").unwrap();
+        assert!(meta.attrs().optional_u64("st").is_none());
+        let key_node = meta.get_optional_child("key").unwrap();
+        assert_eq!(
+            key_node.attrs().optional_string("rkid").as_deref(),
+            Some(key_id)
+        );
+        assert!(key_node.content.is_none());
     }
 
     #[tokio::test]
