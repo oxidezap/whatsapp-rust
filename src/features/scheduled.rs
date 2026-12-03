@@ -1,6 +1,13 @@
 use crate::send::{SendAckContext, SendError, SendInstant, SendPipelineOptions, SendResult};
 use crate::{Client, Jid, MessageRef, MessageRefError, Server};
-use std::{sync::Arc, time::Duration};
+use futures::FutureExt;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use wacore::iq::abprops::{AbDefault, AbProp, web};
 use wacore::reporting_token::{
     REPORTING_TOKEN_VERSION, ReportingTokenResult, build_reporting_node, calculate_reporting_token,
@@ -218,7 +225,8 @@ impl Scheduled<'_> {
             expected_phash: None,
             scheduled: publication.content,
         };
-        let recipient_fanout = client
+        let write_started = Arc::new(AtomicBool::new(false));
+        let publication = client
             .send_message_impl(
                 to.clone(),
                 &message,
@@ -229,20 +237,35 @@ impl Scheduled<'_> {
                     extra_stanza_nodes: vec![publication.node],
                     stanza_type: Some(publication.stanza_type),
                     caller_ack: Some(&mut ack_context),
+                    send_observer: Some(Box::new(ScheduledWriteObserver(Arc::clone(
+                        &write_started,
+                    )))),
                     creation_sender: capture_author.then_some(&mut author),
                     ..Default::default()
                 },
             )
-            .await?;
-        let acknowledgement =
-            match wacore::runtime::timeout(&*client.runtime, Duration::from_secs(30), ack).await {
-                Ok(Ok(ack)) => parse_ack(
-                    ack.get(),
-                    message_id.as_str(),
-                    ack_context.expected_phash.as_deref(),
-                ),
-                _ => ScheduledAcknowledgement::Indeterminate,
-            };
+            .await;
+        let (recipient_fanout, ack) = match publication {
+            Ok(fanout) => (
+                fanout,
+                wacore::runtime::timeout(&*client.runtime, Duration::from_secs(30), ack)
+                    .await
+                    .ok()
+                    .and_then(Result::ok),
+            ),
+            Err(error) if write_started.load(Ordering::Acquire) => {
+                log::debug!("Scheduled transport write failed after it began: {error}");
+                (None, ack.now_or_never().and_then(Result::ok))
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let acknowledgement = ack.map_or(ScheduledAcknowledgement::Indeterminate, |ack| {
+            parse_ack(
+                ack.get(),
+                message_id.as_str(),
+                ack_context.expected_phash.as_deref(),
+            )
+        });
         Ok((
             SendResult {
                 message_id,
@@ -254,6 +277,16 @@ impl Scheduled<'_> {
             author,
         ))
     }
+}
+
+struct ScheduledWriteObserver(Arc<AtomicBool>);
+
+impl wacore::socket::noise_socket::SendObserver for ScheduledWriteObserver {
+    fn sending(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    fn sent(&self) {}
 }
 
 struct PublishedSchedule {
@@ -471,24 +504,26 @@ fn validate_time(
 ) -> Result<(), ScheduledError> {
     const fn default_seconds(prop: AbProp) -> u64 {
         match prop.default {
-            AbDefault::Int(value) => value as u64,
+            AbDefault::Int(value) if value >= 0 => value as u64,
             _ => panic!("schedule duration must be an integer"),
         }
     }
     const MIN: AbProp = web::SCHEDULED_MESSAGES_WINDOW_DURATION_MIN_SECONDS;
     const MAX: AbProp = web::SCHEDULED_MESSAGES_WINDOW_DURATION_MAX_SECONDS;
+    const DEFAULT_MIN: u64 = default_seconds(MIN);
+    const DEFAULT_MAX: u64 = default_seconds(MAX);
     let min = props
         .get_int(MIN)
         .and_then(|value| u64::try_from(value).ok())
-        .unwrap_or(default_seconds(MIN));
+        .unwrap_or(DEFAULT_MIN);
     let max = props
         .get_int(MAX)
         .and_then(|value| u64::try_from(value).ok())
-        .unwrap_or(default_seconds(MAX));
+        .unwrap_or(DEFAULT_MAX);
     let (min, max) = if min <= max {
         (min, max)
     } else {
-        (default_seconds(MIN), default_seconds(MAX))
+        (DEFAULT_MIN, DEFAULT_MAX)
     };
     if send_at > now && (min..=max).contains(&(send_at - now)) {
         Ok(())

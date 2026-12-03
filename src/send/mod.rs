@@ -5240,40 +5240,6 @@ mod tests {
                 .expect("group text send should reach the wire");
         }
 
-        async fn retry_message(&self, id: &str) -> Arc<Node> {
-            let client = &self.client;
-            let capture =
-                client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
-            let node = NodeBuilder::new("receipt")
-                .attr("from", self.group.clone())
-                .attr("participant", self.member.clone())
-                .children([NodeBuilder::new("retry")
-                    .attr("id", id)
-                    .attr("count", 1)
-                    .build()])
-                .build();
-            let receipt = crate::types::events::Receipt::builder()
-                .source(wacore::types::message::MessageSource {
-                    chat: self.group.clone(),
-                    sender: self.member.clone(),
-                    is_group: true,
-                    ..Default::default()
-                })
-                .message_ids(vec![id.into()])
-                .timestamp(wacore::time::now_utc())
-                .r#type(crate::types::presence::ReceiptType::Retry)
-                .offline(false)
-                .build();
-            client
-                .handle_retry_receipt(&receipt, &crate::test_utils::node_to_owned_ref(&node))
-                .await
-                .unwrap();
-            tokio::time::timeout(std::time::Duration::from_secs(3), capture)
-                .await
-                .unwrap()
-                .unwrap()
-        }
-
         /// Feed the server's `<ack>` back through the read loop's own entry
         /// point. Returns whether a waiter claimed it.
         /// The id of the first IQ sent from `from` onward carrying `xmlns`,
@@ -5368,6 +5334,44 @@ mod tests {
         }
     }
 
+    async fn capture_message_retry(
+        client: &Arc<Client>,
+        chat: &Jid,
+        sender: &Jid,
+        id: &str,
+    ) -> Arc<Node> {
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
+        let node = NodeBuilder::new("receipt")
+            .attr("from", chat.clone())
+            .attr("participant", sender.clone())
+            .children([NodeBuilder::new("retry")
+                .attr("id", id)
+                .attr("count", 1)
+                .build()])
+            .build();
+        let receipt = crate::types::events::Receipt::builder()
+            .source(wacore::types::message::MessageSource {
+                chat: chat.clone(),
+                sender: sender.clone(),
+                is_group: chat.is_group(),
+                ..Default::default()
+            })
+            .message_ids(vec![id.into()])
+            .timestamp(wacore::time::now_utc())
+            .r#type(crate::types::presence::ReceiptType::Retry)
+            .offline(false)
+            .build();
+        client
+            .handle_retry_receipt(&receipt, &crate::test_utils::node_to_owned_ref(&node))
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn scheduled_dm_text_retains_key_on_negative_ack() {
         use crate::{ScheduledAcknowledgement, ScheduledMessage};
@@ -5430,6 +5434,82 @@ mod tests {
                 .as_deref(),
             Some("later")
         );
+    }
+
+    #[tokio::test]
+    async fn scheduled_photo_retry_preserves_media_and_partial_write_keeps_key() {
+        use crate::{ScheduledAcknowledgement, ScheduledMessage};
+        use wacore::iq::abprops::web;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [
+                    (web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into()),
+                    (
+                        web::SCHEDULED_MESSAGES_PHOTO_VIDEO_SENDER_ENABLED.code,
+                        "true".into(),
+                    ),
+                ]
+                .into_iter(),
+            )
+            .await;
+        let mut photo = wa::Message::default();
+        photo.image_message.get_or_insert_default().caption = Some("future photo".into());
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").with_child("meta"));
+        let scheduled = client.scheduled();
+        let send_at = client.runtime.wall_time_secs_u64() + 7200;
+        let (result, ()) = tokio::join!(scheduled.schedule(peer.clone(), photo, send_at), async {
+            let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            let id = stanza.attrs().optional_string("id").unwrap();
+            let ack = NodeBuilder::new("ack")
+                .attr("class", "message")
+                .attr("id", id.as_ref())
+                .build();
+            assert!(client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack)));
+        });
+        let result = result.unwrap();
+        assert_eq!(result.acknowledgement, ScheduledAcknowledgement::Accepted);
+        let resend =
+            capture_message_retry(&client, &peer, &peer, result.send.message_id.as_str()).await;
+        assert_eq!(
+            resend.attrs().optional_string("type").as_deref(),
+            Some("media")
+        );
+        let enc = resend.get_optional_child("enc").unwrap();
+        assert_eq!(
+            enc.attrs().optional_string("mediatype").as_deref(),
+            Some("image")
+        );
+
+        transport.fail_next_sends(1);
+        let result = scheduled
+            .schedule(peer, wa::Message::text("ambiguous"), send_at)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.acknowledgement,
+            ScheduledAcknowledgement::Indeterminate
+        );
+        assert_eq!(transport.failed_sends(), 1);
+        let envelope = ScheduledMessage::from_message(&result.send.message).unwrap();
+        assert_eq!(envelope.reveal_key_id(), result.metadata.reveal_key_id);
+        assert_eq!(
+            envelope
+                .open(result.metadata.reveal_key.as_ref().unwrap())
+                .unwrap()
+                .conversation
+                .as_deref(),
+            Some("ambiguous")
+        );
+        assert_eq!(result.message_ref().unwrap().id(), &result.send.message_id);
     }
 
     #[tokio::test]
@@ -5528,7 +5608,13 @@ mod tests {
             .await
             .unwrap();
 
-        let resent = fixture.retry_message(result.send.message_id.as_str()).await;
+        let resent = capture_message_retry(
+            client,
+            &fixture.group,
+            &fixture.member,
+            result.send.message_id.as_str(),
+        )
+        .await;
         assert_eq!(
             resent.attrs().optional_string("type").as_deref(),
             Some("media")
@@ -5579,9 +5665,13 @@ mod tests {
         );
         assert!(key_node.content.is_none());
 
-        let resent = fixture
-            .retry_message(cancelled.send.message_id.as_str())
-            .await;
+        let resent = capture_message_retry(
+            client,
+            &fixture.group,
+            &fixture.member,
+            cancelled.send.message_id.as_str(),
+        )
+        .await;
         assert_eq!(resent.attrs().optional_string("edit").as_deref(), Some("7"));
     }
 
