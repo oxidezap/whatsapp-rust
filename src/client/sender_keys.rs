@@ -7,6 +7,21 @@ use waproto::whatsapp as wa;
 
 use super::Client;
 
+pub(crate) struct RetryRecord {
+    pub(crate) message: wa::Message,
+    pub(crate) scheduled: Option<crate::features::scheduled::ScheduledRetry>,
+}
+
+impl RetryRecord {
+    fn decode(bytes: &[u8]) -> Result<Self, waproto::protobuf::DecodeError> {
+        let (scheduled, payload) = crate::features::scheduled::ScheduledRetry::split(bytes);
+        Ok(Self {
+            message: waproto::codec::message_decode(payload)?,
+            scheduled,
+        })
+    }
+}
+
 #[derive(thiserror::Error)]
 pub(crate) enum SenderKeyResetError {
     #[error("{0}")]
@@ -361,6 +376,17 @@ impl Client {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn take_recent_message(
+        &self,
+        to: &Jid,
+        id: &str,
+    ) -> Option<(wa::Message, Option<Jid>)> {
+        self.take_retry_record(to, id)
+            .await
+            .map(|(record, alt)| (record.message, alt))
+    }
+
     /// Take a sent message for retry handling. Checks L1 cache first (if enabled),
     /// then falls back to DB. On miss, tries an alternate PN/LID key to handle
     /// mapping changes between send time and retry time (WAWebLidMigrationUtils
@@ -370,11 +396,11 @@ impl Client {
     /// matched -- the caller should use it for session operations instead of
     /// `resolve_encryption_jid` (which would map back to the primary).
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.take_recent_message", level = "debug", skip_all, fields(peer = %to.observe())))]
-    pub(crate) async fn take_recent_message(
+    pub(crate) async fn take_retry_record(
         &self,
         to: &Jid,
         id: &str,
-    ) -> Option<(wa::Message, Option<Jid>)> {
+    ) -> Option<(RetryRecord, Option<Jid>)> {
         let primary_key = self.make_chat_message_id(to, id).await;
         if let Some(msg) = self.try_take_by_key(&primary_key).await {
             return Some((msg, None));
@@ -410,13 +436,13 @@ impl Client {
     }
 
     /// Look up and consume a message by exact `ChatMessageId` (L1 cache then DB).
-    async fn try_take_by_key(&self, key: &ChatMessageId) -> Option<wa::Message> {
+    async fn try_take_by_key(&self, key: &ChatMessageId) -> Option<RetryRecord> {
         let chat_str = key.chat.to_string();
         let has_l1_cache = self.cache_config.recent_messages_enabled;
 
         // L1 cache check (if capacity > 0)
         if has_l1_cache && let Some(bytes) = self.recent_messages.remove(key).await {
-            if let Ok(msg) = waproto::codec::message_decode(bytes.as_slice()) {
+            if let Ok(msg) = RetryRecord::decode(bytes.as_slice()) {
                 // Cache hit — consume the DB row in the background to avoid orphans.
                 let backend = self.persistence_manager.backend_lease();
                 let mid = key.id.clone();
@@ -446,7 +472,7 @@ impl Client {
             .take_sent_message(&chat_str, &key.id)
             .await
         {
-            Ok(Some(bytes)) => match waproto::codec::message_decode(bytes.as_slice()) {
+            Ok(Some(bytes)) => match RetryRecord::decode(bytes.as_slice()) {
                 Ok(msg) => Some(msg),
                 Err(e) => {
                     log::warn!(
@@ -471,17 +497,28 @@ impl Client {
         }
     }
 
-    /// Non-consuming variant of [`Self::take_recent_message`]: returns the cached
-    /// message (and the alternate-namespace chat it matched, if any) WITHOUT
-    /// removing it from L1 or touching the DB. The retry handler uses this so a
-    /// resend doesn't decode-then-re-encode the message and churn the DB (delete +
-    /// re-store) on every retry. Returns `None` on an L1 miss (including DB-only
-    /// mode, capacity 0); the caller falls back to take + re-add there.
+    #[cfg(test)]
     pub(crate) async fn peek_recent_message(
         &self,
         to: &Jid,
         id: &str,
     ) -> Option<(wa::Message, Option<Jid>)> {
+        self.peek_retry_record(to, id)
+            .await
+            .map(|(record, alt)| (record.message, alt))
+    }
+
+    /// Non-consuming variant of [`Self::take_retry_record`]: returns the cached
+    /// message (and the alternate-namespace chat it matched, if any) WITHOUT
+    /// removing it from L1 or touching the DB. The retry handler uses this so a
+    /// resend doesn't decode-then-re-encode the message and churn the DB (delete +
+    /// re-store) on every retry. Returns `None` on an L1 miss (including DB-only
+    /// mode, capacity 0); the caller falls back to take + re-add there.
+    pub(crate) async fn peek_retry_record(
+        &self,
+        to: &Jid,
+        id: &str,
+    ) -> Option<(RetryRecord, Option<Jid>)> {
         let primary_key = self.make_chat_message_id(to, id).await;
         if let Some(msg) = self.peek_by_key(&primary_key).await {
             return Some((msg, None));
@@ -509,12 +546,12 @@ impl Client {
     /// L1-only, non-consuming lookup. Returns `None` when L1 is disabled
     /// (capacity 0) or misses; the DB is intentionally not read here so the caller
     /// can fall back to the consuming take + re-add path.
-    async fn peek_by_key(&self, key: &ChatMessageId) -> Option<wa::Message> {
+    async fn peek_by_key(&self, key: &ChatMessageId) -> Option<RetryRecord> {
         if !self.cache_config.recent_messages_enabled {
             return None;
         }
         let bytes = self.recent_messages.get(key).await?;
-        match waproto::codec::message_decode(bytes.as_slice()) {
+        match RetryRecord::decode(bytes.as_slice()) {
             Ok(msg) => Some(msg),
             Err(e) => {
                 log::warn!(
@@ -577,6 +614,30 @@ impl Client {
                 None
             }
         }
+    }
+
+    pub(crate) async fn store_scheduled_retry(
+        &self,
+        to: &Jid,
+        id: &str,
+        message: &wa::Message,
+        retry: crate::features::scheduled::ScheduledRetry,
+    ) -> Result<(), wacore::store::error::StoreError> {
+        let key = self.make_chat_message_id(to, id).await;
+        let bytes = retry.encode(message);
+        self.persistence_manager
+            .backend()
+            .store_scheduled_sent_message(
+                &key.chat.to_string(),
+                &key.id,
+                &bytes,
+                retry.scheduled_at,
+            )
+            .await?;
+        if self.cache_config.recent_messages_enabled {
+            self.recent_messages.insert(key, bytes).await;
+        }
+        Ok(())
     }
 
     /// Store a sent message for retry handling. Always writes to DB; when L1 cache

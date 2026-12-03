@@ -2728,6 +2728,7 @@ impl Client {
             // group-metadata query would answer a question this cannot ask.
             let outcome = self
                 .retransmit_message_prepared(crate::retry::PreparedRetransmission {
+                    scheduled: None,
                     route: crate::retry::RetransmissionRoute::Direct,
                     chat: chat.clone(),
                     wire_requester: device.clone(),
@@ -3101,6 +3102,10 @@ impl Client {
         // frame stays small (prologue + epilogue), and a DM send never
         // allocates the group branch's state machine, which dominated the old
         // single-future layout.
+        let skip_retry_cache = borrowed_message_id
+            || caller_ack
+                .as_ref()
+                .is_some_and(|context| context.scheduled.is_some());
         let SendBranchOutput {
             node: stanza_to_send,
             msg_secret: mut outbound_msg_secret,
@@ -3139,7 +3144,7 @@ impl Client {
                 extra_stanza_nodes: &extra_stanza_nodes,
                 group_metadata_freshness,
                 device_freshness,
-                borrowed_message_id,
+                borrowed_message_id: skip_retry_cache,
             }))
             .await?
         } else {
@@ -3152,7 +3157,7 @@ impl Client {
                 extra_stanza_nodes,
                 is_status_addon,
                 device_freshness,
-                borrowed_message_id,
+                borrowed_message_id: skip_retry_cache,
                 creation_sender: creation_sender.as_deref_mut(),
             }))
             .await?
@@ -5235,6 +5240,40 @@ mod tests {
                 .expect("group text send should reach the wire");
         }
 
+        async fn retry_message(&self, id: &str) -> Arc<Node> {
+            let client = &self.client;
+            let capture =
+                client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
+            let node = NodeBuilder::new("receipt")
+                .attr("from", self.group.clone())
+                .attr("participant", self.member.clone())
+                .children([NodeBuilder::new("retry")
+                    .attr("id", id)
+                    .attr("count", 1)
+                    .build()])
+                .build();
+            let receipt = crate::types::events::Receipt::builder()
+                .source(wacore::types::message::MessageSource {
+                    chat: self.group.clone(),
+                    sender: self.member.clone(),
+                    is_group: true,
+                    ..Default::default()
+                })
+                .message_ids(vec![id.into()])
+                .timestamp(wacore::time::now_utc())
+                .r#type(crate::types::presence::ReceiptType::Retry)
+                .offline(false)
+                .build();
+            client
+                .handle_retry_receipt(&receipt, &crate::test_utils::node_to_owned_ref(&node))
+                .await
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+
         /// Feed the server's `<ack>` back through the read loop's own entry
         /// point. Returns whether a waiter claimed it.
         /// The id of the first IQ sent from `from` onward carrying `xmlns`,
@@ -5483,6 +5522,24 @@ mod tests {
             Some("future video")
         );
 
+        let backend = client.persistence_manager.backend();
+        backend
+            .delete_expired_sent_messages(i64::try_from(scheduled_at).unwrap())
+            .await
+            .unwrap();
+
+        let resent = fixture.retry_message(result.send.message_id.as_str()).await;
+        assert_eq!(
+            resent.attrs().optional_string("type").as_deref(),
+            Some("media")
+        );
+        let enc = resent.get_optional_child("enc").unwrap();
+        assert_eq!(
+            enc.attrs().optional_string("mediatype").as_deref(),
+            Some("video")
+        );
+        assert!(resent.get_optional_child("meta").is_none());
+
         let original = result.message_ref().unwrap();
         let capture =
             client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("edit", "7"));
@@ -5521,6 +5578,11 @@ mod tests {
             Some(key_id)
         );
         assert!(key_node.content.is_none());
+
+        let resent = fixture
+            .retry_message(cancelled.send.message_id.as_str())
+            .await;
+        assert_eq!(resent.attrs().optional_string("edit").as_deref(), Some("7"));
     }
 
     #[tokio::test]

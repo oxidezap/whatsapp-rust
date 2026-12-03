@@ -288,6 +288,9 @@ impl EditAttribute {
             return Some(Self::MessageEdit);
         }
         if let Some(pm) = msg.protocol_message.as_option() {
+            if pm.r#type == Some(ProtocolType::MESSAGE_UNSCHEDULE) {
+                return Some(Self::SenderRevoke);
+            }
             if pm.r#type == Some(ProtocolType::REVOKE) {
                 let from_me = pm.key.as_option().and_then(|k| k.from_me).unwrap_or(false);
                 return Some(if from_me {

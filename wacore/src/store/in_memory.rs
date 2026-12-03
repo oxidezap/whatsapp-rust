@@ -575,6 +575,70 @@ pub struct InMemoryBackend {
 }
 
 impl InMemoryBackend {
+    async fn insert_sent_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        payload: &[u8],
+        timestamp: i64,
+    ) -> Result<()> {
+        let mut s = self.state.lock().await;
+
+        // Memory bound only: when the map hits the cap, drop the oldest entries
+        // (by timestamp) down to 3/4 of it so this scan amortizes across many
+        // inserts. Time-based pruning is the caller's keepalive sweep.
+        //
+        // Only the timestamps are collected: cloning every key to sort them
+        // allocated two Strings per retained entry on each eviction (4096 keys
+        // per 1024 inserts under load) while holding the state lock, which
+        // showed up both as per-message churn and as a latency spike.
+        // `select_nth_unstable` finds the cutoff in O(n) without ordering the
+        // rest, then two passes apply it: everything strictly older goes, and
+        // the cutoff's own bucket tops the removal up to the exact count. The
+        // split is what keeps the policy oldest-first, since map iteration
+        // order is arbitrary and a single pass could evict an entry AT the
+        // cutoff while keeping one below it. The exact count matters because a
+        // flood puts every entry in the same second: with one bucket for the
+        // whole map, dropping all of "timestamp <= cutoff" would clear it.
+        if s.sent_messages.len() >= MAX_SENT_MESSAGES {
+            let target = MAX_SENT_MESSAGES * 3 / 4;
+            let drop_count = s.sent_messages.len().saturating_sub(target);
+            if drop_count > 0 {
+                let mut ages: Vec<i64> = s.sent_messages.values().map(|e| e.timestamp).collect();
+                let (_, &mut cutoff, _) = ages.select_nth_unstable(drop_count - 1);
+                let mut removed = 0usize;
+                s.sent_messages.retain(|_, e| {
+                    if e.timestamp < cutoff {
+                        removed += 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let mut remaining = drop_count.saturating_sub(removed);
+                if remaining > 0 {
+                    s.sent_messages.retain(|_, e| {
+                        if remaining > 0 && e.timestamp == cutoff {
+                            remaining -= 1;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+        }
+
+        s.sent_messages.insert(
+            (chat_jid.to_string(), message_id.to_string()),
+            SentMessageEntry {
+                payload: payload.to_vec(),
+                timestamp,
+            },
+        );
+        Ok(())
+    }
+
     #[cfg(feature = "instance-clock")]
     pub fn with_clock(mut self, clock: Arc<dyn crate::time::Clock>) -> Self {
         self.clock = Some(clock);
@@ -1585,62 +1649,24 @@ impl ProtocolStore for InMemoryBackend {
         message_id: &str,
         payload: &[u8],
     ) -> Result<()> {
-        let now = self.wall_time_secs();
-        let mut s = self.state.lock().await;
+        self.insert_sent_message(chat_jid, message_id, payload, self.wall_time_secs())
+            .await
+    }
 
-        // Memory bound only: when the map hits the cap, drop the oldest entries
-        // (by timestamp) down to 3/4 of it so this scan amortizes across many
-        // inserts. Time-based pruning is the caller's keepalive sweep.
-        //
-        // Only the timestamps are collected: cloning every key to sort them
-        // allocated two Strings per retained entry on each eviction (4096 keys
-        // per 1024 inserts under load) while holding the state lock, which
-        // showed up both as per-message churn and as a latency spike.
-        // `select_nth_unstable` finds the cutoff in O(n) without ordering the
-        // rest, then two passes apply it: everything strictly older goes, and
-        // the cutoff's own bucket tops the removal up to the exact count. The
-        // split is what keeps the policy oldest-first, since map iteration
-        // order is arbitrary and a single pass could evict an entry AT the
-        // cutoff while keeping one below it. The exact count matters because a
-        // flood puts every entry in the same second: with one bucket for the
-        // whole map, dropping all of "timestamp <= cutoff" would clear it.
-        if s.sent_messages.len() >= MAX_SENT_MESSAGES {
-            let target = MAX_SENT_MESSAGES * 3 / 4;
-            let drop_count = s.sent_messages.len().saturating_sub(target);
-            if drop_count > 0 {
-                let mut ages: Vec<i64> = s.sent_messages.values().map(|e| e.timestamp).collect();
-                let (_, &mut cutoff, _) = ages.select_nth_unstable(drop_count - 1);
-                let mut removed = 0usize;
-                s.sent_messages.retain(|_, e| {
-                    if e.timestamp < cutoff {
-                        removed += 1;
-                        false
-                    } else {
-                        true
-                    }
-                });
-                let mut remaining = drop_count.saturating_sub(removed);
-                if remaining > 0 {
-                    s.sent_messages.retain(|_, e| {
-                        if remaining > 0 && e.timestamp == cutoff {
-                            remaining -= 1;
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                }
-            }
-        }
-
-        s.sent_messages.insert(
-            (chat_jid.to_string(), message_id.to_string()),
-            SentMessageEntry {
-                payload: payload.to_vec(),
-                timestamp: now,
-            },
-        );
-        Ok(())
+    async fn store_scheduled_sent_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        payload: &[u8],
+        scheduled_at: i64,
+    ) -> Result<()> {
+        self.insert_sent_message(
+            chat_jid,
+            message_id,
+            payload,
+            self.wall_time_secs().max(scheduled_at),
+        )
+        .await
     }
 
     async fn get_sent_message(&self, chat_jid: &str, message_id: &str) -> Result<Option<Vec<u8>>> {

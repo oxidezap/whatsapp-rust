@@ -29,6 +29,8 @@ pub enum ScheduledError {
     MediaDisabled,
     #[error("scheduled time must be between {min} and {max} seconds from now")]
     OutsideWindow { min: u64, max: u64 },
+    #[error("scheduled time is outside the supported Unix timestamp range")]
+    InvalidTimestamp,
     #[error("reveal key ID must not be empty")]
     EmptyRevealKeyId,
     #[error("a scheduled send already holds this stanza ID")]
@@ -102,12 +104,12 @@ impl Scheduled<'_> {
     ) -> Result<ScheduledSendResult, ScheduledError> {
         let to = to.into();
         validate_chat(&to)?;
-        let (stanza_type, media_type) = classify(&message)?;
+        let kind = classify(&message)?;
         let props = self.client.ab_props().snapshot().await;
         if props.get_bool(web::SCHEDULED_MESSAGES_SENDER_ENABLED) != Some(true) {
             return Err(ScheduledError::Disabled);
         }
-        if (message.image_message.is_set() || message.video_message.is_set())
+        if kind.is_photo_or_video()
             && props.get_bool(web::SCHEDULED_MESSAGES_PHOTO_VIDEO_SENDER_ENABLED) != Some(true)
         {
             return Err(ScheduledError::MediaDisabled);
@@ -115,12 +117,13 @@ impl Scheduled<'_> {
 
         let sent_at = SendInstant::from_runtime(&self.client.runtime);
         validate_time(sent_at.unix_secs_u64(), send_at, &props)?;
+        let scheduled_at = i64::try_from(send_at).map_err(|_| ScheduledError::InvalidTimestamp)?;
 
         let id = reveal_key_id();
         let sealed = scheduled::seal(message, id.clone(), &mut rand::rng())?;
         let node = scheduled::schedule_meta(send_at, &id, &sealed.reveal_key);
         let wire = ScheduledWire {
-            media_type,
+            retry: ScheduledRetry { kind, scheduled_at },
             reporting_content: sealed.reporting_content,
             message_secret: sealed.message_secret,
         };
@@ -131,7 +134,7 @@ impl Scheduled<'_> {
                 PublishedSchedule {
                     sent_at,
                     node,
-                    stanza_type,
+                    stanza_type: kind.stanza_type(),
                     edit: None,
                     content: Some(wire),
                 },
@@ -192,6 +195,7 @@ impl Scheduled<'_> {
         publication: PublishedSchedule,
     ) -> Result<(SendResult, ScheduledAcknowledgement, Option<Jid>), ScheduledError> {
         let client = self.client;
+        client.require_pn().map_err(SendError::from)?;
         let message = Arc::new(message);
         let message_id = client.new_message_id_at(publication.sent_at);
         let (ack, generation) = client
@@ -202,6 +206,12 @@ impl Scheduled<'_> {
             message_id.as_str().to_owned(),
             generation,
         );
+        if let Some(content) = &publication.content {
+            client
+                .store_scheduled_retry(&to, message_id.as_str(), &message, content.retry)
+                .await
+                .map_err(|error| SendError::Store(wacore::error::BoxedErrorSource::new(error)))?;
+        }
         let mut author = None;
         let capture_author = to.is_group() && publication.content.is_some();
         let mut ack_context = SendAckContext {
@@ -255,7 +265,7 @@ struct PublishedSchedule {
 }
 
 pub(crate) struct ScheduledWire {
-    media_type: Option<&'static str>,
+    retry: ScheduledRetry,
     reporting_content: Option<Vec<u8>>,
     message_secret: [u8; 32],
 }
@@ -276,7 +286,7 @@ impl ScheduledWire {
         let Some(NodeContent::Nodes(children)) = &mut stanza.content else {
             return None;
         };
-        if let Some(media) = self.media_type {
+        if let Some(media) = self.retry.kind.media_type() {
             apply_media_type(children, media, group.is_some());
         }
         if let (Some(content), Some(sender), Some(remote)) = (
@@ -294,6 +304,86 @@ impl ScheduledWire {
             }));
         }
         Some(self.message_secret)
+    }
+}
+
+/// Stored in the retry cache with a leading zero, which is not a protobuf field key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum ScheduledKind {
+    Text = 1,
+    Link = 2,
+    Image = 3,
+    Video = 4,
+    Gif = 5,
+}
+
+impl ScheduledKind {
+    fn stanza_type(self) -> StanzaType {
+        match self {
+            Self::Text => StanzaType::Text,
+            _ => StanzaType::Media,
+        }
+    }
+
+    fn media_type(self) -> Option<&'static str> {
+        match self {
+            Self::Text => None,
+            Self::Link => Some("url"),
+            Self::Image => Some("image"),
+            Self::Video => Some("video"),
+            Self::Gif => Some("gif"),
+        }
+    }
+
+    fn is_photo_or_video(self) -> bool {
+        matches!(self, Self::Image | Self::Video | Self::Gif)
+    }
+
+    pub(crate) fn apply_retry(self, node: &mut Node) {
+        node.attrs.insert("type", self.stanza_type().as_wire());
+        if let Some(media) = self.media_type()
+            && let Some(NodeContent::Nodes(children)) = &mut node.content
+        {
+            apply_media_type(children, media, true);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScheduledRetry {
+    pub(crate) kind: ScheduledKind,
+    pub(crate) scheduled_at: i64,
+}
+
+impl ScheduledRetry {
+    pub(crate) fn encode(self, message: &wa::Message) -> Arc<Vec<u8>> {
+        let mut cache = waproto::protobuf::SizeCache::new();
+        let size = waproto::codec::message_compute_size(message, &mut cache);
+        let mut bytes = Vec::with_capacity(size + 10);
+        bytes.extend_from_slice(&[0, self.kind as u8]);
+        bytes.extend_from_slice(&self.scheduled_at.to_be_bytes());
+        waproto::codec::message_write_to(message, &mut cache, &mut bytes);
+        Arc::new(bytes)
+    }
+
+    pub(crate) fn split(bytes: &[u8]) -> (Option<Self>, &[u8]) {
+        let [0, kind, time @ ..] = bytes else {
+            return (None, bytes);
+        };
+        let Some((time, payload)) = time.split_first_chunk::<8>() else {
+            return (None, bytes);
+        };
+        let scheduled_at = i64::from_be_bytes(*time);
+        let kind = match *kind {
+            n if n == ScheduledKind::Text as u8 => ScheduledKind::Text,
+            n if n == ScheduledKind::Link as u8 => ScheduledKind::Link,
+            n if n == ScheduledKind::Image as u8 => ScheduledKind::Image,
+            n if n == ScheduledKind::Video as u8 => ScheduledKind::Video,
+            n if n == ScheduledKind::Gif as u8 => ScheduledKind::Gif,
+            _ => return (None, bytes),
+        };
+        (Some(Self { kind, scheduled_at }), payload)
     }
 }
 
@@ -337,6 +427,7 @@ fn reveal_key_id() -> String {
 }
 
 fn validate_chat(to: &Jid) -> Result<(), ScheduledError> {
+    // WAWebIsScheduledMessagesAvailableForChat excludes hosted contacts.
     if matches!(to.server, Server::Group | Server::Pn | Server::Lid)
         && to.device == 0
         && !to.user.is_empty()
@@ -348,26 +439,29 @@ fn validate_chat(to: &Jid) -> Result<(), ScheduledError> {
     }
 }
 
-fn classify(message: &wa::Message) -> Result<(StanzaType, Option<&'static str>), ScheduledError> {
-    if message.protocol_message.is_set() || message.conditional_reveal_message.is_set() {
+fn classify(message: &wa::Message) -> Result<ScheduledKind, ScheduledError> {
+    if message.protocol_message.is_set()
+        || message.conditional_reveal_message.is_set()
+        || wacore::send::contains_group_history_payload(message)
+    {
         return Err(ScheduledError::UnsupportedMessage);
     }
-    let media_type = media_type_from_message(message);
     let stanza_type = stanza_type_from_message(message);
+    let media_type = media_type_from_message(message);
     let text = message.conversation.is_some() || message.extended_text_message.is_set();
-    let photo_or_video = message.image_message.is_set() || message.video_message.is_set();
-    if stanza_type == StanzaType::Text.as_wire() && text && media_type.is_none() {
-        return Ok((StanzaType::Text, None));
-    }
-    let supported_media = match media_type {
-        Some("image" | "video" | "gif") => photo_or_video,
-        Some("url") => message.extended_text_message.is_set(),
-        _ => false,
+    let kind = match media_type {
+        None if text => ScheduledKind::Text,
+        Some("url") if message.extended_text_message.is_set() => ScheduledKind::Link,
+        Some("image") if message.image_message.is_set() => ScheduledKind::Image,
+        Some("video") if message.video_message.is_set() => ScheduledKind::Video,
+        Some("gif") if message.video_message.is_set() => ScheduledKind::Gif,
+        _ => return Err(ScheduledError::UnsupportedMessage),
     };
-    if stanza_type == StanzaType::Media.as_wire() && supported_media {
-        return Ok((StanzaType::Media, media_type));
+    if stanza_type == kind.stanza_type().as_wire() {
+        Ok(kind)
+    } else {
+        Err(ScheduledError::UnsupportedMessage)
     }
-    Err(ScheduledError::UnsupportedMessage)
 }
 
 fn validate_time(
@@ -428,5 +522,38 @@ fn parse_ack(
         ScheduledAcknowledgement::Indeterminate
     } else {
         ScheduledAcknowledgement::Accepted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wacore::proto_helpers::MessageBuilderExt;
+
+    #[test]
+    fn scheduling_rejects_history_payloads_under_text_and_wrappers() {
+        let mut message = wa::Message::text("cover");
+        message.message_history_bundle.get_or_insert_default();
+        assert!(matches!(
+            classify(&message),
+            Err(ScheduledError::UnsupportedMessage)
+        ));
+
+        let mut wrapper = wa::Message::text("cover");
+        wrapper.view_once_message.get_or_insert_default().message = Some(message).into();
+        assert!(matches!(
+            classify(&wrapper),
+            Err(ScheduledError::UnsupportedMessage)
+        ));
+    }
+
+    #[test]
+    fn scheduling_rejects_hosted_users() {
+        for jid in ["1000@hosted", "1000@hosted.lid"] {
+            assert!(matches!(
+                validate_chat(&jid.parse().unwrap()),
+                Err(ScheduledError::UnsupportedChat)
+            ));
+        }
     }
 }

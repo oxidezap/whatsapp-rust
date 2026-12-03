@@ -296,6 +296,7 @@ impl HistoryPayloadRegistry {
 }
 
 pub(crate) struct PreparedRetransmission {
+    pub(crate) scheduled: Option<crate::features::scheduled::ScheduledKind>,
     pub(crate) route: RetransmissionRoute,
     pub(crate) chat: Jid,
     pub(crate) wire_requester: Jid,
@@ -657,6 +658,7 @@ impl Client {
         self.add_recent_message(&chat, &message_id, &message, Some(Arc::clone(&pre_encoded)))
             .await;
         self.retransmit_message_prepared(PreparedRetransmission {
+            scheduled: None,
             route,
             wire_requester,
             encryption_jid,
@@ -855,13 +857,22 @@ impl Client {
         // retry (pure churn during retry storms). Fall back to the consuming take +
         // re-add only on an L1 miss (DB-only mode, or after eviction), where peek
         // can't serve it; that path still re-adds so other devices can retry.
-        let (original_msg, alt_chat) = match self.peek_recent_message(&info.chat, &message_id).await
-        {
+        let (record, alt_chat) = match self.peek_retry_record(&info.chat, &message_id).await {
             Some(result) => result,
-            None => match self.take_recent_message(&info.chat, &message_id).await {
+            None => match self.take_retry_record(&info.chat, &message_id).await {
                 Some(result) => {
-                    self.add_recent_message(&info.chat, &message_id, &result.0, None)
-                        .await;
+                    if let Some(retry) = result.0.scheduled {
+                        self.store_scheduled_retry(
+                            &info.chat,
+                            &message_id,
+                            &result.0.message,
+                            retry,
+                        )
+                        .await?;
+                    } else {
+                        self.add_recent_message(&info.chat, &message_id, &result.0.message, None)
+                            .await;
+                    }
                     result
                 }
                 None => {
@@ -910,6 +921,8 @@ impl Client {
                 .await?
         };
 
+        let scheduled = record.scheduled.map(|retry| retry.kind);
+        let original_msg = record.message;
         let is_history_bundle = !original_msg.message_history_bundle.is_unset();
         let repair = lookup.found(is_history_bundle);
         if repair.refresh_sender_key() {
@@ -1076,6 +1089,7 @@ impl Client {
             info.requester
         };
         self.retransmit_message_prepared(PreparedRetransmission {
+            scheduled,
             route,
             chat: info.chat,
             wire_requester,
@@ -1107,6 +1121,7 @@ impl Client {
         request: PreparedRetransmission,
     ) -> Result<(), SendError> {
         let PreparedRetransmission {
+            scheduled,
             route,
             chat,
             wire_requester,
@@ -1275,6 +1290,9 @@ impl Client {
         .await?;
         if let Some(phone) = peer_recipient_pn {
             node.attrs.insert("peer_recipient_pn", phone);
+        }
+        if let Some(kind) = scheduled {
+            kind.apply_retry(&mut node);
         }
         let stanza = wacore::session_engine::publication::PreparedSignal::new(node).begin_commit();
 

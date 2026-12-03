@@ -74,6 +74,59 @@ mod tests {
     use serde_json::json;
     use wacore_binary::JidExt;
 
+    #[tokio::test]
+    async fn dispatcher_delivers_scheduled_events_and_raw_twins() {
+        use crate::handlers::{notification::NotificationHandler, traits::StanzaHandler};
+        use crate::test_utils::{TestEventCollector, create_test_client, node_to_owned_ref};
+        use std::sync::Arc;
+        use wacore_binary::builder::NodeBuilder;
+
+        let client = create_test_client().await;
+        let collector = Arc::new(TestEventCollector::default());
+        client.subscribe_handler(collector.clone()).detach();
+        let key = [0xfb; 32];
+
+        for (op, payload) in [
+            (
+                "NotificationScheduledMessageReveal",
+                json!({"data": {"xwa2_notify_scheduled_message_reveal": {
+                    "chat_jid": "123456789012345@g.us", "rkid": "key-id", "st": 12345, "rk": URL_SAFE_NO_PAD.encode(key),
+                }}}),
+            ),
+            (
+                "NotificationScheduledMessagePost",
+                json!({"data": {"xwa2_notify_scheduled_message_post": {
+                    "rkid": "key-id", "status": "SUCCESS",
+                }}}),
+            ),
+        ] {
+            let node = NodeBuilder::new("notification")
+                .attr("type", "mex")
+                .attr("from", "s.whatsapp.net")
+                .attr("id", op)
+                .children([NodeBuilder::new("update")
+                    .attr("op_name", op)
+                    .bytes(payload.to_string().into_bytes())
+                    .build()])
+                .build();
+            let mut cancelled = false;
+            assert!(
+                NotificationHandler
+                    .handle(client.clone(), node_to_owned_ref(&node), &mut cancelled)
+                    .await
+            );
+            assert!(!cancelled);
+        }
+
+        let events = collector.events();
+        assert!(
+            matches!(&*events[0], Event::ScheduledMessageRevealed(e) if e.reveal_key.as_bytes() == &key)
+        );
+        assert!(matches!(&*events[1], Event::MexNotification(_)));
+        assert!(matches!(&*events[2], Event::ScheduledMessagePosted(e) if e.was_posted()));
+        assert!(matches!(&*events[3], Event::MexNotification(_)));
+    }
+
     #[test]
     fn parses_scheduled_reveal_and_post_payloads() {
         let key = [0xfb; 32];
