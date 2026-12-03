@@ -862,13 +862,20 @@ impl Client {
             None => match self.take_retry_record(&info.chat, &message_id).await {
                 Some(result) => {
                     if let Some(retry) = result.0.scheduled {
-                        self.store_scheduled_retry(
-                            &info.chat,
-                            &message_id,
-                            &result.0.message,
-                            retry,
-                        )
-                        .await?;
+                        if let Err(error) = self
+                            .store_scheduled_retry(
+                                &info.chat,
+                                &message_id,
+                                &result.0.message,
+                                retry,
+                            )
+                            .await
+                        {
+                            log::warn!(
+                                "Failed to restore scheduled retry record {}: {error}",
+                                ObservedId::new(&message_id)
+                            );
+                        }
                     } else {
                         self.add_recent_message(&info.chat, &message_id, &result.0.message, None)
                             .await;

@@ -443,6 +443,11 @@ impl Client {
         // L1 cache check (if capacity > 0)
         if has_l1_cache && let Some(bytes) = self.recent_messages.remove(key).await {
             if let Ok(msg) = RetryRecord::decode(bytes.as_slice()) {
+                // A schedule inserted between peek and take already has a durable
+                // copy. A detached delete can race the retry handler's re-store.
+                if msg.scheduled.is_some() {
+                    return Some(msg);
+                }
                 // Cache hit — consume the DB row in the background to avoid orphans.
                 let backend = self.persistence_manager.backend_lease();
                 let mid = key.id.clone();
