@@ -46,11 +46,11 @@ pub enum ScheduledError {
     AccountChanged,
     #[error("a scheduled send already holds this stanza ID")]
     AckAlreadyPending,
-    #[error(transparent)]
+    #[error("{0}")]
     Target(#[from] MessageRefError),
-    #[error(transparent)]
+    #[error("{0}")]
     Crypto(#[from] ScheduledCryptoError),
-    #[error(transparent)]
+    #[error("{0}")]
     Send(#[from] SendError),
 }
 
