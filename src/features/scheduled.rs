@@ -141,8 +141,9 @@ impl PreparedScheduledMessage<'_> {
         MessageRef::new(&self.to, self.message_id.clone(), None, true)
     }
 
-    /// Publish once. The reference, envelope and key remain available on this
-    /// value even if the caller drops the publication future.
+    /// Publish this schedule. A pre-write error or a rejected ACK leaves it
+    /// available to retry. The reference, envelope and key survive a dropped
+    /// publication future, so an uncertain attempt can still be reconciled.
     pub async fn publish(&mut self) -> Result<ScheduledSendResult, ScheduledError> {
         let kind = self
             .wire
@@ -151,7 +152,10 @@ impl PreparedScheduledMessage<'_> {
             .retry
             .kind;
         let props = self.client.ab_props().snapshot().await;
-        let owner = self.client.require_pn().map_err(SendError::from)?;
+        let owner = self
+            .client
+            .require_pn()
+            .map_err(|_| ScheduledError::AccountChanged)?;
         if !owner.is_same_user_as(&self.owner) {
             return Err(ScheduledError::AccountChanged);
         }
@@ -165,7 +169,6 @@ impl PreparedScheduledMessage<'_> {
         }
         let sent_at = SendInstant::from_runtime(&self.client.runtime);
         validate_time(sent_at.unix_secs_u64(), self.scheduled_at, &props)?;
-        let wire = self.wire.take().ok_or(ScheduledError::AlreadyAttempted)?;
         let key = &self.reveal_key;
         let node = scheduled::schedule_meta(self.scheduled_at, &self.reveal_key_id, key);
 
@@ -179,7 +182,10 @@ impl PreparedScheduledMessage<'_> {
                 PublishedSchedule {
                     sent_at,
                     node,
-                    action: ScheduleAction::Publish { wire, key },
+                    action: ScheduleAction::Publish {
+                        wire: &mut self.wire,
+                        key,
+                    },
                 },
             )
             .await?;
@@ -275,7 +281,12 @@ impl<'a> Scheduled<'a> {
         publication: PublishedSchedule<'_>,
     ) -> Result<(SendResult, ScheduledAcknowledgement, Option<Jid>), ScheduledError> {
         let client = self.client;
-        client.require_pn().map_err(SendError::from)?;
+        client
+            .require_pn()
+            .map_err(|error| match &publication.action {
+                ScheduleAction::Publish { .. } => ScheduledError::AccountChanged,
+                ScheduleAction::Cancel(_) => SendError::from(error).into(),
+            })?;
         let (ack, generation) = client
             .try_register_ack_waiter(message_id.as_str())
             .ok_or(ScheduledError::AckAlreadyPending)?;
@@ -285,18 +296,20 @@ impl<'a> Scheduled<'a> {
             generation,
         );
         let write_started = Arc::new(AtomicBool::new(false));
-        let (wire, key, stanza_type, edit, cancel) = match publication.action {
+        let (wire, restore, key, stanza_type, edit, cancel) = match publication.action {
             ScheduleAction::Publish { wire, key } => {
+                let content = wire.as_ref().ok_or(ScheduledError::AlreadyAttempted)?;
                 client
-                    .store_scheduled_retry(&to, message_id.as_str(), &message, wire.retry)
+                    .store_scheduled_retry(&to, message_id.as_str(), &message, content.retry)
                     .await
                     .map_err(|error| {
                         SendError::Store(wacore::error::BoxedErrorSource::new(error))
                     })?;
-                let stanza_type = wire.stanza_type();
-                (Some(wire), Some(key), stanza_type, None, None)
+                let stanza_type = content.stanza_type();
+                (wire.take(), Some(wire), Some(key), stanza_type, None, None)
             }
             ScheduleAction::Cancel(target) => (
+                None,
                 None,
                 None,
                 StanzaType::Text,
@@ -347,7 +360,12 @@ impl<'a> Scheduled<'a> {
                 log::debug!("Scheduled transport write failed after it began: {error}");
                 (None, ack.now_or_never().and_then(Result::ok))
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                if let Some(restore) = restore {
+                    *restore = ack_context.scheduled.take();
+                }
+                return Err(error.into());
+            }
         };
         let acknowledgement = ack.map_or(ScheduledAcknowledgement::Indeterminate, |ack| {
             let ack = ack.get();
@@ -382,6 +400,11 @@ impl<'a> Scheduled<'a> {
                 result
             }
         });
+        if matches!(acknowledgement, ScheduledAcknowledgement::Rejected { .. })
+            && let Some(restore) = restore
+        {
+            *restore = ack_context.scheduled.take();
+        }
         Ok((
             SendResult {
                 message_id,
@@ -430,7 +453,7 @@ impl wacore::socket::noise_socket::SendObserver for ScheduledWriteObserver {
 
 enum ScheduleAction<'a> {
     Publish {
-        wire: ScheduledWire,
+        wire: &'a mut Option<ScheduledWire>,
         key: &'a ScheduledRevealKey,
     },
     Cancel(&'a MessageId),

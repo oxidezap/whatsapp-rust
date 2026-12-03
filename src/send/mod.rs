@@ -5624,6 +5624,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepared_schedule_can_retry_after_a_prewrite_failure() {
+        use crate::ScheduledAcknowledgement;
+        use wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED;
+
+        let (client, _) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                peer,
+                wa::Message::text("retryable"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+
+        let socket = client.noise_socket.lock().unwrap().take();
+        assert!(prepared.publish().await.is_err());
+        *client.noise_socket.lock().unwrap() = socket;
+
+        let capture = client
+            .wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id.as_str()));
+        let (result, ()) = tokio::join!(prepared.publish(), async {
+            let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stanza.attrs().optional_string("id").as_deref(),
+                Some(id.as_str())
+            );
+            let ack = NodeBuilder::new("ack")
+                .attr("class", "message")
+                .attr("id", id.as_str())
+                .build();
+            assert!(client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack)));
+        });
+        assert_eq!(
+            result.unwrap().acknowledgement,
+            ScheduledAcknowledgement::Accepted
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_schedule_reports_account_changed_after_logout() {
+        let (client, _) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                peer,
+                wa::Message::text("prepared before logout"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(None))
+            .await;
+        assert!(matches!(
+            prepared.publish().await,
+            Err(crate::ScheduledError::AccountChanged)
+        ));
+    }
+
+    #[tokio::test]
     async fn prepared_schedule_retains_recovery_after_dropping_the_ack_wait() {
         use wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED;
 
