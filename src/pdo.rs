@@ -1279,7 +1279,9 @@ impl Client {
             }
         }
 
-        if let Some(recovery) = recovery {
+        if let Some(recovery) = recovery
+            && (has_snapshot_payload || consumes_empty_snapshot)
+        {
             self.handle_syncd_snapshot_recovery_response(recovery, request_id)
                 .await;
         } else if consumes_empty_snapshot {
@@ -2355,6 +2357,7 @@ mod tests {
     #[tokio::test]
     async fn full_history_sync_response_does_not_consume_a_snapshot_request() {
         use super::PdoType;
+        use wa::message::peer_data_operation_request_response_message::PeerDataOperationResult;
 
         let client = setup_reconstruct_client().await;
         let (mut response, info) = full_history_sync_response("12025550123@s.whatsapp.net");
@@ -2368,6 +2371,17 @@ mod tests {
         assert!(proc.has_recovery_request("regular_low").await);
 
         response.peer_data_operation_request_type = None;
+        client.handle_pdo_response(&response, &info).await;
+        assert!(proc.has_recovery_request("regular_low").await);
+
+        let mut empty_snapshot = PeerDataOperationResult::default();
+        empty_snapshot.syncd_snapshot_fatal_recovery_response =
+            waproto::protobuf::MessageField::some(Default::default());
+        response.peer_data_operation_result.push(empty_snapshot);
+        client.handle_pdo_response(&response, &info).await;
+        assert!(proc.has_recovery_request("regular_low").await);
+
+        response.peer_data_operation_result.swap(0, 1);
         client.handle_pdo_response(&response, &info).await;
         assert!(proc.has_recovery_request("regular_low").await);
 
@@ -3692,7 +3706,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn snapshot_response_applies_the_first_populated_result() {
+        async fn mixed_pdo_response_applies_the_first_populated_snapshot() {
             use wa::message::peer_data_operation_request_response_message::PeerDataOperationResult;
 
             let (client, _, _) = manual_retry_client().await;
@@ -3700,8 +3714,6 @@ mod tests {
             let request_id = "snapshot-request";
             let mut response = wa::message::PeerDataOperationRequestResponseMessage::default();
             response.stanza_id = Some(request_id.into());
-            response.peer_data_operation_request_type =
-                Some(super::super::PdoType::COMPANION_SYNCD_SNAPSHOT_FATAL_RECOVERY);
             response.peer_data_operation_result = [
                 RecoveryResponse::default(),
                 regular_low_reply(8, "12025550124@s.whatsapp.net", 0x5A),
@@ -3715,6 +3727,10 @@ mod tests {
                 result
             })
             .collect();
+            let mut full_history = PeerDataOperationResult::default();
+            full_history.full_history_sync_on_demand_request_response =
+                waproto::protobuf::MessageField::some(Default::default());
+            response.peer_data_operation_result.insert(2, full_history);
             let proc = client.get_app_state_processor();
             let generation = client
                 .connection_generation
