@@ -292,13 +292,13 @@ impl Scheduled<'_> {
                 {
                     let scheduled = if !to.is_group() {
                         ack_context.scheduled.take().zip(key).map(|(wire, key)| {
-                            Box::new(crate::send::ScheduledDmRepair {
+                            crate::send::ScheduledDmRepair {
                                 generation: repair.generation,
                                 identity: repair.identity,
                                 message: Arc::clone(&message),
                                 wire,
                                 key: key.clone(),
-                            })
+                            }
                         })
                     } else {
                         None

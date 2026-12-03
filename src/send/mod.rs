@@ -1157,10 +1157,6 @@ pub(crate) struct DmDeltaResend<'a> {
     pub(crate) addressed: std::sync::Arc<wacore::send::ResolvedDmDevices>,
     /// The subset of `addressed` that produced no `<enc>`, so holds no copy.
     pub(crate) unreached: Vec<Jid>,
-    pub(crate) scheduled: Option<(
-        Box<ScheduledDmRepair>,
-        std::sync::Arc<futures::future::AbortHandle>,
-    )>,
 }
 
 /// Result of a successfully sent message.
@@ -2661,67 +2657,24 @@ impl Client {
             message_id,
             addressed,
             unreached,
-            scheduled,
         } = resend;
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let Some(own_jid) = device_snapshot.pn.as_ref() else {
             return;
         };
-        let recipient_bare = self.resolve_dm_wire_jid(chat).await;
-        let fresh = match self
-            .resolve_dm_devices_memoized(
+        let Some((_, uncovered)) = self
+            .resolve_missing_dm_devices(
                 chat,
-                &recipient_bare,
                 own_jid,
                 device_snapshot.lid.as_ref(),
-                crate::cache::Freshness::Refresh,
+                message_id,
+                &addressed,
+                &unreached,
             )
             .await
-        {
-            Ok(fresh) => fresh,
-            Err(e) => {
-                log::warn!(
-                    "phash mismatch for {}: could not re-resolve devices: {e:?}",
-                    chat.observe()
-                );
-                return;
-            }
+        else {
+            return;
         };
-
-        let uncovered = devices_missed_by_send(addressed.devices(), &unreached, fresh.devices());
-        if uncovered.is_empty() {
-            // The set disagreed with the server's without gaining a device:
-            // the divergence was a device we sent to and the server no longer
-            // counts, which the refresh above has already fixed.
-            log::debug!(
-                "phash mismatch for {}: refreshed list holds no device the send missed",
-                chat.observe()
-            );
-            return;
-        }
-
-        log::info!(
-            "phash mismatch for {}: resending {message_id} to {} device(s) the send missed",
-            chat.observe(),
-            uncovered.len(),
-            message_id = ObservedId::new(message_id)
-        );
-        if let Some((scheduled, reservation)) = scheduled {
-            if let Err(error) = self
-                .resend_scheduled_dm(
-                    chat,
-                    &recipient_bare,
-                    message_id,
-                    uncovered,
-                    *scheduled,
-                    reservation,
-                )
-                .await
-            {
-                log::warn!("Scheduled DM phash repair failed: {error}");
-            }
-            return;
-        }
         // Read once, after the refresh: repairing the device list is worth
         // doing even when the plaintext has aged out of the retry cache.
         let Some(bytes) = self.recent_message_bytes(chat, message_id).await else {
@@ -2790,6 +2743,133 @@ impl Client {
                 );
             }
         }
+    }
+
+    async fn resolve_missing_dm_devices(
+        &self,
+        chat: &Jid,
+        own_jid: &Jid,
+        own_lid: Option<&Jid>,
+        message_id: &str,
+        addressed: &wacore::send::ResolvedDmDevices,
+        unreached: &[Jid],
+    ) -> Option<(Jid, Vec<Jid>)> {
+        let recipient_bare = self.resolve_dm_wire_jid(chat).await;
+        let fresh = match self
+            .resolve_dm_devices_memoized(
+                chat,
+                &recipient_bare,
+                own_jid,
+                own_lid,
+                crate::cache::Freshness::Refresh,
+            )
+            .await
+        {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                log::warn!(
+                    "phash mismatch for {}: could not re-resolve devices: {e:?}",
+                    chat.observe()
+                );
+                return None;
+            }
+        };
+
+        let uncovered = devices_missed_by_send(addressed.devices(), unreached, fresh.devices());
+        if uncovered.is_empty() {
+            // The set disagreed with the server's without gaining a device:
+            // the divergence was a device we sent to and the server no longer
+            // counts, which the refresh above has already fixed.
+            log::debug!(
+                "phash mismatch for {}: refreshed list holds no device the send missed",
+                chat.observe()
+            );
+            return None;
+        }
+
+        log::info!(
+            "phash mismatch for {}: resending {message_id} to {} device(s) the send missed",
+            chat.observe(),
+            uncovered.len(),
+            message_id = ObservedId::new(message_id)
+        );
+        Some((recipient_bare, uncovered))
+    }
+
+    pub(crate) fn spawn_scheduled_dm_repair(
+        self: &std::sync::Arc<Self>,
+        waiter: crate::client::PhashWaiter,
+        message_id: String,
+        phash: String,
+        scheduled: ScheduledDmRepair,
+    ) {
+        let Some(addressed) = waiter.dm_devices else {
+            return;
+        };
+        let generation = scheduled.generation;
+        let (abort, reservation) =
+            self.pending_group_device_resync
+                .start_message(generation, &waiter.jid, &message_id);
+        let client = std::sync::Arc::clone(self);
+        let shutdown = self.connection_shutdown_signal();
+
+        self.runtime.spawn_detached(Box::pin(async move {
+            let _release = scopeguard::guard((), |()| {
+                client.pending_group_device_resync.finish_message(
+                    generation,
+                    &waiter.jid,
+                    &message_id,
+                    &reservation,
+                );
+            });
+            let work = async {
+                if client
+                    .connection_generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != generation
+                {
+                    return;
+                }
+                client
+                    .handle_phash_mismatch(&waiter.jid, &waiter.expected, &phash, false, None)
+                    .await;
+                let device = client.persistence_manager.get_device_snapshot();
+                let Some(own) = device.pn.as_ref() else {
+                    return;
+                };
+                let Some((recipient_bare, uncovered)) = client
+                    .resolve_missing_dm_devices(
+                        &waiter.jid,
+                        own,
+                        device.lid.as_ref(),
+                        &message_id,
+                        &addressed,
+                        &waiter.dm_unreached,
+                    )
+                    .await
+                else {
+                    return;
+                };
+                if let Err(error) = client
+                    .resend_scheduled_dm(
+                        &waiter.jid,
+                        &recipient_bare,
+                        &message_id,
+                        uncovered,
+                        scheduled,
+                        reservation.clone(),
+                    )
+                    .await
+                {
+                    log::warn!("Scheduled DM phash repair failed: {error}");
+                }
+            };
+            let cancelled = wacore::runtime::wait_for_shutdown(&shutdown);
+            futures::pin_mut!(work, cancelled);
+            let _ =
+                futures::future::Abortable::new(futures::future::select(cancelled, work), abort)
+                    .await;
+        }));
     }
 
     /// Ensure the status stanza has a <participants> node listing all recipient
