@@ -1,7 +1,8 @@
 //! Receive queue budgets cover queued and in-flight backing bytes, including
 //! escaped zero-copy slices. Chat payload storage is compacted on admission.
-//! Charges are max(1024, encoded node length): 32 MiB across chats, 16 MiB per
-//! chat, and 256 KiB separately for encoded ACKs. Channels also bound item count.
+//! Chat charges are max(1024, encoded node length): 32 MiB across chats and
+//! 16 MiB per chat. ACKs have a separate 256 KiB budget for encoded buffers and
+//! their queue records. Channels also bound item count.
 //! These are payload budgets, not bounds on total RSS: decoded tree containers,
 //! transient frame/decompression buffers, processing outputs, observers and host
 //! storage have separate lifetimes. The per-chat byte limit accommodates the
@@ -253,7 +254,7 @@ impl Drop for ChatQueueReceiver {
 pub(crate) const CHAT_QUEUE_ITEMS: usize = 512;
 pub(crate) const CHAT_BYTES: usize = 16 * 1024 * 1024;
 const GLOBAL_CHAT_BYTES: usize = 32 * 1024 * 1024;
-pub(crate) const ACK_QUEUE_ITEMS: usize = 256;
+pub(crate) const ACK_QUEUE_ITEMS: usize = crate::client::offline_resume::MAX_PULL_WINDOW;
 const ACK_BYTES: usize = 256 * 1024;
 // Allow the worker, socket sender and completion wakeups to run. This is a
 // fixed scheduling allowance, never a wait for capacity or a processing result.
@@ -404,7 +405,14 @@ impl QueueBudgets {
 
 pub(crate) fn reserve(budget: &Arc<ByteBudget>, bytes: usize) -> Option<ByteLease> {
     // A minimum charge also bounds the number of tiny queued or in-flight nodes.
-    let charge = bytes.max(1024);
+    reserve_bytes(budget, bytes.max(1024))
+}
+
+pub(crate) fn reserve_ack(budget: &Arc<ByteBudget>, capacity: usize) -> Option<ByteLease> {
+    reserve_bytes(budget, capacity.saturating_add(size_of::<QueuedAck>()))
+}
+
+fn reserve_bytes(budget: &Arc<ByteBudget>, charge: usize) -> Option<ByteLease> {
     budget
         .available
         .try_update(Ordering::Relaxed, Ordering::Relaxed, |available| {
@@ -453,15 +461,17 @@ pub(crate) fn retain_node(
 }
 
 pub(crate) struct QueuedAck {
-    pub bytes: bytes::Bytes,
+    pub bytes: Vec<u8>,
+    pub lease: ByteLease,
     pub flush: crate::flush_scope::FlushGuard,
     pub shutdown: wacore::runtime::ShutdownSignal,
+    pub offline: Option<crate::client::offline_resume::OfflinePendingGuard>,
 }
 
 /// Owns an encoded ACK and its budget lease. Keeping the `Vec` itself (rather
 /// than converting it to `Bytes` first) avoids the `Bytes` shared-header
 /// allocation for a `Vec` whose length differs from its capacity, and keeps
-/// the `from_owner` allocation small. This offsets the boxed queue entry.
+/// the `from_owner` allocation small. Create the shared owner only for sending.
 struct RetainedAck {
     bytes: Vec<u8>,
     _lease: ByteLease,
@@ -1086,13 +1096,14 @@ mod overload_tests {
         drop(rx);
         client.notify_connection_shutdown();
         client.chat_lanes.clear().await; // the exact cleanup operation bypassing evict_guard
-        let ack_lease = reserve(&client.inbound_queues().ack, 4).unwrap();
+        let ack_lease = reserve_ack(&client.inbound_queues().ack, 4).unwrap();
+        let ack_charge = (4 + size_of::<QueuedAck>()) as u64;
         let report = client.memory_report().await;
         assert_eq!(report.chat_lane_backlog, 0);
         assert_eq!(report.inbound_chat_budgets.entries, 1);
         assert!(report.inbound_chat_budgets.bytes > 0);
         assert_eq!(report.inbound_chat_charged_bytes, 1024);
-        assert_eq!(report.inbound_ack_charged_bytes, 1024);
+        assert_eq!(report.inbound_ack_charged_bytes, ack_charge);
         let registry_line = report
             .to_string()
             .lines()
@@ -1106,7 +1117,7 @@ mod overload_tests {
         without_queues.inbound_chat_budgets.bytes = 0;
         without_queues.inbound_chat_charged_bytes = 0;
         without_queues.inbound_ack_charged_bytes = 0;
-        assert!(total >= without_queues.total_estimated_bytes() + 2048);
+        assert!(total >= without_queues.total_estimated_bytes() + 1024 + ack_charge);
         drop(ack_lease);
         client.advance_generation_for_test(1, Ordering::AcqRel);
         client.reset_connection_shutdown();

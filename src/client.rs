@@ -825,7 +825,7 @@ pub struct MemoryReport {
     /// Charged backing storage, including in-flight nodes and escaped slices.
     /// Conservatively charges at least 1 KiB per owner; excludes decoded trees.
     pub inbound_chat_charged_bytes: u64,
-    /// Charged compact ACK storage, including in-flight transport ownership.
+    /// Charged encoded ACK buffer capacity and queue records, including in-flight storage.
     pub inbound_ack_charged_bytes: u64,
     /// Incoming offers still inside the handler, awaiting signaling or identity work.
     pub pending_call_offers: u64,

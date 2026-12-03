@@ -834,7 +834,7 @@ async fn retired_queued_notification_keeps_enqueue_time_shutdown_after_reset() {
         generation
     );
     client
-        .process_queued_group_notification(multi_action_node(), generation, shutdown)
+        .process_queued_group_notification(multi_action_node(), generation, shutdown, None)
         .await;
     assert!(hook.nodes.lock().unwrap().is_empty());
     assert!(transport.sent().is_empty());

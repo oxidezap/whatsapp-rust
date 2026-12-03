@@ -286,7 +286,7 @@ async fn process_queued(
         node: msg_node,
         lane_liveness, // Prevents capacity eviction until processing finishes.
         work,
-        offline,
+        mut offline,
     }: QueuedChatMessage,
     spawn_generation: u64,
 ) -> bool {
@@ -308,7 +308,7 @@ async fn process_queued(
     let _backing = msg_node.backing_bytes();
     if msg_node.tag() == StanzaTag::Notification.as_str() {
         client
-            .process_queued_group_notification(msg_node, spawn_generation, shutdown)
+            .process_queued_group_notification(msg_node, spawn_generation, shutdown, offline.take())
             .await;
     } else {
         // Awaited inline (not boxed): the future lives in this
