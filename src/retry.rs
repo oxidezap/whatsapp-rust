@@ -581,6 +581,8 @@ impl Client {
     /// The client derives the stanza from native protocol data and retains
     /// ownership of routing, encryption, sender-key tracking, persistence, and
     /// transport. The original message ID and retry count are preserved.
+    /// A scheduled retransmission uses the cached classification and requires
+    /// the original sealed envelope under the same chat and message ID.
     pub async fn retransmit_message(
         &self,
         request: MessageRetransmission,
@@ -625,6 +627,29 @@ impl Client {
             }
         }
 
+        let encoded = waproto::codec::message_to_vec(&request.message);
+        let scheduled = {
+            let cached = self
+                .recent_message_bytes(&request.chat, request.message_id.as_str())
+                .await;
+            let stored = cached
+                .as_deref()
+                .map(|bytes| crate::features::scheduled::ScheduledRetry::split(bytes));
+            match stored {
+                Some((Some(retry), payload)) if payload == encoded.as_slice() => Some(retry.kind),
+                Some((Some(_), _)) => {
+                    return Err(SendError::InvalidRequest(
+                        "scheduled retransmission must use the original sealed envelope".into(),
+                    ));
+                }
+                _ if crate::ScheduledMessage::from_message(&request.message).is_some() => {
+                    return Err(SendError::InvalidRequest(
+                        "scheduled retransmission requires the original retry record".into(),
+                    ));
+                }
+                _ => None,
+            }
+        };
         let group_info = if matches!(route, RetransmissionRoute::Group) {
             Some(
                 self.groups()
@@ -654,11 +679,13 @@ impl Client {
             group_metadata_freshness: _,
         } = request;
         let message_id = message_id.into_string();
-        let pre_encoded = Arc::new(waproto::codec::message_to_vec(&message));
-        self.add_recent_message(&chat, &message_id, &message, Some(Arc::clone(&pre_encoded)))
-            .await;
+        let pre_encoded = Arc::new(encoded);
+        if scheduled.is_none() {
+            self.add_recent_message(&chat, &message_id, &message, Some(Arc::clone(&pre_encoded)))
+                .await;
+        }
         self.retransmit_message_prepared(PreparedRetransmission {
-            scheduled: None,
+            scheduled,
             route,
             wire_requester,
             encryption_jid,

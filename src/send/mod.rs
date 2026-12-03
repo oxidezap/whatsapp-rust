@@ -5637,17 +5637,46 @@ mod tests {
         });
         let result = result.unwrap();
         assert_eq!(result.acknowledgement, ScheduledAcknowledgement::Accepted);
-        let resend =
-            capture_message_retry(&client, &peer, &peer, result.send.message_id.as_str()).await;
+        let id = &result.send.message_id;
+        let cached = client
+            .recent_message_bytes(&peer, id.as_str())
+            .await
+            .unwrap();
+        let capture = client
+            .wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id.as_str()));
+        client
+            .retransmit_message(crate::MessageRetransmission::new(
+                peer.clone(),
+                peer.clone(),
+                (*result.send.message).clone(),
+                id.clone(),
+                1,
+            ))
+            .await
+            .unwrap();
+        let public_resend = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            resend.attrs().optional_string("type").as_deref(),
-            Some("media")
+            client
+                .recent_message_bytes(&peer, id.as_str())
+                .await
+                .unwrap(),
+            cached
         );
-        let enc = resend.get_optional_child("enc").unwrap();
-        assert_eq!(
-            enc.attrs().optional_string("mediatype").as_deref(),
-            Some("image")
-        );
+        let receipt_resend = capture_message_retry(&client, &peer, &peer, id.as_str()).await;
+        for resend in [public_resend, receipt_resend] {
+            assert_eq!(
+                resend.attrs().optional_string("type").as_deref(),
+                Some("media")
+            );
+            let enc = resend.get_optional_child("enc").unwrap();
+            assert_eq!(
+                enc.attrs().optional_string("mediatype").as_deref(),
+                Some("image")
+            );
+        }
 
         transport.fail_next_sends(1);
         let result = scheduled
