@@ -11581,6 +11581,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scheduled_group_phash_repair_keeps_the_reveal_key_off_the_repair_stanza() {
+        use crate::client::NodeFilter;
+        use wacore::iq::abprops::web;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let fixture = GroupSendFixture::new().await;
+        let client = &fixture.client;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let initial = client.wait_for_sent_node(
+            NodeFilter::tag("message")
+                .attr("id", id.as_str())
+                .with_child("meta"),
+        );
+        let repair = client.wait_for_sent_node(
+            NodeFilter::tag("message")
+                .attr("id", id.as_str())
+                .attr("device_fanout", "false"),
+        );
+        let missed = fixture.member.with_device(2);
+        crate::test_utils::seed_peer_session(client, &missed).await;
+
+        let timeout = std::time::Duration::from_secs(3);
+        let (result, ()) = tokio::join!(prepared.publish(), async {
+            tokio::time::timeout(timeout, initial)
+                .await
+                .unwrap()
+                .unwrap();
+            let user: Arc<str> = fixture.member.user.as_str().into();
+            client
+                .device_registry_cache
+                .raw_insert_for_tests(
+                    user.clone(),
+                    Arc::new(DeviceListRecord {
+                        user,
+                        devices: [DeviceInfo::new(0, None), DeviceInfo::new(2, None)].into(),
+                        timestamp: wacore::time::now_secs(),
+                        phash: None,
+                        raw_id: None,
+                    }),
+                )
+                .await;
+            let generation = client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+            *client
+                .pending_group_device_resync
+                .refresh(generation, &fixture.group)
+                .lock()
+                .await = Some(true);
+            assert!(fixture.deliver_ack(id.as_str(), Some("2:delta")).await);
+        });
+        assert_eq!(
+            result.unwrap().acknowledgement,
+            crate::ScheduledAcknowledgement::Indeterminate
+        );
+
+        let stanza = tokio::time::timeout(timeout, repair)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stanza.get_optional_child("meta").is_none());
+        let participants = stanza.get_optional_child("participants").unwrap();
+        let Some(NodeContent::Nodes(targets)) = participants.content.as_ref() else {
+            panic!("repair participants must contain the missed device");
+        };
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].attrs().optional_jid("jid"), Some(missed));
+    }
+
+    #[tokio::test]
     async fn scheduled_unschedule_preserves_repairs_until_it_can_reach_the_wire() {
         use crate::{MessageId, MessageRef, ScheduledAcknowledgement};
 

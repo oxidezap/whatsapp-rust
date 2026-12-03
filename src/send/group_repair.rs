@@ -406,6 +406,8 @@ impl Client {
         let Some(bytes) = self.recent_message_bytes(group, message_id).await else {
             return Ok(());
         };
+        // WA Web leaves schedule metadata off group phash repairs. The
+        // recipient keeps the sealed envelope pending for the MEX reveal.
         let (scheduled, payload) = crate::features::scheduled::ScheduledRetry::split(&bytes);
         let message = waproto::codec::message_decode(payload)?;
         let media = scheduled.map_or_else(
