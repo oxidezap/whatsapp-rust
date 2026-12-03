@@ -9719,6 +9719,73 @@ fn offline_message(chat: &Jid, id: usize) -> Arc<OwnedNodeRef> {
     )
 }
 
+#[tokio::test(start_paused = true)]
+async fn offline_receipts_wait_for_ack_capacity_before_pulling_a_third_batch() {
+    let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+    let (tx, rx) = async_channel::bounded(crate::inbound_queue::ACK_QUEUE_ITEMS);
+    assert!(client.inbound_queues().ack_queue().set(tx).is_ok());
+    let receipt = |id: usize| {
+        const GROUPS: usize = 50;
+        node_to_owned_ref(
+            NodeBuilder::new("receipt")
+                .attr("from", format!("1203630000000{:02}@g.us", id % GROUPS))
+                .attr(
+                    "participant",
+                    format!("1555000{:04}@s.whatsapp.net", id / GROUPS),
+                )
+                .attr("id", format!("OFFLINE-RECEIPT-{id}"))
+                .attr("offline", "1")
+                .build(),
+        )
+    };
+
+    const BATCH: usize = offline_resume::BATCH_SIZE as usize;
+    client
+        .process_node(node_to_owned_ref(offline_preview(3 * BATCH)))
+        .await;
+    crate::test_utils::poll_until("the first offline batch request", || {
+        offline_batch_requests(&recorder).len() == 1
+    })
+    .await;
+    for id in 0..BATCH {
+        client.process_node(receipt(id)).await;
+    }
+    crate::test_utils::poll_until("the second offline batch request", || {
+        offline_batch_requests(&recorder).len() == 2
+    })
+    .await;
+    for id in BATCH..2 * BATCH {
+        client.process_node(receipt(id)).await;
+    }
+    assert_eq!(rx.len(), 2 * BATCH);
+    assert!(!client.inbound_queues().draining.load(Ordering::Acquire));
+    crate::test_utils::poll_until("the third request to park behind ACK work", || {
+        client.offline_batch.deferred()
+    })
+    .await;
+    assert_eq!(offline_batch_requests(&recorder), vec![BATCH as u32; 2]);
+
+    let in_flight = rx.try_recv().unwrap();
+    for _ in 1..BATCH {
+        drop(rx.try_recv().unwrap());
+    }
+    assert!(client.offline_batch.deferred());
+    drop(in_flight);
+    crate::test_utils::poll_until("ACK completion to release the third request", || {
+        offline_batch_requests(&recorder).len() == 3
+    })
+    .await;
+    for id in 2 * BATCH..3 * BATCH {
+        client.process_node(receipt(id)).await;
+    }
+    assert_eq!(rx.len(), 2 * BATCH);
+    assert!(!client.inbound_queues().draining.load(Ordering::Acquire));
+}
+
 /// The review case of whatsapp-rust#1814: a 1,000-item backlog pulled in
 /// batches of 200 towards one chat whose worker never runs.
 ///

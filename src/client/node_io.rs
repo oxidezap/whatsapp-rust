@@ -123,7 +123,7 @@ fn is_non_newsletter_status_stanza(node: &wacore_binary::NodeRef<'_>) -> bool {
 
 /// Whether dispatch hands this stanza to the message handler, which queues it
 /// in a chat lane. The same split `dispatch_node_scoped` makes; the offline
-/// resume relies on it to know which stanzas finish on arrival and which finish
+/// resume relies on it to know which stanzas finish in dispatch and which finish
 /// when their lane lets go of them.
 fn reaches_message_handler(tag: Option<StanzaTag>, node: &wacore_binary::NodeRef<'_>) -> bool {
     tag == Some(StanzaTag::Message)
@@ -632,6 +632,7 @@ impl Client {
         node: Arc<wacore_binary::OwnedNodeRef>,
         generation: u64,
         shutdown: wacore::runtime::ShutdownSignal,
+        mut offline: Option<offline_resume::OfflinePendingGuard>,
     ) -> wacore::runtime::BoxFuture<'_, ()> {
         Box::pin(async move {
             if NotificationScope::new(generation, &shutdown).is_current(self) {
@@ -640,6 +641,7 @@ impl Client {
                     &shutdown,
                     Some(StanzaTag::Notification),
                     generation,
+                    &mut offline,
                 )
                 .await;
             }
@@ -732,6 +734,7 @@ impl Client {
         }
 
         // Track progress if active
+        let mut offline = None;
         if self.offline_sync_metrics.active.load(Ordering::Acquire) {
             // Check for 'offline' attribute on relevant stanzas
             if nr.get_attr("offline").is_some() {
@@ -749,17 +752,11 @@ impl Client {
                     trace!(target: "Client/OfflineSync", "Sync Progress: {}/{}", processed, total);
                 }
 
-                // Drive WA Web pull-batch loop (non-adaptive `$13`): when
-                // remaining drops to <=C and no batch request is in flight,
-                // schedule the next one.
                 let pending = total.saturating_sub(processed);
-                // A stanza reaching a lane settles when the guard on its queue
-                // entry drops, not here, so its arrival cannot be counted twice
-                // or lost between the two. Durable group notifications share
-                // the chat lane with messages, so they count against the same
-                // bound.
                 let lane_bound = group_scope.is_some() || reaches_message_handler(tag, nr);
-                offline_resume::on_offline_stanza_arrived(self, pending, lane_bound);
+                offline = offline_resume::on_offline_stanza_arrived(
+                    self, generation, pending, lane_bound,
+                );
 
                 if processed >= total {
                     let elapsed = match self.offline_sync_metrics.start_time.lock() {
@@ -867,7 +864,7 @@ impl Client {
                 .await;
             return;
         }
-        self.dispatch_node_scoped(node, shutdown, tag, generation)
+        self.dispatch_node_scoped(node, shutdown, tag, generation, &mut offline)
             .await;
     }
 
@@ -877,6 +874,7 @@ impl Client {
         shutdown: &wacore::runtime::ShutdownSignal,
         tag: Option<StanzaTag>,
         generation: u64,
+        offline: &mut Option<offline_resume::OfflinePendingGuard>,
     ) {
         use crate::logging::StanzaSummary;
         let nr = node.get();
@@ -935,19 +933,18 @@ impl Client {
                     && nr.get_attr("from").is_some())
                 .then(|| Arc::clone(&node))
             });
+            // A claimed message never reaches the lane that would settle it.
+            if reaches_message_handler(tag, nr) {
+                *offline = self.offline_batch.admit(generation, &node);
+            }
             if !shutdown.is_fired()
                 && let Some(node) = ack
                 && group_capture_generation.is_none_or(|generation| {
                     self.connection_generation.load(Ordering::Acquire) == generation
                 })
             {
-                self.maybe_deferred_ack(node, shutdown).await;
-            }
-            // Its arrival was left for a lane guard that will never exist:
-            // whoever claimed it has finished with it as far as the resume's
-            // pacing is concerned.
-            if nr.get_attr("offline").is_some() && reaches_message_handler(tag, nr) {
-                offline_resume::finish_unqueued(self, generation);
+                self.maybe_deferred_ack(node, shutdown, offline.take())
+                    .await;
             }
             return;
         }
@@ -984,6 +981,9 @@ impl Client {
                 // raw status stanzas. An enqueue ACK could precede cold props,
                 // decryption or a pending durable commit.
                 cancelled |= from_jid_matches(node.get(), |jid| jid.is_status_broadcast());
+                if should_ack && !cancelled {
+                    *offline = self.offline_batch.track_extra_ack(generation, nr);
+                }
                 crate::handlers::message::MessageHandler::handle_inline_scoped(
                     self.clone(),
                     node,
@@ -1036,7 +1036,8 @@ impl Client {
             })
             && let Some(node) = deferred_ack_node
         {
-            self.maybe_deferred_ack(node, shutdown).await;
+            self.maybe_deferred_ack(node, shutdown, offline.take())
+                .await;
         }
     }
 
@@ -1155,6 +1156,7 @@ impl Client {
         self: &Arc<Self>,
         node: Arc<wacore_binary::OwnedNodeRef>,
         shutdown: &wacore::runtime::ShutdownSignal,
+        offline: Option<offline_resume::OfflinePendingGuard>,
     ) {
         if shutdown.is_fired() || self.outbound_teardown_in_progress() {
             return;
@@ -1181,11 +1183,11 @@ impl Client {
             }
         };
         drop(node);
-        let tx = self
-            .inbound_queues()
+        let queues = self.inbound_queues();
+        let tx = queues
             .ack_queue()
             .get_or_init(|| self.start_transport_ack_worker());
-        let mut lease = crate::inbound_queue::reserve(&self.inbound_queues().ack, bytes.capacity());
+        let mut lease = crate::inbound_queue::reserve_ack(&queues.ack, bytes.capacity());
         for _ in 0..crate::inbound_queue::SATURATION_RETRY_TURNS {
             if lease.is_some() && !tx.is_full() {
                 break;
@@ -1197,7 +1199,7 @@ impl Client {
             if shutdown.is_fired() || self.outbound_teardown_in_progress() {
                 return;
             }
-            lease = crate::inbound_queue::reserve(&self.inbound_queues().ack, bytes.capacity());
+            lease = crate::inbound_queue::reserve_ack(&queues.ack, bytes.capacity());
         }
         if shutdown.is_fired() || self.outbound_teardown_in_progress() {
             return;
@@ -1207,16 +1209,17 @@ impl Client {
             self.drain_overloaded_inbound(shutdown);
             return;
         };
-        if tx
-            .try_send(Box::new(crate::inbound_queue::QueuedAck {
-                bytes: crate::inbound_queue::retain_ack(bytes, lease),
-                flush: guard,
-                shutdown: shutdown.clone(),
-            }))
-            .is_err()
-        {
+        if let Err(rejected) = tx.try_send(Box::new(crate::inbound_queue::QueuedAck {
+            bytes,
+            lease,
+            flush: guard,
+            shutdown: shutdown.clone(),
+            offline,
+        })) {
             warn!("Transport ACK queue exhausted; recycling connection");
             self.drain_overloaded_inbound(shutdown);
+            // A rejected ACK can release a parked pull when its guard drops.
+            drop(rejected);
         }
     }
 
@@ -1291,10 +1294,10 @@ impl Client {
                     if ack.shutdown.is_fired() {
                         continue;
                     }
-                    frames.push(ack.bytes);
-                    // A frame moved into the send queue still owns its budget
-                    // until the send result completes, including cancellation.
-                    guards.push(ack.flush);
+                    frames.push(crate::inbound_queue::retain_ack(ack.bytes, ack.lease));
+                    // Pacing follows the write result. The sender can release
+                    // the plaintext owner during encryption before the write.
+                    guards.push((ack.offline, ack.flush));
                 }
                 if frames.is_empty() {
                     continue;
@@ -2976,7 +2979,13 @@ mod tests {
         );
         println!(
             "dispatch_node_scoped: {} bytes",
-            size_of_val(&client.dispatch_node_scoped(node, &shutdown, Some(StanzaTag::Iq), 0))
+            size_of_val(&client.dispatch_node_scoped(
+                node,
+                &shutdown,
+                Some(StanzaTag::Iq),
+                0,
+                &mut None
+            ))
         );
         let reader_client = client.clone();
         let reader = async move {
@@ -3515,10 +3524,10 @@ mod tests {
             )
         };
         let shutdown = client.connection_shutdown_signal();
-        client.maybe_deferred_ack(receipt(), &shutdown).await;
+        client.maybe_deferred_ack(receipt(), &shutdown, None).await;
         let node = receipt();
         let weak = Arc::downgrade(&node);
-        let mut retry = Box::pin(client.maybe_deferred_ack(node, &shutdown));
+        let mut retry = Box::pin(client.maybe_deferred_ack(node, &shutdown, None));
         assert!(futures::poll!(&mut retry).is_pending());
         assert!(
             weak.upgrade().is_none(),
@@ -3555,7 +3564,7 @@ mod tests {
                     .attr("id", id.to_string())
                     .build(),
             );
-            client.maybe_deferred_ack(receipt, &shutdown).await;
+            client.maybe_deferred_ack(receipt, &shutdown, None).await;
             assert!(
                 !client.inbound_queues().draining.load(Ordering::Acquire),
                 "healthy burst overloaded at {id}"
@@ -3604,7 +3613,7 @@ mod tests {
                 .attr("id", "old-ack")
                 .build(),
         );
-        client.maybe_deferred_ack(receipt, &old).await;
+        client.maybe_deferred_ack(receipt, &old, None).await;
         assert!(rx.is_empty());
         assert!(!client.inbound_queues().draining.load(Ordering::Acquire));
         assert!(client.outbound_flush.try_track().is_some());
@@ -3616,7 +3625,7 @@ mod tests {
         let client = crate::test_utils::create_test_client().await;
         let largest = crate::test_alloc::min_max_block(usize::MAX, || {
             let tx = client.start_transport_ack_worker();
-            assert_eq!(tx.capacity(), Some(256));
+            assert_eq!(tx.capacity(), Some(offline_resume::MAX_PULL_WINDOW));
             tx.close();
         });
         // Inline ACK slots reserve 14 KiB on a 64-bit host even when empty.
@@ -3665,7 +3674,7 @@ mod tests {
         let node = receipt();
         let weak = Arc::downgrade(&node);
         client
-            .maybe_deferred_ack(node, &client.connection_shutdown_signal())
+            .maybe_deferred_ack(node, &client.connection_shutdown_signal(), None)
             .await;
         assert!(
             weak.upgrade().is_none(),
@@ -3673,7 +3682,7 @@ mod tests {
         );
         assert_eq!(rx.len(), 1);
         client
-            .maybe_deferred_ack(receipt(), &client.connection_shutdown_signal())
+            .maybe_deferred_ack(receipt(), &client.connection_shutdown_signal(), None)
             .await;
         assert!(client.inbound_queues().draining.load(Ordering::Acquire));
         assert_eq!(rx.len(), 1);
