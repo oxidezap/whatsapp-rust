@@ -45,6 +45,7 @@ fn disposition(kind: EventKind) -> Option<bool> {
         | LabelEditUpdate
         | LabelAssociationUpdate
         | LabelSublistUpdate
+        | FullHistorySyncOnDemandResponse
         | HistorySync
         | OfflineSyncPreview
         | OfflineSyncCompleted
