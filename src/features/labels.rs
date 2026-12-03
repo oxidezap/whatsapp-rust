@@ -220,8 +220,7 @@ fn parse_association_chat_jid(kind: &str, index: &[String]) -> Option<Jid> {
     }
 }
 
-/// Outcome returned by [`Labels::rebuild`], pairing the resync verdict with the
-/// resulting persisted [`ChatLabelsView`].
+/// The resync verdict and the resulting persisted [`ChatLabelsView`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ChatLabelsRebuild {
@@ -230,8 +229,8 @@ pub struct ChatLabelsRebuild {
 }
 
 impl ChatLabelsRebuild {
-    /// True only when the snapshot resync completed (`report.all_synced()`) AND the
-    /// persisted projection reached a verified `Synced` state.
+    /// True when there is a verified `Synced` view and the report has no
+    /// unfinished collections.
     pub fn is_complete(&self) -> bool {
         self.report.all_synced() && self.view.is_synced()
     }
@@ -290,6 +289,23 @@ impl GuardedLabels<'_> {
         let view = self.scope.client.labels().view().await;
         self.ensure_current()?;
         view
+    }
+
+    /// Rebuild an uninitialized projection on this connection.
+    ///
+    /// The projection is checked after reserving its collection. A synced or
+    /// partial projection is returned with an empty report and no request is
+    /// sent. A partial projection can finish through incremental app-state sync.
+    ///
+    /// A reservation timeout or missing decode keys reports the collection as
+    /// retryable. Normal app-state sync handles requesting missing keys.
+    ///
+    /// Returns [`AppStateError::StaleConnection`] if the connection retires
+    /// during the operation. Pages already committed remain available to sync
+    /// on the next connection. Inspect [`ChatLabelsRebuild::is_complete`] to
+    /// check whether the returned projection is ready to use.
+    pub async fn rebuild_if_uninitialized(&self) -> Result<ChatLabelsRebuild, AppStateError> {
+        self.scope.client.rebuild_uninitialized_labels(self).await
     }
 
     /// Write a legacy name/color definition on the captured connection.

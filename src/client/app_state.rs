@@ -1482,6 +1482,18 @@ impl Client {
         })
     }
 
+    fn admits_bound_sync(
+        &self,
+        scope: SyncScope,
+        guard: Option<&BoundConnection<'_>>,
+    ) -> Result<(), ScopeLost> {
+        self.admits(scope)?;
+        if let Some(guard) = guard {
+            guard.ensure_current().map_err(|_| ScopeLost::Retired)?;
+        }
+        Ok(())
+    }
+
     /// Record whether the initial bootstrap still has work outstanding.
     ///
     /// The gate is shared across connections, so a task from a retired one must
@@ -2023,11 +2035,12 @@ impl Client {
         backend: &dyn wacore::store::traits::Backend,
         name: WAPatchName,
         scope: SyncScope,
+        guard: Option<&BoundConnection<'_>>,
     ) -> Result<StandDown, AppStateSyncFailure> {
         let Some(state) = backend.get_version(name.as_str()).await? else {
             return Ok(StandDown::Done);
         };
-        if let Err(lost) = self.admits(scope) {
+        if let Err(lost) = self.admits_bound_sync(scope, guard) {
             return Ok(StandDown::Declined(lost));
         }
         debug!(
@@ -2036,7 +2049,7 @@ impl Client {
             state.version
         );
         backend.delete_version(name.as_str()).await?;
-        if let Err(lost) = self.admits(scope) {
+        if let Err(lost) = self.admits_bound_sync(scope, guard) {
             // The version is already down, and that half is the recoverable one:
             // the next sync sees an unsynced collection and rebuilds it, clearing
             // the MACs on the way. Stopping here is still better than writing on,
@@ -2094,6 +2107,59 @@ impl Client {
     ) -> Result<BatchedSyncOutcome, AppStateSyncFailure> {
         self.sync_collections_batched_with(collections, scope, BatchedSyncRequest::default())
             .await
+    }
+
+    pub(crate) async fn rebuild_uninitialized_labels(
+        &self,
+        guard: &crate::GuardedLabels<'_>,
+    ) -> Result<crate::ChatLabelsRebuild, AppStateError> {
+        let name = WAPatchName::Regular;
+        let scope = SyncScope {
+            generation: guard.scope.generation,
+            deadline: None,
+        };
+        let reservation = wait_for_connection_scope(
+            Some(&guard.scope),
+            self.reserve_for_sync(name, ReservationWait::Always, scope),
+        )
+        .await
+        .map_err(|_| AppStateError::StaleConnection)?;
+
+        let mut outcome = BatchedSyncOutcome::default();
+        let view = guard.view().await?;
+        let view = match reservation {
+            Ok(_reservation)
+                if matches!(view.sync_state, crate::ChatLabelsSyncState::Uninitialized) =>
+            {
+                if self.authoritative_app_state()? {
+                    return Err(AppStateSyncFailure::from(
+                        AppStateSyncFailureKind::AuthoritativeCannotRestoreSnapshot,
+                    )
+                    .into());
+                }
+                drop(view);
+                let result = Box::pin(self.sync_collections_batched_inner(
+                    vec![name],
+                    scope,
+                    true,
+                    &mut outcome,
+                    Some(&guard.scope),
+                ))
+                .await;
+                guard.ensure_current()?;
+                result?;
+                guard.view().await?
+            }
+            Ok(_) => view,
+            Err(_) => {
+                outcome.retryable.push(name);
+                view
+            }
+        };
+        Ok(crate::ChatLabelsRebuild {
+            view,
+            report: outcome.into(),
+        })
     }
 
     /// [`Self::sync_collections_batched`] with the two decisions a background
@@ -2220,8 +2286,14 @@ impl Client {
             return Ok(outcome);
         }
 
-        Box::pin(self.sync_collections_batched_inner(pending, scope, request, &mut outcome))
-            .await?;
+        Box::pin(self.sync_collections_batched_inner(
+            pending,
+            scope,
+            request.rebuild,
+            &mut outcome,
+            None,
+        ))
+        .await?;
 
         // A run that crossed its deadline is not a clean one, even if every
         // collection it touched came back applied. Reporting it as fully synced
@@ -2249,8 +2321,9 @@ impl Client {
         &self,
         mut pending: Vec<WAPatchName>,
         scope: SyncScope,
-        request: BatchedSyncRequest,
+        mut rebuild: bool,
         outcome: &mut BatchedSyncOutcome,
+        guard: Option<&BoundConnection<'_>>,
     ) -> Result<(), AppStateSyncFailure> {
         use wacore::appstate::patch_decode::CollectionSyncError;
         let authoritative = self.authoritative_app_state()?;
@@ -2261,12 +2334,6 @@ impl Client {
         // applies to retrying a *failed* collection later, not to paging one
         // that is still making progress.
         let mut pages = Pagination::default();
-        // Spent on the first round: the rebuild is what stands the collection
-        // down, and every round after it is the pagination that follows from
-        // there — re-standing it down would throw away the page just applied and
-        // re-page the collection for as long as the server keeps setting
-        // `has_more_patches`.
-        let mut rebuild = request.rebuild;
         // Which collections are mid-replay, kept across rounds rather than
         // rebuilt per round. A snapshot that answers `has_more_patches` is still
         // being replayed on the pages that follow it, and those pages carry the
@@ -2288,7 +2355,7 @@ impl Client {
             // attempt, never reaching readiness though every page succeeded.
             // Stopping here instead keeps the progress: the versions applied so
             // far are persisted and the reconnect resumes from them.
-            if let Err(lost) = self.admits(scope) {
+            if let Err(lost) = self.admits_bound_sync(scope, guard) {
                 warn!(
                     target: "Client/AppState",
                     "Batched sync: stopping with {pending:?} still paging ({lost:?})"
@@ -2310,8 +2377,9 @@ impl Client {
             let mut requested_snapshots = CollectionSet::default();
             for &name in &pending {
                 if rebuild
-                    && let StandDown::Declined(lost) =
-                        self.stand_collection_down(&*backend, name, scope).await?
+                    && let StandDown::Declined(lost) = self
+                        .stand_collection_down(&*backend, name, scope, guard)
+                        .await?
                 {
                     warn!(
                         target: "Client/AppState",
@@ -2348,6 +2416,7 @@ impl Client {
                 requested.insert(name);
                 collection_nodes.push(builder.build());
             }
+            // Standing down again would discard the page just applied.
             rebuild = false;
 
             // Every collection declined its rebuild, so there is nothing to ask
@@ -2373,7 +2442,11 @@ impl Client {
             // and an IQ that errors or times out spent one just as much as one
             // that answered.
             outcome.note_reached_server();
-            let resp = match Box::pin(self.send_iq(iq)).await {
+            let response = match guard {
+                Some(guard) => Box::pin(self.send_iq_in_scope(iq, guard)).await,
+                None => Box::pin(self.send_iq(iq)).await,
+            };
+            let resp = match response {
                 Ok(resp) => resp,
                 // Losing the transport is what the buckets are for, not what an
                 // error is for: the collections this round was carrying are not
@@ -2403,7 +2476,7 @@ impl Client {
 
             // The IQ can outrun the scope, so the round is re-admitted before
             // any of it is trusted.
-            if let Err(lost) = self.admits(scope) {
+            if let Err(lost) = self.admits_bound_sync(scope, guard) {
                 warn!(
                     target: "Client/AppState",
                     "Batched sync: dropping the response for {pending:?} ({lost:?})"
@@ -2494,8 +2567,11 @@ impl Client {
             let key_wait = scope
                 .remaining_with(|| self.runtime.monotonic_time())
                 .unwrap_or(APP_STATE_KEY_REQUEST_TIMEOUT);
+            // Peer key requests are not bound to a connection. Leave key
+            // recovery to normal sync when this run belongs to a guard.
             if !missing_all.is_empty()
-                && !Box::pin(self.request_keys_and_wait(missing_all, key_wait)).await
+                && (guard.is_some()
+                    || !Box::pin(self.request_keys_and_wait(missing_all, key_wait)).await)
             {
                 // The re-shared key didn't land in time. Nothing in this round can
                 // be decoded, so report every collection still pending as
@@ -2504,7 +2580,7 @@ impl Client {
                 // persisted.
                 warn!(
                     target: "Client/AppState",
-                    "Batched sync: decode key(s) still missing after re-request, deferring {pending:?}"
+                    "Batched sync: decode key(s) unavailable, deferring {pending:?}"
                 );
                 outcome.retryable.extend(pending);
                 return Ok(());
@@ -2514,7 +2590,7 @@ impl Client {
             // key wait both sit between the previous check and here, and neither
             // is bounded by the scope, so this is where a response that is no
             // longer ours stops being applied.
-            if let Err(lost) = self.admits(scope) {
+            if let Err(lost) = self.admits_bound_sync(scope, guard) {
                 warn!(
                     target: "Client/AppState",
                     "Batched sync: not applying {pending:?} ({lost:?})"
@@ -2543,7 +2619,7 @@ impl Client {
                     let Some(pl) = patch_lists.next() else {
                         break;
                     };
-                    if let Err(lost) = self.admits(scope) {
+                    if let Err(lost) = self.admits_bound_sync(scope, guard) {
                         warn!(
                             target: "Client/AppState",
                             "Batched sync: stopping before {:?} ({lost:?})", pl.list().name
@@ -2640,17 +2716,19 @@ impl Client {
                 }
 
                 // Handle missing keys
-                let missing = match proc.get_missing_key_ids(list).await {
-                    Ok(v) => v,
-                    Err(e) => {
-                        warn!("Failed to get missing key IDs for {:?}: {}", name, e);
-                        Vec::new()
-                    }
-                };
-                Box::pin(
-                    self.request_missing_keys_with_dedup(&missing, APP_STATE_KEY_REQUEST_DEDUP),
-                )
-                .await;
+                if guard.is_none() {
+                    let missing = match proc.get_missing_key_ids(list).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            warn!("Failed to get missing key IDs for {:?}: {}", name, e);
+                            Vec::new()
+                        }
+                    };
+                    Box::pin(
+                        self.request_missing_keys_with_dedup(&missing, APP_STATE_KEY_REQUEST_DEDUP),
+                    )
+                    .await;
+                }
 
                 // full_sync marks a rebuild rather than a live change, so it is
                 // true for every page of a replay a snapshot started — not only
@@ -2724,7 +2802,9 @@ impl Client {
                 let error = self
                     .dispatch_committed_mutations_from_error(error, full_sync, full_sync)
                     .await;
-                Box::pin(self.escalate_to_snapshot_recovery(name, &error)).await;
+                if guard.is_none() {
+                    Box::pin(self.escalate_to_snapshot_recovery(name, &error)).await;
+                }
                 return Err(error);
             }
             if let Some(error) = baseline_error {
