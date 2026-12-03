@@ -887,7 +887,7 @@ impl Client {
         // its receive buffer to authenticated in-place decryption. Newsletter
         // and status messages keep the extra owner for interceptor responses;
         // built-in status processing owns its response after queue admission.
-        let should_ack = self.should_ack(nr);
+        let should_ack = Self::should_ack_stanza(tag, nr);
         let deferred_ack_node = should_ack.then(|| Arc::clone(&node));
 
         // A claimed group notification still owes an ACK, so persistence must
@@ -1124,6 +1124,11 @@ impl Client {
         true
     }
 
+    #[cfg(test)]
+    pub(crate) fn should_ack(&self, node: &wacore_binary::NodeRef<'_>) -> bool {
+        Self::should_ack_stanza(StanzaTag::try_from(node.tag.as_ref()).ok(), node)
+    }
+
     /// Per WA Web (`Handle/MsgSendReceipt.js`), only newsletter `<message>`
     /// gets `<ack class="message">` on the success path; DM/group use
     /// `<receipt>`. Failure paths (retry/backfill/nack) emit `<ack>` from
@@ -1132,18 +1137,16 @@ impl Client {
     /// Status responses remain reserved here for claimed interceptors. The
     /// built-in message handler cancels this generic ACK for both status
     /// formats and selects a response after processing, like WA Web.
-    pub(crate) fn should_ack(&self, node: &wacore_binary::NodeRef<'_>) -> bool {
-        if node.get_attr("id").is_none() || node.get_attr("from").is_none() {
-            return false;
-        }
-        match StanzaTag::try_from(node.tag.as_ref()) {
-            Ok(StanzaTag::Receipt | StanzaTag::Notification | StanzaTag::Call) => true,
-            Ok(StanzaTag::Message) => {
+    fn should_ack_stanza(tag: Option<StanzaTag>, node: &wacore_binary::NodeRef<'_>) -> bool {
+        let needs_ack = match tag {
+            Some(StanzaTag::Receipt | StanzaTag::Notification | StanzaTag::Call) => true,
+            Some(StanzaTag::Message) => {
                 from_jid_matches(node, |j| j.is_newsletter() || j.is_status_broadcast())
             }
-            Ok(StanzaTag::Status) => is_non_newsletter_status_stanza(node),
+            Some(StanzaTag::Status) => is_non_newsletter_status_stanza(node),
             _ => false,
-        }
+        };
+        needs_ack && node.get_attr("id").is_some() && node.get_attr("from").is_some()
     }
 
     /// Possibly send a deferred ack: either immediately or through the ack
