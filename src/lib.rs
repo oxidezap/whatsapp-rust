@@ -666,8 +666,9 @@ pub use features::{
 };
 pub use features::{CreatedEvent, CreatedPoll, EventRef, MexDoc, MexOperation, PollRef};
 pub use features::{
-    Scheduled, ScheduledAcknowledgement, ScheduledCryptoError, ScheduledError, ScheduledMessage,
-    ScheduledMessageMetadata, ScheduledRevealKey, ScheduledSendResult, UnscheduledSendResult,
+    PreparedScheduledMessage, Scheduled, ScheduledAcknowledgement, ScheduledCryptoError,
+    ScheduledError, ScheduledMessage, ScheduledMessageMetadata, ScheduledRevealKey,
+    ScheduledSendResult, UnscheduledSendResult,
 };
 
 pub use features::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};

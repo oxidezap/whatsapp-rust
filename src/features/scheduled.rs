@@ -1,5 +1,5 @@
 use crate::send::{SendAckContext, SendError, SendInstant, SendPipelineOptions, SendResult};
-use crate::{Client, Jid, MessageRef, MessageRefError, Server};
+use crate::{Client, Jid, MessageId, MessageRef, MessageRefError, Server};
 use futures::FutureExt;
 use std::{
     sync::{
@@ -40,6 +40,10 @@ pub enum ScheduledError {
     InvalidTimestamp,
     #[error("reveal key ID must not be empty")]
     EmptyRevealKeyId,
+    #[error("publication of this prepared schedule has already been attempted")]
+    AlreadyAttempted,
+    #[error("the account that prepared this schedule is no longer logged in")]
+    AccountChanged,
     #[error("a scheduled send already holds this stanza ID")]
     AckAlreadyPending,
     #[error(transparent)]
@@ -65,7 +69,6 @@ pub enum ScheduledAcknowledgement {
 #[non_exhaustive]
 pub struct ScheduledSendResult {
     pub send: SendResult,
-    pub metadata: ScheduledMessageMetadata,
     pub acknowledgement: ScheduledAcknowledgement,
     author: Option<Jid>,
 }
@@ -99,20 +102,59 @@ impl Client {
     }
 }
 
-impl Scheduled<'_> {
-    /// Schedule a text, photo or video in a direct chat or group. `send_at`
-    /// is a Unix timestamp in seconds. Persist the returned key and envelope
-    /// if you need to open the message on a subsequent post notification.
-    pub async fn schedule(
-        &self,
-        to: impl Into<Jid>,
-        message: wa::Message,
-        send_at: u64,
-    ) -> Result<ScheduledSendResult, ScheduledError> {
-        let to = to.into();
-        validate_chat(&to)?;
-        let kind = classify(&message)?;
+/// A sealed schedule with its recovery data, before any publication takes place.
+pub struct PreparedScheduledMessage<'a> {
+    client: &'a Client,
+    owner: Jid,
+    to: Jid,
+    message_id: MessageId,
+    scheduled_at: u64,
+    reveal_key_id: String,
+    reveal_key: ScheduledRevealKey,
+    envelope: Arc<wa::Message>,
+    wire: Option<ScheduledWire>,
+}
+
+impl PreparedScheduledMessage<'_> {
+    /// The server's scheduled timestamp in Unix seconds.
+    pub fn scheduled_at(&self) -> u64 {
+        self.scheduled_at
+    }
+
+    /// The identifier used to correlate reveal and post notifications.
+    pub fn reveal_key_id(&self) -> &str {
+        &self.reveal_key_id
+    }
+
+    /// The key to retain before publishing.
+    pub fn reveal_key(&self) -> &ScheduledRevealKey {
+        &self.reveal_key
+    }
+
+    /// The sealed protobuf that will be sent.
+    pub fn envelope(&self) -> &wa::Message {
+        &self.envelope
+    }
+
+    /// The original chat and message ID for cancellation or reconciliation.
+    pub fn message_ref(&self) -> Result<MessageRef<'_>, MessageRefError> {
+        MessageRef::new(&self.to, self.message_id.clone(), None, true)
+    }
+
+    /// Publish once. The reference, envelope and key remain available on this
+    /// value even if the caller drops the publication future.
+    pub async fn publish(&mut self) -> Result<ScheduledSendResult, ScheduledError> {
+        let kind = self
+            .wire
+            .as_ref()
+            .ok_or(ScheduledError::AlreadyAttempted)?
+            .retry
+            .kind;
         let props = self.client.ab_props().snapshot().await;
+        let owner = self.client.require_pn().map_err(SendError::from)?;
+        if !owner.is_same_user_as(&self.owner) {
+            return Err(ScheduledError::AccountChanged);
+        }
         if props.get_bool(web::SCHEDULED_MESSAGES_SENDER_ENABLED) != Some(true) {
             return Err(ScheduledError::Disabled);
         }
@@ -121,38 +163,67 @@ impl Scheduled<'_> {
         {
             return Err(ScheduledError::MediaDisabled);
         }
-
         let sent_at = SendInstant::from_runtime(&self.client.runtime);
-        validate_time(sent_at.unix_secs_u64(), send_at, &props)?;
-        let scheduled_at = i64::try_from(send_at).map_err(|_| ScheduledError::InvalidTimestamp)?;
+        validate_time(sent_at.unix_secs_u64(), self.scheduled_at, &props)?;
+        let wire = self.wire.take().ok_or(ScheduledError::AlreadyAttempted)?;
+        let key = &self.reveal_key;
+        let node = scheduled::schedule_meta(self.scheduled_at, &self.reveal_key_id, key);
 
-        let id = reveal_key_id();
-        let sealed = scheduled::seal(message, id.clone(), &mut rand::rng())?;
-        let node = scheduled::schedule_meta(send_at, &id, &sealed.reveal_key);
-        let wire = ScheduledWire::new(
-            ScheduledRetry { kind, scheduled_at },
-            sealed.reporting_content,
-            sealed.message_secret,
-        );
         let (send, acknowledgement, author) = self
+            .client
+            .scheduled()
             .send(
-                to,
-                sealed.message,
+                self.to.clone(),
+                Arc::clone(&self.envelope),
+                self.message_id.clone(),
                 PublishedSchedule {
                     sent_at,
                     node,
-                    action: ScheduleAction::Publish {
-                        wire,
-                        key: &sealed.reveal_key,
-                    },
+                    action: ScheduleAction::Publish { wire, key },
                 },
             )
             .await?;
         Ok(ScheduledSendResult {
             send,
-            metadata: ScheduledMessageMetadata::new(id, send_at, sealed.reveal_key),
             acknowledgement,
             author,
+        })
+    }
+}
+
+impl<'a> Scheduled<'a> {
+    /// Seal a message and reserve its ID for a later publication. `send_at` is
+    /// a Unix timestamp in seconds. Persist the recovery data before publishing.
+    pub fn prepare(
+        &self,
+        to: impl Into<Jid>,
+        message: wa::Message,
+        send_at: u64,
+    ) -> Result<PreparedScheduledMessage<'a>, ScheduledError> {
+        let to = to.into();
+        validate_chat(&to)?;
+        let kind = classify(&message)?;
+        let scheduled_at = i64::try_from(send_at).map_err(|_| ScheduledError::InvalidTimestamp)?;
+        let owner = self.client.require_pn().map_err(SendError::from)?;
+        let sent_at = SendInstant::from_runtime(&self.client.runtime);
+        let message_id = self.client.new_message_id_at(sent_at);
+        let id = reveal_key_id();
+        let sealed = scheduled::seal(message, id.clone(), &mut rand::rng())?;
+        let wire = ScheduledWire::new(
+            ScheduledRetry { kind, scheduled_at },
+            sealed.reporting_content,
+            sealed.message_secret,
+        );
+        Ok(PreparedScheduledMessage {
+            client: self.client,
+            owner,
+            to,
+            message_id,
+            scheduled_at: send_at,
+            reveal_key_id: id,
+            reveal_key: sealed.reveal_key,
+            envelope: Arc::new(sealed.message),
+            wire: Some(wire),
         })
     }
 
@@ -177,12 +248,14 @@ impl Scheduled<'_> {
         protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_UNSCHEDULE);
         let mut message = wa::Message::default();
         message.protocol_message = Some(protocol).into();
+        let sent_at = SendInstant::from_runtime(&self.client.runtime);
         let (send, acknowledgement, _) = self
             .send(
                 target.chat().clone(),
-                message,
+                Arc::new(message),
+                self.client.new_message_id_at(sent_at),
                 PublishedSchedule {
-                    sent_at: SendInstant::from_runtime(&self.client.runtime),
+                    sent_at,
                     node: scheduled::unschedule_meta(reveal_key_id),
                     action: ScheduleAction::Cancel(target.id()),
                 },
@@ -197,13 +270,12 @@ impl Scheduled<'_> {
     async fn send(
         &self,
         to: Jid,
-        message: wa::Message,
+        message: Arc<wa::Message>,
+        message_id: MessageId,
         publication: PublishedSchedule<'_>,
     ) -> Result<(SendResult, ScheduledAcknowledgement, Option<Jid>), ScheduledError> {
         let client = self.client;
         client.require_pn().map_err(SendError::from)?;
-        let message = Arc::new(message);
-        let message_id = client.new_message_id_at(publication.sent_at);
         let (ack, generation) = client
             .try_register_ack_waiter(message_id.as_str())
             .ok_or(ScheduledError::AckAlreadyPending)?;
@@ -326,7 +398,7 @@ impl Scheduled<'_> {
 struct CancelRepair {
     client: std::sync::Weak<Client>,
     chat: Jid,
-    target: crate::MessageId,
+    target: MessageId,
 }
 
 struct ScheduledWriteObserver {
@@ -361,7 +433,7 @@ enum ScheduleAction<'a> {
         wire: ScheduledWire,
         key: &'a ScheduledRevealKey,
     },
-    Cancel(&'a crate::MessageId),
+    Cancel(&'a MessageId),
 }
 
 struct PublishedSchedule<'a> {

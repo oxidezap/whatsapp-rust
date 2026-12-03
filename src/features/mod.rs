@@ -73,8 +73,9 @@ pub use chatstate::{ChatActivity, ChatStateError, Chatstate};
 
 pub use comments::Comments;
 pub use scheduled::{
-    Scheduled, ScheduledAcknowledgement, ScheduledCryptoError, ScheduledError, ScheduledMessage,
-    ScheduledMessageMetadata, ScheduledRevealKey, ScheduledSendResult, UnscheduledSendResult,
+    PreparedScheduledMessage, Scheduled, ScheduledAcknowledgement, ScheduledCryptoError,
+    ScheduledError, ScheduledMessage, ScheduledMessageMetadata, ScheduledRevealKey,
+    ScheduledSendResult, UnscheduledSendResult,
 };
 
 pub use contacts::{

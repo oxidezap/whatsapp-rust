@@ -5624,6 +5624,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn prepared_schedule_retains_recovery_after_dropping_the_ack_wait() {
+        use wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                peer,
+                wa::Message::text("recoverable"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let key_id = prepared.reveal_key_id().to_owned();
+        let index = transport.sent_count();
+        let mut publish = Box::pin(prepared.publish());
+        let wire = tokio::select! {
+            _ = &mut publish => panic!("publish completed before receiving its ACK"),
+            wire = tokio::time::timeout(std::time::Duration::from_secs(3), crate::test_utils::decode_sent_iq(&transport, index)) => wire.unwrap(),
+        };
+        assert_eq!(
+            wire.get().attrs().optional_string("id").as_deref(),
+            Some(id.as_str())
+        );
+        drop(publish);
+
+        assert_eq!(prepared.message_ref().unwrap().id(), &id);
+        assert_eq!(prepared.reveal_key_id(), key_id);
+        let envelope = crate::ScheduledMessage::from_message(prepared.envelope()).unwrap();
+        assert_eq!(
+            envelope
+                .open(prepared.reveal_key())
+                .unwrap()
+                .conversation
+                .as_deref(),
+            Some("recoverable")
+        );
+        assert!(matches!(
+            prepared.publish().await,
+            Err(crate::ScheduledError::AlreadyAttempted)
+        ));
+    }
+
+    #[tokio::test]
     async fn scheduled_dm_text_retains_key_on_negative_ack() {
         use crate::{ScheduledAcknowledgement, ScheduledMessage};
         use wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED;
@@ -5637,32 +5689,30 @@ mod tests {
                 [(SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
-        let scheduled = client.scheduled();
-        let capture =
-            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").with_child("meta"));
-        let (result, stanza) = tokio::join!(
-            scheduled.schedule(
+        let mut prepared = client
+            .scheduled()
+            .prepare(
                 peer,
                 wa::Message::text("later"),
-                client.runtime.wall_time_secs_u64() + 7200
-            ),
-            async {
-                let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let id = stanza.attrs().optional_string("id").unwrap();
-                let ack = NodeBuilder::new("ack")
-                    .attr("class", "message")
-                    .attr("id", id.as_ref())
-                    .attr("error", "419")
-                    .build();
-                assert!(
-                    client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack))
-                );
-                stanza
-            },
-        );
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").with_child("meta"));
+        let (result, stanza) = tokio::join!(prepared.publish(), async {
+            let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            let id = stanza.attrs().optional_string("id").unwrap();
+            let ack = NodeBuilder::new("ack")
+                .attr("class", "message")
+                .attr("id", id.as_ref())
+                .attr("error", "419")
+                .build();
+            assert!(client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack)));
+            stanza
+        },);
         let result = result.unwrap();
         assert_eq!(
             result.acknowledgement,
@@ -5679,7 +5729,7 @@ mod tests {
         assert!(matches!(id[19], b'8' | b'9' | b'a' | b'b'));
         assert_eq!(
             envelope
-                .open(result.metadata.reveal_key.as_ref().unwrap())
+                .open(prepared.reveal_key())
                 .unwrap()
                 .conversation
                 .as_deref(),
@@ -5714,7 +5764,8 @@ mod tests {
             client.wait_for_sent_node(crate::client::NodeFilter::tag("message").with_child("meta"));
         let scheduled = client.scheduled();
         let send_at = client.runtime.wall_time_secs_u64() + 7200;
-        let (result, ()) = tokio::join!(scheduled.schedule(peer.clone(), photo, send_at), async {
+        let mut prepared = scheduled.prepare(peer.clone(), photo, send_at).unwrap();
+        let (result, ()) = tokio::join!(prepared.publish(), async {
             let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
                 .await
                 .unwrap()
@@ -5770,20 +5821,20 @@ mod tests {
         }
 
         transport.fail_next_sends(1);
-        let result = scheduled
-            .schedule(peer, wa::Message::text("ambiguous"), send_at)
-            .await
+        let mut prepared = scheduled
+            .prepare(peer, wa::Message::text("ambiguous"), send_at)
             .unwrap();
+        let result = prepared.publish().await.unwrap();
         assert_eq!(
             result.acknowledgement,
             ScheduledAcknowledgement::Indeterminate
         );
         assert_eq!(transport.failed_sends(), 1);
         let envelope = ScheduledMessage::from_message(&result.send.message).unwrap();
-        assert_eq!(envelope.reveal_key_id(), result.metadata.reveal_key_id);
+        assert_eq!(envelope.reveal_key_id(), prepared.reveal_key_id());
         assert_eq!(
             envelope
-                .open(result.metadata.reveal_key.as_ref().unwrap())
+                .open(prepared.reveal_key())
                 .unwrap()
                 .conversation
                 .as_deref(),
@@ -5826,20 +5877,20 @@ mod tests {
         message.video_message.get_or_insert_default().caption = Some("future video".into());
         let scheduled_at = client.runtime.wall_time_secs_u64() + 10;
         let scheduled = client.scheduled();
+        let mut prepared = scheduled
+            .prepare(fixture.group.clone(), message, scheduled_at)
+            .unwrap();
         let capture =
             client.wait_for_sent_node(crate::client::NodeFilter::tag("message").with_child("meta"));
-        let (result, stanza) = tokio::join!(
-            scheduled.schedule(fixture.group.clone(), message, scheduled_at),
-            async {
-                let stanza = tokio::time::timeout(Duration::from_secs(3), capture)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let id = stanza.attrs().optional_string("id").unwrap();
-                assert!(fixture.deliver_ack(&id, None).await);
-                stanza
-            },
-        );
+        let (result, stanza) = tokio::join!(prepared.publish(), async {
+            let stanza = tokio::time::timeout(Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            let id = stanza.attrs().optional_string("id").unwrap();
+            assert!(fixture.deliver_ack(&id, None).await);
+            stanza
+        },);
         let result = result.unwrap();
         assert_eq!(result.acknowledgement, ScheduledAcknowledgement::Accepted);
         assert_eq!(
@@ -5865,7 +5916,7 @@ mod tests {
             node.attrs().optional_string("rkid").as_deref(),
             Some(key_id)
         );
-        let key = result.metadata.reveal_key.as_ref().unwrap();
+        let key = prepared.reveal_key();
         let NodeContent::Bytes(wire_key) = node.content.as_ref().unwrap() else {
             panic!("reveal key must be binary");
         };
@@ -11431,26 +11482,24 @@ mod tests {
             .await;
         let capture =
             client.wait_for_sent_node(crate::client::NodeFilter::tag("message").with_child("meta"));
-        let scheduled = client.scheduled();
         let send_at = client.runtime.wall_time_secs_u64() + 7200;
-        let (result, ()) = tokio::join!(
-            scheduled.schedule(peer, wa::Message::text("later"), send_at),
-            async {
-                let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
-                    .await
-                    .unwrap()
-                    .unwrap();
-                let id = stanza.attrs().optional_string("id").unwrap();
-                let ack = NodeBuilder::new("ack")
-                    .attr("class", "message")
-                    .attr("id", id.as_ref())
-                    .attr("phash", "2:delta")
-                    .build();
-                assert!(
-                    client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack))
-                );
-            },
-        );
+        let mut prepared = client
+            .scheduled()
+            .prepare(peer, wa::Message::text("later"), send_at)
+            .unwrap();
+        let (result, ()) = tokio::join!(prepared.publish(), async {
+            let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            let id = stanza.attrs().optional_string("id").unwrap();
+            let ack = NodeBuilder::new("ack")
+                .attr("class", "message")
+                .attr("id", id.as_ref())
+                .attr("phash", "2:delta")
+                .build();
+            assert!(client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack)));
+        },);
         assert_eq!(
             result.unwrap().acknowledgement,
             crate::ScheduledAcknowledgement::Indeterminate
