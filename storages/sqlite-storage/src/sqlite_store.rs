@@ -2046,23 +2046,20 @@ impl SqliteStore {
         max_bytes: usize,
         mutation: OwnedPendingMutation,
     ) -> Result<PendingInboundMutation> {
-        let (chat, sender, id) = (
-            Arc::<str>::from(key.chat),
-            Arc::<str>::from(key.sender),
-            Arc::<str>::from(key.id),
-        );
+        let key = OwnedPendingKey::new(key);
         let device_id = self.device_id;
         let timestamp = self.insertion_time();
         self.with_retry(mutation.operation(), || {
-            let (chat, sender, id) = (chat.clone(), sender.clone(), id.clone());
+            let key = key.clone();
             let mutation = mutation.clone();
             let _lease = mutation.lease();
             let timestamp = timestamp.clone();
             Box::new(move |conn| {
                 let _lease = _lease;
+                let PendingInboundKey { chat, sender, id } = key.as_key();
                 conn.immediate_transaction(|conn| {
                     let revision = match read_pending_inbound_payload::<HashedPendingPayload>(
-                        conn, device_id, &chat, &sender, &id, max_bytes,
+                        conn, device_id, chat, sender, id, max_bytes,
                     )? {
                         Ok(current) => {
                             current.map_or(PendingInboundRevision::missing(), |row| row.0)
@@ -2087,15 +2084,15 @@ impl SqliteStore {
                             insert_pending_inbound_row(
                                 conn,
                                 device_id,
-                                &chat,
-                                &sender,
-                                &id,
+                                chat,
+                                sender,
+                                id,
                                 payload.bytes(),
                                 &timestamp,
                             )?;
                         }
                         OwnedPendingMutation::Delete(_) => {
-                            delete_pending_inbound_row(conn, device_id, &chat, &sender, &id)?;
+                            delete_pending_inbound_row(conn, device_id, chat, sender, id)?;
                         }
                     }
                     Ok(Ok(PendingInboundMutation::Applied))
@@ -4314,6 +4311,35 @@ struct BoundedPendingSender {
     sender: Option<String>,
 }
 
+#[derive(Clone)]
+struct OwnedPendingKey {
+    text: Arc<String>,
+    chat_end: usize,
+    sender_end: usize,
+}
+
+impl OwnedPendingKey {
+    fn new(key: PendingInboundKey<'_>) -> Self {
+        let chat_end = key.chat.len();
+        let sender_end = chat_end + key.sender.len();
+        let mut text = String::with_capacity(sender_end + key.id.len());
+        text.push_str(key.chat);
+        text.push_str(key.sender);
+        text.push_str(key.id);
+        Self {
+            text: Arc::new(text),
+            chat_end,
+            sender_end,
+        }
+    }
+
+    fn as_key(&self) -> PendingInboundKey<'_> {
+        let (chat, rest) = self.text.split_at(self.chat_end);
+        let (sender, id) = rest.split_at(self.sender_end - self.chat_end);
+        PendingInboundKey { chat, sender, id }
+    }
+}
+
 struct HashedPendingPayload(PendingInboundRevision);
 
 impl diesel::deserialize::FromSql<diesel::sql_types::Binary, diesel::sqlite::Sqlite>
@@ -5435,22 +5461,19 @@ impl ProtocolStore for SqliteStore {
         max_bytes: usize,
         lease: PendingInboundLease,
     ) -> Result<Option<PendingInboundRecord>> {
-        let (chat, sender, id) = (
-            Arc::<str>::from(key.chat),
-            Arc::<str>::from(key.sender),
-            Arc::<str>::from(key.id),
-        );
+        let key = OwnedPendingKey::new(key);
         let device_id = self.device_id;
         self.with_read_retry("read_pending_inbound_bounded", || {
             let lease = lease.clone();
-            let (chat, sender, id) = (chat.clone(), sender.clone(), id.clone());
+            let key = key.clone();
             Box::new(move |conn| {
+                let PendingInboundKey { chat, sender, id } = key.as_key();
                 read_pending_inbound_bounded_row(
                     conn,
                     device_id,
-                    &chat,
-                    &sender,
-                    &id,
+                    chat,
+                    sender,
+                    id,
                     max_bytes,
                     lease.clone(),
                 )
@@ -5470,29 +5493,26 @@ impl ProtocolStore for SqliteStore {
                 "group pending sender exceeds bound".into(),
             ));
         }
-        let (chat, sender, id) = (
-            Arc::<str>::from(key.chat),
-            Arc::<str>::from(key.sender),
-            Arc::<str>::from(key.id),
-        );
+        let key = OwnedPendingKey::new(key);
         let device_id = self.device_id;
         self.with_read_retry("read_pending_inbound_group_bounded", || {
-            let (chat, sender, id, lease) =
-                (chat.clone(), sender.clone(), id.clone(), lease.clone());
+            let key = key.clone();
+            let lease = lease.clone();
             Box::new(move |conn| {
+                let PendingInboundKey { chat, sender, id } = key.as_key();
                 // One read transaction prevents alias discovery and payload
                 // from observing different external-writer snapshots.
                 conn.transaction(|conn| {
                     let rows: Vec<BoundedPendingSender> =
                         crate::bounded_pending_query::BoundedPendingSenders {
                             device_id,
-                            chat: &chat,
-                            id: &id,
+                            chat,
+                            id,
                         }
                         .load(conn)?;
                     let physical = match pending_group_sender(
                         &mut rows.iter().map(|row| row.sender.as_deref()),
-                        &sender,
+                        sender,
                     ) {
                         Ok(Some(physical)) => physical,
                         Ok(None) => return Ok(Ok(None)),
@@ -5501,9 +5521,9 @@ impl ProtocolStore for SqliteStore {
                     Ok(read_pending_inbound_bounded_row(
                         conn,
                         device_id,
-                        &chat,
+                        chat,
                         &physical,
-                        &id,
+                        id,
                         max_bytes,
                         lease.clone(),
                     )?
@@ -6637,7 +6657,7 @@ mod tests {
         let key = PendingInboundKey {
             chat,
             sender,
-            id: "LEGACY_ALIAS",
+            id: "LEGACY_ALIAS_é",
         };
         let logical = PendingInboundKey {
             sender: "200@lid",
@@ -6669,6 +6689,13 @@ mod tests {
         );
         assert_eq!(physical, sender);
         assert_eq!(record.bytes(), b"old");
+        let exact = store
+            .read_pending_inbound_bounded(key, 16, record.lease())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact.bytes(), b"old");
+        drop(exact);
         let stale = record.revision();
         drop(record);
         assert!(weak.upgrade().is_none());
