@@ -665,6 +665,11 @@ pub use features::{
     VariantProperty, VerifiedName, message_range,
 };
 pub use features::{CreatedEvent, CreatedPoll, EventRef, MexDoc, MexOperation, PollRef};
+pub use features::{
+    PreparedScheduledMessage, Scheduled, ScheduledAcknowledgement, ScheduledCryptoError,
+    ScheduledError, ScheduledMessage, ScheduledMessageMetadata, ScheduledRevealKey,
+    ScheduledSendResult, UnscheduledSendResult,
+};
 
 pub use features::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
 

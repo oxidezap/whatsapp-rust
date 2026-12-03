@@ -1318,13 +1318,30 @@ pub trait ProtocolStore: Send + Sync {
     // --- Sent Message Store (retry support, matches WA Web's getMessageTable) ---
 
     /// Store a sent message's serialized payload for retry handling.
-    /// Called after each send_message(); the payload is the protobuf-encoded Message.
+    /// The payload is opaque to the backend. Ordinary sends store a protobuf-encoded
+    /// Message. Scheduled sends prefix it with local retry metadata.
     async fn store_sent_message(
         &self,
         chat_jid: &str,
         message_id: &str,
         payload: &[u8],
     ) -> Result<()>;
+
+    /// Store a scheduled retry record with expiration measured from publication.
+    /// Backends with timestamp-based expiry can use `scheduled_at` as the earliest
+    /// insertion timestamp. Scheduled records require non-consuming reads via
+    /// [`Self::get_sent_message`]. The default checks read support and uses the
+    /// backend's usual expiry policy.
+    async fn store_scheduled_sent_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        payload: &[u8],
+        _scheduled_at: i64,
+    ) -> Result<()> {
+        self.get_sent_message(chat_jid, message_id).await?;
+        self.store_sent_message(chat_jid, message_id, payload).await
+    }
 
     /// Read a sent payload without removing it or refreshing its expiry.
     /// Cancellation, including detached backend I/O, must leave the row unchanged.

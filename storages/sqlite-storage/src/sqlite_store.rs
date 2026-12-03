@@ -1570,6 +1570,51 @@ type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 impl SqliteStore {
+    async fn insert_sent_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        payload: &[u8],
+        scheduled_at: Option<i64>,
+    ) -> Result<()> {
+        let chat_jid = chat_jid.to_string();
+        let message_id = message_id.to_string();
+        // Arc avoids cloning the full payload bytes on each retry iteration
+        let payload: Arc<Vec<u8>> = Arc::new(payload.to_vec());
+        let device_id = self.device_id;
+        let timestamp = self.insertion_time();
+        self.with_retry("store_sent_message", || {
+            let chat_jid = chat_jid.clone();
+            let message_id = message_id.clone();
+            let payload = Arc::clone(&payload);
+            let timestamp = timestamp.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                if let Some(seconds) = scheduled_at.or_else(|| timestamp.seconds()) {
+                    diesel::replace_into(sent_messages::table)
+                        .values((
+                            sent_messages::chat_jid.eq(&chat_jid),
+                            sent_messages::message_id.eq(&message_id),
+                            sent_messages::payload.eq(payload.as_slice()),
+                            sent_messages::device_id.eq(device_id),
+                            sent_messages::created_at.eq(seconds),
+                        ))
+                        .execute(conn)?;
+                    return Ok(());
+                }
+                diesel::replace_into(sent_messages::table)
+                    .values((
+                        sent_messages::chat_jid.eq(&chat_jid),
+                        sent_messages::message_id.eq(&message_id),
+                        sent_messages::payload.eq(payload.as_slice()),
+                        sent_messages::device_id.eq(device_id),
+                    ))
+                    .execute(conn)?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
     #[cfg(feature = "instance-clock")]
     pub fn with_clock(mut self, clock: Arc<dyn wacore::time::Clock>) -> Self {
         self.clock = Some(clock);
@@ -5266,43 +5311,23 @@ impl ProtocolStore for SqliteStore {
         message_id: &str,
         payload: &[u8],
     ) -> Result<()> {
-        let chat_jid = chat_jid.to_string();
-        let message_id = message_id.to_string();
-        // Arc avoids cloning the full payload bytes on each retry iteration
-        let payload: Arc<Vec<u8>> = Arc::new(payload.to_vec());
-        let device_id = self.device_id;
-        let timestamp = self.insertion_time();
-        self.with_retry("store_sent_message", || {
-            let timestamp = timestamp.clone();
-            let chat_jid = chat_jid.clone();
-            let message_id = message_id.clone();
-            let payload = Arc::clone(&payload);
-            Box::new(move |conn: &mut SqliteConnection| {
-                #[cfg(feature = "instance-clock")]
-                if let Some(seconds) = timestamp.seconds() {
-                    diesel::replace_into(sent_messages::table)
-                        .values((
-                            sent_messages::chat_jid.eq(&chat_jid),
-                            sent_messages::message_id.eq(&message_id),
-                            sent_messages::payload.eq(payload.as_slice()),
-                            sent_messages::device_id.eq(device_id),
-                            sent_messages::created_at.eq(seconds),
-                        ))
-                        .execute(conn)?;
-                    return Ok(());
-                }
-                let _ = timestamp;
-                diesel::replace_into(sent_messages::table)
-                    .values((
-                        sent_messages::chat_jid.eq(&chat_jid),
-                        sent_messages::message_id.eq(&message_id),
-                        sent_messages::payload.eq(payload.as_slice()),
-                        sent_messages::device_id.eq(device_id),
-                    ))
-                    .execute(conn)?;
-                Ok(())
-            })
-        })
+        self.insert_sent_message(chat_jid, message_id, payload, None)
+            .await
+    }
+
+    async fn store_scheduled_sent_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        payload: &[u8],
+        scheduled_at: i64,
+    ) -> Result<()> {
+        self.insert_sent_message(
+            chat_jid,
+            message_id,
+            payload,
+            Some(self.wall_time_secs().max(scheduled_at)),
+        )
         .await
     }
 

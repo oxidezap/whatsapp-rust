@@ -647,6 +647,8 @@ pub(crate) fn handle_mex_notification(client: &Arc<Client>, node: &NodeRef<'_>) 
         }
     };
 
+    super::scheduled::dispatch(&client.core.event_bus, &op_name, &payload);
+
     let mut attrs = node.attrs();
     let from = attrs.optional_jid("from");
     let stanza_id = attrs.optional_string("id").map(|s| s.into_owned());

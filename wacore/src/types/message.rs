@@ -288,6 +288,9 @@ impl EditAttribute {
             return Some(Self::MessageEdit);
         }
         if let Some(pm) = msg.protocol_message.as_option() {
+            if pm.r#type == Some(ProtocolType::MESSAGE_UNSCHEDULE) {
+                return Some(Self::SenderRevoke);
+            }
             if pm.r#type == Some(ProtocolType::REVOKE) {
                 let from_me = pm.key.as_option().and_then(|k| k.from_me).unwrap_or(false);
                 return Some(if from_me {
@@ -412,6 +415,9 @@ pub struct MsgMetaInfo {
     /// `v` attr on `<reporting_token>`. WA Web defaults to 1 when missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reporting_token_version: Option<i64>,
+    /// Schedule information accompanying a conditional-reveal envelope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled: Option<Box<crate::scheduled::ScheduledMessageMetadata>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -564,6 +570,9 @@ impl crate::stats::HeapSize for MsgMetaInfo {
             .sum::<usize>()
             + spilled(&self.reporting_tag)
             + spilled(&self.reporting_token)
+            + self.scheduled.as_ref().map_or(0, |metadata| {
+                size_of_val(metadata.as_ref()) + metadata.reveal_key_id.heap_bytes()
+            })
     }
 }
 

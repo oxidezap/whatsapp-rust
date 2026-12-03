@@ -1685,6 +1685,11 @@ pub fn parse_message_info(
     if let Some(meta) = node.get_optional_child("meta") {
         let meta_info = meta_info.get_or_insert_with(Default::default);
         let mut ma = meta.attrs();
+        if crate::scheduled::is_scheduled_meta(meta) {
+            meta_info.scheduled =
+                crate::scheduled::ScheduledMessageMetadata::from_meta(meta, source.is_from_me)
+                    .map(Box::new);
+        }
         meta_info.is_group_status |=
             ma.optional_string("is_group_status").as_deref() == Some("true");
         meta_info.session_scope = ma

@@ -324,6 +324,8 @@ pub enum EventKind {
     LabelSublistUpdate,
     CompanionCodeRequest,
     FullHistorySyncOnDemandResponse,
+    ScheduledMessageRevealed,
+    ScheduledMessagePosted,
     // Append new kinds here. The list and capacity guard are generated/derived.
 }
 }
@@ -1314,6 +1316,38 @@ pub enum Event {
     /// The primary phone answered a full history sync request
     /// (`FULL_HISTORY_SYNC_ON_DEMAND` peer data operation).
     FullHistorySyncOnDemandResponse(FullHistorySyncOnDemandResponse),
+    /// The server released the key for an incoming scheduled message.
+    ScheduledMessageRevealed(Box<ScheduledMessageRevealed>),
+    /// The server reported the outcome of publishing an outgoing scheduled message.
+    ScheduledMessagePosted(ScheduledMessagePosted),
+}
+
+/// Match this notification to a retained envelope by reveal key ID and chat.
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct ScheduledMessageRevealed {
+    pub reveal_key_id: wacore_binary::CompactString,
+    #[serde(skip)]
+    pub reveal_key: crate::scheduled::ScheduledRevealKey,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat: Option<Jid>,
+    /// Unix seconds when the notification includes the scheduled time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheduled_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct ScheduledMessagePosted {
+    pub reveal_key_id: wacore_binary::CompactString,
+    /// Server status. Unknown values are retained verbatim.
+    pub status: wacore_binary::CompactString,
+}
+
+impl ScheduledMessagePosted {
+    pub fn was_posted(&self) -> bool {
+        self.status == "SUCCESS"
+    }
 }
 
 /// Payload for [`Event::PairPasskeyRequest`].
@@ -1466,6 +1500,8 @@ impl Event {
             Event::PairPasskeyConfirmation(_) => EventKind::PairPasskeyConfirmation,
             Event::PairPasskeyError(_) => EventKind::PairPasskeyError,
             Event::ServerAck(_) => EventKind::ServerAck,
+            Event::ScheduledMessageRevealed(_) => EventKind::ScheduledMessageRevealed,
+            Event::ScheduledMessagePosted(_) => EventKind::ScheduledMessagePosted,
         }
     }
 
@@ -1519,6 +1555,17 @@ pub struct InboundMessage {
 }
 
 impl InboundMessage {
+    /// A retained ciphertext can be opened with the corresponding reveal notification.
+    pub fn scheduled_message(&self) -> Option<crate::scheduled::ScheduledMessage<'_>> {
+        crate::scheduled::ScheduledMessage::from_message(&self.message)
+    }
+
+    /// The inline schedule, when its reveal key ID matches the decrypted envelope.
+    pub fn scheduled_metadata(&self) -> Option<&crate::scheduled::ScheduledMessageMetadata> {
+        let metadata = self.info.meta_info.as_ref()?.scheduled.as_deref()?;
+        (metadata.reveal_key_id == self.scheduled_message()?.reveal_key_id()).then_some(metadata)
+    }
+
     /// Borrow addressing and origin metadata, without cloning either protobuf.
     pub fn message_ref(
         &self,
@@ -3264,14 +3311,16 @@ mod tests {
         assert_eq!(EventKind::LabelSublistUpdate as u8, 79);
         assert_eq!(EventKind::CompanionCodeRequest as u8, 80);
         assert_eq!(EventKind::FullHistorySyncOnDemandResponse as u8, 81);
+        assert_eq!(EventKind::ScheduledMessageRevealed as u8, 82);
+        assert_eq!(EventKind::ScheduledMessagePosted as u8, 83);
     }
 
     #[test]
     fn event_kind_list_is_discriminant_ordered() {
-        assert_eq!(EventKind::ALL.len(), 82);
+        assert_eq!(EventKind::ALL.len(), 84);
         assert_eq!(
             EventKind::ALL.last(),
-            Some(&EventKind::FullHistorySyncOnDemandResponse)
+            Some(&EventKind::ScheduledMessagePosted)
         );
         assert!(EventKind::ALL.len() <= EventKind::CAPACITY as usize);
         for (i, &kind) in EventKind::ALL.iter().enumerate() {

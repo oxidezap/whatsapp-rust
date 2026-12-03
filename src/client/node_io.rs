@@ -2439,6 +2439,35 @@ impl Client {
         node.attrs().optional_jid("from")
     }
 
+    pub(crate) fn check_scheduled_phash(
+        self: &Arc<Self>,
+        node: &wacore_binary::NodeRef<'_>,
+        repair: crate::send::ScheduledAckRepair,
+        scheduled: Option<crate::send::ScheduledDmRepair>,
+    ) {
+        if self.connection_generation.load(Ordering::Acquire) != repair.generation {
+            return;
+        }
+        if let Some(scheduled) = scheduled {
+            let Some(id) = node.attrs().optional_string("id") else {
+                return;
+            };
+            let Some(phash) = node.attrs().optional_string("phash") else {
+                return;
+            };
+            if phash.as_ref() != repair.waiter.expected.as_str() {
+                self.spawn_scheduled_dm_repair(
+                    repair.waiter,
+                    id.into_owned(),
+                    phash.into_owned(),
+                    scheduled,
+                );
+            }
+        } else {
+            self.check_phash_against_ack(node, repair.waiter, repair.group);
+        }
+    }
+
     /// Inline half of the phash check. The comparison is a string equality on
     /// the read loop; only a disagreement pays for a task, and that path
     /// re-reads caches and can force a sender-key redistribution.
@@ -2505,7 +2534,13 @@ impl Client {
                         return;
                     }
                     let timeout = client.runtime.sleep(remaining);
-                    let repair = client.repair_group_message(&waiter.jid, id, devices, generation);
+                    let repair = client.repair_group_message(
+                        &waiter.jid,
+                        id,
+                        devices,
+                        generation,
+                        group_handle.as_ref(),
+                    );
                     futures::pin_mut!(repair, timeout);
                     if let futures::future::Either::Left((Err(error), _)) =
                         futures::future::select(repair, timeout).await

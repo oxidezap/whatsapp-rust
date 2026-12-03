@@ -50,6 +50,8 @@ pub enum EncryptSendErrorKind {
     Join,
     #[error("sender channel closed")]
     ChannelClosed,
+    #[error("frame cancelled before encryption")]
+    Cancelled,
     /// A previous frame failed at the transport, so this connection's write
     /// keystream can no longer be extended safely. See
     /// [`EncryptSendError::poisoned`].
@@ -110,6 +112,8 @@ impl std::fmt::Debug for EncryptSendError {
 enum SenderStateError {
     #[error("sender task channel closed unexpectedly")]
     ChannelClosed,
+    #[error("frame no longer eligible for publication")]
+    Cancelled,
     #[error("noise sender disabled after a transport failure; reconnect to rekey")]
     Poisoned,
 }
@@ -141,6 +145,13 @@ impl EncryptSendError {
         Self::new(
             EncryptSendErrorKind::ChannelClosed,
             Box::new(SenderStateError::ChannelClosed),
+        )
+    }
+
+    pub(crate) fn cancelled() -> Self {
+        Self::new(
+            EncryptSendErrorKind::Cancelled,
+            Box::new(SenderStateError::Cancelled),
         )
     }
 

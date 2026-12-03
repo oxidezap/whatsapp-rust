@@ -223,6 +223,7 @@ mod device;
 mod groups;
 mod privacy_business;
 mod profile;
+mod scheduled;
 
 use companion_reg::*;
 // `pub(crate)` re-export keeps `crate::handlers::notification::handle_local_identity_change`

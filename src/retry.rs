@@ -296,6 +296,7 @@ impl HistoryPayloadRegistry {
 }
 
 pub(crate) struct PreparedRetransmission {
+    pub(crate) scheduled: Option<crate::features::scheduled::ScheduledKind>,
     pub(crate) route: RetransmissionRoute,
     pub(crate) chat: Jid,
     pub(crate) wire_requester: Jid,
@@ -580,6 +581,8 @@ impl Client {
     /// The client derives the stanza from native protocol data and retains
     /// ownership of routing, encryption, sender-key tracking, persistence, and
     /// transport. The original message ID and retry count are preserved.
+    /// A scheduled retransmission uses the cached classification and requires
+    /// the original sealed envelope under the same chat and message ID.
     pub async fn retransmit_message(
         &self,
         request: MessageRetransmission,
@@ -624,6 +627,29 @@ impl Client {
             }
         }
 
+        let encoded = waproto::codec::message_to_vec(&request.message);
+        let scheduled = {
+            let cached = self
+                .recent_message_bytes(&request.chat, request.message_id.as_str())
+                .await;
+            let stored = cached
+                .as_deref()
+                .map(|bytes| crate::features::scheduled::ScheduledRetry::split(bytes));
+            match stored {
+                Some((Some(retry), payload)) if payload == encoded.as_slice() => Some(retry.kind),
+                Some((Some(_), _)) => {
+                    return Err(SendError::InvalidRequest(
+                        "scheduled retransmission must use the original sealed envelope".into(),
+                    ));
+                }
+                _ if crate::ScheduledMessage::from_message(&request.message).is_some() => {
+                    return Err(SendError::InvalidRequest(
+                        "scheduled retransmission requires the original retry record".into(),
+                    ));
+                }
+                _ => None,
+            }
+        };
         let group_info = if matches!(route, RetransmissionRoute::Group) {
             Some(
                 self.groups()
@@ -653,10 +679,13 @@ impl Client {
             group_metadata_freshness: _,
         } = request;
         let message_id = message_id.into_string();
-        let pre_encoded = Arc::new(waproto::codec::message_to_vec(&message));
-        self.add_recent_message(&chat, &message_id, &message, Some(Arc::clone(&pre_encoded)))
-            .await;
+        let pre_encoded = Arc::new(encoded);
+        if scheduled.is_none() {
+            self.add_recent_message(&chat, &message_id, &message, Some(Arc::clone(&pre_encoded)))
+                .await;
+        }
         self.retransmit_message_prepared(PreparedRetransmission {
+            scheduled,
             route,
             wire_requester,
             encryption_jid,
@@ -850,40 +879,43 @@ impl Client {
             }
         };
 
-        // Peek keeps the message in the cache, so we avoid the decode + re-encode
-        // and the background DB delete + re-store that take + re-add did on every
-        // retry (pure churn during retry storms). Fall back to the consuming take +
-        // re-add only on an L1 miss (DB-only mode, or after eviction), where peek
-        // can't serve it; that path still re-adds so other devices can retry.
-        let (original_msg, alt_chat) = match self.peek_recent_message(&info.chat, &message_id).await
-        {
-            Some(result) => result,
-            None => match self.take_recent_message(&info.chat, &message_id).await {
-                Some(result) => {
-                    self.add_recent_message(&info.chat, &message_id, &result.0, None)
-                        .await;
-                    result
-                }
-                None => {
-                    // The cache cannot say whether this ID was a pairwise
-                    // history bundle, so consult the ID registry: bundles
-                    // must never trigger sender-key repair, while unknown
-                    // IDs fail closed toward the ordinary repair path.
-                    let is_history_bundle =
-                        self.history_payload_kind(&message_id) == Some(HistoryPayloadKind::Bundle);
-                    if lookup.repair_missing_sender_key(is_history_bundle)
-                        && let Some(jid) = settled_jid.as_ref()
-                    {
-                        self.mark_requester_for_fresh_skdm(&info, jid).await;
-                    }
-                    log::debug!(
-                        "Ignoring retry for message {message_id}: already handled or not found in cache.",
-                        message_id = ObservedId::new(&message_id)
-                    );
-                    return Ok(());
-                }
-            },
+        let Some((record, alt_chat)) = self
+            .lookup_retry_record(&info.chat, &message_id, false)
+            .await
+        else {
+            // The cache cannot say whether this ID was a pairwise
+            // history bundle, so consult the ID registry: bundles
+            // must never trigger sender-key repair, while unknown
+            // IDs fail closed toward the ordinary repair path.
+            let is_history_bundle =
+                self.history_payload_kind(&message_id) == Some(HistoryPayloadKind::Bundle);
+            if lookup.repair_missing_sender_key(is_history_bundle)
+                && let Some(jid) = settled_jid.as_ref()
+            {
+                self.mark_requester_for_fresh_skdm(&info, jid).await;
+            }
+            log::debug!(
+                "Ignoring retry for message {message_id}: already handled or not found in cache.",
+                message_id = ObservedId::new(&message_id)
+            );
+            return Ok(());
         };
+        if record.consumed {
+            if let Some(retry) = record.scheduled {
+                if let Err(error) = self
+                    .store_scheduled_retry(&info.chat, &message_id, &record.message, retry)
+                    .await
+                {
+                    log::warn!(
+                        "Failed to restore scheduled retry record {}: {error}",
+                        ObservedId::new(&message_id)
+                    );
+                }
+            } else {
+                self.add_recent_message(&info.chat, &message_id, &record.message, None)
+                    .await;
+            }
+        }
 
         // When message was found via alternate PN<->LID key, the Signal session
         // lives in the stored message's namespace (not the receipt's). Build the
@@ -910,6 +942,8 @@ impl Client {
                 .await?
         };
 
+        let scheduled = record.scheduled.map(|retry| retry.kind);
+        let original_msg = record.message;
         let is_history_bundle = !original_msg.message_history_bundle.is_unset();
         let repair = lookup.found(is_history_bundle);
         if repair.refresh_sender_key() {
@@ -1076,6 +1110,7 @@ impl Client {
             info.requester
         };
         self.retransmit_message_prepared(PreparedRetransmission {
+            scheduled,
             route,
             chat: info.chat,
             wire_requester,
@@ -1107,6 +1142,7 @@ impl Client {
         request: PreparedRetransmission,
     ) -> Result<(), SendError> {
         let PreparedRetransmission {
+            scheduled,
             route,
             chat,
             wire_requester,
@@ -1275,6 +1311,9 @@ impl Client {
         .await?;
         if let Some(phone) = peer_recipient_pn {
             node.attrs.insert("peer_recipient_pn", phone);
+        }
+        if let Some(kind) = scheduled {
+            kind.apply_retry(&mut node);
         }
         let stanza = wacore::session_engine::publication::PreparedSignal::new(node).begin_commit();
 
