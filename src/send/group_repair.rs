@@ -26,7 +26,7 @@ impl GroupIdentitySnapshot {
         }
     }
 
-    fn has_history(&self, client: &Client) -> bool {
+    pub(super) fn has_history(&self, client: &Client) -> bool {
         client
             .signal_cache
             .identity_continuity
@@ -37,7 +37,7 @@ impl GroupIdentitySnapshot {
                 .unchanged_for(self.aliases, [])
     }
 
-    async fn unchanged_for(&self, client: &Client, user: &str) -> bool {
+    pub(super) async fn unchanged_for(&self, client: &Client, user: &str) -> bool {
         let cache = &client.lid_pn_cache;
         let pn = cache.get_phone_number(user).await;
         let lid = cache.get_current_lid(user).await;
@@ -394,7 +394,16 @@ impl Client {
         let Some(bytes) = self.recent_message_bytes(group, message_id).await else {
             return Ok(());
         };
-        let message = waproto::codec::message_decode(bytes.as_slice())?;
+        let (scheduled, payload) = crate::features::scheduled::ScheduledRetry::split(&bytes);
+        let message = waproto::codec::message_decode(payload)?;
+        let media = scheduled.map_or_else(
+            || wacore::send::media_type_from_message(&message),
+            |retry| retry.kind.media_type(),
+        );
+        let stanza_type = scheduled.map_or_else(
+            || wacore::send::stanza_type_from_message(&message),
+            |retry| retry.kind.stanza_type().as_wire(),
+        );
         let devices = wacore::send::ResolvedDmDevices::new(delta, own_pn, snapshot.lid.as_ref());
         let addresses = self.resolve_encryption_jids(devices.devices()).await;
         self.ensure_e2e_sessions_resolved(&addresses).await?;
@@ -404,15 +413,19 @@ impl Client {
         if !sent.identity.has_history(self) {
             return Ok(());
         }
-        let context = sent.message_secret.map(|secret| {
-            let mut proto_ = waproto::whatsapp::MessageContextInfo::default();
-            proto_.message_secret = Some(secret.to_vec());
-            proto_.reporting_token_version = Some(wacore::reporting_token::REPORTING_TOKEN_VERSION);
-            proto_
-        });
+        let context = sent
+            .message_secret
+            .filter(|_| scheduled.is_none())
+            .map(|secret| {
+                let mut proto_ = waproto::whatsapp::MessageContextInfo::default();
+                proto_.message_secret = Some(secret.to_vec());
+                proto_.reporting_token_version =
+                    Some(wacore::reporting_token::REPORTING_TOKEN_VERSION);
+                proto_
+            });
         let plaintexts = if message.message_context_info.is_unset() {
             wacore::messages::MessageUtils::dm_plaintexts_from_encoded(
-                &bytes,
+                payload,
                 context.as_ref(),
                 group,
             )
@@ -461,7 +474,7 @@ impl Client {
                     &eligible_targets,
                     plaintext,
                     wacore::send::should_hide_decrypt_fail_for_send(edit.as_ref(), &message),
-                    wacore::send::media_type_from_message(&message),
+                    media,
                     &mut participants,
                     Some(&eligible_addresses),
                 )
@@ -501,7 +514,7 @@ impl Client {
         let mut marker = wacore_binary::builder::NodeBuilder::new("enc")
             .attr("v", "2")
             .attr("type", "skmsg");
-        if let Some(media) = wacore::send::media_type_from_message(&message) {
+        if let Some(media) = media {
             marker = marker.attr("mediatype", media);
         }
         children.push(marker.build());
@@ -519,7 +532,7 @@ impl Client {
         let mut node = wacore_binary::builder::NodeBuilder::new("message")
             .attr("id", message_id)
             .attr("to", group.clone())
-            .attr("type", wacore::send::stanza_type_from_message(&message))
+            .attr("type", stanza_type)
             .attr("addressing_mode", mode.as_str())
             .attr("device_fanout", "false");
         if let Some(edit) = edit {

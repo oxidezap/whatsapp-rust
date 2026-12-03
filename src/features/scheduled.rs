@@ -129,11 +129,11 @@ impl Scheduled<'_> {
         let id = reveal_key_id();
         let sealed = scheduled::seal(message, id.clone(), &mut rand::rng())?;
         let node = scheduled::schedule_meta(send_at, &id, &sealed.reveal_key);
-        let wire = ScheduledWire {
-            retry: ScheduledRetry { kind, scheduled_at },
-            reporting_content: sealed.reporting_content,
-            message_secret: sealed.message_secret,
-        };
+        let wire = ScheduledWire::new(
+            ScheduledRetry { kind, scheduled_at },
+            sealed.reporting_content,
+            sealed.message_secret,
+        );
         let (send, acknowledgement, author) = self
             .send(
                 to,
@@ -145,6 +145,7 @@ impl Scheduled<'_> {
                     edit: None,
                     content: Some(wire),
                 },
+                Some(&sealed.reveal_key),
             )
             .await?;
         Ok(ScheduledSendResult {
@@ -171,6 +172,8 @@ impl Scheduled<'_> {
             return Err(ScheduledError::EmptyRevealKeyId);
         }
         let key = self.client.message_ref_addon_key(target).await?;
+        self.client
+            .cancel_group_message_repair(target.chat(), target.id().as_str());
         let mut protocol = wa::message::ProtocolMessage::default();
         protocol.key = Some(key).into();
         protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_UNSCHEDULE);
@@ -187,6 +190,7 @@ impl Scheduled<'_> {
                     edit: Some(EditAttribute::SenderRevoke),
                     content: None,
                 },
+                None,
             )
             .await?;
         Ok(UnscheduledSendResult {
@@ -200,6 +204,7 @@ impl Scheduled<'_> {
         to: Jid,
         message: wa::Message,
         publication: PublishedSchedule,
+        key: Option<&ScheduledRevealKey>,
     ) -> Result<(SendResult, ScheduledAcknowledgement, Option<Jid>), ScheduledError> {
         let client = self.client;
         client.require_pn().map_err(SendError::from)?;
@@ -224,6 +229,7 @@ impl Scheduled<'_> {
         let mut ack_context = SendAckContext {
             expected_phash: None,
             scheduled: publication.content,
+            repair: None,
         };
         let write_started = Arc::new(AtomicBool::new(false));
         let publication = client
@@ -260,11 +266,37 @@ impl Scheduled<'_> {
             Err(error) => return Err(error.into()),
         };
         let acknowledgement = ack.map_or(ScheduledAcknowledgement::Indeterminate, |ack| {
-            parse_ack(
-                ack.get(),
-                message_id.as_str(),
-                ack_context.expected_phash.as_deref(),
-            )
+            let ack = ack.get();
+            let result = parse_ack(ack, message_id.as_str());
+            if matches!(result, ScheduledAcknowledgement::Accepted)
+                && let Some(phash) = ack.attrs().optional_string("phash")
+                && ack_context
+                    .expected_phash
+                    .as_deref()
+                    .is_some_and(|expected| expected != phash)
+            {
+                if let Some(repair) = ack_context.repair.take()
+                    && let Some(client) = client.self_weak.get().and_then(|weak| weak.upgrade())
+                {
+                    let scheduled = if !to.is_group() {
+                        ack_context.scheduled.take().zip(key).map(|(wire, key)| {
+                            Box::new(crate::send::ScheduledDmRepair {
+                                generation: repair.generation,
+                                identity: repair.identity,
+                                message: Arc::clone(&message),
+                                wire,
+                                key: key.clone(),
+                            })
+                        })
+                    } else {
+                        None
+                    };
+                    client.check_scheduled_phash(ack, repair, scheduled);
+                }
+                ScheduledAcknowledgement::Indeterminate
+            } else {
+                result
+            }
         });
         Ok((
             SendResult {
@@ -304,6 +336,37 @@ pub(crate) struct ScheduledWire {
 }
 
 impl ScheduledWire {
+    pub(crate) fn new(
+        retry: ScheduledRetry,
+        reporting_content: Option<Vec<u8>>,
+        message_secret: [u8; 32],
+    ) -> Self {
+        Self {
+            retry,
+            reporting_content,
+            message_secret,
+        }
+    }
+
+    pub(crate) fn stanza_type(&self) -> StanzaType {
+        self.retry.kind.stanza_type()
+    }
+
+    pub(crate) fn repair_meta(
+        &self,
+        message: &wa::Message,
+        key: &ScheduledRevealKey,
+    ) -> Result<Node, SendError> {
+        let envelope = ScheduledMessage::from_message(message).ok_or_else(|| {
+            SendError::InvalidRequest("scheduled repair needs a reveal envelope".into())
+        })?;
+        Ok(scheduled::schedule_meta(
+            self.retry.scheduled_at as u64,
+            envelope.reveal_key_id(),
+            key,
+        ))
+    }
+
     #[cold]
     pub(crate) fn apply(
         &self,
@@ -352,14 +415,14 @@ pub(crate) enum ScheduledKind {
 }
 
 impl ScheduledKind {
-    fn stanza_type(self) -> StanzaType {
+    pub(crate) fn stanza_type(self) -> StanzaType {
         match self {
             Self::Text => StanzaType::Text,
             _ => StanzaType::Media,
         }
     }
 
-    fn media_type(self) -> Option<&'static str> {
+    pub(crate) fn media_type(self) -> Option<&'static str> {
         match self {
             Self::Text => None,
             Self::Link => Some("url"),
@@ -532,11 +595,7 @@ fn validate_time(
     }
 }
 
-fn parse_ack(
-    ack: &NodeRef<'_>,
-    id: &str,
-    expected_phash: Option<&str>,
-) -> ScheduledAcknowledgement {
+fn parse_ack(ack: &NodeRef<'_>, id: &str) -> ScheduledAcknowledgement {
     let mut attrs = ack.attrs();
     if ack.tag != "ack"
         || attrs.optional_string("id").as_deref() != Some(id)
@@ -551,10 +610,6 @@ fn parse_ack(
         ScheduledAcknowledgement::Rejected {
             code: code.into_owned(),
         }
-    } else if let Some(phash) = attrs.optional_string("phash")
-        && expected_phash.is_some_and(|expected| expected != phash)
-    {
-        ScheduledAcknowledgement::Indeterminate
     } else {
         ScheduledAcknowledgement::Accepted
     }

@@ -1329,7 +1329,9 @@ pub trait ProtocolStore: Send + Sync {
 
     /// Store a scheduled retry record with expiration measured from publication.
     /// Backends with timestamp-based expiry can use `scheduled_at` as the earliest
-    /// insertion timestamp. The default stores the record under the usual policy.
+    /// insertion timestamp. Scheduled records require non-consuming reads via
+    /// [`Self::get_sent_message`]. The default checks read support and uses the
+    /// backend's usual expiry policy.
     async fn store_scheduled_sent_message(
         &self,
         chat_jid: &str,
@@ -1337,6 +1339,7 @@ pub trait ProtocolStore: Send + Sync {
         payload: &[u8],
         _scheduled_at: i64,
     ) -> Result<()> {
+        self.get_sent_message(chat_jid, message_id).await?;
         self.store_sent_message(chat_jid, message_id, payload).await
     }
 

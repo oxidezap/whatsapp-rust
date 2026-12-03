@@ -1078,6 +1078,22 @@ mod group_direct_tests {
 pub(crate) struct SendAckContext {
     pub(crate) expected_phash: Option<wacore_binary::CompactString>,
     pub(crate) scheduled: Option<crate::features::scheduled::ScheduledWire>,
+    pub(crate) repair: Option<ScheduledAckRepair>,
+}
+
+pub(crate) struct ScheduledAckRepair {
+    pub(crate) generation: u64,
+    pub(crate) identity: group_repair::GroupIdentitySnapshot,
+    pub(crate) waiter: crate::client::PhashWaiter,
+    pub(crate) group: Option<group_repair::GroupSendSnapshot>,
+}
+
+pub(crate) struct ScheduledDmRepair {
+    pub(crate) generation: u64,
+    pub(crate) identity: group_repair::GroupIdentitySnapshot,
+    pub(crate) message: std::sync::Arc<wa::Message>,
+    pub(crate) wire: crate::features::scheduled::ScheduledWire,
+    pub(crate) key: crate::ScheduledRevealKey,
 }
 
 #[derive(Default)]
@@ -1141,6 +1157,7 @@ pub(crate) struct DmDeltaResend<'a> {
     pub(crate) addressed: std::sync::Arc<wacore::send::ResolvedDmDevices>,
     /// The subset of `addressed` that produced no `<enc>`, so holds no copy.
     pub(crate) unreached: Vec<Jid>,
+    pub(crate) scheduled: Option<Box<ScheduledDmRepair>>,
 }
 
 /// Result of a successfully sent message.
@@ -2641,6 +2658,7 @@ impl Client {
             message_id,
             addressed,
             unreached,
+            scheduled,
         } = resend;
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let Some(own_jid) = device_snapshot.pn.as_ref() else {
@@ -2685,6 +2703,15 @@ impl Client {
             uncovered.len(),
             message_id = ObservedId::new(message_id)
         );
+        if let Some(scheduled) = scheduled {
+            if let Err(error) = self
+                .resend_scheduled_dm(chat, &recipient_bare, message_id, uncovered, *scheduled)
+                .await
+            {
+                log::warn!("Scheduled DM phash repair failed: {error}");
+            }
+            return;
+        }
         // Read once, after the refresh: repairing the device list is worth
         // doing even when the plaintext has aged out of the retry cache.
         let Some(bytes) = self.recent_message_bytes(chat, message_id).await else {
@@ -2795,6 +2822,106 @@ impl Client {
             .await
     }
 
+    async fn resend_scheduled_dm(
+        &self,
+        chat: &Jid,
+        recipient_bare: &Jid,
+        message_id: &str,
+        uncovered: Vec<Jid>,
+        scheduled: ScheduledDmRepair,
+    ) -> Result<(), SendError> {
+        use std::sync::atomic::Ordering;
+        if self.connection_generation.load(Ordering::Acquire) != scheduled.generation {
+            return Ok(());
+        }
+        if !scheduled.identity.has_history(self) {
+            return Ok(());
+        }
+        let socket = self.get_noise_socket()?;
+        let device = self.persistence_manager.get_device_snapshot();
+        let own = device.pn.as_ref().ok_or(SendError::NotLoggedIn)?;
+        let to = dm_stanza_to(recipient_bare, chat);
+        let peer_recipient_pn = self.resolve_peer_recipient_pn(&to).await;
+        let mut eligible = Vec::with_capacity(uncovered.len());
+        for target in uncovered {
+            if scheduled.identity.unchanged_for(self, &target.user).await {
+                eligible.push(target);
+            }
+        }
+        if eligible.is_empty() {
+            return Ok(());
+        }
+        let devices = wacore::send::ResolvedDmDevices::new(eligible, own, device.lid.as_ref());
+        let encryption = self.resolve_encryption_jids(devices.devices()).await;
+        self.ensure_e2e_sessions_resolved(&encryption).await?;
+        let mut keys = encryption.clone();
+        sort_session_lock_keys(&mut keys);
+        let built = wacore::send::DmSignalAddressing::new(encryption, keys);
+        let local;
+        let addressing = match devices.signal_addressing_or_init(built) {
+            Ok(memoized) => memoized,
+            Err(refused) => {
+                local = refused;
+                &local
+            }
+        };
+        let meta = scheduled
+            .wire
+            .repair_meta(&scheduled.message, &scheduled.key)?;
+        let mut prepared = {
+            let guards = self.session_guards_for(addressing.lock_keys()).await;
+            for target in devices.devices().iter().chain(addressing.encryption()) {
+                if !scheduled.identity.unchanged_for(self, &target.user).await {
+                    return Ok(());
+                }
+            }
+            let mut adapter = self.signal_adapter().with_session_fence(guards);
+            wacore::send::prepare_dm_stanza(
+                &*self.runtime,
+                &mut adapter.as_signal_stores(),
+                self,
+                wacore::send::DmStanzaRequest {
+                    own_jid: own,
+                    own_lid: device.lid.as_ref(),
+                    account: device.account.as_deref(),
+                    to: &to,
+                    peer_recipient_pn: peer_recipient_pn.as_ref(),
+                    message: &scheduled.message,
+                    message_id,
+                    edit: None,
+                    extra_nodes: &[meta],
+                    devices: &devices,
+                    pre_encoded: None,
+                },
+            )
+            .await?
+        };
+        scheduled
+            .wire
+            .apply(&mut prepared.node, message_id, None, Some(own));
+        prepared
+            .node
+            .attrs
+            .insert("type", scheduled.wire.stanza_type().as_wire());
+        prepared.node.attrs.insert("device_fanout", "false");
+        let pending =
+            wacore::session_engine::publication::PreparedSignal::new(prepared.node).begin_commit();
+        let confirmation = self.confirm_signal_state_pre_wire().await?;
+        for target in devices.devices().iter().chain(addressing.encryption()) {
+            if !scheduled.identity.unchanged_for(self, &target.user).await {
+                return Ok(());
+            }
+        }
+        self.send_node_observed_in_scope(
+            pending.confirm(confirmation).into_payload(),
+            None,
+            scheduled.generation,
+            socket,
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn send_group_history_message(
         &self,
         to: &Jid,
@@ -2830,6 +2957,7 @@ impl Client {
         let mut ack_context = SendAckContext {
             expected_phash: None,
             scheduled: None,
+            repair: None,
         };
         let recipient_fanout = match self
             .send_message_impl(
@@ -3013,7 +3141,10 @@ impl Client {
         let send_generation = self
             .connection_generation
             .load(std::sync::atomic::Ordering::Acquire);
-        let group_identity = if to.is_group() {
+        let is_scheduled = caller_ack
+            .as_ref()
+            .is_some_and(|context| context.scheduled.is_some());
+        let group_identity = if to.is_group() || is_scheduled {
             group_repair::GroupIdentitySnapshot::capture(self)
         } else {
             group_repair::GroupIdentitySnapshot::default()
@@ -3102,10 +3233,7 @@ impl Client {
         // frame stays small (prologue + epilogue), and a DM send never
         // allocates the group branch's state machine, which dominated the old
         // single-future layout.
-        let skip_retry_cache = borrowed_message_id
-            || caller_ack
-                .as_ref()
-                .is_some_and(|context| context.scheduled.is_some());
+        let skip_retry_cache = borrowed_message_id || is_scheduled;
         let SendBranchOutput {
             node: stanza_to_send,
             msg_secret: mut outbound_msg_secret,
@@ -3219,6 +3347,38 @@ impl Client {
                     to.is_group().then_some(&to),
                     device.pn.as_ref(),
                 );
+                if let Some(expected) = &ack_phash {
+                    let group =
+                        group_devices
+                            .clone()
+                            .map(|devices| group_repair::GroupSendSnapshot {
+                                connection_generation: send_generation,
+                                identity: group_identity,
+                                devices,
+                                message_secret: outbound_msg_secret,
+                                addressing_mode: if outbound_group_sender_identity
+                                    .as_ref()
+                                    .is_some_and(Jid::is_lid)
+                                {
+                                    AddressingMode::Lid
+                                } else {
+                                    AddressingMode::Pn
+                                },
+                            });
+                    context.repair = Some(ScheduledAckRepair {
+                        generation: send_generation,
+                        identity: group_identity,
+                        waiter: crate::client::PhashWaiter {
+                            expected: expected.clone(),
+                            jid: to.clone(),
+                            invalidate_group_cache: to.is_group(),
+                            dm_devices: covered_dm_devices.clone(),
+                            dm_unreached: dm_unreached.clone(),
+                            registered_epoch: 0,
+                        },
+                        group,
+                    });
+                }
             }
         }
         let ack_message_id = if !borrowed_message_id
@@ -11132,6 +11292,125 @@ mod tests {
             usync,
             "a disagreeing phash must ask the server for the device list again"
         );
+    }
+
+    #[tokio::test]
+    async fn scheduled_dm_phash_mismatch_refreshes_devices_when_the_caller_gets_the_ack() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(
+                    wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED.code,
+                    "true".into(),
+                )]
+                .into_iter(),
+            )
+            .await;
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").with_child("meta"));
+        let scheduled = client.scheduled();
+        let send_at = client.runtime.wall_time_secs_u64() + 7200;
+        let (result, ()) = tokio::join!(
+            scheduled.schedule(peer, wa::Message::text("later"), send_at),
+            async {
+                let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let id = stanza.attrs().optional_string("id").unwrap();
+                let ack = NodeBuilder::new("ack")
+                    .attr("class", "message")
+                    .attr("id", id.as_ref())
+                    .attr("phash", "2:delta")
+                    .build();
+                assert!(
+                    client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack))
+                );
+            },
+        );
+        assert_eq!(
+            result.unwrap().acknowledgement,
+            crate::ScheduledAcknowledgement::Indeterminate
+        );
+        assert!(wait_for_usync_request(&transport, 8).await);
+    }
+
+    #[tokio::test]
+    async fn scheduled_dm_phash_resend_preserves_publication_and_targets_only_the_missed_device() {
+        use crate::features::scheduled::{ScheduledKind, ScheduledRetry, ScheduledWire};
+
+        let (client, _) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let (peer, peer_lid) = seed_dm_wire_namespace_state(&client).await;
+        let missed = peer_lid.with_device(2);
+        crate::test_utils::seed_peer_session(&client, &missed).await;
+        let id = "SCHEDULE-DELTA";
+        let key_id = "synthetic-reveal-id";
+        let mut message = wa::Message::default();
+        message.image_message.get_or_insert_default().caption = Some("later".into());
+        let sealed = wacore::scheduled::seal(message, key_id.into(), &mut rand::rng()).unwrap();
+        let scheduled_at = client.runtime.wall_time_secs() + 7200;
+        let key = sealed.reveal_key;
+        let repair = ScheduledDmRepair {
+            generation: client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+            identity: group_repair::GroupIdentitySnapshot::capture(&client),
+            message: Arc::new(sealed.message),
+            wire: ScheduledWire::new(
+                ScheduledRetry {
+                    kind: ScheduledKind::Image,
+                    scheduled_at,
+                },
+                sealed.reporting_content,
+                sealed.message_secret,
+            ),
+            key: key.clone(),
+        };
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
+        client
+            .resend_scheduled_dm(&peer, &peer_lid, id, vec![missed.clone()], repair)
+            .await
+            .unwrap();
+        let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stanza.attrs().optional_string("type").as_deref(),
+            Some("media")
+        );
+        assert_eq!(
+            stanza.attrs().optional_string("device_fanout").as_deref(),
+            Some("false")
+        );
+        let participants = stanza
+            .get_optional_child("participants")
+            .unwrap()
+            .children()
+            .unwrap();
+        assert_eq!(participants.len(), 1);
+        assert_eq!(participants[0].attrs().optional_jid("jid"), Some(missed));
+        let enc = participants[0].get_optional_child("enc").unwrap();
+        assert_eq!(
+            enc.attrs().optional_string("mediatype").as_deref(),
+            Some("image")
+        );
+        let meta = stanza.get_optional_child("meta").unwrap();
+        assert_eq!(meta.attrs().optional_u64("st"), Some(scheduled_at as u64));
+        let node = meta.get_optional_child("key").unwrap();
+        assert_eq!(
+            node.attrs().optional_string("rkid").as_deref(),
+            Some(key_id)
+        );
+        let NodeContent::Bytes(bytes) = node.content.as_ref().unwrap() else {
+            panic!("expected a binary key");
+        };
+        assert_eq!(bytes.as_slice(), key.as_bytes());
     }
 
     /// Group repair retains a group snapshot rather than taking the DM retry route.

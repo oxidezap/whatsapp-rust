@@ -852,56 +852,43 @@ impl Client {
             }
         };
 
-        // Peek keeps the message in the cache, so we avoid the decode + re-encode
-        // and the background DB delete + re-store that take + re-add did on every
-        // retry (pure churn during retry storms). Fall back to the consuming take +
-        // re-add only on an L1 miss (DB-only mode, or after eviction), where peek
-        // can't serve it; that path still re-adds so other devices can retry.
-        let (record, alt_chat) = match self.peek_retry_record(&info.chat, &message_id).await {
-            Some(result) => result,
-            None => match self.take_retry_record(&info.chat, &message_id).await {
-                Some(result) => {
-                    if let Some(retry) = result.0.scheduled {
-                        if let Err(error) = self
-                            .store_scheduled_retry(
-                                &info.chat,
-                                &message_id,
-                                &result.0.message,
-                                retry,
-                            )
-                            .await
-                        {
-                            log::warn!(
-                                "Failed to restore scheduled retry record {}: {error}",
-                                ObservedId::new(&message_id)
-                            );
-                        }
-                    } else {
-                        self.add_recent_message(&info.chat, &message_id, &result.0.message, None)
-                            .await;
-                    }
-                    result
-                }
-                None => {
-                    // The cache cannot say whether this ID was a pairwise
-                    // history bundle, so consult the ID registry: bundles
-                    // must never trigger sender-key repair, while unknown
-                    // IDs fail closed toward the ordinary repair path.
-                    let is_history_bundle =
-                        self.history_payload_kind(&message_id) == Some(HistoryPayloadKind::Bundle);
-                    if lookup.repair_missing_sender_key(is_history_bundle)
-                        && let Some(jid) = settled_jid.as_ref()
-                    {
-                        self.mark_requester_for_fresh_skdm(&info, jid).await;
-                    }
-                    log::debug!(
-                        "Ignoring retry for message {message_id}: already handled or not found in cache.",
-                        message_id = ObservedId::new(&message_id)
-                    );
-                    return Ok(());
-                }
-            },
+        let Some((record, alt_chat)) = self
+            .lookup_retry_record(&info.chat, &message_id, false)
+            .await
+        else {
+            // The cache cannot say whether this ID was a pairwise
+            // history bundle, so consult the ID registry: bundles
+            // must never trigger sender-key repair, while unknown
+            // IDs fail closed toward the ordinary repair path.
+            let is_history_bundle =
+                self.history_payload_kind(&message_id) == Some(HistoryPayloadKind::Bundle);
+            if lookup.repair_missing_sender_key(is_history_bundle)
+                && let Some(jid) = settled_jid.as_ref()
+            {
+                self.mark_requester_for_fresh_skdm(&info, jid).await;
+            }
+            log::debug!(
+                "Ignoring retry for message {message_id}: already handled or not found in cache.",
+                message_id = ObservedId::new(&message_id)
+            );
+            return Ok(());
         };
+        if record.consumed {
+            if let Some(retry) = record.scheduled {
+                if let Err(error) = self
+                    .store_scheduled_retry(&info.chat, &message_id, &record.message, retry)
+                    .await
+                {
+                    log::warn!(
+                        "Failed to restore scheduled retry record {}: {error}",
+                        ObservedId::new(&message_id)
+                    );
+                }
+            } else {
+                self.add_recent_message(&info.chat, &message_id, &record.message, None)
+                    .await;
+            }
+        }
 
         // When message was found via alternate PN<->LID key, the Signal session
         // lives in the stored message's namespace (not the receipt's). Build the

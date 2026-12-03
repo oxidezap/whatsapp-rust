@@ -620,6 +620,7 @@ pub mod usync;
 pub(crate) mod appstate_known_verbs;
 
 pub mod features;
+pub use features::PushNameOutcome;
 pub use features::{
     AppStateError, AppStateResyncMode, AppStateResyncReport, AppStateSettings,
     BUSINESS_PROFILE_MAX_WEBSITES, Blocking, BlockingError, BlocklistEntry, BotDefault, BotList,
@@ -665,9 +666,8 @@ pub use features::{
 };
 pub use features::{CreatedEvent, CreatedPoll, EventRef, MexDoc, MexOperation, PollRef};
 pub use features::{
-    PushNameOutcome, Scheduled, ScheduledAcknowledgement, ScheduledCryptoError, ScheduledError,
-    ScheduledMessage, ScheduledMessageMetadata, ScheduledRevealKey, ScheduledSendResult,
-    UnscheduledSendResult,
+    Scheduled, ScheduledAcknowledgement, ScheduledCryptoError, ScheduledError, ScheduledMessage,
+    ScheduledMessageMetadata, ScheduledRevealKey, ScheduledSendResult, UnscheduledSendResult,
 };
 
 pub use features::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};

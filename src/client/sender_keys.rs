@@ -10,6 +10,7 @@ use super::Client;
 pub(crate) struct RetryRecord {
     pub(crate) message: wa::Message,
     pub(crate) scheduled: Option<crate::features::scheduled::ScheduledRetry>,
+    pub(crate) consumed: bool,
 }
 
 impl RetryRecord {
@@ -18,6 +19,7 @@ impl RetryRecord {
         Ok(Self {
             message: waproto::codec::message_decode(payload)?,
             scheduled,
+            consumed: false,
         })
     }
 }
@@ -382,7 +384,7 @@ impl Client {
         to: &Jid,
         id: &str,
     ) -> Option<(wa::Message, Option<Jid>)> {
-        self.take_retry_record(to, id)
+        self.lookup_retry_record(to, id, true)
             .await
             .map(|(record, alt)| (record.message, alt))
     }
@@ -396,13 +398,14 @@ impl Client {
     /// matched -- the caller should use it for session operations instead of
     /// `resolve_encryption_jid` (which would map back to the primary).
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.take_recent_message", level = "debug", skip_all, fields(peer = %to.observe())))]
-    pub(crate) async fn take_retry_record(
+    pub(crate) async fn lookup_retry_record(
         &self,
         to: &Jid,
         id: &str,
+        consume: bool,
     ) -> Option<(RetryRecord, Option<Jid>)> {
         let primary_key = self.make_chat_message_id(to, id).await;
-        if let Some(msg) = self.try_take_by_key(&primary_key).await {
+        if let Some(msg) = self.retry_by_key(&primary_key, consume).await {
             return Some((msg, None));
         }
 
@@ -427,12 +430,51 @@ impl Client {
                 chat: alt_chat,
                 id: primary_key.id,
             };
-            if let Some(msg) = self.try_take_by_key(&alt_key).await {
+            if let Some(msg) = self.retry_by_key(&alt_key, consume).await {
                 return Some((msg, Some(alt_key.chat)));
             }
         }
 
         None
+    }
+
+    async fn retry_by_key(&self, key: &ChatMessageId, consume: bool) -> Option<RetryRecord> {
+        use wacore::store::error::StoreError;
+        if consume {
+            return self.try_take_by_key(key).await;
+        }
+        if let Some(record) = self.peek_by_key(key).await {
+            return Some(record);
+        }
+        let chat = key.chat.to_string();
+        match self
+            .persistence_manager
+            .backend()
+            .get_sent_message(&chat, &key.id)
+            .await
+        {
+            Ok(Some(bytes)) => RetryRecord::decode(&bytes)
+                .inspect_err(|error| {
+                    log::warn!(
+                        "Failed to decode DB message for {}:{}: {error}",
+                        key.chat.observe(),
+                        key.id
+                    );
+                })
+                .ok(),
+            Ok(None) => None,
+            Err(StoreError::Io(error)) if error.kind() == std::io::ErrorKind::Unsupported => {
+                self.try_take_by_key(key).await
+            }
+            Err(error) => {
+                log::warn!(
+                    "Failed to read sent message from DB for {}:{}: {error}",
+                    key.chat.observe(),
+                    key.id
+                );
+                None
+            }
+        }
     }
 
     /// Look up and consume a message by exact `ChatMessageId` (L1 cache then DB).
@@ -442,7 +484,7 @@ impl Client {
 
         // L1 cache check (if capacity > 0)
         if has_l1_cache && let Some(bytes) = self.recent_messages.remove(key).await {
-            if let Ok(msg) = RetryRecord::decode(bytes.as_slice()) {
+            if let Ok(mut msg) = RetryRecord::decode(bytes.as_slice()) {
                 // A schedule inserted between peek and take already has a durable
                 // copy. A detached delete can race the retry handler's re-store.
                 if msg.scheduled.is_some() {
@@ -461,6 +503,7 @@ impl Client {
                         }
                     }))
                     .detach();
+                msg.consumed = true;
                 return Some(msg);
             }
             log::warn!(
@@ -478,7 +521,10 @@ impl Client {
             .await
         {
             Ok(Some(bytes)) => match RetryRecord::decode(bytes.as_slice()) {
-                Ok(msg) => Some(msg),
+                Ok(mut msg) => {
+                    msg.consumed = true;
+                    Some(msg)
+                }
                 Err(e) => {
                     log::warn!(
                         "Failed to decode DB message for {}:{}: {}",
@@ -513,12 +559,7 @@ impl Client {
             .map(|(record, alt)| (record.message, alt))
     }
 
-    /// Non-consuming variant of [`Self::take_retry_record`]: returns the cached
-    /// message (and the alternate-namespace chat it matched, if any) WITHOUT
-    /// removing it from L1 or touching the DB. The retry handler uses this so a
-    /// resend doesn't decode-then-re-encode the message and churn the DB (delete +
-    /// re-store) on every retry. Returns `None` on an L1 miss (including DB-only
-    /// mode, capacity 0); the caller falls back to take + re-add there.
+    #[cfg(test)]
     pub(crate) async fn peek_retry_record(
         &self,
         to: &Jid,
@@ -548,9 +589,7 @@ impl Client {
         None
     }
 
-    /// L1-only, non-consuming lookup. Returns `None` when L1 is disabled
-    /// (capacity 0) or misses; the DB is intentionally not read here so the caller
-    /// can fall back to the consuming take + re-add path.
+    /// Non-consuming lookup in the optional L1 cache.
     async fn peek_by_key(&self, key: &ChatMessageId) -> Option<RetryRecord> {
         if !self.cache_config.recent_messages_enabled {
             return None;
@@ -770,6 +809,37 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[tokio::test]
+    async fn scheduled_retry_lookup_leaves_durable_record_in_place() {
+        use crate::features::scheduled::{ScheduledKind, ScheduledRetry};
+        let client = create_test_client().await;
+        assert!(!client.cache_config.recent_messages_enabled);
+        let chat: Jid = "120363000000000001@g.us".parse().unwrap();
+        let message = waproto::whatsapp::Message::default();
+        let scheduled_at = client.runtime.wall_time_secs() + 1_000;
+        let retry = ScheduledRetry {
+            kind: ScheduledKind::Video,
+            scheduled_at,
+        };
+        let id = "SCHEDULE-READ";
+        client
+            .store_scheduled_retry(&chat, id, &message, retry)
+            .await
+            .unwrap();
+        let original = client.recent_message_bytes(&chat, id).await.unwrap();
+        for _ in 0..2 {
+            let (record, _) = client.lookup_retry_record(&chat, id, false).await.unwrap();
+            assert!(!record.consumed);
+            let retry = record.scheduled.unwrap();
+            assert_eq!(retry.kind, ScheduledKind::Video);
+            assert_eq!(retry.scheduled_at, scheduled_at);
+            assert_eq!(
+                client.recent_message_bytes(&chat, id).await.unwrap(),
+                original
+            );
+        }
     }
 
     #[tokio::test]

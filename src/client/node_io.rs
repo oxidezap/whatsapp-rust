@@ -2440,6 +2440,27 @@ impl Client {
         waiter: PhashWaiter,
         group_devices: Option<crate::send::group_repair::GroupSendSnapshot>,
     ) {
+        self.check_phash_against_ack_inner(node, waiter, group_devices, None);
+    }
+
+    pub(crate) fn check_scheduled_phash(
+        self: &Arc<Self>,
+        node: &wacore_binary::NodeRef<'_>,
+        repair: crate::send::ScheduledAckRepair,
+        scheduled: Option<Box<crate::send::ScheduledDmRepair>>,
+    ) {
+        if self.connection_generation.load(Ordering::Acquire) == repair.generation {
+            self.check_phash_against_ack_inner(node, repair.waiter, repair.group, scheduled);
+        }
+    }
+
+    fn check_phash_against_ack_inner(
+        self: &Arc<Self>,
+        node: &wacore_binary::NodeRef<'_>,
+        waiter: PhashWaiter,
+        group_devices: Option<crate::send::group_repair::GroupSendSnapshot>,
+        scheduled: Option<Box<crate::send::ScheduledDmRepair>>,
+    ) {
         let Some(server) = node.get_attr("phash") else {
             return;
         };
@@ -2447,7 +2468,12 @@ impl Client {
             return;
         }
         let generation = group_devices.as_ref().map_or_else(
-            || self.connection_generation.load(Ordering::Acquire),
+            || {
+                scheduled.as_ref().map_or_else(
+                    || self.connection_generation.load(Ordering::Acquire),
+                    |scheduled| scheduled.generation,
+                )
+            },
             |sent| sent.connection_generation,
         );
         if self.connection_generation.load(Ordering::Acquire) != generation {
@@ -2463,7 +2489,8 @@ impl Client {
             .flatten();
         let unreached = waiter.dm_unreached;
         let shutdown = self.connection_shutdown_signal();
-        let group_abort = group_devices.as_ref().and(message_id.as_deref()).map(|id| {
+        let tracked_repair = group_devices.is_some() || scheduled.is_some();
+        let group_abort = message_id.as_deref().filter(|_| tracked_repair).map(|id| {
             self.pending_group_device_resync
                 .start_message(generation, &waiter.jid, id)
         });
@@ -2511,6 +2538,7 @@ impl Client {
                         message_id,
                         addressed,
                         unreached,
+                        scheduled,
                     }),
                     _ => None,
                 };
