@@ -1157,7 +1157,10 @@ pub(crate) struct DmDeltaResend<'a> {
     pub(crate) addressed: std::sync::Arc<wacore::send::ResolvedDmDevices>,
     /// The subset of `addressed` that produced no `<enc>`, so holds no copy.
     pub(crate) unreached: Vec<Jid>,
-    pub(crate) scheduled: Option<Box<ScheduledDmRepair>>,
+    pub(crate) scheduled: Option<(
+        Box<ScheduledDmRepair>,
+        std::sync::Arc<futures::future::AbortHandle>,
+    )>,
 }
 
 /// Result of a successfully sent message.
@@ -2703,9 +2706,16 @@ impl Client {
             uncovered.len(),
             message_id = ObservedId::new(message_id)
         );
-        if let Some(scheduled) = scheduled {
+        if let Some((scheduled, reservation)) = scheduled {
             if let Err(error) = self
-                .resend_scheduled_dm(chat, &recipient_bare, message_id, uncovered, *scheduled)
+                .resend_scheduled_dm(
+                    chat,
+                    &recipient_bare,
+                    message_id,
+                    uncovered,
+                    *scheduled,
+                    reservation,
+                )
                 .await
             {
                 log::warn!("Scheduled DM phash repair failed: {error}");
@@ -2829,6 +2839,7 @@ impl Client {
         message_id: &str,
         uncovered: Vec<Jid>,
         scheduled: ScheduledDmRepair,
+        reservation: std::sync::Arc<futures::future::AbortHandle>,
     ) -> Result<(), SendError> {
         use std::sync::atomic::Ordering;
         if self.connection_generation.load(Ordering::Acquire) != scheduled.generation {
@@ -2914,7 +2925,7 @@ impl Client {
         }
         self.send_node_observed_in_scope(
             pending.confirm(confirmation).into_payload(),
-            None,
+            Some(Box::new(group_repair::RepairPublication(reservation))),
             scheduled.generation,
             socket,
         )
@@ -7157,7 +7168,7 @@ mod tests {
             let group = group.clone();
             async move {
                 client
-                    .repair_group_message(&group, "LIDREPAIR1", snapshot, generation)
+                    .repair_group_message(&group, "LIDREPAIR1", snapshot, generation, None)
                     .await
             }
         });
@@ -11405,6 +11416,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scheduled_unschedule_cancels_repairs_before_its_ack_and_survives_caller_drop() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let id = crate::MessageId::new("SCHEDULE-WAITING-FOR-CANCEL-ACK").unwrap();
+        let generation = client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let (_, repair) =
+            client
+                .pending_group_device_resync
+                .start_message(generation, &peer, id.as_str());
+
+        let index = transport.sent_count();
+        let task = tokio::spawn(async move {
+            let target = crate::MessageRef::new(&peer, id, None, true).unwrap();
+            client.scheduled().unschedule(&target, "test-key").await
+        });
+        let wire = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            crate::test_utils::decode_sent_iq(&transport, index),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            wire.get().attrs().optional_string("edit").as_deref(),
+            Some("7")
+        );
+        assert!(!task.is_finished());
+        assert!(repair.is_aborted());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+    }
+
+    #[tokio::test]
     async fn scheduled_dm_phash_resend_preserves_publication_and_targets_only_the_missed_device() {
         use crate::features::scheduled::{ScheduledKind, ScheduledRetry, ScheduledWire};
 
@@ -11448,7 +11493,14 @@ mod tests {
             let capture =
                 client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
             client
-                .resend_scheduled_dm(&peer, &peer_lid, id, vec![missed.clone()], repair)
+                .resend_scheduled_dm(
+                    &peer,
+                    &peer_lid,
+                    id,
+                    vec![missed.clone()],
+                    repair,
+                    Arc::new(futures::future::AbortHandle::new_pair().0),
+                )
                 .await
                 .unwrap();
             let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
@@ -11616,13 +11668,15 @@ mod tests {
                 &fixture.group,
                 ids[0],
                 snapshots[0].clone(),
-                generation
+                generation,
+                None,
             ),
             fixture.client.repair_group_message(
                 &fixture.group,
                 ids[1],
                 snapshots[1].clone(),
-                generation
+                generation,
+                None,
             ),
         );
         first.unwrap();

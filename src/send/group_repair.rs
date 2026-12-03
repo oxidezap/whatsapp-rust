@@ -73,6 +73,22 @@ pub(crate) struct GroupSendSnapshot {
     pub(crate) addressing_mode: AddressingMode,
 }
 
+pub(super) struct RepairPublication(pub Arc<futures::future::AbortHandle>);
+
+impl wacore::socket::noise_socket::SendObserver for RepairPublication {
+    fn frame_policy(&self) -> wacore::socket::noise_socket::SendFramePolicy {
+        use wacore::socket::noise_socket::SendFramePolicy;
+        if self.0.is_aborted() {
+            SendFramePolicy::Discard
+        } else {
+            SendFramePolicy::Batch
+        }
+    }
+
+    fn sending(&self) {}
+    fn sent(&self) {}
+}
+
 #[derive(Default)]
 pub(crate) struct GroupRepair {
     entries: Mutex<HashMap<(u64, Jid), Refresh>>,
@@ -344,6 +360,7 @@ impl Client {
         message_id: &str,
         sent: GroupSendSnapshot,
         generation: u64,
+        reservation: Option<&Arc<futures::future::AbortHandle>>,
     ) -> Result<(), crate::send::SendError> {
         let socket = self.get_noise_socket()?;
         if !self.refresh_group_for_repair(group, generation).await {
@@ -543,9 +560,14 @@ impl Client {
         }
         // Pin publication to the socket that owned the ack, even if reconnect races this poll.
         let plaintext = self.marshal_node_for_send(node.children(children).build())?;
-        socket
-            .encrypt_and_send(bytes::Bytes::from(plaintext))
+        let observer = scheduled.and(reservation).map(|reservation| {
+            Box::new(RepairPublication(Arc::clone(reservation)))
+                as Box<dyn wacore::socket::noise_socket::SendObserver>
+        });
+        let receiver = socket
+            .enqueue_send_observed(bytes::Bytes::from(plaintext), observer)
             .await?;
+        wacore::socket::noise_socket::NoiseSocket::await_send(receiver).await?;
         Ok(())
     }
 }
@@ -574,7 +596,7 @@ mod tests {
             message_secret: None,
             addressing_mode: AddressingMode::Pn,
         };
-        let repair = client.repair_group_message(&group, "NOHISTORY", sent, generation);
+        let repair = client.repair_group_message(&group, "NOHISTORY", sent, generation, None);
         futures::pin_mut!(repair);
         assert!(poll_fn(|cx| Poll::Ready(repair.as_mut().poll(cx).is_pending())).await);
         *result = Some(true);
@@ -878,7 +900,7 @@ mod tests {
             } else {
                 None
             };
-            let repair = client.repair_group_message(&group, "CONTINUITY", sent, generation);
+            let repair = client.repair_group_message(&group, "CONTINUITY", sent, generation, None);
             futures::pin_mut!(repair);
             if during_repair {
                 assert!(futures::poll!(repair.as_mut()).is_pending());

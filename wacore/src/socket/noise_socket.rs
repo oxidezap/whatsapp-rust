@@ -89,9 +89,24 @@ impl std::error::Error for SharedSendFailure {
     }
 }
 
+/// The action taken for an observed frame before the writer consumes a nonce.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendFramePolicy {
+    Batch,
+    /// Flush through this frame before evaluating any later observer.
+    FlushAfter,
+    /// Reject the frame before encryption.
+    Discard,
+}
+
 /// Per-frame ownership transferred to the socket job, not to its waiter.
 /// Implementations can release an unsent/failed reservation in `Drop`.
 pub trait SendObserver: crate::sync_marker::MaybeSendSync {
+    /// Evaluated in queue order, before the writer encrypts the frame.
+    fn frame_policy(&self) -> SendFramePolicy {
+        SendFramePolicy::Batch
+    }
+
     /// Called immediately before the frame's transport write begins.
     fn sending(&self);
     /// Called after that write succeeds, even if the caller was cancelled.
@@ -306,28 +321,38 @@ impl NoiseSocket {
                         },
                     observer,
                 } = job;
-                // Cloned before the plaintext is consumed, dropped again if the
-                // frame never makes it into the buffer.
-                let to_observe = match sent_frames.as_deref() {
-                    Some(tap) if tap.enabled() => Some(plaintext.clone()),
-                    _ => None,
-                };
-                match Self::encrypt_next_frame(&runtime, &mut encoder, plaintext, &mut out_buf)
-                    .await
-                {
-                    Ok(wire_len) => {
-                        batch_wire_len += wire_len;
-                        waiters.push((response_tx, wire_len, observer));
-                        if let Some(plaintext) = to_observe {
-                            observed.push(plaintext);
+                let policy = observer
+                    .as_ref()
+                    .map_or(SendFramePolicy::Batch, |observer| observer.frame_policy());
+                if policy == SendFramePolicy::Discard {
+                    let _ = response_tx.send(Err(EncryptSendError::cancelled()));
+                } else {
+                    // Cloned before the plaintext is consumed, dropped again if the
+                    // frame never makes it into the buffer.
+                    let to_observe = match sent_frames.as_deref() {
+                        Some(tap) if tap.enabled() => Some(plaintext.clone()),
+                        _ => None,
+                    };
+                    match Self::encrypt_next_frame(&runtime, &mut encoder, plaintext, &mut out_buf)
+                        .await
+                    {
+                        Ok(wire_len) => {
+                            batch_wire_len += wire_len;
+                            waiters.push((response_tx, wire_len, observer));
+                            if let Some(plaintext) = to_observe {
+                                observed.push(plaintext);
+                            }
+                        }
+                        Err(err) => {
+                            // The failing frame wrote nothing into `out_buf`, so
+                            // any earlier frames in the batch are intact and can
+                            // still be sent. Stop packing more work in, deliver
+                            // the error to this caller, and flush what we have.
+                            encrypt_failure = Some((response_tx, err));
+                            break;
                         }
                     }
-                    Err(err) => {
-                        // The failing frame wrote nothing into `out_buf`, so
-                        // any earlier frames in the batch are intact and can
-                        // still be sent. Stop packing more work in, deliver
-                        // the error to this caller, and flush what we have.
-                        encrypt_failure = Some((response_tx, err));
+                    if policy == SendFramePolicy::FlushAfter {
                         break;
                     }
                 }
@@ -645,6 +670,74 @@ mod tests {
             SocketError::Cipher(NoiseError::CounterExhausted)
         ));
     }
+    #[tokio::test]
+    async fn flush_boundary_invalidates_a_later_frame_before_encryption() {
+        use crate::socket::error::EncryptSendErrorKind;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Cancel(Arc<AtomicBool>);
+        impl SendObserver for Cancel {
+            fn frame_policy(&self) -> SendFramePolicy {
+                SendFramePolicy::FlushAfter
+            }
+            fn sending(&self) {
+                self.0.store(true, Ordering::Release);
+            }
+            fn sent(&self) {}
+        }
+
+        struct Repair(Arc<AtomicBool>);
+        impl SendObserver for Repair {
+            fn frame_policy(&self) -> SendFramePolicy {
+                if self.0.load(Ordering::Acquire) {
+                    SendFramePolicy::Discard
+                } else {
+                    SendFramePolicy::Batch
+                }
+            }
+            fn sending(&self) {}
+            fn sent(&self) {}
+        }
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = async_channel::bounded(3);
+        let mut outcomes = Vec::new();
+        for observer in [
+            Some(Box::new(Cancel(Arc::clone(&cancelled))) as Box<dyn SendObserver>),
+            Some(Box::new(Repair(cancelled)) as Box<dyn SendObserver>),
+            None,
+        ] {
+            let (response_tx, response_rx) = oneshot::channel();
+            sender
+                .try_send(ObservedSendJob {
+                    job: SendJob {
+                        plaintext: bytes::Bytes::from_static(b"payload"),
+                        response_tx,
+                    },
+                    observer,
+                })
+                .ok()
+                .unwrap();
+            outcomes.push(response_rx);
+        }
+        drop(sender);
+        NoiseSocket::sender_task(
+            Arc::new(TestRuntime),
+            Arc::new(DummyTransport),
+            FrameEncoder::new(NoiseCipher::new(&[0; 32]).unwrap()),
+            receiver,
+            SendObservers::default(),
+        )
+        .await;
+        let [cancel, repair, next] = <[_; 3]>::try_from(outcomes).unwrap();
+        NoiseSocket::await_send(cancel).await.unwrap();
+        assert!(matches!(
+            NoiseSocket::await_send(repair).await.unwrap_err().kind(),
+            EncryptSendErrorKind::Cancelled
+        ));
+        NoiseSocket::await_send(next).await.unwrap();
+    }
+
     #[cfg(all(target_pointer_width = "64", not(target_arch = "wasm32")))]
     #[test]
     fn sender_future_stays_within_baseline_budget() {

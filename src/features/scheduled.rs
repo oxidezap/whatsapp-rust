@@ -141,11 +141,11 @@ impl Scheduled<'_> {
                 PublishedSchedule {
                     sent_at,
                     node,
-                    stanza_type: kind.stanza_type(),
-                    edit: None,
-                    content: Some(wire),
+                    action: ScheduleAction::Publish {
+                        wire,
+                        key: &sealed.reveal_key,
+                    },
                 },
-                Some(&sealed.reveal_key),
             )
             .await?;
         Ok(ScheduledSendResult {
@@ -184,20 +184,10 @@ impl Scheduled<'_> {
                 PublishedSchedule {
                     sent_at: SendInstant::from_runtime(&self.client.runtime),
                     node: scheduled::unschedule_meta(reveal_key_id),
-                    stanza_type: StanzaType::Text,
-                    edit: Some(EditAttribute::SenderRevoke),
-                    content: None,
+                    action: ScheduleAction::Cancel(target.id()),
                 },
-                None,
             )
             .await?;
-        if matches!(
-            acknowledgement,
-            ScheduledAcknowledgement::Accepted | ScheduledAcknowledgement::Indeterminate
-        ) {
-            self.client
-                .cancel_group_message_repair(target.chat(), target.id().as_str());
-        }
         Ok(UnscheduledSendResult {
             send,
             acknowledgement,
@@ -208,8 +198,7 @@ impl Scheduled<'_> {
         &self,
         to: Jid,
         message: wa::Message,
-        publication: PublishedSchedule,
-        key: Option<&ScheduledRevealKey>,
+        publication: PublishedSchedule<'_>,
     ) -> Result<(SendResult, ScheduledAcknowledgement, Option<Jid>), ScheduledError> {
         let client = self.client;
         client.require_pn().map_err(SendError::from)?;
@@ -223,20 +212,37 @@ impl Scheduled<'_> {
             message_id.as_str().to_owned(),
             generation,
         );
-        if let Some(content) = &publication.content {
-            client
-                .store_scheduled_retry(&to, message_id.as_str(), &message, content.retry)
-                .await
-                .map_err(|error| SendError::Store(wacore::error::BoxedErrorSource::new(error)))?;
-        }
+        let write_started = Arc::new(AtomicBool::new(false));
+        let (wire, key, stanza_type, edit, cancel) = match publication.action {
+            ScheduleAction::Publish { wire, key } => {
+                client
+                    .store_scheduled_retry(&to, message_id.as_str(), &message, wire.retry)
+                    .await
+                    .map_err(|error| {
+                        SendError::Store(wacore::error::BoxedErrorSource::new(error))
+                    })?;
+                let stanza_type = wire.stanza_type();
+                (Some(wire), Some(key), stanza_type, None, None)
+            }
+            ScheduleAction::Cancel(target) => (
+                None,
+                None,
+                StanzaType::Text,
+                Some(EditAttribute::SenderRevoke),
+                Some(CancelRepair {
+                    client: client.self_weak.get().cloned().unwrap_or_default(),
+                    chat: to.clone(),
+                    target: target.clone(),
+                }),
+            ),
+        };
         let mut author = None;
-        let capture_author = to.is_group() && publication.content.is_some();
+        let capture_author = to.is_group() && wire.is_some();
         let mut ack_context = SendAckContext {
             expected_phash: None,
-            scheduled: publication.content,
+            scheduled: wire,
             repair: None,
         };
-        let write_started = Arc::new(AtomicBool::new(false));
         let publication = client
             .send_message_impl(
                 to.clone(),
@@ -244,13 +250,14 @@ impl Scheduled<'_> {
                 SendPipelineOptions {
                     sent_at: Some(publication.sent_at),
                     request_id: Some(message_id.as_str()),
-                    edit: publication.edit,
+                    edit,
                     extra_stanza_nodes: vec![publication.node],
-                    stanza_type: Some(publication.stanza_type),
+                    stanza_type: Some(stanza_type),
                     caller_ack: Some(&mut ack_context),
-                    send_observer: Some(Box::new(ScheduledWriteObserver(Arc::clone(
-                        &write_started,
-                    )))),
+                    send_observer: Some(Box::new(ScheduledWriteObserver {
+                        started: Arc::clone(&write_started),
+                        cancel,
+                    })),
                     creation_sender: capture_author.then_some(&mut author),
                     ..Default::default()
                 },
@@ -316,22 +323,51 @@ impl Scheduled<'_> {
     }
 }
 
-struct ScheduledWriteObserver(Arc<AtomicBool>);
+struct CancelRepair {
+    client: std::sync::Weak<Client>,
+    chat: Jid,
+    target: crate::MessageId,
+}
+
+struct ScheduledWriteObserver {
+    started: Arc<AtomicBool>,
+    cancel: Option<CancelRepair>,
+}
 
 impl wacore::socket::noise_socket::SendObserver for ScheduledWriteObserver {
+    fn frame_policy(&self) -> wacore::socket::noise_socket::SendFramePolicy {
+        use wacore::socket::noise_socket::SendFramePolicy;
+        if self.cancel.is_some() {
+            SendFramePolicy::FlushAfter
+        } else {
+            SendFramePolicy::Batch
+        }
+    }
+
     fn sending(&self) {
-        self.0.store(true, Ordering::Release);
+        self.started.store(true, Ordering::Release);
+        if let Some(cancel) = &self.cancel
+            && let Some(client) = cancel.client.upgrade()
+        {
+            client.cancel_group_message_repair(&cancel.chat, cancel.target.as_str());
+        }
     }
 
     fn sent(&self) {}
 }
 
-struct PublishedSchedule {
+enum ScheduleAction<'a> {
+    Publish {
+        wire: ScheduledWire,
+        key: &'a ScheduledRevealKey,
+    },
+    Cancel(&'a crate::MessageId),
+}
+
+struct PublishedSchedule<'a> {
     sent_at: SendInstant,
     node: Node,
-    stanza_type: StanzaType,
-    edit: Option<EditAttribute>,
-    content: Option<ScheduledWire>,
+    action: ScheduleAction<'a>,
 }
 
 pub(crate) struct ScheduledWire {

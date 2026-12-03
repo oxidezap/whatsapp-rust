@@ -2524,7 +2524,13 @@ impl Client {
                         return;
                     }
                     let timeout = client.runtime.sleep(remaining);
-                    let repair = client.repair_group_message(&waiter.jid, id, devices, generation);
+                    let repair = client.repair_group_message(
+                        &waiter.jid,
+                        id,
+                        devices,
+                        generation,
+                        group_handle.as_ref(),
+                    );
                     futures::pin_mut!(repair, timeout);
                     if let futures::future::Either::Left((Err(error), _)) =
                         futures::future::select(repair, timeout).await
@@ -2538,7 +2544,7 @@ impl Client {
                         message_id,
                         addressed,
                         unreached,
-                        scheduled,
+                        scheduled: scheduled.zip(group_handle.as_ref().cloned()),
                     }),
                     _ => None,
                 };
