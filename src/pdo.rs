@@ -3724,9 +3724,15 @@ mod tests {
                     .await
             );
 
+            let held = client.snapshot_recovery().lock.lock().await;
             client
                 .handle_pdo_response(&response, &MessageInfo::default())
                 .await;
+            crate::test_utils::poll_until("the selected snapshot reply to start", || {
+                Arc::strong_count(&client.snapshot_recovery().lock) > 1
+            })
+            .await;
+            drop(held);
             wait_for_recoveries(&client).await;
 
             assert_eq!(regular_low_state(&client).await.version, 8);
