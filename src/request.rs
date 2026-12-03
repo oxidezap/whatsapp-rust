@@ -541,17 +541,16 @@ impl Client {
 
     fn prepare_iq_node(
         &self,
-        query: InfoQuery<'_>,
+        mut query: InfoQuery<'_>,
         attributes: IqAttributes,
     ) -> (Duration, String, Node) {
         let timeout = query.timeout.unwrap_or(DEFAULT_IQ_TIMEOUT);
         let req_id = query
             .id
-            .clone()
+            .take()
             .unwrap_or_else(|| self.generate_request_id());
         let node = with_iq_attributes(
-            self.request_utils
-                .build_iq_node(query, Some(req_id.clone())),
+            RequestUtils::build_iq_node_with_id(query, req_id.as_str().into()),
             attributes,
         );
         (timeout, req_id, node)
@@ -648,10 +647,11 @@ impl Client {
         let request = if spec.uses_contextual_response() {
             Some(match &mut prepared {
                 PreparedIq::Query(iq) => {
-                    req_id = iq.id.get_or_insert(req_id).clone();
+                    if let Some(id) = iq.id.take() {
+                        req_id = id;
+                    }
                     with_iq_attributes(
-                        self.request_utils
-                            .build_iq_node((**iq).clone(), Some(req_id.clone())),
+                        RequestUtils::build_iq_node_with_id((**iq).clone(), req_id.as_str().into()),
                         attributes,
                     )
                 }
@@ -775,11 +775,10 @@ impl Client {
                 Box::pin(async move { self.send_raw_bytes(buf).await }),
             ),
             PreparedIq::Query(iq) => {
-                let mut iq = *iq;
+                let iq = *iq;
                 let timeout = iq.timeout.unwrap_or(DEFAULT_IQ_TIMEOUT);
-                iq.id = Some(req_id.clone());
                 let node = with_iq_attributes(
-                    self.request_utils.build_iq_node(iq, Some(req_id.clone())),
+                    RequestUtils::build_iq_node_with_id(iq, req_id.as_str().into()),
                     attributes,
                 );
                 (timeout, Box::pin(async move { self.send_node(node).await }))
@@ -1174,6 +1173,37 @@ mod tests {
             assert!(client.response_waiters_guard().is_empty());
             assert_eq!(client.stream_waiter_count.load(Ordering::Acquire), 0);
         }
+    }
+
+    #[test]
+    fn generating_a_request_id_allocates_only_its_output() {
+        let requests = super::RequestUtils::new("255.255".into());
+        assert_eq!(
+            crate::test_alloc::min_live((i64::MAX, 1), || requests.generate_request_id()).1,
+            1,
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_iq_node_reuses_the_supplied_request_id_allocation() {
+        let client = crate::test_utils::create_test_client().await;
+        let mut query = super::InfoQuery::get(
+            "ping",
+            wacore_binary::Jid::new("", wacore_binary::Server::Pn),
+            None,
+        );
+        let id = String::from("supplied-request-id");
+        let original = id.as_ptr();
+        query.id = Some(id);
+        let (_, request_id, node) = client.prepare_iq_node(query, &[]);
+        assert_eq!(request_id.as_ptr(), original);
+        let node = node.as_node_ref();
+        assert_eq!(
+            node.get_attr(IQ_ID_ATTR)
+                .map(|value| value.as_str())
+                .as_deref(),
+            Some(request_id.as_str()),
+        );
     }
 
     #[tokio::test]
