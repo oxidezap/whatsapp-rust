@@ -19,14 +19,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   PROTOC_VERSION: '3.25.3'
-  SCCACHE_VERSION: 'v0.19.0'
-  SCCACHE_GHA_ENABLED: "true"
-  RUSTC_WRAPPER: "sccache"
-  # The target dir is restored fresh each run (Swatinem cache), so incremental
-  # state is always cold and only bloats artifacts; worse, sccache refuses to
-  # cache incremental compilations, so leaving it on excludes the workspace
-  # crates from caching entirely.
-  CARGO_INCREMENTAL: "0"
 
 jobs:
   e2e:
@@ -70,19 +62,12 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-nextest
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          version: ${{ env.SCCACHE_VERSION }}
-      # Cache the target dir too: sccache can't cache proc-macros, build scripts
-      # or bins (linker-output crate types), and those recompile every run.
-      # Swatinem restores them; sccache still fills in after a Cargo.lock change.
-      - name: Cache Rust build (registry + target)
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-targets: "true"
+          cache-generation: rust-ci-e2e
       - name: Wait for mock server
-        run: cargo xt ci workflow wait-for-mock
+        run: mbx xt ci workflow wait-for-mock
       # The `e2e` nextest profile (.config/nextest.toml) carries the hang guard.
       # No `--nocapture`: nextest captures per test and replays the output of the
       # failures only, so a red run is readable instead of 25 interleaved logs.
@@ -92,7 +77,7 @@ jobs:
           RUST_LOG: info
           NEXTEST_PROFILE: e2e
           TEST_TIMINGS_DIR: ${{ runner.temp }}/test-timings
-        run: cargo xt ci nextest-timed e2e -- -p e2e-tests
+        run: mbx xt ci nextest-timed e2e -- -p e2e-tests
       - name: Publish test timings
         if: always()
         uses: actions/upload-artifact@v7

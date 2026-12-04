@@ -581,6 +581,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::disallowed_methods)]
     fn missing_or_pending_results_cannot_satisfy_the_gate() {
         let (mut runs, mut jobs) = fixture();
         assert!(exercise(runs.clone(), json!([{"jobs":[]}])).is_err());
