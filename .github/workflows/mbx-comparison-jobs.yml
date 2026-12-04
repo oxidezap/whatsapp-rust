@@ -21,6 +21,7 @@ env:
   PROTOC_VERSION: '3.25.3'
   SCCACHE_VERSION: 'v0.19.0'
 
+# Keep the test, timing upload and doctest steps aligned with Build & Test in main.yml.
 jobs:
   test-previous:
     name: previous / Build & Test
@@ -78,20 +79,6 @@ jobs:
           prefix-key: compare-build-${{ github.run_id }}-${{ github.run_attempt }}
           shared-key: previous-build-test
           save-if: ${{ inputs.seed }}
-      # No separate build step. There used to be one, and it was pure waste: in
-      # three different spellings, `cargo build --all-targets`, `cargo test
-      # --all-targets --no-run`, and finally nextest's own `--no-run` build, the
-      # step below went on to recompile the same thirteen crates anyway. Measured
-      # on the runner with the last of those, which differs from the step below
-      # only by `--no-run`: 223s to build, then 189s recompiling before the first
-      # test ran. Whatever cargo is keying on there, nothing the build step
-      # produced was reusable, so the workspace is compiled once, here.
-      #
-      # What that gives up is a job whose default-feature targets all link:
-      # benches and examples are not test targets, so nextest does not build
-      # them. `Clippy Linter` still compiles them on this same push, and `Build &
-      # Lint (all features)` still links them with all features on. The seam left
-      # is a target that links with all features and not with the default set.
       - name: Run tests
         env:
           NEXTEST_PROFILE: ci
@@ -114,15 +101,7 @@ jobs:
           path: ${{ runner.temp }}/test-timings
           retention-days: 14
           if-no-files-found: warn
-          # v4 artifacts are immutable and scoped to the run, not the attempt,
-          # and `if: always()` means attempt 1 uploaded even when it failed. So
-          # a rerun of a failed job would 409 here and finish red with green
-          # tests, which is the opposite of what these reports are for. Same
-          # reason on every timing upload below and in e2e.yml.
           overwrite: true
-      # nextest cannot run doctests (nextest-rs/nextest#16) and silently reports
-      # none, so they need their own libtest step — the workspace has ~200 doc
-      # examples whose compilation is asserted nowhere else.
       - name: Run doctests
         run: |
           df -Pk .
@@ -177,20 +156,6 @@ jobs:
         with:
           cache-generation: compare-build-${{ github.run_id }}-${{ github.run_attempt }}
           save-on-pull-request: ${{ inputs.seed }}
-      # No separate build step. There used to be one, and it was pure waste: in
-      # three different spellings, `cargo build --all-targets`, `cargo test
-      # --all-targets --no-run`, and finally nextest's own `--no-run` build, the
-      # step below went on to recompile the same thirteen crates anyway. Measured
-      # on the runner with the last of those, which differs from the step below
-      # only by `--no-run`: 223s to build, then 189s recompiling before the first
-      # test ran. Whatever cargo is keying on there, nothing the build step
-      # produced was reusable, so the workspace is compiled once, here.
-      #
-      # What that gives up is a job whose default-feature targets all link:
-      # benches and examples are not test targets, so nextest does not build
-      # them. `Clippy Linter` still compiles them on this same push, and `Build &
-      # Lint (all features)` still links them with all features on. The seam left
-      # is a target that links with all features and not with the default set.
       - name: Run tests
         env:
           NEXTEST_PROFILE: ci
@@ -213,15 +178,7 @@ jobs:
           path: ${{ runner.temp }}/test-timings
           retention-days: 14
           if-no-files-found: warn
-          # v4 artifacts are immutable and scoped to the run, not the attempt,
-          # and `if: always()` means attempt 1 uploaded even when it failed. So
-          # a rerun of a failed job would 409 here and finish red with green
-          # tests, which is the opposite of what these reports are for. Same
-          # reason on every timing upload below and in e2e.yml.
           overwrite: true
-      # nextest cannot run doctests (nextest-rs/nextest#16) and silently reports
-      # none, so they need their own libtest step — the workspace has ~200 doc
-      # examples whose compilation is asserted nowhere else.
       - name: Run doctests
         run: |
           df -Pk .
