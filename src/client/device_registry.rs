@@ -802,7 +802,7 @@ impl Client {
                 // row would accept new trust without proving complete cleanup.
                 // Group refresh may skip this user and still apply valid peers.
                 let wire_address = address.strip_suffix(".0").unwrap_or(&address);
-                let wire_address = wacore::types::jid::status_session_base_name(wire_address)
+                let wire_address = wacore::types::jid::scoped_session_base_name(wire_address)
                     .unwrap_or(wire_address);
                 let jid: Jid = wire_address
                     .parse()
@@ -1411,8 +1411,8 @@ impl Client {
                 let mut jid = Jid::new(key, server);
                 jid.device = device_id;
                 let addr = wacore::types::jid::JidExt::to_protocol_address(&jid);
-                let status = wacore::types::jid::status_session_address(&addr);
-                for addr in std::iter::once(addr).chain(status) {
+                let scoped = wacore::types::jid::scoped_session_addresses(&addr);
+                for addr in std::iter::once(addr).chain(scoped) {
                     self.signal_cache.delete_session(&addr).await;
                     self.signal_cache.delete_identity(&addr).await;
                 }

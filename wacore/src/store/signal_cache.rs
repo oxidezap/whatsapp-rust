@@ -662,7 +662,7 @@ fn protocol_address_matches_user(address: &str, user: &str) -> bool {
 fn is_companion_identity_address(address: &ProtocolAddress) -> bool {
     // A scoped identity is session state, never the ordinary account anchor,
     // including when that session's sender is a primary device.
-    crate::types::jid::status_session_base_name(address.name()).is_some()
+    crate::types::jid::scoped_session_base_name(address.name()).is_some()
         || u32::from(address.device_id()) != 0
         || address.name().contains('@')
             && address
@@ -674,7 +674,7 @@ fn is_companion_identity_address(address: &ProtocolAddress) -> bool {
 }
 
 fn user_of_protocol_address(address: &str) -> &str {
-    let address = crate::types::jid::status_session_base_name(address).unwrap_or(address);
+    let address = crate::types::jid::scoped_session_base_name(address).unwrap_or(address);
     match address.find(['@', ':']) {
         Some(end) => &address[..end],
         None => address,
