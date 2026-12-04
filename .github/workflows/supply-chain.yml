@@ -104,15 +104,16 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen-cli@0.2.129
-      - name: Cache Rust build (registry + target)
-        uses: Swatinem/rust-cache@v2
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          cache-targets: "true"
-          # MSRV and WASM use the same driver toolchain and otherwise write
-          # one immutable cache key. Keep both lanes' build artifacts.
-          key: compatibility-${{ matrix.lane }}
+          cache-generation: rust-ci-qualification-${{ matrix.lane }}
+          toolchain: '1.100.0'
+          incremental: 'false'
+          wrap-cargo: 'true'
+          backend: ${{ inputs.release-check && 'local' || 'github' }}
       - name: Build the qualification driver
-        run: cargo +1.100.0 build --locked -p whatsapp-xtask
+        run: mbx +1.100.0 build --locked -p whatsapp-xtask
       - name: Validate contracts before release
         if: inputs.release-check
         run: target/debug/whatsapp-xtask ci compatibility --release --lane "$LANE" --toolchain "$TOOLCHAIN"

@@ -30,16 +30,18 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: protoc@3.25.3,cargo-nextest
-      - uses: Swatinem/rust-cache@v2
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          shared-key: rederive
-          workspaces: . -> target
+          cache-generation: rust-ci-oracle
+          incremental: 'false'
+          save-on-pull-request: 'true'
       - name: Lint oracle tooling
-        run: cargo clippy --locked --release -p oracle-core -p oracle-cli -p whatsapp-oracle-task --all-targets -- -D warnings
+        run: mbx clippy --locked --release -p oracle-core -p oracle-cli -p whatsapp-oracle-task --all-targets -- -D warnings
       - name: Test native task utilities
-        run: cargo test --locked -p whatsapp-xtask -p xtask-support
+        run: mbx test --locked -p whatsapp-xtask -p xtask-support
       - name: Test oracle task utilities
-        run: cargo test --release --locked -p whatsapp-oracle-task
+        run: mbx test --release --locked -p whatsapp-oracle-task
 
   rederive:
     needs: tooling
@@ -63,11 +65,11 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: protoc@3.25.3,cargo-nextest
-      - uses: Swatinem/rust-cache@v2
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          # Reuse the tooling job's dependencies and the previous job's cache key.
-          shared-key: rederive
-          workspaces: . -> target
+          cache-generation: rust-ci-oracle
+          incremental: 'false'
       - name: Cache pinned WASM captures
         uses: actions/cache@v6
         with:
@@ -77,9 +79,9 @@ jobs:
         # Authenticate release lookup without passing the token to the oracles.
         env:
           GH_TOKEN: ${{ github.token }}
-        run: cargo xt oracle fetch
+        run: mbx xt oracle fetch
       - name: Run complete VoIP conformance gate with slow signaling
-        run: cargo xt oracle conformance --slow
+        run: mbx xt oracle conformance --slow
       - uses: actions/upload-artifact@v7
         # Early failures can precede derivation. Preserve partial evidence on
         # failure, but a successful gate must still produce uploadable evidence.
