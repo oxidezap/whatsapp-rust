@@ -228,6 +228,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "1"
       # Stop storing new cache objects before the build runs out of disk.
       MBX_GC_STORE_RESERVE_SIZE: 16GiB
+      # Cargo rebuilds host metadata in place when the shareable feature set changes.
+      MBX_STORE_HARDLINK: "0"
+      MBX_RESTORE_HARDLINK: "0"
     # Runs on every PR (no voip path filter): the voip-gated code is scattered across the client,
     # handler, send and stanza layers, so enumerating its files in a path filter kept leaking. The
     # webrtc/opus tree compiles once on a populated cache, so the steady-state cost is the
