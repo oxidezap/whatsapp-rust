@@ -29,14 +29,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   PROTOC_VERSION: '3.25.3'
+  # Start with compiler checks and the serde test job to bound cache growth.
+  MBX_VERSION: '2.0.0'
   SCCACHE_VERSION: 'v0.19.0'
-  SCCACHE_GHA_ENABLED: "true"
-  RUSTC_WRAPPER: "sccache"
-  # The target dir is restored fresh each run (Swatinem cache), so incremental
-  # state is always cold and only bloats artifacts; worse, sccache refuses to
-  # cache incremental compilations, so leaving it on excludes the workspace
-  # crates from caching entirely.
-  CARGO_INCREMENTAL: "0"
 
 jobs:
   format:
@@ -54,35 +49,31 @@ jobs:
         with:
           toolchain: 1.100.0
           components: rustfmt
+      - name: Set up Mr. Boxington
+        id: mbx
+        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        with:
+          version: ${{ env.MBX_VERSION }}
+          cache-generation: rust-ci-format
       - name: Select feature shards
         id: crates
-        env:
-          RUSTC_WRAPPER: ""
-        run: cargo xt ci feature-matrix-crates --github-output
+        run: mbx xt ci feature-matrix-crates --github-output
       - name: Check Bartender image pins
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        env:
-          RUSTC_WRAPPER: ""
-        run: cargo xt ci sync-bartender-image --check
+        if: ${{ !cancelled() && steps.mbx.outcome == 'success' }}
+        run: mbx xt ci sync-bartender-image --check
       - name: Check formatting
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: cargo fmt --all -- --check
-      - name: Setup sccache
-        id: sccache
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: ${{ env.SCCACHE_VERSION }}
       # The vendored files must match the pinned whatspec IR. Bound the fetch
       # so a hung external repository cannot stall the whole workflow.
       - name: Check generated artifacts
-        if: ${{ !cancelled() && steps.sccache.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.mbx.outcome == 'success' }}
         timeout-minutes: 15
-        run: cargo run -p whatspec-codegen -- --check
+        run: mbx run -p whatspec-codegen -- --check
       - name: Check protobuf generation and public API
-        if: ${{ !cancelled() && steps.sccache.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.mbx.outcome == 'success' }}
         timeout-minutes: 15
-        run: cargo xt proto-codecs --check
+        run: mbx xt proto-codecs --check
 
   clippy:
     name: Clippy Linter
@@ -103,19 +94,13 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }}
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Set up Mr. Boxington
+        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
-          version: ${{ env.SCCACHE_VERSION }}
-      # Cache the target dir too: sccache can't cache proc-macros, build scripts
-      # or bins (linker-output crate types), and those recompile every run.
-      # Swatinem restores them; sccache still fills in after a Cargo.lock change.
-      - name: Cache Rust build (registry + target)
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-targets: "true"
+          version: ${{ env.MBX_VERSION }}
+          cache-generation: rust-ci-clippy
       - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        run: mbx clippy --all-targets -- -D warnings
 
   test:
     name: Build & Test
@@ -123,6 +108,9 @@ jobs:
     runs-on: ubuntu-24.04
     # Retain backtraces while keeping workspace test artifacts within runner disk limits.
     env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "1"
       CARGO_PROFILE_TEST_DEBUG: "1"
     steps:
@@ -223,21 +211,18 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-nextest
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Set up Mr. Boxington
+        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
-          version: ${{ env.SCCACHE_VERSION }}
-      - name: Cache Rust build (registry + target)
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-targets: "true"
+          version: ${{ env.MBX_VERSION }}
+          cache-generation: rust-ci-waproto-serde
       # No doctest counterpart: the features only swap derives on generated
       # code, whose doc comments `Build & Test` already builds.
       - name: Test waproto serde representations
         env:
           NEXTEST_PROFILE: ci
           TEST_TIMINGS_DIR: ${{ runner.temp }}/test-timings
-        run: cargo xt ci test-waproto-features
+        run: mbx xt ci test-waproto-features
       - name: Publish test timings
         if: always()
         uses: actions/upload-artifact@v7
@@ -255,6 +240,9 @@ jobs:
     # The all-targets build filled the hosted runner's disk on a cold cache.
     # Retain limited debug info for backtraces; keep assertions and optimization defaults.
     env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "1"
       CARGO_PROFILE_TEST_DEBUG: "1"
     # Runs on every PR (no voip path filter): the voip-gated code is scattered across the client,
@@ -325,6 +313,9 @@ jobs:
     # Keep ALSA-dependent builds on a fixed Ubuntu LTS release.
     runs-on: ubuntu-24.04
     env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
       # Broken intra-doc links and malformed doc attributes are only surfaced by
       # rustdoc, never by clippy or rustc, so they need their own gate.
       RUSTDOCFLAGS: "-D warnings"
@@ -376,6 +367,10 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.format.outputs.shards) }}
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -419,7 +414,9 @@ jobs:
       - name: Check each feature
         env:
           FEATURE_CRATES: ${{ join(matrix.shard.crates, ' ') }}
-        run: cargo xt ci check-feature-packages $FEATURE_CRATES
+        run: |
+          read -r -a crates <<< "$FEATURE_CRATES"
+          cargo xt ci check-feature-packages "${crates[@]}"
       - name: Report free disk space
         if: ${{ !cancelled() }}
         run: df -h /
@@ -429,6 +426,9 @@ jobs:
     runs-on: ubuntu-latest
     # Check the published compiler floor independently of the build toolchain.
     env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
       RUSTFLAGS: ""
       NEXTEST_PROFILE: ci
     steps:
