@@ -59,6 +59,7 @@ jobs:
         with:
           cache-generation: rust-ci-connected-retention
           incremental: 'false'
+          save-on-pull-request: 'true'
       - name: Check connected retention inputs
         id: inputs
         env:

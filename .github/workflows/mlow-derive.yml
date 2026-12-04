@@ -33,8 +33,9 @@ jobs:
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx
         with:
-          cache-generation: rust-ci-oracle-tooling
+          cache-generation: rust-ci-oracle
           incremental: 'false'
+          save-on-pull-request: 'true'
       - name: Lint oracle tooling
         run: mbx clippy --locked --release -p oracle-core -p oracle-cli -p whatsapp-oracle-task --all-targets -- -D warnings
       - name: Test native task utilities
@@ -67,7 +68,7 @@ jobs:
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx
         with:
-          cache-generation: rust-ci-oracle-conformance
+          cache-generation: rust-ci-oracle
           incremental: 'false'
       - name: Cache pinned WASM captures
         uses: actions/cache@v6

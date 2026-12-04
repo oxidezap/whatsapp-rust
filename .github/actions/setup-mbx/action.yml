@@ -13,6 +13,9 @@ inputs:
   incremental:
     description: Carry workspace incremental state in the target cache
     default: 'true'
+  save-on-pull-request:
+    description: Save from same-repository pull requests
+    default: 'false'
   save-on-workflow-dispatch:
     description: Save the cache from trusted manual runs
     default: 'false'
@@ -32,6 +35,7 @@ runs:
         backend: ${{ inputs.backend }}
         cache-generation: ${{ inputs.cache-generation }}
         toolchain: ${{ inputs.toolchain }}
+        save-on-pull-request: ${{ inputs.save-on-pull-request }}
         save-on-workflow-dispatch: ${{ inputs.save-on-workflow-dispatch }}
     - if: inputs.backend == 'local'
       shell: bash
