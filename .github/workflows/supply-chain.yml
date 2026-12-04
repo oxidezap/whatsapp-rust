@@ -53,7 +53,7 @@ jobs:
         run: cargo deny --locked --manifest-path tools/oracle-task/Cargo.toml --all-features check
 
   compatibility:
-    name: Compatibility and packages (${{ matrix.lane }})
+    name: ${{ matrix.validation == 'contracts' && 'Compatibility contracts' || 'Packaged consumers' }} (${{ matrix.lane }})
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -70,6 +70,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        lane: [native, msrv, wasm]
+        validation: [contracts, packages]
         include:
           - lane: native
             toolchain: 1.100.0
@@ -81,7 +83,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.validation == 'packages' && 1 || 0 }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -96,6 +98,7 @@ jobs:
         with:
           tool: protoc@${{ env.PROTOC_VERSION }}
       - name: Install cargo-semver-checks
+        if: matrix.validation == 'contracts' && matrix.lane == 'native'
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-semver-checks
@@ -108,29 +111,29 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-targets: "true"
-          # MSRV and WASM use the same driver toolchain and otherwise write
-          # one immutable cache key. Keep both lanes' build artifacts.
-          key: compatibility-${{ matrix.lane }}
+          key: compatibility-${{ matrix.lane }}${{ matrix.validation == 'packages' && '-packages' || '' }}
       - name: Build the qualification driver
         run: cargo +1.100.0 build --locked -p whatsapp-xtask
       - name: Validate contracts before release
-        if: inputs.release-check
+        if: matrix.validation == 'contracts' && inputs.release-check
         run: target/debug/whatsapp-xtask ci compatibility --release --lane "$LANE" --toolchain "$TOOLCHAIN"
       - name: Validate candidate or frozen contracts
-        if: ${{ !inputs.release-check }}
+        if: ${{ matrix.validation == 'contracts' && !inputs.release-check }}
         run: target/debug/whatsapp-xtask ci compatibility --lane "$LANE" --toolchain "$TOOLCHAIN" --preparing-consumers "$PREPARING_CONSUMERS"
       - name: Reclaim completed consumer build artifacts
-        # Package consumers use an independent temporary target directory.
-        # The completed checkout consumers are not reused by the remaining checks.
+        if: matrix.validation == 'contracts'
+        # Mutation controls build in a separate archive.
         run: |
           rm -rf -- target/consumers
           df -h .
       - name: Qualify distributed artifacts outside the checkout
+        if: matrix.validation == 'packages'
         run: target/debug/whatsapp-xtask ci package-consumers --lane "$LANE" --toolchain "$TOOLCHAIN"
       - name: Prove SDK and host breaks fail downstream compilation
-        if: matrix.lane != 'msrv'
+        if: matrix.validation == 'contracts' && matrix.lane != 'msrv'
         run: target/debug/whatsapp-xtask ci compatibility-controls --lane "$LANE" --toolchain "$TOOLCHAIN"
       - name: Verify delegated checkout consumer result
+        if: matrix.validation == 'contracts'
         env:
           GH_TOKEN: ${{ github.token }}
         run: target/debug/whatsapp-xtask ci compatibility-owner-result --lane "$LANE" --toolchain "$TOOLCHAIN" --preparing-consumers "$PREPARING_CONSUMERS"
