@@ -530,6 +530,14 @@ fn validate_retry_prekey_presence(
 
 // No retry_count in the key: concurrent receipts for the same participant must
 // serialize, otherwise two session-repair calls race on session state.
+fn is_own_account(device: &wacore::store::Device, jid: &Jid) -> bool {
+    device.pn.as_ref().is_some_and(|pn| jid.is_same_user_as(pn))
+        || device
+            .lid
+            .as_ref()
+            .is_some_and(|lid| jid.is_same_user_as(lid))
+}
+
 fn build_retry_processing_key(chat: &Jid, message_id: &str, participant_jid: &Jid) -> String {
     let mut key = String::with_capacity(message_id.len() + 64);
     chat.push_to(&mut key);
@@ -1260,7 +1268,16 @@ impl Client {
         } else {
             None
         };
-        let signal_address = encryption_jid.to_protocol_address();
+        // A 1:1 resend uses the requester's PQ session when one exists,
+        // including the one just built from the receipt's Kyber key.
+        let pq_address = if matches!(route, RetransmissionRoute::Direct) && !requester_is_own_device
+        {
+            self.pq_resend_address(&encryption_jid).await
+        } else {
+            None
+        };
+        let pq_session = pq_address.is_some();
+        let signal_address = pq_address.unwrap_or_else(|| encryption_jid.to_protocol_address());
         let account_guard = self.lock_companion_account(&encryption_jid).await;
         let session_mutex = self.session_lock_for(signal_address.as_str()).await;
         let session_guard = session_mutex.lock().await;
@@ -1305,6 +1322,7 @@ impl Client {
                 account: device_snapshot.account.as_deref(),
                 edit,
                 pre_encoded: pre_encoded.as_deref().map(Vec::as_slice),
+                pq_session,
             },
             self.sending_identity_role(),
         )
@@ -1944,6 +1962,22 @@ impl Client {
         self.install_prekey_bundle_cached(requester_jid, &bundle, &mut adapter, &mut rng)
             .await?;
 
+        if node
+            .attrs()
+            .optional_jid("from")
+            .is_some_and(|from| self.is_pq_retry_peer(&from))
+        {
+            let kyber = wacore::iq::prekeys::KyberPreKeyNode::from_bundle_node(keys_node);
+            self.refresh_pq_session_from_retry(
+                requester_jid,
+                kyber,
+                &bundle,
+                &mut adapter,
+                &mut rng,
+            )
+            .await;
+        }
+
         // Logged, not propagated: the session is installed either way, and the
         // caller reads an error from here as "the peer's bundle was rejected",
         // which would skip the cold mark and strand a device a later flush is
@@ -2052,17 +2086,31 @@ impl Client {
                 .await?;
             drop(prekey_guard);
 
-            Some(
-                wacore::protocol::retry::build_retry_keys_node_with_device_identity(
-                    &device_snapshot.identity_key.public_key,
-                    new_prekey_id,
-                    &new_prekey_public,
-                    device_snapshot.signed_pre_key_id,
-                    &device_snapshot.signed_pre_key.public_key,
-                    device_snapshot.signed_pre_key_signature.to_vec(),
-                    device_identity_bytes,
-                ),
-            )
+            // WAWebSendRetryReceiptJob's is1on1: a user that is neither a bot
+            // nor this account gets the Kyber last-resort key as well.
+            let kyber_pre_key = if !info.source.is_group
+                && matches!(
+                    receipt_to.server,
+                    wacore_binary::Server::Pn | wacore_binary::Server::Lid
+                )
+                && !receipt_to.is_bot()
+                && !is_own_account(&device_snapshot, receipt_to)
+            {
+                self.retry_receipt_kyber_key().await
+            } else {
+                None
+            };
+
+            Some(wacore::protocol::retry::build_retry_keys_node_with_kyber(
+                &device_snapshot.identity_key.public_key,
+                new_prekey_id,
+                &new_prekey_public,
+                device_snapshot.signed_pre_key_id,
+                &device_snapshot.signed_pre_key.public_key,
+                device_snapshot.signed_pre_key_signature.to_vec(),
+                kyber_pre_key.as_ref(),
+                device_identity_bytes,
+            ))
         } else {
             None
         };
@@ -2084,14 +2132,7 @@ impl Client {
         // This means the category/recipient logic ONLY applies to DMs (not groups).
         // For groups, only the participant attribute is set (handled above).
         if !info.source.is_group {
-            let is_from_own_account = device_snapshot
-                .pn
-                .as_ref()
-                .is_some_and(|pn| info.source.sender.is_same_user_as(pn))
-                || device_snapshot
-                    .lid
-                    .as_ref()
-                    .is_some_and(|lid| info.source.sender.is_same_user_as(lid));
+            let is_from_own_account = is_own_account(&device_snapshot, &info.source.sender);
 
             if is_from_own_account {
                 if info.category == MessageCategory::Peer {

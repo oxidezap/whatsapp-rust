@@ -343,7 +343,28 @@ impl Client {
         adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
         rng: &mut StdRng,
     ) -> Result<IdentityChange, SignalProtocolError> {
-        let signal_address = jid.to_protocol_address();
+        // The classic session never runs PQXDH, even when the server sent a
+        // Kyber key; a PQ session is installed at its own address.
+        if bundle.has_kyber_pre_key() {
+            let classic = bundle.clone().without_kyber_pre_key();
+            return self
+                .install_prekey_bundle_at(jid, &jid.to_protocol_address(), &classic, adapter, rng)
+                .await;
+        }
+        self.install_prekey_bundle_at(jid, &jid.to_protocol_address(), bundle, adapter, rng)
+            .await
+    }
+
+    /// [`Self::install_prekey_bundle_cached`] at a scoped session address,
+    /// such as the PQ session of `jid`.
+    pub(crate) async fn install_prekey_bundle_at(
+        &self,
+        jid: &Jid,
+        signal_address: &wacore::libsignal::protocol::ProtocolAddress,
+        bundle: &PreKeyBundle,
+        adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
+        rng: &mut StdRng,
+    ) -> Result<IdentityChange, SignalProtocolError> {
         let _account_guard = self.lock_companion_account(jid).await;
         let session_mutex = self.session_lock_for(signal_address.as_str()).await;
         let session_guard = session_mutex.lock().await;
@@ -351,7 +372,7 @@ impl Client {
         self.check_prekey_account_identity(jid, bundle).await?;
 
         let identity_change = process_prekey_bundle(
-            &signal_address,
+            signal_address,
             &mut adapter.session_store,
             &mut adapter.identity_store,
             bundle,

@@ -772,6 +772,7 @@ impl Client {
             initial_keys_synced_notifier: Arc::new(event_listener::Event::new()),
             initial_app_state_keys_received: AtomicBool::new(false),
             prekey_upload_lock: Mutex::new(()),
+            pq: Default::default(),
             signed_pre_key_rotation_lock: Mutex::new(()),
             offline_sync_notifier: event_listener::Event::new(),
             offline_sync_completed: AtomicBool::new(false),

@@ -2416,6 +2416,8 @@ pub struct Client {
 
     /// Prevents concurrent prekey upload operations (matches WA Web's dedup set in `handlePreKeyLow`).
     pub(crate) prekey_upload_lock: Mutex<()>,
+    /// PQXDH policy and the Kyber upload slot.
+    pub(crate) pq: crate::pq_signal::PqClientState,
     /// Single-flights signed pre-key rotation so overlapping post-login tasks
     /// (from reconnect churn) can't run the rotate/upload/prune flow concurrently.
     pub(crate) signed_pre_key_rotation_lock: Mutex<()>,

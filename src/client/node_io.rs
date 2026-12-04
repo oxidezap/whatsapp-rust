@@ -1780,10 +1780,21 @@ impl Client {
                         warn!(target: "Client/PDO", "Failed to check the primary-phone session on login: {e:?}");
                     }
 
-                    if let Err(e) = key_client.upload_pre_keys_at_login().await
-                        && !key_client.is_shutting_down()
-                    {
-                        warn!("Failed to upload pre-keys during startup: {e:?}");
+                    match key_client.upload_pre_keys_at_login().await {
+                        // WAWebRegisterPassiveTasks runs the Kyber upload
+                        // after the classic one, and skips it when that failed.
+                        Ok(()) => {
+                            if let Err(e) = key_client.upload_pq_pre_keys().await
+                                && !key_client.is_shutting_down()
+                            {
+                                warn!("Failed to upload Kyber prekeys during startup: {e}");
+                            }
+                        }
+                        Err(e) => {
+                            if !key_client.is_shutting_down() {
+                                warn!("Failed to upload pre-keys during startup: {e:?}");
+                            }
+                        }
                     }
 
                     // The upload awaited network I/O; re-check before rotating so a

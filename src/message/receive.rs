@@ -267,13 +267,25 @@ impl Client {
         );
     }
 
+    /// The session a pairwise message decrypts in. A status scope wins;
+    /// otherwise an `<enc session_type="pq">` selects the PQ session
+    /// (`WAWebHandleMsg`). Decryption is not gated on the PQ policy, so a
+    /// peer that used one of our Kyber keys can always reach us.
     async fn incoming_signal_address(
         &self,
         info: &MessageInfo,
         sender: &Jid,
+        payloads: &[EncPayload],
     ) -> wacore::libsignal::protocol::ProtocolAddress {
         let ordinary = sender.to_protocol_address();
         if !info.uses_status_session(3) {
+            if payloads
+                .iter()
+                .any(|payload| payload.session_type.as_deref() == Some("pq"))
+                && let Some(pq) = wacore::types::jid::pq_session_address(&ordinary)
+            {
+                return pq;
+            }
             return ordinary;
         }
         let state = self
@@ -1182,7 +1194,7 @@ impl Client {
         let signal_address = if session_payloads.is_empty() {
             sender_encryption_jid.to_protocol_address()
         } else {
-            self.incoming_signal_address(&info, &sender_encryption_jid)
+            self.incoming_signal_address(&info, &sender_encryption_jid, &session_payloads)
                 .await
         };
 
@@ -1844,7 +1856,7 @@ impl Client {
         let fence = self
             .lock_incoming_companion_account(
                 sender,
-                &self.incoming_signal_address(info, sender).await,
+                &self.incoming_signal_address(info, sender, &payloads).await,
                 None,
                 &payloads,
             )
@@ -2002,7 +2014,7 @@ impl Client {
         let signal_address = match &account_fence.address {
             Some(address) => address.clone(),
             None => {
-                self.incoming_signal_address(info, sender_encryption_jid)
+                self.incoming_signal_address(info, sender_encryption_jid, &payloads)
                     .await
             }
         };

@@ -2983,6 +2983,7 @@ impl Client {
                     extra_nodes: &[meta],
                     devices: &devices,
                     pre_encoded: None,
+                    pq_fanout: false,
                 },
             )
             .await?
@@ -4269,8 +4270,20 @@ impl Client {
                     }
                 }
             };
-            self.ensure_e2e_sessions_resolved(addressing.encryption())
-                .await?;
+            // WAWebSendMsgCreateFanoutStanza sends only 1:1 chat fan-outs in
+            // PQ sessions; status reactions borrow this branch and stay
+            // classic.
+            let pq_fanout = !is_status_addon
+                && matches!(stanza_to.server, Server::Pn | Server::Lid)
+                && !stanza_to.is_bot()
+                && self.pq_gates().await.one_to_one;
+            if pq_fanout {
+                let classic = self.ensure_pq_sessions(addressing.encryption()).await;
+                self.ensure_e2e_sessions_resolved(&classic).await?;
+            } else {
+                self.ensure_e2e_sessions_resolved(addressing.encryption())
+                    .await?;
+            }
 
             let mut extra_stanza_nodes = extra_stanza_nodes;
             // tctoken applies to 1:1 chats; status reactions share the fanout
@@ -4284,7 +4297,12 @@ impl Client {
                 debug!(target: "Client/TcToken", "Scheduled tc token issuance after send for {}", to.observe());
             }
 
-            let session_guards = self.session_guards_for(addressing.lock_keys()).await;
+            let mut session_guards = self.session_guards_for(addressing.lock_keys()).await;
+            if pq_fanout {
+                // PQ sessions are locked after every classic one; no path
+                // holds a PQ lock while it waits for a classic lock.
+                session_guards.extend(self.pq_session_guards_for(addressing.lock_keys()).await);
+            }
 
             let mut store_adapter = self.signal_adapter().with_session_fence(session_guards);
 
@@ -4306,6 +4324,7 @@ impl Client {
                     extra_nodes: &extra_stanza_nodes,
                     devices: &dm_devices,
                     pre_encoded: shared_content.as_deref().map(Vec::as_slice),
+                    pq_fanout,
                 },
             ))
             .await
@@ -4475,6 +4494,7 @@ impl Client {
                 extra_nodes: &[],
                 devices: &dm_devices,
                 pre_encoded: shared_content.as_deref().map(Vec::as_slice),
+                pq_fanout: false,
             },
         )
         .await

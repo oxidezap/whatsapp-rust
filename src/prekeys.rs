@@ -636,6 +636,17 @@ impl Client {
         jids: &[Jid],
         reason: Option<PreKeyFetchReason>,
     ) -> Result<wacore::prekeys::PreKeyFetchOutcome, PreKeyFetchError> {
+        self.fetch_pre_keys_scoped(jids, reason, false).await
+    }
+
+    /// [`Self::fetch_pre_keys`], also asking for Kyber prekeys when
+    /// `pq_support` is set, for bundles that may build PQXDH sessions.
+    pub(crate) async fn fetch_pre_keys_scoped(
+        &self,
+        jids: &[Jid],
+        reason: Option<PreKeyFetchReason>,
+        pq_support: bool,
+    ) -> Result<wacore::prekeys::PreKeyFetchOutcome, PreKeyFetchError> {
         let bootstrap_epoch = self.signal_cache.identity_continuity.primary_snapshot();
         let account_identities = self.collect_account_identities(jids).await?;
         let mut primary_snapshots = Vec::new();
@@ -669,7 +680,9 @@ impl Client {
         // primary identity the client already stores. Without it we'd reject the
         // bundle and the device would stop receiving (WA Web uses the same stored
         // identity as the fallback in validateADVwithIdentityKey).
-        let spec = spec.with_account_identities(account_identities);
+        let spec = spec
+            .with_account_identities(account_identities)
+            .with_pq_support(pq_support);
 
         let mut outcome = self.execute(spec).await?;
         authenticate_cold_primary_bundles(
@@ -1422,6 +1435,11 @@ impl Client {
             pre_key_pairs,
         );
 
+        // WAWebUploadPreKeysJob clears the PQ migration before every classic
+        // SET, so the Kyber keys are uploaded again after it. A failed reset
+        // stops the SET before any key is abandoned.
+        self.reset_pq_migration().await?;
+
         // Mark the window uploaded BEFORE the send, like WA Web's
         // markKeyAsUploaded (PreKeysJob.js runs it ahead of the IQ). On a
         // mid-flight failure the server state is unknown, so the keys are
@@ -1690,13 +1708,28 @@ impl Client {
             }
         };
 
-        let local_hash = match digest_prekey_records(
-            identity_bytes,
-            skey_pub_bytes,
-            skey_sig_bytes,
-            &response.prekey_ids,
-            loaded,
-        ) {
+        let local_hash = if response.is_pq_hash() {
+            pq_digest_prekey_records(
+                identity_bytes,
+                skey_pub_bytes,
+                skey_sig_bytes,
+                &response,
+                loaded,
+                &*backend,
+            )
+            .await
+            .map(|hash| hash.to_vec())
+        } else {
+            digest_prekey_records(
+                identity_bytes,
+                skey_pub_bytes,
+                skey_sig_bytes,
+                &response.prekey_ids,
+                loaded,
+            )
+            .map(|hash| hash.to_vec())
+        };
+        let local_hash = match local_hash {
             Ok(hash) => hash,
             Err(PrekeyDigestError::Missing(id)) => {
                 log::warn!("digestKey: missing local prekey {id}, skipping");
@@ -1726,6 +1759,69 @@ impl Client {
 enum PrekeyDigestError {
     Missing(u32),
     Invalid(u32),
+}
+
+/// The 32-byte digest `WARequestPreKeyDigestProtocol` compares when the
+/// server's hash covers Kyber keys. Each listed one-time Kyber key and the
+/// listed last-resort key must be stored, like the classic prekeys, or the
+/// result is `UnknownPreKey` (here [`PrekeyDigestError::Missing`]).
+async fn pq_digest_prekey_records(
+    identity: &[u8],
+    signed: &[u8],
+    signature: &[u8],
+    response: &wacore::iq::prekeys::DigestKeyBundleResponse,
+    loaded: Vec<(u32, bytes::Bytes)>,
+    backend: &dyn wacore::store::traits::Backend,
+) -> Result<[u8; 32], PrekeyDigestError> {
+    use wacore::libsignal::protocol::KyberPreKeyRecord;
+
+    async fn kyber(
+        backend: &dyn wacore::store::traits::Backend,
+        id: u32,
+        last_resort: bool,
+    ) -> Result<KyberPreKeyRecord, PrekeyDigestError> {
+        let row = backend
+            .load_kyber_prekey(id)
+            .await
+            .ok()
+            .flatten()
+            .filter(|row| row.last_resort == last_resort)
+            .ok_or(PrekeyDigestError::Missing(id))?;
+        KyberPreKeyRecord::deserialize(&row.record).map_err(|_| PrekeyDigestError::Invalid(id))
+    }
+
+    let by_id: std::collections::HashMap<_, _> = loaded.into_iter().collect();
+    let mut classic = Vec::with_capacity(response.prekey_ids.len());
+    for &id in &response.prekey_ids {
+        let record = by_id.get(&id).ok_or(PrekeyDigestError::Missing(id))?;
+        classic.push(
+            wacore::prekeys::extract_prekey_public_key(record)
+                .ok_or(PrekeyDigestError::Invalid(id))?,
+        );
+    }
+    let last_resort = match response.pq_last_resort_id {
+        Some(id) => {
+            let record = kyber(backend, id, true).await?;
+            Some((record.public_key(), *record.signature()))
+        }
+        None => None,
+    };
+    let mut one_time = Vec::with_capacity(response.pq_prekey_ids.len());
+    for &id in &response.pq_prekey_ids {
+        one_time.push((id, kyber(backend, id, false).await?.public_key()));
+    }
+    one_time.sort_by_key(|(id, _)| *id);
+
+    wacore::prekeys::try_compute_pq_key_bundle_digest(
+        identity,
+        signed,
+        signature,
+        classic.into_iter().map(Ok::<_, PrekeyDigestError>),
+        last_resort
+            .as_ref()
+            .map(|(public, signature)| (public.as_slice(), signature.as_slice())),
+        one_time.iter().map(|(_, public)| public.as_slice()),
+    )
 }
 
 fn digest_prekey_records(
@@ -1770,6 +1866,102 @@ fn digest_prekey_records(
 mod digest_record_tests {
     use super::*;
     use bytes::Bytes;
+    use wacore::libsignal::protocol::{IdentityKeyPair, KyberPreKeyRecord, Timestamp};
+    use wacore::store::InMemoryBackend;
+    use wacore::store::traits::{KyberPreKeyRow, SignalStore as _};
+
+    fn kyber(identity: &IdentityKeyPair, id: u32, last_resort: bool) -> KyberPreKeyRecord {
+        KyberPreKeyRecord::generate(
+            id.into(),
+            identity,
+            Timestamp::from_epoch_millis(1),
+            last_resort,
+            &mut rand::make_rng::<rand::rngs::StdRng>(),
+        )
+        .unwrap()
+    }
+
+    /// `WARequestPreKeyDigestProtocol` hashes the classic keys in server
+    /// order, then the last-resort key and its signature, then the one-time
+    /// Kyber keys sorted by id, whatever order the server listed them in.
+    #[tokio::test]
+    async fn the_pq_digest_sorts_kyber_keys_and_names_unknown_ids() {
+        use sha2::Digest as _;
+        let identity = IdentityKeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+        let backend = InMemoryBackend::new();
+        let keys = [kyber(&identity, 7, false), kyber(&identity, 8, false)];
+        let last_resort = kyber(&identity, 201, true);
+        let rows: Vec<_> = keys
+            .iter()
+            .chain([&last_resort])
+            .map(|record| KyberPreKeyRow {
+                id: record.id().into(),
+                record: record.serialize().into(),
+                last_resort: record.is_last_resort(),
+                uploaded: true,
+                created_at_ms: 1,
+            })
+            .collect();
+        backend.store_kyber_prekeys(&rows).await.unwrap();
+
+        let mut response = wacore::iq::prekeys::DigestKeyBundleResponse {
+            reg_id: 1,
+            identity: vec![1; 32],
+            skey_id: 1,
+            skey_pubkey: vec![2; 32],
+            skey_signature: vec![3; 64],
+            prekey_ids: vec![2, 1],
+            pq_prekey_ids: vec![8, 7],
+            pq_last_resort_id: Some(201),
+            hash: vec![0; 32],
+        };
+        let loaded = vec![(1, record(1)), (2, record(2))];
+        let hash = pq_digest_prekey_records(
+            &[1; 32],
+            &[2; 32],
+            &[3; 64],
+            &response,
+            loaded.clone(),
+            &backend,
+        )
+        .await
+        .unwrap();
+
+        let mut expected = sha2::Sha256::new();
+        expected.update([1; 32]);
+        expected.update([2; 32]);
+        expected.update([3; 64]);
+        // The classic records in server order: public keys `05 02`, `05 01`.
+        expected.update([0x05, 2]);
+        expected.update([0x05, 1]);
+        expected.update(last_resort.public_key());
+        expected.update(last_resort.signature());
+        expected.update(keys[0].public_key());
+        expected.update(keys[1].public_key());
+        assert_eq!(hash, <[u8; 32]>::from(expected.finalize()));
+
+        // A one-time id that is our last-resort key does not count as found.
+        response.pq_prekey_ids = vec![201];
+        assert_eq!(
+            pq_digest_prekey_records(
+                &[1; 32],
+                &[2; 32],
+                &[3; 64],
+                &response,
+                loaded.clone(),
+                &backend
+            )
+            .await,
+            Err(PrekeyDigestError::Missing(201))
+        );
+        response.pq_prekey_ids = vec![];
+        response.pq_last_resort_id = Some(9);
+        assert_eq!(
+            pq_digest_prekey_records(&[1; 32], &[2; 32], &[3; 64], &response, loaded, &backend)
+                .await,
+            Err(PrekeyDigestError::Missing(9))
+        );
+    }
 
     fn record(value: u8) -> Bytes {
         Bytes::from(vec![0x12, 2, 0x05, value])
