@@ -139,11 +139,21 @@ pub trait PreKeyStore: ThreadSafe {
     async fn get_kyber_pre_key(&self, _id: KyberPreKeyId) -> Result<KyberPreKeyRecord> {
         Err(SignalProtocolError::InvalidKyberPreKeyId)
     }
-    /// Called after the session a PQXDH prekey message built is stored.
-    /// Delete one-time keys and keep last-resort keys, as WhatsApp does
-    /// (`shouldDeleteAfterUse`). A failure is logged and the message is still
-    /// delivered: its session is already stored.
-    async fn mark_kyber_pre_key_used(&mut self, _id: KyberPreKeyId) -> Result<()> {
+    /// Called after the session a PQXDH prekey message built, at `address`,
+    /// is committed. Delete one-time keys and keep last-resort keys, as
+    /// WhatsApp does (`shouldDeleteAfterUse`). A host that persists sessions
+    /// later should defer the deletion until that session is durable, as it
+    /// does for classic one-time prekeys. A failure is logged and the message
+    /// is still delivered: its session is already committed.
+    ///
+    /// A store that overrides [`Self::get_kyber_pre_key`] must override this
+    /// too; the default deletes nothing, which is only right for a store
+    /// that holds no Kyber prekeys.
+    async fn mark_kyber_pre_key_used(
+        &mut self,
+        _id: KyberPreKeyId,
+        _address: &ProtocolAddress,
+    ) -> Result<()> {
         Ok(())
     }
 }

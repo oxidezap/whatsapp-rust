@@ -1000,9 +1000,15 @@ pub trait SignalStore: Send + Sync {
         Err(kyber_unsupported())
     }
 
-    /// The most recently created last-resort key that was uploaded, which a
-    /// retry receipt carries. Ordered by creation time because IDs wrap.
-    async fn load_latest_kyber_last_resort(&self) -> Result<Option<KyberPreKeyRow>> {
+    /// The most recently created last-resort key whose `uploaded` flag
+    /// equals `uploaded`. An uploaded one is what a retry receipt carries; a
+    /// not-uploaded one heads a SET whose outcome was unknown, which the
+    /// client sends again. Ordered by creation time because IDs wrap.
+    async fn load_latest_kyber_last_resort(
+        &self,
+        uploaded: bool,
+    ) -> Result<Option<KyberPreKeyRow>> {
+        let _ = uploaded;
         Ok(None)
     }
 

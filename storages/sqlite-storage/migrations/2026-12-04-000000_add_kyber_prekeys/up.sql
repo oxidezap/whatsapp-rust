@@ -10,6 +10,13 @@ CREATE TABLE kyber_prekeys (
     PRIMARY KEY (id, device_id)
 );
 
+-- Retry receipts and upload resends look up the newest last-resort key by
+-- upload state. The primary key starts with id, so it cannot serve that
+-- order; this partial index covers only the few last-resort rows.
+CREATE INDEX kyber_prekeys_last_resort
+    ON kyber_prekeys (device_id, uploaded, created_at DESC, id DESC)
+    WHERE last_resort;
+
 -- The wrapping ID counter and whether the Kyber upload followed the last
 -- classic prekey SET.
 CREATE TABLE kyber_state (

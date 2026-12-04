@@ -106,7 +106,11 @@ impl PreKeyStore for PreKeys {
             .cloned()
             .ok_or(SignalProtocolError::InvalidKyberPreKeyId)
     }
-    async fn mark_kyber_pre_key_used(&mut self, id: KyberPreKeyId) -> Result<()> {
+    async fn mark_kyber_pre_key_used(
+        &mut self,
+        id: KyberPreKeyId,
+        _address: &ProtocolAddress,
+    ) -> Result<()> {
         if self.fail_mark {
             return Err(SignalProtocolError::InvalidState(
                 "mark",
@@ -644,18 +648,48 @@ fn kyber_mark_failure_still_delivers_the_message() {
     assert_eq!(bob.session_version(&alice.address), 4);
 }
 
-/// A classic session and a PQ session with the same peer are independent:
-/// the receiver matches each prekey message by its base key.
+/// A classic and a PQ session with the same peer share one record on the
+/// receiving side, and each prekey message finds its own by base key: a late
+/// message from the older classic session still decrypts after the PQ
+/// session, and the PQ session then still decrypts from the archive.
 #[test]
 fn prekey_messages_match_sessions_by_base_key_across_versions() {
     let mut alice = Peer::new("alice", 80);
     let mut bob = Peer::new("bob", 81);
     let key = bob.add_kyber(4242, true);
+    alice.start(&bob.address, &bob.bundle(None)).unwrap();
+    let classic = alice.send(&bob.address, b"classic");
+    alice.start(&bob.address, &bob.bundle(Some(&key))).unwrap();
+    let pq_first = alice.send(&bob.address, b"pq first");
+    let pq_second = alice.send(&bob.address, b"pq second");
+
+    let first = bob.receive(&alice.address, &pq_first).unwrap();
+    assert_eq!(first.plaintext, b"pq first");
+    assert_eq!(first.used_kyber_prekey_id, Some(key.id()));
+    assert_eq!(bob.session_version(&alice.address), 4);
+
+    let late = bob.receive(&alice.address, &classic).unwrap();
+    assert_eq!(late.plaintext, b"classic");
+    assert_eq!(late.used_kyber_prekey_id, None);
+    assert_eq!(bob.session_version(&alice.address), 3);
+
+    let second = bob.receive(&alice.address, &pq_second).unwrap();
+    assert_eq!(second.plaintext, b"pq second");
+    // Found in the stored v4 state, so no prekey is consumed again.
+    assert_eq!(second.used_kyber_prekey_id, None);
+    assert_eq!(bob.session_version(&alice.address), 4);
+}
+
+/// A second PQ prekey message reuses the stored session: the one-time
+/// classic key it names is gone, and it still decrypts.
+#[test]
+fn a_repeated_pq_prekey_message_reuses_the_stored_session() {
+    let mut alice = Peer::new("alice", 82);
+    let mut bob = Peer::new("bob", 83);
+    let key = bob.add_kyber(4242, true);
     alice.start(&bob.address, &bob.bundle(Some(&key))).unwrap();
     let pq_first = alice.send(&bob.address, b"pq first");
     bob.receive(&alice.address, &pq_first).unwrap();
-    // The one-time key was consumed by the first message, and the second
-    // must still decrypt from the stored session.
     bob.prekeys.classic.clear();
     let pq_second = alice.send(&bob.address, b"pq second");
     assert!(matches!(

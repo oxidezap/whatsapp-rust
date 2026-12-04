@@ -4216,7 +4216,10 @@ impl SignalStore for SqliteStore {
         .await
     }
 
-    async fn load_latest_kyber_last_resort(&self) -> Result<Option<KyberPreKeyRow>> {
+    async fn load_latest_kyber_last_resort(
+        &self,
+        uploaded: bool,
+    ) -> Result<Option<KyberPreKeyRow>> {
         let device_id = self.device_id;
         self.read_query(move |conn| {
             kyber_prekeys::table
@@ -4229,7 +4232,7 @@ impl SignalStore for SqliteStore {
                 ))
                 .filter(kyber_prekeys::device_id.eq(device_id))
                 .filter(kyber_prekeys::last_resort.eq(true))
-                .filter(kyber_prekeys::uploaded.eq(true))
+                .filter(kyber_prekeys::uploaded.eq(uploaded))
                 .order((kyber_prekeys::created_at.desc(), kyber_prekeys::id.desc()))
                 .first::<(i32, Vec<u8>, bool, bool, i64)>(conn)
                 .optional()
@@ -4297,15 +4300,26 @@ impl SignalStore for SqliteStore {
         let device_id = self.device_id;
         self.with_retry("set_pq_migrated", move || {
             Box::new(move |conn: &mut SqliteConnection| {
+                // Every classic SET clears the flag. Without a state row the
+                // device is already not migrated, so clearing writes nothing
+                // and a classic-only account gains no row.
+                if !migrated {
+                    return diesel::update(
+                        kyber_state::table.filter(kyber_state::device_id.eq(device_id)),
+                    )
+                    .set(kyber_state::migrated.eq(false))
+                    .execute(conn)
+                    .map(|_| ());
+                }
                 diesel::insert_into(kyber_state::table)
                     .values((
                         kyber_state::device_id.eq(device_id),
                         kyber_state::next_key_id.eq(1),
-                        kyber_state::migrated.eq(migrated),
+                        kyber_state::migrated.eq(true),
                     ))
                     .on_conflict(kyber_state::device_id)
                     .do_update()
-                    .set(kyber_state::migrated.eq(migrated))
+                    .set(kyber_state::migrated.eq(true))
                     .execute(conn)
                     .map(|_| ())
             })
@@ -6584,7 +6598,7 @@ mod tests {
         let store = create_test_store().await;
         assert!(
             store
-                .load_latest_kyber_last_resort()
+                .load_latest_kyber_last_resort(true)
                 .await
                 .unwrap()
                 .is_none()
@@ -6603,11 +6617,32 @@ mod tests {
             .await
             .unwrap();
         let latest = store
-            .load_latest_kyber_last_resort()
+            .load_latest_kyber_last_resort(true)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(latest.id, 5);
+        let pending = store
+            .load_latest_kyber_last_resort(false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.id, 7);
+    }
+
+    #[tokio::test]
+    async fn clearing_the_pq_migration_writes_no_state_row() {
+        let store = create_test_store().await;
+        store.set_pq_migrated(false).await.unwrap();
+        assert!(!store.load_pq_migrated().await.unwrap());
+        // The ID counter starts at 1 only when no state row exists yet.
+        assert_eq!(store.reserve_kyber_prekey_ids(3).await.unwrap(), 1);
+        store.set_pq_migrated(true).await.unwrap();
+        assert!(store.load_pq_migrated().await.unwrap());
+        store.set_pq_migrated(false).await.unwrap();
+        assert!(!store.load_pq_migrated().await.unwrap());
+        // Setting the flag keeps the counter.
+        assert_eq!(store.reserve_kyber_prekey_ids(1).await.unwrap(), 4);
     }
 
     #[tokio::test]

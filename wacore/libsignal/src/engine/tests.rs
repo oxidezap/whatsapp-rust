@@ -97,10 +97,13 @@ fn prekey_wrapper_errors_follow_provider_errors_and_never_publish_state() {
             .as_mut()
             .unwrap();
         let pending = std::sync::Arc::make_mut(pending);
-        pending.signed_pre_key_id = None;
         if half_kyber {
-            // A Kyber ID without its ciphertext cannot form a PQXDH wrapper.
+            // A Kyber ID without its ciphertext cannot form a PQXDH wrapper,
+            // even with the signed prekey ID in place.
+            assert!(pending.signed_pre_key_id.is_some());
             pending.kyber_pre_key_id = Some(1);
+        } else {
+            pending.signed_pre_key_id = None;
         }
         let before = encode_session_record(&invalid);
         let provider = FailingMac::new(3);

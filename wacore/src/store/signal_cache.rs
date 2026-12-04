@@ -973,6 +973,9 @@ enum CachedSessionCheckout {
     Present(SessionRecord, SessionCheckoutKey),
 }
 
+/// Marks a Kyber prekey ID in `SessionStoreState::removed_prekeys`.
+const KYBER_PREKEY_REMOVAL_TAG: u32 = 1 << 31;
+
 struct SessionStoreState {
     incarnation: StoreIncarnation,
     checkout_generation: u64,
@@ -3021,6 +3024,16 @@ impl SignalStoreCache {
             .insert(prekey_id, Arc::from(session_address));
     }
 
+    /// Buffer a consumed one-time Kyber prekey like [`Self::remove_prekey`]:
+    /// flush deletes it only once the PQ session that consumed it is durable.
+    /// It shares the classic map under a tag bit. Both ID spaces stay below
+    /// 2^24, so a tagged ID never meets a classic one.
+    pub async fn remove_kyber_prekey(&self, prekey_id: u32, session_address: &str) {
+        debug_assert!(prekey_id < KYBER_PREKEY_REMOVAL_TAG);
+        self.remove_prekey(prekey_id | KYBER_PREKEY_REMOVAL_TAG, session_address)
+            .await;
+    }
+
     // === Flush ===
 
     /// Flush the current dirty snapshots, in backend order. The cache mutexes
@@ -3130,7 +3143,19 @@ impl SignalStoreCache {
             }
         }
         if !deletable.is_empty() {
-            backend.remove_prekeys_batch(&deletable).await?;
+            let (kyber, classic): (Vec<u32>, Vec<u32>) = deletable
+                .iter()
+                .partition(|&&id| id & KYBER_PREKEY_REMOVAL_TAG != 0);
+            if !classic.is_empty() {
+                backend.remove_prekeys_batch(&classic).await?;
+            }
+            if !kyber.is_empty() {
+                let ids: Vec<u32> = kyber
+                    .iter()
+                    .map(|id| id & !KYBER_PREKEY_REMOVAL_TAG)
+                    .collect();
+                backend.remove_kyber_prekeys(&ids).await?;
+            }
             for id in deletable {
                 state.removed_prekeys.remove(&id);
             }
@@ -6137,6 +6162,40 @@ mod lease_reload_tests {
             .get_sender_chain_key()
             .expect("sender chain")
             .index()
+    }
+
+    /// A consumed one-time Kyber key goes the classic way: the flush that
+    /// persists its PQ session deletes it, from the Kyber table only, and
+    /// a classic prekey with the same number stays.
+    #[tokio::test]
+    async fn a_consumed_kyber_prekey_is_deleted_with_its_session_flush() {
+        use crate::store::traits::KyberPreKeyRow;
+        let backend = InMemoryBackend::new();
+        let cache = SignalStoreCache::new();
+        let row = KyberPreKeyRow {
+            id: 7,
+            record: bytes::Bytes::from_static(b"kyber"),
+            last_resort: false,
+            uploaded: true,
+            created_at_ms: 1,
+        };
+        backend.store_kyber_prekeys(&[row]).await.unwrap();
+        backend.store_prekey(7, b"classic", true).await.unwrap();
+        let address = ProtocolAddress::new("100000000000007@lid_pq", 1.into());
+        cache.put_session(&address, leased_session()).await;
+        cache.remove_kyber_prekey(7, address.as_str()).await;
+        cache.flush(&backend).await.expect("flush");
+
+        assert!(
+            backend
+                .get_session(address.as_str())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(backend.load_kyber_prekey(7).await.unwrap().is_none());
+        assert!(backend.load_prekey(7).await.unwrap().is_some());
+        assert!(cache.lock_sessions().await.removed_prekeys.is_empty());
     }
 
     #[tokio::test]

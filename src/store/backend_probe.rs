@@ -118,7 +118,7 @@ macro_rules! forward_domains {
                 fn load_kyber_prekey<'s>(this: &'s Self, id: u32) -> Result<Option<KyberPreKeyRow>>;
                 fn mark_kyber_prekeys_uploaded<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<()>;
                 fn remove_kyber_prekeys<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<()>;
-                fn load_latest_kyber_last_resort<'s>(this: &'s Self) -> Result<Option<KyberPreKeyRow>>;
+                fn load_latest_kyber_last_resort<'s>(this: &'s Self, uploaded: bool) -> Result<Option<KyberPreKeyRow>>;
                 fn reserve_kyber_prekey_ids<'s>(this: &'s Self, count: u32) -> Result<u32>;
                 fn load_pq_migrated<'s>(this: &'s Self) -> Result<bool>;
                 fn set_pq_migrated<'s>(this: &'s Self, migrated: bool) -> Result<()>;

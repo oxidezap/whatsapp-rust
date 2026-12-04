@@ -1784,6 +1784,13 @@ impl Client {
                         // WAWebRegisterPassiveTasks runs the Kyber upload
                         // after the classic one, and skips it when that failed.
                         Ok(()) => {
+                            // The classic upload awaited the network; a newer
+                            // connection may own the transport now.
+                            if key_client.connection_generation.load(Ordering::SeqCst)
+                                != key_generation
+                            {
+                                return;
+                            }
                             if let Err(e) = key_client.upload_pq_pre_keys().await
                                 && !key_client.is_shutting_down()
                             {
@@ -1901,6 +1908,28 @@ impl Client {
                     digest_fut,
                     device_list_fut
                 );
+
+                // A new device has no cached props, so the login-time Kyber
+                // upload saw `pq_keys_upload` off. Once the fetch lands, upload
+                // if the classic keys are on the server; the upload is a no-op
+                // when the gate is off or the device is already migrated, and
+                // it shares the classic upload lock.
+                if r_props.is_ok()
+                    && bg_client.connection_generation.load(Ordering::SeqCst) == bg_generation
+                    && bg_client
+                        .persistence_manager
+                        .get_device_snapshot()
+                        .server_has_prekeys
+                {
+                    let pq_client = bg_client.clone();
+                    bg_client.runtime.spawn_detached(Box::pin(async move {
+                        if let Err(e) = pq_client.upload_pq_pre_keys().await
+                            && !pq_client.is_shutting_down()
+                        {
+                            warn!("Failed to upload Kyber prekeys after the props fetch: {e}");
+                        }
+                    }));
+                }
 
                 // Suppress warnings if connection closed while queries were in-flight
                 if !bg_client.is_shutting_down() {

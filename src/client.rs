@@ -2416,8 +2416,6 @@ pub struct Client {
 
     /// Prevents concurrent prekey upload operations (matches WA Web's dedup set in `handlePreKeyLow`).
     pub(crate) prekey_upload_lock: Mutex<()>,
-    /// PQXDH policy and the Kyber upload slot.
-    pub(crate) pq: crate::pq_signal::PqClientState,
     /// Single-flights signed pre-key rotation so overlapping post-login tasks
     /// (from reconnect churn) can't run the rotate/upload/prune flow concurrently.
     pub(crate) signed_pre_key_rotation_lock: Mutex<()>,
@@ -2685,6 +2683,11 @@ pub struct Client {
     /// Set via [`BotBuilder::with_presence_policy`] or
     /// [`Client::set_presence_policy`]; explicit presence calls are unaffected.
     pub(crate) automatic_presence: AtomicBool,
+
+    /// [`crate::pq_signal::PqSignalPolicy::FollowServer`] when set. Kyber
+    /// uploads share `prekey_upload_lock` with classic ones, so this flag is
+    /// the only PQ state the client holds.
+    pub(crate) pq_follow_server: AtomicBool,
 
     /// Number of one-time pre-keys generated per upload batch. Defaults to
     /// [`crate::prekeys::DEFAULT_WANTED_PRE_KEY_COUNT`]; set via

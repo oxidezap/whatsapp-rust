@@ -2820,16 +2820,25 @@ impl Client {
                             )
                             .await;
                         continue;
-                    } else if matches!(e, SignalProtocolError::InvalidSignedPreKeyId) {
+                    } else if matches!(
+                        e,
+                        SignalProtocolError::InvalidSignedPreKeyId
+                            | SignalProtocolError::InvalidKyberPreKeyId
+                    ) {
                         // WA Web classifies this as SignalRetryable; the catch-all
                         // nack would permanently drop the stanza from the offline
-                        // queue. Mirrors the sibling InvalidPreKeyId arm.
+                        // queue. Mirrors the sibling InvalidPreKeyId arm. A
+                        // missing Kyber prekey ends the same way in WA Web
+                        // (`WASignalCipher` falls back to a classic derivation
+                        // that cannot match), and skips the PN migration: that
+                        // only moves classic sessions.
                         log::debug!(
-                            "[msg:{}] Decryption failed for {} message from {} due to InvalidSignedPreKeyId. \
-                             Sender used a signed prekey we've rotated out. Sending retry receipt with fresh prekeys.",
+                            "[msg:{}] Decryption failed for {} message from {} due to {:?}. \
+                             Sender used a prekey we no longer hold. Sending retry receipt with fresh prekeys.",
                             ObservedId::new(info.id.as_str()),
                             enc_type,
-                            info.source.sender.observe()
+                            info.source.sender.observe(),
+                            e
                         );
 
                         outcome.had_failure = true;
@@ -3800,8 +3809,11 @@ impl Client {
         stanza_origin: raw_pending::StanzaOrigin,
     ) -> MigrationDecryptResult {
         // Ordinary PN/LID migration has no scoped-session contract. Never use
-        // its default-session ratchet to recover a split status session.
+        // its default-session ratchet to recover a split status or PQ
+        // session: it moves only the classic session, and the retry would
+        // still read the scoped address.
         if signal_address.name().ends_with("_status")
+            || signal_address.name().ends_with("_pq")
             || !parsed_message.is_available()
             || !sender_jid.is_lid()
         {

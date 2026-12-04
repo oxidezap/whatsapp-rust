@@ -348,15 +348,24 @@ impl Client {
         if bundle.has_kyber_pre_key() {
             let classic = bundle.clone().without_kyber_pre_key();
             return self
-                .install_prekey_bundle_at(jid, &jid.to_protocol_address(), &classic, adapter, rng)
+                .install_prekey_bundle_at(
+                    jid,
+                    &jid.to_protocol_address(),
+                    &classic,
+                    adapter,
+                    rng,
+                    true,
+                )
                 .await;
         }
-        self.install_prekey_bundle_at(jid, &jid.to_protocol_address(), bundle, adapter, rng)
+        self.install_prekey_bundle_at(jid, &jid.to_protocol_address(), bundle, adapter, rng, true)
             .await
     }
 
     /// [`Self::install_prekey_bundle_cached`] at a scoped session address,
-    /// such as the PQ session of `jid`.
+    /// such as the PQ session of `jid`. With `replace` off, a session that
+    /// another task installed first is kept: concurrent first sends then
+    /// share one session instead of replacing each other's.
     pub(crate) async fn install_prekey_bundle_at(
         &self,
         jid: &Jid,
@@ -364,14 +373,42 @@ impl Client {
         bundle: &PreKeyBundle,
         adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
         rng: &mut StdRng,
+        replace: bool,
     ) -> Result<IdentityChange, SignalProtocolError> {
-        let _account_guard = self.lock_companion_account(jid).await;
+        // `check_prekey_account_identity` reads the account anchor, which
+        // recovery replaces under the ordinary primary lock. A companion takes
+        // that lock here; a primary installed at a scoped (PQ) address takes
+        // it too, before its own lock, as PQ locks always come after classic
+        // ones.
+        let _account_guard =
+            if jid.device == 0 && signal_address.as_str() != jid.to_protocol_address().as_str() {
+                Some(
+                    self.session_lock_for(jid.to_protocol_address().as_str())
+                        .await
+                        .lock_arc()
+                        .await,
+                )
+            } else {
+                self.lock_companion_account(jid).await
+            };
         let session_mutex = self.session_lock_for(signal_address.as_str()).await;
         let session_guard = session_mutex.lock().await;
 
+        if !replace {
+            let backend = self.persistence_manager.backend();
+            if self
+                .signal_cache
+                .has_session(signal_address, &*backend)
+                .await
+                .map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?
+            {
+                return Ok(IdentityChange::NewOrUnchanged);
+            }
+        }
+
         self.check_prekey_account_identity(jid, bundle).await?;
 
-        let identity_change = process_prekey_bundle(
+        let mut identity_change = process_prekey_bundle(
             signal_address,
             &mut adapter.session_store,
             &mut adapter.identity_store,
@@ -380,6 +417,24 @@ impl Client {
             UsePQRatchet::No,
         )
         .await?;
+
+        // A scoped identity is session state, not the account anchor that
+        // companion bundles are checked against. A primary reached only
+        // through its PQ session would leave that anchor stale after a key
+        // change, so the identity this bundle authenticated is published
+        // there too, as a classic install of the same bundle would. The
+        // ordinary primary lock is held, like for that install.
+        if jid.device == 0 && signal_address.as_str() != jid.to_protocol_address().as_str() {
+            let anchor = wacore::libsignal::protocol::IdentityKeyStore::save_identity(
+                &mut adapter.identity_store,
+                &jid.to_protocol_address(),
+                bundle.identity_key()?,
+            )
+            .await?;
+            if anchor.is_changed() {
+                identity_change = anchor;
+            }
+        }
 
         drop(session_guard);
         if identity_change.is_changed() {

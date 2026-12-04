@@ -483,7 +483,9 @@ pub fn decode_signed_pre_key(input: &[u8]) -> Result<SignedPreKeyRecord> {
 /// Local storage form, not exchanged with peers: 1 id, 2 seed, 3 signature,
 /// 4 timestamp (fixed64), 5 last resort.
 pub fn encode_kyber_pre_key(record: &KyberPreKeyRecord) -> Vec<u8> {
-    let mut out = Vec::with_capacity(144);
+    // Tagged fields: id 1+4, seed 2+64, signature 2+64, timestamp 1+8,
+    // last resort 1+1.
+    let mut out = Vec::with_capacity(148);
     uint(&mut out, 1, record.id.into());
     bytes(&mut out, 2, &record.seed);
     bytes(&mut out, 3, &record.signature);

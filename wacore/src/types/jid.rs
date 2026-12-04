@@ -32,7 +32,7 @@ pub fn status_session_address(address: &ProtocolAddress) -> Option<ProtocolAddre
 /// appends `_pq` only to a plain `@lid` address; PN, hosted and bot
 /// addresses have no PQ namespace, so this returns `None` for them.
 pub fn pq_session_address(address: &ProtocolAddress) -> Option<ProtocolAddress> {
-    if !address.name().ends_with("@lid") {
+    if !address.name().ends_with("@lid") || is_hosted_lid_name(address.name()) {
         return None;
     }
     Some(ProtocolAddress::from_writer(address.device_id(), |name| {
@@ -56,9 +56,17 @@ pub fn pq_send_address(device: &Jid) -> Option<ProtocolAddress> {
 pub fn scoped_session_base_name(name: &str) -> Option<&str> {
     if let Some(ordinary) = name.strip_suffix("_pq") {
         let jid = ordinary.parse::<Jid>().ok()?;
-        return (jid.server == Server::Lid).then_some(ordinary);
+        return (jid.server == Server::Lid && !is_hosted_lid_name(ordinary)).then_some(ordinary);
     }
     status_session_base_name(name)
+}
+
+/// A hosted device (device 99) on the plain LID server. It has no PQ
+/// namespace, so [`pq_session_address`] and [`scoped_session_base_name`]
+/// must agree on it: cleanup creates scoped names with one and parses them
+/// back with the other.
+fn is_hosted_lid_name(name: &str) -> bool {
+    name.parse::<Jid>().is_ok_and(|jid| jid.device == 99)
 }
 
 /// Every scoped session address of an ordinary one: status, then PQ.
@@ -350,6 +358,9 @@ mod tests {
         assert!(pq_session_address(&pn.to_protocol_address()).is_none());
         let hosted = Jid::lid("100000000000180").with_device_hosting(99, true);
         assert!(pq_send_address(&hosted).is_none());
+        let hosted_name = format!("{}_pq", hosted.to_protocol_address().name());
+        assert!(scoped_session_base_name(&hosted_name).is_none());
+        assert!(pq_session_address(&hosted.to_protocol_address()).is_none());
         // A `_pq` suffix on a PN name is not a PQ session.
         assert!(scoped_session_base_name("12025550180@c.us_pq").is_none());
     }

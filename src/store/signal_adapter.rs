@@ -549,15 +549,16 @@ impl PreKeyStore for PreKeyAdapter {
             .ok_or(SignalProtocolError::InvalidKyberPreKeyId)?;
         KyberPreKeyRecord::deserialize(&row.record).map_err(record_read_err)
     }
-    /// Deletes a one-time key; last-resort keys stay (`shouldDeleteAfterUse`).
-    ///
-    /// Unlike a classic one-time prekey, the deletion is not deferred until
-    /// the new session is flushed. If the process stops in between, the
-    /// sender's next prekey message names a missing key and the ordinary
-    /// retry receipt rebuilds the session.
+    /// Buffers a one-time key for deletion; last-resort keys stay
+    /// (`shouldDeleteAfterUse`). Like a consumed classic prekey, the key is
+    /// deleted by the cache flush only once the session at `address` is
+    /// durable, so a crash cannot lose both. A cancellation between the
+    /// session commit and this call leaves the key stored, which weakens
+    /// forward secrecy for that key but loses no message.
     async fn mark_kyber_pre_key_used(
         &mut self,
         id: KyberPreKeyId,
+        address: &ProtocolAddress,
     ) -> Result<(), SignalProtocolError> {
         let device = self.0.device();
         if !device.backend.supports_kyber_prekeys() {
@@ -570,11 +571,7 @@ impl PreKeyStore for PreKeyAdapter {
             .await
             .map_err(signal_err("backend"))?;
         if row.is_some_and(|row| !row.last_resort) {
-            device
-                .backend
-                .remove_kyber_prekeys(&[id])
-                .await
-                .map_err(signal_err("backend"))?;
+            self.0.cache.remove_kyber_prekey(id, address.as_str()).await;
         }
         Ok(())
     }

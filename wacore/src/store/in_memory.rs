@@ -462,7 +462,11 @@ struct InMemoryState {
     identities: HashMap<String, [u8; 32]>,
     sessions: HashMap<String, Bytes>,
     prekeys: PreKeyTable,
-    signed_prekeys: HashMap<u32, Vec<u8>>,
+    // A device holds one or two signed prekeys (the current one and the one
+    // being rotated out), so a Vec scanned by id is enough. It is 24 B
+    // smaller than a HashMap, which pays for `kyber` below and keeps
+    // `InMemoryState` from growing.
+    signed_prekeys: Vec<(u32, Vec<u8>)>,
     sender_keys: HashMap<String, Vec<u8>>,
     /// Boxed so a client that never uploads Kyber keys pays one pointer.
     kyber: Option<Box<InMemoryKyberState>>,
@@ -979,11 +983,11 @@ impl SignalStore for InMemoryBackend {
     }
 
     async fn store_signed_prekey(&self, id: u32, record: &[u8]) -> Result<()> {
-        self.state
-            .lock()
-            .await
-            .signed_prekeys
-            .insert(id, record.to_vec());
+        let mut state = self.state.lock().await;
+        match state.signed_prekeys.iter_mut().find(|(key, _)| *key == id) {
+            Some((_, stored)) => *stored = record.to_vec(),
+            None => state.signed_prekeys.push((id, record.to_vec())),
+        }
         Ok(())
     }
 
@@ -1002,22 +1006,26 @@ impl SignalStore for InMemoryBackend {
                 gate.wait().await;
             }
         }
-        Ok(self.state.lock().await.signed_prekeys.get(&id).cloned())
-    }
-
-    async fn load_all_signed_prekeys(&self) -> Result<Vec<(u32, Vec<u8>)>> {
         Ok(self
             .state
             .lock()
             .await
             .signed_prekeys
             .iter()
-            .map(|(id, rec)| (*id, rec.clone()))
-            .collect())
+            .find(|(key, _)| *key == id)
+            .map(|(_, record)| record.clone()))
+    }
+
+    async fn load_all_signed_prekeys(&self) -> Result<Vec<(u32, Vec<u8>)>> {
+        Ok(self.state.lock().await.signed_prekeys.clone())
     }
 
     async fn remove_signed_prekey(&self, id: u32) -> Result<()> {
-        self.state.lock().await.signed_prekeys.remove(&id);
+        self.state
+            .lock()
+            .await
+            .signed_prekeys
+            .retain(|(key, _)| *key != id);
         Ok(())
     }
 
@@ -1081,16 +1089,29 @@ impl SignalStore for InMemoryBackend {
     }
 
     async fn store_kyber_prekeys(&self, keys: &[KyberPreKeyRow]) -> Result<()> {
+        let conflict = |id: u32| {
+            crate::store::error::StoreError::Io(std::io::Error::other(format!(
+                "kyber prekey id {id} is still in use"
+            )))
+        };
+        // Check every key, against the store and against the rest of the
+        // batch, before inserting any, so a conflict stores nothing. SQLite
+        // rejects the same batch through its transaction.
+        let mut incoming = HashMap::<u32, &Bytes>::with_capacity(keys.len());
+        for key in keys {
+            if let Some(previous) = incoming.insert(key.id, &key.record)
+                && previous != &key.record
+            {
+                return Err(conflict(key.id));
+            }
+        }
         let mut state = self.state.lock().await;
         let kyber = state.kyber.get_or_insert_with(Default::default);
-        // Check every key before inserting any, so a conflict stores nothing.
         for key in keys {
             if let Some(existing) = kyber.keys.get(&key.id)
                 && existing.record != key.record
             {
-                return Err(crate::store::error::StoreError::Io(std::io::Error::other(
-                    format!("kyber prekey id {} is still in use", key.id),
-                )));
+                return Err(conflict(key.id));
             }
         }
         for key in keys {
@@ -1129,13 +1150,16 @@ impl SignalStore for InMemoryBackend {
         Ok(())
     }
 
-    async fn load_latest_kyber_last_resort(&self) -> Result<Option<KyberPreKeyRow>> {
+    async fn load_latest_kyber_last_resort(
+        &self,
+        uploaded: bool,
+    ) -> Result<Option<KyberPreKeyRow>> {
         let state = self.state.lock().await;
         Ok(state.kyber.as_ref().and_then(|kyber| {
             kyber
                 .keys
                 .values()
-                .filter(|key| key.last_resort && key.uploaded)
+                .filter(|key| key.last_resort && key.uploaded == uploaded)
                 .max_by_key(|key| (key.created_at_ms, key.id))
                 .cloned()
         }))
@@ -1162,7 +1186,18 @@ impl SignalStore for InMemoryBackend {
 
     async fn set_pq_migrated(&self, migrated: bool) -> Result<()> {
         let mut state = self.state.lock().await;
-        state.kyber.get_or_insert_with(Default::default).migrated = migrated;
+        // Every classic SET clears the flag; a store that never held Kyber
+        // state needs no allocation to record "not migrated".
+        match state.kyber.as_mut() {
+            Some(kyber) => kyber.migrated = migrated,
+            None if migrated => {
+                state.kyber = Some(Box::new(InMemoryKyberState {
+                    migrated,
+                    ..Default::default()
+                }));
+            }
+            None => {}
+        }
         Ok(())
     }
 }
@@ -2174,6 +2209,7 @@ impl DeviceStore for InMemoryBackend {
             || !state.sessions.is_empty()
             || !state.prekeys.is_empty()
             || !state.signed_prekeys.is_empty()
+            || state.kyber.is_some()
             || !state.sender_keys.is_empty()
             || !state.sync_keys.is_empty()
             || !state.versions.is_empty()
@@ -2260,7 +2296,17 @@ impl DeviceStore for InMemoryBackend {
         // summing the slice lengths reproduces that buffer exactly once.
         bytes += state.prekeys.heap_bytes();
         rows += state.prekeys.len() as u64;
-        account!(state.signed_prekeys, |_: &u32, v: &Vec<u8>| v.capacity());
+        bytes += state.signed_prekeys.capacity() * size_of::<(u32, Vec<u8>)>();
+        rows += state.signed_prekeys.len() as u64;
+        for (_, record) in &state.signed_prekeys {
+            bytes += record.capacity();
+        }
+        if let Some(kyber) = state.kyber.as_deref() {
+            bytes += size_of::<InMemoryKyberState>();
+            // The migration flag and ID counter are one state row.
+            rows += 1;
+            account!(kyber.keys, |_: &u32, v: &KyberPreKeyRow| v.record.len());
+        }
         account!(state.sender_keys, |k: &String, v: &Vec<u8>| k.capacity()
             + v.capacity());
         account!(state.sync_keys, |k: &Vec<u8>, v: &AppStateSyncKey| k
@@ -4778,7 +4824,7 @@ mod tests {
         let store = InMemoryBackend::new();
         assert!(
             store
-                .load_latest_kyber_last_resort()
+                .load_latest_kyber_last_resort(true)
                 .await
                 .unwrap()
                 .is_none()
@@ -4799,11 +4845,17 @@ mod tests {
             .await
             .unwrap();
         let latest = store
-            .load_latest_kyber_last_resort()
+            .load_latest_kyber_last_resort(true)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(latest.id, 5);
+        let pending = store
+            .load_latest_kyber_last_resort(false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.id, 7);
     }
 
     #[tokio::test]

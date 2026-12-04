@@ -2944,7 +2944,18 @@ impl Client {
         }
         let devices = wacore::send::ResolvedDmDevices::new(eligible, own, device.lid.as_ref());
         let encryption = self.resolve_encryption_jids(devices.devices()).await;
-        self.ensure_e2e_sessions_resolved(&encryption).await?;
+        // The repair reaches devices the original fan-out missed, so it
+        // decides PQ the same way a fresh 1:1 send does.
+        let pq_fanout = !chat.is_status_broadcast()
+            && matches!(to.server, Server::Pn | Server::Lid)
+            && !to.is_bot()
+            && self.pq_gates().await.one_to_one;
+        if pq_fanout {
+            let classic = Box::pin(self.ensure_pq_sessions(&encryption)).await;
+            self.ensure_e2e_sessions_resolved(&classic).await?;
+        } else {
+            self.ensure_e2e_sessions_resolved(&encryption).await?;
+        }
         let mut keys = encryption.clone();
         sort_session_lock_keys(&mut keys);
         let built = wacore::send::DmSignalAddressing::new(encryption, keys);
@@ -2960,7 +2971,11 @@ impl Client {
             .wire
             .repair_meta(&scheduled.message, &scheduled.key)?;
         let mut prepared = {
-            let guards = self.session_guards_for(addressing.lock_keys()).await;
+            let mut guards = self.session_guards_for(addressing.lock_keys()).await;
+            if pq_fanout {
+                // After every classic lock, as in the 1:1 send.
+                guards.extend(self.pq_session_guards_for(addressing.lock_keys()).await);
+            }
             for target in devices.devices().iter().chain(addressing.encryption()) {
                 if !scheduled.identity.unchanged_for(self, &target.user).await {
                     return Ok(());
@@ -2983,7 +2998,7 @@ impl Client {
                     extra_nodes: &[meta],
                     devices: &devices,
                     pre_encoded: None,
-                    pq_fanout: false,
+                    pq_fanout,
                 },
             )
             .await?
@@ -4278,7 +4293,9 @@ impl Client {
                 && !stanza_to.is_bot()
                 && self.pq_gates().await.one_to_one;
             if pq_fanout {
-                let classic = self.ensure_pq_sessions(addressing.encryption()).await;
+                // Boxed: its fetch and install state would otherwise sit in
+                // every send future, PQ or not.
+                let classic = Box::pin(self.ensure_pq_sessions(addressing.encryption())).await;
                 self.ensure_e2e_sessions_resolved(&classic).await?;
             } else {
                 self.ensure_e2e_sessions_resolved(addressing.encryption())

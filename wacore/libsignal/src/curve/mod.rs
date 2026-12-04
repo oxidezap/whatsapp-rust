@@ -64,6 +64,7 @@ const L_MINUS_ONE: [u8; 32] = [
 /// points, twist points and unreduced encodings do not. Variable time, as the
 /// input is a public key.
 pub(crate) fn is_canonical_public_key(u: &[u8; 32]) -> bool {
+    use subtle::ConstantTimeEq as _;
     if !below_field_prime(u) {
         return false;
     }
@@ -76,7 +77,13 @@ pub(crate) fn is_canonical_public_key(u: &[u8; 32]) -> bool {
         &point,
         &scalar::Scalar::from_bytes_mod_order([0; 32]),
     );
-    multiple.compress().to_bytes() == (-point).compress().to_bytes()
+    // Compared projectively: two compressions would each spend a field
+    // inversion, about a tenth of the scalar multiplication above, on every
+    // incoming prekey message.
+    let negated = -point;
+    let same_x = (&multiple.X * &negated.Z).ct_eq(&(&negated.X * &multiple.Z));
+    let same_y = (&multiple.Y * &negated.Z).ct_eq(&(&negated.Y * &multiple.Z));
+    bool::from(same_x & same_y)
 }
 
 fn below_field_prime(u: &[u8; 32]) -> bool {

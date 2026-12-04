@@ -997,7 +997,7 @@ async fn message_decrypt_prekey_using<
     )
     .await?;
     if let Some(id) = used_kyber_prekey_id
-        && let Err(error) = prekeys.mark_kyber_pre_key_used(id).await
+        && let Err(error) = prekeys.mark_kyber_pre_key_used(id, address).await
     {
         // The session is stored with its receiving chain advanced; failing
         // here would lose this plaintext for good. An unmarked one-time key

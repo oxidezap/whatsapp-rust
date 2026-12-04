@@ -92,21 +92,12 @@ pub enum PqPreKeyError {
     Iq(#[from] IqError),
 }
 
-/// Per-client PQXDH state, kept small because `Client` size is pinned.
-#[derive(Default)]
-pub(crate) struct PqClientState {
-    /// Serializes Kyber prekey uploads and holds a SET whose outcome was
-    /// unknown, to be sent again unchanged.
-    upload: async_lock::Mutex<Option<Box<PendingPqSet>>>,
-    /// [`PqSignalPolicy::FollowServer`] when set.
-    follow_server: std::sync::atomic::AtomicBool,
-}
-
-/// The content of one PQ SET. After a SET whose outcome is unknown the same
-/// keys are sent again, as `WAPQUploadPreKeysProtocol` retries the same
-/// request, so repeated timeouts do not pile up private keys.
-#[derive(Clone)]
-pub(crate) struct PendingPqSet {
+/// The content of one PQ SET. Its keys are stored as not-uploaded rows
+/// before the request, so after an unknown outcome the same SET can be
+/// rebuilt from the store and sent again, as `WAPQUploadPreKeysProtocol`
+/// retries the same request. Repeated timeouts then do not pile up private
+/// keys, and the resend survives a restart.
+struct PqSet {
     start: u32,
     max_keys: u32,
     batch: u32,
@@ -154,7 +145,7 @@ impl Client {
     /// Choose whether this client takes part in PQXDH sessions; see
     /// [`PqSignalPolicy`]. Applies from the next upload or send.
     pub fn set_pq_signal_policy(&self, policy: PqSignalPolicy) {
-        self.pq.follow_server.store(
+        self.pq_follow_server.store(
             policy == PqSignalPolicy::FollowServer,
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -163,8 +154,7 @@ impl Client {
     /// Returns the configured [`PqSignalPolicy`].
     pub fn pq_signal_policy(&self) -> PqSignalPolicy {
         if self
-            .pq
-            .follow_server
+            .pq_follow_server
             .load(std::sync::atomic::Ordering::Relaxed)
         {
             PqSignalPolicy::FollowServer
@@ -213,19 +203,25 @@ impl Client {
     /// `WAWebUploadPQPrekeysJob.generateAndUploadPQPreKeys`: reserve max+1
     /// IDs, SET the last-resort key and the first batch, then ADD the rest in
     /// batches. Returns without a request when nothing is due.
+    ///
+    /// The caller must not hold `prekey_upload_lock`.
     pub(crate) async fn upload_pq_pre_keys(&self) -> Result<(), PqPreKeyError> {
         let gates = self.pq_gates().await;
         if !gates.keys_upload {
             return Ok(());
         }
-        let mut pending = self.pq.upload.lock().await;
+        // Shared with the classic upload, whose SET clears the migration
+        // flag. Without it, a Kyber SET acknowledged after that reset would
+        // set the flag again and skip the Kyber upload the new classic SET
+        // requires.
+        let _guard = self.prekey_upload_lock.lock().await;
         let backend = self.persistence_manager.backend();
         if backend.load_pq_migrated().await? {
             return Ok(());
         }
-        let (set, resent) = match pending.take() {
-            Some(set) if self.pq_set_reusable(&set, gates).await? => (*set, true),
-            _ => (self.prepare_pq_set(gates).await?, false),
+        let set = match self.pending_pq_set(gates).await? {
+            Some(set) => set,
+            None => self.prepare_pq_set(gates).await?,
         };
         let spec = PqPreKeySetSpec {
             last_resort: KyberPreKeyNode::from_record(&set.last_resort),
@@ -234,15 +230,13 @@ impl Client {
         let mut sent = kyber_ids(&set.first);
         sent.push(set.last_resort.id().into());
         if let Err(error) = self.execute(spec).await {
-            if !upload_rejected(&error) {
-                *pending = Some(Box::new(set));
-            } else if !resent {
-                // A resent set may have been stored on the attempt whose
-                // outcome was unknown, so only a fresh rejected set is
-                // deleted.
-                if let Err(error) = backend.remove_kyber_prekeys(&sent).await {
-                    log::warn!("Failed to remove rejected Kyber prekeys: {error}");
-                }
+            // A request error refuses this exact SET, so its keys go. After a
+            // timeout, disconnect or server error the keys stay stored and
+            // not uploaded, and the next call sends the same SET again.
+            if upload_rejected(&error)
+                && let Err(error) = backend.remove_kyber_prekeys(&sent).await
+            {
+                log::warn!("Failed to remove rejected Kyber prekeys: {error}");
             }
             return Err(error.into());
         }
@@ -273,13 +267,14 @@ impl Client {
     }
 
     /// Answer a `<pq_count>` low-key notification with one more batch, as
-    /// `WAWebHandlePreKeyLow` does once the device is PQ-migrated.
+    /// `WAWebHandlePreKeyLow` does once the device is PQ-migrated. The caller
+    /// must not hold `prekey_upload_lock`.
     pub(crate) async fn replenish_pq_pre_keys(&self) -> Result<(), PqPreKeyError> {
         let gates = self.pq_gates().await;
         if !gates.keys_upload {
             return Ok(());
         }
-        let _guard = self.pq.upload.lock().await;
+        let _guard = self.prekey_upload_lock.lock().await;
         let backend = self.persistence_manager.backend();
         if !backend.load_pq_migrated().await? {
             log::debug!("Skipping Kyber prekey replenish, PQ prekeys are not migrated");
@@ -306,7 +301,7 @@ impl Client {
                 return None;
             }
         }
-        let row = match backend.load_latest_kyber_last_resort().await {
+        let row = match backend.load_latest_kyber_last_resort(true).await {
             Ok(row) => row?,
             Err(error) => {
                 log::warn!("Failed to load the Kyber last-resort key for a retry receipt: {error}");
@@ -325,42 +320,64 @@ impl Client {
         }
     }
 
-    /// A pending set is resent only when the gates are unchanged and every
-    /// key is still stored, unchanged and not yet uploaded.
-    async fn pq_set_reusable(
-        &self,
-        set: &PendingPqSet,
-        gates: PqGates,
-    ) -> Result<bool, StoreError> {
-        if set.max_keys != gates.max_keys || set.batch != gates.batch {
-            return Ok(false);
-        }
+    /// The SET whose outcome was unknown, rebuilt from the store: the newest
+    /// not-uploaded last-resort key and the one-time keys generated with it.
+    /// A SET reserves `max+1` IDs and puts its last-resort key on the last,
+    /// so the first batch sits `max` IDs before it. Every key of one SET
+    /// carries the same timestamp, which ties the batch to its last-resort
+    /// key. If the gates changed, or any key is missing, already uploaded or
+    /// unreadable, a fresh SET is generated instead; the old keys stay
+    /// stored because the server may hold them.
+    async fn pending_pq_set(&self, gates: PqGates) -> Result<Option<PqSet>, StoreError> {
         let backend = self.persistence_manager.backend_ref();
-        for record in std::iter::once(&set.last_resort).chain(&set.first) {
-            let row = backend.load_kyber_prekey(record.id().into()).await?;
-            let same = row.is_some_and(|row| {
-                !row.uploaded
-                    && KyberPreKeyRecord::deserialize(&row.record)
-                        .is_ok_and(|stored| stored == *record)
-            });
-            if !same {
-                return Ok(false);
+        let Some(row) = backend.load_latest_kyber_last_resort(false).await? else {
+            return Ok(None);
+        };
+        let Ok(last_resort) = KyberPreKeyRecord::deserialize(&row.record) else {
+            return Ok(None);
+        };
+        let start = (row.id + KYBER_PRE_KEY_ID_LIMIT - gates.max_keys) % KYBER_PRE_KEY_ID_LIMIT;
+        let count = gates.batch.min(gates.max_keys);
+        let mut first = Vec::with_capacity(count as usize);
+        for offset in 0..count {
+            let Some(key) = backend
+                .load_kyber_prekey(kyber_id_at(start, offset))
+                .await?
+            else {
+                return Ok(None);
+            };
+            if key.uploaded || key.last_resort || key.created_at_ms != row.created_at_ms {
+                return Ok(None);
             }
+            let Ok(record) = KyberPreKeyRecord::deserialize(&key.record) else {
+                return Ok(None);
+            };
+            first.push(record);
         }
-        Ok(true)
+        Ok(Some(PqSet {
+            start,
+            max_keys: gates.max_keys,
+            batch: gates.batch,
+            last_resort,
+            first,
+        }))
     }
 
-    async fn prepare_pq_set(&self, gates: PqGates) -> Result<PendingPqSet, PqPreKeyError> {
+    async fn prepare_pq_set(&self, gates: PqGates) -> Result<PqSet, PqPreKeyError> {
         let backend = self.persistence_manager.backend();
         let start = backend.reserve_kyber_prekey_ids(gates.max_keys + 1).await?;
-        let last_resort = self.generate_kyber_pre_key(kyber_id_at(start, gates.max_keys), true)?;
-        let first = self.generate_kyber_pre_keys(start, 0, gates.batch.min(gates.max_keys))?;
+        let first_count = gates.batch.min(gates.max_keys);
+        let ids = std::iter::once((kyber_id_at(start, gates.max_keys), true))
+            .chain((0..first_count).map(|i| (kyber_id_at(start, i), false)))
+            .collect();
+        let mut first = self.generate_kyber_pre_keys(ids).await?;
+        let last_resort = first.remove(0);
         let rows: Vec<_> = std::iter::once(&last_resort)
             .chain(&first)
             .map(kyber_row)
             .collect();
         backend.store_kyber_prekeys(&rows).await?;
-        Ok(PendingPqSet {
+        Ok(PqSet {
             start,
             max_keys: gates.max_keys,
             batch: gates.batch,
@@ -375,7 +392,10 @@ impl Client {
         offset: u32,
         count: u32,
     ) -> Result<u32, PqPreKeyError> {
-        let keys = self.generate_kyber_pre_keys(start, offset, count)?;
+        let ids = (offset..offset + count)
+            .map(|i| (kyber_id_at(start, i), false))
+            .collect();
+        let keys = self.generate_kyber_pre_keys(ids).await?;
         let backend = self.persistence_manager.backend();
         let rows: Vec<_> = keys.iter().map(kyber_row).collect();
         backend.store_kyber_prekeys(&rows).await?;
@@ -397,36 +417,31 @@ impl Client {
         Ok(keys.len() as u32)
     }
 
-    fn generate_kyber_pre_keys(
+    /// Generate `(id, last_resort)` keys with one timestamp. ML-KEM key
+    /// generation and the XEdDSA signatures are CPU work, so the batch runs
+    /// on the blocking pool like the classic prekey batch.
+    async fn generate_kyber_pre_keys(
         &self,
-        start: u32,
-        offset: u32,
-        count: u32,
+        ids: Vec<(u32, bool)>,
     ) -> Result<Vec<KyberPreKeyRecord>, SignalProtocolError> {
-        (0..count)
-            .map(|i| self.generate_kyber_pre_key(kyber_id_at(start, offset + i), false))
-            .collect()
-    }
-
-    fn generate_kyber_pre_key(
-        &self,
-        id: u32,
-        last_resort: bool,
-    ) -> Result<KyberPreKeyRecord, SignalProtocolError> {
         let identity: IdentityKeyPair = self
             .persistence_manager
             .get_device_snapshot()
             .identity_key
             .clone()
             .into();
-        let now = u64::try_from(wacore::time::now_millis()).unwrap_or_default();
-        KyberPreKeyRecord::generate(
-            id.into(),
-            &identity,
-            Timestamp::from_epoch_millis(now),
-            last_resort,
-            &mut rand::make_rng::<rand::rngs::StdRng>(),
-        )
+        let now = Timestamp::from_epoch_millis(
+            u64::try_from(self.runtime.wall_time_millis()).unwrap_or_default(),
+        );
+        wacore::runtime::blocking(&*self.runtime, move || {
+            let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+            ids.into_iter()
+                .map(|(id, last_resort)| {
+                    KyberPreKeyRecord::generate(id.into(), &identity, now, last_resort, &mut rng)
+                })
+                .collect()
+        })
+        .await
     }
 }
 
@@ -494,7 +509,7 @@ impl Client {
             }
         };
         match self
-            .install_prekey_bundle_at(requester, &address, &bundle, adapter, rng)
+            .install_prekey_bundle_at(requester, &address, &bundle, adapter, rng, true)
             .await
         {
             Ok(_) => log::debug!(
@@ -546,6 +561,7 @@ impl Client {
 
         let mut adapter = self.signal_adapter();
         let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let mut installed_any = false;
         for batch in fetch.chunks(crate::session::SESSION_CHECK_BATCH_SIZE) {
             let outcome = match self
                 .fetch_pre_keys_scoped(
@@ -575,6 +591,7 @@ impl Client {
                             bundle,
                             &mut adapter,
                             &mut rng,
+                            false,
                         )
                         .await
                         .map(drop),
@@ -583,14 +600,23 @@ impl Client {
                         .await
                         .map(drop),
                 };
-                if let Err(error) = installed {
-                    log::warn!(
-                        "Failed to build a session for {} from a PQ fetch: {error}",
-                        device.observe()
-                    );
-                    classic.push(device.clone());
+                match installed {
+                    Ok(()) => installed_any = true,
+                    Err(error) => {
+                        log::warn!(
+                            "Failed to build a session for {} from a PQ fetch: {error}",
+                            device.observe()
+                        );
+                        classic.push(device.clone());
+                    }
                 }
             }
+        }
+        // Durable before the send uses them, as the classic establish path
+        // flushes. Batch-safe for the same reason: this can run mid-drain.
+        if installed_any {
+            self.flush_signal_cache_batch_safe_logged("PQ session ensure", None)
+                .await;
         }
         classic
     }
@@ -832,6 +858,24 @@ mod tests {
         answer_iq(&client, &id, &error(&id, 500)).await;
         upload.await.unwrap().unwrap();
         assert!(backend.load_pq_migrated().await.unwrap());
+    }
+
+    /// A Kyber upload waits for a classic upload in flight, whose SET clears
+    /// the migration flag, so an older Kyber SET cannot set it again after.
+    #[tokio::test]
+    async fn pq_uploads_wait_for_the_classic_upload_lock() {
+        let (client, transport) = pq_client().await;
+        let classic = client.prekey_upload_lock.lock().await;
+        let upload = spawn_upload(&client);
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(transport.sent().is_empty(), "the SET waits for the lock");
+        drop(classic);
+        let (id, set) = sent(&transport, 0).await;
+        assert!(set.get_optional_child("pq_last_resort_key").is_some());
+        answer_iq(&client, &id, &error(&id, 500)).await;
+        assert!(upload.await.unwrap().is_err());
     }
 
     #[tokio::test]

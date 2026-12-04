@@ -1598,11 +1598,29 @@ impl Client {
         // rebuild the session in between and this delete take the new one. Hold
         // the per-peer lock across read, decision and delete. Same shape, and
         // the same lock, as the recreate check in the caller.
+        // WA Web's `deleteRetrySessions` drops the PQ session with the
+        // classic one, since a 1:1 resend may use either. Its lock comes
+        // after the classic one, the order every path takes them in.
+        let pq_address = wacore::types::jid::pq_send_address(resolved_jid);
         let reason = {
             let lock = self.session_lock_for(signal_address.as_str()).await;
             let _guard = lock.lock().await;
-            self.reconcile_under_session_lock(&signal_address, message_id, retry_count, node)
-                .await
+            let pq_lock = match &pq_address {
+                Some(address) => Some(self.session_lock_for(address.as_str()).await),
+                None => None,
+            };
+            let _pq_guard = match &pq_lock {
+                Some(lock) => Some(lock.lock().await),
+                None => None,
+            };
+            self.reconcile_under_session_lock(
+                &signal_address,
+                pq_address.as_ref(),
+                message_id,
+                retry_count,
+                node,
+            )
+            .await
         };
         // The flush waits for the guard to drop: it can need the processing
         // permit, whose holder may in turn want this session lock.
@@ -1618,6 +1636,7 @@ impl Client {
     async fn reconcile_under_session_lock(
         &self,
         signal_address: &wacore::libsignal::protocol::ProtocolAddress,
+        pq_address: Option<&wacore::libsignal::protocol::ProtocolAddress>,
         message_id: &str,
         retry_count: u8,
         node: &NodeRef<'_>,
@@ -1651,6 +1670,9 @@ impl Client {
                     received_reg_id
                 );
                 self.signal_cache.delete_session(signal_address).await;
+                if let Some(pq_address) = pq_address {
+                    self.signal_cache.delete_session(pq_address).await;
+                }
                 return Some("reg ID mismatch session deletion");
             }
         }
@@ -1715,6 +1737,12 @@ impl Client {
                         .delete_base_key(addr_str, message_id)
                         .await;
                     self.signal_cache.delete_session(signal_address).await;
+                    if let Some(pq_address) = pq_address {
+                        self.signal_cache.delete_session(pq_address).await;
+                    }
+                    if let Some(pq_address) = pq_address {
+                        self.signal_cache.delete_session(pq_address).await;
+                    }
                     return Some("base key collision — forcing fresh session");
                 }
                 Ok(false) => {
@@ -1968,13 +1996,14 @@ impl Client {
             .is_some_and(|from| self.is_pq_retry_peer(&from))
         {
             let kyber = wacore::iq::prekeys::KyberPreKeyNode::from_bundle_node(keys_node);
-            self.refresh_pq_session_from_retry(
+            // Boxed so the PQ install state stays out of every retry future.
+            Box::pin(self.refresh_pq_session_from_retry(
                 requester_jid,
                 kyber,
                 &bundle,
                 &mut adapter,
                 &mut rng,
-            )
+            ))
             .await;
         }
 

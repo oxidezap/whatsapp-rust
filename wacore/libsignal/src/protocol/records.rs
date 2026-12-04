@@ -657,17 +657,20 @@ impl SessionRecord {
     pub fn has_session_state(&self, version: u32, base_key: &PublicKey) -> Result<bool> {
         Ok(matches!(version, 3 | 4) && self.matching_session(base_key)?.is_some())
     }
+    /// A stored state of any other version never matches: v3 and v4 are
+    /// interchangeable here, older states are not.
     pub(crate) fn matching_session(&self, base_key: &PublicKey) -> Result<Option<SessionMatch>> {
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|s| s.inner.alice_base_key == Some(*base_key.public_key_bytes()))
-        {
+        if self.current.as_ref().is_some_and(|s| {
+            matches!(s.inner.version, 3 | 4)
+                && s.inner.alice_base_key == Some(*base_key.public_key_bytes())
+        }) {
             return Ok(Some(SessionMatch::Current));
         }
         for (index, archive) in self.inner.previous.iter().enumerate() {
             let state = archive.decode()?;
-            if state.alice_base_key == Some(*base_key.public_key_bytes()) {
+            if matches!(state.version, 3 | 4)
+                && state.alice_base_key == Some(*base_key.public_key_bytes())
+            {
                 return Ok(Some(SessionMatch::Archived { index, state }));
             }
         }

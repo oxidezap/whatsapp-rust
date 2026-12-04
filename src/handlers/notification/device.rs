@@ -164,6 +164,13 @@ pub(crate) fn handle_pq_prekey_low(client: &Arc<Client>) {
     client
         .runtime
         .spawn(Box::pin(async move {
+            // A passive task, like the classic prekey-low upload: it waits
+            // for the offline backlog and needs a live connection.
+            client_clone.wait_for_offline_delivery_end().await;
+            if !client_clone.is_logged_in() {
+                debug!("Kyber prekey replenish skipped: disconnected during offline delivery wait");
+                return;
+            }
             if let Err(e) = client_clone.replenish_pq_pre_keys().await {
                 warn!("Failed to replenish Kyber prekeys: {e}");
             }

@@ -1652,11 +1652,6 @@ mod participant_node_tests {
     use wacore_binary::Jid;
     use wacore_binary::node::NodeContent;
 
-    /// The per-device ciphertext is the largest buffer the fan-out touches, and
-    /// it is handed straight to the `<enc>` node. `NodeBuilder::bytes` takes an
-    /// `impl Into<Vec<u8>>`, which is a no-op for the `Vec<u8>` it is given.
-    /// Pass a slice instead and every device silently pays a full copy, so
-    /// pointer identity is the only thing that catches the regression.
     /// A PQXDH ciphertext (version nibble 4) carries `session_type="pq"`, as
     /// `WAWebEncryptMsgProtobuf` marks it; a v3 ciphertext carries none.
     #[test]
@@ -1683,6 +1678,11 @@ mod participant_node_tests {
         assert_eq!(session_type(vec![]), None);
     }
 
+    /// The per-device ciphertext is the largest buffer the fan-out touches, and
+    /// it is handed straight to the `<enc>` node. `NodeBuilder::bytes` takes an
+    /// `impl Into<Vec<u8>>`, which is a no-op for the `Vec<u8>` it is given.
+    /// Pass a slice instead and every device silently pays a full copy, so
+    /// pointer identity is the only thing that catches the regression.
     #[test]
     fn the_ciphertext_reaches_the_enc_node_without_being_copied() {
         let ciphertext = vec![0xAB; 4096];
