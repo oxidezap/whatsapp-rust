@@ -122,7 +122,10 @@ jobs:
         run: target/debug/whatsapp-xtask ci compatibility --release --lane "$LANE" --toolchain "$TOOLCHAIN"
       - name: Validate candidate or frozen contracts
         if: ${{ matrix.validation == 'contracts' && !inputs.release-check }}
-        run: target/debug/whatsapp-xtask ci compatibility --lane "$LANE" --toolchain "$TOOLCHAIN" --preparing-consumers "$PREPARING_CONSUMERS"
+        run: >
+          target/debug/whatsapp-xtask ci compatibility --lane "$LANE" --toolchain "$TOOLCHAIN"
+          --preparing-consumers "$PREPARING_CONSUMERS"
+          ${{ matrix.lane == 'wasm' && '--checkout-build-jobs 2' || '' }}
       - name: Reclaim completed consumer build artifacts
         if: matrix.validation == 'contracts'
         # Mutation controls build in a separate archive.
