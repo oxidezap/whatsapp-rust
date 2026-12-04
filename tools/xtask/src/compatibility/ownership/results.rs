@@ -233,24 +233,36 @@ fn observe(
 // CI deadlines must follow elapsed host time, independent of application clocks.
 #[allow(clippy::disallowed_methods)]
 fn wait_for_result(
-    timeout: Duration,
+    deadline: Instant,
     mut observe: impl FnMut() -> Result<Observation>,
     mut sleep: impl FnMut(Duration),
 ) -> Result<Proof> {
-    let started = Instant::now();
-    loop {
-        match observe()? {
+    let mut reason = "API host result is unavailable";
+    while Instant::now() < deadline {
+        let observation = observe()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match observation {
             Observation::Passed(proof) => return Ok(proof),
-            Observation::Pending(reason) => {
-                ensure!(
-                    started.elapsed() < timeout,
-                    "timed out waiting for delegated consumer qualification: {reason}"
-                );
+            Observation::Pending(pending) => {
+                reason = pending;
                 eprintln!("Waiting for delegated qualification: {reason}");
-                sleep(Duration::from_secs(15).min(timeout.saturating_sub(started.elapsed())));
+                sleep(Duration::from_secs(15).min(remaining));
             }
         }
     }
+    anyhow::bail!("timed out waiting for delegated consumer qualification: {reason}")
+}
+
+fn gh_timeout_arg(remaining: Duration) -> Result<String> {
+    ensure!(
+        !remaining.is_zero(),
+        "timed out querying delegated consumer qualification"
+    );
+    let limit = remaining.min(Duration::from_secs(45));
+    Ok(format!("{}.{:09}s", limit.as_secs(), limit.subsec_nanos()))
 }
 
 #[derive(Deserialize)]
@@ -308,29 +320,41 @@ fn execution_sources(
     )
 }
 
+#[allow(clippy::disallowed_methods)]
 pub fn verify(root: &Path, lane: Lane, head: &str, toolchain: &str) -> Result<()> {
     let repo = std::env::var("GITHUB_REPOSITORY")
         .context("delegated result requires GITHUB_REPOSITORY")?;
     let event = std::env::var("GITHUB_EVENT_NAME")
         .context("delegated result requires GITHUB_EVENT_NAME")?;
-    let gh = |args: &[&str]| -> Result<Vec<u8>> {
-        Ok(capture(
-            Command::new("timeout")
-                .args(["45", "gh"])
-                .args(args)
-                .current_dir(root),
-        )?
-        .stdout)
-    };
     let git_ref = std::env::var("GITHUB_REF").context("delegated result requires GITHUB_REF")?;
     // Checkout hosts have their own queue and can finish after packaged consumers.
+    let deadline = Instant::now() + Duration::from_secs(1800);
+    let gh = |args: &[&str]| -> Result<Vec<u8>> {
+        let timeout = gh_timeout_arg(deadline.saturating_duration_since(Instant::now()))?;
+        let output = capture(
+            Command::new("timeout")
+                .env("LC_ALL", "C")
+                .args(["--signal=KILL", &timeout, "gh"])
+                .args(args)
+                .current_dir(root),
+        );
+        ensure!(
+            Instant::now() < deadline,
+            "timed out querying delegated consumer qualification"
+        );
+        Ok(output?.stdout)
+    };
     let proof = wait_for_result(
-        Duration::from_secs(1800),
+        deadline,
         || observe(&repo, head, &event, &git_ref, lane, gh),
         std::thread::sleep,
     )?;
     let revision = &proof.revision;
     execution_sources(&repo, revision, lane, toolchain, gh)?;
+    ensure!(
+        Instant::now() < deadline,
+        "timed out verifying delegated consumer qualification"
+    );
     println!(
         "Verified delegated {lane:?} checkout consumers at {head}, workflow revision {revision}, attempt {}: https://github.com/{repo}/actions/runs/{}/job/{}",
         proof.attempt, proof.run, proof.job
@@ -573,11 +597,24 @@ mod tests {
         ));
         assert!(
             wait_for_result(
-                Duration::ZERO,
-                || Ok(Observation::Pending("missing")),
+                Instant::now(),
+                || panic!("expired deadline must fail without querying"),
                 |_| panic!("deadline must fail without sleeping")
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn github_query_timeout_checks_the_remaining_budget() {
+        assert!(gh_timeout_arg(Duration::ZERO).is_err());
+        assert_eq!(
+            gh_timeout_arg(Duration::from_millis(450)).unwrap(),
+            "0.450000000s"
+        );
+        assert_eq!(
+            gh_timeout_arg(Duration::from_secs(120)).unwrap(),
+            "45.000000000s"
         );
     }
 
