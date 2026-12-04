@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 //! Wire field numbers follow the public protobuf data declarations.
-//! Pairwise versions 3 and 4 use the classical fields here; post-quantum fields
-//! remain unsupported.
+//! Pairwise versions 3 and 4 share the Signal fields; a PQXDH prekey message
+//! adds the Kyber prekey ID (7) and KEM ciphertext (8). The version byte
+//! repeats the version in both nibbles, as `WASignalCipher.versionByte` does.
 use crate::engine::{Error, Result};
 pub(crate) const MAX_STORAGE_SIZE: usize = 128 * 1024 * 1024;
 pub(crate) const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
@@ -243,7 +244,7 @@ impl SignalMessage {
         previous_counter: u32,
         ciphertext_len: usize,
     ) {
-        out.push((version << 4) | 3);
+        out.push((version << 4) | version);
         bytes(out, 1, &tagged_key(ratchet));
         uint(out, 2, counter.into());
         uint(out, 3, previous_counter.into());
@@ -270,6 +271,8 @@ pub struct PreKeySignalMessage {
     pub base_key: [u8; 32],
     pub identity: [u8; 32],
     pub message: Vec<u8>,
+    pub kyber_pre_key_id: Option<u32>,
+    pub kyber_ciphertext: Option<Vec<u8>>,
 }
 impl PreKeySignalMessage {
     pub fn encode(&self) -> Vec<u8> {
@@ -288,9 +291,14 @@ impl PreKeySignalMessage {
                 + bytes_len(3, 33)
                 + bytes_len(4, message_len)
                 + uint_len(5, self.registration)
-                + uint_len(6, self.signed_pre_key_id),
+                + uint_len(6, self.signed_pre_key_id)
+                + self.kyber_pre_key_id.map_or(0, |id| uint_len(7, id))
+                + self
+                    .kyber_ciphertext
+                    .as_ref()
+                    .map_or(0, |ciphertext| bytes_len(8, ciphertext.len())),
         );
-        out.push((version << 4) | 3);
+        out.push((version << 4) | version);
         if let Some(id) = self.pre_key_id {
             uint(&mut out, 1, id.into());
         }
@@ -303,6 +311,12 @@ impl PreKeySignalMessage {
     pub(crate) fn write_suffix(&self, out: &mut Vec<u8>) {
         uint(out, 5, self.registration.into());
         uint(out, 6, self.signed_pre_key_id.into());
+        if let Some(id) = self.kyber_pre_key_id {
+            uint(out, 7, id.into());
+        }
+        if let Some(ciphertext) = &self.kyber_ciphertext {
+            bytes(out, 8, ciphertext);
+        }
     }
     pub fn decode(input: &[u8]) -> Result<Self> {
         Ok(PreKeySignalMessageView::decode(input)?.to_owned())
@@ -453,6 +467,8 @@ pub struct PreKeySignalMessageView<'a> {
     pub base_key: [u8; 32],
     pub identity: [u8; 32],
     pub message: &'a [u8],
+    pub kyber_pre_key_id: Option<u32>,
+    pub kyber_ciphertext: Option<&'a [u8]>,
 }
 impl<'a> PreKeySignalMessageView<'a> {
     pub fn decode(input: &'a [u8]) -> Result<Self> {
@@ -460,6 +476,7 @@ impl<'a> PreKeySignalMessageView<'a> {
         let mut f = Fields::new(body)?;
         let (mut registration, mut pre_key_id, mut signed, mut base, mut identity, mut message) =
             (0, None, None, None, None, None);
+        let (mut kyber_pre_key_id, mut kyber_ciphertext) = (None, None);
         while let Some((n, v)) = f.next()? {
             match n {
                 1 => pre_key_id = Some(as_u32(v)?),
@@ -468,11 +485,16 @@ impl<'a> PreKeySignalMessageView<'a> {
                 4 => message = Some(as_bytes(v)?),
                 5 => registration = as_u32(v)?,
                 6 => signed = Some(as_u32(v)?),
-                7 | 8 => return Err(Error::Version),
+                7 => kyber_pre_key_id = Some(as_u32(v)?),
+                8 => kyber_ciphertext = Some(as_bytes(v)?),
                 _ => {}
             }
         }
         let message = message.ok_or(Error::MissingKey)?;
+        // WASignalCipher uses the Kyber fields only as a pair.
+        if kyber_pre_key_id.is_some() != kyber_ciphertext.is_some() {
+            return Err(Error::Encoding("incomplete kyber prekey fields"));
+        }
         SignalMessageView::decode(message)?;
         Ok(Self {
             bytes: input,
@@ -482,6 +504,8 @@ impl<'a> PreKeySignalMessageView<'a> {
             base_key: base.ok_or(Error::MissingKey)?,
             identity: identity.ok_or(Error::MissingKey)?,
             message,
+            kyber_pre_key_id,
+            kyber_ciphertext,
         })
     }
     pub fn serialized(&self) -> &'a [u8] {
@@ -495,6 +519,8 @@ impl<'a> PreKeySignalMessageView<'a> {
             base_key: self.base_key,
             identity: self.identity,
             message: self.message.to_vec(),
+            kyber_pre_key_id: self.kyber_pre_key_id,
+            kyber_ciphertext: self.kyber_ciphertext.map(<[u8]>::to_vec),
         }
     }
 }
@@ -642,6 +668,8 @@ mod borrowed_tests {
                     base_key: [8; 32],
                     identity: [9; 32],
                     message: signal.encode_with_version(version),
+                    kyber_pre_key_id: None,
+                    kyber_ciphertext: None,
                 };
                 let group = SenderKeyMessage {
                     id: counter,
@@ -670,6 +698,7 @@ mod borrowed_tests {
             }
         }
         // Pin complete encodings and MAC bytes independently of buffer sizing.
+        // Version 4 frames as 0x44, as WhatsApp's PQXDH sessions do.
         assert_eq!(
             hashes,
             [
@@ -679,12 +708,12 @@ mod borrowed_tests {
                 "f7a082107fe8aa914cdfa76afd03a9fb4795ca97d429cc26090b9d42021f4d84",
                 "ae209121a9782dee8535fe7fc417eab957d187edc4e1fba1354dcd5e2dcca7ce",
                 "02f66851cc91cc20f8591d4f4301677da21ded2421485bc33e1d7341d43c2f43",
-                "21baeec75662e976c7b97060fca8819e96b1d7f48b0660abebc7dfe2a5461a78",
-                "4b3965a38402a84731ff2a4c54ca708012385e6bb35ec2890ae110dbc07f94a0",
-                "b454fdaac61ca88b62cd81425689e5f9ea79bf84272729cd84e4df85e65e5358",
-                "44e34687d8c0bdb855c574f783003479930d63cac284c690c7e82e57e438cecd",
-                "3fbe64b45a1d279de4a5837a2c8f76af1cc2f2c2508b80e8feec7533fa8e31a7",
-                "bfc4888b9768cf69bf52c712f4161262202dd521677a92dbe99d40fede0bb7a9",
+                "9b30a27e735b1ddf1b3b3708a016e4dac69472dd2f212f6fa6a28098ba1841ae",
+                "c595d29a7e7cd8080297ab38630a0bf31c1c6b0220ee8a107afddbdfeacea0eb",
+                "bf7da6d7d229f206f4e4f51f60f16e67bb4db4c19d1a24e5ce6f6787fa36fd3e",
+                "a8d52d3b9322a540bcbc8cf0a28579eea4e7613c9569cb9c5ea3150060333b32",
+                "ad396aedb618bc4e60a40312bd9ed5989846e5d436230fe95a0bd82287e846d0",
+                "03b76eb5ab5160ea128105a0566d04713e62ab18d34ad39f14ebf735e06dc2a4",
             ]
         );
     }
@@ -709,7 +738,7 @@ mod borrowed_tests {
     }
 
     #[test]
-    fn classic_pairwise_version_four_preserves_original_version_byte() {
+    fn pairwise_version_four_preserves_original_version_byte() {
         let signal = SignalMessage {
             ratchet: [9; 32],
             counter: 7,
@@ -718,7 +747,8 @@ mod borrowed_tests {
             mac: [4; 8],
         };
         let mut encoded = signal.encode_with_version(4);
-        assert_eq!(encoded[0], 0x43);
+        // WASignalCipher.versionByte repeats the version in both nibbles.
+        assert_eq!(encoded[0], 0x44);
         assert_eq!(
             SignalMessageView::decode(&encoded).unwrap().to_owned(),
             signal
@@ -738,6 +768,8 @@ mod borrowed_tests {
                 base_key: [8; 32],
                 identity: [9; 32],
                 message: encoded.clone(),
+                kyber_pre_key_id: None,
+                kyber_ciphertext: None,
             };
             let mut outer = prekey.encode_with_version(4);
             outer[0] = byte;
@@ -786,9 +818,11 @@ mod borrowed_tests {
                         base_key: [8; 32],
                         identity: [7; 32],
                         message: inner.clone(),
+                        kyber_pre_key_id: None,
+                        kyber_ciphertext: None,
                     };
                     // Independent field-by-field reference for the original envelope order.
-                    let mut expected = vec![(version << 4) | 3];
+                    let mut expected = vec![(version << 4) | version];
                     if let Some(id) = pre_key_id {
                         uint(&mut expected, 1, id.into());
                     }
@@ -875,6 +909,8 @@ mod borrowed_tests {
             base_key: [8; 32],
             identity: [9; 32],
             message: signal.encode(),
+            kyber_pre_key_id: None,
+            kyber_ciphertext: None,
         };
         let mut encoded = owned.encode();
         encoded.extend_from_slice(&[0x78, 0x07]);

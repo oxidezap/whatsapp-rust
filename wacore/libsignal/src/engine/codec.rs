@@ -480,6 +480,36 @@ pub fn decode_signed_pre_key(input: &[u8]) -> Result<SignedPreKeyRecord> {
         timestamp,
     })
 }
+/// Local storage form, not exchanged with peers: 1 id, 2 seed, 3 signature,
+/// 4 timestamp (fixed64), 5 last resort.
+pub fn encode_kyber_pre_key(record: &KyberPreKeyRecord) -> Vec<u8> {
+    let mut out = Vec::with_capacity(144);
+    uint(&mut out, 1, record.id.into());
+    bytes(&mut out, 2, &record.seed);
+    bytes(&mut out, 3, &record.signature);
+    fixed64(&mut out, 4, record.timestamp);
+    uint(&mut out, 5, record.last_resort.into());
+    out
+}
+pub fn decode_kyber_pre_key(input: &[u8]) -> Result<KyberPreKeyRecord> {
+    let f = fields(input)?;
+    let id = number(&f, 1)?;
+    if id >= KYBER_PRE_KEY_ID_LIMIT {
+        return Err(Error::Encoding("kyber prekey id out of range"));
+    }
+    let timestamp = match one(&f, 4) {
+        Some(Value::Fixed64(value)) => value,
+        None => 0,
+        _ => return Err(Error::Encoding("timestamp must be fixed64")),
+    };
+    Ok(KyberPreKeyRecord {
+        id,
+        seed: raw(&f, 2)?,
+        signature: raw(&f, 3)?,
+        timestamp,
+        last_resort: number(&f, 5)? != 0,
+    })
+}
 pub fn encode_identity_key_pair(key: &KeyPair) -> Vec<u8> {
     let mut out = Vec::new();
     bytes(&mut out, 1, &tagged_key(&key.public));

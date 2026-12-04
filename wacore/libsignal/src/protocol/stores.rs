@@ -132,6 +132,20 @@ pub trait PreKeyStore: ThreadSafe {
     async fn get_pre_key(&self, id: PreKeyId) -> Result<PreKeyRecord>;
     async fn save_pre_key(&mut self, id: PreKeyId, record: &PreKeyRecord) -> Result<()>;
     async fn remove_pre_key(&mut self, id: PreKeyId) -> Result<()>;
+    /// This device's signed Kyber prekey, needed to receive a PQXDH session.
+    /// Return [`SignalProtocolError::InvalidKyberPreKeyId`] for an unknown ID.
+    /// The default holds no Kyber prekeys, so a PQXDH prekey message fails as
+    /// for any unknown prekey.
+    async fn get_kyber_pre_key(&self, _id: KyberPreKeyId) -> Result<KyberPreKeyRecord> {
+        Err(SignalProtocolError::InvalidKyberPreKeyId)
+    }
+    /// Called after the session a PQXDH prekey message built is stored.
+    /// Delete one-time keys and keep last-resort keys, as WhatsApp does
+    /// (`shouldDeleteAfterUse`). A failure is logged and the message is still
+    /// delivered: its session is already stored.
+    async fn mark_kyber_pre_key_used(&mut self, _id: KyberPreKeyId) -> Result<()> {
+        Ok(())
+    }
 }
 #[cfg_attr(target_arch="wasm32",async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]

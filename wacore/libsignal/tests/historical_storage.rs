@@ -104,6 +104,28 @@ fn historical_prekeys_accept_raw_and_tagged_keys_and_keep_opaque_timestamps() {
     }
 }
 
+/// The historical writer framed version 4 as 0x43; WhatsApp frames it as
+/// 0x44 (`WASignalCipher.versionByte`). The MAC covers that byte, so a v4
+/// encoding differs in its first byte and its 8-byte MAC only. Historical
+/// 0x43 messages still decrypt, which the caller checks separately.
+fn assert_historical_wire(row: &Value, actual: &[u8], historical: &[u8]) {
+    if row["version"].as_u64() != Some(4) {
+        assert_eq!(actual, historical);
+        return;
+    }
+    assert_eq!(historical[0], 0x43);
+    assert_eq!(actual[0], 0x44);
+    assert_eq!(actual.len(), historical.len());
+    assert_eq!(
+        actual[1..actual.len() - 8],
+        historical[1..historical.len() - 8]
+    );
+    assert_ne!(
+        actual[actual.len() - 8..],
+        historical[historical.len() - 8..]
+    );
+}
+
 #[test]
 fn existing_v3_and_v4_sessions_resume_with_exact_historical_ciphertext() {
     let all = vectors();
@@ -120,11 +142,12 @@ fn existing_v3_and_v4_sessions_resume_with_exact_historical_ciphertext() {
             sender.current.as_ref().unwrap().version as u64,
             row["version"].as_u64().unwrap()
         );
-        assert_eq!(
-            engine
+        assert_historical_wire(
+            row,
+            &engine
                 .encrypt(&mut sender, &bytes(row, "plaintext"))
                 .unwrap(),
-            bytes(row, "first_wire")
+            &bytes(row, "first_wire"),
         );
         let mut receiver = engine::codec::decode_session_record_live(
             &RustCrypto,
@@ -172,11 +195,12 @@ fn existing_v3_and_v4_sessions_resume_with_exact_historical_ciphertext() {
             &incarnation(),
         )
         .unwrap();
-        assert_eq!(
-            engine
+        assert_historical_wire(
+            row,
+            &engine
                 .encrypt(&mut reply_sender, &bytes(row, "reply_plaintext"))
                 .unwrap(),
-            bytes(row, "reply_wire")
+            &bytes(row, "reply_wire"),
         );
         let mut reply_receiver = engine::codec::decode_session_record_live(
             &RustCrypto,

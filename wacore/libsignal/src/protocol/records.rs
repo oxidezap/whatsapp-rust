@@ -651,25 +651,23 @@ impl SessionRecord {
     pub fn estimated_size(&self) -> usize {
         size_of::<Self>() + self.estimated_heap_bytes()
     }
+    /// Whether a version 3 or 4 session was set up from `base_key`. Sessions
+    /// match on the base key alone, as `WASignalCipher.findMatchingSession`
+    /// does, since a PQXDH (v4) session can receive v3-framed messages.
     pub fn has_session_state(&self, version: u32, base_key: &PublicKey) -> Result<bool> {
-        Ok(self.matching_session(version, base_key)?.is_some())
+        Ok(matches!(version, 3 | 4) && self.matching_session(base_key)?.is_some())
     }
-    pub(crate) fn matching_session(
-        &self,
-        version: u32,
-        base_key: &PublicKey,
-    ) -> Result<Option<SessionMatch>> {
-        if self.current.as_ref().is_some_and(|s| {
-            s.inner.version == version
-                && s.inner.alice_base_key == Some(*base_key.public_key_bytes())
-        }) {
+    pub(crate) fn matching_session(&self, base_key: &PublicKey) -> Result<Option<SessionMatch>> {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|s| s.inner.alice_base_key == Some(*base_key.public_key_bytes()))
+        {
             return Ok(Some(SessionMatch::Current));
         }
         for (index, archive) in self.inner.previous.iter().enumerate() {
             let state = archive.decode()?;
-            if state.version == version
-                && state.alice_base_key == Some(*base_key.public_key_bytes())
-            {
+            if state.alice_base_key == Some(*base_key.public_key_bytes()) {
                 return Ok(Some(SessionMatch::Archived { index, state }));
             }
         }
@@ -729,6 +727,105 @@ impl PreKeyRecord {
     pub fn deserialize(bytes: &[u8]) -> Result<Self> {
         Ok(Self {
             inner: engine::codec::decode_pre_key(bytes)?,
+        })
+    }
+}
+/// Exclusive upper bound of a Kyber prekey ID: three bytes on the wire, and
+/// WhatsApp refuses `2^24 - 1` itself (`WASignalPQKeys`).
+pub const KYBER_PRE_KEY_ID_LIMIT: u32 = engine::KYBER_PRE_KEY_ID_LIMIT;
+/// A signed ML-KEM-1024 (Kyber-1024) prekey owned by this device.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KyberPreKeyRecord {
+    pub(crate) inner: engine::KyberPreKeyRecord,
+}
+impl core::fmt::Debug for KyberPreKeyRecord {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KyberPreKeyRecord")
+            .field("id", &self.inner.id)
+            .field("last_resort", &self.inner.last_resort)
+            .finish_non_exhaustive()
+    }
+}
+impl KyberPreKeyRecord {
+    /// Generate a key and sign its raw 1568-byte public key with the
+    /// identity key, as `WASignalPQKeys.generateKyberPreKey` does.
+    pub fn generate<R: rand::Rng + rand::CryptoRng>(
+        id: KyberPreKeyId,
+        identity: &IdentityKeyPair,
+        timestamp: Timestamp,
+        last_resort: bool,
+        rng: &mut R,
+    ) -> Result<Self> {
+        if id.0 >= KYBER_PRE_KEY_ID_LIMIT {
+            return Err(SignalProtocolError::InvalidArgument(format!(
+                "kyber prekey id {id} out of range"
+            )));
+        }
+        let mut random = RandomAdapter(rng);
+        let seed = engine::kem::generate_seed(&mut random)?;
+        let public = engine::kem::public_key(&seed);
+        let signature = identity
+            .private_key()
+            .calculate_signature(public.as_slice(), random.0)?;
+        Ok(Self {
+            inner: engine::KyberPreKeyRecord {
+                id: id.0,
+                seed: *seed,
+                signature,
+                timestamp: timestamp.epoch_millis(),
+                last_resort,
+            },
+        })
+    }
+    /// Rebuild a record from its seed, for keys held outside this crate.
+    pub fn from_seed(
+        id: KyberPreKeyId,
+        seed: [u8; engine::kem::SEED_SIZE],
+        signature: [u8; 64],
+        timestamp: Timestamp,
+        last_resort: bool,
+    ) -> Result<Self> {
+        if id.0 >= KYBER_PRE_KEY_ID_LIMIT {
+            return Err(SignalProtocolError::InvalidArgument(format!(
+                "kyber prekey id {id} out of range"
+            )));
+        }
+        Ok(Self {
+            inner: engine::KyberPreKeyRecord {
+                id: id.0,
+                seed,
+                signature,
+                timestamp: timestamp.epoch_millis(),
+                last_resort,
+            },
+        })
+    }
+    pub fn id(&self) -> KyberPreKeyId {
+        self.inner.id.into()
+    }
+    /// The raw 1568-byte ML-KEM-1024 encapsulation key that is uploaded.
+    pub fn public_key(&self) -> Vec<u8> {
+        engine::kem::public_key(&self.inner.seed).to_vec()
+    }
+    /// The 64-byte FIPS 203 decapsulation seed `d || z`.
+    pub fn seed(&self) -> &[u8; engine::kem::SEED_SIZE] {
+        &self.inner.seed
+    }
+    pub fn signature(&self) -> &[u8; 64] {
+        &self.inner.signature
+    }
+    pub fn timestamp(&self) -> Timestamp {
+        Timestamp::from_epoch_millis(self.inner.timestamp)
+    }
+    pub fn is_last_resort(&self) -> bool {
+        self.inner.last_resort
+    }
+    pub fn serialize(&self) -> Vec<u8> {
+        engine::codec::encode_kyber_pre_key(&self.inner)
+    }
+    pub fn deserialize(bytes: &[u8]) -> Result<Self> {
+        Ok(Self {
+            inner: engine::codec::decode_kyber_pre_key(bytes)?,
         })
     }
 }
@@ -1173,6 +1270,7 @@ pub struct PreKeyBundle {
     pub(crate) signed_public: PublicKey,
     pub(crate) signature: Vec<u8>,
     pub(crate) identity: IdentityKey,
+    pub(crate) kyber: Option<engine::RemoteKyberPreKey>,
     account_identity: Option<IdentityKey>,
     identity_snapshot: Option<Option<[u8; 32]>>,
 }
@@ -1201,9 +1299,56 @@ impl PreKeyBundle {
             signed_public,
             signature,
             identity,
+            kyber: None,
             account_identity: None,
             identity_snapshot: None,
         })
+    }
+    /// Attach the peer's signed Kyber prekey (`<pqkey>`). A bundle with one
+    /// builds a PQXDH session; the signature is checked when it is processed.
+    pub fn with_kyber_pre_key(
+        mut self,
+        id: KyberPreKeyId,
+        public: impl Into<Vec<u8>>,
+        signature: &[u8],
+    ) -> Result<Self> {
+        let public = public.into();
+        if id.0 >= KYBER_PRE_KEY_ID_LIMIT {
+            return Err(SignalProtocolError::InvalidArgument(
+                "kyber prekey id".into(),
+            ));
+        }
+        if public.len() != engine::kem::PUBLIC_KEY_SIZE {
+            return Err(SignalProtocolError::InvalidArgument(
+                "kyber public key length".into(),
+            ));
+        }
+        let signature = signature
+            .try_into()
+            .map_err(|_| SignalProtocolError::InvalidArgument("kyber signature length".into()))?;
+        self.kyber = Some(engine::RemoteKyberPreKey {
+            id: id.0,
+            public,
+            signature,
+        });
+        Ok(self)
+    }
+    /// The same bundle without its Kyber prekey, for a classic X3DH session.
+    pub fn without_kyber_pre_key(mut self) -> Self {
+        self.kyber = None;
+        self
+    }
+    pub fn has_kyber_pre_key(&self) -> bool {
+        self.kyber.is_some()
+    }
+    pub fn kyber_pre_key_id(&self) -> Option<KyberPreKeyId> {
+        self.kyber.as_ref().map(|kyber| kyber.id.into())
+    }
+    pub fn kyber_pre_key_public(&self) -> Option<&[u8]> {
+        self.kyber.as_ref().map(|kyber| kyber.public.as_slice())
+    }
+    pub fn kyber_pre_key_signature(&self) -> Option<&[u8; 64]> {
+        self.kyber.as_ref().map(|kyber| &kyber.signature)
     }
     /// Retain the parent identity that authenticated an upper-layer device
     /// certificate. Hosts recheck this binding under their session locks before

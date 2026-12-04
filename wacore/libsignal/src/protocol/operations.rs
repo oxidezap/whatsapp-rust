@@ -19,6 +19,9 @@ impl RandomSource for NoRandomSource {
 pub struct DecryptionResult {
     pub plaintext: Vec<u8>,
     pub consumed_prekey_id: Option<PreKeyId>,
+    /// The Kyber prekey a new PQXDH session used. The store was already asked
+    /// to mark it used through [`PreKeyStore::mark_kyber_pre_key_used`].
+    pub used_kyber_prekey_id: Option<KyberPreKeyId>,
     pub identity_change: IdentityChange,
 }
 // Shared by ordinary and prekey receives, independently of the crypto provider.
@@ -99,6 +102,9 @@ pub async fn process_prekey_bundle<
             .pre_key
             .as_ref()
             .map(|(id, key)| (id.0, *key.public_key_bytes())),
+        // A bundle with a Kyber prekey builds a PQXDH (v4) session. Callers
+        // that want a classic session pass `without_kyber_pre_key()`.
+        remote_kyber_pre_key: bundle.kyber.clone(),
         base_key: raw_pair(&base),
     };
     let mut random = RandomAdapter(rng);
@@ -799,6 +805,7 @@ async fn message_decrypt_signal_using<
     Ok(DecryptionResult {
         plaintext,
         consumed_prekey_id: None,
+        used_kyber_prekey_id: None,
         identity_change: IdentityChange::NewOrUnchanged,
     })
 }
@@ -864,8 +871,7 @@ fn decrypt_existing_prekey<C: engine::CryptoProvider, R: RandomSource>(
     engine: &mut engine::Engine<'_, C, R>,
     message: &PreKeySignalMessage,
 ) -> Result<Option<Vec<u8>>> {
-    let version = u32::from(message.message_version());
-    let Some(selected) = candidate.matching_session(version, message.base_key())? else {
+    let Some(selected) = candidate.matching_session(message.base_key())? else {
         return Ok(None);
     };
     candidate
@@ -873,7 +879,6 @@ fn decrypt_existing_prekey<C: engine::CryptoProvider, R: RandomSource>(
             SessionMatch::Current => engine.decrypt_existing_pre_key(
                 record,
                 message.message().serialized(),
-                version,
                 message.parsed.base_key,
             ),
             SessionMatch::Archived { index, state } => engine.decrypt_archived_pre_key(
@@ -937,6 +942,19 @@ async fn message_decrypt_prekey_using<
         } else {
             None
         };
+        let kyber = match (message.kyber_pre_key_id(), message.kyber_ciphertext()) {
+            (Some(id), Some(ciphertext)) => {
+                let key = prekeys.get_kyber_pre_key(id).await?;
+                if key.id() != id {
+                    return Err(SignalProtocolError::InvalidKyberPreKeyId);
+                }
+                Some(engine::LocalKyberPreKey {
+                    seed: zeroize::Zeroizing::new(*key.seed()),
+                    ciphertext: ciphertext.to_vec(),
+                })
+            }
+            _ => None,
+        };
         let parameters = engine::ResponderParameters {
             local_identity: identity_pair(&local),
             local_registration: registration,
@@ -945,6 +963,7 @@ async fn message_decrypt_prekey_using<
             remote_identity: message.parsed.identity,
             remote_base_key: message.parsed.base_key,
             remote_registration: message.parsed.registration,
+            local_kyber_pre_key: kyber,
         };
         if candidate
             .session_state()
@@ -964,6 +983,11 @@ async fn message_decrypt_prekey_using<
             })?
     };
     let consumed_prekey_id = if existing { None } else { message.pre_key_id() };
+    let used_kyber_prekey_id = if existing {
+        None
+    } else {
+        message.kyber_pre_key_id()
+    };
     let stored_change = commit_received_session(
         &mut checkout,
         candidate,
@@ -972,9 +996,18 @@ async fn message_decrypt_prekey_using<
         consumed_prekey_id,
     )
     .await?;
+    if let Some(id) = used_kyber_prekey_id
+        && let Err(error) = prekeys.mark_kyber_pre_key_used(id).await
+    {
+        // The session is stored with its receiving chain advanced; failing
+        // here would lose this plaintext for good. An unmarked one-time key
+        // only weakens forward secrecy for a later sender.
+        log::warn!("failed to mark kyber prekey {id} used: {error}");
+    }
     Ok(DecryptionResult {
         plaintext,
         consumed_prekey_id,
+        used_kyber_prekey_id,
         identity_change: if existing {
             IdentityChange::NewOrUnchanged
         } else {
