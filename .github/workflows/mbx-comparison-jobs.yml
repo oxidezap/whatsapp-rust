@@ -22,6 +22,8 @@ env:
   MBX_VERSION: '2.0.0'
   SCCACHE_VERSION: 'v0.19.0'
 
+# Format Check includes shard selection because the production job runs and times it.
+# Rerun all jobs together to seed the new attempt's cache namespace.
 jobs:
   format-previous:
     if: inputs.selection == 'all' || inputs.selection == 'previous-format'
@@ -32,7 +34,7 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_INCREMENTAL: "0"
-      SCCACHE_GHA_VERSION: ci-compare-${{ github.run_id }}-format
+      SCCACHE_GHA_VERSION: ci-compare-${{ github.run_id }}-${{ github.run_attempt }}-format
       SCCACHE_GHA_RW_MODE: ${{ inputs.seed && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - name: Record runner disk before build
@@ -91,7 +93,7 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_INCREMENTAL: "0"
-      SCCACHE_GHA_VERSION: ci-compare-${{ github.run_id }}-clippy
+      SCCACHE_GHA_VERSION: ci-compare-${{ github.run_id }}-${{ github.run_attempt }}-clippy
       SCCACHE_GHA_RW_MODE: ${{ inputs.seed && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - name: Record runner disk before build
@@ -121,7 +123,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-targets: "true"
-          prefix-key: ci-compare-${{ github.run_id }}
+          prefix-key: ci-compare-${{ github.run_id }}-${{ github.run_attempt }}
           shared-key: clippy
           save-if: ${{ inputs.seed }}
       - name: Run Clippy
@@ -147,7 +149,7 @@ jobs:
       SCCACHE_GHA_ENABLED: "true"
       RUSTC_WRAPPER: sccache
       CARGO_INCREMENTAL: "0"
-      SCCACHE_GHA_VERSION: ci-compare-${{ github.run_id }}-waproto-serde
+      SCCACHE_GHA_VERSION: ci-compare-${{ github.run_id }}-${{ github.run_attempt }}-waproto-serde
       SCCACHE_GHA_RW_MODE: ${{ inputs.seed && 'READ_WRITE' || 'READ_ONLY' }}
     steps:
       - name: Record runner disk before build
@@ -170,7 +172,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-targets: "true"
-          prefix-key: ci-compare-${{ github.run_id }}
+          prefix-key: ci-compare-${{ github.run_id }}-${{ github.run_attempt }}
           shared-key: waproto-serde
           save-if: ${{ inputs.seed }}
       # No doctest counterpart: the features only swap derives on generated
@@ -217,7 +219,7 @@ jobs:
         uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
           version: ${{ env.MBX_VERSION }}
-          cache-generation: comparison-${{ github.run_id }}-format
+          cache-generation: comparison-${{ github.run_id }}-${{ github.run_attempt }}-format
           save-on-pull-request: ${{ inputs.seed }}
       - name: Select feature shards
         id: crates
@@ -271,7 +273,7 @@ jobs:
         uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
           version: ${{ env.MBX_VERSION }}
-          cache-generation: comparison-${{ github.run_id }}-clippy
+          cache-generation: comparison-${{ github.run_id }}-${{ github.run_attempt }}-clippy
           save-on-pull-request: ${{ inputs.seed }}
       - name: Run Clippy
         run: mbx clippy --all-targets -- -D warnings
@@ -309,7 +311,7 @@ jobs:
         uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
           version: ${{ env.MBX_VERSION }}
-          cache-generation: comparison-${{ github.run_id }}-waproto-serde
+          cache-generation: comparison-${{ github.run_id }}-${{ github.run_attempt }}-waproto-serde
           save-on-pull-request: ${{ inputs.seed }}
       # No doctest counterpart: the features only swap derives on generated
       # code, whose doc comments `Build & Test` already builds.
