@@ -1,17 +1,17 @@
-name: CI cache comparison jobs
+name: Build and Test cache comparison
 
 on:
   workflow_call:
     inputs:
-      sample:
-        required: true
-        type: string
       seed:
         required: true
         type: boolean
-      selection:
+      mode:
+        required: true
         type: string
-        default: all
+      sample:
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -19,99 +19,51 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   PROTOC_VERSION: '3.25.3'
-  MBX_VERSION: '2.0.0'
   SCCACHE_VERSION: 'v0.19.0'
 
-# Format Check includes shard selection because the production job runs and times it.
-# Rerun all jobs together to seed the new attempt's cache namespace.
 jobs:
-  format-previous:
-    if: inputs.selection == 'all' || inputs.selection == 'previous-format'
-    name: previous / Format Check
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
-      SCCACHE_GHA_VERSION: ci-compare-${{ github.run_id }}-${{ github.run_attempt }}-format
-      SCCACHE_GHA_RW_MODE: ${{ inputs.seed && 'READ_WRITE' || 'READ_ONLY' }}
-    steps:
-      - name: Record runner disk before build
-        run: df -Pk .
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
-        id: toolchain
-        with:
-          toolchain: 1.100.0
-          components: rustfmt
-      - name: Select feature shards
-        id: crates
-        env:
-          RUSTC_WRAPPER: ""
-        run: cargo xt ci feature-matrix-crates --github-output
-      - name: Check Bartender image pins
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        env:
-          RUSTC_WRAPPER: ""
-        run: cargo xt ci sync-bartender-image --check
-      - name: Check formatting
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        run: cargo fmt --all -- --check
-      - name: Setup sccache
-        id: sccache
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: ${{ env.SCCACHE_VERSION }}
-      # The vendored files must match the pinned whatspec IR. Bound the fetch
-      # so a hung external repository cannot stall the whole workflow.
-      - name: Check generated artifacts
-        if: ${{ !cancelled() && steps.sccache.outcome == 'success' }}
-        timeout-minutes: 15
-        run: cargo run -p whatspec-codegen -- --check
-      - name: Check protobuf generation and public API
-        if: ${{ !cancelled() && steps.sccache.outcome == 'success' }}
-        timeout-minutes: 15
-        run: cargo xt proto-codecs --check
-      - name: Record runner disk after build
-        if: always()
-        run: |
-          df -Pk .
-          du -sk target 2>/dev/null || true
-
-  clippy-previous:
-    if: inputs.selection == 'all' || inputs.selection == 'previous-clippy'
-    name: previous / Clippy Linter
+  test-previous:
+    name: previous / Build & Test
+    if: inputs.mode == 'previous' || inputs.mode == 'both'
     # Keep ALSA-dependent builds on a fixed Ubuntu LTS release.
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 50
+    # Retain backtraces while keeping workspace test artifacts within runner disk limits.
     env:
       SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_VERSION: compare-build-${{ github.run_id }}-${{ github.run_attempt }}
+      SCCACHE_GHA_RW_MODE: ${{ inputs.seed && 'READ_WRITE' || 'READ_ONLY' }}
       RUSTC_WRAPPER: sccache
       CARGO_INCREMENTAL: "0"
-      SCCACHE_GHA_VERSION: ci-compare-${{ github.run_id }}-${{ github.run_attempt }}-clippy
-      SCCACHE_GHA_RW_MODE: ${{ inputs.seed && 'READ_WRITE' || 'READ_ONLY' }}
+      CARGO_PROFILE_DEV_DEBUG: "1"
+      CARGO_PROFILE_TEST_DEBUG: "1"
     steps:
-      - name: Record runner disk before build
-        run: df -Pk .
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Reclaim unused Android SDK space if needed
+        run: |
+          df -h /
+          min_free_gib=80
+          free_kib=$(df -Pk / | awk 'NR == 2 {print $4}')
+          if [[ "$free_kib" =~ ^[0-9]+$ ]] && (( free_kib >= min_free_gib * 1024 * 1024 )); then
+            printf 'At least %s GiB free. Keeping the Android SDK.\n' "$min_free_gib"
+          else
+            sudo rm -rf --one-file-system /usr/local/lib/android
+            df -h /
+          fi
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.0
-          components: clippy
       # The voip example (built under --all-targets) links cpal, which needs ALSA headers.
       - name: Install ALSA dev headers
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
-      - name: Install protoc
+      # cargo-nextest ships pre-built binaries (nexte.st/docs/installation/pre-built-binaries),
+      # which is what install-action fetches — no compile step on the runner.
+      - name: Install protoc and cargo-nextest
         uses: taiki-e/install-action@v2
         with:
-          tool: protoc@${{ env.PROTOC_VERSION }}
+          tool: protoc@${{ env.PROTOC_VERSION }},cargo-nextest
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
         with:
@@ -123,214 +75,161 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           cache-targets: "true"
-          prefix-key: ci-compare-${{ github.run_id }}-${{ github.run_attempt }}
-          shared-key: clippy
+          prefix-key: compare-build-${{ github.run_id }}-${{ github.run_attempt }}
+          shared-key: previous-build-test
           save-if: ${{ inputs.seed }}
-      - name: Run Clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Record runner disk after build
-        if: always()
-        run: |
-          df -Pk .
-          du -sk target 2>/dev/null || true
-
-  waproto-serde-previous:
-    if: inputs.selection == 'all' || inputs.selection == 'previous-waproto-serde'
-    name: previous / waproto serde representations
-    runs-on: ubuntu-24.04
-    # waproto serde tests are feature-gated and produce zero tests under the
-    # default feature set, so each representation has to be built on its own.
-    # Its own job rather than two more steps on `Build & Test`: 11 tests that
-    # run in 20ms cost ~104s of recompiling waproto with a different feature
-    # set, and paying that on the workflow's most-read job put it on the
-    # critical path for nothing. Here it runs beside everything else.
-    timeout-minutes: 20
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
-      SCCACHE_GHA_VERSION: ci-compare-${{ github.run_id }}-${{ github.run_attempt }}-waproto-serde
-      SCCACHE_GHA_RW_MODE: ${{ inputs.seed && 'READ_WRITE' || 'READ_ONLY' }}
-    steps:
-      - name: Record runner disk before build
-        run: df -Pk .
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
-      - name: Install protoc and cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: protoc@${{ env.PROTOC_VERSION }},cargo-nextest
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          version: ${{ env.SCCACHE_VERSION }}
-      - name: Cache Rust build (registry + target)
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-targets: "true"
-          prefix-key: ci-compare-${{ github.run_id }}-${{ github.run_attempt }}
-          shared-key: waproto-serde
-          save-if: ${{ inputs.seed }}
-      # No doctest counterpart: the features only swap derives on generated
-      # code, whose doc comments `Build & Test` already builds.
-      - name: Test waproto serde representations
+      # No separate build step. There used to be one, and it was pure waste: in
+      # three different spellings, `cargo build --all-targets`, `cargo test
+      # --all-targets --no-run`, and finally nextest's own `--no-run` build, the
+      # step below went on to recompile the same thirteen crates anyway. Measured
+      # on the runner with the last of those, which differs from the step below
+      # only by `--no-run`: 223s to build, then 189s recompiling before the first
+      # test ran. Whatever cargo is keying on there, nothing the build step
+      # produced was reusable, so the workspace is compiled once, here.
+      #
+      # What that gives up is a job whose default-feature targets all link:
+      # benches and examples are not test targets, so nextest does not build
+      # them. `Clippy Linter` still compiles them on this same push, and `Build &
+      # Lint (all features)` still links them with all features on. The seam left
+      # is a target that links with all features and not with the default set.
+      - name: Run tests
         env:
           NEXTEST_PROFILE: ci
           TEST_TIMINGS_DIR: ${{ runner.temp }}/test-timings
-        run: cargo xt ci test-waproto-features
+        run: |
+          df -Pk .
+          (while true; do df -Pk . | awk 'NR == 2 {print $4}'; sleep 5; done) > "$RUNNER_TEMP/build-disk-kib" &
+          disk_sampler=$!
+          report_disk() {
+            kill "$disk_sampler" 2>/dev/null || true
+            awk 'NR == 1 || $1 < min {min = $1} END {print "Minimum free disk (KiB):", min}' "$RUNNER_TEMP/build-disk-kib"
+          }
+          trap report_disk EXIT
+          /usr/bin/time -v cargo xt ci nextest-timed workspace -- --workspace --exclude e2e-tests
       - name: Publish test timings
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: comparison-${{ inputs.sample }}-previous-waproto-serde
+          name: build-test-${{ inputs.sample }}-previous
           path: ${{ runner.temp }}/test-timings
           retention-days: 14
           if-no-files-found: warn
+          # v4 artifacts are immutable and scoped to the run, not the attempt,
+          # and `if: always()` means attempt 1 uploaded even when it failed. So
+          # a rerun of a failed job would 409 here and finish red with green
+          # tests, which is the opposite of what these reports are for. Same
+          # reason on every timing upload below and in e2e.yml.
           overwrite: true
-      - name: Record runner disk after build
-        if: always()
+      # nextest cannot run doctests (nextest-rs/nextest#16) and silently reports
+      # none, so they need their own libtest step — the workspace has ~200 doc
+      # examples whose compilation is asserted nowhere else.
+      - name: Run doctests
         run: |
           df -Pk .
-          du -sk target 2>/dev/null || true
+          (while true; do df -Pk . | awk 'NR == 2 {print $4}'; sleep 5; done) > "$RUNNER_TEMP/build-disk-kib" &
+          disk_sampler=$!
+          report_disk() {
+            kill "$disk_sampler" 2>/dev/null || true
+            awk 'NR == 1 || $1 < min {min = $1} END {print "Minimum free disk (KiB):", min}' "$RUNNER_TEMP/build-disk-kib"
+          }
+          trap report_disk EXIT
+          /usr/bin/time -v cargo test --workspace --exclude e2e-tests --doc --verbose
 
-  format-mbx:
-    if: inputs.selection == 'all' || inputs.selection == 'mbx'
-    name: mbx / Format Check
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - name: Record runner disk before build
-        run: df -Pk .
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
-        id: toolchain
-        with:
-          toolchain: 1.100.0
-          components: rustfmt
-      - name: Set up Mr. Boxington
-        id: mbx
-        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
-        with:
-          version: ${{ env.MBX_VERSION }}
-          cache-generation: comparison-${{ github.run_id }}-${{ github.run_attempt }}-format
-          save-on-pull-request: ${{ inputs.seed }}
-      - name: Select feature shards
-        id: crates
-        run: mbx xt ci feature-matrix-crates --github-output
-      - name: Check Bartender image pins
-        if: ${{ !cancelled() && steps.mbx.outcome == 'success' }}
-        run: mbx xt ci sync-bartender-image --check
-      - name: Check formatting
-        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        run: cargo fmt --all -- --check
-      # The vendored files must match the pinned whatspec IR. Bound the fetch
-      # so a hung external repository cannot stall the whole workflow.
-      - name: Check generated artifacts
-        if: ${{ !cancelled() && steps.mbx.outcome == 'success' }}
-        timeout-minutes: 15
-        run: mbx run -p whatspec-codegen -- --check
-      - name: Check protobuf generation and public API
-        if: ${{ !cancelled() && steps.mbx.outcome == 'success' }}
-        timeout-minutes: 15
-        run: mbx xt proto-codecs --check
-      - name: Record runner disk after build
-        if: always()
-        run: |
-          df -Pk .
-          du -sk target 2>/dev/null || true
-
-  clippy-mbx:
-    if: inputs.selection == 'all' || inputs.selection == 'mbx'
-    name: mbx / Clippy Linter
+  test-mbx:
+    name: mbx / Build & Test
+    if: inputs.mode == 'mbx' || inputs.mode == 'both'
     # Keep ALSA-dependent builds on a fixed Ubuntu LTS release.
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 50
+    # Retain backtraces while keeping workspace test artifacts within runner disk limits.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "1"
+      CARGO_PROFILE_TEST_DEBUG: "1"
     steps:
-      - name: Record runner disk before build
-        run: df -Pk .
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Reclaim unused Android SDK space if needed
+        run: |
+          df -h /
+          min_free_gib=80
+          free_kib=$(df -Pk / | awk 'NR == 2 {print $4}')
+          if [[ "$free_kib" =~ ^[0-9]+$ ]] && (( free_kib >= min_free_gib * 1024 * 1024 )); then
+            printf 'At least %s GiB free. Keeping the Android SDK.\n' "$min_free_gib"
+          else
+            sudo rm -rf --one-file-system /usr/local/lib/android
+            df -h /
+          fi
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.0
-          components: clippy
       # The voip example (built under --all-targets) links cpal, which needs ALSA headers.
       - name: Install ALSA dev headers
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
-      - name: Install protoc
-        uses: taiki-e/install-action@v2
-        with:
-          tool: protoc@${{ env.PROTOC_VERSION }}
-      - name: Set up Mr. Boxington
-        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
-        with:
-          version: ${{ env.MBX_VERSION }}
-          cache-generation: comparison-${{ github.run_id }}-${{ github.run_attempt }}-clippy
-          save-on-pull-request: ${{ inputs.seed }}
-      - name: Run Clippy
-        run: mbx clippy --all-targets -- -D warnings
-      - name: Record runner disk after build
-        if: always()
-        run: |
-          df -Pk .
-          du -sk target 2>/dev/null || true
-
-  waproto-serde-mbx:
-    if: inputs.selection == 'all' || inputs.selection == 'mbx'
-    name: mbx / waproto serde representations
-    runs-on: ubuntu-24.04
-    # waproto serde tests are feature-gated and produce zero tests under the
-    # default feature set, so each representation has to be built on its own.
-    # Its own job rather than two more steps on `Build & Test`: 11 tests that
-    # run in 20ms cost ~104s of recompiling waproto with a different feature
-    # set, and paying that on the workflow's most-read job put it on the
-    # critical path for nothing. Here it runs beside everything else.
-    timeout-minutes: 20
-    steps:
-      - name: Record runner disk before build
-        run: df -Pk .
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
+      # cargo-nextest ships pre-built binaries (nexte.st/docs/installation/pre-built-binaries),
+      # which is what install-action fetches — no compile step on the runner.
       - name: Install protoc and cargo-nextest
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-nextest
       - name: Set up Mr. Boxington
-        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        uses: ./.github/actions/setup-mbx
         with:
-          version: ${{ env.MBX_VERSION }}
-          cache-generation: comparison-${{ github.run_id }}-${{ github.run_attempt }}-waproto-serde
+          cache-generation: compare-build-${{ github.run_id }}-${{ github.run_attempt }}
           save-on-pull-request: ${{ inputs.seed }}
-      # No doctest counterpart: the features only swap derives on generated
-      # code, whose doc comments `Build & Test` already builds.
-      - name: Test waproto serde representations
+      # No separate build step. There used to be one, and it was pure waste: in
+      # three different spellings, `cargo build --all-targets`, `cargo test
+      # --all-targets --no-run`, and finally nextest's own `--no-run` build, the
+      # step below went on to recompile the same thirteen crates anyway. Measured
+      # on the runner with the last of those, which differs from the step below
+      # only by `--no-run`: 223s to build, then 189s recompiling before the first
+      # test ran. Whatever cargo is keying on there, nothing the build step
+      # produced was reusable, so the workspace is compiled once, here.
+      #
+      # What that gives up is a job whose default-feature targets all link:
+      # benches and examples are not test targets, so nextest does not build
+      # them. `Clippy Linter` still compiles them on this same push, and `Build &
+      # Lint (all features)` still links them with all features on. The seam left
+      # is a target that links with all features and not with the default set.
+      - name: Run tests
         env:
           NEXTEST_PROFILE: ci
           TEST_TIMINGS_DIR: ${{ runner.temp }}/test-timings
-        run: mbx xt ci test-waproto-features
+        run: |
+          df -Pk .
+          (while true; do df -Pk . | awk 'NR == 2 {print $4}'; sleep 5; done) > "$RUNNER_TEMP/build-disk-kib" &
+          disk_sampler=$!
+          report_disk() {
+            kill "$disk_sampler" 2>/dev/null || true
+            awk 'NR == 1 || $1 < min {min = $1} END {print "Minimum free disk (KiB):", min}' "$RUNNER_TEMP/build-disk-kib"
+          }
+          trap report_disk EXIT
+          /usr/bin/time -v mbx xt ci nextest-timed workspace -- --workspace --exclude e2e-tests
       - name: Publish test timings
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: comparison-${{ inputs.sample }}-mbx-waproto-serde
+          name: build-test-${{ inputs.sample }}-mbx
           path: ${{ runner.temp }}/test-timings
           retention-days: 14
           if-no-files-found: warn
+          # v4 artifacts are immutable and scoped to the run, not the attempt,
+          # and `if: always()` means attempt 1 uploaded even when it failed. So
+          # a rerun of a failed job would 409 here and finish red with green
+          # tests, which is the opposite of what these reports are for. Same
+          # reason on every timing upload below and in e2e.yml.
           overwrite: true
-      - name: Record runner disk after build
-        if: always()
+      # nextest cannot run doctests (nextest-rs/nextest#16) and silently reports
+      # none, so they need their own libtest step — the workspace has ~200 doc
+      # examples whose compilation is asserted nowhere else.
+      - name: Run doctests
         run: |
           df -Pk .
-          du -sk target 2>/dev/null || true
+          (while true; do df -Pk . | awk 'NR == 2 {print $4}'; sleep 5; done) > "$RUNNER_TEMP/build-disk-kib" &
+          disk_sampler=$!
+          report_disk() {
+            kill "$disk_sampler" 2>/dev/null || true
+            awk 'NR == 1 || $1 < min {min = $1} END {print "Minimum free disk (KiB):", min}' "$RUNNER_TEMP/build-disk-kib"
+          }
+          trap report_disk EXIT
+          /usr/bin/time -v mbx test --workspace --exclude e2e-tests --doc --verbose

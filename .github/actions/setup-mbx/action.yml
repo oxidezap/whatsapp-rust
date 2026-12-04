@@ -1,0 +1,49 @@
+name: Set up Mr. Boxington
+description: Install the pinned mbx release and configure the Cargo cache
+inputs:
+  cache-generation:
+    description: Cache namespace for this workload
+    required: true
+  toolchain:
+    description: Toolchain used when a job selects a different compiler
+    default: ''
+  backend:
+    description: GitHub Actions cache or local storage
+    default: github
+  incremental:
+    description: Carry workspace incremental state in the target cache
+    default: 'true'
+  save-on-workflow-dispatch:
+    description: Save the cache from trusted manual runs
+    default: 'false'
+  save-on-pull-request:
+    description: Save the cache from the temporary seed job
+    default: 'false'
+  wrap-cargo:
+    description: Put the Cargo shim on PATH for Linux tools that spawn Cargo
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - if: inputs.incremental == 'false'
+      shell: bash
+      run: |
+        printf '%s\n' 'MBX_EAGER_INCREMENTAL=0' 'MBX_SHARED_INCREMENTAL=0' >> "$GITHUB_ENV"
+    - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+      with:
+        version: '2.0.0'
+        backend: ${{ inputs.backend }}
+        cache-generation: ${{ inputs.cache-generation }}
+        toolchain: ${{ inputs.toolchain }}
+        save-on-pull-request: ${{ inputs.save-on-pull-request }}
+        save-on-workflow-dispatch: ${{ inputs.save-on-workflow-dispatch }}
+    - if: inputs.backend == 'local'
+      shell: bash
+      run: printf '%s\n' 'MBX_TARGET_VIEWS=0' >> "$GITHUB_ENV"
+    - if: inputs.wrap-cargo == 'true'
+      shell: bash
+      run: |
+        mbx setup --yes
+        shim_dir="${XDG_DATA_HOME:-$HOME/.local/share}/mbx/bin"
+        test -x "$shim_dir/cargo"
+        printf '%s\n' "$shim_dir" >> "$GITHUB_PATH"

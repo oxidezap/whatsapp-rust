@@ -1,4 +1,4 @@
-name: CI cache comparison
+name: Build and Test cache comparison
 
 on:
   pull_request:
@@ -18,23 +18,18 @@ jobs:
     name: Cold mbx
     uses: ./.github/workflows/mbx-comparison-jobs.yml
     with:
-      sample: cold
       seed: true
-      selection: mbx
+      mode: mbx
+      sample: cold
 
   seed-previous:
     name: Cold previous
     needs: seed-mbx
-    strategy:
-      fail-fast: false
-      max-parallel: 1
-      matrix:
-        lane: [format, clippy, waproto-serde]
     uses: ./.github/workflows/mbx-comparison-jobs.yml
     with:
-      sample: cold
       seed: true
-      selection: previous-${{ matrix.lane }}
+      mode: previous
+      sample: cold
 
   warm:
     name: Warm ${{ matrix.sample }}
@@ -45,5 +40,6 @@ jobs:
         sample: [1, 2]
     uses: ./.github/workflows/mbx-comparison-jobs.yml
     with:
-      sample: warm-${{ matrix.sample }}
       seed: false
+      mode: both
+      sample: warm-${{ matrix.sample }}
