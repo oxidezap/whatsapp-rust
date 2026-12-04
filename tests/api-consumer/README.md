@@ -13,7 +13,7 @@ not a new crate. `tools/xtask/consumers.json` defines the executed profiles.
 - `plugins`, `voip-control`, `voip-runtime` and `voip-mlow` check those independent
   opt-ins. The SDK's native runtime adapter and SQLite stay disabled until selected.
 - The `sqlite` profile tests native store construction and links browser futures
-  in the `wasm` lane with the storage crate's `wasm-test` feature. `sdk,requests` checks request
+  in the `wasm` lane with the storage crate's `wasm-test` feature. `requests` checks request
   branches separately from default requests.
 
 Directed negatives run through xtask's shared diagnostic validator. It checks

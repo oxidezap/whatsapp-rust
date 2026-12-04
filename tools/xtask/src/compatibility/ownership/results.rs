@@ -323,8 +323,9 @@ pub fn verify(root: &Path, lane: Lane, head: &str, toolchain: &str) -> Result<()
         .stdout)
     };
     let git_ref = std::env::var("GITHUB_REF").context("delegated result requires GITHUB_REF")?;
+    // Checkout hosts have their own queue and can finish after packaged consumers.
     let proof = wait_for_result(
-        Duration::from_secs(900),
+        Duration::from_secs(1800),
         || observe(&repo, head, &event, &git_ref, lane, gh),
         std::thread::sleep,
     )?;

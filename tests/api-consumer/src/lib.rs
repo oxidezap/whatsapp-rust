@@ -26,7 +26,7 @@ pub mod mex;
 #[cfg(feature = "sdk")]
 pub mod pictures;
 
-#[cfg(feature = "sdk")]
+#[cfg(any(feature = "sdk", feature = "requests"))]
 pub mod requests;
 
 #[cfg(feature = "voip-control")]

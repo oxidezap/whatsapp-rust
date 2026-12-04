@@ -128,12 +128,14 @@ jobs:
           df -h .
       - name: Qualify distributed artifacts outside the checkout
         if: matrix.validation == 'packages'
+        env:
+          CARGO_BUILD_JOBS: "2"
         run: target/debug/whatsapp-xtask ci package-consumers --lane "$LANE" --toolchain "$TOOLCHAIN"
       - name: Prove SDK and host breaks fail downstream compilation
         if: matrix.validation == 'contracts' && matrix.lane != 'msrv'
         run: target/debug/whatsapp-xtask ci compatibility-controls --lane "$LANE" --toolchain "$TOOLCHAIN"
       - name: Verify delegated checkout consumer result
-        if: matrix.validation == 'contracts'
+        if: matrix.validation == 'packages' && matrix.lane != 'wasm'
         env:
           GH_TOKEN: ${{ github.token }}
         run: target/debug/whatsapp-xtask ci compatibility-owner-result --lane "$LANE" --toolchain "$TOOLCHAIN" --preparing-consumers "$PREPARING_CONSUMERS"
