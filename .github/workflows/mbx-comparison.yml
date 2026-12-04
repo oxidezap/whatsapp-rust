@@ -1,0 +1,30 @@
+name: CI cache comparison
+
+on:
+  pull_request:
+    branches: [ci/mbx-timing-base]
+    paths:
+      - '.github/workflows/mbx-comparison*.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  seed:
+    name: Cold
+    uses: ./.github/workflows/mbx-comparison-jobs.yml
+    with:
+      sample: cold
+      seed: true
+
+  warm:
+    name: Warm ${{ matrix.sample }}
+    needs: seed
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2]
+    uses: ./.github/workflows/mbx-comparison-jobs.yml
+    with:
+      sample: warm-${{ matrix.sample }}
+      seed: false

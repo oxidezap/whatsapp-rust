@@ -1,0 +1,325 @@
+name: CI cache comparison jobs
+
+on:
+  workflow_call:
+    inputs:
+      sample:
+        required: true
+        type: string
+      seed:
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PROTOC_VERSION: '3.25.3'
+  MBX_VERSION: '2.0.0'
+  SCCACHE_VERSION: 'v0.19.0'
+
+jobs:
+  format-previous:
+    name: previous / Format Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_VERSION: ci-compare-${{ github.run_id }}-format
+      SCCACHE_GHA_RW_MODE: ${{ inputs.seed && 'READ_WRITE' || 'READ_ONLY' }}
+    steps:
+      - name: Record runner disk before build
+        run: df -Pk .
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        id: toolchain
+        with:
+          toolchain: 1.100.0
+          components: rustfmt
+      - name: Select feature shards
+        id: crates
+        env:
+          RUSTC_WRAPPER: ""
+        run: cargo xt ci feature-matrix-crates --github-output
+      - name: Check Bartender image pins
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        env:
+          RUSTC_WRAPPER: ""
+        run: cargo xt ci sync-bartender-image --check
+      - name: Check formatting
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo fmt --all -- --check
+      - name: Setup sccache
+        id: sccache
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: ${{ env.SCCACHE_VERSION }}
+      # The vendored files must match the pinned whatspec IR. Bound the fetch
+      # so a hung external repository cannot stall the whole workflow.
+      - name: Check generated artifacts
+        if: ${{ !cancelled() && steps.sccache.outcome == 'success' }}
+        timeout-minutes: 15
+        run: cargo run -p whatspec-codegen -- --check
+      - name: Check protobuf generation and public API
+        if: ${{ !cancelled() && steps.sccache.outcome == 'success' }}
+        timeout-minutes: 15
+        run: cargo xt proto-codecs --check
+      - name: Record runner disk after build
+        if: always()
+        run: |
+          df -Pk .
+          du -sk target 2>/dev/null || true
+
+  clippy-previous:
+    name: previous / Clippy Linter
+    # Keep ALSA-dependent builds on a fixed Ubuntu LTS release.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_VERSION: ci-compare-${{ github.run_id }}-clippy
+      SCCACHE_GHA_RW_MODE: ${{ inputs.seed && 'READ_WRITE' || 'READ_ONLY' }}
+    steps:
+      - name: Record runner disk before build
+        run: df -Pk .
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          components: clippy
+      # The voip example (built under --all-targets) links cpal, which needs ALSA headers.
+      - name: Install ALSA dev headers
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - name: Install protoc
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }}
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: ${{ env.SCCACHE_VERSION }}
+      # Cache the target dir too: sccache can't cache proc-macros, build scripts
+      # or bins (linker-output crate types), and those recompile every run.
+      # Swatinem restores them; sccache still fills in after a Cargo.lock change.
+      - name: Cache Rust build (registry + target)
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: "true"
+          prefix-key: ci-compare-${{ github.run_id }}
+          shared-key: clippy
+          save-if: ${{ inputs.seed }}
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Record runner disk after build
+        if: always()
+        run: |
+          df -Pk .
+          du -sk target 2>/dev/null || true
+
+  waproto-serde-previous:
+    name: previous / waproto serde representations
+    runs-on: ubuntu-24.04
+    # waproto serde tests are feature-gated and produce zero tests under the
+    # default feature set, so each representation has to be built on its own.
+    # Its own job rather than two more steps on `Build & Test`: 11 tests that
+    # run in 20ms cost ~104s of recompiling waproto with a different feature
+    # set, and paying that on the workflow's most-read job put it on the
+    # critical path for nothing. Here it runs beside everything else.
+    timeout-minutes: 20
+    env:
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: sccache
+      CARGO_INCREMENTAL: "0"
+      SCCACHE_GHA_VERSION: ci-compare-${{ github.run_id }}-waproto-serde
+      SCCACHE_GHA_RW_MODE: ${{ inputs.seed && 'READ_WRITE' || 'READ_ONLY' }}
+    steps:
+      - name: Record runner disk before build
+        run: df -Pk .
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+      - name: Install protoc and cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }},cargo-nextest
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: ${{ env.SCCACHE_VERSION }}
+      - name: Cache Rust build (registry + target)
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: "true"
+          prefix-key: ci-compare-${{ github.run_id }}
+          shared-key: waproto-serde
+          save-if: ${{ inputs.seed }}
+      # No doctest counterpart: the features only swap derives on generated
+      # code, whose doc comments `Build & Test` already builds.
+      - name: Test waproto serde representations
+        env:
+          NEXTEST_PROFILE: ci
+          TEST_TIMINGS_DIR: ${{ runner.temp }}/test-timings
+        run: cargo xt ci test-waproto-features
+      - name: Publish test timings
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: comparison-${{ inputs.sample }}-previous-waproto-serde
+          path: ${{ runner.temp }}/test-timings
+          retention-days: 14
+          if-no-files-found: warn
+          overwrite: true
+      - name: Record runner disk after build
+        if: always()
+        run: |
+          df -Pk .
+          du -sk target 2>/dev/null || true
+
+  format-mbx:
+    name: mbx / Format Check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Record runner disk before build
+        run: df -Pk .
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@master
+        id: toolchain
+        with:
+          toolchain: 1.100.0
+          components: rustfmt
+      - name: Set up Mr. Boxington
+        id: mbx
+        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        with:
+          version: ${{ env.MBX_VERSION }}
+          cache-generation: comparison-${{ github.run_id }}-format
+          save-on-pull-request: ${{ inputs.seed }}
+      - name: Select feature shards
+        id: crates
+        run: mbx xt ci feature-matrix-crates --github-output
+      - name: Check Bartender image pins
+        if: ${{ !cancelled() && steps.mbx.outcome == 'success' }}
+        run: mbx xt ci sync-bartender-image --check
+      - name: Check formatting
+        if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
+        run: cargo fmt --all -- --check
+      # The vendored files must match the pinned whatspec IR. Bound the fetch
+      # so a hung external repository cannot stall the whole workflow.
+      - name: Check generated artifacts
+        if: ${{ !cancelled() && steps.mbx.outcome == 'success' }}
+        timeout-minutes: 15
+        run: mbx run -p whatspec-codegen -- --check
+      - name: Check protobuf generation and public API
+        if: ${{ !cancelled() && steps.mbx.outcome == 'success' }}
+        timeout-minutes: 15
+        run: mbx xt proto-codecs --check
+      - name: Record runner disk after build
+        if: always()
+        run: |
+          df -Pk .
+          du -sk target 2>/dev/null || true
+
+  clippy-mbx:
+    name: mbx / Clippy Linter
+    # Keep ALSA-dependent builds on a fixed Ubuntu LTS release.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Record runner disk before build
+        run: df -Pk .
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+          components: clippy
+      # The voip example (built under --all-targets) links cpal, which needs ALSA headers.
+      - name: Install ALSA dev headers
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - name: Install protoc
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }}
+      - name: Set up Mr. Boxington
+        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        with:
+          version: ${{ env.MBX_VERSION }}
+          cache-generation: comparison-${{ github.run_id }}-clippy
+          save-on-pull-request: ${{ inputs.seed }}
+      - name: Run Clippy
+        run: mbx clippy --all-targets -- -D warnings
+      - name: Record runner disk after build
+        if: always()
+        run: |
+          df -Pk .
+          du -sk target 2>/dev/null || true
+
+  waproto-serde-mbx:
+    name: mbx / waproto serde representations
+    runs-on: ubuntu-24.04
+    # waproto serde tests are feature-gated and produce zero tests under the
+    # default feature set, so each representation has to be built on its own.
+    # Its own job rather than two more steps on `Build & Test`: 11 tests that
+    # run in 20ms cost ~104s of recompiling waproto with a different feature
+    # set, and paying that on the workflow's most-read job put it on the
+    # critical path for nothing. Here it runs beside everything else.
+    timeout-minutes: 20
+    steps:
+      - name: Record runner disk before build
+        run: df -Pk .
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+      - name: Install protoc and cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }},cargo-nextest
+      - name: Set up Mr. Boxington
+        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        with:
+          version: ${{ env.MBX_VERSION }}
+          cache-generation: comparison-${{ github.run_id }}-waproto-serde
+          save-on-pull-request: ${{ inputs.seed }}
+      # No doctest counterpart: the features only swap derives on generated
+      # code, whose doc comments `Build & Test` already builds.
+      - name: Test waproto serde representations
+        env:
+          NEXTEST_PROFILE: ci
+          TEST_TIMINGS_DIR: ${{ runner.temp }}/test-timings
+        run: mbx xt ci test-waproto-features
+      - name: Publish test timings
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: comparison-${{ inputs.sample }}-mbx-waproto-serde
+          path: ${{ runner.temp }}/test-timings
+          retention-days: 14
+          if-no-files-found: warn
+          overwrite: true
+      - name: Record runner disk after build
+        if: always()
+        run: |
+          df -Pk .
+          du -sk target 2>/dev/null || true
