@@ -49,8 +49,9 @@ jobs:
         run: mbx +1.100.0 nextest run --profile ci --locked -p whatsapp-xtask consumers::tests
       # Both independent runners need their own executable. run also validates
       # the registry, so no additional lane-independent check step is necessary.
+      # Delegation checks this command. The setup action already routes cargo through mbx.
       - name: Build driver
-        run: mbx +1.100.0 build --locked -p whatsapp-xtask
+        run: cargo +1.100.0 build --locked -p whatsapp-xtask
       - name: Run isolated native profiles and shared negative controls
         if: matrix.lane == 'native'
         # Bound compilation within a profile; the registry stays sequential.
