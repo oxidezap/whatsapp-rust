@@ -25,6 +25,10 @@ inputs:
 runs:
   using: composite
   steps:
+    # Target archives preserve permissions, including read-only compiler metadata.
+    - if: inputs.backend == 'github'
+      shell: bash
+      run: printf '%s\n' 'MBX_STORE_HARDLINK=0' 'MBX_RESTORE_HARDLINK=0' >> "$GITHUB_ENV"
     - if: inputs.incremental == 'false'
       shell: bash
       run: |
@@ -33,7 +37,7 @@ runs:
       with:
         version: '2.0.0'
         backend: ${{ inputs.backend }}
-        cache-generation: ${{ inputs.cache-generation }}
+        cache-generation: ${{ inputs.cache-generation }}-writable
         toolchain: ${{ inputs.toolchain }}
         save-on-pull-request: ${{ inputs.save-on-pull-request }}
         save-on-workflow-dispatch: ${{ inputs.save-on-workflow-dispatch }}

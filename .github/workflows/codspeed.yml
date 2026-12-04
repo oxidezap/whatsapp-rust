@@ -45,9 +45,6 @@ jobs:
       # Apply one stable compiler and flags to both checked-out revisions.
       RUSTUP_TOOLCHAIN: 1.100.0
       RUSTFLAGS: "-Clink-arg=-Wl,--icf=all"
-      # Both revisions can rewrite metadata restored with the shared target.
-      MBX_STORE_HARDLINK: "0"
-      MBX_RESTORE_HARDLINK: "0"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -60,7 +57,7 @@ jobs:
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx
         with:
-          cache-generation: rust-ci-connected-retention-v2
+          cache-generation: rust-ci-connected-retention
           incremental: 'false'
           save-on-pull-request: 'true'
       - name: Check connected retention inputs
