@@ -733,6 +733,8 @@ impl PreKeyRecord {
 /// Exclusive upper bound of a Kyber prekey ID: three bytes on the wire, and
 /// WhatsApp refuses `2^24 - 1` itself (`WASignalPQKeys`).
 pub const KYBER_PRE_KEY_ID_LIMIT: u32 = engine::KYBER_PRE_KEY_ID_LIMIT;
+/// Length of a raw ML-KEM-1024 encapsulation key as WhatsApp sends it.
+pub const KYBER_PUBLIC_KEY_SIZE: usize = engine::kem::PUBLIC_KEY_SIZE;
 /// A signed ML-KEM-1024 (Kyber-1024) prekey owned by this device.
 #[derive(Clone, PartialEq, Eq)]
 pub struct KyberPreKeyRecord {
