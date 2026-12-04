@@ -90,6 +90,25 @@ diesel::table! {
 }
 
 diesel::table! {
+    kyber_prekeys (id, device_id) {
+        id -> Integer,
+        record -> Binary,
+        last_resort -> Bool,
+        uploaded -> Bool,
+        created_at -> BigInt,
+        device_id -> Integer,
+    }
+}
+
+diesel::table! {
+    kyber_state (device_id) {
+        device_id -> Integer,
+        next_key_id -> Integer,
+        migrated -> Bool,
+    }
+}
+
+diesel::table! {
     prekeys (id, device_id) {
         id -> Integer,
         key -> Binary,
@@ -185,6 +204,8 @@ diesel::allow_tables_to_appear_in_same_query!(
     device_registry,
     group_metadata,
     identities,
+    kyber_prekeys,
+    kyber_state,
     lid_pn_mapping,
     msg_secrets,
     pending_inbound_messages,

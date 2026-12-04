@@ -70,10 +70,10 @@ pub(crate) mod strict_identity_fixture {
     }
 }
 use wacore::libsignal::protocol::{
-    Direction, IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore, PreKeyId,
-    PreKeyRecord, PreKeyStore, ProtocolAddress, SessionCheckoutKey, SessionCheckoutStoreResult,
-    SessionRecord, SessionStore, SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord,
-    SignedPreKeyStore,
+    Direction, IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore, KyberPreKeyId,
+    KyberPreKeyRecord, PreKeyId, PreKeyRecord, PreKeyStore, ProtocolAddress, SessionCheckoutKey,
+    SessionCheckoutStoreResult, SessionRecord, SessionStore, SignalProtocolError, SignedPreKeyId,
+    SignedPreKeyRecord, SignedPreKeyStore,
 };
 
 use wacore::libsignal::store::record_helpers as wacore_record;
@@ -532,6 +532,51 @@ impl PreKeyStore for PreKeyAdapter {
             .remove_prekey(prekey_id.into())
             .await
             .map_err(signal_err("backend"))
+    }
+    async fn get_kyber_pre_key(
+        &self,
+        id: KyberPreKeyId,
+    ) -> Result<KyberPreKeyRecord, SignalProtocolError> {
+        let device = self.0.device();
+        if !device.backend.supports_kyber_prekeys() {
+            return Err(SignalProtocolError::InvalidKyberPreKeyId);
+        }
+        let row = device
+            .backend
+            .load_kyber_prekey(id.into())
+            .await
+            .map_err(signal_err("backend"))?
+            .ok_or(SignalProtocolError::InvalidKyberPreKeyId)?;
+        KyberPreKeyRecord::deserialize(&row.record).map_err(record_read_err)
+    }
+    /// Deletes a one-time key; last-resort keys stay (`shouldDeleteAfterUse`).
+    ///
+    /// Unlike a classic one-time prekey, the deletion is not deferred until
+    /// the new session is flushed. If the process stops in between, the
+    /// sender's next prekey message names a missing key and the ordinary
+    /// retry receipt rebuilds the session.
+    async fn mark_kyber_pre_key_used(
+        &mut self,
+        id: KyberPreKeyId,
+    ) -> Result<(), SignalProtocolError> {
+        let device = self.0.device();
+        if !device.backend.supports_kyber_prekeys() {
+            return Ok(());
+        }
+        let id = u32::from(id);
+        let row = device
+            .backend
+            .load_kyber_prekey(id)
+            .await
+            .map_err(signal_err("backend"))?;
+        if row.is_some_and(|row| !row.last_resort) {
+            device
+                .backend
+                .remove_kyber_prekeys(&[id])
+                .await
+                .map_err(signal_err("backend"))?;
+        }
+        Ok(())
     }
 }
 

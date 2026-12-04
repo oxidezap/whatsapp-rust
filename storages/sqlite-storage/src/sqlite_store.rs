@@ -425,6 +425,8 @@ const ACCOUNT_SCOPED_TABLES: &[&str] = &[
     "device_registry",
     "group_metadata",
     "identities",
+    "kyber_prekeys",
+    "kyber_state",
     "lid_pn_mapping",
     "msg_secrets",
     "pending_inbound_messages",
@@ -4090,6 +4092,238 @@ impl SignalStore for SqliteStore {
         })
         .await
     }
+
+    fn supports_kyber_prekeys(&self) -> bool {
+        true
+    }
+
+    async fn store_kyber_prekeys(&self, keys: &[KyberPreKeyRow]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let device_id = self.device_id;
+        let keys = Arc::new(keys.to_vec());
+        self.with_retry("store_kyber_prekeys", || {
+            let keys = keys.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                conn.transaction(|conn| {
+                    for key in keys.iter() {
+                        let inserted = diesel::insert_into(kyber_prekeys::table)
+                            .values((
+                                kyber_prekeys::id.eq(key.id as i32),
+                                kyber_prekeys::record.eq(key.record.as_ref()),
+                                kyber_prekeys::last_resort.eq(key.last_resort),
+                                kyber_prekeys::uploaded.eq(false),
+                                kyber_prekeys::created_at.eq(key.created_at_ms),
+                                kyber_prekeys::device_id.eq(device_id),
+                            ))
+                            .on_conflict_do_nothing()
+                            .execute(conn)?;
+                        if inserted == 0 {
+                            // A resent set stores the same records again; only a
+                            // different key under a wrapped ID is refused.
+                            let existing: Vec<u8> = kyber_prekeys::table
+                                .select(kyber_prekeys::record)
+                                .filter(kyber_prekeys::id.eq(key.id as i32))
+                                .filter(kyber_prekeys::device_id.eq(device_id))
+                                .get_result(conn)?;
+                            if existing != key.record.as_ref() {
+                                return Err(DieselError::QueryBuilderError(Box::new(
+                                    StoreError::InvalidConfig(format!(
+                                        "kyber prekey id {} is still in use",
+                                        key.id
+                                    )),
+                                )));
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            })
+        })
+        .await
+    }
+
+    async fn load_kyber_prekey(&self, id: u32) -> Result<Option<KyberPreKeyRow>> {
+        let device_id = self.device_id;
+        self.read_query(move |conn| {
+            kyber_prekeys::table
+                .select((
+                    kyber_prekeys::id,
+                    kyber_prekeys::record,
+                    kyber_prekeys::last_resort,
+                    kyber_prekeys::uploaded,
+                    kyber_prekeys::created_at,
+                ))
+                .filter(kyber_prekeys::id.eq(id as i32))
+                .filter(kyber_prekeys::device_id.eq(device_id))
+                .get_result::<(i32, Vec<u8>, bool, bool, i64)>(conn)
+                .optional()
+                .map_err(database_error)
+                .map(|row| row.map(kyber_row))
+        })
+        .await
+    }
+
+    async fn mark_kyber_prekeys_uploaded(&self, ids: &[u32]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let device_id = self.device_id;
+        let ids: Vec<i32> = ids.iter().map(|&id| id as i32).collect();
+        self.with_retry("mark_kyber_prekeys_uploaded", move || {
+            let ids = ids.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                conn.transaction(|conn| {
+                    for chunk in ids.chunks(ID_PARAM_CHUNK) {
+                        diesel::update(
+                            kyber_prekeys::table
+                                .filter(kyber_prekeys::id.eq_any(chunk.to_vec()))
+                                .filter(kyber_prekeys::device_id.eq(device_id)),
+                        )
+                        .set(kyber_prekeys::uploaded.eq(true))
+                        .execute(conn)?;
+                    }
+                    Ok(())
+                })
+            })
+        })
+        .await
+    }
+
+    async fn remove_kyber_prekeys(&self, ids: &[u32]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let device_id = self.device_id;
+        let ids: Vec<i32> = ids.iter().map(|&id| id as i32).collect();
+        self.with_retry("remove_kyber_prekeys", move || {
+            let ids = ids.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                conn.transaction(|conn| {
+                    for chunk in ids.chunks(ID_PARAM_CHUNK) {
+                        diesel::delete(
+                            kyber_prekeys::table
+                                .filter(kyber_prekeys::id.eq_any(chunk.to_vec()))
+                                .filter(kyber_prekeys::device_id.eq(device_id)),
+                        )
+                        .execute(conn)?;
+                    }
+                    Ok(())
+                })
+            })
+        })
+        .await
+    }
+
+    async fn load_latest_kyber_last_resort(&self) -> Result<Option<KyberPreKeyRow>> {
+        let device_id = self.device_id;
+        self.read_query(move |conn| {
+            kyber_prekeys::table
+                .select((
+                    kyber_prekeys::id,
+                    kyber_prekeys::record,
+                    kyber_prekeys::last_resort,
+                    kyber_prekeys::uploaded,
+                    kyber_prekeys::created_at,
+                ))
+                .filter(kyber_prekeys::device_id.eq(device_id))
+                .filter(kyber_prekeys::last_resort.eq(true))
+                .filter(kyber_prekeys::uploaded.eq(true))
+                .order((kyber_prekeys::created_at.desc(), kyber_prekeys::id.desc()))
+                .first::<(i32, Vec<u8>, bool, bool, i64)>(conn)
+                .optional()
+                .map_err(database_error)
+                .map(|row| row.map(kyber_row))
+        })
+        .await
+    }
+
+    async fn reserve_kyber_prekey_ids(&self, count: u32) -> Result<u32> {
+        const LIMIT: u32 = wacore::libsignal::protocol::KYBER_PRE_KEY_ID_LIMIT;
+        if count == 0 || count >= LIMIT {
+            return Err(StoreError::InvalidConfig(format!(
+                "invalid kyber prekey reservation size {count}"
+            )));
+        }
+        let device_id = self.device_id;
+        self.with_retry("reserve_kyber_prekey_ids", move || {
+            Box::new(move |conn: &mut SqliteConnection| {
+                // SQLite runs one write transaction at a time, so the read and
+                // the advance cannot interleave with another reservation.
+                conn.immediate_transaction(|conn| {
+                    let next: Option<i32> = kyber_state::table
+                        .select(kyber_state::next_key_id)
+                        .filter(kyber_state::device_id.eq(device_id))
+                        .get_result(conn)
+                        .optional()?;
+                    let start = match next {
+                        Some(next) if next > 0 => next as u32,
+                        _ => 1,
+                    };
+                    let advanced = ((start + count) % LIMIT) as i32;
+                    diesel::insert_into(kyber_state::table)
+                        .values((
+                            kyber_state::device_id.eq(device_id),
+                            kyber_state::next_key_id.eq(advanced),
+                            kyber_state::migrated.eq(false),
+                        ))
+                        .on_conflict(kyber_state::device_id)
+                        .do_update()
+                        .set(kyber_state::next_key_id.eq(advanced))
+                        .execute(conn)?;
+                    Ok(start)
+                })
+            })
+        })
+        .await
+    }
+
+    async fn load_pq_migrated(&self) -> Result<bool> {
+        let device_id = self.device_id;
+        self.read_query(move |conn| {
+            kyber_state::table
+                .select(kyber_state::migrated)
+                .filter(kyber_state::device_id.eq(device_id))
+                .get_result::<bool>(conn)
+                .optional()
+                .map_err(database_error)
+                .map(|migrated| migrated.unwrap_or(false))
+        })
+        .await
+    }
+
+    async fn set_pq_migrated(&self, migrated: bool) -> Result<()> {
+        let device_id = self.device_id;
+        self.with_retry("set_pq_migrated", move || {
+            Box::new(move |conn: &mut SqliteConnection| {
+                diesel::insert_into(kyber_state::table)
+                    .values((
+                        kyber_state::device_id.eq(device_id),
+                        kyber_state::next_key_id.eq(1),
+                        kyber_state::migrated.eq(migrated),
+                    ))
+                    .on_conflict(kyber_state::device_id)
+                    .do_update()
+                    .set(kyber_state::migrated.eq(migrated))
+                    .execute(conn)
+                    .map(|_| ())
+            })
+        })
+        .await
+    }
+}
+
+fn kyber_row(
+    (id, record, last_resort, uploaded, created_at_ms): (i32, Vec<u8>, bool, bool, i64),
+) -> KyberPreKeyRow {
+    KyberPreKeyRow {
+        id: id as u32,
+        record: Bytes::from(record),
+        last_resort,
+        uploaded,
+        created_at_ms,
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -6289,6 +6523,120 @@ mod tests {
         SqliteStore::open(&db_name)
             .await
             .expect("Failed to create test store")
+    }
+
+    fn test_kyber_row(id: u32, last_resort: bool, created_at_ms: i64) -> KyberPreKeyRow {
+        KyberPreKeyRow {
+            id,
+            record: Bytes::from(vec![id as u8; 4]),
+            last_resort,
+            uploaded: true,
+            created_at_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn kyber_prekeys_store_mark_and_remove_per_device() {
+        // The base store and the first sibling both address device row 1.
+        let base = create_test_store().await;
+        let (_, store) = base.create_sibling_device_impl().await.unwrap();
+        let (_, sibling) = base.create_sibling_device_impl().await.unwrap();
+        assert!(store.supports_kyber_prekeys());
+        store
+            .store_kyber_prekeys(&[test_kyber_row(1, false, 10), test_kyber_row(2, false, 10)])
+            .await
+            .unwrap();
+        let first = store.load_kyber_prekey(1).await.unwrap().unwrap();
+        assert!(!first.uploaded, "a fresh row waits for the server");
+        assert_eq!(first.record.as_ref(), [1; 4]);
+        assert!(sibling.load_kyber_prekey(1).await.unwrap().is_none());
+
+        // The same record again is a no-op; a different record under a live
+        // id rolls back the whole batch.
+        store
+            .store_kyber_prekeys(&[test_kyber_row(1, false, 10)])
+            .await
+            .unwrap();
+        let conflict = KyberPreKeyRow {
+            record: Bytes::from_static(b"other"),
+            ..test_kyber_row(2, false, 10)
+        };
+        assert!(
+            store
+                .store_kyber_prekeys(&[test_kyber_row(3, false, 10), conflict])
+                .await
+                .is_err()
+        );
+        assert!(store.load_kyber_prekey(3).await.unwrap().is_none());
+
+        store.mark_kyber_prekeys_uploaded(&[1]).await.unwrap();
+        assert!(store.load_kyber_prekey(1).await.unwrap().unwrap().uploaded);
+        assert!(!store.load_kyber_prekey(2).await.unwrap().unwrap().uploaded);
+        store.remove_kyber_prekeys(&[1, 2]).await.unwrap();
+        assert!(store.load_kyber_prekey(1).await.unwrap().is_none());
+        // Marking a removed key must not bring it back.
+        store.mark_kyber_prekeys_uploaded(&[2]).await.unwrap();
+        assert!(store.load_kyber_prekey(2).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_latest_uploaded_kyber_last_resort_key_wins_by_creation_time() {
+        let store = create_test_store().await;
+        assert!(
+            store
+                .load_latest_kyber_last_resort()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store
+            .store_kyber_prekeys(&[
+                test_kyber_row(900, true, 10),
+                test_kyber_row(5, true, 20),
+                test_kyber_row(7, true, 30),
+                test_kyber_row(8, false, 40),
+            ])
+            .await
+            .unwrap();
+        store
+            .mark_kyber_prekeys_uploaded(&[900, 5, 8])
+            .await
+            .unwrap();
+        let latest = store
+            .load_latest_kyber_last_resort()
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.id, 5);
+    }
+
+    #[tokio::test]
+    async fn kyber_id_reservations_and_migration_state_are_per_device() {
+        // The base store and the first sibling both address device row 1.
+        let base = create_test_store().await;
+        let (_, store) = base.create_sibling_device_impl().await.unwrap();
+        let (_, sibling) = base.create_sibling_device_impl().await.unwrap();
+        let limit = wacore::libsignal::protocol::KYBER_PRE_KEY_ID_LIMIT;
+        assert!(!store.load_pq_migrated().await.unwrap());
+        assert_eq!(store.reserve_kyber_prekey_ids(10).await.unwrap(), 1);
+        assert_eq!(store.reserve_kyber_prekey_ids(5).await.unwrap(), 11);
+        assert!(store.reserve_kyber_prekey_ids(0).await.is_err());
+        assert!(store.reserve_kyber_prekey_ids(limit).await.is_err());
+        assert_eq!(sibling.reserve_kyber_prekey_ids(1).await.unwrap(), 1);
+        assert_eq!(
+            store.reserve_kyber_prekey_ids(limit - 16).await.unwrap(),
+            16
+        );
+        assert_eq!(store.reserve_kyber_prekey_ids(1).await.unwrap(), 1);
+
+        // Reserving ids keeps the migration flag; setting it keeps the ids.
+        store.set_pq_migrated(true).await.unwrap();
+        assert!(store.load_pq_migrated().await.unwrap());
+        assert!(!sibling.load_pq_migrated().await.unwrap());
+        assert_eq!(store.reserve_kyber_prekey_ids(1).await.unwrap(), 2);
+        assert!(store.load_pq_migrated().await.unwrap());
+        store.set_pq_migrated(false).await.unwrap();
+        assert!(!store.load_pq_migrated().await.unwrap());
     }
 
     #[tokio::test]

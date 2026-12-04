@@ -114,6 +114,17 @@ macro_rules! forward_domains {
                 fn get_sender_key<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<Vec<u8>>>;
                 fn delete_sender_key<'s, 'a>(this: &'s Self, address: &'a str) -> Result<()>;
                 fn delete_sender_keys_batch<'s, 'a>(this: &'s Self, addresses: &'a [Arc<str>]) -> Result<()>;
+                fn store_kyber_prekeys<'s, 'a>(this: &'s Self, keys: &'a [KyberPreKeyRow]) -> Result<()>;
+                fn load_kyber_prekey<'s>(this: &'s Self, id: u32) -> Result<Option<KyberPreKeyRow>>;
+                fn mark_kyber_prekeys_uploaded<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<()>;
+                fn remove_kyber_prekeys<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<()>;
+                fn load_latest_kyber_last_resort<'s>(this: &'s Self) -> Result<Option<KyberPreKeyRow>>;
+                fn reserve_kyber_prekey_ids<'s>(this: &'s Self, count: u32) -> Result<u32>;
+                fn load_pq_migrated<'s>(this: &'s Self) -> Result<bool>;
+                fn set_pq_migrated<'s>(this: &'s Self, migrated: bool) -> Result<()>;
+            }
+            fn supports_kyber_prekeys(&self) -> bool {
+                self.backend.supports_kyber_prekeys()
             }
         }
         impl AppSyncStore for $owner {
