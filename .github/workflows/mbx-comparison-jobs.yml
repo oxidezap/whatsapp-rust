@@ -9,6 +9,9 @@ on:
       seed:
         required: true
         type: boolean
+      selection:
+        type: string
+        default: all
 
 permissions:
   contents: read
@@ -21,6 +24,7 @@ env:
 
 jobs:
   format-previous:
+    if: inputs.selection == 'all' || inputs.selection == 'previous-format'
     name: previous / Format Check
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -78,6 +82,7 @@ jobs:
           du -sk target 2>/dev/null || true
 
   clippy-previous:
+    if: inputs.selection == 'all' || inputs.selection == 'previous-clippy'
     name: previous / Clippy Linter
     # Keep ALSA-dependent builds on a fixed Ubuntu LTS release.
     runs-on: ubuntu-24.04
@@ -128,6 +133,7 @@ jobs:
           du -sk target 2>/dev/null || true
 
   waproto-serde-previous:
+    if: inputs.selection == 'all' || inputs.selection == 'previous-waproto-serde'
     name: previous / waproto serde representations
     runs-on: ubuntu-24.04
     # waproto serde tests are feature-gated and produce zero tests under the
@@ -190,6 +196,7 @@ jobs:
           du -sk target 2>/dev/null || true
 
   format-mbx:
+    if: inputs.selection == 'all' || inputs.selection == 'mbx'
     name: mbx / Format Check
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -238,6 +245,7 @@ jobs:
           du -sk target 2>/dev/null || true
 
   clippy-mbx:
+    if: inputs.selection == 'all' || inputs.selection == 'mbx'
     name: mbx / Clippy Linter
     # Keep ALSA-dependent builds on a fixed Ubuntu LTS release.
     runs-on: ubuntu-24.04
@@ -274,6 +282,7 @@ jobs:
           du -sk target 2>/dev/null || true
 
   waproto-serde-mbx:
+    if: inputs.selection == 'all' || inputs.selection == 'mbx'
     name: mbx / waproto serde representations
     runs-on: ubuntu-24.04
     # waproto serde tests are feature-gated and produce zero tests under the

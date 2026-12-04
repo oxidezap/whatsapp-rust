@@ -10,16 +10,31 @@ permissions:
   contents: read
 
 jobs:
-  seed:
-    name: Cold
+  seed-mbx:
+    name: Cold mbx
     uses: ./.github/workflows/mbx-comparison-jobs.yml
     with:
       sample: cold
       seed: true
+      selection: mbx
+
+  seed-previous:
+    name: Cold previous
+    needs: seed-mbx
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        lane: [format, clippy, waproto-serde]
+    uses: ./.github/workflows/mbx-comparison-jobs.yml
+    with:
+      sample: cold
+      seed: true
+      selection: previous-${{ matrix.lane }}
 
   warm:
     name: Warm ${{ matrix.sample }}
-    needs: seed
+    needs: [seed-mbx, seed-previous]
     strategy:
       fail-fast: false
       matrix:
