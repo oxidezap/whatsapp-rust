@@ -775,6 +775,34 @@ mod tests {
         );
     }
     #[test]
+    fn wasm_links_the_sdk_binaries_and_the_typed_requests_probe() {
+        let consumers: Vec<Consumer> =
+            serde_json::from_str(include_str!("../consumers.json")).unwrap();
+        let consumer = consumers
+            .iter()
+            .find(|consumer| consumer.manifest == "tests/api-consumer/Cargo.toml")
+            .unwrap();
+        let release_build = |features: &[&str]| {
+            consumer
+                .commands
+                .iter()
+                .find(|invocation| {
+                    invocation.lanes.contains(&Lane::Wasm)
+                        && invocation.mode == Mode::Build
+                        && invocation.release
+                        && invocation.features == features
+                })
+                .unwrap()
+        };
+        let sdk = release_build(&["sdk"]);
+        assert!(sdk.bin.is_none() && sdk.test.is_none() && !sdk.lib);
+        assert_eq!(
+            release_build(&["requests"]).bin.as_deref(),
+            Some("requests_probe")
+        );
+    }
+
+    #[test]
     fn negative_controls_require_the_specific_failure_and_reject_success() {
         let expected = ExpectedFailure {
             error_code: "E0599".into(),

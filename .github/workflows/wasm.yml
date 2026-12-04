@@ -57,7 +57,7 @@ jobs:
           --no-default-features
       - name: Build and execute isolated API consumers for wasm32
         env:
-          CARGO_BUILD_JOBS: "1"
+          CARGO_BUILD_JOBS: "2"
         run: |
           # The hosted image supplies a matching Chrome/ChromeDriver pair.
           export CHROMEDRIVER="${CHROMEWEBDRIVER}/chromedriver"
