@@ -37,17 +37,20 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@3.25.3,cargo-nextest
-      - uses: Swatinem/rust-cache@v2
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          cache-targets: "true"
-          key: api-consumers-${{ matrix.lane }}
+          cache-generation: rust-ci-consumers-${{ matrix.lane }}
+          toolchain: '1.100.0'
+          incremental: 'false'
+          wrap-cargo: 'true'
       - name: Test registry with the CI profile
         if: matrix.lane == 'native'
-        run: cargo +1.100.0 nextest run --profile ci --locked -p whatsapp-xtask consumers::tests
+        run: mbx +1.100.0 nextest run --profile ci --locked -p whatsapp-xtask consumers::tests
       # Both independent runners need their own executable. run also validates
       # the registry, so no additional lane-independent check step is necessary.
       - name: Build driver
-        run: cargo +1.100.0 build --locked -p whatsapp-xtask
+        run: mbx +1.100.0 build --locked -p whatsapp-xtask
       - name: Run isolated native profiles and shared negative controls
         if: matrix.lane == 'native'
         # Bound compilation within a profile; the registry stays sequential.

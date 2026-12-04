@@ -29,9 +29,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   PROTOC_VERSION: '3.25.3'
-  # Start with compiler checks and the serde test job to bound cache growth.
-  MBX_VERSION: '2.0.0'
-  SCCACHE_VERSION: 'v0.19.0'
 
 jobs:
   format:
@@ -51,9 +48,8 @@ jobs:
           components: rustfmt
       - name: Set up Mr. Boxington
         id: mbx
-        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        uses: ./.github/actions/setup-mbx
         with:
-          version: ${{ env.MBX_VERSION }}
           cache-generation: rust-ci-format
       - name: Select feature shards
         id: crates
@@ -95,9 +91,8 @@ jobs:
         with:
           tool: protoc@${{ env.PROTOC_VERSION }}
       - name: Set up Mr. Boxington
-        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        uses: ./.github/actions/setup-mbx
         with:
-          version: ${{ env.MBX_VERSION }}
           cache-generation: rust-ci-clippy
       - name: Run Clippy
         run: mbx clippy --all-targets -- -D warnings
@@ -108,9 +103,6 @@ jobs:
     runs-on: ubuntu-24.04
     # Retain backtraces while keeping workspace test artifacts within runner disk limits.
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "1"
       CARGO_PROFILE_TEST_DEBUG: "1"
     steps:
@@ -141,17 +133,10 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-nextest
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          version: ${{ env.SCCACHE_VERSION }}
-      # Cache the target dir too: sccache can't cache proc-macros, build scripts
-      # or bins (linker-output crate types), and those recompile every run.
-      # Swatinem restores them; sccache still fills in after a Cargo.lock change.
-      - name: Cache Rust build (registry + target)
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-targets: "true"
+          cache-generation: rust-ci-test
       # No separate build step. There used to be one, and it was pure waste: in
       # three different spellings, `cargo build --all-targets`, `cargo test
       # --all-targets --no-run`, and finally nextest's own `--no-run` build, the
@@ -170,7 +155,7 @@ jobs:
         env:
           NEXTEST_PROFILE: ci
           TEST_TIMINGS_DIR: ${{ runner.temp }}/test-timings
-        run: cargo xt ci nextest-timed workspace -- --workspace --exclude e2e-tests
+        run: mbx xt ci nextest-timed workspace -- --workspace --exclude e2e-tests
       - name: Publish test timings
         if: always()
         uses: actions/upload-artifact@v7
@@ -189,7 +174,7 @@ jobs:
       # none, so they need their own libtest step — the workspace has ~200 doc
       # examples whose compilation is asserted nowhere else.
       - name: Run doctests
-        run: cargo test --workspace --exclude e2e-tests --doc --verbose
+        run: mbx test --workspace --exclude e2e-tests --doc --verbose
 
   waproto-serde:
     name: waproto serde representations
@@ -212,9 +197,8 @@ jobs:
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-nextest
       - name: Set up Mr. Boxington
-        uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+        uses: ./.github/actions/setup-mbx
         with:
-          version: ${{ env.MBX_VERSION }}
           cache-generation: rust-ci-waproto-serde
       # No doctest counterpart: the features only swap derives on generated
       # code, whose doc comments `Build & Test` already builds.
@@ -240,14 +224,13 @@ jobs:
     # The all-targets build filled the hosted runner's disk on a cold cache.
     # Retain limited debug info for backtraces; keep assertions and optimization defaults.
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "1"
       CARGO_PROFILE_TEST_DEBUG: "1"
+      # Stop storing new cache objects before the build runs out of disk.
+      MBX_GC_STORE_RESERVE_SIZE: 16GiB
     # Runs on every PR (no voip path filter): the voip-gated code is scattered across the client,
     # handler, send and stanza layers, so enumerating its files in a path filter kept leaking. The
-    # webrtc/opus tree compiles once and is cached (sccache), so the steady-state cost is the
+    # webrtc/opus tree compiles once on a populated cache, so the steady-state cost is the
     # workspace recompile with voip on, not the deps. The heavy relay e2e tests stay out of `--lib`.
     steps:
       - uses: actions/checkout@v7
@@ -265,23 +248,15 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-nextest
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          version: ${{ env.SCCACHE_VERSION }}
-      # Cache the target dir too: sccache can't cache proc-macros, build scripts
-      # or bins (linker-output crate types), and those recompile every run.
-      # Swatinem restores them; sccache still fills in after a Cargo.lock change.
-      - name: Cache Rust build (registry + target)
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-targets: "true"
-          # The large PR archive is only reusable within that same PR.
-          save-if: ${{ github.event_name != 'pull_request' }}
+          cache-generation: rust-ci-all-features
+          incremental: 'false'
       - name: Build (all features)
-        run: cargo build --workspace --exclude e2e-tests --all-features --all-targets --verbose
+        run: mbx build --workspace --exclude e2e-tests --all-features --all-targets --verbose
       - name: Clippy (all features)
-        run: cargo clippy --workspace --exclude e2e-tests --all-features --all-targets -- -D warnings
+        run: mbx clippy --workspace --exclude e2e-tests --all-features --all-targets -- -D warnings
       # There is no `cargo test --all-features` because a few features cannot
       # share a build with the rest. `cargo xt ci test-features` derives the
       # set that can from cargo metadata and carries the exclusions with their
@@ -297,7 +272,10 @@ jobs:
         # wacore/mobile and transport/tcp are off by default. Include both
         # owners here so their unit tests execute, rather than only compiling
         # through all-features or constructing a factory in an API consumer.
-        run: cargo xt ci test-feature-packages wacore wacore-derive wacore-libsignal whatsapp-rust whatsapp-rust-tokio-transport
+        run: mbx xt ci test-feature-packages wacore wacore-derive wacore-libsignal whatsapp-rust whatsapp-rust-tokio-transport
+      - name: Report build disk space
+        if: ${{ !cancelled() }}
+        run: df -h .
       - name: Publish test timings
         if: always()
         uses: actions/upload-artifact@v7
@@ -313,9 +291,6 @@ jobs:
     # Keep ALSA-dependent builds on a fixed Ubuntu LTS release.
     runs-on: ubuntu-24.04
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
       # Broken intra-doc links and malformed doc attributes are only surfaced by
       # rustdoc, never by clippy or rustc, so they need their own gate.
       RUSTDOCFLAGS: "-D warnings"
@@ -334,22 +309,16 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }}
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          version: ${{ env.SCCACHE_VERSION }}
-      # Cache the target dir too: sccache can't cache proc-macros, build scripts
-      # or bins (linker-output crate types), and those recompile every run.
-      # Swatinem restores them; sccache still fills in after a Cargo.lock change.
-      - name: Cache Rust build (registry + target)
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-targets: "true"
+          cache-generation: rust-ci-rustdoc
+          incremental: 'false'
       # --all-features so the voip-gated docs are covered too. Default features
       # alone would leave their links unchecked, and docs.rs builds with features
       # on (hence the `cfg(docsrs)` in the workspace check-cfg).
       - name: Build docs
-        run: cargo doc --workspace --no-deps --all-features
+        run: mbx doc --workspace --no-deps --all-features
 
   feature-matrix:
     name: Feature Matrix (${{ matrix.shard.name }})
@@ -367,10 +336,6 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.format.outputs.shards) }}
-    env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -394,20 +359,10 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-hack
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          version: ${{ env.SCCACHE_VERSION }}
-      # Cache the target dir too: sccache can't cache proc-macros, build scripts
-      # or bins (linker-output crate types), and those recompile every run.
-      # Swatinem restores them; sccache still fills in after a Cargo.lock change.
-      - name: Cache Rust build (registry + target)
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-targets: "true"
-          # Each leg builds a different feature set into the same target dir;
-          # without this they would all write one cache entry and race for it.
-          key: ${{ matrix.shard.name }}
+          cache-generation: rust-ci-feature-${{ matrix.shard.name }}
       # --no-dev-deps: dev-dependencies enable features on the crate under test
       # (wacore/test-util, for one), which would mask exactly the gaps this
       # job looks for.
@@ -416,7 +371,7 @@ jobs:
           FEATURE_CRATES: ${{ join(matrix.shard.crates, ' ') }}
         run: |
           read -r -a crates <<< "$FEATURE_CRATES"
-          cargo xt ci check-feature-packages "${crates[@]}"
+          mbx xt ci check-feature-packages "${crates[@]}"
       - name: Report free disk space
         if: ${{ !cancelled() }}
         run: df -h /
@@ -426,9 +381,6 @@ jobs:
     runs-on: ubuntu-latest
     # Check the published compiler floor independently of the build toolchain.
     env:
-      SCCACHE_GHA_ENABLED: "true"
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
       RUSTFLAGS: ""
       NEXTEST_PROFILE: ci
     steps:
@@ -453,17 +405,10 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-nextest
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          version: ${{ env.SCCACHE_VERSION }}
-      # Cache the target dir too: sccache can't cache proc-macros, build scripts
-      # or bins (linker-output crate types), and those recompile every run.
-      # Swatinem restores them; sccache still fills in after a Cargo.lock change.
-      - name: Cache Rust build (registry + target)
-        uses: Swatinem/rust-cache@v2
-        with:
-          cache-targets: "true"
+          cache-generation: rust-ci-msrv
       # These crates used to be reachable here only with `--no-default-features`,
       # because their default `simd` feature pulled in `portable_simd` and so
       # needed nightly. There is no SIMD in the tree any more and no feature
@@ -471,7 +416,7 @@ jobs:
       # one complete JUnit report and, unlike the host xtask, remains buildable
       # by the published Rust 1.95 floor.
       - name: Test stable core crates
-        run: cargo nextest run -p wacore-binary -p wacore-appstate -p wacore --lib
+        run: mbx nextest run -p wacore-binary -p wacore-appstate -p wacore --lib
       # `rust-version` is published metadata for every member, but only the
       # three crates above are exercised at that toolchain. This compiles the
       # rest of the publishable set so the declared floor is a checked promise
@@ -479,7 +424,7 @@ jobs:
       # already ran above, and this is about the toolchain accepting the code.
       - name: Check the remaining published crates at MSRV
         run: >
-          cargo check --no-default-features --verbose
+          mbx check --no-default-features --verbose
           -p whatsapp-rust -p wacore-derive -p wacore-libsignal -p wacore-noise -p waproto
           -p whatsapp-rust-ureq-http-client
           -p whatsapp-rust-sqlite-storage -p whatsapp-rust-tokio-transport
