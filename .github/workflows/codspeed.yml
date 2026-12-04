@@ -171,6 +171,14 @@ jobs:
         with:
           toolchain: 1.100.0
 
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-codspeed-${{ matrix.shard.name }}
+          incremental: 'false'
+          wrap-cargo: 'true'
+          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
+
       # The CodSpeed runner installs its patched valgrind with a bare
       # `apt-get update && apt-get install`, and it buffers that command's
       # output, printing it only on failure -- so a stalled mirror or a held
@@ -218,14 +226,6 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-codspeed@5.0.2
-
-      - name: Set up Mr. Boxington
-        uses: ./.github/actions/setup-mbx
-        with:
-          cache-generation: rust-ci-codspeed-${{ matrix.shard.name }}
-          incremental: 'false'
-          wrap-cargo: 'true'
-          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
 
       # simulation and memory share the same instrumented build, so one
       # build covers both instruments.
@@ -330,6 +330,14 @@ jobs:
         with:
           toolchain: 1.100.0
 
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-codspeed-integration
+          incremental: 'false'
+          wrap-cargo: 'true'
+          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
+
       # The CodSpeed runner installs its patched valgrind with a bare
       # `apt-get update && apt-get install`, and it buffers that command's
       # output, printing it only on failure -- so a stalled mirror or a held
@@ -377,14 +385,6 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-codspeed@5.0.2
-
-      - name: Set up Mr. Boxington
-        uses: ./.github/actions/setup-mbx
-        with:
-          cache-generation: rust-ci-codspeed-integration
-          incremental: 'false'
-          wrap-cargo: 'true'
-          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Wait for mock server
         run: mbx xt ci workflow wait-for-mock
