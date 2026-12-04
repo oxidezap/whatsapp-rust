@@ -22,6 +22,10 @@ jobs:
   wasm:
     name: Build whatsapp-rust (wasm32, release)
     runs-on: ubuntu-latest
+    env:
+      # The host cfg probe and consumer driver rebuild host metadata in the same target.
+      MBX_STORE_HARDLINK: "0"
+      MBX_RESTORE_HARDLINK: "0"
     steps:
       - uses: actions/checkout@v7
         with:
