@@ -71,9 +71,9 @@ pub(crate) mod strict_identity_fixture {
 }
 use wacore::libsignal::protocol::{
     Direction, IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore, KyberPreKeyId,
-    KyberPreKeyRecord, PreKeyId, PreKeyRecord, PreKeyStore, ProtocolAddress, SessionCheckoutKey,
-    SessionCheckoutStoreResult, SessionRecord, SessionStore, SignalProtocolError, SignedPreKeyId,
-    SignedPreKeyRecord, SignedPreKeyStore,
+    KyberPreKeyRecord, KyberPreKeyStore, PreKeyId, PreKeyRecord, PreKeyStore, ProtocolAddress,
+    SessionCheckoutKey, SessionCheckoutStoreResult, SessionRecord, SessionStore,
+    SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore,
 };
 
 use wacore::libsignal::store::record_helpers as wacore_record;
@@ -308,6 +308,28 @@ impl SessionStore for SessionAdapter {
         )
     }
 
+    fn try_store_received_pq_session_from_checkout(
+        &mut self,
+        address: &ProtocolAddress,
+        record: SessionRecord,
+        checkout: Option<SessionCheckoutKey>,
+        had_session: bool,
+        consumed_prekey: Option<PreKeyId>,
+        consumed_kyber: KyberPreKeyId,
+    ) -> SessionCheckoutStoreResult {
+        let Some(checkout) = checkout else {
+            return SessionCheckoutStoreResult::Unhandled(record);
+        };
+        self.0.cache.restore_session_with_consumed_prekeys(
+            address,
+            record,
+            checkout,
+            had_session,
+            consumed_prekey.map(Into::into),
+            Some(consumed_kyber.into()),
+        )
+    }
+
     async fn complete_session_checkout(&mut self) {
         self.0.cache.complete_session_checkout().await;
     }
@@ -533,12 +555,24 @@ impl PreKeyStore for PreKeyAdapter {
             .await
             .map_err(signal_err("backend"))
     }
+    fn kyber_prekeys(&mut self) -> Option<&mut dyn KyberPreKeyStore> {
+        if self.0.device().backend.supports_kyber_prekeys() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl KyberPreKeyStore for PreKeyAdapter {
     async fn get_kyber_pre_key(
         &self,
         id: KyberPreKeyId,
     ) -> Result<KyberPreKeyRecord, SignalProtocolError> {
         let device = self.0.device();
-        if !device.backend.supports_kyber_prekeys() {
+        if self.0.cache.kyber_prekey_consumed(id.into()).await {
             return Err(SignalProtocolError::InvalidKyberPreKeyId);
         }
         let row = device
@@ -549,30 +583,15 @@ impl PreKeyStore for PreKeyAdapter {
             .ok_or(SignalProtocolError::InvalidKyberPreKeyId)?;
         KyberPreKeyRecord::deserialize(&row.record).map_err(record_read_err)
     }
-    /// Buffers a one-time key for deletion; last-resort keys stay
-    /// (`shouldDeleteAfterUse`). Like a consumed classic prekey, the key is
-    /// deleted by the cache flush only once the session at `address` is
-    /// durable, so a crash cannot lose both. A cancellation between the
-    /// session commit and this call leaves the key stored, which weakens
-    /// forward secrecy for that key but loses no message.
     async fn mark_kyber_pre_key_used(
         &mut self,
         id: KyberPreKeyId,
         address: &ProtocolAddress,
     ) -> Result<(), SignalProtocolError> {
-        let device = self.0.device();
-        if !device.backend.supports_kyber_prekeys() {
-            return Ok(());
-        }
-        let id = u32::from(id);
-        let row = device
-            .backend
-            .load_kyber_prekey(id)
-            .await
-            .map_err(signal_err("backend"))?;
-        if row.is_some_and(|row| !row.last_resort) {
-            self.0.cache.remove_kyber_prekey(id, address.as_str()).await;
-        }
+        self.0
+            .cache
+            .remove_kyber_prekey(id.into(), address.as_str())
+            .await;
         Ok(())
     }
 }

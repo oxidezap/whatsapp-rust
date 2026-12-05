@@ -82,13 +82,26 @@ pub(crate) struct EnsureRegistry {
 }
 
 /// How one `ensure` pass split its input against what was already in flight.
-struct EnsureReservation {
+pub(crate) struct EnsureReservation {
     /// Claimed by this caller: probed and, if needed, fetched here.
-    owned: Vec<Jid>,
+    pub(crate) owned: Vec<Jid>,
     /// Left to another caller's in-flight ensure, with the slot to wait on.
     deferred: Vec<(Jid, EnsureSlot)>,
     /// `None` when nothing was claimed.
     lease: Option<EnsureLease>,
+}
+
+impl EnsureReservation {
+    pub(crate) fn complete(&mut self, jids: &[Jid]) {
+        if let Some(lease) = &mut self.lease {
+            lease.mark_completed(jids);
+        }
+    }
+
+    pub(crate) async fn wait(self) -> Vec<Jid> {
+        drop(self.lease);
+        await_leaders(self.deferred).await
+    }
 }
 
 /// One address this caller claimed.
@@ -169,7 +182,7 @@ impl EnsureRegistry {
     ///
     /// Synchronous and taken in one lock, so two callers racing over the same
     /// address cannot both come away as leader.
-    fn reserve(self: &Arc<Self>, jids: &[Jid]) -> EnsureReservation {
+    pub(crate) fn reserve(self: &Arc<Self>, jids: &[Jid]) -> EnsureReservation {
         use wacore::types::jid::JidExt;
 
         let mut owned = Vec::with_capacity(jids.len());

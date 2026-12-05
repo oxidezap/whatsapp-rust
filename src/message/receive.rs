@@ -101,8 +101,17 @@ async fn decrypt_session_message(
     signal_address: &wacore::libsignal::protocol::ProtocolAddress,
     adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
     rng: &mut LazyStdRng,
-    crypto_provider: Option<Arc<dyn wacore::libsignal::crypto::SymmetricCryptoProvider>>,
+    client: &Client,
 ) -> Result<DecryptionResult, SignalProtocolError> {
+    let _kyber_guard = if matches!(
+        message,
+        ParsedSessionMessage::Consumable(message) if message.has_kyber_prekey()
+    ) {
+        Some(client.signal_cache.lock_kyber_receive().await)
+    } else {
+        None
+    };
+    let crypto_provider = client.runtime.crypto_provider();
     match (message, crypto_provider.as_deref()) {
         (ParsedSessionMessage::Retained(message), Some(provider)) => {
             wacore::libsignal::protocol::message_decrypt_with_provider(
@@ -2001,8 +2010,24 @@ impl Client {
         Option<wacore::telemetry::Timer>,
     ) {
         let (stanza_origin, mut account_fence) = scope;
-        if payloads.is_empty() {
+        let Some(first) = payloads.first() else {
             return (SessionBatchOutcome::default(), Vec::new(), None);
+        };
+        let pq = first.session_type.as_deref() == Some("pq");
+        if payloads
+            .iter()
+            .skip(1)
+            .any(|payload| (payload.session_type.as_deref() == Some("pq")) != pq)
+        {
+            log::warn!("Ignoring a pairwise stanza with mixed Signal session scopes");
+            return (
+                SessionBatchOutcome {
+                    had_failure: true,
+                    ..SessionBatchOutcome::default()
+                },
+                Vec::new(),
+                None,
+            );
         }
 
         // Acquire a per-sender session lock to prevent race conditions when
@@ -2148,7 +2173,7 @@ impl Client {
                     &signal_address,
                     &mut adapter,
                     &mut rng,
-                    self.runtime.crypto_provider(),
+                    &self,
                 );
                 #[cfg(feature = "tracing")]
                 let decrypt_res = tracing::Instrument::instrument(
@@ -2410,7 +2435,7 @@ impl Client {
                             &signal_address,
                             &mut adapter,
                             &mut rng,
-                            self.runtime.crypto_provider(),
+                            &self,
                         )
                         .await;
 
@@ -3876,15 +3901,7 @@ impl Client {
             return MigrationDecryptResult::NotDecrypted(None, None);
         }
 
-        match decrypt_session_message(
-            parsed_message,
-            signal_address,
-            adapter,
-            rng,
-            self.runtime.crypto_provider(),
-        )
-        .await
-        {
+        match decrypt_session_message(parsed_message, signal_address, adapter, rng, self).await {
             // PN→LID migration re-addresses an existing peer; the LID address gets
             // the identity for the first time (NewOrUnchanged), so no local
             // identity-change reaction is warranted here.

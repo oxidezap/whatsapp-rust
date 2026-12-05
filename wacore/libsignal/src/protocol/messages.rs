@@ -523,6 +523,14 @@ impl From<CiphertextMessage> for OwnedCiphertextMessage {
     }
 }
 impl OwnedCiphertextMessage {
+    pub fn has_kyber_prekey(&self) -> bool {
+        matches!(
+            &self.message,
+            Some(CiphertextMessage::PreKeySignalMessage(message))
+                if message.kyber_pre_key_id().is_some()
+        )
+    }
+
     pub fn is_available(&self) -> bool {
         self.message.is_some()
     }

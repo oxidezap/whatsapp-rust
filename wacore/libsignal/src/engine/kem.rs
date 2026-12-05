@@ -9,12 +9,26 @@
 //! reproduces the uploaded public key and every shared secret.
 use crate::engine::{Error, RandomSource, Result};
 use libcrux_ml_kem::mlkem1024;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub const PUBLIC_KEY_SIZE: usize = 1568;
 pub const CIPHERTEXT_SIZE: usize = 1568;
 pub const SEED_SIZE: usize = 64;
 pub const SHARED_SECRET_SIZE: usize = 32;
+
+struct ExpandedPrivateKey(mlkem1024::MlKem1024PrivateKey);
+
+impl Drop for ExpandedPrivateKey {
+    fn drop(&mut self) {
+        let len = mlkem1024::MlKem1024PrivateKey::len();
+        self.0[0..len].zeroize();
+    }
+}
+
+fn expand(seed: &[u8; SEED_SIZE]) -> (ExpandedPrivateKey, mlkem1024::MlKem1024PublicKey) {
+    let (private, public) = mlkem1024::generate_key_pair(*seed).into_parts();
+    (ExpandedPrivateKey(private), public)
+}
 
 /// Draw a fresh decapsulation-key seed.
 pub fn generate_seed(random: &mut dyn RandomSource) -> Result<Zeroizing<[u8; SEED_SIZE]>> {
@@ -25,8 +39,8 @@ pub fn generate_seed(random: &mut dyn RandomSource) -> Result<Zeroizing<[u8; SEE
 
 /// The encapsulation key a seed expands to.
 pub fn public_key(seed: &[u8; SEED_SIZE]) -> Box<[u8; PUBLIC_KEY_SIZE]> {
-    let pair = mlkem1024::generate_key_pair(*seed);
-    Box::new(*pair.pk())
+    let (_private, public) = expand(seed);
+    Box::new(*public.as_slice())
 }
 
 /// Encapsulate to a peer's raw encapsulation key. Returns the ciphertext and
@@ -58,9 +72,9 @@ pub fn decapsulate(
     let ciphertext: &[u8; CIPHERTEXT_SIZE] = ciphertext
         .try_into()
         .map_err(|_| Error::Encoding("kyber ciphertext length"))?;
-    let pair = mlkem1024::generate_key_pair(*seed);
+    let (private, _) = expand(seed);
     let shared = mlkem1024::decapsulate(
-        pair.private_key(),
+        &private.0,
         &mlkem1024::MlKem1024Ciphertext::from(ciphertext),
     );
     Ok(Zeroizing::new(shared))

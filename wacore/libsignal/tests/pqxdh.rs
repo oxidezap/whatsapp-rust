@@ -13,8 +13,8 @@ use wacore_libsignal::engine::kem;
 use wacore_libsignal::protocol::{
     CiphertextMessage, DecryptionResult, Direction, IdentityChange, IdentityKey, IdentityKeyPair,
     IdentityKeyStore, KYBER_PRE_KEY_ID_LIMIT, KeyPair, KyberPreKeyId, KyberPreKeyRecord,
-    PreKeyBundle, PreKeyId, PreKeyRecord, PreKeySignalMessage, PreKeyStore, PrivateKey,
-    ProtocolAddress, SessionRecord, SessionStore, SignalMessage, SignalProtocolError,
+    KyberPreKeyStore, PreKeyBundle, PreKeyId, PreKeyRecord, PreKeySignalMessage, PreKeyStore,
+    PrivateKey, ProtocolAddress, SessionRecord, SessionStore, SignalMessage, SignalProtocolError,
     SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore, Timestamp, UsePQRatchet, error::Result,
     message_decrypt, message_encrypt, process_prekey_bundle,
 };
@@ -100,6 +100,13 @@ impl PreKeyStore for PreKeys {
         self.classic.remove(&id);
         Ok(())
     }
+    fn kyber_prekeys(&mut self) -> Option<&mut dyn KyberPreKeyStore> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl KyberPreKeyStore for PreKeys {
     async fn get_kyber_pre_key(&self, id: KyberPreKeyId) -> Result<KyberPreKeyRecord> {
         self.kyber
             .get(&id)
@@ -480,7 +487,7 @@ fn last_resort_kyber_key_survives_use() {
     alice.start(&bob.address, &bob.bundle(Some(&key))).unwrap();
     let first = alice.send(&bob.address, b"hi");
     bob.receive(&alice.address, &first).unwrap();
-    assert_eq!(bob.prekeys.used, [key.id()]);
+    assert!(bob.prekeys.used.is_empty());
     assert!(bob.prekeys.kyber.contains_key(&key.id()));
 }
 

@@ -3,7 +3,7 @@
 //! Pairwise versions 3 and 4 share the Signal fields; a PQXDH prekey message
 //! adds the Kyber prekey ID (7) and KEM ciphertext (8). The version byte
 //! repeats the version in both nibbles, as `WASignalCipher.versionByte` does.
-use crate::engine::{Error, Result};
+use crate::engine::{Error, KYBER_PRE_KEY_ID_LIMIT, Result};
 pub(crate) const MAX_STORAGE_SIZE: usize = 128 * 1024 * 1024;
 pub(crate) const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 #[derive(Clone, Copy)]
@@ -494,6 +494,9 @@ impl<'a> PreKeySignalMessageView<'a> {
         // WASignalCipher uses the Kyber fields only as a pair.
         if kyber_pre_key_id.is_some() != kyber_ciphertext.is_some() {
             return Err(Error::Encoding("incomplete kyber prekey fields"));
+        }
+        if kyber_pre_key_id.is_some_and(|id| id >= KYBER_PRE_KEY_ID_LIMIT) {
+            return Err(Error::Encoding("kyber prekey id out of range"));
         }
         SignalMessageView::decode(message)?;
         Ok(Self {

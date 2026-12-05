@@ -19,8 +19,7 @@ impl RandomSource for NoRandomSource {
 pub struct DecryptionResult {
     pub plaintext: Vec<u8>,
     pub consumed_prekey_id: Option<PreKeyId>,
-    /// The Kyber prekey a new PQXDH session used. The store was already asked
-    /// to mark it used through [`PreKeyStore::mark_kyber_pre_key_used`].
+    /// The Kyber prekey a new PQXDH session used, including last-resort keys.
     pub used_kyber_prekey_id: Option<KyberPreKeyId>,
     pub identity_change: IdentityChange,
 }
@@ -33,12 +32,15 @@ async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore +
     address: &ProtocolAddress,
     identities: &mut I,
     consumed_prekey: Option<PreKeyId>,
-) -> Result<IdentityChange> {
+    consumed_kyber: Option<KyberPreKeyId>,
+) -> Result<(IdentityChange, bool)> {
     let change = accept_received_identity(&candidate, address, identities).await?;
     // The original session remains recoverable until the identity step succeeds.
     *checkout.record_mut() = candidate;
-    checkout.commit_received_in_place(consumed_prekey).await?;
-    Ok(change)
+    let queued_kyber = checkout
+        .commit_received_with_kyber(consumed_prekey, consumed_kyber)
+        .await?;
+    Ok((change, queued_kyber))
 }
 
 #[inline(never)]
@@ -929,6 +931,7 @@ async fn message_decrypt_prekey_using<
     let mut engine = engine::Engine::new(&crypto, &mut random);
     let decrypted = decrypt_existing_prekey(&mut candidate, &mut engine, message)?;
     let existing = decrypted.is_some();
+    let mut consumed_kyber = None;
     let plaintext = if let Some(plaintext) = decrypted {
         plaintext
     } else {
@@ -944,9 +947,15 @@ async fn message_decrypt_prekey_using<
         };
         let kyber = match (message.kyber_pre_key_id(), message.kyber_ciphertext()) {
             (Some(id), Some(ciphertext)) => {
-                let key = prekeys.get_kyber_pre_key(id).await?;
+                let store = prekeys
+                    .kyber_prekeys()
+                    .ok_or(SignalProtocolError::InvalidKyberPreKeyId)?;
+                let key = store.get_kyber_pre_key(id).await?;
                 if key.id() != id {
                     return Err(SignalProtocolError::InvalidKyberPreKeyId);
+                }
+                if !key.is_last_resort() {
+                    consumed_kyber = Some(id);
                 }
                 Some(engine::LocalKyberPreKey {
                     seed: zeroize::Zeroizing::new(*key.seed()),
@@ -988,16 +997,19 @@ async fn message_decrypt_prekey_using<
     } else {
         message.kyber_pre_key_id()
     };
-    let stored_change = commit_received_session(
+    let (stored_change, queued_kyber) = commit_received_session(
         &mut checkout,
         candidate,
         address,
         identities,
         consumed_prekey_id,
+        consumed_kyber,
     )
     .await?;
-    if let Some(id) = used_kyber_prekey_id
-        && let Err(error) = prekeys.mark_kyber_pre_key_used(id, address).await
+    if !queued_kyber
+        && let Some(id) = consumed_kyber
+        && let Some(store) = prekeys.kyber_prekeys()
+        && let Err(error) = store.mark_kyber_pre_key_used(id, address).await
     {
         // The session is stored with its receiving chain advanced; failing
         // here would lose this plaintext for good. An unmarked one-time key

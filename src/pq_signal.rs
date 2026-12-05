@@ -219,21 +219,24 @@ impl Client {
         if backend.load_pq_migrated().await? {
             return Ok(());
         }
-        let set = match self.pending_pq_set(gates).await? {
-            Some(set) => set,
-            None => self.prepare_pq_set(gates).await?,
-        };
-        let spec = PqPreKeySetSpec {
-            last_resort: KyberPreKeyNode::from_record(&set.last_resort),
-            keys: kyber_nodes(&set.first),
+        let (set, resumed) = match self.pending_pq_set(gates).await? {
+            Some(set) => (set, true),
+            None => (self.prepare_pq_set(gates).await?, false),
         };
         let mut sent = kyber_ids(&set.first);
         sent.push(set.last_resort.id().into());
+        let mut uploaded = set.first.len() as u32;
+        let (start, max_keys, batch) = (set.start, set.max_keys, set.batch);
+        let spec = wacore::runtime::blocking(&*self.runtime, move || PqPreKeySetSpec {
+            last_resort: KyberPreKeyNode::from_record(&set.last_resort),
+            keys: kyber_nodes(&set.first),
+        })
+        .await;
         if let Err(error) = self.execute(spec).await {
-            // A request error refuses this exact SET, so its keys go. After a
-            // timeout, disconnect or server error the keys stay stored and
-            // not uploaded, and the next call sends the same SET again.
-            if upload_rejected(&error)
+            // A rejection of a resend says nothing about the previous SET.
+            // Peers may already have its keys, so only discard a fresh SET.
+            if !resumed
+                && upload_rejected(&error)
                 && let Err(error) = backend.remove_kyber_prekeys(&sent).await
             {
                 log::warn!("Failed to remove rejected Kyber prekeys: {error}");
@@ -246,21 +249,20 @@ impl Client {
         backend.mark_kyber_prekeys_uploaded(&sent).await?;
         backend.set_pq_migrated(true).await?;
 
-        let mut uploaded = set.first.len() as u32;
         let mut offset = uploaded;
-        while offset < set.max_keys {
-            let count = set.batch.min(set.max_keys - offset);
-            match self.add_pq_pre_keys(set.start, offset, count).await {
+        while offset < max_keys {
+            let count = batch.min(max_keys - offset);
+            match self.add_pq_pre_keys(start, offset, count).await {
                 Ok(added) => uploaded += added,
                 Err(error) => {
                     log::warn!(
                         "Kyber prekey upload incomplete, {uploaded}/{} keys uploaded: {error}",
-                        set.max_keys
+                        max_keys
                     );
                     return Ok(());
                 }
             }
-            offset += set.batch;
+            offset += batch;
         }
         log::info!("Uploaded {uploaded} Kyber prekeys and a last-resort key");
         Ok(())
@@ -338,6 +340,23 @@ impl Client {
         };
         let start = (row.id + KYBER_PRE_KEY_ID_LIMIT - gates.max_keys) % KYBER_PRE_KEY_ID_LIMIT;
         let count = gates.batch.min(gates.max_keys);
+        let belongs_to_batch = |key: &KyberPreKeyRow| {
+            !key.uploaded && !key.last_resort && key.created_at_ms == row.created_at_ms
+        };
+        let before = kyber_id_at(start, KYBER_PRE_KEY_ID_LIMIT - 1);
+        let after = kyber_id_at(start, count);
+        // A gate change can place either edge inside the previous batch.
+        // Preserve the old records and make a fresh SET in that case.
+        for boundary in [before, after] {
+            if backend
+                .load_kyber_prekey(boundary)
+                .await?
+                .as_ref()
+                .is_some_and(belongs_to_batch)
+            {
+                return Ok(None);
+            }
+        }
         let mut first = Vec::with_capacity(count as usize);
         for offset in 0..count {
             let Some(key) = backend
@@ -346,7 +365,7 @@ impl Client {
             else {
                 return Ok(None);
             };
-            if key.uploaded || key.last_resort || key.created_at_ms != row.created_at_ms {
+            if !belongs_to_batch(&key) {
                 return Ok(None);
             }
             let Ok(record) = KyberPreKeyRecord::deserialize(&key.record) else {
@@ -400,12 +419,12 @@ impl Client {
         let rows: Vec<_> = keys.iter().map(kyber_row).collect();
         backend.store_kyber_prekeys(&rows).await?;
         let ids = kyber_ids(&keys);
-        if let Err(error) = self
-            .execute(PqPreKeyAddSpec {
-                keys: kyber_nodes(&keys),
-            })
-            .await
-        {
+        let count = ids.len() as u32;
+        let spec = wacore::runtime::blocking(&*self.runtime, move || PqPreKeyAddSpec {
+            keys: kyber_nodes(&keys),
+        })
+        .await;
+        if let Err(error) = self.execute(spec).await {
             if upload_rejected(&error)
                 && let Err(error) = backend.remove_kyber_prekeys(&ids).await
             {
@@ -414,7 +433,7 @@ impl Client {
             return Err(error.into());
         }
         backend.mark_kyber_prekeys_uploaded(&ids).await?;
-        Ok(keys.len() as u32)
+        Ok(count)
     }
 
     /// Generate `(id, last_resort)` keys with one timestamp. ML-KEM key
@@ -472,9 +491,7 @@ impl Client {
 
     /// The PQ half of `WAWebProcessRetryKeyBundle` for a 1:1 retry: drop
     /// the PQ session, then build a new one when the receipt carries a
-    /// Kyber key. The classic session was already rebuilt from the same
-    /// bundle without its Kyber key. A failure leaves the classic session in
-    /// use, as WhatsApp Web only logs it.
+    /// Kyber key. Reports whether a PQ session is available to the resend.
     pub(crate) async fn refresh_pq_session_from_retry(
         &self,
         requester: &wacore_binary::Jid,
@@ -482,12 +499,12 @@ impl Client {
         classic: &wacore::libsignal::protocol::PreKeyBundle,
         adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
         rng: &mut rand::rngs::StdRng,
-    ) {
+    ) -> bool {
         if !self.pq_gates().await.one_to_one {
-            return;
+            return false;
         }
         let Some(address) = pq_eligible_address(requester) else {
-            return;
+            return false;
         };
         {
             let session_mutex = self.session_lock_for(address.as_str()).await;
@@ -495,7 +512,7 @@ impl Client {
             self.signal_cache.delete_session(&address).await;
         }
         let Some(kyber) = kyber else {
-            return;
+            return false;
         };
         let bundle = match classic.clone().with_kyber_pre_key(
             kyber.id.into(),
@@ -505,21 +522,34 @@ impl Client {
             Ok(bundle) => bundle,
             Err(error) => {
                 log::warn!("Retry bundle Kyber key is unusable: {error}");
-                return;
+                return false;
             }
         };
         match self
             .install_prekey_bundle_at(requester, &address, &bundle, adapter, rng, true)
             .await
         {
-            Ok(_) => log::debug!(
-                "Built a PQXDH session for {} from a retry bundle",
-                requester.observe()
-            ),
-            Err(error) => log::warn!(
-                "Failed to build a PQXDH session for {} from a retry bundle: {error}",
-                requester.observe()
-            ),
+            Ok(_) => {
+                log::debug!(
+                    "Built a PQXDH session from a retry bundle for {}",
+                    requester.observe()
+                );
+                true
+            }
+            Err(error) => {
+                log::warn!(
+                    "Failed to build a PQXDH session for {} from a retry bundle: {error}",
+                    requester.observe()
+                );
+                // A failure publishing the account anchor can follow a session
+                // store. Do not spend its one-time prekey in another session.
+                matches!(
+                    self.signal_cache
+                        .has_session(&address, self.persistence_manager.backend_ref())
+                        .await,
+                    Ok(true)
+                )
+            }
         }
     }
 
@@ -541,27 +571,51 @@ impl Client {
             .backend
             .clone();
         let mut classic = Vec::with_capacity(devices.len());
-        let mut fetch = Vec::new();
+        let mut candidates = Vec::new();
         for device in devices {
             let Some(pq_address) = pq_eligible_address(device) else {
                 classic.push(device.clone());
                 continue;
             };
-            let has_pq = self.signal_cache.has_session(&pq_address, &*backend).await;
-            let has_classic = self
-                .signal_cache
-                .has_session(&device.to_protocol_address(), &*backend)
-                .await;
-            match (has_pq, has_classic) {
-                (Ok(true), _) => {}
-                (Ok(false), Ok(false)) => fetch.push(device.clone()),
-                _ => classic.push(device.clone()),
+            if self.signal_cache.try_has_session(&pq_address) != Some(true) {
+                candidates.push(device.clone());
             }
         }
+        if candidates.is_empty() {
+            return classic;
+        }
 
+        let mut reservation = self.ensure_inflight.reserve(&candidates);
+        let mut fetch = Vec::new();
+        let mut satisfied = Vec::new();
+        for device in std::mem::take(&mut reservation.owned) {
+            let Some(pq_address) = pq_eligible_address(&device) else {
+                classic.push(device);
+                continue;
+            };
+            match self.signal_cache.has_session(&pq_address, &*backend).await {
+                Ok(true) => satisfied.push(device),
+                Ok(false)
+                    if matches!(
+                        self.signal_cache
+                            .has_session(&device.to_protocol_address(), &*backend)
+                            .await,
+                        Ok(false)
+                    ) =>
+                {
+                    fetch.push(device);
+                }
+                _ => classic.push(device),
+            }
+        }
+        reservation.complete(&satisfied);
+        if fetch.is_empty() {
+            classic.extend(reservation.wait().await);
+            return classic;
+        }
         let mut adapter = self.signal_adapter();
         let mut rng = rand::make_rng::<rand::rngs::StdRng>();
-        let mut installed_any = false;
+        let mut installed_devices = Vec::with_capacity(fetch.len());
         for batch in fetch.chunks(crate::session::SESSION_CHECK_BATCH_SIZE) {
             let outcome = match self
                 .fetch_pre_keys_scoped(
@@ -601,7 +655,7 @@ impl Client {
                         .map(drop),
                 };
                 match installed {
-                    Ok(()) => installed_any = true,
+                    Ok(()) => installed_devices.push(device.clone()),
                     Err(error) => {
                         log::warn!(
                             "Failed to build a session for {} from a PQ fetch: {error}",
@@ -614,10 +668,12 @@ impl Client {
         }
         // Durable before the send uses them, as the classic establish path
         // flushes. Batch-safe for the same reason: this can run mid-drain.
-        if installed_any {
+        if !installed_devices.is_empty() {
             self.flush_signal_cache_batch_safe_logged("PQ session ensure", None)
                 .await;
+            reservation.complete(&installed_devices);
         }
+        classic.extend(reservation.wait().await);
         classic
     }
 
@@ -848,12 +904,24 @@ mod tests {
             assert!(!row.uploaded);
         }
         assert!(!backend.load_pq_migrated().await.unwrap());
+        let mut gates = client.pq_gates().await;
+        gates.batch = 1;
+        assert!(client.pending_pq_set(gates).await.unwrap().is_none());
 
         let upload = spawn_upload(&client);
         let (id, set) = sent(&transport, 1).await;
         assert_eq!(set_keys(&set), first_attempt, "the same SET is sent again");
+        answer_iq(&client, &id, &error(&id, 429)).await;
+        assert!(upload.await.unwrap().is_err());
+        for key in std::iter::once(&first_attempt.0).chain(&first_attempt.1) {
+            assert!(backend.load_kyber_prekey(key.id).await.unwrap().is_some());
+        }
+
+        let upload = spawn_upload(&client);
+        let (id, set) = sent(&transport, 2).await;
+        assert_eq!(set_keys(&set), first_attempt);
         answer_iq(&client, &id, &result(&id)).await;
-        let (id, _) = sent(&transport, 2).await;
+        let (id, _) = sent(&transport, 3).await;
         // An ADD failure leaves the device migrated with fewer one-time keys.
         answer_iq(&client, &id, &error(&id, 500)).await;
         upload.await.unwrap().unwrap();

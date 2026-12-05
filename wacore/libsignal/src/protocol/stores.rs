@@ -76,6 +76,21 @@ pub trait SessionStore: ThreadSafe {
     ) -> SessionCheckoutStoreResult {
         self.try_store_session_from_checkout(address, record, checkout, had_session)
     }
+    /// Atomically publish a received PQ session and its deferred prekey
+    /// deletions. Return the record unhandled to use ordinary session storage
+    /// and the separate Kyber store callback.
+    fn try_store_received_pq_session_from_checkout(
+        &mut self,
+        _address: &ProtocolAddress,
+        record: SessionRecord,
+        _checkout: Option<SessionCheckoutKey>,
+        _had_session: bool,
+        _consumed_prekey: Option<PreKeyId>,
+        _consumed_kyber: KyberPreKeyId,
+    ) -> SessionCheckoutStoreResult {
+        SessionCheckoutStoreResult::Unhandled(record)
+    }
+
     fn cancel_session_checkout(
         &mut self,
         _address: &ProtocolAddress,
@@ -132,30 +147,26 @@ pub trait PreKeyStore: ThreadSafe {
     async fn get_pre_key(&self, id: PreKeyId) -> Result<PreKeyRecord>;
     async fn save_pre_key(&mut self, id: PreKeyId, record: &PreKeyRecord) -> Result<()>;
     async fn remove_pre_key(&mut self, id: PreKeyId) -> Result<()>;
-    /// This device's signed Kyber prekey, needed to receive a PQXDH session.
-    /// Return [`SignalProtocolError::InvalidKyberPreKeyId`] for an unknown ID.
-    /// The default holds no Kyber prekeys, so a PQXDH prekey message fails as
-    /// for any unknown prekey.
-    async fn get_kyber_pre_key(&self, _id: KyberPreKeyId) -> Result<KyberPreKeyRecord> {
-        Err(SignalProtocolError::InvalidKyberPreKeyId)
+    fn kyber_prekeys(&mut self) -> Option<&mut dyn KyberPreKeyStore> {
+        None
     }
-    /// Called after the session a PQXDH prekey message built, at `address`,
-    /// is committed. Delete one-time keys and keep last-resort keys, as
-    /// WhatsApp does (`shouldDeleteAfterUse`). A host that persists sessions
-    /// later should defer the deletion until that session is durable, as it
-    /// does for classic one-time prekeys. A failure is logged and the message
-    /// is still delivered: its session is already committed.
-    ///
-    /// A store that overrides [`Self::get_kyber_pre_key`] must override this
-    /// too; the default deletes nothing, which is only right for a store
-    /// that holds no Kyber prekeys.
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+pub trait KyberPreKeyStore: ThreadSafe {
+    /// Load this device's signed Kyber prekey. A missing or consumed ID
+    /// returns [`SignalProtocolError::InvalidKyberPreKeyId`].
+    async fn get_kyber_pre_key(&self, id: KyberPreKeyId) -> Result<KyberPreKeyRecord>;
+
+    /// Retire a one-time key after committing the session at `address`.
+    /// A deferred store must make the key unavailable immediately and keep its
+    /// deletion pending until that session is durable.
     async fn mark_kyber_pre_key_used(
         &mut self,
-        _id: KyberPreKeyId,
-        _address: &ProtocolAddress,
-    ) -> Result<()> {
-        Ok(())
-    }
+        id: KyberPreKeyId,
+        address: &ProtocolAddress,
+    ) -> Result<()>;
 }
 #[cfg_attr(target_arch="wasm32",async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -252,16 +263,45 @@ impl<'a, S: SessionStore + ?Sized> SessionCheckout<'a, S> {
         &mut self,
         consumed_prekey: Option<PreKeyId>,
     ) -> Result<()> {
+        self.commit_received_with_kyber(consumed_prekey, None)
+            .await
+            .map(drop)
+    }
+
+    pub(super) async fn commit_received_with_kyber(
+        &mut self,
+        consumed_prekey: Option<PreKeyId>,
+        consumed_kyber: Option<KyberPreKeyId>,
+    ) -> Result<bool> {
         let record = self.record.take().ok_or_else(|| {
             SignalProtocolError::InvalidState("checkout", "record already consumed".into())
         })?;
-        match self.store.try_store_received_session_from_checkout(
-            &self.address,
-            record,
-            self.checkout,
-            self.had_session,
-            consumed_prekey,
-        ) {
+        let result = if let Some(kyber) = consumed_kyber {
+            self.store.try_store_received_pq_session_from_checkout(
+                &self.address,
+                record,
+                self.checkout,
+                self.had_session,
+                consumed_prekey,
+                kyber,
+            )
+        } else {
+            SessionCheckoutStoreResult::Unhandled(record)
+        };
+        let (result, queued_kyber) = match result {
+            SessionCheckoutStoreResult::Unhandled(record) => (
+                self.store.try_store_received_session_from_checkout(
+                    &self.address,
+                    record,
+                    self.checkout,
+                    self.had_session,
+                    consumed_prekey,
+                ),
+                false,
+            ),
+            result => (result, true),
+        };
+        match result {
             SessionCheckoutStoreResult::Stored => {
                 self.checkout = None;
             }
@@ -296,7 +336,7 @@ impl<'a, S: SessionStore + ?Sized> SessionCheckout<'a, S> {
             }
         }
         self.checkout = None;
-        Ok(())
+        Ok(queued_kyber)
     }
 }
 impl<S: SessionStore + ?Sized> Drop for SessionCheckout<'_, S> {

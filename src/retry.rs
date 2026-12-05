@@ -1246,10 +1246,6 @@ impl Client {
                 .await;
         }
 
-        // Every remaining route is pairwise, including broadcast-list
-        // participants, and shares the normal session recovery path.
-        self.ensure_e2e_sessions_resolved(std::slice::from_ref(&encryption_jid))
-            .await?;
         let own = self.persistence_manager.get_device_snapshot();
         // WAWebUserUtils.isMeAccount checks both account and addressing mode.
         let requester_is_own_device = own
@@ -1277,6 +1273,10 @@ impl Client {
             None
         };
         let pq_session = pq_address.is_some();
+        if !pq_session {
+            self.ensure_e2e_sessions_resolved(std::slice::from_ref(&encryption_jid))
+                .await?;
+        }
         let signal_address = pq_address.unwrap_or_else(|| encryption_jid.to_protocol_address());
         let account_guard = self.lock_companion_account(&encryption_jid).await;
         let session_mutex = self.session_lock_for(signal_address.as_str()).await;
@@ -1602,6 +1602,12 @@ impl Client {
         // classic one, since a 1:1 resend may use either. Its lock comes
         // after the classic one, the order every path takes them in.
         let pq_address = wacore::types::jid::pq_send_address(resolved_jid);
+        let uses_pq = pq_address.is_some()
+            && node
+                .attrs()
+                .optional_jid("from")
+                .is_some_and(|from| self.is_pq_retry_peer(&from))
+            && self.pq_gates().await.one_to_one;
         let reason = {
             let lock = self.session_lock_for(signal_address.as_str()).await;
             let _guard = lock.lock().await;
@@ -1613,8 +1619,20 @@ impl Client {
                 Some(lock) => Some(lock.lock().await),
                 None => None,
             };
+            let backend = self.persistence_manager.backend_ref();
+            let selected_address = if uses_pq
+                && let Some(address) = &pq_address
+                && matches!(
+                    self.signal_cache.has_session(address, backend).await,
+                    Ok(true)
+                ) {
+                address
+            } else {
+                &signal_address
+            };
             self.reconcile_under_session_lock(
                 &signal_address,
+                selected_address,
                 pq_address.as_ref(),
                 message_id,
                 retry_count,
@@ -1636,6 +1654,7 @@ impl Client {
     async fn reconcile_under_session_lock(
         &self,
         signal_address: &wacore::libsignal::protocol::ProtocolAddress,
+        selected_address: &wacore::libsignal::protocol::ProtocolAddress,
         pq_address: Option<&wacore::libsignal::protocol::ProtocolAddress>,
         message_id: &str,
         retry_count: u8,
@@ -1653,7 +1672,7 @@ impl Client {
         {
             let session = self
                 .signal_cache
-                .peek_session(signal_address, &*device_snapshot.backend)
+                .peek_session(selected_address, &*device_snapshot.backend)
                 .await
                 .ok()
                 .flatten();
@@ -1681,7 +1700,7 @@ impl Client {
         //      types now — previously only ran in the DM branch.
         let session = self
             .signal_cache
-            .peek_session(signal_address, &*device_snapshot.backend)
+            .peek_session(selected_address, &*device_snapshot.backend)
             .await
             .ok()
             .flatten();
@@ -1691,7 +1710,7 @@ impl Client {
             return None;
         };
 
-        let addr_str = signal_address.as_str();
+        let addr_str = selected_address.as_str();
         if base_key_action(retry_count) == BaseKeyAction::Save {
             // retry == 2: save base key, do NOT delete (WA Web L66-67).
             match device_snapshot
@@ -1737,9 +1756,6 @@ impl Client {
                         .delete_base_key(addr_str, message_id)
                         .await;
                     self.signal_cache.delete_session(signal_address).await;
-                    if let Some(pq_address) = pq_address {
-                        self.signal_cache.delete_session(pq_address).await;
-                    }
                     if let Some(pq_address) = pq_address {
                         self.signal_cache.delete_session(pq_address).await;
                     }
@@ -1987,16 +2003,34 @@ impl Client {
         if let Some(previous) = primary_identity_snapshot {
             bundle.set_identity_snapshot(previous);
         }
-        self.install_prekey_bundle_cached(requester_jid, &bundle, &mut adapter, &mut rng)
-            .await?;
-
-        if node
+        let may_use_pq = node
             .attrs()
             .optional_jid("from")
-            .is_some_and(|from| self.is_pq_retry_peer(&from))
-        {
-            let kyber = wacore::iq::prekeys::KyberPreKeyNode::from_bundle_node(keys_node);
-            // Boxed so the PQ install state stays out of every retry future.
+            .is_some_and(|from| self.is_pq_retry_peer(&from));
+        let mut kyber = may_use_pq
+            .then(|| wacore::iq::prekeys::KyberPreKeyNode::from_bundle_node(keys_node))
+            .flatten();
+
+        // A receipt carries only one X25519 one-time key. If the PQ resend
+        // takes it, a later classic send must fetch its own bundle.
+        let pq_gets_one_time = kyber.is_some() && bundle.pre_key_id()?.is_some();
+        let pq_ready = if pq_gets_one_time {
+            Box::pin(self.refresh_pq_session_from_retry(
+                requester_jid,
+                kyber.take(),
+                &bundle,
+                &mut adapter,
+                &mut rng,
+            ))
+            .await
+        } else {
+            false
+        };
+        if !pq_ready {
+            self.install_prekey_bundle_cached(requester_jid, &bundle, &mut adapter, &mut rng)
+                .await?;
+        }
+        if may_use_pq && !pq_gets_one_time {
             Box::pin(self.refresh_pq_session_from_retry(
                 requester_jid,
                 kyber,
@@ -4333,6 +4367,75 @@ mod tests {
                 Vec::new(),
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn a_pq_retry_bundle_uses_the_one_time_prekey_in_only_one_session() {
+        use wacore::iq::{abprops::web, prekeys::KyberPreKeyNode};
+        use wacore::libsignal::protocol::{KyberPreKeyRecord, Timestamp};
+        let (client, _) = crate::test_utils::create_iq_test_client().await;
+        client.set_pq_signal_policy(crate::pq_signal::PqSignalPolicy::FollowServer);
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [
+                    (web::PQ_KEYS_UPLOAD.code, "1".into()),
+                    (web::PQ_1ON1_MESSAGE_ENABLED.code, "1".into()),
+                ]
+                .into_iter(),
+            )
+            .await;
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let identity = IdentityKeyPair::generate(&mut rng);
+        let prekey = KeyPair::generate(&mut rng);
+        let signed = KeyPair::generate(&mut rng);
+        let signature = identity
+            .private_key()
+            .calculate_signature(&signed.public_key.serialize(), &mut rng)
+            .unwrap();
+        let kyber = KyberPreKeyRecord::generate(
+            101.into(),
+            &identity,
+            Timestamp::from_epoch_millis(1),
+            true,
+            &mut rng,
+        )
+        .unwrap();
+        let keys = wacore::protocol::retry::build_retry_keys_node_with_kyber(
+            identity.identity_key().public_key(),
+            7,
+            &prekey.public_key,
+            100,
+            &signed.public_key,
+            signature.to_vec(),
+            Some(&KyberPreKeyNode::from_record(&kyber)),
+            None,
+        );
+        let peer = Jid::lid("100000000000089");
+        let receipt = NodeBuilder::new("receipt")
+            .attr("from", peer.clone())
+            .children([
+                NodeBuilder::new("registration")
+                    .bytes(4242u32.to_be_bytes().to_vec())
+                    .build(),
+                keys,
+            ])
+            .build();
+        client
+            .process_retry_key_bundle(&receipt.as_node_ref(), &peer, false, false)
+            .await
+            .unwrap();
+
+        assert!(client.pq_resend_address(&peer).await.is_some());
+        let backend = client.persistence_manager.backend();
+        assert!(
+            !client
+                .signal_cache
+                .has_session(&peer.to_protocol_address(), backend.as_ref())
+                .await
+                .unwrap()
+        );
     }
 
     /// A retry already parked on its initial storage read must not treat an

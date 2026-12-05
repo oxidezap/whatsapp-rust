@@ -27,7 +27,7 @@ pub type MessageSecretBytes = [u8; crate::reporting_token::MESSAGE_SECRET_SIZE];
 /// seed, the identity key's signature over the public key, its timestamp and
 /// whether it is the last-resort key. The other fields duplicate what a
 /// backend needs to query without parsing the record.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KyberPreKeyRow {
     /// Below 2^24 - 1, the 3-byte wire limit.
     pub id: u32,
@@ -37,6 +37,17 @@ pub struct KyberPreKeyRow {
     pub uploaded: bool,
     /// Creation time in milliseconds. IDs wrap, so recency is ordered by this.
     pub created_at_ms: i64,
+}
+
+impl std::fmt::Debug for KyberPreKeyRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KyberPreKeyRow")
+            .field("id", &self.id)
+            .field("last_resort", &self.last_resort)
+            .field("uploaded", &self.uploaded)
+            .field("created_at_ms", &self.created_at_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 fn kyber_unsupported() -> crate::store::error::StoreError {

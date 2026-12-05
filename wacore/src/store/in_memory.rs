@@ -1089,6 +1089,9 @@ impl SignalStore for InMemoryBackend {
     }
 
     async fn store_kyber_prekeys(&self, keys: &[KyberPreKeyRow]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
         let conflict = |id: u32| {
             crate::store::error::StoreError::Io(std::io::Error::other(format!(
                 "kyber prekey id {id} is still in use"
@@ -4782,6 +4785,13 @@ mod tests {
             uploaded: true,
             created_at_ms,
         }
+    }
+
+    #[tokio::test]
+    async fn empty_kyber_batch_keeps_the_namespace_empty() {
+        let backend = InMemoryBackend::new();
+        backend.store_kyber_prekeys(&[]).await.unwrap();
+        assert!(backend.state.lock().await.kyber.is_none());
     }
 
     #[tokio::test]

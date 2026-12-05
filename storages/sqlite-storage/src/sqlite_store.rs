@@ -4231,7 +4231,7 @@ impl SignalStore for SqliteStore {
                     kyber_prekeys::created_at,
                 ))
                 .filter(kyber_prekeys::device_id.eq(device_id))
-                .filter(kyber_prekeys::last_resort.eq(true))
+                .filter(kyber_prekeys::last_resort)
                 .filter(kyber_prekeys::uploaded.eq(uploaded))
                 .order((kyber_prekeys::created_at.desc(), kyber_prekeys::id.desc()))
                 .first::<(i32, Vec<u8>, bool, bool, i64)>(conn)
