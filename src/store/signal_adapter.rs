@@ -448,13 +448,12 @@ impl IdentityKeyStore for IdentityAdapter {
         let anchor = ProtocolAddress::from_writer(address.device_id(), |name| {
             name.push_str(ordinary);
         });
-        let change = self
-            .0
+        // A failed scoped lookup must leave the old anchor for the retry to replace.
+        self.save_identity(address, identity).await?;
+        self.0
             .cache
             .save_identity_durable(&anchor, identity, self.0.device().backend.as_ref())
-            .await?;
-        self.save_identity(address, identity).await?;
-        Ok(change)
+            .await
     }
 
     // Boxing a future whose whole body is `Ok(true)` costs an allocation per
@@ -1043,6 +1042,58 @@ mod tests {
         let backend: Arc<dyn crate::store::Backend> = Arc::new(InMemoryBackend::new());
         let device = test_persistence_manager(backend).await;
         SignalProtocolStoreAdapter::new(device.clone(), Arc::new(SignalStoreCache::new()))
+    }
+
+    #[tokio::test]
+    async fn pq_anchor_change_survives_scoped_identity_load_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let backend = probe.backend.clone();
+        let fail = Arc::new(AtomicBool::new(false));
+        probe.fail_before_method = Some(("load_identity", fail.clone()));
+        let ordinary = ProtocolAddress::new("123456789@lid", 0.into());
+        let scoped = ProtocolAddress::new("123456789@lid_pq", 0.into());
+        let previous = [11; 32];
+        let current = IdentityKey::new(
+            wacore::libsignal::protocol::PublicKey::from_djb_public_key_bytes(&[22; 32]).unwrap(),
+        );
+        backend
+            .put_identity(ordinary.as_str(), previous)
+            .await
+            .unwrap();
+        let pm = test_persistence_manager(Arc::new(probe)).await;
+        let cache = Arc::new(SignalStoreCache::new());
+        let mut identities = SignalProtocolStoreAdapter::new(pm, cache.clone()).identity_store;
+        cache
+            .get_identity(&ordinary, backend.as_ref())
+            .await
+            .unwrap();
+
+        fail.store(true, Ordering::Relaxed);
+        assert!(
+            identities
+                .save_identity_for_new_pq_session(&scoped, &current)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            backend.load_identity(ordinary.as_str()).await.unwrap(),
+            Some(previous)
+        );
+
+        fail.store(false, Ordering::Relaxed);
+        let change = identities
+            .save_identity_for_new_pq_session(&scoped, &current)
+            .await
+            .unwrap();
+        let (old, new) = change.keys().expect("retry must report the replacement");
+        assert_eq!(old.public_key().public_key_bytes(), &previous);
+        assert_eq!(new, current);
+        assert_eq!(
+            backend.load_identity(ordinary.as_str()).await.unwrap(),
+            Some(*current.public_key().public_key_bytes())
+        );
     }
 
     async fn assert_serialized_identity_writes(
