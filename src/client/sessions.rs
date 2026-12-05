@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use wacore::libsignal::protocol::{
-    IdentityChange, PreKeyBundle, SignalProtocolError, UsePQRatchet, process_prekey_bundle,
+    IdentityChange, PreKeyBundle, ProtocolAddress, SignalProtocolError, UsePQRatchet,
+    process_prekey_bundle,
 };
 use wacore::libsignal::store::SessionStore;
 use wacore::stats::UnkeyableDevice;
@@ -84,10 +85,19 @@ enum EnsureScope {
     Pq,
 }
 
+impl EnsureScope {
+    fn address(self, jid: &Jid) -> Option<ProtocolAddress> {
+        let ordinary = jid.to_protocol_address();
+        match self {
+            Self::Classic => Some(ordinary),
+            Self::Pq => wacore::types::jid::pq_session_address(&ordinary),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct EnsureRegistry {
-    classic: std::sync::Mutex<EnsureSlots>,
-    pq: std::sync::Mutex<EnsureSlots>,
+    inflight: std::sync::Mutex<EnsureSlots>,
 }
 
 /// How one `ensure` pass split its input against what was already in flight.
@@ -143,11 +153,11 @@ impl EnsureLease {
     fn mark_completed(&mut self, jids: &[Jid]) {
         let mut finished = Vec::with_capacity(jids.len());
         for jid in jids {
-            let address = jid.to_protocol_address_string();
-            if let Some(claim) = self
-                .claims
-                .iter()
-                .find(|claim| claim.address.as_ref() == address)
+            if let Some(address) = self.scope.address(jid)
+                && let Some(claim) = self
+                    .claims
+                    .iter()
+                    .find(|claim| claim.address.as_ref() == address.as_str())
             {
                 finished.push(claim.address.clone());
             }
@@ -160,8 +170,7 @@ impl EnsureLease {
         //
         // Retired here rather than at the lease's drop for the same reason: a
         // claim that outlives its work is a claim a later caller joins.
-        self.registry
-            .retire(self.scope, &finished, &self.claims, true);
+        self.registry.retire(&finished, &self.claims, true);
 
         for address in &finished {
             if let Some(claim) = self
@@ -183,8 +192,7 @@ impl Drop for EnsureLease {
             .filter(|claim| claim.release.is_some())
             .map(|claim| claim.address.clone())
             .collect();
-        self.registry
-            .retire(self.scope, &outstanding, &self.claims, false);
+        self.registry.retire(&outstanding, &self.claims, false);
     }
 }
 
@@ -203,17 +211,18 @@ impl EnsureRegistry {
     }
 
     fn reserve_in(self: &Arc<Self>, scope: EnsureScope, jids: &[Jid]) -> EnsureReservation {
-        use wacore::types::jid::JidExt;
-
         let mut owned = Vec::with_capacity(jids.len());
         let mut claims = Vec::with_capacity(jids.len());
         let mut deferred = Vec::new();
 
         {
-            let mut inflight = self.map(scope);
+            let mut inflight = self.map();
             for jid in jids {
-                let address = jid.to_protocol_address_string().into_boxed_str();
-                match inflight.entry(address) {
+                let Some(address) = scope.address(jid) else {
+                    owned.push(jid.clone());
+                    continue;
+                };
+                match inflight.entry(address.as_str().into()) {
                     std::collections::hash_map::Entry::Occupied(entry) => {
                         deferred.push((jid.clone(), entry.get().clone()));
                     }
@@ -253,12 +262,10 @@ impl EnsureRegistry {
     /// lookups and removals on already-owned values — so a poisoned lock would
     /// mean a panic from elsewhere, and honouring it would strand every address
     /// registered at that moment with no way to ever re-claim them.
-    fn map(&self, scope: EnsureScope) -> std::sync::MutexGuard<'_, EnsureSlots> {
-        let slots = match scope {
-            EnsureScope::Classic => &self.classic,
-            EnsureScope::Pq => &self.pq,
-        };
-        slots.lock().unwrap_or_else(|poison| poison.into_inner())
+    fn map(&self) -> std::sync::MutexGuard<'_, EnsureSlots> {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// Remove these addresses, but only where the registered slot is still the
@@ -268,26 +275,20 @@ impl EnsureRegistry {
     /// which leaves the lease's later drop running against a map another caller
     /// may have re-entered. Removing by address alone would evict that
     /// caller's live claim and let a third one fetch alongside it.
-    fn retire(
-        &self,
-        scope: EnsureScope,
-        addresses: &[Box<str>],
-        claims: &[EnsureClaim],
-        complete: bool,
-    ) {
+    fn retire(&self, addresses: &[Box<str>], claims: &[EnsureClaim], complete: bool) {
         if addresses.is_empty() {
             return;
         }
-        let mut inflight = self.map(scope);
+        let mut inflight = self.map();
         for address in addresses {
             let Some(claim) = claims.iter().find(|claim| &claim.address == address) else {
                 continue;
             };
-            if let std::collections::hash_map::Entry::Occupied(entry) =
-                inflight.entry(address.clone())
-                && Arc::ptr_eq(&entry.get().completed, &claim.completed)
+            if inflight
+                .get(address.as_ref())
+                .is_some_and(|slot| Arc::ptr_eq(&slot.completed, &claim.completed))
             {
-                entry.remove();
+                inflight.remove(address.as_ref());
             }
             if complete {
                 claim.completed.store(true, Ordering::Release);
@@ -302,22 +303,15 @@ impl EnsureRegistry {
     /// since nothing else can see inside the registry.
     #[cfg(test)]
     pub(crate) fn any_completed_still_registered(&self) -> bool {
-        [EnsureScope::Classic, EnsureScope::Pq]
-            .into_iter()
-            .any(|scope| {
-                self.map(scope)
-                    .values()
-                    .any(|slot| slot.completed.load(Ordering::Acquire))
-            })
+        self.map()
+            .values()
+            .any(|slot| slot.completed.load(Ordering::Acquire))
     }
 
     /// Number of addresses currently being established. Reported by
     /// `memory_report()`; normally zero.
     pub(crate) fn len(&self) -> usize {
-        [EnsureScope::Classic, EnsureScope::Pq]
-            .into_iter()
-            .map(|scope| self.map(scope).len())
-            .sum()
+        self.map().len()
     }
 }
 
@@ -436,7 +430,7 @@ impl Client {
     pub(crate) async fn install_prekey_bundle_at(
         &self,
         jid: &Jid,
-        signal_address: &wacore::libsignal::protocol::ProtocolAddress,
+        signal_address: &ProtocolAddress,
         bundle: &PreKeyBundle,
         adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
         rng: &mut StdRng,

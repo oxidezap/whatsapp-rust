@@ -580,6 +580,10 @@ fn high_watermark(max_entries: usize) -> usize {
     max_entries.saturating_add((max_entries / EVICTION_SLACK_DIVISOR).max(EVICTION_SLACK_FLOOR))
 }
 
+const SESSION_WIRE_GATE: usize = 0;
+const SENDER_KEY_WIRE_GATE: usize = 1;
+type WireGateFlags = [AtomicBool; 2];
+
 /// The set of addresses whose durability lease has not reached the backend,
 /// paired with a lock-free view of "is it non-empty?" so the pre-wire query can
 /// answer without taking the mutex that owns the set.
@@ -591,22 +595,17 @@ fn high_watermark(max_entries: usize) -> usize {
 /// every mutator recomputes the flag from the set it just changed, under the
 /// lock that owns it: lowering the flag is only reachable from an observed
 /// empty set.
-struct PendingWireGate {
+struct PendingWireGate<const FLAG: usize> {
     addresses: HashSet<Arc<str>>,
-    non_empty: Arc<AtomicBool>,
+    flags: Arc<WireGateFlags>,
 }
 
-impl PendingWireGate {
-    fn new() -> Self {
+impl<const FLAG: usize> PendingWireGate<FLAG> {
+    fn new(flags: Arc<WireGateFlags>) -> Self {
         Self {
             addresses: HashSet::new(),
-            non_empty: Arc::new(AtomicBool::new(false)),
+            flags,
         }
-    }
-
-    /// Handle for reading the gate without the owning lock.
-    fn flag(&self) -> Arc<AtomicBool> {
-        self.non_empty.clone()
     }
 
     fn insert(&mut self, address: Arc<str>) {
@@ -648,8 +647,7 @@ impl PendingWireGate {
     /// `Release` so a reader whose `Acquire` load sees the lowered flag also
     /// sees the removals that emptied the set.
     fn publish(&self) {
-        self.non_empty
-            .store(!self.addresses.is_empty(), Ordering::Release);
+        self.flags[FLAG].store(!self.addresses.is_empty(), Ordering::Release);
     }
 }
 
@@ -906,7 +904,7 @@ pub struct SignalStoreCache {
     /// The gates' own flags (see `PendingWireGate`), so a send answers
     /// `needs_pre_wire_flush` without queueing behind cache mutations or snapshot
     /// capture.
-    session_wire_gate: Arc<AtomicBool>,
+    wire_gates: Arc<WireGateFlags>,
     session_recovery_generation: AtomicU64,
     has_pending_session_restores: AtomicBool,
     pending_session_restores: SyncMutex<Vec<PendingSessionRestore>>,
@@ -914,7 +912,6 @@ pub struct SignalStoreCache {
     pub identity_continuity: IdentityContinuity,
     pq_identity_changes: OnceLock<Arc<PqIdentityChanges>>,
     sender_keys: Mutex<SenderKeyStoreState>,
-    sender_key_wire_gate: Arc<AtomicBool>,
     /// Fast-path guard for the normally-empty pending distribution map. Warm
     /// group encrypts avoid a second sender-key mutex acquisition.
     has_pending_sender_key_distributions: AtomicBool,
@@ -997,7 +994,7 @@ struct SessionStoreState {
     /// before the wire. Entries leave only when a flush actually persists
     /// them or their tombstone. Always a subset of `dirty` + `deleted`, so
     /// eviction can never drop a pending entry.
-    reservation_pending: PendingWireGate,
+    reservation_pending: PendingWireGate<SESSION_WIRE_GATE>,
 }
 
 impl SessionStoreState {
@@ -1035,7 +1032,7 @@ impl SessionStoreState {
         }
     }
 
-    fn new(incarnation: StoreIncarnation) -> Self {
+    fn new(incarnation: StoreIncarnation, flags: Arc<WireGateFlags>) -> Self {
         Self {
             incarnation,
             checkout_generation: 0,
@@ -1044,7 +1041,7 @@ impl SessionStoreState {
             dirty: HashSet::new(),
             deleted: HashSet::new(),
             removed_prekeys: HashMap::new(),
-            reservation_pending: PendingWireGate::new(),
+            reservation_pending: PendingWireGate::new(flags),
         }
     }
 
@@ -1226,7 +1223,7 @@ struct SenderKeyStoreState {
     /// Decrypt-side dirtiness deliberately does NOT enter this set (it
     /// re-derives forward),
     /// so unrelated group receives never force a sync flush onto a DM send.
-    wire_gate_pending: PendingWireGate,
+    wire_gate_pending: PendingWireGate<SENDER_KEY_WIRE_GATE>,
     /// Distributions created for a new outbound chain but not yet returned by
     /// a successful encryption call. A failed durability gate leaves the
     /// distribution here so a retry cannot emit ciphertext for an
@@ -1264,12 +1261,12 @@ impl SenderKeyStoreState {
         })
     }
 
-    fn new(incarnation: StoreIncarnation) -> Self {
+    fn new(incarnation: StoreIncarnation, flags: Arc<WireGateFlags>) -> Self {
         Self {
             incarnation,
             cache: UserIndexedCache::new(),
             dirty: HashSet::new(),
-            wire_gate_pending: PendingWireGate::new(),
+            wire_gate_pending: PendingWireGate::new(flags),
             pending_distributions: HashMap::new(),
         }
     }
@@ -1432,13 +1429,13 @@ impl SignalStoreCache {
     }
 
     fn with_max_entries_and_incarnation(max_entries: usize, incarnation: StoreIncarnation) -> Self {
-        let sessions = SessionStoreState::new(incarnation);
-        let sender_keys = SenderKeyStoreState::new(incarnation);
+        let wire_gates = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
+        let sessions = SessionStoreState::new(incarnation, wire_gates.clone());
+        let sender_keys = SenderKeyStoreState::new(incarnation, wire_gates.clone());
         Self {
             flush_lock: Mutex::new(()),
             kyber_receive_lock: OnceLock::new(),
-            session_wire_gate: sessions.reservation_pending.flag(),
-            sender_key_wire_gate: sender_keys.wire_gate_pending.flag(),
+            wire_gates,
             sessions: Mutex::new(sessions),
             session_recovery_generation: AtomicU64::new(0),
             has_pending_session_restores: AtomicBool::new(false),
@@ -3408,8 +3405,9 @@ impl SignalStoreCache {
     /// would let a send read "no lease pending" against a set another task has
     /// not finished emptying, which is the unsafe direction.
     fn wire_gates_raised(&self) -> bool {
-        self.session_wire_gate.load(Ordering::Acquire)
-            || self.sender_key_wire_gate.load(Ordering::Acquire)
+        self.wire_gates
+            .iter()
+            .any(|flag| flag.load(Ordering::Acquire))
     }
 
     /// Entry counts and estimated retained bytes for each store
@@ -6849,12 +6847,12 @@ mod pre_wire_gate_tests {
         let session_set = !cache.lock_sessions().await.reservation_pending.is_empty();
         let sender_set = !cache.sender_keys.lock().await.wire_gate_pending.is_empty();
         assert_eq!(
-            cache.session_wire_gate.load(Ordering::Acquire),
+            cache.wire_gates[SESSION_WIRE_GATE].load(Ordering::Acquire),
             session_set,
             "session flag disagrees with its set after {after}"
         );
         assert_eq!(
-            cache.sender_key_wire_gate.load(Ordering::Acquire),
+            cache.wire_gates[SENDER_KEY_WIRE_GATE].load(Ordering::Acquire),
             sender_set,
             "sender-key flag disagrees with its set after {after}"
         );
@@ -7546,13 +7544,13 @@ mod pre_wire_gate_tests {
 
         backend.set_fail_session_writes(true);
         assert!(cache.flush(&backend).await.is_err());
-        assert!(cache.session_wire_gate.load(Ordering::Acquire));
+        assert!(cache.wire_gates[SESSION_WIRE_GATE].load(Ordering::Acquire));
         assert_gate_agrees(&cache, "a failed session flush").await;
 
         backend.set_fail_session_writes(false);
         backend.set_fail_sender_key_writes(true);
         assert!(cache.flush(&backend).await.is_err());
-        assert!(cache.sender_key_wire_gate.load(Ordering::Acquire));
+        assert!(cache.wire_gates[SENDER_KEY_WIRE_GATE].load(Ordering::Acquire));
         assert_gate_agrees(&cache, "a failed sender-key flush").await;
 
         backend.set_fail_sender_key_writes(false);
@@ -7582,7 +7580,7 @@ mod pre_wire_gate_tests {
         drop(guard);
 
         assert!(
-            !cache.session_wire_gate.load(Ordering::Acquire),
+            !cache.wire_gates[SESSION_WIRE_GATE].load(Ordering::Acquire),
             "the queued lease has not reached the set yet"
         );
         assert!(
