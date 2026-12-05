@@ -229,8 +229,8 @@ default = [
 # Rustls crypto provider forwarded to the Tokio transport and ureq HTTP client.
 # `ring` stays in `default` for existing builds; disable default features and
 # enable `aws-lc-rs` (or neither, when installing a process-wide
-# `rustls::crypto::CryptoProvider`) to build without `ring`. When both `ring`
-# and `aws-lc-rs` are enabled, `aws-lc-rs` takes precedence.
+# `rustls::crypto::CryptoProvider`) to build the HTTP and WebSocket adapters
+# without `ring`. The DTLS stack still uses `ring` with `voip`.
 ring = [
     "whatsapp-rust-tokio-transport?/ring",
     "whatsapp-rust-ureq-http-client?/ring",

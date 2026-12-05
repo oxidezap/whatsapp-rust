@@ -1911,6 +1911,7 @@ name = "whatsapp-rust-ureq-http-client"
 version = "0.8.0"
 dependencies = [
  "async-trait",
+ "rustls",
  "thiserror",
  "tokio",
  "ureq",
