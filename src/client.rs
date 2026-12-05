@@ -2335,7 +2335,8 @@ pub struct Client {
     /// base-key collision — sessions that diverged without either trigger
     /// stay stuck. This map throttles the fallback so a noisy peer can't
     /// loop us through prekey fetches.
-    pub(crate) session_recreate_history: Cache<Jid, wacore::time::Instant>,
+    pub(crate) session_recreate_history:
+        Cache<wacore::libsignal::protocol::ProtocolAddress, wacore::time::Instant>,
 
     /// Per-chat outbound resend rate limiter: bounds the aggregate resend rate
     /// to a chat (the anti-abuse signal) so a PN to LID fan-out cannot storm into

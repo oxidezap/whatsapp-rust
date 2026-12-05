@@ -2718,6 +2718,7 @@ impl Client {
             // group-metadata query would answer a question this cannot ask.
             let outcome = self
                 .retransmit_message_prepared(crate::retry::PreparedRetransmission {
+                    session_policy: crate::retry::RetrySessionPolicy::AllowPq,
                     scheduled: None,
                     route: crate::retry::RetransmissionRoute::Direct,
                     chat: chat.clone(),

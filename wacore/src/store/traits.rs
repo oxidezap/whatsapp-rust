@@ -50,6 +50,14 @@ impl std::fmt::Debug for KyberPreKeyRow {
     }
 }
 
+/// The reserved range and batch size of one persisted Kyber SET.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KyberSetPlan {
+    pub start: u32,
+    pub max_keys: u32,
+    pub batch: u32,
+}
+
 fn kyber_unsupported() -> crate::store::error::StoreError {
     crate::store::error::StoreError::Io(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -815,6 +823,19 @@ pub trait SignalStore: Send + Sync {
         Ok(())
     }
 
+    /// Publish sessions and retire their consumed one-time Kyber keys in
+    /// one durable operation. A backend that enables Kyber must implement it.
+    async fn put_sessions_and_retire_kyber_prekeys(
+        &self,
+        sessions: &[(Arc<str>, Bytes)],
+        consumed: &[u32],
+    ) -> Result<()> {
+        if !consumed.is_empty() {
+            return Err(kyber_unsupported());
+        }
+        self.put_sessions_batch(sessions).await
+    }
+
     /// Load multiple encrypted sessions in a single backend operation.
     /// Returns only the addresses that exist, like [`Self::load_prekeys_batch`].
     /// Default implementation falls back to individual `get_session` calls.
@@ -1029,6 +1050,19 @@ pub trait SignalStore: Send + Sync {
     async fn reserve_kyber_prekey_ids(&self, count: u32) -> Result<u32> {
         let _ = count;
         Err(kyber_unsupported())
+    }
+
+    async fn load_kyber_set_plan(&self) -> Result<Option<KyberSetPlan>> {
+        Ok(None)
+    }
+
+    /// Persist the exact reserved IDs before sending the SET.
+    async fn set_kyber_set_plan(&self, plan: Option<KyberSetPlan>) -> Result<()> {
+        if plan.is_some() {
+            Err(kyber_unsupported())
+        } else {
+            Ok(())
+        }
     }
 
     /// Whether the Kyber upload completed after the last classic prekey SET.

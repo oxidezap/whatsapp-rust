@@ -3078,15 +3078,6 @@ impl SignalStoreCache {
             .contains_key(&ConsumedPrekey::Kyber(id))
     }
 
-    /// Buffer a consumed one-time Kyber prekey like [`Self::remove_prekey`]:
-    /// flush deletes it only once the PQ session that consumed it is durable.
-    pub async fn remove_kyber_prekey(&self, prekey_id: u32, session_address: &str) {
-        self.lock_sessions()
-            .await
-            .removed_prekeys
-            .insert(ConsumedPrekey::Kyber(prekey_id), Arc::from(session_address));
-    }
-
     // === Flush ===
 
     /// Flush the current dirty snapshots, in backend order. The cache mutexes
@@ -3101,6 +3092,41 @@ impl SignalStoreCache {
     }
 
     async fn flush_sessions(&self, backend: &dyn SignalStore) -> crate::store::error::Result<()> {
+        let (snapshot, sessions_committed) = {
+            let mut state = self.lock_sessions().await;
+            let snapshot = state.collect_flush_records();
+            let consumed: Vec<_> = snapshot
+                .prekeys
+                .iter()
+                .filter_map(|(id, address, _)| {
+                    let ConsumedPrekey::Kyber(id) = *id else {
+                        return None;
+                    };
+                    let address = address.as_ref();
+                    (state.dirty.contains(address)
+                        && state
+                            .cache
+                            .get(address)
+                            .and_then(SessionEntry::flushable_record)
+                            .is_some())
+                    .then_some(id)
+                })
+                .collect();
+
+            // Match the published session snapshot while holding its cache
+            // lock. A restart cannot split this write from key retirement.
+            if consumed.is_empty() {
+                (snapshot, false)
+            } else {
+                backend
+                    .put_sessions_and_retire_kyber_prekeys(&snapshot.records.batch, &consumed)
+                    .await?;
+                for id in consumed {
+                    state.removed_prekeys.remove(&ConsumedPrekey::Kyber(id));
+                }
+                (snapshot, true)
+            }
+        };
         let SessionFlush {
             records:
                 FlushRecords {
@@ -3109,13 +3135,12 @@ impl SignalStoreCache {
                     deleted,
                 },
             mut prekeys,
-        } = {
-            let state = self.lock_sessions().await;
-            state.collect_flush_records()
-        };
+        } = snapshot;
 
         if !batch.is_empty() {
-            backend.put_sessions_batch(&batch).await?;
+            if !sessions_committed {
+                backend.put_sessions_batch(&batch).await?;
+            }
             let mut state = self.lock_sessions().await;
             for (address, version) in &versions {
                 if state

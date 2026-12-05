@@ -514,14 +514,19 @@ impl Client {
         // there too, as a classic install of the same bundle would. The
         // ordinary primary lock is held, like for that install.
         if jid.device == 0 && scoped {
-            let anchor = wacore::libsignal::protocol::IdentityKeyStore::save_identity(
+            match wacore::libsignal::protocol::IdentityKeyStore::save_identity(
                 &mut adapter.identity_store,
                 &ordinary,
                 bundle.identity_key()?,
             )
-            .await?;
-            if anchor.is_changed() {
-                identity_change = anchor;
+            .await
+            {
+                Ok(anchor) if anchor.is_changed() => identity_change = anchor,
+                Ok(_) => {}
+                Err(error) => log::warn!(
+                    "PQ session installed for {}, but publishing its account anchor failed: {error}",
+                    jid.observe()
+                ),
             }
         }
 

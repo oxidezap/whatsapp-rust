@@ -273,6 +273,14 @@ impl<'a> Signal<'a> {
         let _account_guard = self.client.lock_companion_account(jid).await;
         let lock = self.client.session_lock_for(address.as_str()).await;
         let _guard = lock.lock().await;
+        let _kyber_guard = if matches!(
+            parsed,
+            CiphertextMessage::PreKeySignalMessage(message) if message.kyber_pre_key_id().is_some()
+        ) {
+            Some(self.client.signal_cache.lock_kyber_receive().await)
+        } else {
+            None
+        };
         let mut adapter = self.client.signal_adapter();
         let mut rng = rand::make_rng::<rand::rngs::StdRng>();
         let decrypted = if let Some(provider) = self.client.runtime.crypto_provider() {

@@ -13,7 +13,7 @@ use wacore::libsignal::protocol::{
     SignalProtocolError, Timestamp,
 };
 use wacore::store::error::StoreError;
-use wacore::store::traits::KyberPreKeyRow;
+use wacore::store::traits::{KyberPreKeyRow, KyberSetPlan};
 use wacore::types::jid::JidExt as _;
 use wacore_binary::JidExt as _;
 
@@ -52,30 +52,34 @@ pub(crate) struct PqGates {
 const DEFAULT_PQ_BATCH_UPLOAD_SIZE: u32 = 10;
 const DEFAULT_PQ_MAX_KEYS_ON_SERVER: u32 = 200;
 
+// Keep a single batch below about 400 KiB of public-key material and limit
+// the total work a server-supplied pool size can demand in one upload.
+const MAX_PQ_BATCH_UPLOAD_SIZE: u32 = 256;
+const MAX_PQ_MAX_KEYS_ON_SERVER: u32 = 4096;
+
 impl PqGates {
     fn from_props(keys_upload: bool, one_to_one: bool, batch: i64, max_keys: i64) -> Self {
-        // A non-positive prop falls back to the default; an oversized one is
-        // capped by the ID space. A SET reserves max+1 IDs, so max leaves
-        // room for the last-resort key.
         fn clamp(value: i64, default: u32, limit: u32) -> u32 {
             if value <= 0 {
                 return default;
             }
             u32::try_from(value).map_or(limit, |value| value.min(limit))
         }
+        let max_keys = clamp(
+            max_keys,
+            DEFAULT_PQ_MAX_KEYS_ON_SERVER,
+            MAX_PQ_MAX_KEYS_ON_SERVER,
+        );
         Self {
             keys_upload,
             one_to_one: keys_upload && one_to_one,
             batch: clamp(
                 batch,
                 DEFAULT_PQ_BATCH_UPLOAD_SIZE,
-                KYBER_PRE_KEY_ID_LIMIT - 1,
-            ),
-            max_keys: clamp(
-                max_keys,
-                DEFAULT_PQ_MAX_KEYS_ON_SERVER,
-                KYBER_PRE_KEY_ID_LIMIT - 2,
-            ),
+                MAX_PQ_BATCH_UPLOAD_SIZE,
+            )
+            .min(max_keys),
+            max_keys,
         }
     }
 }
@@ -235,11 +239,13 @@ impl Client {
         if let Err(error) = self.execute(spec).await {
             // A rejection of a resend says nothing about the previous SET.
             // Peers may already have its keys, so only discard a fresh SET.
-            if !resumed
-                && upload_rejected(&error)
-                && let Err(error) = backend.remove_kyber_prekeys(&sent).await
-            {
-                log::warn!("Failed to remove rejected Kyber prekeys: {error}");
+            if !resumed && upload_rejected(&error) {
+                if let Err(error) = backend.remove_kyber_prekeys(&sent).await {
+                    log::warn!("Failed to remove rejected Kyber prekeys: {error}");
+                }
+                if let Err(error) = backend.set_kyber_set_plan(None).await {
+                    log::warn!("Failed to clear rejected Kyber SET: {error}");
+                }
             }
             return Err(error.into());
         }
@@ -322,50 +328,37 @@ impl Client {
         }
     }
 
-    /// The SET whose outcome was unknown, rebuilt from the store: the newest
-    /// not-uploaded last-resort key and the one-time keys generated with it.
-    /// A SET reserves `max+1` IDs and puts its last-resort key on the last,
-    /// so the first batch sits `max` IDs before it. Every key of one SET
-    /// carries the same timestamp, which ties the batch to its last-resort
-    /// key. If the gates changed, or any key is missing, already uploaded or
-    /// unreadable, a fresh SET is generated instead; the old keys stay
-    /// stored because the server may hold them.
+    /// Recover only the SET whose exact range was persisted before transmission.
     async fn pending_pq_set(&self, gates: PqGates) -> Result<Option<PqSet>, StoreError> {
         let backend = self.persistence_manager.backend_ref();
-        let Some(row) = backend.load_latest_kyber_last_resort(false).await? else {
+        let Some(plan) = backend.load_kyber_set_plan().await? else {
             return Ok(None);
         };
+        if plan.start >= KYBER_PRE_KEY_ID_LIMIT
+            || plan.max_keys != gates.max_keys
+            || plan.batch != gates.batch
+        {
+            return Ok(None);
+        }
+        let last_id = kyber_id_at(plan.start, plan.max_keys);
+        let Some(row) = backend.load_kyber_prekey(last_id).await? else {
+            return Ok(None);
+        };
+        if row.uploaded || !row.last_resort {
+            return Ok(None);
+        }
         let Ok(last_resort) = KyberPreKeyRecord::deserialize(&row.record) else {
             return Ok(None);
         };
-        let start = (row.id + KYBER_PRE_KEY_ID_LIMIT - gates.max_keys) % KYBER_PRE_KEY_ID_LIMIT;
-        let count = gates.batch.min(gates.max_keys);
-        let belongs_to_batch = |key: &KyberPreKeyRow| {
-            !key.uploaded && !key.last_resort && key.created_at_ms == row.created_at_ms
-        };
-        let before = kyber_id_at(start, KYBER_PRE_KEY_ID_LIMIT - 1);
-        let after = kyber_id_at(start, count);
-        // A gate change can place either edge inside the previous batch.
-        // Preserve the old records and make a fresh SET in that case.
-        for boundary in [before, after] {
-            if backend
-                .load_kyber_prekey(boundary)
-                .await?
-                .as_ref()
-                .is_some_and(belongs_to_batch)
-            {
-                return Ok(None);
-            }
-        }
-        let mut first = Vec::with_capacity(count as usize);
-        for offset in 0..count {
+        let mut first = Vec::with_capacity(plan.batch as usize);
+        for offset in 0..plan.batch {
             let Some(key) = backend
-                .load_kyber_prekey(kyber_id_at(start, offset))
+                .load_kyber_prekey(kyber_id_at(plan.start, offset))
                 .await?
             else {
                 return Ok(None);
             };
-            if !belongs_to_batch(&key) {
+            if key.uploaded || key.last_resort || key.created_at_ms != row.created_at_ms {
                 return Ok(None);
             }
             let Ok(record) = KyberPreKeyRecord::deserialize(&key.record) else {
@@ -374,9 +367,9 @@ impl Client {
             first.push(record);
         }
         Ok(Some(PqSet {
-            start,
-            max_keys: gates.max_keys,
-            batch: gates.batch,
+            start: plan.start,
+            max_keys: plan.max_keys,
+            batch: plan.batch,
             last_resort,
             first,
         }))
@@ -396,6 +389,13 @@ impl Client {
             .map(kyber_row)
             .collect();
         backend.store_kyber_prekeys(&rows).await?;
+        backend
+            .set_kyber_set_plan(Some(KyberSetPlan {
+                start,
+                max_keys: gates.max_keys,
+                batch: gates.batch,
+            }))
+            .await?;
         Ok(PqSet {
             start,
             max_keys: gates.max_keys,
@@ -507,12 +507,10 @@ impl Client {
         let Some(address) = pq_eligible_address(requester) else {
             return false;
         };
-        {
+        let Some(kyber) = kyber else {
             let session_mutex = self.session_lock_for(address.as_str()).await;
             let _session_guard = session_mutex.lock().await;
             self.signal_cache.delete_session(&address).await;
-        }
-        let Some(kyber) = kyber else {
             return false;
         };
         let bundle = match classic.clone().with_kyber_pre_key(
@@ -542,14 +540,7 @@ impl Client {
                     "Failed to build a PQXDH session for {} from a retry bundle: {error}",
                     requester.observe()
                 );
-                // A failure publishing the account anchor can follow a session
-                // store. Do not spend its one-time prekey in another session.
-                matches!(
-                    self.signal_cache
-                        .has_session(&address, self.persistence_manager.backend_ref())
-                        .await,
-                    Ok(true)
-                )
+                false
             }
         }
     }
@@ -989,10 +980,12 @@ mod tests {
         let gates = PqGates::from_props(true, false, 0, -5);
         assert_eq!((gates.batch, gates.max_keys), (10, 200));
         let gates = PqGates::from_props(true, false, i64::MAX, i64::MAX);
-        assert_eq!(gates.batch, KYBER_PRE_KEY_ID_LIMIT - 1);
-        assert_eq!(gates.max_keys, KYBER_PRE_KEY_ID_LIMIT - 2);
+        assert_eq!(gates.batch, MAX_PQ_BATCH_UPLOAD_SIZE);
+        assert_eq!(gates.max_keys, MAX_PQ_MAX_KEYS_ON_SERVER);
         let gates = PqGates::from_props(true, false, 3, 7);
         assert_eq!((gates.batch, gates.max_keys), (3, 7));
+        let gates = PqGates::from_props(true, true, 10, 4);
+        assert_eq!((gates.batch, gates.max_keys), (4, 4));
     }
 
     #[test]

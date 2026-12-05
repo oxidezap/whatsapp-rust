@@ -308,6 +308,10 @@ impl SessionStore for SessionAdapter {
         )
     }
 
+    fn supports_atomic_kyber_retirement(&self) -> bool {
+        self.0.device().backend.supports_kyber_prekeys()
+    }
+
     fn try_store_received_pq_session_from_checkout(
         &mut self,
         address: &ProtocolAddress,
@@ -582,17 +586,6 @@ impl KyberPreKeyStore for PreKeyAdapter {
             .map_err(signal_err("backend"))?
             .ok_or(SignalProtocolError::InvalidKyberPreKeyId)?;
         KyberPreKeyRecord::deserialize(&row.record).map_err(record_read_err)
-    }
-    async fn mark_kyber_pre_key_used(
-        &mut self,
-        id: KyberPreKeyId,
-        address: &ProtocolAddress,
-    ) -> Result<(), SignalProtocolError> {
-        self.0
-            .cache
-            .remove_kyber_prekey(id.into(), address.as_str())
-            .await;
-        Ok(())
     }
 }
 

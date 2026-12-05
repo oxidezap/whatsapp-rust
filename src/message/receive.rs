@@ -1993,6 +1993,41 @@ impl Client {
         outcome
     }
 
+    /// The caller holds the ordinary primary lock and the scoped session lock.
+    async fn publish_received_pq_anchor(
+        &self,
+        anchor: &wacore::libsignal::protocol::ProtocolAddress,
+        scoped: &wacore::libsignal::protocol::ProtocolAddress,
+        adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
+    ) -> Option<wacore::libsignal::protocol::IdentityChange> {
+        use wacore::libsignal::protocol::IdentityKeyStore;
+        let identity = match adapter.identity_store.get_identity(scoped).await {
+            Ok(Some(identity)) => identity,
+            Ok(None) => return None,
+            Err(error) => {
+                log::warn!(
+                    "Failed to read the authenticated PQ identity for {}: {error}",
+                    anchor.observe()
+                );
+                return None;
+            }
+        };
+        match adapter
+            .identity_store
+            .save_identity(anchor, &identity)
+            .await
+        {
+            Ok(change) => Some(change),
+            Err(error) => {
+                log::warn!(
+                    "Failed to publish the authenticated PQ identity for {}: {error}",
+                    anchor.observe()
+                );
+                None
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn decrypt_session_enc_batch_with_origin(
         self: Arc<Self>,
@@ -2020,6 +2055,8 @@ impl Client {
             .any(|payload| (payload.session_type.as_deref() == Some("pq")) != pq)
         {
             log::warn!("Ignoring a pairwise stanza with mixed Signal session scopes");
+            self.report_stanza_not_attempted(info, &payloads, &[], &[]);
+            self.spawn_nack(info, NackReason::ParsingError, None);
             return (
                 SessionBatchOutcome {
                     had_failure: true,
@@ -2048,6 +2085,19 @@ impl Client {
         // plaintext drain below); it's also dropped around calls into
         // `try_pn_to_lid_migration_decrypt` because that function's migration loop
         // re-enters this same mutex (non-reentrant).
+        // A primary PQ receive can update the ordinary account anchor.
+        // Acquire that lock before the scoped session lock, as on PQ installs.
+        let pq_primary_anchor = (sender_encryption_jid.device == 0
+            && signal_address.name().ends_with("_pq"))
+        .then(|| sender_encryption_jid.to_protocol_address());
+        if let Some(anchor) = &pq_primary_anchor {
+            account_fence.guard = Some(
+                self.session_lock_for(anchor.as_str())
+                    .await
+                    .lock_arc()
+                    .await,
+            );
+        }
         let session_mutex = self.session_lock_for(signal_address.as_str()).await;
         let mut session_guard: Option<async_lock::MutexGuardArc<()>> =
             Some(session_mutex.lock_arc().await);
@@ -2204,12 +2254,22 @@ impl Client {
                         .await;
                     // The checkout commit already coupled consumed-prekey deletion
                     // intent to this session. Cancellation after staging cannot lose it.
-                    if decrypted.identity_change.is_changed() && !local_identity_reacted {
-                        local_identity_reacted = true;
-                        self.react_to_local_identity_change(
-                            sender_encryption_jid,
-                            decrypted.identity_change,
-                        );
+                    if !local_identity_reacted {
+                        let change = if is_prekey && let Some(anchor) = &pq_primary_anchor {
+                            Box::pin(self.publish_received_pq_anchor(
+                                anchor,
+                                &signal_address,
+                                &mut adapter,
+                            ))
+                            .await
+                            .unwrap_or(decrypted.identity_change)
+                        } else {
+                            decrypted.identity_change
+                        };
+                        if change.is_changed() {
+                            local_identity_reacted = true;
+                            self.react_to_local_identity_change(sender_encryption_jid, change);
+                        }
                     }
                     // Decrypt succeeded (the ratchet advanced); defer the
                     // plaintext handling until the lock is dropped.
@@ -2299,16 +2359,17 @@ impl Client {
                             // A companion in another lane can hold a permit
                             // while waiting on this account lock. Release both
                             // locks before waiting for the full permit pool.
-                            let account_identity = if account_fence.guard.is_some() {
-                                Some(
-                                    self.cached_adv_account_identity(sender_encryption_jid)
-                                        .await
-                                        .ok()
-                                        .flatten(),
-                                )
-                            } else {
-                                None
-                            };
+                            let account_identity =
+                                if pq_primary_anchor.is_none() && account_fence.guard.is_some() {
+                                    Some(
+                                        self.cached_adv_account_identity(sender_encryption_jid)
+                                            .await
+                                            .ok()
+                                            .flatten(),
+                                    )
+                                } else {
+                                    None
+                                };
                             drop(session_guard.take());
                             account_fence.guard = None;
                             let self_for_work = Arc::clone(&self);
@@ -2366,6 +2427,13 @@ impl Client {
                                 if previous.is_none() || current.ok().flatten() != previous {
                                     account_valid = false;
                                 }
+                            } else if let Some(anchor) = &pq_primary_anchor {
+                                account_fence.guard = Some(
+                                    self.session_lock_for(anchor.as_str())
+                                        .await
+                                        .lock_arc()
+                                        .await,
+                                );
                             }
                             session_guard = Some(session_mutex.lock_arc().await);
                             if !account_valid
@@ -2457,13 +2525,26 @@ impl Client {
                                 // identity was deleted+flushed before the retry),
                                 // but mirror the main-decode gate so a concurrent
                                 // re-save can't drop the signal.
-                                if decrypted.identity_change.is_changed() && !local_identity_reacted
-                                {
-                                    local_identity_reacted = true;
-                                    self.react_to_local_identity_change(
-                                        sender_encryption_jid,
-                                        decrypted.identity_change,
-                                    );
+                                if !local_identity_reacted {
+                                    let change =
+                                        if is_prekey && let Some(anchor) = &pq_primary_anchor {
+                                            Box::pin(self.publish_received_pq_anchor(
+                                                anchor,
+                                                &signal_address,
+                                                &mut adapter,
+                                            ))
+                                            .await
+                                            .unwrap_or(decrypted.identity_change)
+                                        } else {
+                                            decrypted.identity_change
+                                        };
+                                    if change.is_changed() {
+                                        local_identity_reacted = true;
+                                        self.react_to_local_identity_change(
+                                            sender_encryption_jid,
+                                            change,
+                                        );
+                                    }
                                 }
                                 // Decrypt succeeded after the identity retry;
                                 // defer plaintext handling until the lock drops.

@@ -76,9 +76,15 @@ pub trait SessionStore: ThreadSafe {
     ) -> SessionCheckoutStoreResult {
         self.try_store_session_from_checkout(address, record, checkout, had_session)
     }
+    /// Whether this store can commit a received session and retire its
+    /// one-time Kyber prekey as a single transition.
+    fn supports_atomic_kyber_retirement(&self) -> bool {
+        false
+    }
+
     /// Atomically publish a received PQ session and its deferred prekey
-    /// deletions. Return the record unhandled to use ordinary session storage
-    /// and the separate Kyber store callback.
+    /// deletions. Implementations opting in must retain deferred deletions
+    /// through checkout completion and any subsequent persistence retry.
     fn try_store_received_pq_session_from_checkout(
         &mut self,
         _address: &ProtocolAddress,
@@ -158,15 +164,6 @@ pub trait KyberPreKeyStore: ThreadSafe {
     /// Load this device's signed Kyber prekey. A missing or consumed ID
     /// returns [`SignalProtocolError::InvalidKyberPreKeyId`].
     async fn get_kyber_pre_key(&self, id: KyberPreKeyId) -> Result<KyberPreKeyRecord>;
-
-    /// Retire a one-time key after committing the session at `address`.
-    /// A deferred store must make the key unavailable immediately and keep its
-    /// deletion pending until that session is durable.
-    async fn mark_kyber_pre_key_used(
-        &mut self,
-        id: KyberPreKeyId,
-        address: &ProtocolAddress,
-    ) -> Result<()>;
 }
 #[cfg_attr(target_arch="wasm32",async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -238,6 +235,10 @@ impl<'a, S: SessionStore + ?Sized> SessionCheckout<'a, S> {
             had_session,
         })
     }
+    pub(super) fn supports_atomic_kyber_retirement(&self) -> bool {
+        self.store.supports_atomic_kyber_retirement()
+    }
+
     pub fn record(&self) -> &SessionRecord {
         self.record
             .as_ref()
@@ -263,16 +264,14 @@ impl<'a, S: SessionStore + ?Sized> SessionCheckout<'a, S> {
         &mut self,
         consumed_prekey: Option<PreKeyId>,
     ) -> Result<()> {
-        self.commit_received_with_kyber(consumed_prekey, None)
-            .await
-            .map(drop)
+        self.commit_received_with_kyber(consumed_prekey, None).await
     }
 
     pub(super) async fn commit_received_with_kyber(
         &mut self,
         consumed_prekey: Option<PreKeyId>,
         consumed_kyber: Option<KyberPreKeyId>,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let record = self.record.take().ok_or_else(|| {
             SignalProtocolError::InvalidState("checkout", "record already consumed".into())
         })?;
@@ -286,20 +285,13 @@ impl<'a, S: SessionStore + ?Sized> SessionCheckout<'a, S> {
                 kyber,
             )
         } else {
-            SessionCheckoutStoreResult::Unhandled(record)
-        };
-        let (result, queued_kyber) = match result {
-            SessionCheckoutStoreResult::Unhandled(record) => (
-                self.store.try_store_received_session_from_checkout(
-                    &self.address,
-                    record,
-                    self.checkout,
-                    self.had_session,
-                    consumed_prekey,
-                ),
-                false,
-            ),
-            result => (result, true),
+            self.store.try_store_received_session_from_checkout(
+                &self.address,
+                record,
+                self.checkout,
+                self.had_session,
+                consumed_prekey,
+            )
         };
         match result {
             SessionCheckoutStoreResult::Stored => {
@@ -325,6 +317,14 @@ impl<'a, S: SessionStore + ?Sized> SessionCheckout<'a, S> {
                 }
             }
             SessionCheckoutStoreResult::Unhandled(record) => {
+                if consumed_kyber.is_some() {
+                    self.store
+                        .cancel_session_checkout(&self.address, self.checkout.take());
+                    return Err(SignalProtocolError::InvalidState(
+                        "checkout",
+                        "Kyber retirement was not handled".into(),
+                    ));
+                }
                 if self.checkout.is_some() {
                     self.record = Some(record);
                     return Err(SignalProtocolError::InvalidState(
@@ -336,7 +336,7 @@ impl<'a, S: SessionStore + ?Sized> SessionCheckout<'a, S> {
             }
         }
         self.checkout = None;
-        Ok(queued_kyber)
+        Ok(())
     }
 }
 impl<S: SessionStore + ?Sized> Drop for SessionCheckout<'_, S> {

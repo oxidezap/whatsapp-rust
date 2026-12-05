@@ -3714,14 +3714,25 @@ impl SignalStore for SqliteStore {
     }
 
     async fn put_sessions_batch(&self, sessions: &[(Arc<str>, Bytes)]) -> Result<()> {
-        if sessions.is_empty() {
+        self.put_sessions_and_retire_kyber_prekeys(sessions, &[])
+            .await
+    }
+
+    async fn put_sessions_and_retire_kyber_prekeys(
+        &self,
+        sessions: &[(Arc<str>, Bytes)],
+        consumed: &[u32],
+    ) -> Result<()> {
+        if sessions.is_empty() && consumed.is_empty() {
             return Ok(());
         }
 
         let device_id = self.device_id;
         let batch = Arc::new(sessions.to_vec());
+        let consumed = (!consumed.is_empty()).then(|| Arc::<[u32]>::from(consumed));
         self.with_retry("put_sessions_batch", || {
             let batch = batch.clone();
+            let consumed = consumed.clone();
             Box::new(move |conn: &mut SqliteConnection| {
                 conn.transaction(|conn| {
                     for (address, record) in batch.iter() {
@@ -3731,6 +3742,19 @@ impl SignalStore for SqliteStore {
                             device_id,
                         }
                         .execute(conn)?;
+                    }
+                    if let Some(consumed) = &consumed {
+                        for ids in consumed.chunks(ID_PARAM_CHUNK) {
+                            diesel::delete(
+                                kyber_prekeys::table
+                                    .filter(kyber_prekeys::device_id.eq(device_id))
+                                    .filter(diesel::dsl::not(kyber_prekeys::last_resort))
+                                    .filter(
+                                        kyber_prekeys::id.eq_any(ids.iter().map(|id| *id as i32)),
+                                    ),
+                            )
+                            .execute(conn)?;
+                        }
                     }
                     Ok(())
                 })
@@ -4282,6 +4306,57 @@ impl SignalStore for SqliteStore {
         .await
     }
 
+    async fn load_kyber_set_plan(&self) -> Result<Option<KyberSetPlan>> {
+        let device_id = self.device_id;
+        self.read_query(move |conn| {
+            let row = kyber_state::table
+                .select((
+                    kyber_state::set_start,
+                    kyber_state::set_max_keys,
+                    kyber_state::set_batch,
+                ))
+                .filter(kyber_state::device_id.eq(device_id))
+                .get_result::<(Option<i32>, Option<i32>, Option<i32>)>(conn)
+                .optional()
+                .map_err(database_error)?;
+            Ok(match row {
+                Some((Some(start), Some(max_keys), Some(batch)))
+                    if start >= 0 && max_keys > 0 && batch > 0 =>
+                {
+                    Some(KyberSetPlan {
+                        start: start as u32,
+                        max_keys: max_keys as u32,
+                        batch: batch as u32,
+                    })
+                }
+                _ => None,
+            })
+        })
+        .await
+    }
+
+    async fn set_kyber_set_plan(&self, plan: Option<KyberSetPlan>) -> Result<()> {
+        let device_id = self.device_id;
+        self.with_retry("set_kyber_set_plan", move || {
+            Box::new(move |conn: &mut SqliteConnection| {
+                // The ID reservation has already created this device's state row.
+                let changed =
+                    diesel::update(kyber_state::table.filter(kyber_state::device_id.eq(device_id)))
+                        .set((
+                            kyber_state::set_start.eq(plan.map(|plan| plan.start as i32)),
+                            kyber_state::set_max_keys.eq(plan.map(|plan| plan.max_keys as i32)),
+                            kyber_state::set_batch.eq(plan.map(|plan| plan.batch as i32)),
+                        ))
+                        .execute(conn)?;
+                if plan.is_some() && changed == 0 {
+                    return Err(diesel::result::Error::NotFound);
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
     async fn load_pq_migrated(&self) -> Result<bool> {
         let device_id = self.device_id;
         self.read_query(move |conn| {
@@ -4307,7 +4382,12 @@ impl SignalStore for SqliteStore {
                     return diesel::update(
                         kyber_state::table.filter(kyber_state::device_id.eq(device_id)),
                     )
-                    .set(kyber_state::migrated.eq(false))
+                    .set((
+                        kyber_state::migrated.eq(false),
+                        kyber_state::set_start.eq(None::<i32>),
+                        kyber_state::set_max_keys.eq(None::<i32>),
+                        kyber_state::set_batch.eq(None::<i32>),
+                    ))
                     .execute(conn)
                     .map(|_| ());
                 }
@@ -4319,7 +4399,12 @@ impl SignalStore for SqliteStore {
                     ))
                     .on_conflict(kyber_state::device_id)
                     .do_update()
-                    .set(kyber_state::migrated.eq(true))
+                    .set((
+                        kyber_state::migrated.eq(true),
+                        kyber_state::set_start.eq(None::<i32>),
+                        kyber_state::set_max_keys.eq(None::<i32>),
+                        kyber_state::set_batch.eq(None::<i32>),
+                    ))
                     .execute(conn)
                     .map(|_| ())
             })
@@ -6547,6 +6632,73 @@ mod tests {
             uploaded: true,
             created_at_ms,
         }
+    }
+
+    #[tokio::test]
+    async fn kyber_retirement_and_session_roll_back_together() {
+        let store = create_test_store().await;
+        store
+            .store_kyber_prekeys(&[test_kyber_row(7, false, 0)])
+            .await
+            .unwrap();
+        {
+            let mut conn = store.pool.get().unwrap();
+            diesel::sql_query(
+                "CREATE TRIGGER reject_retirement BEFORE DELETE ON kyber_prekeys \
+                 BEGIN SELECT RAISE(ABORT, 'test rollback'); END",
+            )
+            .execute(&mut *conn)
+            .unwrap();
+        }
+        let batch = [(
+            Arc::from("100000000000007@lid_pq.1"),
+            Bytes::from_static(b"received session"),
+        )];
+        assert!(
+            store
+                .put_sessions_and_retire_kyber_prekeys(&batch, &[7])
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .get_session(batch[0].0.as_ref())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.load_kyber_prekey(7).await.unwrap().is_some());
+
+        {
+            let mut conn = store.pool.get().unwrap();
+            diesel::sql_query("DROP TRIGGER reject_retirement")
+                .execute(&mut *conn)
+                .unwrap();
+        }
+        store
+            .put_sessions_and_retire_kyber_prekeys(&batch, &[7])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_session(batch[0].0.as_ref()).await.unwrap(),
+            Some(batch[0].1.clone())
+        );
+        assert!(store.load_kyber_prekey(7).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_classic_set_clears_the_persisted_kyber_set_plan() {
+        let store = create_test_store().await;
+        let start = store.reserve_kyber_prekey_ids(5).await.unwrap();
+        let plan = KyberSetPlan {
+            start,
+            max_keys: 4,
+            batch: 2,
+        };
+        store.set_kyber_set_plan(Some(plan)).await.unwrap();
+        assert_eq!(store.load_kyber_set_plan().await.unwrap(), Some(plan));
+        store.set_pq_migrated(false).await.unwrap();
+        assert!(store.load_kyber_set_plan().await.unwrap().is_none());
     }
 
     #[tokio::test]

@@ -33,14 +33,14 @@ async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore +
     identities: &mut I,
     consumed_prekey: Option<PreKeyId>,
     consumed_kyber: Option<KyberPreKeyId>,
-) -> Result<(IdentityChange, bool)> {
+) -> Result<IdentityChange> {
     let change = accept_received_identity(&candidate, address, identities).await?;
     // The original session remains recoverable until the identity step succeeds.
     *checkout.record_mut() = candidate;
-    let queued_kyber = checkout
+    checkout
         .commit_received_with_kyber(consumed_prekey, consumed_kyber)
         .await?;
-    Ok((change, queued_kyber))
+    Ok(change)
 }
 
 #[inline(never)]
@@ -955,6 +955,12 @@ async fn message_decrypt_prekey_using<
                     return Err(SignalProtocolError::InvalidKyberPreKeyId);
                 }
                 if !key.is_last_resort() {
+                    if !checkout.supports_atomic_kyber_retirement() {
+                        return Err(SignalProtocolError::InvalidState(
+                            "Kyber prekey retirement",
+                            "session store requires atomic retirement".into(),
+                        ));
+                    }
                     consumed_kyber = Some(id);
                 }
                 Some(engine::LocalKyberPreKey {
@@ -997,7 +1003,7 @@ async fn message_decrypt_prekey_using<
     } else {
         message.kyber_pre_key_id()
     };
-    let (stored_change, queued_kyber) = commit_received_session(
+    let stored_change = commit_received_session(
         &mut checkout,
         candidate,
         address,
@@ -1006,16 +1012,6 @@ async fn message_decrypt_prekey_using<
         consumed_kyber,
     )
     .await?;
-    if !queued_kyber
-        && let Some(id) = consumed_kyber
-        && let Some(store) = prekeys.kyber_prekeys()
-        && let Err(error) = store.mark_kyber_pre_key_used(id, address).await
-    {
-        // The session is stored with its receiving chain advanced; failing
-        // here would lose this plaintext for good. An unmarked one-time key
-        // only weakens forward secrecy for a later sender.
-        log::warn!("failed to mark kyber prekey {id} used: {error}");
-    }
     Ok(DecryptionResult {
         plaintext,
         consumed_prekey_id,

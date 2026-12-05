@@ -9,14 +9,16 @@ use rand::{SeedableRng as _, rngs::StdRng};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::{Arc, Mutex};
 use wacore_libsignal::engine::kem;
 use wacore_libsignal::protocol::{
     CiphertextMessage, DecryptionResult, Direction, IdentityChange, IdentityKey, IdentityKeyPair,
     IdentityKeyStore, KYBER_PRE_KEY_ID_LIMIT, KeyPair, KyberPreKeyId, KyberPreKeyRecord,
     KyberPreKeyStore, PreKeyBundle, PreKeyId, PreKeyRecord, PreKeySignalMessage, PreKeyStore,
-    PrivateKey, ProtocolAddress, SessionRecord, SessionStore, SignalMessage, SignalProtocolError,
-    SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore, Timestamp, UsePQRatchet, error::Result,
-    message_decrypt, message_encrypt, process_prekey_bundle,
+    PrivateKey, ProtocolAddress, SessionCheckoutKey, SessionCheckoutStoreResult, SessionRecord,
+    SessionStore, SignalMessage, SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord,
+    SignedPreKeyStore, Timestamp, UsePQRatchet, error::Result, message_decrypt, message_encrypt,
+    process_prekey_bundle,
 };
 
 fn vectors() -> Value {
@@ -80,9 +82,14 @@ impl IdentityKeyStore for Identities {
 #[derive(Default)]
 struct PreKeys {
     classic: HashMap<PreKeyId, PreKeyRecord>,
-    kyber: HashMap<KyberPreKeyId, KyberPreKeyRecord>,
+    kyber: Arc<Mutex<KyberKeys>>,
+}
+
+#[derive(Default)]
+struct KyberKeys {
+    keys: HashMap<KyberPreKeyId, KyberPreKeyRecord>,
     used: Vec<KyberPreKeyId>,
-    fail_mark: bool,
+    fail_retirement: bool,
 }
 #[async_trait]
 impl PreKeyStore for PreKeys {
@@ -109,26 +116,12 @@ impl PreKeyStore for PreKeys {
 impl KyberPreKeyStore for PreKeys {
     async fn get_kyber_pre_key(&self, id: KyberPreKeyId) -> Result<KyberPreKeyRecord> {
         self.kyber
+            .lock()
+            .unwrap()
+            .keys
             .get(&id)
             .cloned()
             .ok_or(SignalProtocolError::InvalidKyberPreKeyId)
-    }
-    async fn mark_kyber_pre_key_used(
-        &mut self,
-        id: KyberPreKeyId,
-        _address: &ProtocolAddress,
-    ) -> Result<()> {
-        if self.fail_mark {
-            return Err(SignalProtocolError::InvalidState(
-                "mark",
-                "store unavailable".into(),
-            ));
-        }
-        self.used.push(id);
-        if self.kyber.get(&id).is_some_and(|key| !key.is_last_resort()) {
-            self.kyber.remove(&id);
-        }
-        Ok(())
     }
 }
 
@@ -153,7 +146,10 @@ impl SignedPreKeyStore for SignedKeys {
 }
 
 #[derive(Default)]
-struct Sessions(HashMap<ProtocolAddress, SessionRecord>);
+struct Sessions(
+    HashMap<ProtocolAddress, SessionRecord>,
+    Arc<Mutex<KyberKeys>>,
+);
 #[async_trait]
 impl SessionStore for Sessions {
     async fn load_session(&self, address: &ProtocolAddress) -> Result<Option<SessionRecord>> {
@@ -169,6 +165,27 @@ impl SessionStore for Sessions {
     ) -> Result<()> {
         self.0.insert(address.clone(), record);
         Ok(())
+    }
+    fn supports_atomic_kyber_retirement(&self) -> bool {
+        true
+    }
+    fn try_store_received_pq_session_from_checkout(
+        &mut self,
+        address: &ProtocolAddress,
+        record: SessionRecord,
+        _checkout: Option<SessionCheckoutKey>,
+        _had_session: bool,
+        _consumed_prekey: Option<PreKeyId>,
+        consumed_kyber: KyberPreKeyId,
+    ) -> SessionCheckoutStoreResult {
+        let mut kyber = self.1.lock().unwrap();
+        if kyber.fail_retirement {
+            return SessionCheckoutStoreResult::Rejected;
+        }
+        self.0.insert(address.clone(), record);
+        kyber.used.push(consumed_kyber);
+        kyber.keys.remove(&consumed_kyber);
+        SessionCheckoutStoreResult::Stored
     }
 }
 
@@ -195,6 +212,8 @@ impl Peer {
             .calculate_signature(&signed_pair.public_key.serialize(), &mut rng)
             .unwrap()
             .to_vec();
+        let prekeys = PreKeys::default();
+        let sessions = Sessions(HashMap::new(), prekeys.kyber.clone());
         let mut peer = Self {
             address: ProtocolAddress::new(name, 1.into()),
             identities: Identities {
@@ -202,9 +221,9 @@ impl Peer {
                 registration: 1000 + seed as u32,
                 known: HashMap::new(),
             },
-            prekeys: PreKeys::default(),
+            prekeys,
             signed: SignedKeys::default(),
-            sessions: Sessions::default(),
+            sessions,
             one_time: Some((7.into(), one_time.clone())),
             signed_id: 3.into(),
             signed_pair: signed_pair.clone(),
@@ -230,7 +249,12 @@ impl Peer {
             &mut self.rng,
         )
         .unwrap();
-        self.prekeys.kyber.insert(key.id(), key.clone());
+        self.prekeys
+            .kyber
+            .lock()
+            .unwrap()
+            .keys
+            .insert(key.id(), key.clone());
         key
     }
     fn bundle(&self, kyber: Option<&KyberPreKeyRecord>) -> PreKeyBundle {
@@ -378,7 +402,7 @@ fn wa_bob(with_kyber: bool) -> (Peer, ProtocolAddress, Value) {
         )
         .unwrap();
         assert_eq!(key.public_key(), hex_field(k, "publicKeyHex"));
-        bob.prekeys.kyber.insert(key.id(), key);
+        bob.prekeys.kyber.lock().unwrap().keys.insert(key.id(), key);
     }
     (bob, ProtocolAddress::new("alice", 0.into()), all)
 }
@@ -417,8 +441,8 @@ fn wa_web_prekey_messages_decrypt_into_a_v4_session() {
     }
     assert_eq!(bob.session_version(&alice), 4);
     // The one-time Kyber key is used once, by the message that built the session.
-    assert_eq!(bob.prekeys.used, [kyber_id]);
-    assert!(bob.prekeys.kyber.is_empty());
+    assert_eq!(bob.prekeys.kyber.lock().unwrap().used, [kyber_id]);
+    assert!(bob.prekeys.kyber.lock().unwrap().keys.is_empty());
 
     let reply = bob.send(&alice, b"reply");
     assert!(matches!(reply, CiphertextMessage::SignalMessage(_)));
@@ -464,7 +488,14 @@ fn pqxdh_round_trip_persists_pending_kyber_state() {
     let result = bob.receive(&alice.address, &second).unwrap();
     assert_eq!(result.plaintext, b"second");
     assert_eq!(result.used_kyber_prekey_id, Some(key.id()));
-    assert!(!bob.prekeys.kyber.contains_key(&key.id()));
+    assert!(
+        !bob.prekeys
+            .kyber
+            .lock()
+            .unwrap()
+            .keys
+            .contains_key(&key.id())
+    );
     assert_eq!(bob.session_version(&alice.address), 4);
 
     let reply = bob.send(&alice.address, b"reply");
@@ -487,8 +518,15 @@ fn last_resort_kyber_key_survives_use() {
     alice.start(&bob.address, &bob.bundle(Some(&key))).unwrap();
     let first = alice.send(&bob.address, b"hi");
     bob.receive(&alice.address, &first).unwrap();
-    assert!(bob.prekeys.used.is_empty());
-    assert!(bob.prekeys.kyber.contains_key(&key.id()));
+    assert!(bob.prekeys.kyber.lock().unwrap().used.is_empty());
+    assert!(
+        bob.prekeys
+            .kyber
+            .lock()
+            .unwrap()
+            .keys
+            .contains_key(&key.id())
+    );
 }
 
 #[test]
@@ -505,7 +543,7 @@ fn classic_bundle_keeps_session_version_3() {
     let result = bob.receive(&alice.address, &message).unwrap();
     assert_eq!(result.plaintext, b"classic");
     assert_eq!(result.used_kyber_prekey_id, None);
-    assert!(bob.prekeys.used.is_empty());
+    assert!(bob.prekeys.kyber.lock().unwrap().used.is_empty());
     assert_eq!(bob.session_version(&alice.address), 3);
     assert_eq!(alice.session_version(&bob.address), 3);
 }
@@ -599,8 +637,15 @@ fn non_canonical_base_key_is_refused_without_side_effects() {
             matches!(&error, SignalProtocolError::InvalidMessage(_, reason) if reason.contains("non-canonical")),
             "{error:?}"
         );
-        assert!(bob.prekeys.used.is_empty());
-        assert!(bob.prekeys.kyber.contains_key(&key.id()));
+        assert!(bob.prekeys.kyber.lock().unwrap().used.is_empty());
+        assert!(
+            bob.prekeys
+                .kyber
+                .lock()
+                .unwrap()
+                .keys
+                .contains_key(&key.id())
+        );
         assert!(bob.sessions.0.is_empty());
     }
     assert_eq!(
@@ -638,20 +683,37 @@ fn kyber_prekey_ids_stay_below_the_three_byte_limit() {
     assert!(restored.is_last_resort());
 }
 
-/// When the Kyber key cannot be marked used, the session is already stored,
-/// so the message is delivered instead of lost.
 #[test]
-fn kyber_mark_failure_still_delivers_the_message() {
+fn failed_kyber_retirement_rolls_back_and_allows_message_retry() {
     let mut alice = Peer::new("alice", 70);
     let mut bob = Peer::new("bob", 71);
     let key = bob.add_kyber(4242, false);
-    bob.prekeys.fail_mark = true;
+    bob.prekeys.kyber.lock().unwrap().fail_retirement = true;
     alice.start(&bob.address, &bob.bundle(Some(&key))).unwrap();
     let message = alice.send(&bob.address, b"hi");
+    assert!(bob.receive(&alice.address, &message).is_err());
+    assert!(bob.sessions.0.is_empty());
+    assert!(
+        bob.prekeys
+            .kyber
+            .lock()
+            .unwrap()
+            .keys
+            .contains_key(&key.id())
+    );
+
+    bob.prekeys.kyber.lock().unwrap().fail_retirement = false;
     let result = bob.receive(&alice.address, &message).unwrap();
     assert_eq!(result.plaintext, b"hi");
     assert_eq!(result.used_kyber_prekey_id, Some(key.id()));
-    assert!(bob.prekeys.kyber.contains_key(&key.id()));
+    assert!(
+        !bob.prekeys
+            .kyber
+            .lock()
+            .unwrap()
+            .keys
+            .contains_key(&key.id())
+    );
     assert_eq!(bob.session_version(&alice.address), 4);
 }
 

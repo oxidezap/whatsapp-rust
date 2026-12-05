@@ -454,6 +454,7 @@ struct InMemoryKyberState {
     keys: HashMap<u32, KyberPreKeyRow>,
     next_id: u32,
     migrated: bool,
+    set_plan: Option<KyberSetPlan>,
 }
 
 #[derive(Default)]
@@ -890,6 +891,33 @@ impl SignalStore for InMemoryBackend {
         Ok(())
     }
 
+    async fn put_sessions_and_retire_kyber_prekeys(
+        &self,
+        sessions: &[(Arc<str>, Bytes)],
+        consumed: &[u32],
+    ) -> Result<()> {
+        #[cfg(any(test, feature = "test-util"))]
+        if self.fail_session_writes.load(Ordering::Relaxed)
+            || self.fail_session_after.load(Ordering::Relaxed) < sessions.len()
+        {
+            return Err(crate::store::error::StoreError::Io(std::io::Error::other(
+                "atomic session and Kyber write failing (test hook)",
+            )));
+        }
+        let mut state = self.state.lock().await;
+        for (address, session) in sessions {
+            state.sessions.insert(address.to_string(), session.clone());
+        }
+        if let Some(kyber) = state.kyber.as_mut() {
+            for id in consumed {
+                if kyber.keys.get(id).is_some_and(|key| !key.last_resort) {
+                    kyber.keys.remove(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn has_session(&self, address: &str) -> Result<bool> {
         Ok(self.state.lock().await.sessions.contains_key(address))
     }
@@ -1182,6 +1210,26 @@ impl SignalStore for InMemoryBackend {
         Ok(start)
     }
 
+    async fn load_kyber_set_plan(&self) -> Result<Option<KyberSetPlan>> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .kyber
+            .as_ref()
+            .and_then(|kyber| kyber.set_plan))
+    }
+
+    async fn set_kyber_set_plan(&self, plan: Option<KyberSetPlan>) -> Result<()> {
+        let mut state = self.state.lock().await;
+        if let Some(plan) = plan {
+            state.kyber.get_or_insert_with(Default::default).set_plan = Some(plan);
+        } else if let Some(kyber) = state.kyber.as_mut() {
+            kyber.set_plan = None;
+        }
+        Ok(())
+    }
+
     async fn load_pq_migrated(&self) -> Result<bool> {
         let state = self.state.lock().await;
         Ok(state.kyber.as_ref().is_some_and(|kyber| kyber.migrated))
@@ -1192,7 +1240,10 @@ impl SignalStore for InMemoryBackend {
         // Every classic SET clears the flag; a store that never held Kyber
         // state needs no allocation to record "not migrated".
         match state.kyber.as_mut() {
-            Some(kyber) => kyber.migrated = migrated,
+            Some(kyber) => {
+                kyber.migrated = migrated;
+                kyber.set_plan = None;
+            }
             None if migrated => {
                 state.kyber = Some(Box::new(InMemoryKyberState {
                     migrated,

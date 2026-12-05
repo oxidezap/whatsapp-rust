@@ -105,6 +105,9 @@ diesel::table! {
         device_id -> Integer,
         next_key_id -> Integer,
         migrated -> Bool,
+        set_start -> Nullable<Integer>,
+        set_max_keys -> Nullable<Integer>,
+        set_batch -> Nullable<Integer>,
     }
 }
 
