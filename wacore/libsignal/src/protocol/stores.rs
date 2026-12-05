@@ -4,7 +4,8 @@ use super::*;
 use async_trait::async_trait;
 use portable_atomic::AtomicBool;
 use std::{
-    collections::VecDeque,
+    collections::HashMap,
+    num::NonZeroUsize,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -28,34 +29,24 @@ impl SessionCheckoutKey {
 /// Identity changes whose session checkout did not finish. Share this with
 /// every identity adapter for the same store so a retry can report the change.
 pub struct PqIdentityChanges {
-    max_entries: usize,
+    max_entries: NonZeroUsize,
     state: Mutex<PqIdentityChangeState>,
 }
 
 #[derive(Default)]
 struct PqIdentityChangeState {
     generation: u64,
-    pending: VecDeque<PendingPqIdentityChange>,
+    reserved: usize,
+    pending: HashMap<ProtocolAddress, PendingPqIdentityChange>,
 }
 
 struct PendingPqIdentityChange {
-    address: ProtocolAddress,
     identity: IdentityKey,
     change: IdentityChange,
 }
 
-impl PqIdentityChangeState {
-    fn remove(&mut self, address: &ProtocolAddress) -> Option<PendingPqIdentityChange> {
-        let index = self
-            .pending
-            .iter()
-            .position(|entry| &entry.address == address)?;
-        self.pending.remove(index)
-    }
-}
-
 impl PqIdentityChanges {
-    pub fn new(max_entries: usize) -> Self {
+    pub fn new(max_entries: NonZeroUsize) -> Self {
         Self {
             max_entries,
             state: Mutex::new(PqIdentityChangeState::default()),
@@ -65,8 +56,10 @@ impl PqIdentityChanges {
     /// Invalidate incomplete publications when the host discards its store cache.
     pub fn clear(&self) {
         let mut state = self.lock();
-        state.generation = state.generation.wrapping_add(1);
-        state.pending = VecDeque::new();
+        *state = PqIdentityChangeState {
+            generation: state.generation.wrapping_add(1),
+            ..PqIdentityChangeState::default()
+        };
     }
 
     fn lock(&self) -> MutexGuard<'_, PqIdentityChangeState> {
@@ -76,40 +69,77 @@ impl PqIdentityChanges {
     pub(super) fn generation(&self) -> u64 {
         self.lock().generation
     }
-}
 
-pub(super) struct PqIdentityPublication<'a> {
-    pending: &'a PqIdentityChanges,
-    generation: u64,
-    address: &'a ProtocolAddress,
-    identity: IdentityKey,
-    change: IdentityChange,
-}
-
-impl<'a> PqIdentityPublication<'a> {
-    pub(super) fn new(
-        pending: &'a PqIdentityChanges,
+    pub(super) fn reserve<'a>(
+        self: Arc<Self>,
         generation: u64,
         address: &'a ProtocolAddress,
         identity: IdentityKey,
-        change: IdentityChange,
-    ) -> Self {
-        Self {
-            pending,
+    ) -> Result<PqIdentityPublication<'a>> {
+        let reserved = {
+            let mut state = self.lock();
+            if state.generation != generation {
+                return Err(SignalProtocolError::InvalidState(
+                    "PQ identity publication",
+                    "identity cache was discarded".into(),
+                ));
+            }
+            let reserved = !state.pending.contains_key(address);
+            if reserved {
+                // Reserve before saving an identity so a failed checkout can
+                // retain its change even when the last slot is occupied.
+                if state.reserved + state.pending.len() == self.max_entries.get() {
+                    return Err(SignalProtocolError::InvalidState(
+                        "PQ identity publication",
+                        "identity recovery is full".into(),
+                    ));
+                }
+                state.reserved += 1;
+            }
+            reserved
+        };
+        Ok(PqIdentityPublication {
+            pending: self,
             generation,
             address,
             identity,
-            change,
+            reserved,
+            change: Some(IdentityChange::NewOrUnchanged),
+        })
+    }
+}
+
+pub(super) struct PqIdentityPublication<'a> {
+    pending: Arc<PqIdentityChanges>,
+    generation: u64,
+    address: &'a ProtocolAddress,
+    identity: IdentityKey,
+    reserved: bool,
+    change: Option<IdentityChange>,
+}
+
+impl PqIdentityPublication<'_> {
+    pub(super) fn record_change(&mut self, change: IdentityChange) {
+        self.change = Some(change);
+    }
+
+    fn release(&self, state: &mut PqIdentityChangeState) -> bool {
+        if state.generation != self.generation {
+            return false;
         }
+        if self.reserved {
+            state.reserved -= 1;
+        }
+        true
     }
 
     pub(super) fn committed(mut self) -> IdentityChange {
-        let change = std::mem::take(&mut self.change);
+        let change = self.change.take().unwrap_or_default();
         let mut state = self.pending.lock();
-        if state.generation != self.generation {
+        if !self.release(&mut state) {
             return IdentityChange::NewOrUnchanged;
         }
-        match state.remove(self.address) {
+        match state.pending.remove(self.address) {
             Some(prior) if prior.identity == self.identity && !change.is_changed() => prior.change,
             _ => change,
         }
@@ -118,22 +148,19 @@ impl<'a> PqIdentityPublication<'a> {
 
 impl Drop for PqIdentityPublication<'_> {
     fn drop(&mut self) {
-        if !self.change.is_changed() || self.pending.max_entries == 0 {
+        let Some(change) = self.change.take() else {
             return;
-        }
+        };
         let mut state = self.pending.lock();
-        if state.generation != self.generation {
-            return;
+        if self.release(&mut state) && change.is_changed() {
+            state.pending.insert(
+                self.address.clone(),
+                PendingPqIdentityChange {
+                    identity: self.identity,
+                    change,
+                },
+            );
         }
-        state.remove(self.address);
-        if state.pending.len() == self.pending.max_entries {
-            state.pending.pop_front();
-        }
-        state.pending.push_back(PendingPqIdentityChange {
-            address: self.address.clone(),
-            identity: self.identity,
-            change: self.change,
-        });
     }
 }
 
@@ -142,65 +169,69 @@ mod pq_identity_tests {
     use super::*;
 
     #[test]
-    fn failed_pq_checkouts_keep_bounded_identity_recovery() {
-        let pending = PqIdentityChanges::new(2);
+    fn full_pq_identity_recovery_preserves_existing_changes() {
+        let pending = Arc::new(PqIdentityChanges::new(NonZeroUsize::MIN));
         let identity = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[7; 32]).unwrap());
-        let addresses =
-            ["first", "second", "third"].map(|name| ProtocolAddress::new(name, 0.into()));
         let generation = pending.generation();
-        for address in &addresses {
-            drop(PqIdentityPublication::new(
-                &pending,
-                generation,
-                address,
-                identity,
-                IdentityChange::ReplacedExisting,
-            ));
-        }
-        for (index, address) in addresses.iter().enumerate() {
-            let reported = PqIdentityPublication::new(
-                &pending,
-                generation,
-                address,
-                identity,
-                IdentityChange::NewOrUnchanged,
-            )
-            .committed();
-            assert_eq!(reported.is_changed(), index != 0);
-        }
+        let first = ProtocolAddress::new("first", 0.into());
+        let second = ProtocolAddress::new("second", 0.into());
+        let reserve = |address| pending.clone().reserve(generation, address, identity);
+
+        let mut unfinished = reserve(&first).unwrap();
+        assert!(reserve(&second).is_err());
+        unfinished.record_change(IdentityChange::ReplacedExisting);
+        drop(unfinished);
+        assert!(reserve(&second).is_err());
+        assert_eq!(
+            reserve(&first).unwrap().committed(),
+            IdentityChange::ReplacedExisting
+        );
+
+        drop(reserve(&first).unwrap());
+        assert_eq!(
+            reserve(&second).unwrap().committed(),
+            IdentityChange::NewOrUnchanged
+        );
     }
 
     #[test]
     fn cache_reset_fences_in_flight_pq_identity_publications() {
-        let pending = PqIdentityChanges::new(2);
+        let pending = Arc::new(PqIdentityChanges::new(2.try_into().unwrap()));
         let identity = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[7; 32]).unwrap());
-        let address = ProtocolAddress::new("sender", 0.into());
-        let publication = |generation, change| {
-            PqIdentityPublication::new(&pending, generation, &address, identity, change)
+        let sender = ProtocolAddress::new("sender", 0.into());
+        let other = ProtocolAddress::new("other", 0.into());
+        let reserve = |generation, address| {
+            pending
+                .clone()
+                .reserve(generation, address, identity)
+                .unwrap()
         };
         let old = pending.generation();
-        drop(publication(old, IdentityChange::ReplacedExisting));
-        let stale = publication(old, IdentityChange::ReplacedExisting);
+        let mut before_reset = reserve(old, &sender);
+        before_reset.record_change(IdentityChange::ReplacedExisting);
+        drop(before_reset);
+        let mut stale = reserve(old, &sender);
+        stale.record_change(IdentityChange::ReplacedExisting);
+        let stale_commit = reserve(old, &other);
         pending.clear();
         let current = pending.generation();
         assert_eq!(
-            publication(current, IdentityChange::NewOrUnchanged).committed(),
+            reserve(current, &sender).committed(),
             IdentityChange::NewOrUnchanged
         );
 
         drop(stale);
         assert_eq!(
-            publication(current, IdentityChange::NewOrUnchanged).committed(),
+            reserve(current, &sender).committed(),
             IdentityChange::NewOrUnchanged
         );
 
-        drop(publication(current, IdentityChange::ReplacedExisting));
+        let mut new = reserve(current, &other);
+        new.record_change(IdentityChange::ReplacedExisting);
+        drop(new);
+        assert_eq!(stale_commit.committed(), IdentityChange::NewOrUnchanged);
         assert_eq!(
-            publication(old, IdentityChange::ReplacedExisting).committed(),
-            IdentityChange::NewOrUnchanged
-        );
-        assert_eq!(
-            publication(current, IdentityChange::NewOrUnchanged).committed(),
+            reserve(current, &other).committed(),
             IdentityChange::ReplacedExisting
         );
     }
@@ -319,7 +350,7 @@ pub trait IdentityKeyStore: ThreadSafe {
     }
     /// Shared recovery state for new PQ sessions. The host serializes
     /// operations for the same session address through checkout completion.
-    fn pq_identity_changes(&self) -> Option<&PqIdentityChanges> {
+    fn pq_identity_changes(&self) -> Option<Arc<PqIdentityChanges>> {
         None
     }
     async fn is_trusted_identity(

@@ -3,6 +3,7 @@ use super::error::{Result, message_error};
 use super::records::SessionMatch;
 use super::*;
 use crate::engine::{self as engine, RandomSource};
+use std::sync::Arc;
 pub(crate) struct RandomAdapter<'a, R>(pub &'a mut R);
 impl<R: rand::Rng + rand::CryptoRng> RandomSource for RandomAdapter<'_, R> {
     fn fill(&mut self, out: &mut [u8]) -> engine::Result<()> {
@@ -33,11 +34,11 @@ async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore +
     identities: &mut I,
     consumed_prekey: Option<PreKeyId>,
     consumed_kyber: Option<KyberPreKeyId>,
-    pq_generation: Option<u64>,
+    pq_identity: Option<PqIdentityAttempt>,
 ) -> Result<IdentityChange> {
-    if let Some(generation) = pq_generation {
+    if let Some(attempt) = pq_identity {
         let remote = check_received_identity(&candidate, address, identities).await?;
-        let publication = prepare_pq_identity(identities, generation, address, remote).await?;
+        let publication = prepare_pq_identity(identities, attempt, address, remote).await?;
         *checkout.record_mut() = candidate;
         checkout
             .commit_received_with_kyber(consumed_prekey, consumed_kyber)
@@ -83,43 +84,43 @@ async fn check_received_identity<I: IdentityKeyStore + ?Sized>(
     Ok(remote)
 }
 
-fn pq_identity_changes<I: IdentityKeyStore + ?Sized>(identities: &I) -> Result<&PqIdentityChanges> {
-    identities.pq_identity_changes().ok_or_else(|| {
+struct PqIdentityAttempt {
+    pending: Arc<PqIdentityChanges>,
+    generation: u64,
+}
+
+impl PqIdentityAttempt {
+    fn capture<I: IdentityKeyStore + ?Sized>(identities: &I) -> Option<Self> {
+        let pending = identities.pq_identity_changes()?;
+        let generation = pending.generation();
+        Some(Self {
+            pending,
+            generation,
+        })
+    }
+
+    fn unsupported() -> SignalProtocolError {
         SignalProtocolError::InvalidState(
             "PQ identity publication",
             "identity store requires PQ change recovery".into(),
         )
-    })
-}
-
-fn pq_identity_generation<I: IdentityKeyStore + ?Sized>(
-    identities: &I,
-    is_pq: bool,
-) -> Result<Option<u64>> {
-    is_pq
-        .then(|| pq_identity_changes(identities).map(PqIdentityChanges::generation))
-        .transpose()
+    }
 }
 
 async fn prepare_pq_identity<'a, I: IdentityKeyStore + ?Sized>(
-    identities: &'a mut I,
-    generation: u64,
+    identities: &mut I,
+    attempt: PqIdentityAttempt,
     address: &'a ProtocolAddress,
     remote: IdentityKey,
 ) -> Result<PqIdentityPublication<'a>> {
-    if pq_identity_changes(identities)?.generation() != generation {
-        return Err(SignalProtocolError::InvalidState(
-            "PQ identity publication",
-            "identity cache was discarded".into(),
-        ));
-    }
+    let mut publication = attempt
+        .pending
+        .reserve(attempt.generation, address, remote)?;
     let change = identities
         .save_identity_for_new_pq_session(address, &remote)
         .await?;
-    let pending = pq_identity_changes(identities)?;
-    Ok(PqIdentityPublication::new(
-        pending, generation, address, remote, change,
-    ))
+    publication.record_change(change);
+    Ok(publication)
 }
 pub async fn process_prekey_bundle<
     S: SessionStore + ?Sized,
@@ -177,7 +178,10 @@ pub async fn process_prekey_bundle<
                 error.into()
             }
         })?;
-    let pq_generation = pq_identity_generation(identities, bundle.has_kyber_pre_key())?;
+    let pq_identity = bundle
+        .has_kyber_pre_key()
+        .then(|| PqIdentityAttempt::capture(identities).ok_or_else(PqIdentityAttempt::unsupported))
+        .transpose()?;
     let mut checkout = SessionCheckout::load_or_fresh(sessions, address).await?;
     let mut candidate = checkout.record().clone();
     candidate.operate(|record| {
@@ -185,9 +189,9 @@ pub async fn process_prekey_bundle<
         record.install(state);
         Ok(())
     })?;
-    if let Some(generation) = pq_generation {
+    if let Some(attempt) = pq_identity {
         let publication =
-            prepare_pq_identity(identities, generation, address, bundle.identity).await?;
+            prepare_pq_identity(identities, attempt, address, bundle.identity).await?;
         *checkout.record_mut() = candidate;
         checkout.commit().await?;
         return Ok(publication.committed());
@@ -991,13 +995,18 @@ async fn message_decrypt_prekey_using<
             "post-quantum ratchet unsupported".into(),
         ));
     }
-    let pq_generation = pq_identity_generation(identities, message.kyber_pre_key_id().is_some())?;
+    let pq_identity = message
+        .kyber_pre_key_id()
+        .and_then(|_| PqIdentityAttempt::capture(identities));
     let mut checkout = SessionCheckout::load_or_fresh(sessions, address).await?;
     let mut candidate = checkout.record().clone();
     let mut random = RandomAdapter(rng);
     let mut engine = engine::Engine::new(&crypto, &mut random);
     let decrypted = decrypt_existing_prekey(&mut candidate, &mut engine, message)?;
     let existing = decrypted.is_some();
+    let pq_identity = (!existing && message.kyber_pre_key_id().is_some())
+        .then(|| pq_identity.ok_or_else(PqIdentityAttempt::unsupported))
+        .transpose()?;
     let mut consumed_kyber = None;
     let plaintext = if let Some(plaintext) = decrypted {
         plaintext
@@ -1077,7 +1086,7 @@ async fn message_decrypt_prekey_using<
         identities,
         consumed_prekey_id,
         consumed_kyber,
-        pq_generation.filter(|_| !existing),
+        pq_identity,
     )
     .await?;
     Ok(DecryptionResult {

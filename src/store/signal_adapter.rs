@@ -456,7 +456,7 @@ impl IdentityKeyStore for IdentityAdapter {
             .await
     }
 
-    fn pq_identity_changes(&self) -> Option<&PqIdentityChanges> {
+    fn pq_identity_changes(&self) -> Option<Arc<PqIdentityChanges>> {
         Some(self.0.cache.pq_identity_changes())
     }
 

@@ -1,7 +1,7 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, Mutex as SyncMutex, MutexGuard as SyncMutexGuard, OnceLock, Weak};
 
 use async_lock::Mutex;
@@ -912,7 +912,7 @@ pub struct SignalStoreCache {
     pending_session_restores: SyncMutex<Vec<PendingSessionRestore>>,
     identities: Mutex<ByteStoreState>,
     pub identity_continuity: IdentityContinuity,
-    pq_identity_changes: OnceLock<Box<PqIdentityChanges>>,
+    pq_identity_changes: OnceLock<Arc<PqIdentityChanges>>,
     sender_keys: Mutex<SenderKeyStoreState>,
     sender_key_wire_gate: Arc<AtomicBool>,
     /// Fast-path guard for the normally-empty pending distribution map. Warm
@@ -1453,9 +1453,15 @@ impl SignalStoreCache {
         }
     }
 
-    pub fn pq_identity_changes(&self) -> &PqIdentityChanges {
-        self.pq_identity_changes
-            .get_or_init(|| Box::new(PqIdentityChanges::new(self.max_entries)))
+    pub fn pq_identity_changes(&self) -> Arc<PqIdentityChanges> {
+        Arc::clone(self.pq_identity_changes.get_or_init(|| {
+            // The eviction target is soft, including zero. Pending identity
+            // changes need recovery capacity independently of clean cache entries.
+            let limit = self.max_entries.max(DEFAULT_MAX_CACHE_ENTRIES);
+            Arc::new(PqIdentityChanges::new(
+                NonZeroUsize::new(limit).expect("cache limit is nonzero"),
+            ))
+        }))
     }
 
     /// Sizes the session table so that, even at the eviction high watermark,

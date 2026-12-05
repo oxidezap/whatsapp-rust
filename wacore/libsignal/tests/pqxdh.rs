@@ -44,7 +44,7 @@ struct Identities {
     pair: IdentityKeyPair,
     registration: u32,
     known: HashMap<ProtocolAddress, IdentityKey>,
-    pq_identity_changes: PqIdentityChanges,
+    pq_identity_changes: Option<Arc<PqIdentityChanges>>,
 }
 #[async_trait]
 impl IdentityKeyStore for Identities {
@@ -78,8 +78,8 @@ impl IdentityKeyStore for Identities {
     async fn get_identity(&self, address: &ProtocolAddress) -> Result<Option<IdentityKey>> {
         Ok(self.known.get(address).copied())
     }
-    fn pq_identity_changes(&self) -> Option<&PqIdentityChanges> {
-        Some(&self.pq_identity_changes)
+    fn pq_identity_changes(&self) -> Option<Arc<PqIdentityChanges>> {
+        self.pq_identity_changes.clone()
     }
 }
 
@@ -226,7 +226,7 @@ impl Peer {
                 pair,
                 registration: 1000 + seed as u32,
                 known: HashMap::new(),
-                pq_identity_changes: PqIdentityChanges::new(16),
+                pq_identity_changes: Some(Arc::new(PqIdentityChanges::new(16.try_into().unwrap()))),
             },
             prekeys,
             signed: SignedKeys::default(),
@@ -695,6 +695,8 @@ fn failed_kyber_retirement_rolls_back_and_allows_message_retry() {
     let mut alice = Peer::new("alice", 70);
     let mut bob = Peer::new("bob", 71);
     let previous = Peer::new("previous-alice", 72);
+    bob.identities.pq_identity_changes =
+        Some(Arc::new(PqIdentityChanges::new(1.try_into().unwrap())));
     bob.identities.known.insert(
         alice.address.clone(),
         *previous.identities.pair.identity_key(),
@@ -713,6 +715,23 @@ fn failed_kyber_retirement_rolls_back_and_allows_message_retry() {
             .keys
             .contains_key(&key.id())
     );
+
+    let mut other = Peer::new("other-sender", 73);
+    let old_identity = *previous.identities.pair.identity_key();
+    bob.identities
+        .known
+        .insert(other.address.clone(), old_identity);
+    let other_key = bob.add_kyber(4243, false);
+    other
+        .start(&bob.address, &bob.bundle(Some(&other_key)))
+        .unwrap();
+    let other_message = other.send(&bob.address, b"other");
+    assert!(matches!(
+        bob.receive(&other.address, &other_message),
+        Err(SignalProtocolError::InvalidState("PQ identity publication", reason))
+            if reason == "identity recovery is full"
+    ));
+    assert_eq!(bob.identities.known[&other.address], old_identity);
 
     bob.prekeys.kyber.lock().unwrap().fail_retirement = false;
     let result = bob.receive(&alice.address, &message).unwrap();
@@ -782,6 +801,7 @@ fn a_repeated_pq_prekey_message_reuses_the_stored_session() {
     alice.start(&bob.address, &bob.bundle(Some(&key))).unwrap();
     let pq_first = alice.send(&bob.address, b"pq first");
     bob.receive(&alice.address, &pq_first).unwrap();
+    bob.identities.pq_identity_changes = None;
     bob.prekeys.classic.clear();
     let pq_second = alice.send(&bob.address, b"pq second");
     assert!(matches!(
