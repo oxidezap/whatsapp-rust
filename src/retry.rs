@@ -1294,20 +1294,42 @@ impl Client {
         let pq_address = if session_policy == RetrySessionPolicy::AllowPq
             && matches!(route, RetransmissionRoute::Direct)
             && !requester_is_own_device
+            && !chat.is_bot()
+            && !wire_requester.is_bot()
         {
             self.pq_resend_address(&encryption_jid).await
         } else {
             None
         };
-        let pq_session = pq_address.is_some();
-        if !pq_session {
+        let pq_guards = if let Some(address) = pq_address {
+            let account_guard = self.lock_companion_account(&encryption_jid).await;
+            let session_guard = self
+                .session_lock_for(address.as_str())
+                .await
+                .lock_arc()
+                .await;
+            self.signal_cache
+                .has_session(&address, self.persistence_manager.backend_ref())
+                .await?
+                .then_some((account_guard, session_guard))
+        } else {
+            None
+        };
+        let (account_guard, session_guard, pq_session) = if let Some((account, session)) = pq_guards
+        {
+            (account, session, true)
+        } else {
             self.ensure_e2e_sessions_resolved(std::slice::from_ref(&encryption_jid))
                 .await?;
-        }
-        let signal_address = pq_address.unwrap_or_else(|| encryption_jid.to_protocol_address());
-        let account_guard = self.lock_companion_account(&encryption_jid).await;
-        let session_mutex = self.session_lock_for(signal_address.as_str()).await;
-        let session_guard = session_mutex.lock().await;
+            let address = encryption_jid.to_protocol_address();
+            let account = self.lock_companion_account(&encryption_jid).await;
+            let session = self
+                .session_lock_for(address.as_str())
+                .await
+                .lock_arc()
+                .await;
+            (account, session, false)
+        };
         let mut store_adapter = self.signal_adapter();
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let edit = wacore::types::message::EditAttribute::infer_from_message(&message);

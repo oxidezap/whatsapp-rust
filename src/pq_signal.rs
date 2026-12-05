@@ -580,10 +580,15 @@ impl Client {
     ) -> Result<(), SignalProtocolError> {
         let lock = self.session_lock_for(address.as_str()).await;
         let _guard = lock.lock().await;
-        if self
-            .peek_pq_retry_session(address)
-            .await?
-            .is_some_and(|current| std::sync::Arc::ptr_eq(&current, previous))
+        fn base_key(record: &SessionRecord) -> Option<&[u8]> {
+            record.session_state()?.alice_base_key().ok()
+        }
+
+        let Some(current) = self.peek_pq_retry_session(address).await? else {
+            return Ok(());
+        };
+        if std::sync::Arc::ptr_eq(&current, previous)
+            || base_key(&current).is_some_and(|base| Some(base) == base_key(previous))
         {
             self.signal_cache.delete_session(address).await;
         }
@@ -1013,17 +1018,13 @@ mod tests {
         replenish.await.unwrap().unwrap();
     }
 
-    #[tokio::test]
-    async fn a_pq_install_keeps_a_classic_session_that_finished_first() {
+    fn test_pq_bundle(rng: &mut rand::rngs::StdRng) -> wacore::libsignal::protocol::PreKeyBundle {
         use wacore::libsignal::protocol::{KeyPair, PreKeyBundle};
-        let (client, _) = pq_client().await;
-        let peer = wacore_binary::Jid::lid("100000000000089");
-        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
-        let identity = IdentityKeyPair::generate(&mut rng);
-        let signed = KeyPair::generate(&mut rng);
+        let identity = IdentityKeyPair::generate(rng);
+        let signed = KeyPair::generate(rng);
         let signature = identity
             .private_key()
-            .calculate_signature(&signed.public_key.serialize(), &mut rng)
+            .calculate_signature(&signed.public_key.serialize(), rng)
             .unwrap();
         let classic = PreKeyBundle::new(
             42,
@@ -1040,13 +1041,21 @@ mod tests {
             &identity,
             Timestamp::from_epoch_millis(1),
             true,
-            &mut rng,
+            rng,
         )
         .unwrap();
-        let pq = classic
-            .clone()
+        classic
             .with_kyber_pre_key(key.id(), key.public_key(), key.signature())
-            .unwrap();
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_pq_install_keeps_a_classic_session_that_finished_first() {
+        let (client, _) = pq_client().await;
+        let peer = wacore_binary::Jid::lid("100000000000089");
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let pq = test_pq_bundle(&mut rng);
+        let classic = pq.clone().without_kyber_pre_key();
         let mut adapter = client.signal_adapter();
         client
             .install_prekey_bundle_cached(&peer, &classic, &mut adapter, &mut rng)
@@ -1084,6 +1093,226 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pq_primary_rotation_retires_the_classic_session() {
+        let (client, _) = pq_client().await;
+        let peer = wacore_binary::Jid::lid("100000000000089");
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let classic = test_pq_bundle(&mut rng).without_kyber_pre_key();
+        let pq = test_pq_bundle(&mut rng);
+        let mut adapter = client.signal_adapter();
+        client
+            .install_prekey_bundle_cached(&peer, &classic, &mut adapter, &mut rng)
+            .await
+            .unwrap();
+        let pq_address = pq_eligible_address(&peer).unwrap();
+        let change = client
+            .install_prekey_bundle_at(
+                &peer,
+                &pq_address,
+                &pq,
+                &mut adapter,
+                &mut rng,
+                SessionInstallMode::Replace,
+            )
+            .await
+            .unwrap();
+        assert!(change.is_changed());
+        assert!(
+            !client
+                .signal_cache
+                .has_session(
+                    &peer.to_protocol_address(),
+                    client.persistence_manager.backend_ref()
+                )
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn pq_retry_retirement_follows_the_ratchet_across_writes() {
+        use wacore::libsignal::protocol::message_encrypt;
+
+        let (client, _) = pq_client().await;
+        let peer = wacore_binary::Jid::lid("100000000000089");
+        let address = pq_eligible_address(&peer).unwrap();
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let bundle = test_pq_bundle(&mut rng);
+        let mut adapter = client.signal_adapter();
+        client
+            .install_prekey_bundle_at(
+                &peer,
+                &address,
+                &bundle,
+                &mut adapter,
+                &mut rng,
+                SessionInstallMode::Replace,
+            )
+            .await
+            .unwrap();
+        let previous = client
+            .peek_pq_retry_session(&address)
+            .await
+            .unwrap()
+            .unwrap();
+        message_encrypt(
+            b"advance the ratchet",
+            &address,
+            &mut adapter.session_store,
+            &mut adapter.identity_store,
+        )
+        .await
+        .unwrap();
+        client
+            .retire_pq_session_after_classic_retry(&address, &previous)
+            .await
+            .unwrap();
+        assert!(
+            client
+                .peek_pq_retry_session(&address)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn public_classic_decrypt_rejects_a_pq_envelope() {
+        use wacore::libsignal::protocol::{CiphertextMessage, message_encrypt};
+        use wacore::message_processing::EncType;
+
+        let (client, _) = pq_client().await;
+        let peer = wacore_binary::Jid::lid("100000000000089");
+        let address = pq_eligible_address(&peer).unwrap();
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let bundle = test_pq_bundle(&mut rng);
+        let mut adapter = client.signal_adapter();
+        client
+            .install_prekey_bundle_at(
+                &peer,
+                &address,
+                &bundle,
+                &mut adapter,
+                &mut rng,
+                SessionInstallMode::Replace,
+            )
+            .await
+            .unwrap();
+        let ciphertext = message_encrypt(
+            b"scoped envelope",
+            &address,
+            &mut adapter.session_store,
+            &mut adapter.identity_store,
+        )
+        .await
+        .unwrap();
+        let CiphertextMessage::PreKeySignalMessage(ciphertext) = ciphertext else {
+            panic!("new PQ session must send a prekey envelope");
+        };
+        for (kind, wire) in [
+            (EncType::PreKeyMessage, ciphertext.serialized()),
+            (EncType::Message, ciphertext.message().serialized()),
+        ] {
+            assert!(matches!(
+                client.signal().decrypt_message(&peer, kind, wire).await,
+                Err(crate::SignalError::Unsupported(_))
+            ));
+        }
+    }
+
+    async fn test_resend_client() -> (
+        Arc<Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+        wacore_binary::Jid,
+        ProtocolAddress,
+    ) {
+        let (client, transport) = pq_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetAccount(Some(
+                Default::default(),
+            )))
+            .await;
+        let peer = wacore_binary::Jid::lid("100000000000089");
+        let address = pq_eligible_address(&peer).unwrap();
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let bundle = test_pq_bundle(&mut rng);
+        let mut adapter = client.signal_adapter();
+        client
+            .install_prekey_bundle_cached(
+                &peer,
+                &bundle.clone().without_kyber_pre_key(),
+                &mut adapter,
+                &mut rng,
+            )
+            .await
+            .unwrap();
+        client
+            .install_prekey_bundle_at(
+                &peer,
+                &address,
+                &bundle,
+                &mut adapter,
+                &mut rng,
+                SessionInstallMode::Replace,
+            )
+            .await
+            .unwrap();
+        (client, transport, peer, address)
+    }
+
+    fn test_resend_request(
+        chat: wacore_binary::Jid,
+        peer: wacore_binary::Jid,
+    ) -> crate::retry::PreparedRetransmission {
+        let mut message = waproto::whatsapp::Message::default();
+        message.conversation = Some("test resend".into());
+        crate::retry::PreparedRetransmission {
+            scheduled: None,
+            route: crate::retry::RetransmissionRoute::Direct,
+            session_policy: crate::retry::RetrySessionPolicy::AllowPq,
+            chat,
+            wire_requester: peer.clone(),
+            encryption_jid: peer,
+            message,
+            message_id: "RETRY001".into(),
+            retry_count: 1,
+            recipient: None,
+            group_info: None,
+            pre_encoded: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn pq_resend_rechecks_the_session_after_waiting_for_its_lock() {
+        let (client, _, peer, address) = test_resend_client().await;
+        let lock = client.session_lock_for(address.as_str()).await;
+        let guard = lock.lock().await;
+        let resend = client.retransmit_message_prepared(test_resend_request(peer.clone(), peer));
+        futures::pin_mut!(resend);
+        assert!(futures::poll!(&mut resend).is_pending());
+        client.signal_cache.delete_session(&address).await;
+        drop(guard);
+        resend.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bot_dm_resend_remains_classic_after_device_resolution() {
+        let (client, transport, peer, _) = test_resend_client().await;
+        let bot = wacore_binary::Jid::pn("13135550000");
+        client
+            .retransmit_message_prepared(test_resend_request(bot, peer))
+            .await
+            .unwrap();
+        let (_, stanza) = sent(&transport, 0).await;
+        let enc = stanza
+            .get_optional_child("enc")
+            .expect("pairwise ciphertext");
+        assert!(enc.attrs().optional_string("session_type").is_none());
+    }
+
+    #[tokio::test]
     async fn pq_retry_snapshot_propagates_a_backend_failure() {
         use crate::store::release::tests::ProbeBackend;
         use std::sync::atomic::AtomicBool;
@@ -1116,6 +1345,46 @@ mod tests {
         refresh.await.unwrap().unwrap();
 
         let (id, pq) = sent(&transport, 1).await;
+        assert!(pq.get_optional_child("pq_last_resort_key").is_some());
+        answer_iq(&client, &id, &error(&id, 500)).await;
+    }
+
+    #[tokio::test]
+    async fn pq_recovery_runs_when_retry_count_confirms_a_classic_set() {
+        let (client, transport) = pq_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        client
+            .persistence_manager
+            .backend_ref()
+            .set_pq_migrated(true)
+            .await
+            .unwrap();
+        let ensure = tokio::spawn({
+            let client = client.clone();
+            async move { client.ensure_pre_keys().await }
+        });
+        let count = |id: &str, value: &str| {
+            NodeBuilder::new("iq")
+                .attr("type", "result")
+                .attr("id", id)
+                .attr("from", "s.whatsapp.net")
+                .children([NodeBuilder::new("count").attr("value", value).build()])
+                .build()
+        };
+        let (id, get) = sent(&transport, 0).await;
+        assert!(get.get_optional_child("count").is_some());
+        answer_iq(&client, &id, &count(&id, "0")).await;
+
+        let (id, classic) = sent(&transport, 1).await;
+        assert!(classic.get_optional_child("list").is_some());
+        answer_iq(&client, &id, &error(&id, 500)).await;
+
+        let (id, get) = sent(&transport, 2).await;
+        assert!(get.get_optional_child("count").is_some());
+        answer_iq(&client, &id, &count(&id, "1000")).await;
+        ensure.await.unwrap().unwrap();
+
+        let (id, pq) = sent(&transport, 3).await;
         assert!(pq.get_optional_child("pq_last_resort_key").is_some());
         answer_iq(&client, &id, &error(&id, 500)).await;
     }

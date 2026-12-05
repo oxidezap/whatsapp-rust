@@ -4,9 +4,10 @@
 
 use thiserror::Error;
 use wacore::libsignal::protocol::{
-    CiphertextMessage, DecryptionResult, IdentityChange, PreKeyBundle, PreKeySignalMessage,
-    PublicKey, SENDERKEY_MESSAGE_CURRENT_VERSION, SenderKeyDistributionMessage, SenderKeyStore,
-    SignalMessage, SignalProtocolError, UsePQRatchet, message_decrypt, message_encrypt,
+    CIPHERTEXT_MESSAGE_CURRENT_VERSION, CiphertextMessage, DecryptionResult, IdentityChange,
+    PreKeyBundle, PreKeySignalMessage, PublicKey, SENDERKEY_MESSAGE_CURRENT_VERSION,
+    SenderKeyDistributionMessage, SenderKeyStore, SignalMessage, SignalProtocolError, UsePQRatchet,
+    message_decrypt, message_encrypt,
 };
 use wacore::message_processing::EncType;
 use wacore::messages::MessageUtils;
@@ -273,14 +274,6 @@ impl<'a> Signal<'a> {
         let _account_guard = self.client.lock_companion_account(jid).await;
         let lock = self.client.session_lock_for(address.as_str()).await;
         let _guard = lock.lock().await;
-        let _kyber_guard = if matches!(
-            parsed,
-            CiphertextMessage::PreKeySignalMessage(message) if message.kyber_pre_key_id().is_some()
-        ) {
-            Some(self.client.signal_cache.lock_kyber_receive().await)
-        } else {
-            None
-        };
         let mut adapter = self.client.signal_adapter();
         let mut rng = rand::make_rng::<rand::rngs::StdRng>();
         let decrypted = if let Some(provider) = self.client.runtime.crypto_provider() {
@@ -568,7 +561,7 @@ impl<'a> Signal<'a> {
         Ok((enc_type, bytes.into_vec()))
     }
 
-    /// Decrypt a Signal protocol message from a sender.
+    /// Decrypt a classic Signal protocol message from a sender.
     ///
     /// Returns raw padded plaintext. Use [`MessageUtils::unpad_message_ref`]
     /// with the stanza's `v` attribute if WhatsApp message unpadding is needed.
@@ -583,10 +576,14 @@ impl<'a> Signal<'a> {
     ) -> Result<Vec<u8>, SignalError> {
         let parsed = match enc_type {
             EncType::PreKeyMessage => {
-                CiphertextMessage::PreKeySignalMessage(PreKeySignalMessage::try_from(ciphertext)?)
+                let message = PreKeySignalMessage::try_from(ciphertext)?;
+                require_classic_message_version(message.message_version())?;
+                CiphertextMessage::PreKeySignalMessage(message)
             }
             EncType::Message => {
-                CiphertextMessage::SignalMessage(SignalMessage::try_from(ciphertext)?)
+                let message = SignalMessage::try_from(ciphertext)?;
+                require_classic_message_version(message.message_version())?;
+                CiphertextMessage::SignalMessage(message)
             }
             EncType::SenderKey => {
                 return Err(SignalError::Unsupported(
@@ -859,6 +856,16 @@ impl<'a> Signal<'a> {
     /// Get all known device JIDs for the given user JIDs via usync.
     pub async fn get_user_devices(&self, jids: &[Jid]) -> Result<Vec<Jid>, SignalError> {
         Ok(self.client.get_user_devices(jids).await?)
+    }
+}
+
+fn require_classic_message_version(version: u8) -> Result<(), SignalError> {
+    if version == CIPHERTEXT_MESSAGE_CURRENT_VERSION {
+        Ok(())
+    } else {
+        Err(SignalError::Unsupported(
+            "PQ ciphertext requires the scoped message receive path".into(),
+        ))
     }
 }
 

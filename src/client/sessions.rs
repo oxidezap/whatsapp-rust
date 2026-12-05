@@ -503,9 +503,8 @@ impl Client {
         )
         .await?;
 
-        // The old classic session may have the retired registration ID.
-        // Invalidate under the ordinary lock while installing the PQ replacement.
-        if invalidate_classic {
+        // The classic ratchet can still carry the retired registration or identity.
+        if invalidate_classic || (scoped && jid.device == 0 && identity_change.is_changed()) {
             self.signal_cache.delete_session(&ordinary).await;
         }
 

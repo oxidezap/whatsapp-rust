@@ -2212,6 +2212,11 @@ impl Client {
                         (enc_index, enc_type, padding_version),
                         &plaintext,
                     );
+                    if let Some(anchor) = &pq_primary_anchor
+                        && decrypted.identity_change.is_changed()
+                    {
+                        self.signal_cache.delete_session(anchor).await;
+                    }
                     #[cfg(test)]
                     self.inbound_commit_batch
                         .live_retention

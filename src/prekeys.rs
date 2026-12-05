@@ -590,7 +590,7 @@ impl std::fmt::Debug for PreKeyFetchError {
 }
 
 enum ClassicPreKeyUpload {
-    Uploaded,
+    SetAttempted,
     Skipped,
 }
 
@@ -1033,7 +1033,8 @@ impl Client {
         &self,
         force: bool,
         wanted: Option<usize>,
-    ) -> Result<ClassicPreKeyUpload, PreKeyUploadError> {
+        outcome: &mut ClassicPreKeyUpload,
+    ) -> Result<(), PreKeyUploadError> {
         // Decision is should_upload_pre_keys(force, count), but a forced upload short-circuits
         // and skips the server-count IQ entirely: WA Web's handlePreKeyLow uploads
         // unconditionally, so a stale or transiently-failing count must never block or delay
@@ -1043,17 +1044,14 @@ impl Client {
 
             if !should_upload_pre_keys(force, server_count) {
                 log::debug!("Server has {server_count} pre-keys, no upload needed.");
-                return Ok(ClassicPreKeyUpload::Skipped);
+                return Ok(());
             }
 
             log::debug!("Server has {server_count} pre-keys, uploading.");
         }
 
-        match wanted {
-            Some(wanted) => self.upload_pre_keys_inner_with_count(wanted).await,
-            None => self.upload_pre_keys_inner().await,
-        }
-        .map(|()| ClassicPreKeyUpload::Uploaded)
+        let wanted = wanted.unwrap_or_else(|| self.wanted_pre_key_count.load(Ordering::Relaxed));
+        self.upload_pre_keys_inner_with_count(wanted, outcome).await
     }
 
     /// Get-or-generate ONE one-time prekey, mirroring WA Web's
@@ -1216,14 +1214,16 @@ impl Client {
     )]
     async fn upload_pre_keys_inner(&self) -> Result<(), PreKeyUploadError> {
         let wanted = self.wanted_pre_key_count.load(Ordering::Relaxed);
-        self.upload_pre_keys_inner_with_count(wanted).await
+        self.upload_pre_keys_inner_with_count(wanted, &mut ClassicPreKeyUpload::Skipped)
+            .await
     }
 
     async fn upload_pre_keys_inner_with_count(
         &self,
         wanted: usize,
+        outcome: &mut ClassicPreKeyUpload,
     ) -> Result<(), PreKeyUploadError> {
-        self.upload_pre_keys_pass(true, wanted).await
+        self.upload_pre_keys_pass(true, wanted, outcome).await
     }
 
     /// One upload pass. `allow_collapse_retry` permits a single inline rerun
@@ -1235,6 +1235,7 @@ impl Client {
         &self,
         allow_collapse_retry: bool,
         configured: usize,
+        outcome: &mut ClassicPreKeyUpload,
     ) -> Result<(), PreKeyUploadError> {
         // INVARIANT: every caller holds `prekey_upload_lock` (login, prekey-low
         // notification, refresh, digest repair), serializing the watermark math
@@ -1387,7 +1388,7 @@ impl Client {
                     plan.window_start,
                     plan.new_next
                 );
-                return Box::pin(self.upload_pre_keys_pass(false, configured)).await;
+                return Box::pin(self.upload_pre_keys_pass(false, configured, outcome)).await;
             }
             return Err(PreKeyUploadError::new(PreKeyUploadErrorKind::NoPrekey));
         }
@@ -1466,6 +1467,7 @@ impl Client {
             PreKeyUploadError::new(PreKeyUploadErrorKind::FlushAbandonWatermark(error))
         })?;
 
+        *outcome = ClassicPreKeyUpload::SetAttempted;
         self.execute(spec).await?;
 
         // Mark the uploaded prekeys as server-synced. UPDATE semantics: a
@@ -1533,11 +1535,14 @@ impl Client {
         let mut delay_a: u64 = 1;
         let mut delay_b: u64 = 2;
         const MAX_DELAY_SECS: u64 = 610;
+        let mut outcome = ClassicPreKeyUpload::Skipped;
 
         loop {
-            let result = self.upload_pre_keys_with_count(force, wanted).await;
+            let result = self
+                .upload_pre_keys_with_count(force, wanted, &mut outcome)
+                .await;
             match result {
-                Ok(outcome) => {
+                Ok(()) => {
                     log::info!("Pre-key upload succeeded");
                     // Operation-level outcome: one emit per logical upload, not per attempt.
                     wacore::telemetry::prekey_upload("ok");
@@ -1579,7 +1584,7 @@ impl Client {
         let generation = self.connection_generation.load(Ordering::Acquire);
         let outcome = self.upload_pre_keys_with_retry_count(force, wanted).await?;
         drop(guard);
-        if matches!(outcome, ClassicPreKeyUpload::Uploaded)
+        if matches!(outcome, ClassicPreKeyUpload::SetAttempted)
             && self.pq_signal_policy() == crate::pq_signal::PqSignalPolicy::FollowServer
             && let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade())
         {
@@ -2467,6 +2472,7 @@ mod tests {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod window_tests {
+    use super::ClassicPreKeyUpload;
     use wacore::libsignal::protocol::PublicKey;
 
     #[tokio::test]
@@ -2485,7 +2491,7 @@ mod window_tests {
         fail_save.store(true, Ordering::Release);
         let _guard = client.prekey_upload_lock.lock().await;
         let error = client
-            .upload_pre_keys_inner_with_count(5)
+            .upload_pre_keys_inner_with_count(5, &mut ClassicPreKeyUpload::Skipped)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -2512,7 +2518,9 @@ mod window_tests {
         let client = crate::test_utils::create_test_client_with_name("prekey_explicit_count").await;
         client.set_wanted_pre_key_count(5);
 
-        let _ = client.upload_pre_keys_inner_with_count(7).await;
+        let _ = client
+            .upload_pre_keys_inner_with_count(7, &mut ClassicPreKeyUpload::Skipped)
+            .await;
 
         assert_eq!(client.wanted_pre_key_count(), 5);
         assert_eq!(snapshot(&client), (8, 8));
