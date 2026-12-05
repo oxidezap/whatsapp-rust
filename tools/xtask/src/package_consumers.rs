@@ -405,6 +405,7 @@ fn run_staged(
             dry_run: false,
             expected_head: None,
         },
+        None,
     )
 }
 

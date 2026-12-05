@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
     path::Path,
     process::Command,
 };
@@ -464,6 +465,7 @@ pub fn run(
     lane: Lane,
     toolchain: &str,
     preparing_consumers: PreparingConsumers,
+    checkout_build_jobs: Option<NonZeroUsize>,
 ) -> Result<u8> {
     let policy: Policy = serde_json::from_slice(&std::fs::read(root.join(POLICY))?)?;
     let meta: Value = serde_json::from_slice(
@@ -571,6 +573,7 @@ pub fn run(
                 dry_run: false,
                 expected_head: None,
             },
+            checkout_build_jobs,
         ),
     }
 }

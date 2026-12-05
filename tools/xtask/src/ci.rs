@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use serde_json::{Value, json};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use xtask_support::{capture, write};
@@ -46,6 +47,9 @@ pub enum Task {
         /// Delegate only preparing native/MSRV checkout consumers to their CI owner.
         #[arg(long, value_enum, default_value = "local")]
         preparing_consumers: super::compatibility::PreparingConsumers,
+        /// Cargo build job limit for locally executed checkout consumers.
+        #[arg(long)]
+        checkout_build_jobs: Option<NonZeroUsize>,
     },
     /// Verify the exact-head API host result after delegated preparing qualification.
     CompatibilityOwnerResult {
@@ -267,7 +271,7 @@ pub fn run(root: &Path, task: Task) -> Result<u8> {
                 },
             )?;
         }
-        Task::Consumers { task } => return super::consumers::run(root, task),
+        Task::Consumers { task } => return super::consumers::run(root, task, None),
         Task::CompatibilityControls { lane, toolchain } => {
             super::compatibility::controls(root, lane, &toolchain)?;
             return Ok(0);
@@ -277,8 +281,16 @@ pub fn run(root: &Path, task: Task) -> Result<u8> {
             lane,
             toolchain,
             preparing_consumers,
+            checkout_build_jobs,
         } => {
-            return super::compatibility::run(root, release, lane, &toolchain, preparing_consumers);
+            return super::compatibility::run(
+                root,
+                release,
+                lane,
+                &toolchain,
+                preparing_consumers,
+                checkout_build_jobs,
+            );
         }
         Task::PackageConsumers { lane, toolchain } => {
             return super::package_consumers::run(root, lane, &toolchain);
