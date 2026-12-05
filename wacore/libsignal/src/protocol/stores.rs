@@ -164,79 +164,6 @@ impl Drop for PqIdentityPublication<'_> {
     }
 }
 
-#[cfg(test)]
-mod pq_identity_tests {
-    use super::*;
-
-    #[test]
-    fn full_pq_identity_recovery_preserves_existing_changes() {
-        let pending = Arc::new(PqIdentityChanges::new(NonZeroUsize::MIN));
-        let identity = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[7; 32]).unwrap());
-        let generation = pending.generation();
-        let first = ProtocolAddress::new("first", 0.into());
-        let second = ProtocolAddress::new("second", 0.into());
-        let reserve = |address| pending.clone().reserve(generation, address, identity);
-
-        let mut unfinished = reserve(&first).unwrap();
-        assert!(reserve(&second).is_err());
-        unfinished.record_change(IdentityChange::ReplacedExisting);
-        drop(unfinished);
-        assert!(reserve(&second).is_err());
-        assert_eq!(
-            reserve(&first).unwrap().committed(),
-            IdentityChange::ReplacedExisting
-        );
-
-        drop(reserve(&first).unwrap());
-        assert_eq!(
-            reserve(&second).unwrap().committed(),
-            IdentityChange::NewOrUnchanged
-        );
-    }
-
-    #[test]
-    fn cache_reset_fences_in_flight_pq_identity_publications() {
-        let pending = Arc::new(PqIdentityChanges::new(2.try_into().unwrap()));
-        let identity = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[7; 32]).unwrap());
-        let sender = ProtocolAddress::new("sender", 0.into());
-        let other = ProtocolAddress::new("other", 0.into());
-        let reserve = |generation, address| {
-            pending
-                .clone()
-                .reserve(generation, address, identity)
-                .unwrap()
-        };
-        let old = pending.generation();
-        let mut before_reset = reserve(old, &sender);
-        before_reset.record_change(IdentityChange::ReplacedExisting);
-        drop(before_reset);
-        let mut stale = reserve(old, &sender);
-        stale.record_change(IdentityChange::ReplacedExisting);
-        let stale_commit = reserve(old, &other);
-        pending.clear();
-        let current = pending.generation();
-        assert_eq!(
-            reserve(current, &sender).committed(),
-            IdentityChange::NewOrUnchanged
-        );
-
-        drop(stale);
-        assert_eq!(
-            reserve(current, &sender).committed(),
-            IdentityChange::NewOrUnchanged
-        );
-
-        let mut new = reserve(current, &other);
-        new.record_change(IdentityChange::ReplacedExisting);
-        drop(new);
-        assert_eq!(stale_commit.committed(), IdentityChange::NewOrUnchanged);
-        assert_eq!(
-            reserve(current, &other).committed(),
-            IdentityChange::ReplacedExisting
-        );
-    }
-}
-
 // An unhandled handoff returns ownership without allocating a box per checkout.
 #[allow(clippy::large_enum_variant)]
 pub enum SessionCheckoutStoreResult {
@@ -629,5 +556,78 @@ pub(crate) async fn save_identity<I: IdentityKeyStore + ?Sized>(
         answer
     } else {
         store.save_identity(address, identity).await
+    }
+}
+
+#[cfg(test)]
+mod pq_identity_tests {
+    use super::*;
+
+    #[test]
+    fn full_pq_identity_recovery_preserves_existing_changes() {
+        let pending = Arc::new(PqIdentityChanges::new(NonZeroUsize::MIN));
+        let identity = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[7; 32]).unwrap());
+        let generation = pending.generation();
+        let first = ProtocolAddress::new("first", 0.into());
+        let second = ProtocolAddress::new("second", 0.into());
+        let reserve = |address| pending.clone().reserve(generation, address, identity);
+
+        let mut unfinished = reserve(&first).unwrap();
+        assert!(reserve(&second).is_err());
+        unfinished.record_change(IdentityChange::ReplacedExisting);
+        drop(unfinished);
+        assert!(reserve(&second).is_err());
+        assert_eq!(
+            reserve(&first).unwrap().committed(),
+            IdentityChange::ReplacedExisting
+        );
+
+        drop(reserve(&first).unwrap());
+        assert_eq!(
+            reserve(&second).unwrap().committed(),
+            IdentityChange::NewOrUnchanged
+        );
+    }
+
+    #[test]
+    fn cache_reset_fences_in_flight_pq_identity_publications() {
+        let pending = Arc::new(PqIdentityChanges::new(2.try_into().unwrap()));
+        let identity = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[7; 32]).unwrap());
+        let sender = ProtocolAddress::new("sender", 0.into());
+        let other = ProtocolAddress::new("other", 0.into());
+        let reserve = |generation, address| {
+            pending
+                .clone()
+                .reserve(generation, address, identity)
+                .unwrap()
+        };
+        let old = pending.generation();
+        let mut before_reset = reserve(old, &sender);
+        before_reset.record_change(IdentityChange::ReplacedExisting);
+        drop(before_reset);
+        let mut stale = reserve(old, &sender);
+        stale.record_change(IdentityChange::ReplacedExisting);
+        let stale_commit = reserve(old, &other);
+        pending.clear();
+        let current = pending.generation();
+        assert_eq!(
+            reserve(current, &sender).committed(),
+            IdentityChange::NewOrUnchanged
+        );
+
+        drop(stale);
+        assert_eq!(
+            reserve(current, &sender).committed(),
+            IdentityChange::NewOrUnchanged
+        );
+
+        let mut new = reserve(current, &other);
+        new.record_change(IdentityChange::ReplacedExisting);
+        drop(new);
+        assert_eq!(stale_commit.committed(), IdentityChange::NewOrUnchanged);
+        assert_eq!(
+            reserve(current, &other).committed(),
+            IdentityChange::ReplacedExisting
+        );
     }
 }
