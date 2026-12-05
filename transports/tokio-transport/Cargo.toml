@@ -41,6 +41,7 @@ wacore = { workspace = true }
 webpki-roots = "1.0.10"
 
 [dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "time"] }
 tokio-websockets = { version = "0.13.3", features = ["server"] }

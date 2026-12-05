@@ -30,6 +30,7 @@ ureq = { version = "3.3.0", default-features = false, features = [
 wacore = { workspace = true }
 
 [dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 tokio = { workspace = true, features = ["rt", "macros"] }
 
 [lints]
