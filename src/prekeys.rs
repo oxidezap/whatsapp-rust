@@ -1710,6 +1710,7 @@ impl Client {
 
         let local_hash = if response.is_pq_hash() {
             pq_digest_prekey_records(
+                &*self.runtime,
                 identity_bytes,
                 skey_pub_bytes,
                 skey_sig_bytes,
@@ -1766,8 +1767,9 @@ enum PrekeyDigestError {
 /// listed last-resort key must be stored, like the classic prekeys, or the
 /// result is `UnknownPreKey` (here [`PrekeyDigestError::Missing`]).
 async fn pq_digest_prekey_records(
-    identity: &[u8],
-    signed: &[u8],
+    runtime: &dyn wacore::runtime::Runtime,
+    identity: &[u8; 32],
+    signed: &[u8; 32],
     signature: &[u8],
     response: &wacore::iq::prekeys::DigestKeyBundleResponse,
     loaded: Vec<(u32, bytes::Bytes)>,
@@ -1794,34 +1796,37 @@ async fn pq_digest_prekey_records(
     let mut classic = Vec::with_capacity(response.prekey_ids.len());
     for &id in &response.prekey_ids {
         let record = by_id.get(&id).ok_or(PrekeyDigestError::Missing(id))?;
-        classic.push(
-            wacore::prekeys::extract_prekey_public_key(record)
-                .ok_or(PrekeyDigestError::Invalid(id))?,
-        );
+        let public = wacore::prekeys::extract_prekey_public_key(record)
+            .ok_or(PrekeyDigestError::Invalid(id))?;
+        classic.push(record.slice_ref(public));
     }
     let last_resort = match response.pq_last_resort_id {
-        Some(id) => {
-            let record = kyber(backend, id, true).await?;
-            Some((record.public_key(), *record.signature()))
-        }
+        Some(id) => Some(kyber(backend, id, true).await?),
         None => None,
     };
     let mut one_time = Vec::with_capacity(response.pq_prekey_ids.len());
     for &id in &response.pq_prekey_ids {
-        one_time.push((id, kyber(backend, id, false).await?.public_key()));
+        one_time.push((id, kyber(backend, id, false).await?));
     }
-    one_time.sort_by_key(|(id, _)| *id);
+    one_time.sort_unstable_by_key(|(id, _)| *id);
 
-    wacore::prekeys::try_compute_pq_key_bundle_digest(
-        identity,
-        signed,
-        signature,
-        classic.into_iter().map(Ok::<_, PrekeyDigestError>),
-        last_resort
-            .as_ref()
-            .map(|(public, signature)| (public.as_slice(), signature.as_slice())),
-        one_time.iter().map(|(_, public)| public.as_slice()),
-    )
+    let (identity, signed, signature) = (*identity, *signed, signature.to_vec());
+    wacore::runtime::blocking(runtime, move || {
+        let last_resort = last_resort.map(|record| (record.public_key(), *record.signature()));
+        wacore::prekeys::try_compute_pq_key_bundle_digest(
+            &identity,
+            &signed,
+            &signature,
+            classic
+                .iter()
+                .map(|public| Ok::<_, PrekeyDigestError>(public.as_ref())),
+            last_resort
+                .as_ref()
+                .map(|(public, signature)| (public.as_slice(), signature.as_slice())),
+            one_time.into_iter().map(|(_, record)| record.public_key()),
+        )
+    })
+    .await
 }
 
 fn digest_prekey_records(
@@ -1917,6 +1922,7 @@ mod digest_record_tests {
         };
         let loaded = vec![(1, record(1)), (2, record(2))];
         let hash = pq_digest_prekey_records(
+            &crate::runtime_impl::TokioRuntime,
             &[1; 32],
             &[2; 32],
             &[3; 64],
@@ -1944,6 +1950,7 @@ mod digest_record_tests {
         response.pq_prekey_ids = vec![201];
         assert_eq!(
             pq_digest_prekey_records(
+                &crate::runtime_impl::TokioRuntime,
                 &[1; 32],
                 &[2; 32],
                 &[3; 64],
@@ -1957,8 +1964,16 @@ mod digest_record_tests {
         response.pq_prekey_ids = vec![];
         response.pq_last_resort_id = Some(9);
         assert_eq!(
-            pq_digest_prekey_records(&[1; 32], &[2; 32], &[3; 64], &response, loaded, &backend)
-                .await,
+            pq_digest_prekey_records(
+                &crate::runtime_impl::TokioRuntime,
+                &[1; 32],
+                &[2; 32],
+                &[3; 64],
+                &response,
+                loaded,
+                &backend
+            )
+            .await,
             Err(PrekeyDigestError::Missing(9))
         );
     }

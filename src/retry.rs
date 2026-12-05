@@ -2019,6 +2019,7 @@ impl Client {
                 requester_jid,
                 kyber.take(),
                 &bundle,
+                crate::client::SessionInstallMode::ReplacePqAndInvalidateClassic,
                 &mut adapter,
                 &mut rng,
             ))
@@ -2035,6 +2036,7 @@ impl Client {
                 requester_jid,
                 kyber,
                 &bundle,
+                crate::client::SessionInstallMode::Replace,
                 &mut adapter,
                 &mut rng,
             ))
@@ -4413,6 +4415,15 @@ mod tests {
             None,
         );
         let peer = Jid::lid("100000000000089");
+        let classic = peer.to_protocol_address();
+        let backend = client.persistence_manager.backend();
+        backend
+            .put_session(
+                classic.as_str(),
+                &valid_serialized_session(12, vec![0xAA; 32]),
+            )
+            .await
+            .unwrap();
         let receipt = NodeBuilder::new("receipt")
             .attr("from", peer.clone())
             .children([
@@ -4428,13 +4439,19 @@ mod tests {
             .unwrap();
 
         assert!(client.pq_resend_address(&peer).await.is_some());
-        let backend = client.persistence_manager.backend();
         assert!(
             !client
                 .signal_cache
-                .has_session(&peer.to_protocol_address(), backend.as_ref())
+                .has_session(&classic, backend.as_ref())
                 .await
                 .unwrap()
+        );
+        assert!(
+            backend
+                .get_session(classic.as_str())
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 

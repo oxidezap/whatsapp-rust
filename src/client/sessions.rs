@@ -76,9 +76,18 @@ struct EnsureSlot {
 
 /// Which addresses are currently having a session established, keyed by
 /// protocol address. See [`Client::ensure_inflight`] for why this exists.
+type EnsureSlots = std::collections::HashMap<Box<str>, EnsureSlot>;
+
+#[derive(Clone, Copy)]
+enum EnsureScope {
+    Classic,
+    Pq,
+}
+
 #[derive(Default)]
 pub(crate) struct EnsureRegistry {
-    inflight: std::sync::Mutex<std::collections::HashMap<Box<str>, EnsureSlot>>,
+    classic: std::sync::Mutex<EnsureSlots>,
+    pq: std::sync::Mutex<EnsureSlots>,
 }
 
 /// How one `ensure` pass split its input against what was already in flight.
@@ -124,6 +133,7 @@ struct EnsureClaim {
 /// its first await and cannot leave a claim behind.
 struct EnsureLease {
     registry: Arc<EnsureRegistry>,
+    scope: EnsureScope,
     claims: Vec<EnsureClaim>,
 }
 
@@ -150,7 +160,8 @@ impl EnsureLease {
         //
         // Retired here rather than at the lease's drop for the same reason: a
         // claim that outlives its work is a claim a later caller joins.
-        self.registry.complete_and_retire(&finished, &self.claims);
+        self.registry
+            .retire(self.scope, &finished, &self.claims, true);
 
         for address in &finished {
             if let Some(claim) = self
@@ -172,7 +183,8 @@ impl Drop for EnsureLease {
             .filter(|claim| claim.release.is_some())
             .map(|claim| claim.address.clone())
             .collect();
-        self.registry.retire(&outstanding, &self.claims);
+        self.registry
+            .retire(self.scope, &outstanding, &self.claims, false);
     }
 }
 
@@ -182,7 +194,15 @@ impl EnsureRegistry {
     ///
     /// Synchronous and taken in one lock, so two callers racing over the same
     /// address cannot both come away as leader.
-    pub(crate) fn reserve(self: &Arc<Self>, jids: &[Jid]) -> EnsureReservation {
+    fn reserve(self: &Arc<Self>, jids: &[Jid]) -> EnsureReservation {
+        self.reserve_in(EnsureScope::Classic, jids)
+    }
+
+    pub(crate) fn reserve_pq(self: &Arc<Self>, jids: &[Jid]) -> EnsureReservation {
+        self.reserve_in(EnsureScope::Pq, jids)
+    }
+
+    fn reserve_in(self: &Arc<Self>, scope: EnsureScope, jids: &[Jid]) -> EnsureReservation {
         use wacore::types::jid::JidExt;
 
         let mut owned = Vec::with_capacity(jids.len());
@@ -190,7 +210,7 @@ impl EnsureRegistry {
         let mut deferred = Vec::new();
 
         {
-            let mut inflight = self.map();
+            let mut inflight = self.map(scope);
             for jid in jids {
                 let address = jid.to_protocol_address_string().into_boxed_str();
                 match inflight.entry(address) {
@@ -217,6 +237,7 @@ impl EnsureRegistry {
 
         let lease = (!claims.is_empty()).then(|| EnsureLease {
             registry: self.clone(),
+            scope,
             claims,
         });
         EnsureReservation {
@@ -232,10 +253,12 @@ impl EnsureRegistry {
     /// lookups and removals on already-owned values — so a poisoned lock would
     /// mean a panic from elsewhere, and honouring it would strand every address
     /// registered at that moment with no way to ever re-claim them.
-    fn map(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<Box<str>, EnsureSlot>> {
-        self.inflight
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
+    fn map(&self, scope: EnsureScope) -> std::sync::MutexGuard<'_, EnsureSlots> {
+        let slots = match scope {
+            EnsureScope::Classic => &self.classic,
+            EnsureScope::Pq => &self.pq,
+        };
+        slots.lock().unwrap_or_else(|poison| poison.into_inner())
     }
 
     /// Remove these addresses, but only where the registered slot is still the
@@ -245,20 +268,17 @@ impl EnsureRegistry {
     /// which leaves the lease's later drop running against a map another caller
     /// may have re-entered. Removing by address alone would evict that
     /// caller's live claim and let a third one fetch alongside it.
-    fn retire(&self, addresses: &[Box<str>], claims: &[EnsureClaim]) {
-        self.retire_inner(addresses, claims, false);
-    }
-
-    /// [`retire`](Self::retire), publishing completion under the same lock.
-    fn complete_and_retire(&self, addresses: &[Box<str>], claims: &[EnsureClaim]) {
-        self.retire_inner(addresses, claims, true);
-    }
-
-    fn retire_inner(&self, addresses: &[Box<str>], claims: &[EnsureClaim], complete: bool) {
+    fn retire(
+        &self,
+        scope: EnsureScope,
+        addresses: &[Box<str>],
+        claims: &[EnsureClaim],
+        complete: bool,
+    ) {
         if addresses.is_empty() {
             return;
         }
-        let mut inflight = self.map();
+        let mut inflight = self.map(scope);
         for address in addresses {
             let Some(claim) = claims.iter().find(|claim| &claim.address == address) else {
                 continue;
@@ -282,16 +302,39 @@ impl EnsureRegistry {
     /// since nothing else can see inside the registry.
     #[cfg(test)]
     pub(crate) fn any_completed_still_registered(&self) -> bool {
-        self.map()
-            .values()
-            .any(|slot| slot.completed.load(Ordering::Acquire))
+        [EnsureScope::Classic, EnsureScope::Pq]
+            .into_iter()
+            .any(|scope| {
+                self.map(scope)
+                    .values()
+                    .any(|slot| slot.completed.load(Ordering::Acquire))
+            })
     }
 
     /// Number of addresses currently being established. Reported by
     /// `memory_report()`; normally zero.
     pub(crate) fn len(&self) -> usize {
-        self.map().len()
+        [EnsureScope::Classic, EnsureScope::Pq]
+            .into_iter()
+            .map(|scope| self.map(scope).len())
+            .sum()
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn pq_completion_does_not_satisfy_classic_waiters() {
+    let registry = Arc::new(EnsureRegistry::default());
+    let peers = [Jid::lid("100000000000089")];
+    let classic = registry.reserve(&peers);
+    let classic_waiter = registry.reserve(&peers);
+    let mut pq = registry.reserve_pq(&peers);
+    assert_eq!(pq.owned.as_slice(), &peers);
+    let pq_waiter = registry.reserve_pq(&peers);
+    pq.complete(&peers);
+    assert!(pq_waiter.wait().await.is_empty());
+    drop(classic);
+    assert_eq!(classic_waiter.wait().await.as_slice(), &peers);
 }
 
 /// Wait for every leader we deferred to, and report back the addresses whose
@@ -306,6 +349,13 @@ async fn await_leaders(deferred: Vec<(Jid, EnsureSlot)>) -> Vec<Jid> {
         }
     }
     abandoned
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionInstallMode {
+    IfMissing,
+    Replace,
+    ReplacePqAndInvalidateClassic,
 }
 
 impl Client {
@@ -367,16 +417,23 @@ impl Client {
                     &classic,
                     adapter,
                     rng,
-                    true,
+                    SessionInstallMode::Replace,
                 )
                 .await;
         }
-        self.install_prekey_bundle_at(jid, &jid.to_protocol_address(), bundle, adapter, rng, true)
-            .await
+        self.install_prekey_bundle_at(
+            jid,
+            &jid.to_protocol_address(),
+            bundle,
+            adapter,
+            rng,
+            SessionInstallMode::Replace,
+        )
+        .await
     }
 
     /// [`Self::install_prekey_bundle_cached`] at a scoped session address,
-    /// such as the PQ session of `jid`. With `replace` off, a session that
+    /// such as the PQ session of `jid`. In `IfMissing` mode, a session that
     /// another task installed first is kept: concurrent first sends then
     /// share one session instead of replacing each other's.
     pub(crate) async fn install_prekey_bundle_at(
@@ -386,28 +443,41 @@ impl Client {
         bundle: &PreKeyBundle,
         adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
         rng: &mut StdRng,
-        replace: bool,
+        mode: SessionInstallMode,
     ) -> Result<IdentityChange, SignalProtocolError> {
         // `check_prekey_account_identity` reads the account anchor, which
         // recovery replaces under the ordinary primary lock. A companion takes
         // that lock here; a primary installed at a scoped (PQ) address takes
         // it too, before its own lock, as PQ locks always come after classic
         // ones.
-        let _account_guard =
-            if jid.device == 0 && signal_address.as_str() != jid.to_protocol_address().as_str() {
-                Some(
-                    self.session_lock_for(jid.to_protocol_address().as_str())
-                        .await
-                        .lock_arc()
-                        .await,
-                )
-            } else {
-                self.lock_companion_account(jid).await
-            };
+        let ordinary = jid.to_protocol_address();
+        let scoped = signal_address.as_str() != ordinary.as_str();
+        let invalidate_classic =
+            scoped && mode == SessionInstallMode::ReplacePqAndInvalidateClassic;
+        let _account_guard = if jid.device == 0 && scoped {
+            Some(
+                self.session_lock_for(ordinary.as_str())
+                    .await
+                    .lock_arc()
+                    .await,
+            )
+        } else {
+            self.lock_companion_account(jid).await
+        };
+        let classic_guard = if invalidate_classic && jid.device != 0 {
+            Some(
+                self.session_lock_for(ordinary.as_str())
+                    .await
+                    .lock_arc()
+                    .await,
+            )
+        } else {
+            None
+        };
         let session_mutex = self.session_lock_for(signal_address.as_str()).await;
         let session_guard = session_mutex.lock().await;
 
-        if !replace {
+        if mode == SessionInstallMode::IfMissing {
             let backend = self.persistence_manager.backend();
             if self
                 .signal_cache
@@ -431,16 +501,22 @@ impl Client {
         )
         .await?;
 
+        // The old classic session may have the retired registration ID.
+        // Invalidate under the ordinary lock while installing the PQ replacement.
+        if invalidate_classic {
+            self.signal_cache.delete_session(&ordinary).await;
+        }
+
         // A scoped identity is session state, not the account anchor that
         // companion bundles are checked against. A primary reached only
         // through its PQ session would leave that anchor stale after a key
         // change, so the identity this bundle authenticated is published
         // there too, as a classic install of the same bundle would. The
         // ordinary primary lock is held, like for that install.
-        if jid.device == 0 && signal_address.as_str() != jid.to_protocol_address().as_str() {
+        if jid.device == 0 && scoped {
             let anchor = wacore::libsignal::protocol::IdentityKeyStore::save_identity(
                 &mut adapter.identity_store,
-                &jid.to_protocol_address(),
+                &ordinary,
                 bundle.identity_key()?,
             )
             .await?;
@@ -450,6 +526,7 @@ impl Client {
         }
 
         drop(session_guard);
+        drop(classic_guard);
         if identity_change.is_changed() {
             self.react_to_local_identity_change(jid, identity_change);
         }

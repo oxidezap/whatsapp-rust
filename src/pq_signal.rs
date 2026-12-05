@@ -4,7 +4,7 @@
 //! Mirrors WhatsApp Web's `WAWebPQGatingUtils`, `WAWebUploadPQPrekeysJob`,
 //! `WAPQUploadPreKeysProtocol` and the PQ branch of `WAWebHandlePreKeyLow`.
 
-use crate::client::Client;
+use crate::client::{Client, SessionInstallMode};
 use crate::request::IqError;
 use wacore::iq::abprops::web as abprops;
 use wacore::iq::prekeys::{KyberPreKeyNode, PqPreKeyAddSpec, PqPreKeySetSpec};
@@ -497,6 +497,7 @@ impl Client {
         requester: &wacore_binary::Jid,
         kyber: Option<KyberPreKeyNode>,
         classic: &wacore::libsignal::protocol::PreKeyBundle,
+        mode: SessionInstallMode,
         adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
         rng: &mut rand::rngs::StdRng,
     ) -> bool {
@@ -526,7 +527,7 @@ impl Client {
             }
         };
         match self
-            .install_prekey_bundle_at(requester, &address, &bundle, adapter, rng, true)
+            .install_prekey_bundle_at(requester, &address, &bundle, adapter, rng, mode)
             .await
         {
             Ok(_) => {
@@ -585,7 +586,7 @@ impl Client {
             return classic;
         }
 
-        let mut reservation = self.ensure_inflight.reserve(&candidates);
+        let mut reservation = self.ensure_inflight.reserve_pq(&candidates);
         let mut fetch = Vec::new();
         let mut satisfied = Vec::new();
         for device in std::mem::take(&mut reservation.owned) {
@@ -608,70 +609,72 @@ impl Client {
                 _ => classic.push(device),
             }
         }
-        reservation.complete(&satisfied);
-        if fetch.is_empty() {
-            classic.extend(reservation.wait().await);
-            return classic;
-        }
-        let mut adapter = self.signal_adapter();
-        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
-        let mut installed_devices = Vec::with_capacity(fetch.len());
-        for batch in fetch.chunks(crate::session::SESSION_CHECK_BATCH_SIZE) {
-            let outcome = match self
-                .fetch_pre_keys_scoped(
-                    batch,
-                    Some(wacore::iq::prekeys::PreKeyFetchReason::Identity),
-                    true,
-                )
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    log::warn!("PQ prekey fetch failed, using classic sessions: {error}");
-                    classic.extend_from_slice(batch);
-                    continue;
-                }
-            };
-            for device in batch {
-                let Some(bundle) = outcome.bundles.get(device) else {
-                    classic.push(device.clone());
-                    continue;
-                };
-                let installed = match pq_eligible_address(device) {
-                    Some(pq_address) if bundle.has_kyber_pre_key() => self
-                        .install_prekey_bundle_at(
-                            device,
-                            &pq_address,
-                            bundle,
-                            &mut adapter,
-                            &mut rng,
-                            false,
-                        )
-                        .await
-                        .map(drop),
-                    _ => self
-                        .install_prekey_bundle_cached(device, bundle, &mut adapter, &mut rng)
-                        .await
-                        .map(drop),
-                };
-                match installed {
-                    Ok(()) => installed_devices.push(device.clone()),
+        if !fetch.is_empty() {
+            let mut adapter = self.signal_adapter();
+            let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+            for batch in fetch.chunks(crate::session::SESSION_CHECK_BATCH_SIZE) {
+                let outcome = match self
+                    .fetch_pre_keys_scoped(
+                        batch,
+                        Some(wacore::iq::prekeys::PreKeyFetchReason::Identity),
+                        true,
+                    )
+                    .await
+                {
+                    Ok(outcome) => outcome,
                     Err(error) => {
-                        log::warn!(
-                            "Failed to build a session for {} from a PQ fetch: {error}",
-                            device.observe()
-                        );
+                        log::warn!("PQ prekey fetch failed, using classic sessions: {error}");
+                        classic.extend_from_slice(batch);
+                        continue;
+                    }
+                };
+                for device in batch {
+                    let Some(bundle) = outcome.bundles.get(device) else {
                         classic.push(device.clone());
+                        continue;
+                    };
+                    let installed = match pq_eligible_address(device) {
+                        Some(pq_address) if bundle.has_kyber_pre_key() => self
+                            .install_prekey_bundle_at(
+                                device,
+                                &pq_address,
+                                bundle,
+                                &mut adapter,
+                                &mut rng,
+                                SessionInstallMode::IfMissing,
+                            )
+                            .await
+                            .map(drop),
+                        _ => self
+                            .install_prekey_bundle_at(
+                                device,
+                                &device.to_protocol_address(),
+                                bundle,
+                                &mut adapter,
+                                &mut rng,
+                                SessionInstallMode::IfMissing,
+                            )
+                            .await
+                            .map(drop),
+                    };
+                    match installed {
+                        Ok(()) => satisfied.push(device.clone()),
+                        Err(error) => {
+                            log::warn!(
+                                "Failed to build a session for {} from a PQ fetch: {error}",
+                                device.observe()
+                            );
+                            classic.push(device.clone());
+                        }
                     }
                 }
             }
         }
-        // Durable before the send uses them, as the classic establish path
-        // flushes. Batch-safe for the same reason: this can run mid-drain.
-        if !installed_devices.is_empty() {
-            self.flush_signal_cache_batch_safe_logged("PQ session ensure", None)
-                .await;
-            reservation.complete(&installed_devices);
+        if !satisfied.is_empty() {
+            match self.flush_signal_cache_batch_safe().await {
+                Ok(()) => reservation.complete(&satisfied),
+                Err(error) => log::warn!("Failed to flush sessions during PQ ensure: {error}"),
+            }
         }
         classic.extend(reservation.wait().await);
         classic

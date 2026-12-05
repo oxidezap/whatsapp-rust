@@ -132,7 +132,7 @@ pub fn try_compute_pq_key_bundle_digest<'a, E>(
     signed_prekey_signature: &[u8],
     prekey_pubkeys: impl IntoIterator<Item = Result<&'a [u8], E>>,
     kyber_last_resort: Option<(&[u8], &[u8])>,
-    kyber_pubkeys: impl IntoIterator<Item = &'a [u8]>,
+    kyber_pubkeys: impl IntoIterator<Item = impl AsRef<[u8]>>,
 ) -> Result<[u8; 32], E> {
     use sha2::Digest;
     let mut hasher = sha2::Sha256::new();
