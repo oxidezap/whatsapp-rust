@@ -4,8 +4,8 @@ use super::*;
 use async_trait::async_trait;
 use portable_atomic::AtomicBool;
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, PoisonError},
+    collections::VecDeque,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,11 +27,60 @@ impl SessionCheckoutKey {
 
 /// Identity changes whose session checkout did not finish. Share this with
 /// every identity adapter for the same store so a retry can report the change.
+pub struct PqIdentityChanges {
+    max_entries: usize,
+    state: Mutex<PqIdentityChangeState>,
+}
+
 #[derive(Default)]
-pub struct PqIdentityChanges(Mutex<HashMap<ProtocolAddress, (IdentityKey, IdentityChange)>>);
+struct PqIdentityChangeState {
+    generation: u64,
+    pending: VecDeque<PendingPqIdentityChange>,
+}
+
+struct PendingPqIdentityChange {
+    address: ProtocolAddress,
+    identity: IdentityKey,
+    change: IdentityChange,
+}
+
+impl PqIdentityChangeState {
+    fn remove(&mut self, address: &ProtocolAddress) -> Option<PendingPqIdentityChange> {
+        let index = self
+            .pending
+            .iter()
+            .position(|entry| &entry.address == address)?;
+        self.pending.remove(index)
+    }
+}
+
+impl PqIdentityChanges {
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            state: Mutex::new(PqIdentityChangeState::default()),
+        }
+    }
+
+    /// Invalidate incomplete publications when the host discards its store cache.
+    pub fn clear(&self) {
+        let mut state = self.lock();
+        state.generation = state.generation.wrapping_add(1);
+        state.pending = VecDeque::new();
+    }
+
+    fn lock(&self) -> MutexGuard<'_, PqIdentityChangeState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+}
 
 pub(super) struct PqIdentityPublication<'a> {
     pending: &'a PqIdentityChanges,
+    generation: u64,
     address: &'a ProtocolAddress,
     identity: IdentityKey,
     change: IdentityChange,
@@ -40,12 +89,14 @@ pub(super) struct PqIdentityPublication<'a> {
 impl<'a> PqIdentityPublication<'a> {
     pub(super) fn new(
         pending: &'a PqIdentityChanges,
+        generation: u64,
         address: &'a ProtocolAddress,
         identity: IdentityKey,
         change: IdentityChange,
     ) -> Self {
         Self {
             pending,
+            generation,
             address,
             identity,
             change,
@@ -53,15 +104,13 @@ impl<'a> PqIdentityPublication<'a> {
     }
 
     pub(super) fn committed(mut self) -> IdentityChange {
-        let pending = self
-            .pending
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(self.address);
         let change = std::mem::take(&mut self.change);
-        match pending {
-            Some((identity, prior)) if identity == self.identity && !change.is_changed() => prior,
+        let mut state = self.pending.lock();
+        if state.generation != self.generation {
+            return IdentityChange::NewOrUnchanged;
+        }
+        match state.remove(self.address) {
+            Some(prior) if prior.identity == self.identity && !change.is_changed() => prior.change,
             _ => change,
         }
     }
@@ -69,13 +118,91 @@ impl<'a> PqIdentityPublication<'a> {
 
 impl Drop for PqIdentityPublication<'_> {
     fn drop(&mut self) {
-        if self.change.is_changed() {
-            self.pending
-                .0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(self.address.clone(), (self.identity, self.change));
+        if !self.change.is_changed() || self.pending.max_entries == 0 {
+            return;
         }
+        let mut state = self.pending.lock();
+        if state.generation != self.generation {
+            return;
+        }
+        state.remove(self.address);
+        if state.pending.len() == self.pending.max_entries {
+            state.pending.pop_front();
+        }
+        state.pending.push_back(PendingPqIdentityChange {
+            address: self.address.clone(),
+            identity: self.identity,
+            change: self.change,
+        });
+    }
+}
+
+#[cfg(test)]
+mod pq_identity_tests {
+    use super::*;
+
+    #[test]
+    fn failed_pq_checkouts_keep_bounded_identity_recovery() {
+        let pending = PqIdentityChanges::new(2);
+        let identity = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[7; 32]).unwrap());
+        let addresses =
+            ["first", "second", "third"].map(|name| ProtocolAddress::new(name, 0.into()));
+        let generation = pending.generation();
+        for address in &addresses {
+            drop(PqIdentityPublication::new(
+                &pending,
+                generation,
+                address,
+                identity,
+                IdentityChange::ReplacedExisting,
+            ));
+        }
+        for (index, address) in addresses.iter().enumerate() {
+            let reported = PqIdentityPublication::new(
+                &pending,
+                generation,
+                address,
+                identity,
+                IdentityChange::NewOrUnchanged,
+            )
+            .committed();
+            assert_eq!(reported.is_changed(), index != 0);
+        }
+    }
+
+    #[test]
+    fn cache_reset_fences_in_flight_pq_identity_publications() {
+        let pending = PqIdentityChanges::new(2);
+        let identity = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[7; 32]).unwrap());
+        let address = ProtocolAddress::new("sender", 0.into());
+        let publication = |generation, change| {
+            PqIdentityPublication::new(&pending, generation, &address, identity, change)
+        };
+        let old = pending.generation();
+        drop(publication(old, IdentityChange::ReplacedExisting));
+        let stale = publication(old, IdentityChange::ReplacedExisting);
+        pending.clear();
+        let current = pending.generation();
+        assert_eq!(
+            publication(current, IdentityChange::NewOrUnchanged).committed(),
+            IdentityChange::NewOrUnchanged
+        );
+
+        drop(stale);
+        assert_eq!(
+            publication(current, IdentityChange::NewOrUnchanged).committed(),
+            IdentityChange::NewOrUnchanged
+        );
+
+        drop(publication(current, IdentityChange::ReplacedExisting));
+        assert_eq!(
+            publication(old, IdentityChange::ReplacedExisting).committed(),
+            IdentityChange::NewOrUnchanged
+        );
+        assert_eq!(
+            publication(current, IdentityChange::NewOrUnchanged).committed(),
+            IdentityChange::ReplacedExisting
+        );
     }
 }
 

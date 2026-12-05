@@ -33,11 +33,11 @@ async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore +
     identities: &mut I,
     consumed_prekey: Option<PreKeyId>,
     consumed_kyber: Option<KyberPreKeyId>,
-    new_pq: bool,
+    pq_generation: Option<u64>,
 ) -> Result<IdentityChange> {
-    if new_pq {
+    if let Some(generation) = pq_generation {
         let remote = check_received_identity(&candidate, address, identities).await?;
-        let publication = prepare_pq_identity(identities, address, remote).await?;
+        let publication = prepare_pq_identity(identities, generation, address, remote).await?;
         *checkout.record_mut() = candidate;
         checkout
             .commit_received_with_kyber(consumed_prekey, consumed_kyber)
@@ -83,23 +83,43 @@ async fn check_received_identity<I: IdentityKeyStore + ?Sized>(
     Ok(remote)
 }
 
-async fn prepare_pq_identity<'a, I: IdentityKeyStore + ?Sized>(
-    identities: &'a mut I,
-    address: &'a ProtocolAddress,
-    remote: IdentityKey,
-) -> Result<PqIdentityPublication<'a>> {
-    let unsupported = || {
+fn pq_identity_changes<I: IdentityKeyStore + ?Sized>(identities: &I) -> Result<&PqIdentityChanges> {
+    identities.pq_identity_changes().ok_or_else(|| {
         SignalProtocolError::InvalidState(
             "PQ identity publication",
             "identity store requires PQ change recovery".into(),
         )
-    };
-    identities.pq_identity_changes().ok_or_else(unsupported)?;
+    })
+}
+
+fn pq_identity_generation<I: IdentityKeyStore + ?Sized>(
+    identities: &I,
+    is_pq: bool,
+) -> Result<Option<u64>> {
+    is_pq
+        .then(|| pq_identity_changes(identities).map(PqIdentityChanges::generation))
+        .transpose()
+}
+
+async fn prepare_pq_identity<'a, I: IdentityKeyStore + ?Sized>(
+    identities: &'a mut I,
+    generation: u64,
+    address: &'a ProtocolAddress,
+    remote: IdentityKey,
+) -> Result<PqIdentityPublication<'a>> {
+    if pq_identity_changes(identities)?.generation() != generation {
+        return Err(SignalProtocolError::InvalidState(
+            "PQ identity publication",
+            "identity cache was discarded".into(),
+        ));
+    }
     let change = identities
         .save_identity_for_new_pq_session(address, &remote)
         .await?;
-    let pending = identities.pq_identity_changes().ok_or_else(unsupported)?;
-    Ok(PqIdentityPublication::new(pending, address, remote, change))
+    let pending = pq_identity_changes(identities)?;
+    Ok(PqIdentityPublication::new(
+        pending, generation, address, remote, change,
+    ))
 }
 pub async fn process_prekey_bundle<
     S: SessionStore + ?Sized,
@@ -157,6 +177,7 @@ pub async fn process_prekey_bundle<
                 error.into()
             }
         })?;
+    let pq_generation = pq_identity_generation(identities, bundle.has_kyber_pre_key())?;
     let mut checkout = SessionCheckout::load_or_fresh(sessions, address).await?;
     let mut candidate = checkout.record().clone();
     candidate.operate(|record| {
@@ -164,8 +185,9 @@ pub async fn process_prekey_bundle<
         record.install(state);
         Ok(())
     })?;
-    if bundle.has_kyber_pre_key() {
-        let publication = prepare_pq_identity(identities, address, bundle.identity).await?;
+    if let Some(generation) = pq_generation {
+        let publication =
+            prepare_pq_identity(identities, generation, address, bundle.identity).await?;
         *checkout.record_mut() = candidate;
         checkout.commit().await?;
         return Ok(publication.committed());
@@ -969,6 +991,7 @@ async fn message_decrypt_prekey_using<
             "post-quantum ratchet unsupported".into(),
         ));
     }
+    let pq_generation = pq_identity_generation(identities, message.kyber_pre_key_id().is_some())?;
     let mut checkout = SessionCheckout::load_or_fresh(sessions, address).await?;
     let mut candidate = checkout.record().clone();
     let mut random = RandomAdapter(rng);
@@ -1054,7 +1077,7 @@ async fn message_decrypt_prekey_using<
         identities,
         consumed_prekey_id,
         consumed_kyber,
-        used_kyber_prekey_id.is_some(),
+        pq_generation.filter(|_| !existing),
     )
     .await?;
     Ok(DecryptionResult {

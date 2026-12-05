@@ -226,7 +226,7 @@ impl Peer {
                 pair,
                 registration: 1000 + seed as u32,
                 known: HashMap::new(),
-                pq_identity_changes: PqIdentityChanges::default(),
+                pq_identity_changes: PqIdentityChanges::new(16),
             },
             prekeys,
             signed: SignedKeys::default(),

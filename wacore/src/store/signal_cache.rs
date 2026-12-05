@@ -1454,7 +1454,8 @@ impl SignalStoreCache {
     }
 
     pub fn pq_identity_changes(&self) -> &PqIdentityChanges {
-        self.pq_identity_changes.get_or_init(Box::default)
+        self.pq_identity_changes
+            .get_or_init(|| Box::new(PqIdentityChanges::new(self.max_entries)))
     }
 
     /// Sizes the session table so that, even at the eviction high watermark,
@@ -3529,6 +3530,9 @@ impl SignalStoreCache {
         let _flush_guard = self.flush_lock.lock().await;
         {
             let mut sessions = self.sessions.lock().await;
+            if let Some(pending) = self.pq_identity_changes.get() {
+                pending.clear();
+            }
             let mut pending = self.pending_session_restores();
             let generation = self.session_recovery_generation.load(Ordering::Acquire);
             pending.clear();
