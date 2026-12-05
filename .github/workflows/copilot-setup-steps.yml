@@ -50,14 +50,17 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-install-action-
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-copilot
+          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Fetch Rust dependencies
         run: cargo fetch
 
       - name: Wait for mock server
-        run: cargo xt ci workflow wait-for-mock
+        run: mbx xt ci workflow wait-for-mock
       - name: Export mock server URL
         run: |
           echo "MOCK_SERVER_URL=wss://127.0.0.1:8080/ws/chat" >> "$GITHUB_ENV"

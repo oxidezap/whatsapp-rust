@@ -25,4 +25,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.0
-      - run: cargo check --locked -p whatsapp-rust --lib
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-native-${{ matrix.runner }}
+          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
+      - run: mbx check --locked -p whatsapp-rust --lib

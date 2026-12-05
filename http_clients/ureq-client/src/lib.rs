@@ -3,9 +3,11 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use async_trait::async_trait;
+use rustls::crypto::CryptoProvider;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
+use ureq::tls::{TlsConfig, TlsConfigBuilder};
 use wacore::net::HttpError;
 type Result<T> = std::result::Result<T, HttpError>;
 use wacore::net::{HttpClient, HttpRequest, HttpResponse, StreamingHttpResponse, UploadBody};
@@ -160,8 +162,9 @@ impl UreqHttpClient {
 
     /// Create a client with a pre-configured [`ureq::Agent`].
     ///
-    /// This lets you configure proxy support, custom TLS, timeouts,
-    /// or any other agent-level settings externally.
+    /// The agent retains its own TLS and connection policy. For HTTPS, configure
+    /// its TLS provider explicitly, install a process-wide rustls provider, or
+    /// build its TLS configuration with [`Self::tls_config_builder`].
     pub fn with_agent(agent: ureq::Agent) -> Self {
         Self {
             agent,
@@ -169,6 +172,32 @@ impl UreqHttpClient {
             // A custom agent's buffer/pool sizes are opaque — don't guess.
             is_default_agent: false,
             requested: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Start from the SDK's TLS settings when building a custom agent.
+    ///
+    /// An application-installed rustls provider takes precedence over AWS-LC
+    /// and Ring, in that order. With neither feature enabled, HTTPS requires
+    /// an application-supplied provider.
+    ///
+    /// ```
+    /// use whatsapp_rust_ureq_http_client::UreqHttpClient;
+    ///
+    /// let agent = ureq::Agent::config_builder()
+    ///     .max_idle_connections(16)
+    ///     .max_idle_connections_per_host(16)
+    ///     .tls_config(UreqHttpClient::tls_config_builder().build())
+    ///     .build()
+    ///     .new_agent();
+    /// let client = UreqHttpClient::with_agent(agent);
+    /// ```
+    pub fn tls_config_builder() -> TlsConfigBuilder {
+        let builder =
+            TlsConfig::builder().disable_verification(cfg!(feature = "danger-skip-tls-verify"));
+        match tls_provider() {
+            Some(provider) => builder.unversioned_rustls_crypto_provider(provider),
+            None => builder,
         }
     }
 
@@ -194,11 +223,29 @@ impl Default for UreqHttpClient {
     }
 }
 
-fn build_agent() -> ureq::Agent {
-    use ureq::config::Config;
+#[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
+static BUILT_IN_PROVIDER: std::sync::LazyLock<Arc<CryptoProvider>> =
+    std::sync::LazyLock::new(|| {
+        #[cfg(feature = "aws-lc-rs")]
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+        let provider = rustls::crypto::ring::default_provider();
+        Arc::new(provider)
+    });
 
-    #[allow(unused_mut)]
-    let mut builder = Config::builder()
+fn tls_provider() -> Option<Arc<CryptoProvider>> {
+    if let Some(provider) = CryptoProvider::get_default() {
+        return Some(Arc::clone(provider));
+    }
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
+    return Some(Arc::clone(&BUILT_IN_PROVIDER));
+
+    #[cfg(not(any(feature = "ring", feature = "aws-lc-rs")))]
+    None
+}
+
+fn build_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
         // 16 KB per buffer instead of the 128 KB default.
         // WA API payloads are small JSON; media uses streaming I/O.
         .input_buffer_size(INPUT_BUFFER_BYTES as usize)
@@ -210,15 +257,10 @@ fn build_agent() -> ureq::Agent {
         // the SDK's 20s version-fetch timeout before trying the other family.
         // Leave time for DNS and the response; retain both IP families and
         // avoid racing blocking workers that cannot be cancelled on drop.
-        .timeout_connect(Some(std::time::Duration::from_secs(10)));
-
-    #[cfg(feature = "danger-skip-tls-verify")]
-    {
-        use ureq::tls::TlsConfig;
-        builder = builder.tls_config(TlsConfig::builder().disable_verification(true).build());
-    }
-
-    builder.build().into()
+        .timeout_connect(Some(std::time::Duration::from_secs(10)))
+        .tls_config(UreqHttpClient::tls_config_builder().build())
+        .build()
+        .new_agent()
 }
 
 /// Deliver 4xx/5xx as a response instead of `ureq::Error::StatusCode`.
@@ -1622,5 +1664,26 @@ mod tests {
             3,
         );
         assert!(err.is_err(), "only POST is allowed for upload streaming");
+    }
+
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
+    #[test]
+    fn default_agent_uses_selected_provider_without_installing_it() {
+        let client = UreqHttpClient::new();
+        let provider = client
+            .agent
+            .config()
+            .tls_config()
+            .unversioned_rustls_crypto_provider()
+            .as_ref()
+            .unwrap();
+        assert!(Arc::ptr_eq(provider, &BUILT_IN_PROVIDER));
+        let expected = if cfg!(feature = "aws-lc-rs") {
+            "AwsLcRs"
+        } else {
+            "Ring"
+        };
+        assert_eq!(format!("{:?}", provider.key_provider), expected);
+        assert!(CryptoProvider::get_default().is_none());
     }
 }

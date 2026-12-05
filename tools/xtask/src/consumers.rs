@@ -3,7 +3,8 @@ use anyhow::{Context, Result, ensure};
 use clap::{Subcommand, ValueEnum};
 use serde::Deserialize;
 use std::collections::BTreeSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
+use std::num::NonZeroUsize;
 use std::path::{Component, Path};
 use std::process::Command;
 use std::time::Instant;
@@ -462,7 +463,7 @@ fn configure_cargo(command: &mut Command, root: &Path, lane: Lane, build_jobs: O
         );
 }
 
-pub fn run(root: &Path, task: Task) -> Result<u8> {
+pub fn run(root: &Path, task: Task, build_jobs: Option<NonZeroUsize>) -> Result<u8> {
     let consumers: Vec<Consumer> = serde_json::from_slice(&std::fs::read(root.join(REGISTRY))?)?;
     validate(root, &consumers)?;
     let Task::Run {
@@ -491,7 +492,9 @@ pub fn run(root: &Path, task: Task) -> Result<u8> {
     }
     let mut count = 0;
     let mut first_failure = 0;
-    let build_jobs = std::env::var_os("CARGO_BUILD_JOBS");
+    let build_jobs = build_jobs
+        .map(|jobs| OsString::from(jobs.to_string()))
+        .or_else(|| std::env::var_os("CARGO_BUILD_JOBS"));
     if !dry_run {
         println!(
             "[{lane:?}] Cargo build jobs: {:?}",
@@ -774,6 +777,34 @@ mod tests {
                 .any(|arg| arg == "--all-features" || arg == "--lib")
         );
     }
+    #[test]
+    fn wasm_links_the_sdk_binaries_and_the_typed_requests_probe() {
+        let consumers: Vec<Consumer> =
+            serde_json::from_str(include_str!("../consumers.json")).unwrap();
+        let consumer = consumers
+            .iter()
+            .find(|consumer| consumer.manifest == "tests/api-consumer/Cargo.toml")
+            .unwrap();
+        let release_build = |features: &[&str]| {
+            consumer
+                .commands
+                .iter()
+                .find(|invocation| {
+                    invocation.lanes.contains(&Lane::Wasm)
+                        && invocation.mode == Mode::Build
+                        && invocation.release
+                        && invocation.features == features
+                })
+                .unwrap()
+        };
+        let sdk = release_build(&["sdk"]);
+        assert!(sdk.bin.is_none() && sdk.test.is_none() && !sdk.lib);
+        assert_eq!(
+            release_build(&["requests"]).bin.as_deref(),
+            Some("requests_probe")
+        );
+    }
+
     #[test]
     fn negative_controls_require_the_specific_failure_and_reject_success() {
         let expected = ExpectedFailure {
