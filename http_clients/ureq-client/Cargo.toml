@@ -9,15 +9,24 @@ repository = "https://github.com/oxidezap/whatsapp-rust"
 description = "Ureq-based HTTP client implementation for whatsapp-rust"
 
 [features]
-default = []
+default = ["ring"]
+# Use `ring` as the rustls crypto provider (default).
+ring = ["dep:rustls", "rustls/ring"]
+# Use `aws-lc-rs` as the rustls crypto provider (supports post-quantum key exchange).
+# Takes precedence over `ring` when both features are enabled.
+aws-lc-rs = ["dep:rustls", "rustls/aws-lc-rs"]
 # Skip TLS certificate verification (for testing with mock servers)
 danger-skip-tls-verify = []
 
 [dependencies]
 async-trait = { workspace = true }
+rustls = { version = "0.23", default-features = false, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt"] }
-ureq = { version = "3.3.0", default-features = false, features = ["rustls"] }
+ureq = { version = "3.3.0", default-features = false, features = [
+    "rustls-no-provider",
+    "rustls-webpki-roots",
+] }
 wacore = { workspace = true }
 
 [dev-dependencies]

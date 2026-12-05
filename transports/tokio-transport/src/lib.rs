@@ -15,7 +15,9 @@ use bytes::Bytes;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use log::{debug, warn};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
+#[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
+use std::sync::Once;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::Mutex;
 use tokio_websockets::{ClientBuilder, Message, WebSocketStream};
@@ -155,6 +157,7 @@ fn transport_resource_estimate() -> wacore::stats::TransportResourceReport {
     }
 }
 
+#[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
 static CRYPTO_PROVIDER_INIT: Once = Once::new();
 
 #[cfg(not(feature = "danger-skip-tls-verify"))]
@@ -186,11 +189,21 @@ fn size_for_one_host(mut config: rustls::ClientConfig) -> rustls::ClientConfig {
 /// hosts it still works, but only the most recent ones keep their tickets; size
 /// it back up if that is the shape you need.
 ///
-/// On first call, installs `ring` as the global rustls crypto provider
-/// (no-op if one is already installed).
+/// On first call, installs a fallback global rustls crypto provider matching
+/// the enabled provider feature (`aws-lc-rs`, or `ring` by default) if none is
+/// installed yet. When neither provider feature is enabled, the application must
+/// install a process-wide [`rustls::crypto::CryptoProvider`] before calling this
+/// function.
 pub fn default_tls_connector() -> Connector {
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     CRYPTO_PROVIDER_INIT.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            #[cfg(feature = "aws-lc-rs")]
+            let provider = rustls::crypto::aws_lc_rs::default_provider();
+            #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+            let provider = rustls::crypto::ring::default_provider();
+            let _ = provider.install_default();
+        }
     });
 
     #[cfg(feature = "danger-skip-tls-verify")]
@@ -804,8 +817,10 @@ mod tests {
         );
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     struct TcpDialer;
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     #[async_trait]
     impl StreamDialer for TcpDialer {
         async fn dial(&self, host: &str, port: u16) -> Result<BoxedStream, TokioTransportError> {
@@ -815,6 +830,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     fn with_test_dialer(
         factory: TokioWebSocketTransportFactory,
         custom: bool,
@@ -826,6 +842,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     async fn attempt_dial(factory: &mut TokioWebSocketTransportFactory) {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -838,16 +855,19 @@ mod tests {
         .expect("local dial timed out");
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     #[tokio::test]
     async fn the_default_connector_is_retained_across_dials() {
         check_default_connector_retention(false).await;
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     #[tokio::test]
     async fn custom_dials_retain_the_default_connector() {
         check_default_connector_retention(true).await;
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     async fn check_default_connector_retention(custom: bool) {
         let mut factory = with_test_dialer(TokioWebSocketTransportFactory::new(), custom);
         assert!(factory.default_connector.get().is_none());
@@ -869,6 +889,7 @@ mod tests {
         ));
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     fn rustls_config(connector: &Connector) -> &Arc<rustls::ClientConfig> {
         match connector {
             Connector::Rustls(tls) => tls.config(),
@@ -885,12 +906,14 @@ mod tests {
         assert_eq!(cache.kx_hint(&name), Some(rustls::NamedGroup::X25519));
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     #[derive(Debug)]
     struct TicketStore {
         cache: rustls::client::ClientSessionMemoryCache,
         received: tokio::sync::Semaphore,
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     impl TicketStore {
         fn new() -> Arc<Self> {
             Arc::new(Self {
@@ -900,6 +923,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     impl rustls::client::ClientSessionStore for TicketStore {
         fn set_kx_hint(
             &self,
@@ -949,6 +973,32 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
+    fn test_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+        #[cfg(feature = "aws-lc-rs")]
+        {
+            Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+        }
+        #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+        {
+            Arc::new(rustls::crypto::ring::default_provider())
+        }
+    }
+
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
+    #[test]
+    fn default_tls_connector_installs_enabled_provider() {
+        let connector = default_tls_connector();
+        assert!(matches!(connector, Connector::Rustls(_)));
+        let installed = rustls::crypto::CryptoProvider::get_default()
+            .expect("default crypto provider must be installed");
+        #[cfg(feature = "aws-lc-rs")]
+        assert_eq!(format!("{:?}", installed.key_provider), "AwsLcRs");
+        #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+        assert_eq!(format!("{:?}", installed.key_provider), "Ring");
+    }
+
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     fn tls_server_config(
         name: &str,
     ) -> (
@@ -957,38 +1007,36 @@ mod tests {
     ) {
         let rcgen::CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec![name.into()]).unwrap();
-        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![cert.der().clone()],
-            rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
-        )
-        .unwrap();
+        let mut config = rustls::ServerConfig::builder_with_provider(test_crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+            )
+            .unwrap();
         config.send_tls13_tickets = 1;
         (Arc::new(config), cert.der().clone())
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     fn trusted_connector(
         cert: rustls::pki_types::CertificateDer<'static>,
         store: &Arc<TicketStore>,
     ) -> tokio_rustls::TlsConnector {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert).unwrap();
-        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut config = rustls::ClientConfig::builder_with_provider(test_crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
         config.resumption = rustls::client::Resumption::store(store.clone());
         tokio_rustls::TlsConnector::from(Arc::new(config))
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     async fn tls_dial(
         listener: &tokio::net::TcpListener,
         server_config: &Arc<rustls::ServerConfig>,
@@ -1038,16 +1086,19 @@ mod tests {
         .expect("local TLS dial timed out")
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     #[tokio::test]
     async fn shared_factories_retain_tls_sessions_across_ed_and_ports() {
         check_shared_tls_sessions(false).await;
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     #[tokio::test]
     async fn custom_dials_retain_selected_connector_and_tls_sessions() {
         check_shared_tls_sessions(true).await;
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     async fn check_shared_tls_sessions(custom: bool) {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let (server_config, cert) = tls_server_config("127.0.0.1");
@@ -1120,6 +1171,7 @@ mod tests {
         .expect("shared TLS factory test timed out");
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     #[tokio::test]
     async fn tls_rejects_untrusted_certificates_and_wrong_server_names() {
         let (server_config, cert) = tls_server_config("localhost");
@@ -1167,6 +1219,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     #[tokio::test]
     async fn direct_rustls_connector_sends_dns_sni_and_checks_hostname() {
         let (server_config, cert) = tls_server_config("localhost");
@@ -1210,8 +1263,10 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     struct RoutedDialer(std::net::SocketAddr);
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     #[async_trait]
     impl StreamDialer for RoutedDialer {
         async fn dial(&self, host: &str, port: u16) -> Result<BoxedStream, TokioTransportError> {
@@ -1221,6 +1276,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     #[tokio::test]
     async fn custom_dials_use_the_url_hostname_for_sni_and_verification() {
         let (server_config, cert) = tls_server_config("localhost");
@@ -1292,6 +1348,7 @@ mod tests {
 
     /// The retained default must stay unbuilt when the caller supplied one:
     /// building it anyway would pay for a TLS config nothing ever dials with.
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     #[tokio::test]
     async fn a_custom_connector_leaves_the_default_unbuilt() {
         let mut factory =
@@ -1313,6 +1370,7 @@ mod tests {
     /// place it matters. `ws://` keeps the listener plain: `connect()` routes
     /// that scheme through `Connector::Plain` and ignores our TLS connector.
     /// The connect itself always fails, because the listener answers nothing.
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     async fn captured_upgrade_request(
         factory: TokioWebSocketTransportFactory,
         custom: bool,
@@ -1343,6 +1401,7 @@ mod tests {
         Ok(server.await??)
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     #[tokio::test]
     async fn direct_and_custom_upgrade_requests_are_equivalent() {
         let direct = captured_upgrade_request(TokioWebSocketTransportFactory::new(), false)
@@ -1364,6 +1423,7 @@ mod tests {
         assert_eq!(stable_headers(&direct), stable_headers(&custom));
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     #[tokio::test]
     async fn upgrade_carries_the_web_origin_by_default() -> Result<(), Box<dyn std::error::Error>> {
         for custom in [false, true] {
@@ -1378,6 +1438,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     #[tokio::test]
     async fn with_origin_replaces_the_default() -> Result<(), Box<dyn std::error::Error>> {
         for custom in [false, true] {
@@ -1395,6 +1456,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
     #[tokio::test]
     async fn without_origin_omits_the_header() -> Result<(), Box<dyn std::error::Error>> {
         for custom in [false, true] {

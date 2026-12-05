@@ -197,6 +197,15 @@ impl Default for UreqHttpClient {
 fn build_agent() -> ureq::Agent {
     use ureq::config::Config;
 
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        #[cfg(feature = "aws-lc-rs")]
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+        let provider = rustls::crypto::ring::default_provider();
+        let _ = provider.install_default();
+    }
+
     #[allow(unused_mut)]
     let mut builder = Config::builder()
         // 16 KB per buffer instead of the 128 KB default.
@@ -1622,5 +1631,17 @@ mod tests {
             3,
         );
         assert!(err.is_err(), "only POST is allowed for upload streaming");
+    }
+
+    #[cfg(any(feature = "ring", feature = "aws-lc-rs"))]
+    #[test]
+    fn default_provider_matches_enabled_feature_precedence() {
+        let _client = UreqHttpClient::new();
+        let installed = rustls::crypto::CryptoProvider::get_default()
+            .expect("default crypto provider must be installed");
+        #[cfg(feature = "aws-lc-rs")]
+        assert_eq!(format!("{:?}", installed.key_provider), "AwsLcRs");
+        #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+        assert_eq!(format!("{:?}", installed.key_provider), "Ring");
     }
 }

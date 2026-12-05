@@ -9,7 +9,12 @@ repository = "https://github.com/oxidezap/whatsapp-rust"
 description = "Tokio-based WebSocket transport for whatsapp-rust"
 
 [features]
-default = []
+default = ["ring"]
+# Use `ring` as the rustls crypto provider (default).
+ring = ["rustls/ring", "tokio-rustls/ring", "tokio-websockets/ring"]
+# Use `aws-lc-rs` as the rustls crypto provider (supports post-quantum key exchange).
+# Takes precedence over `ring` when both features are enabled.
+aws-lc-rs = ["rustls/aws-lc-rs", "tokio-rustls/aws-lc-rs", "tokio-websockets/aws_lc_rs"]
 # Raw byte streams; Noise and WhatsApp framing remain in wacore.
 tcp = ["tokio/net", "tokio/io-util", "tokio/macros"]
 # Skip TLS certificate verification (for testing with mock servers)
@@ -23,14 +28,14 @@ bytes = { workspace = true }
 futures-util = { version = "0.3.33", default-features = false, features = ["sink", "alloc", "std"] }
 http = "1.5.0"
 log = { workspace = true }
-rustls = { version = "0.23", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
-tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring"] }
+tokio-rustls = { version = "0.26.4", default-features = false }
 tokio-websockets = { version = "0.13.3", features = [
     "client",
     "rustls-bring-your-own-connector",
     "rand",
-    "ring",
+    "sha1_smol",
 ] }
 wacore = { workspace = true }
 webpki-roots = "1.0.10"
