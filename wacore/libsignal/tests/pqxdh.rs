@@ -14,11 +14,11 @@ use wacore_libsignal::engine::kem;
 use wacore_libsignal::protocol::{
     CiphertextMessage, DecryptionResult, Direction, IdentityChange, IdentityKey, IdentityKeyPair,
     IdentityKeyStore, KYBER_PRE_KEY_ID_LIMIT, KeyPair, KyberPreKeyId, KyberPreKeyRecord,
-    KyberPreKeyStore, PreKeyBundle, PreKeyId, PreKeyRecord, PreKeySignalMessage, PreKeyStore,
-    PrivateKey, ProtocolAddress, SessionCheckoutKey, SessionCheckoutStoreResult, SessionRecord,
-    SessionStore, SignalMessage, SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord,
-    SignedPreKeyStore, Timestamp, UsePQRatchet, error::Result, message_decrypt, message_encrypt,
-    process_prekey_bundle,
+    KyberPreKeyStore, PqIdentityChanges, PreKeyBundle, PreKeyId, PreKeyRecord, PreKeySignalMessage,
+    PreKeyStore, PrivateKey, ProtocolAddress, SessionCheckoutKey, SessionCheckoutStoreResult,
+    SessionRecord, SessionStore, SignalMessage, SignalProtocolError, SignedPreKeyId,
+    SignedPreKeyRecord, SignedPreKeyStore, Timestamp, UsePQRatchet, error::Result, message_decrypt,
+    message_encrypt, process_prekey_bundle,
 };
 
 fn vectors() -> Value {
@@ -44,6 +44,7 @@ struct Identities {
     pair: IdentityKeyPair,
     registration: u32,
     known: HashMap<ProtocolAddress, IdentityKey>,
+    pq_identity_changes: PqIdentityChanges,
 }
 #[async_trait]
 impl IdentityKeyStore for Identities {
@@ -58,11 +59,13 @@ impl IdentityKeyStore for Identities {
         address: &ProtocolAddress,
         identity: &IdentityKey,
     ) -> Result<IdentityChange> {
-        let changed = self
-            .known
-            .insert(address.clone(), *identity)
-            .is_some_and(|previous| previous != *identity);
-        Ok(IdentityChange::from_changed(changed))
+        Ok(match self.known.insert(address.clone(), *identity) {
+            Some(previous) if previous != *identity => IdentityChange::ReplacedExistingWithKeys {
+                previous,
+                current: *identity,
+            },
+            _ => IdentityChange::NewOrUnchanged,
+        })
     }
     async fn is_trusted_identity(
         &self,
@@ -74,6 +77,9 @@ impl IdentityKeyStore for Identities {
     }
     async fn get_identity(&self, address: &ProtocolAddress) -> Result<Option<IdentityKey>> {
         Ok(self.known.get(address).copied())
+    }
+    fn pq_identity_changes(&self) -> Option<&PqIdentityChanges> {
+        Some(&self.pq_identity_changes)
     }
 }
 
@@ -220,6 +226,7 @@ impl Peer {
                 pair,
                 registration: 1000 + seed as u32,
                 known: HashMap::new(),
+                pq_identity_changes: PqIdentityChanges::default(),
             },
             prekeys,
             signed: SignedKeys::default(),
@@ -687,6 +694,11 @@ fn kyber_prekey_ids_stay_below_the_three_byte_limit() {
 fn failed_kyber_retirement_rolls_back_and_allows_message_retry() {
     let mut alice = Peer::new("alice", 70);
     let mut bob = Peer::new("bob", 71);
+    let previous = Peer::new("previous-alice", 72);
+    bob.identities.known.insert(
+        alice.address.clone(),
+        *previous.identities.pair.identity_key(),
+    );
     let key = bob.add_kyber(4242, false);
     bob.prekeys.kyber.lock().unwrap().fail_retirement = true;
     alice.start(&bob.address, &bob.bundle(Some(&key))).unwrap();
@@ -705,6 +717,13 @@ fn failed_kyber_retirement_rolls_back_and_allows_message_retry() {
     bob.prekeys.kyber.lock().unwrap().fail_retirement = false;
     let result = bob.receive(&alice.address, &message).unwrap();
     assert_eq!(result.plaintext, b"hi");
+    assert_eq!(
+        result.identity_change.keys(),
+        Some((
+            *previous.identities.pair.identity_key(),
+            *alice.identities.pair.identity_key()
+        ))
+    );
     assert_eq!(result.used_kyber_prekey_id, Some(key.id()));
     assert!(
         !bob.prekeys
@@ -715,6 +734,10 @@ fn failed_kyber_retirement_rolls_back_and_allows_message_retry() {
             .contains_key(&key.id())
     );
     assert_eq!(bob.session_version(&alice.address), 4);
+    let followup = alice.send(&bob.address, b"again");
+    let result = bob.receive(&alice.address, &followup).unwrap();
+    assert_eq!(result.plaintext, b"again");
+    assert_eq!(result.identity_change, IdentityChange::NewOrUnchanged);
 }
 
 /// A classic and a PQ session with the same peer share one record on the

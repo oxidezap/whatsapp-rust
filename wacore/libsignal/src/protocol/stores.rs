@@ -3,7 +3,10 @@ use super::error::Result;
 use super::*;
 use async_trait::async_trait;
 use portable_atomic::AtomicBool;
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, PoisonError},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionCheckoutKey {
@@ -21,6 +24,61 @@ impl SessionCheckoutKey {
         self.token
     }
 }
+
+/// Identity changes whose session checkout did not finish. Share this with
+/// every identity adapter for the same store so a retry can report the change.
+#[derive(Default)]
+pub struct PqIdentityChanges(Mutex<HashMap<ProtocolAddress, (IdentityKey, IdentityChange)>>);
+
+pub(super) struct PqIdentityPublication<'a> {
+    pending: &'a PqIdentityChanges,
+    address: &'a ProtocolAddress,
+    identity: IdentityKey,
+    change: IdentityChange,
+}
+
+impl<'a> PqIdentityPublication<'a> {
+    pub(super) fn new(
+        pending: &'a PqIdentityChanges,
+        address: &'a ProtocolAddress,
+        identity: IdentityKey,
+        change: IdentityChange,
+    ) -> Self {
+        Self {
+            pending,
+            address,
+            identity,
+            change,
+        }
+    }
+
+    pub(super) fn committed(mut self) -> IdentityChange {
+        let pending = self
+            .pending
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(self.address);
+        let change = std::mem::take(&mut self.change);
+        match pending {
+            Some((identity, prior)) if identity == self.identity && !change.is_changed() => prior,
+            _ => change,
+        }
+    }
+}
+
+impl Drop for PqIdentityPublication<'_> {
+    fn drop(&mut self) {
+        if self.change.is_changed() {
+            self.pending
+                .0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(self.address.clone(), (self.identity, self.change));
+        }
+    }
+}
+
 // An unhandled handoff returns ownership without allocating a box per checkout.
 #[allow(clippy::large_enum_variant)]
 pub enum SessionCheckoutStoreResult {
@@ -131,6 +189,11 @@ pub trait IdentityKeyStore: ThreadSafe {
         identity: &IdentityKey,
     ) -> Result<IdentityChange> {
         self.save_identity(address, identity).await
+    }
+    /// Shared recovery state for new PQ sessions. The host serializes
+    /// operations for the same session address through checkout completion.
+    fn pq_identity_changes(&self) -> Option<&PqIdentityChanges> {
+        None
     }
     async fn is_trusted_identity(
         &self,

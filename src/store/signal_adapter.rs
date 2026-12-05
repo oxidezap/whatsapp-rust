@@ -71,8 +71,8 @@ pub(crate) mod strict_identity_fixture {
 }
 use wacore::libsignal::protocol::{
     Direction, IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore, KyberPreKeyId,
-    KyberPreKeyRecord, KyberPreKeyStore, PreKeyId, PreKeyRecord, PreKeyStore, ProtocolAddress,
-    SessionCheckoutKey, SessionCheckoutStoreResult, SessionRecord, SessionStore,
+    KyberPreKeyRecord, KyberPreKeyStore, PqIdentityChanges, PreKeyId, PreKeyRecord, PreKeyStore,
+    ProtocolAddress, SessionCheckoutKey, SessionCheckoutStoreResult, SessionRecord, SessionStore,
     SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore,
 };
 
@@ -454,6 +454,10 @@ impl IdentityKeyStore for IdentityAdapter {
             .cache
             .save_identity_durable(&anchor, identity, self.0.device().backend.as_ref())
             .await
+    }
+
+    fn pq_identity_changes(&self) -> Option<&PqIdentityChanges> {
+        Some(self.0.cache.pq_identity_changes())
     }
 
     // Boxing a future whose whole body is `Ok(true)` costs an allocation per

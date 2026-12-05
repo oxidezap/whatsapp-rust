@@ -9,8 +9,8 @@ use portable_atomic::{AtomicBool, AtomicU64, Ordering};
 use rand::RngExt;
 
 use crate::libsignal::protocol::{
-    IdentityChange, IdentityKey, ProtocolAddress, PublicKey, SenderKeyRecord, SessionCheckoutKey,
-    SessionCheckoutStoreResult, SessionRecord, SignalProtocolError,
+    IdentityChange, IdentityKey, PqIdentityChanges, ProtocolAddress, PublicKey, SenderKeyRecord,
+    SessionCheckoutKey, SessionCheckoutStoreResult, SessionRecord, SignalProtocolError,
 };
 use crate::libsignal::store::sender_key_name::SenderKeyName;
 use crate::store::traits::SignalStore;
@@ -912,6 +912,7 @@ pub struct SignalStoreCache {
     pending_session_restores: SyncMutex<Vec<PendingSessionRestore>>,
     identities: Mutex<ByteStoreState>,
     pub identity_continuity: IdentityContinuity,
+    pq_identity_changes: OnceLock<Box<PqIdentityChanges>>,
     sender_keys: Mutex<SenderKeyStoreState>,
     sender_key_wire_gate: Arc<AtomicBool>,
     /// Fast-path guard for the normally-empty pending distribution map. Warm
@@ -1444,11 +1445,16 @@ impl SignalStoreCache {
             pending_session_restores: SyncMutex::new(Vec::new()),
             identities: Mutex::new(ByteStoreState::new()),
             identity_continuity: IdentityContinuity::default(),
+            pq_identity_changes: OnceLock::new(),
             sender_keys: Mutex::new(sender_keys),
             has_pending_sender_key_distributions: AtomicBool::new(false),
             sender_key_locks: Mutex::new(HashMap::new()),
             max_entries,
         }
+    }
+
+    pub fn pq_identity_changes(&self) -> &PqIdentityChanges {
+        self.pq_identity_changes.get_or_init(Box::default)
     }
 
     /// Sizes the session table so that, even at the eviction high watermark,

@@ -35,7 +35,16 @@ async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore +
     consumed_kyber: Option<KyberPreKeyId>,
     new_pq: bool,
 ) -> Result<IdentityChange> {
-    let change = accept_received_identity(&candidate, address, identities, new_pq).await?;
+    if new_pq {
+        let remote = check_received_identity(&candidate, address, identities).await?;
+        let publication = prepare_pq_identity(identities, address, remote).await?;
+        *checkout.record_mut() = candidate;
+        checkout
+            .commit_received_with_kyber(consumed_prekey, consumed_kyber)
+            .await?;
+        return Ok(publication.committed());
+    }
+    let change = accept_received_identity(&candidate, address, identities).await?;
     // The original session remains recoverable until the identity step succeeds.
     *checkout.record_mut() = candidate;
     checkout
@@ -49,8 +58,16 @@ async fn accept_received_identity<I: IdentityKeyStore + ?Sized>(
     record: &SessionRecord,
     address: &ProtocolAddress,
     identities: &mut I,
-    new_pq: bool,
 ) -> Result<IdentityChange> {
+    let remote = check_received_identity(record, address, identities).await?;
+    save_identity(identities, address, &remote).await
+}
+
+async fn check_received_identity<I: IdentityKeyStore + ?Sized>(
+    record: &SessionRecord,
+    address: &ProtocolAddress,
+    identities: &mut I,
+) -> Result<IdentityKey> {
     // Authentication selects the session, including an archive-only record.
     // Its identity governs trust and the identity row update.
     let remote = record
@@ -63,13 +80,26 @@ async fn accept_received_identity<I: IdentityKeyStore + ?Sized>(
             address.clone().into(),
         ));
     }
-    if new_pq {
-        identities
-            .save_identity_for_new_pq_session(address, &remote)
-            .await
-    } else {
-        save_identity(identities, address, &remote).await
-    }
+    Ok(remote)
+}
+
+async fn prepare_pq_identity<'a, I: IdentityKeyStore + ?Sized>(
+    identities: &'a mut I,
+    address: &'a ProtocolAddress,
+    remote: IdentityKey,
+) -> Result<PqIdentityPublication<'a>> {
+    let unsupported = || {
+        SignalProtocolError::InvalidState(
+            "PQ identity publication",
+            "identity store requires PQ change recovery".into(),
+        )
+    };
+    identities.pq_identity_changes().ok_or_else(unsupported)?;
+    let change = identities
+        .save_identity_for_new_pq_session(address, &remote)
+        .await?;
+    let pending = identities.pq_identity_changes().ok_or_else(unsupported)?;
+    Ok(PqIdentityPublication::new(pending, address, remote, change))
 }
 pub async fn process_prekey_bundle<
     S: SessionStore + ?Sized,
@@ -134,13 +164,13 @@ pub async fn process_prekey_bundle<
         record.install(state);
         Ok(())
     })?;
-    let change = if bundle.has_kyber_pre_key() {
-        identities
-            .save_identity_for_new_pq_session(address, &bundle.identity)
-            .await?
-    } else {
-        save_identity(identities, address, &bundle.identity).await?
-    };
+    if bundle.has_kyber_pre_key() {
+        let publication = prepare_pq_identity(identities, address, bundle.identity).await?;
+        *checkout.record_mut() = candidate;
+        checkout.commit().await?;
+        return Ok(publication.committed());
+    }
+    let change = save_identity(identities, address, &bundle.identity).await?;
     *checkout.record_mut() = candidate;
     checkout.commit().await?;
     Ok(change)
@@ -810,7 +840,7 @@ async fn message_decrypt_signal_using<
         SignalReceiveUpdate::Current(_) => checkout.record(),
         SignalReceiveUpdate::Archived(candidate) => candidate,
     };
-    accept_received_identity(selected, address, identities, false).await?;
+    accept_received_identity(selected, address, identities).await?;
     match update {
         SignalReceiveUpdate::Current(update) => {
             checkout.record_mut().commit_current_receive(update)
