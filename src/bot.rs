@@ -1008,9 +1008,10 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     ///   default agent retains 3 idle connections and 2 per host, which one bot
     ///   fills and a fleet contends over: 8 concurrent workers sharing the
     ///   default agent reused 79% of their connections where a client each
-    ///   reused 95%. Size the pool for the fleet — build a `ureq::Agent` with
-    ///   **both** `max_idle_connections` and `max_idle_connections_per_host` at
-    ///   the intended concurrency, and pass `UreqHttpClient::with_agent(agent)`.
+    ///   reused 95%. Set both `max_idle_connections` and
+    ///   `max_idle_connections_per_host` for the intended concurrency. Use
+    ///   `UreqHttpClient::tls_config_builder()` for the agent's TLS settings,
+    ///   then pass it to `UreqHttpClient::with_agent`.
     ///   Both, because a fleet's media requests converge on the same CDN
     ///   authority, so the per-host cap binds first and raising only the global
     ///   one changes nothing. Sized that way the reuse rate comes back to 95%

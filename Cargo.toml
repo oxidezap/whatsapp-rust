@@ -224,6 +224,20 @@ default = [
     "ureq-client",
     "tokio-native",
     "signal",
+    "ring",
+]
+# Rustls crypto provider forwarded to the Tokio transport and ureq HTTP client.
+# `ring` stays in `default` for existing builds; disable default features and
+# enable `aws-lc-rs` (or neither, when installing a process-wide
+# `rustls::crypto::CryptoProvider`) to build the HTTP and WebSocket adapters
+# without `ring`. The DTLS stack still uses `ring` with `voip`.
+ring = [
+    "whatsapp-rust-tokio-transport?/ring",
+    "whatsapp-rust-ureq-http-client?/ring",
+]
+aws-lc-rs = [
+    "whatsapp-rust-tokio-transport?/aws-lc-rs",
+    "whatsapp-rust-ureq-http-client?/aws-lc-rs",
 ]
 ureq-client = ["dep:whatsapp-rust-ureq-http-client"]
 tokio-transport = ["dep:whatsapp-rust-tokio-transport"]
@@ -328,8 +342,8 @@ waproto = { workspace = true }
 subtle = { workspace = true, optional = true }
 zeroize = { workspace = true }
 whatsapp-rust-sqlite-storage = { path = "./storages/sqlite-storage", version = "0.8.0", optional = true, default-features = false }
-whatsapp-rust-tokio-transport = { path = "./transports/tokio-transport", version = "0.8.0", optional = true }
-whatsapp-rust-ureq-http-client = { path = "./http_clients/ureq-client", version = "0.8.0", optional = true }
+whatsapp-rust-tokio-transport = { path = "./transports/tokio-transport", version = "0.8.0", optional = true, default-features = false }
+whatsapp-rust-ureq-http-client = { path = "./http_clients/ureq-client", version = "0.8.0", optional = true, default-features = false }
 
 # wasm32-unknown-unknown has no default getrandom backend, so make the browser
 # one available (the only valid choice there) to build the crate standalone:
