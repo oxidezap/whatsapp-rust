@@ -70,10 +70,10 @@ pub(crate) mod strict_identity_fixture {
     }
 }
 use wacore::libsignal::protocol::{
-    Direction, IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore, PreKeyId,
-    PreKeyRecord, PreKeyStore, ProtocolAddress, SessionCheckoutKey, SessionCheckoutStoreResult,
-    SessionRecord, SessionStore, SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord,
-    SignedPreKeyStore,
+    Direction, IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore, KyberPreKeyId,
+    KyberPreKeyRecord, KyberPreKeyStore, PqIdentityChanges, PreKeyId, PreKeyRecord, PreKeyStore,
+    ProtocolAddress, SessionCheckoutKey, SessionCheckoutStoreResult, SessionRecord, SessionStore,
+    SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore,
 };
 
 use wacore::libsignal::store::record_helpers as wacore_record;
@@ -308,6 +308,32 @@ impl SessionStore for SessionAdapter {
         )
     }
 
+    fn supports_atomic_kyber_retirement(&self) -> bool {
+        self.0.device().backend.supports_atomic_kyber_retirement()
+    }
+
+    fn try_store_received_pq_session_from_checkout(
+        &mut self,
+        address: &ProtocolAddress,
+        record: SessionRecord,
+        checkout: Option<SessionCheckoutKey>,
+        had_session: bool,
+        consumed_prekey: Option<PreKeyId>,
+        consumed_kyber: KyberPreKeyId,
+    ) -> SessionCheckoutStoreResult {
+        let Some(checkout) = checkout else {
+            return SessionCheckoutStoreResult::Unhandled(record);
+        };
+        self.0.cache.restore_session_with_consumed_prekeys(
+            address,
+            record,
+            checkout,
+            had_session,
+            consumed_prekey.map(Into::into),
+            Some(consumed_kyber.into()),
+        )
+    }
+
     async fn complete_session_checkout(&mut self) {
         self.0.cache.complete_session_checkout().await;
     }
@@ -406,6 +432,32 @@ impl IdentityKeyStore for IdentityAdapter {
                 .save_identity(address, identity, self.0.device().backend.as_ref())
                 .await
         })
+    }
+
+    async fn save_identity_for_new_pq_session(
+        &mut self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        let Some(ordinary) = address.name().strip_suffix("_pq").filter(|name| {
+            name.parse::<wacore_binary::Jid>()
+                .is_ok_and(|jid| jid.server == wacore_binary::Server::Lid && jid.device == 0)
+        }) else {
+            return self.save_identity(address, identity).await;
+        };
+        let anchor = ProtocolAddress::from_writer(address.device_id(), |name| {
+            name.push_str(ordinary);
+        });
+        // A failed scoped lookup must leave the old anchor for the retry to replace.
+        self.save_identity(address, identity).await?;
+        self.0
+            .cache
+            .save_identity_durable(&anchor, identity, self.0.device().backend.as_ref())
+            .await
+    }
+
+    fn pq_identity_changes(&self) -> Option<Arc<PqIdentityChanges>> {
+        Some(self.0.cache.pq_identity_changes())
     }
 
     // Boxing a future whose whole body is `Ok(true)` costs an allocation per
@@ -532,6 +584,34 @@ impl PreKeyStore for PreKeyAdapter {
             .remove_prekey(prekey_id.into())
             .await
             .map_err(signal_err("backend"))
+    }
+    fn kyber_prekeys(&mut self) -> Option<&mut dyn KyberPreKeyStore> {
+        if self.0.device().backend.supports_kyber_prekeys() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl KyberPreKeyStore for PreKeyAdapter {
+    async fn get_kyber_pre_key(
+        &self,
+        id: KyberPreKeyId,
+    ) -> Result<KyberPreKeyRecord, SignalProtocolError> {
+        let device = self.0.device();
+        if self.0.cache.kyber_prekey_consumed(id.into()).await {
+            return Err(SignalProtocolError::InvalidKyberPreKeyId);
+        }
+        let row = device
+            .backend
+            .load_kyber_prekey(id.into())
+            .await
+            .map_err(signal_err("backend"))?
+            .ok_or(SignalProtocolError::InvalidKyberPreKeyId)?;
+        KyberPreKeyRecord::deserialize(&row.record).map_err(record_read_err)
     }
 }
 
@@ -966,6 +1046,58 @@ mod tests {
         let backend: Arc<dyn crate::store::Backend> = Arc::new(InMemoryBackend::new());
         let device = test_persistence_manager(backend).await;
         SignalProtocolStoreAdapter::new(device.clone(), Arc::new(SignalStoreCache::new()))
+    }
+
+    #[tokio::test]
+    async fn pq_anchor_change_survives_scoped_identity_load_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let backend = probe.backend.clone();
+        let fail = Arc::new(AtomicBool::new(false));
+        probe.fail_before_method = Some(("load_identity", fail.clone()));
+        let ordinary = ProtocolAddress::new("123456789@lid", 0.into());
+        let scoped = ProtocolAddress::new("123456789@lid_pq", 0.into());
+        let previous = [11; 32];
+        let current = IdentityKey::new(
+            wacore::libsignal::protocol::PublicKey::from_djb_public_key_bytes(&[22; 32]).unwrap(),
+        );
+        backend
+            .put_identity(ordinary.as_str(), previous)
+            .await
+            .unwrap();
+        let pm = test_persistence_manager(Arc::new(probe)).await;
+        let cache = Arc::new(SignalStoreCache::new());
+        let mut identities = SignalProtocolStoreAdapter::new(pm, cache.clone()).identity_store;
+        cache
+            .get_identity(&ordinary, backend.as_ref())
+            .await
+            .unwrap();
+
+        fail.store(true, Ordering::Relaxed);
+        assert!(
+            identities
+                .save_identity_for_new_pq_session(&scoped, &current)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            backend.load_identity(ordinary.as_str()).await.unwrap(),
+            Some(previous)
+        );
+
+        fail.store(false, Ordering::Relaxed);
+        let change = identities
+            .save_identity_for_new_pq_session(&scoped, &current)
+            .await
+            .unwrap();
+        let (old, new) = change.keys().expect("retry must report the replacement");
+        assert_eq!(old.public_key().public_key_bytes(), &previous);
+        assert_eq!(new, current);
+        assert_eq!(
+            backend.load_identity(ordinary.as_str()).await.unwrap(),
+            Some(*current.public_key().public_key_bytes())
+        );
     }
 
     async fn assert_serialized_identity_writes(

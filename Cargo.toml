@@ -125,6 +125,9 @@ hex = { version = "0.4", default-features = false, features = ["alloc"] }
 hkdf = { version = "0.13.0", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
 itoa = "1"
+# ML-KEM-1024 for PQXDH, as Signal's libsignal uses. Exact pin: KEM output is
+# wire-visible and must stay byte-identical with WhatsApp clients.
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
 log = "0.4"
 metrics = "0.24"
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }

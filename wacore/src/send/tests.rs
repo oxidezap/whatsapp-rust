@@ -1855,6 +1855,7 @@ mod group_retry {
                         account: Some(&account),
                         edit: None,
                         pre_encoded: pre_encoded.then_some(bytes.as_slice()),
+                        pq_session: false,
                     },
                 )
                 .await
@@ -1930,6 +1931,7 @@ mod group_retry {
                     account: Some(&account),
                     edit: Some(crate::types::message::EditAttribute::AdminRevoke),
                     pre_encoded: None,
+                    pq_session: false,
                 },
             )
             .await
@@ -1998,6 +2000,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2067,6 +2070,7 @@ mod group_retry {
                 account: None,
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await;
@@ -2117,6 +2121,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2168,6 +2173,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2231,6 +2237,7 @@ mod group_retry {
                 account: Some(&acc),
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2271,6 +2278,7 @@ mod group_retry {
                 account: Some(&acc),
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2316,6 +2324,7 @@ mod group_retry {
                 account: Some(&wa::ADVSignedDeviceIdentity::default()),
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2353,6 +2362,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: Some(crate::types::message::EditAttribute::AdminRevoke),
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2380,6 +2390,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: Some(crate::types::message::EditAttribute::MessageEdit),
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2418,6 +2429,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await
@@ -2482,6 +2494,7 @@ mod group_retry {
                     account: Some(&pkmsg_account_proto()),
                     edit: None,
                     pre_encoded: None,
+                    pq_session: false,
                 },
             )
             .await;
@@ -2576,6 +2589,7 @@ mod group_retry {
                     account: Some(&pkmsg_account_proto()),
                     edit: None,
                     pre_encoded: None,
+                    pq_session: false,
                 },
             )
             .await;
@@ -2619,6 +2633,7 @@ mod group_retry {
                 account: Some(&account),
                 edit: None,
                 pre_encoded: Some(&encoded),
+                pq_session: false,
             },
         )
         .await
@@ -2953,6 +2968,7 @@ mod group_retry {
                 account: None,
                 edit: None,
                 pre_encoded: None,
+                pq_session: false,
             },
         )
         .await;
@@ -6374,6 +6390,7 @@ mod local_identity_change_on_send {
                 None,
                 nodes,
                 None,
+                false,
             )
             .await
             .expect("fan-out into the caller's buffer")
@@ -6475,6 +6492,7 @@ mod local_identity_change_on_send {
                 None,
                 &mut nodes,
                 None,
+                false,
             )
             .await
             .expect("one bad device must not abort the fan-out");
@@ -6681,6 +6699,7 @@ mod local_identity_change_on_send {
                         extra_nodes: &[],
                         devices: &devices,
                         pre_encoded: None,
+                        pq_fanout: false,
                     },
                 )
                 .await;
@@ -6768,6 +6787,7 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &devices,
                     pre_encoded: None,
+                    pq_fanout: false,
                 },
             )
             .await
@@ -6854,6 +6874,7 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices,
                     pre_encoded: None,
+                    pq_fanout: false,
                 },
             )
             .await

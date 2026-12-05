@@ -1,7 +1,7 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, Mutex as SyncMutex, MutexGuard as SyncMutexGuard, OnceLock, Weak};
 
 use async_lock::Mutex;
@@ -9,8 +9,8 @@ use portable_atomic::{AtomicBool, AtomicU64, Ordering};
 use rand::RngExt;
 
 use crate::libsignal::protocol::{
-    IdentityChange, IdentityKey, ProtocolAddress, PublicKey, SenderKeyRecord, SessionCheckoutKey,
-    SessionCheckoutStoreResult, SessionRecord, SignalProtocolError,
+    IdentityChange, IdentityKey, PqIdentityChanges, ProtocolAddress, PublicKey, SenderKeyRecord,
+    SessionCheckoutKey, SessionCheckoutStoreResult, SessionRecord, SignalProtocolError,
 };
 use crate::libsignal::store::sender_key_name::SenderKeyName;
 use crate::store::traits::SignalStore;
@@ -431,7 +431,7 @@ struct FlushRecords<Encoded, Record: ?Sized> {
 
 struct SessionFlush {
     records: FlushRecords<bytes::Bytes, SessionRecord>,
-    prekeys: Vec<(u32, Arc<str>, PrekeyProbe)>,
+    prekeys: Vec<(ConsumedPrekey, Arc<str>, PrekeyProbe)>,
 }
 
 // A weak version prevents allocation-address reuse without making ordinary
@@ -580,6 +580,10 @@ fn high_watermark(max_entries: usize) -> usize {
     max_entries.saturating_add((max_entries / EVICTION_SLACK_DIVISOR).max(EVICTION_SLACK_FLOOR))
 }
 
+const SESSION_WIRE_GATE: usize = 0;
+const SENDER_KEY_WIRE_GATE: usize = 1;
+type WireGateFlags = [AtomicBool; 2];
+
 /// The set of addresses whose durability lease has not reached the backend,
 /// paired with a lock-free view of "is it non-empty?" so the pre-wire query can
 /// answer without taking the mutex that owns the set.
@@ -591,22 +595,17 @@ fn high_watermark(max_entries: usize) -> usize {
 /// every mutator recomputes the flag from the set it just changed, under the
 /// lock that owns it: lowering the flag is only reachable from an observed
 /// empty set.
-struct PendingWireGate {
+struct PendingWireGate<const FLAG: usize> {
     addresses: HashSet<Arc<str>>,
-    non_empty: Arc<AtomicBool>,
+    flags: Arc<WireGateFlags>,
 }
 
-impl PendingWireGate {
-    fn new() -> Self {
+impl<const FLAG: usize> PendingWireGate<FLAG> {
+    fn new(flags: Arc<WireGateFlags>) -> Self {
         Self {
             addresses: HashSet::new(),
-            non_empty: Arc::new(AtomicBool::new(false)),
+            flags,
         }
-    }
-
-    /// Handle for reading the gate without the owning lock.
-    fn flag(&self) -> Arc<AtomicBool> {
-        self.non_empty.clone()
     }
 
     fn insert(&mut self, address: Arc<str>) {
@@ -648,8 +647,7 @@ impl PendingWireGate {
     /// `Release` so a reader whose `Acquire` load sees the lowered flag also
     /// sees the removals that emptied the set.
     fn publish(&self) {
-        self.non_empty
-            .store(!self.addresses.is_empty(), Ordering::Release);
+        self.flags[FLAG].store(!self.addresses.is_empty(), Ordering::Release);
     }
 }
 
@@ -662,7 +660,7 @@ fn protocol_address_matches_user(address: &str, user: &str) -> bool {
 fn is_companion_identity_address(address: &ProtocolAddress) -> bool {
     // A scoped identity is session state, never the ordinary account anchor,
     // including when that session's sender is a primary device.
-    crate::types::jid::status_session_base_name(address.name()).is_some()
+    crate::types::jid::scoped_session_base_name(address.name()).is_some()
         || u32::from(address.device_id()) != 0
         || address.name().contains('@')
             && address
@@ -674,7 +672,7 @@ fn is_companion_identity_address(address: &ProtocolAddress) -> bool {
 }
 
 fn user_of_protocol_address(address: &str) -> &str {
-    let address = crate::types::jid::status_session_base_name(address).unwrap_or(address);
+    let address = crate::types::jid::scoped_session_base_name(address).unwrap_or(address);
     match address.find(['@', ':']) {
         Some(end) => &address[..end],
         None => address,
@@ -901,18 +899,19 @@ impl<V> UserIndexedCache<V> {
 pub struct SignalStoreCache {
     /// Orders persistence and teardown. Cache get/put methods do not acquire it.
     flush_lock: Mutex<()>,
+    kyber_receive_lock: OnceLock<Box<Mutex<()>>>,
     sessions: Mutex<SessionStoreState>,
     /// The gates' own flags (see `PendingWireGate`), so a send answers
     /// `needs_pre_wire_flush` without queueing behind cache mutations or snapshot
     /// capture.
-    session_wire_gate: Arc<AtomicBool>,
+    wire_gates: Arc<WireGateFlags>,
     session_recovery_generation: AtomicU64,
     has_pending_session_restores: AtomicBool,
     pending_session_restores: SyncMutex<Vec<PendingSessionRestore>>,
     identities: Mutex<ByteStoreState>,
     pub identity_continuity: IdentityContinuity,
+    pq_identity_changes: OnceLock<Arc<PqIdentityChanges>>,
     sender_keys: Mutex<SenderKeyStoreState>,
-    sender_key_wire_gate: Arc<AtomicBool>,
     /// Fast-path guard for the normally-empty pending distribution map. Warm
     /// group encrypts avoid a second sender-key mutex acquisition.
     has_pending_sender_key_distributions: AtomicBool,
@@ -973,6 +972,12 @@ enum CachedSessionCheckout {
     Present(SessionRecord, SessionCheckoutKey),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ConsumedPrekey {
+    Classic(u32),
+    Kyber(u32),
+}
+
 struct SessionStoreState {
     incarnation: StoreIncarnation,
     checkout_generation: u64,
@@ -982,14 +987,14 @@ struct SessionStoreState {
     deleted: HashSet<Arc<str>>,
     /// Consumed keys share the session lock so a received session and its
     /// deferred deletion intent become visible as one transition.
-    removed_prekeys: HashMap<u32, Arc<str>>,
+    removed_prekeys: HashMap<ConsumedPrekey, Arc<str>>,
     /// Sessions whose raised counter reservation has not reached the backend
     /// yet. While any address is here, an outbound ciphertext may be relying
     /// on a lease that only exists in memory, so the send path must flush
     /// before the wire. Entries leave only when a flush actually persists
     /// them or their tombstone. Always a subset of `dirty` + `deleted`, so
     /// eviction can never drop a pending entry.
-    reservation_pending: PendingWireGate,
+    reservation_pending: PendingWireGate<SESSION_WIRE_GATE>,
 }
 
 impl SessionStoreState {
@@ -1027,7 +1032,7 @@ impl SessionStoreState {
         }
     }
 
-    fn new(incarnation: StoreIncarnation) -> Self {
+    fn new(incarnation: StoreIncarnation, flags: Arc<WireGateFlags>) -> Self {
         Self {
             incarnation,
             checkout_generation: 0,
@@ -1036,7 +1041,7 @@ impl SessionStoreState {
             dirty: HashSet::new(),
             deleted: HashSet::new(),
             removed_prekeys: HashMap::new(),
-            reservation_pending: PendingWireGate::new(),
+            reservation_pending: PendingWireGate::new(flags),
         }
     }
 
@@ -1049,13 +1054,9 @@ impl SessionStoreState {
         }
     }
 
-    fn prekey_probe(
-        &self,
-        removed: &HashMap<u32, Arc<str>>,
-        id: u32,
-        address: &Arc<str>,
-    ) -> PrekeyProbe {
-        if !removed
+    fn prekey_probe(&self, id: ConsumedPrekey, address: &Arc<str>) -> PrekeyProbe {
+        if !self
+            .removed_prekeys
             .get(&id)
             .is_some_and(|current| Arc::ptr_eq(current, address))
             || self.dirty.contains(address.as_ref())
@@ -1205,6 +1206,7 @@ struct PendingSessionRestore {
     had_session: bool,
     completion: Option<Arc<AtomicBool>>,
     consumed_prekey: Option<u32>,
+    consumed_kyber: Option<u32>,
 }
 
 // === Sender key object cache (same pattern as sessions) ===
@@ -1221,7 +1223,7 @@ struct SenderKeyStoreState {
     /// Decrypt-side dirtiness deliberately does NOT enter this set (it
     /// re-derives forward),
     /// so unrelated group receives never force a sync flush onto a DM send.
-    wire_gate_pending: PendingWireGate,
+    wire_gate_pending: PendingWireGate<SENDER_KEY_WIRE_GATE>,
     /// Distributions created for a new outbound chain but not yet returned by
     /// a successful encryption call. A failed durability gate leaves the
     /// distribution here so a retry cannot emit ciphertext for an
@@ -1259,12 +1261,12 @@ impl SenderKeyStoreState {
         })
     }
 
-    fn new(incarnation: StoreIncarnation) -> Self {
+    fn new(incarnation: StoreIncarnation, flags: Arc<WireGateFlags>) -> Self {
         Self {
             incarnation,
             cache: UserIndexedCache::new(),
             dirty: HashSet::new(),
-            wire_gate_pending: PendingWireGate::new(),
+            wire_gate_pending: PendingWireGate::new(flags),
             pending_distributions: HashMap::new(),
         }
     }
@@ -1427,23 +1429,36 @@ impl SignalStoreCache {
     }
 
     fn with_max_entries_and_incarnation(max_entries: usize, incarnation: StoreIncarnation) -> Self {
-        let sessions = SessionStoreState::new(incarnation);
-        let sender_keys = SenderKeyStoreState::new(incarnation);
+        let wire_gates = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
+        let sessions = SessionStoreState::new(incarnation, wire_gates.clone());
+        let sender_keys = SenderKeyStoreState::new(incarnation, wire_gates.clone());
         Self {
             flush_lock: Mutex::new(()),
-            session_wire_gate: sessions.reservation_pending.flag(),
-            sender_key_wire_gate: sender_keys.wire_gate_pending.flag(),
+            kyber_receive_lock: OnceLock::new(),
+            wire_gates,
             sessions: Mutex::new(sessions),
             session_recovery_generation: AtomicU64::new(0),
             has_pending_session_restores: AtomicBool::new(false),
             pending_session_restores: SyncMutex::new(Vec::new()),
             identities: Mutex::new(ByteStoreState::new()),
             identity_continuity: IdentityContinuity::default(),
+            pq_identity_changes: OnceLock::new(),
             sender_keys: Mutex::new(sender_keys),
             has_pending_sender_key_distributions: AtomicBool::new(false),
             sender_key_locks: Mutex::new(HashMap::new()),
             max_entries,
         }
+    }
+
+    pub fn pq_identity_changes(&self) -> Arc<PqIdentityChanges> {
+        Arc::clone(self.pq_identity_changes.get_or_init(|| {
+            // The eviction target is soft, including zero. Pending identity
+            // changes need recovery capacity independently of clean cache entries.
+            let limit = self.max_entries.max(DEFAULT_MAX_CACHE_ENTRIES);
+            Arc::new(PqIdentityChanges::new(
+                NonZeroUsize::new(limit).expect("cache limit is nonzero"),
+            ))
+        }))
     }
 
     /// Sizes the session table so that, even at the eviction high watermark,
@@ -1480,6 +1495,7 @@ impl SignalStoreCache {
             had_session,
             completion,
             consumed_prekey,
+            consumed_kyber,
         } in pending.drain(..)
         {
             let key = if checkout.generation() == state.checkout_generation
@@ -1502,7 +1518,14 @@ impl SignalStoreCache {
             match (key, record) {
                 (Some(key), Some(record)) => {
                     if let Some(id) = consumed_prekey {
-                        state.removed_prekeys.insert(id, address.clone());
+                        state
+                            .removed_prekeys
+                            .insert(ConsumedPrekey::Classic(id), address.clone());
+                    }
+                    if let Some(id) = consumed_kyber {
+                        state
+                            .removed_prekeys
+                            .insert(ConsumedPrekey::Kyber(id), address.clone());
                     }
                     state.put_with_key(key, record);
                 }
@@ -1553,6 +1576,26 @@ impl SignalStoreCache {
         had_session: bool,
         consumed_prekey: Option<u32>,
     ) -> SessionCheckoutStoreResult {
+        self.restore_session_with_consumed_prekeys(
+            address,
+            record,
+            checkout,
+            had_session,
+            consumed_prekey,
+            None,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn restore_session_with_consumed_prekeys(
+        &self,
+        address: &ProtocolAddress,
+        record: SessionRecord,
+        checkout: SessionCheckoutKey,
+        had_session: bool,
+        consumed_prekey: Option<u32>,
+        consumed_kyber: Option<u32>,
+    ) -> SessionCheckoutStoreResult {
         if checkout.generation() != self.session_recovery_generation.load(Ordering::Acquire) {
             return SessionCheckoutStoreResult::Rejected;
         }
@@ -1582,7 +1625,12 @@ impl SignalStoreCache {
                 // snapshot even when the logical address is unchanged.
                 state
                     .removed_prekeys
-                    .insert(id, Arc::from(address.as_str()));
+                    .insert(ConsumedPrekey::Classic(id), Arc::from(address.as_str()));
+            }
+            if let Some(id) = consumed_kyber {
+                state
+                    .removed_prekeys
+                    .insert(ConsumedPrekey::Kyber(id), Arc::from(address.as_str()));
             }
             state.put_with_key(key, record);
             state.evict_if_needed(self.max_entries);
@@ -1601,6 +1649,7 @@ impl SignalStoreCache {
             had_session,
             completion: Some(completion.clone()),
             consumed_prekey,
+            consumed_kyber,
         });
         self.has_pending_session_restores
             .store(true, Ordering::Release);
@@ -1623,6 +1672,7 @@ impl SignalStoreCache {
                     had_session: false,
                     completion: None,
                     consumed_prekey: None,
+                    consumed_kyber: None,
                 });
                 self.has_pending_session_restores
                     .store(true, Ordering::Release);
@@ -2146,7 +2196,19 @@ impl SignalStoreCache {
         identity: &IdentityKey,
     ) -> Result<IdentityChange, SignalProtocolError> {
         let previous = state.cache.get(address.as_str()).and_then(Option::as_deref);
-        let change = match previous.filter(|bytes| !bytes.is_empty()) {
+        let change = Self::identity_change(previous, identity)?;
+        let data = identity.public_key().public_key_bytes();
+        let _change = self.identity_write_change(state, address, data);
+        state.put_dedup(address.as_str(), data);
+        state.evict_if_needed(self.max_entries);
+        Ok(change)
+    }
+
+    fn identity_change(
+        previous: Option<&[u8]>,
+        identity: &IdentityKey,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        Ok(match previous.filter(|bytes| !bytes.is_empty()) {
             None => IdentityChange::NewOrUnchanged,
             Some(bytes) => {
                 let previous = IdentityKey::new(
@@ -2166,10 +2228,38 @@ impl SignalStoreCache {
                     }
                 }
             }
-        };
-        let data = identity.public_key().public_key_bytes();
-        let _change = self.identity_write_change(state, address, data);
-        state.put_dedup(address.as_str(), data);
+        })
+    }
+
+    /// Store a verified account anchor before publishing its PQ session.
+    /// The caller holds the ordinary account lock.
+    pub async fn save_identity_durable(
+        &self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+        backend: &dyn SignalStore,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        let _flush_guard = self.flush_lock.lock().await;
+        let previous = self.get_identity(address, backend).await.map_err(|error| {
+            SignalProtocolError::BackendError("load account anchor", Box::new(error))
+        })?;
+        let change = Self::identity_change(previous.as_deref(), identity)?;
+        let key = address.as_str();
+        let bytes = identity.public_key().public_key_bytes();
+        if previous.as_deref() == Some(bytes.as_slice())
+            && !self.identities.lock().await.dirty.contains(key)
+        {
+            return Ok(change);
+        }
+        let _change = change
+            .is_changed()
+            .then(|| self.identity_address_change(address));
+        backend.put_identity(key, *bytes).await.map_err(|error| {
+            SignalProtocolError::BackendError("store account anchor", Box::new(error))
+        })?;
+        let mut state = self.identities.lock().await;
+        state.put_dedup(key, bytes);
+        state.dirty.remove(key);
         state.evict_if_needed(self.max_entries);
         Ok(change)
     }
@@ -2685,6 +2775,16 @@ impl SignalStoreCache {
         state.delete(address.as_str());
     }
 
+    /// Delete a session, its identity, and any pending identity notification.
+    /// The caller holds the session address lock.
+    pub async fn delete_pairwise_state(&self, address: &ProtocolAddress) {
+        self.delete_session(address).await;
+        self.delete_identity(address).await;
+        if let Some(pending) = self.pq_identity_changes.get() {
+            pending.discard(address);
+        }
+    }
+
     /// Move an unchanged primary between aliases without retiring its authentication.
     /// The caller must hold both session guards and prove current reciprocal alias
     /// ownership under its mapping guard. Cache eviction is not proof of absence.
@@ -3015,10 +3115,27 @@ impl SignalStoreCache {
     /// buffered prekey only once its own session is durable; a session still
     /// checked out defers just that prekey, not the others.
     pub async fn remove_prekey(&self, prekey_id: u32, session_address: &str) {
+        self.lock_sessions().await.removed_prekeys.insert(
+            ConsumedPrekey::Classic(prekey_id),
+            Arc::from(session_address),
+        );
+    }
+
+    /// A Kyber prekey belongs to the device, so different sender session
+    /// locks cannot serialize its use. Hold through session promotion and
+    /// recording the consumption intent.
+    pub async fn lock_kyber_receive(&self) -> async_lock::MutexGuard<'_, ()> {
+        self.kyber_receive_lock
+            .get_or_init(|| Box::new(Mutex::new(())))
+            .lock()
+            .await
+    }
+
+    pub async fn kyber_prekey_consumed(&self, id: u32) -> bool {
         self.lock_sessions()
             .await
             .removed_prekeys
-            .insert(prekey_id, Arc::from(session_address));
+            .contains_key(&ConsumedPrekey::Kyber(id))
     }
 
     // === Flush ===
@@ -3035,6 +3152,27 @@ impl SignalStoreCache {
     }
 
     async fn flush_sessions(&self, backend: &dyn SignalStore) -> crate::store::error::Result<()> {
+        let (snapshot, consumed) = {
+            let state = self.lock_sessions().await;
+            let snapshot = state.collect_flush_records();
+            let consumed: Vec<_> = snapshot
+                .prekeys
+                .iter()
+                .filter_map(|(id, address, _)| {
+                    let ConsumedPrekey::Kyber(id) = *id else {
+                        return None;
+                    };
+                    (state.dirty.contains(address.as_ref())
+                        && state
+                            .cache
+                            .get(address.as_ref())
+                            .and_then(SessionEntry::flushable_record)
+                            .is_some())
+                    .then(|| (id, address.clone()))
+                })
+                .collect();
+            (snapshot, consumed)
+        };
         let SessionFlush {
             records:
                 FlushRecords {
@@ -3043,14 +3181,30 @@ impl SignalStoreCache {
                     deleted,
                 },
             mut prekeys,
-        } = {
-            let state = self.lock_sessions().await;
-            state.collect_flush_records()
-        };
+        } = snapshot;
 
         if !batch.is_empty() {
-            backend.put_sessions_batch(&batch).await?;
+            if consumed.is_empty() {
+                backend.put_sessions_batch(&batch).await?;
+            } else {
+                // Pending keys remain reserved while the transaction is in flight.
+                // The flush gate orders this commit against later flushes and discards.
+                let ids: Vec<_> = consumed.iter().map(|(id, _)| *id).collect();
+                backend
+                    .put_sessions_and_retire_kyber_prekeys(&batch, &ids)
+                    .await?;
+            }
             let mut state = self.lock_sessions().await;
+            for (id, address) in consumed {
+                let key = ConsumedPrekey::Kyber(id);
+                if state
+                    .removed_prekeys
+                    .get(&key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &address))
+                {
+                    state.removed_prekeys.remove(&key);
+                }
+            }
             for (address, version) in &versions {
                 if state
                     .cache
@@ -3090,7 +3244,7 @@ impl SignalStoreCache {
         let incarnation = {
             let state = self.lock_sessions().await;
             for (id, address, probe) in &mut prekeys {
-                *probe = state.prekey_probe(&state.removed_prekeys, *id, address);
+                *probe = state.prekey_probe(*id, address);
             }
             state.incarnation
         };
@@ -3118,21 +3272,31 @@ impl SignalStoreCache {
         // buffering, rather than merely retaining a newer buffer entry after
         // its private key has already been destroyed.
         let mut state = self.lock_sessions().await;
-        let mut deletable = Vec::new();
+        let mut classic = Vec::new();
+        let mut kyber = Vec::new();
         for (id, address, probe) in prekeys {
-            let durable = match state.prekey_probe(&state.removed_prekeys, id, &address) {
+            let durable = match state.prekey_probe(id, &address) {
                 PrekeyProbe::Durable => true,
                 PrekeyProbe::Deferred => false,
                 PrekeyProbe::Needed => probe == PrekeyProbe::Durable,
             };
             if durable {
-                deletable.push(id);
+                match id {
+                    ConsumedPrekey::Classic(id) => classic.push(id),
+                    ConsumedPrekey::Kyber(id) => kyber.push(id),
+                }
             }
         }
-        if !deletable.is_empty() {
-            backend.remove_prekeys_batch(&deletable).await?;
-            for id in deletable {
-                state.removed_prekeys.remove(&id);
+        if !classic.is_empty() {
+            backend.remove_prekeys_batch(&classic).await?;
+            for id in classic {
+                state.removed_prekeys.remove(&ConsumedPrekey::Classic(id));
+            }
+        }
+        if !kyber.is_empty() {
+            backend.remove_kyber_prekeys(&kyber).await?;
+            for id in kyber {
+                state.removed_prekeys.remove(&ConsumedPrekey::Kyber(id));
             }
         }
         Ok(())
@@ -3241,8 +3405,9 @@ impl SignalStoreCache {
     /// would let a send read "no lease pending" against a set another task has
     /// not finished emptying, which is the unsafe direction.
     fn wire_gates_raised(&self) -> bool {
-        self.session_wire_gate.load(Ordering::Acquire)
-            || self.sender_key_wire_gate.load(Ordering::Acquire)
+        self.wire_gates
+            .iter()
+            .any(|flag| flag.load(Ordering::Acquire))
     }
 
     /// Entry counts and estimated retained bytes for each store
@@ -3379,6 +3544,9 @@ impl SignalStoreCache {
         let _flush_guard = self.flush_lock.lock().await;
         {
             let mut sessions = self.sessions.lock().await;
+            if let Some(pending) = self.pq_identity_changes.get() {
+                pending.clear();
+            }
             let mut pending = self.pending_session_restores();
             let generation = self.session_recovery_generation.load(Ordering::Acquire);
             pending.clear();
@@ -5342,7 +5510,7 @@ mod consumed_prekey_atomicity_tests {
                 .lock_sessions()
                 .await
                 .removed_prekeys
-                .contains_key(&PREKEY_B),
+                .contains_key(&ConsumedPrekey::Classic(PREKEY_B)),
             "B's prekey stays buffered for a later flush"
         );
         assert!(
@@ -5350,7 +5518,7 @@ mod consumed_prekey_atomicity_tests {
                 .lock_sessions()
                 .await
                 .removed_prekeys
-                .contains_key(&PREKEY_A),
+                .contains_key(&ConsumedPrekey::Classic(PREKEY_A)),
             "A's prekey must be drained from the buffer, not left to leak"
         );
 
@@ -5463,7 +5631,7 @@ mod consumed_prekey_atomicity_tests {
                 .lock_sessions()
                 .await
                 .removed_prekeys
-                .contains_key(&PREKEY_ID),
+                .contains_key(&ConsumedPrekey::Classic(PREKEY_ID)),
             "it stays buffered; a later clear() drops it, keeping the prekey durable"
         );
     }
@@ -5633,7 +5801,7 @@ mod consumed_prekey_atomicity_tests {
                 .lock_sessions()
                 .await
                 .removed_prekeys
-                .contains_key(&PREKEY_ID),
+                .contains_key(&ConsumedPrekey::Classic(PREKEY_ID)),
             "buffered prekey removal must persist across a failed flush"
         );
     }
@@ -5857,7 +6025,7 @@ mod consumed_prekey_atomicity_tests {
                 .lock_sessions()
                 .await
                 .removed_prekeys
-                .contains_key(&PREKEY_B),
+                .contains_key(&ConsumedPrekey::Classic(PREKEY_B)),
             "B's prekey removal stays buffered for B's own flush"
         );
 
@@ -6139,6 +6307,75 @@ mod lease_reload_tests {
             .index()
     }
 
+    /// A consumed one-time Kyber key goes the classic way: the flush that
+    /// persists its PQ session deletes it, from the Kyber table only, and
+    /// a classic prekey with the same number stays.
+    #[tokio::test]
+    async fn a_consumed_kyber_prekey_is_deleted_with_its_session_flush() {
+        use crate::store::traits::KyberPreKeyRow;
+        let backend = InMemoryBackend::new();
+        let cache = SignalStoreCache::new();
+        let row = KyberPreKeyRow {
+            id: 7,
+            record: bytes::Bytes::from_static(b"kyber"),
+            last_resort: false,
+            uploaded: true,
+            created_at_ms: 1,
+        };
+        backend.store_kyber_prekeys(&[row]).await.unwrap();
+        backend.store_prekey(7, b"classic", true).await.unwrap();
+        let address = ProtocolAddress::new("100000000000007@lid_pq", 1.into());
+        let (previous, checkout) = cache.checkout_session(&address, &backend).await.unwrap();
+        assert!(previous.is_none());
+        let state = cache.lock_sessions().await;
+        assert!(matches!(
+            cache.restore_session_with_consumed_prekeys(
+                &address,
+                leased_session(),
+                checkout,
+                false,
+                None,
+                Some(7)
+            ),
+            SessionCheckoutStoreResult::Pending(_)
+        ));
+        drop(state);
+        assert!(cache.kyber_prekey_consumed(7).await);
+        assert!(backend.load_kyber_prekey(7).await.unwrap().is_some());
+        assert!(
+            backend
+                .get_session(address.as_str())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        cache.flush(&backend).await.expect("flush");
+
+        assert!(
+            backend
+                .get_session(address.as_str())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(backend.load_kyber_prekey(7).await.unwrap().is_none());
+        assert!(backend.load_prekey(7).await.unwrap().is_some());
+        assert!(cache.lock_sessions().await.removed_prekeys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn consumed_classic_prekey_ids_keep_all_32_bits() {
+        let backend = InMemoryBackend::new();
+        let cache = SignalStoreCache::new();
+        let id = (1 << 31) | 7;
+        let address = ProtocolAddress::new("100000000000007@lid", 1.into());
+        backend.store_prekey(id, b"classic", true).await.unwrap();
+        cache.put_session(&address, leased_session()).await;
+        cache.remove_prekey(id, address.as_str()).await;
+        cache.flush(&backend).await.expect("flush");
+        assert!(backend.load_prekey(id).await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn post_flush_clear_preserves_only_live_checkouts() {
         let backend = InMemoryBackend::new();
@@ -6161,7 +6398,13 @@ mod lease_reload_tests {
             ));
             assert!(!state.cache.contains_key(idle.as_str()));
         }
-        assert!(cache.lock_sessions().await.removed_prekeys.contains_key(&7));
+        assert!(
+            cache
+                .lock_sessions()
+                .await
+                .removed_prekeys
+                .contains_key(&ConsumedPrekey::Classic(7))
+        );
         assert!(matches!(
             cache.restore_session_from_checkout(
                 &active,
@@ -6604,12 +6847,12 @@ mod pre_wire_gate_tests {
         let session_set = !cache.lock_sessions().await.reservation_pending.is_empty();
         let sender_set = !cache.sender_keys.lock().await.wire_gate_pending.is_empty();
         assert_eq!(
-            cache.session_wire_gate.load(Ordering::Acquire),
+            cache.wire_gates[SESSION_WIRE_GATE].load(Ordering::Acquire),
             session_set,
             "session flag disagrees with its set after {after}"
         );
         assert_eq!(
-            cache.sender_key_wire_gate.load(Ordering::Acquire),
+            cache.wire_gates[SENDER_KEY_WIRE_GATE].load(Ordering::Acquire),
             sender_set,
             "sender-key flag disagrees with its set after {after}"
         );
@@ -7144,7 +7387,7 @@ mod pre_wire_gate_tests {
                 .lock_sessions()
                 .await
                 .removed_prekeys
-                .contains_key(&PREKEY_ID)
+                .contains_key(&ConsumedPrekey::Classic(PREKEY_ID))
         );
 
         cache.flush(&backend).await.unwrap();
@@ -7301,13 +7544,13 @@ mod pre_wire_gate_tests {
 
         backend.set_fail_session_writes(true);
         assert!(cache.flush(&backend).await.is_err());
-        assert!(cache.session_wire_gate.load(Ordering::Acquire));
+        assert!(cache.wire_gates[SESSION_WIRE_GATE].load(Ordering::Acquire));
         assert_gate_agrees(&cache, "a failed session flush").await;
 
         backend.set_fail_session_writes(false);
         backend.set_fail_sender_key_writes(true);
         assert!(cache.flush(&backend).await.is_err());
-        assert!(cache.sender_key_wire_gate.load(Ordering::Acquire));
+        assert!(cache.wire_gates[SENDER_KEY_WIRE_GATE].load(Ordering::Acquire));
         assert_gate_agrees(&cache, "a failed sender-key flush").await;
 
         backend.set_fail_sender_key_writes(false);
@@ -7337,7 +7580,7 @@ mod pre_wire_gate_tests {
         drop(guard);
 
         assert!(
-            !cache.session_wire_gate.load(Ordering::Acquire),
+            !cache.wire_gates[SESSION_WIRE_GATE].load(Ordering::Acquire),
             "the queued lease has not reached the set yet"
         );
         assert!(
@@ -8953,6 +9196,17 @@ mod flush_contention_reproduction_tests {
             self.inner.put_sessions_batch(sessions).await
         }
 
+        async fn put_sessions_and_retire_kyber_prekeys(
+            &self,
+            sessions: &[(Arc<str>, bytes::Bytes)],
+            consumed: &[u32],
+        ) -> crate::store::error::Result<()> {
+            self.gate(FlushTarget::Sessions).await;
+            self.inner
+                .put_sessions_and_retire_kyber_prekeys(sessions, consumed)
+                .await
+        }
+
         async fn put_identities_batch(
             &self,
             rows: &[(Arc<str>, [u8; 32])],
@@ -9104,6 +9358,44 @@ mod flush_contention_reproduction_tests {
         async fn delete_sender_key(&self, address: &str) -> crate::store::error::Result<()> {
             self.inner.delete_sender_key(address).await
         }
+    }
+
+    #[tokio::test]
+    async fn kyber_transaction_does_not_block_an_unrelated_session_checkout() {
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        let backend = ContentionGatedBackend::new(entered_tx, release_rx);
+        let cache = SignalStoreCache::new();
+        let peer = ProtocolAddress::new("100000000000007@lid_pq", 1.into());
+        let unrelated = signal_address("100000000000008");
+        cache.put_session(&unrelated, session_at_index(1)).await;
+
+        let (_, token) = cache.checkout_session(&peer, &backend).await.unwrap();
+        assert!(matches!(
+            cache.restore_session_with_consumed_prekeys(
+                &peer,
+                session_at_index(2),
+                token,
+                false,
+                None,
+                Some(7)
+            ),
+            SessionCheckoutStoreResult::Stored
+        ));
+        backend.enable_gating();
+
+        let (result, during_io) = tokio::join!(cache.flush(&backend), async {
+            entered_rx.recv().await.unwrap();
+            let mut checkout = pin!(cache.checkout_session(&unrelated, &backend));
+            let progress = poll_fn(|cx| Poll::Ready(checkout.as_mut().poll(cx).is_ready())).await;
+            release_tx.send(()).await.unwrap();
+            progress
+        });
+        result.unwrap();
+        assert!(
+            during_io,
+            "unrelated checkouts must not wait for the Kyber transaction"
+        );
     }
 
     #[tokio::test]

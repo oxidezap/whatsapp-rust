@@ -144,6 +144,8 @@ pub struct PreKeyFetchSpec {
     /// `account_signature_key` fallback when the server omits it from
     /// `<device-identity>`. Empty when the caller has no stored fallback.
     pub account_identities: std::collections::HashMap<Jid, [u8; 32]>,
+    /// Ask for each device's signed Kyber prekey (`<key pqsupport="true">`).
+    pub pq_support: bool,
 }
 
 impl PreKeyFetchSpec {
@@ -152,6 +154,7 @@ impl PreKeyFetchSpec {
             jids,
             reason: None,
             account_identities: std::collections::HashMap::new(),
+            pq_support: false,
         }
     }
 
@@ -160,7 +163,16 @@ impl PreKeyFetchSpec {
             jids,
             reason: Some(reason),
             account_identities: std::collections::HashMap::new(),
+            pq_support: false,
         }
+    }
+
+    /// Request Kyber prekeys as well. WhatsApp Web sets `pqsupport="true"`
+    /// (`WASmaxPreKeysFetchKeyBundlesRPC`) only when the fetched bundles may
+    /// build a PQXDH session; without it the server returns classic bundles.
+    pub fn with_pq_support(mut self, pq_support: bool) -> Self {
+        self.pq_support = pq_support;
+        self
     }
 
     /// Attach the ADV account-identity fallbacks (see [`Self::account_identities`]).
@@ -178,9 +190,10 @@ impl IqSpec for PreKeyFetchSpec {
     type Error = crate::prekeys::MissingPreKeyList;
 
     fn build_iq(&self) -> InfoQuery<'static> {
-        let content = PreKeyUtils::build_fetch_prekeys_request(
+        let content = PreKeyUtils::build_fetch_prekeys_request_with_pq(
             &self.jids,
             self.reason.as_ref().map(|r| r.as_str()),
+            self.pq_support,
         );
 
         InfoQuery::get(
@@ -253,8 +266,21 @@ pub struct DigestKeyBundleResponse {
     pub skey_signature: Vec<u8>,
     /// List of pre-key IDs currently on the server (each 3-byte big-endian uint).
     pub prekey_ids: Vec<u32>,
-    /// SHA-1 hash of the key bundle (20 bytes).
+    /// One-time Kyber prekey IDs on the server (`<pq_list>`), in server order.
+    pub pq_prekey_ids: Vec<u32>,
+    /// The Kyber last-resort key ID on the server (`<pq_last_resort_key>`).
+    pub pq_last_resort_id: Option<u32>,
+    /// Hash of the key bundle: 20 bytes (SHA-1, classic keys only) or 32
+    /// bytes (SHA-256, classic and Kyber keys).
     pub hash: Vec<u8>,
+}
+
+impl DigestKeyBundleResponse {
+    /// A 32-byte hash covers the Kyber keys too (`KeysHashPQSupport` in
+    /// `WASmaxPreKeysFetchDigestRPC`); a 20-byte one is the legacy SHA-1.
+    pub fn is_pq_hash(&self) -> bool {
+        self.hash.len() == 32
+    }
 }
 
 impl IqSpec for DigestKeyBundleSpec {
@@ -311,6 +337,21 @@ impl IqSpec for DigestKeyBundleSpec {
             })
             .unwrap_or_default();
 
+        let pq_prekey_ids = digest_node
+            .get_optional_child("pq_list")
+            .and_then(|list| list.children())
+            .map(|children| {
+                children
+                    .iter()
+                    .map(|child| extract_content_uint(Some(child)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pq_last_resort_id = digest_node
+            .get_optional_child("pq_last_resort_key")
+            .and_then(|key| key.get_optional_child("id"))
+            .map(|id| extract_content_uint(Some(id)));
+
         let hash_node = required_child(digest_node, "hash")?;
         let hash = match hash_node.content.as_ref() {
             Some(NodeContentRef::Bytes(b)) if !b.is_empty() => b.to_vec(),
@@ -324,6 +365,8 @@ impl IqSpec for DigestKeyBundleSpec {
             skey_pubkey,
             skey_signature,
             prekey_ids,
+            pq_prekey_ids,
+            pq_last_resort_id,
             hash,
         })
     }
@@ -588,6 +631,148 @@ impl IqSpec for RotateSignedPreKeySpec {
     }
 }
 
+/// A signed Kyber prekey on the wire (`WASmaxOutPreKeysPQPreKeyContentsMixin`):
+/// `<tag><id>[3-byte BE]</id><value>[1568 bytes]</value><signature>[64 bytes]</signature></tag>`.
+/// The tag is `key` inside `<pq_list>`, `pq_last_resort_key` in an upload,
+/// and `pqkey` in a fetched bundle or a retry receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KyberPreKeyNode {
+    pub id: u32,
+    pub public: Vec<u8>,
+    pub signature: [u8; 64],
+}
+
+impl KyberPreKeyNode {
+    pub fn from_record(record: &crate::libsignal::protocol::KyberPreKeyRecord) -> Self {
+        Self {
+            id: record.id().into(),
+            public: record.public_key(),
+            signature: *record.signature(),
+        }
+    }
+
+    pub fn to_node(&self, tag: &'static str) -> Node {
+        NodeBuilder::new(tag)
+            .children([
+                NodeBuilder::new("id")
+                    .bytes(truncate_to_3bytes(self.id))
+                    .build(),
+                NodeBuilder::new("value").bytes(self.public.clone()).build(),
+                NodeBuilder::new("signature")
+                    .bytes(self.signature.to_vec())
+                    .build(),
+            ])
+            .build()
+    }
+
+    /// Read a Kyber prekey entry, or `None` when any field is malformed.
+    /// WhatsApp Web treats a malformed entry as absent in both the fetch
+    /// (`WASmaxInPreKeysDeviceSuccessMixin`) and the retry receipt
+    /// (`WAWebRetryRequestParser`), which leaves a classic bundle.
+    pub fn parse(node: &NodeRef<'_>) -> Option<Self> {
+        fn bytes<'a>(node: &'a NodeRef<'_>, tag: &str) -> Option<&'a [u8]> {
+            match node.get_optional_child(tag)?.content.as_ref()? {
+                NodeContentRef::Bytes(b) => Some(b.as_ref()),
+                _ => None,
+            }
+        }
+        let id = expand_from_3bytes(bytes(node, "id")?).ok()?;
+        if id >= crate::libsignal::protocol::KYBER_PRE_KEY_ID_LIMIT {
+            return None;
+        }
+        let public = bytes(node, "value")?;
+        if public.len() != crate::libsignal::protocol::KYBER_PUBLIC_KEY_SIZE {
+            return None;
+        }
+        let signature = bytes(node, "signature")?.try_into().ok()?;
+        Some(Self {
+            id,
+            public: public.to_vec(),
+            signature,
+        })
+    }
+
+    /// The `<pqkey>` child of a bundle node, else the deprecated `<pq>`.
+    pub fn from_bundle_node(node: &NodeRef<'_>) -> Option<Self> {
+        node.get_optional_child("pqkey")
+            .or_else(|| node.get_optional_child("pq"))
+            .and_then(Self::parse)
+    }
+}
+
+fn pq_list_node(keys: &[KyberPreKeyNode]) -> Node {
+    NodeBuilder::new("pq_list")
+        .children(keys.iter().map(|key| key.to_node("key")))
+        .build()
+}
+
+/// First PQ prekey upload (`WASmaxPreKeysSetRPC`, PQ key bundle arm):
+/// ```xml
+/// <iq xmlns="encrypt" type="set" to="s.whatsapp.net" id="...">
+///   <pq_last_resort_key><id/><value/><signature/></pq_last_resort_key>
+///   <pq_list><key><id/><value/><signature/></key>...</pq_list>
+/// </iq>
+/// ```
+/// The order follows `WASmaxMixins.mergeStanzas`, which places the merged
+/// mixin's children before the ones already present.
+#[derive(Debug, Clone)]
+pub struct PqPreKeySetSpec {
+    pub last_resort: KyberPreKeyNode,
+    pub keys: Vec<KyberPreKeyNode>,
+}
+
+impl IqSpec for PqPreKeySetSpec {
+    type Response = ();
+    type Error = std::convert::Infallible;
+
+    fn build_iq(&self) -> InfoQuery<'static> {
+        InfoQuery::set(
+            "encrypt",
+            Jid::new("", Server::Pn),
+            Some(NodeContent::Nodes(vec![
+                self.last_resort.to_node("pq_last_resort_key"),
+                pq_list_node(&self.keys),
+            ])),
+        )
+    }
+
+    fn parse_response(&self, _response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        Ok(())
+    }
+}
+
+/// Additional one-time PQ prekeys (`WASmaxPreKeysAddRPC`):
+/// ```xml
+/// <iq xmlns="encrypt" type="set" to="s.whatsapp.net" id="...">
+///   <op mode="add"/>
+///   <pq_list><key><id/><value/><signature/></key>...</pq_list>
+/// </iq>
+/// ```
+#[derive(Debug, Clone)]
+pub struct PqPreKeyAddSpec {
+    pub keys: Vec<KyberPreKeyNode>,
+}
+
+impl IqSpec for PqPreKeyAddSpec {
+    type Response = ();
+    type Error = std::convert::Infallible;
+
+    fn build_iq(&self) -> InfoQuery<'static> {
+        InfoQuery::set(
+            "encrypt",
+            Jid::new("", Server::Pn),
+            Some(NodeContent::Nodes(vec![
+                NodeBuilder::new("op").attr("mode", "add").build(),
+                pq_list_node(&self.keys),
+            ])),
+        )
+    }
+
+    fn parse_response(&self, _response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        Ok(())
+    }
+}
+
 // ============================================================================
 // Bidirectional ProtocolNode Types for PreKey Responses
 // ============================================================================
@@ -799,6 +984,8 @@ pub struct PreKeyBundleUserNode {
     pub identity_key: Vec<u8>, // Must be 32 bytes (raw key, not 33-byte serialized)
     pub signed_pre_key: SignedPreKeyNode,
     pub one_time_pre_key: Option<OneTimePreKeyNode>,
+    /// Signed Kyber prekey (`<pqkey>`), sent only for a `pqsupport` fetch.
+    pub kyber_pre_key: Option<KyberPreKeyNode>,
     pub device_identity: Option<Vec<u8>>, // ADVSignedDeviceIdentity protobuf (companion only)
 }
 
@@ -842,12 +1029,26 @@ impl PreKeyBundleUserNode {
             _ => None,
         };
 
+        let kyber_pre_key = match (
+            bundle.kyber_pre_key_id(),
+            bundle.kyber_pre_key_public(),
+            bundle.kyber_pre_key_signature(),
+        ) {
+            (Some(id), Some(public), Some(signature)) => Some(KyberPreKeyNode {
+                id: id.into(),
+                public: public.to_vec(),
+                signature: *signature,
+            }),
+            _ => None,
+        };
+
         Ok(Self {
             jid,
             registration_id,
             identity_key,
             signed_pre_key,
             one_time_pre_key,
+            kyber_pre_key,
             device_identity,
         })
     }
@@ -879,6 +1080,10 @@ impl ProtocolNode for PreKeyBundleUserNode {
         // Add optional one-time prekey
         if let Some(otpk) = self.one_time_pre_key {
             children.push(otpk.into_node());
+        }
+
+        if let Some(kyber) = self.kyber_pre_key {
+            children.push(kyber.to_node("pqkey"));
         }
 
         // Add optional device identity (required for companion devices)
@@ -944,6 +1149,8 @@ impl ProtocolNode for PreKeyBundleUserNode {
             None => None,
         };
 
+        let kyber_pre_key = KyberPreKeyNode::from_bundle_node(node);
+
         // Parse optional device identity
         let device_identity = match node.get_optional_child("device-identity") {
             Some(n) => match n.content.as_ref() {
@@ -959,6 +1166,7 @@ impl ProtocolNode for PreKeyBundleUserNode {
             identity_key,
             signed_pre_key,
             one_time_pre_key,
+            kyber_pre_key,
             device_identity,
         })
     }
@@ -1210,6 +1418,7 @@ mod tests {
             identity_key: vec![1; 32],
             signed_pre_key: SignedPreKeyNode::new(100, vec![2; 32], vec![3; 64]),
             one_time_pre_key: Some(OneTimePreKeyNode::new(200, vec![4; 32])),
+            kyber_pre_key: None,
             device_identity: Some(vec![5; 128]),
         };
 
@@ -1245,6 +1454,7 @@ mod tests {
             identity_key: vec![1; 32],
             signed_pre_key: SignedPreKeyNode::new(100, vec![2; 32], vec![3; 64]),
             one_time_pre_key: Some(OneTimePreKeyNode::new(200, vec![4; 32])),
+            kyber_pre_key: None,
             device_identity: Some(vec![5; 128]),
         };
 
@@ -1280,6 +1490,7 @@ mod tests {
             identity_key: vec![9; 32],
             signed_pre_key: SignedPreKeyNode::new(500, vec![8; 32], vec![7; 64]),
             one_time_pre_key: None,
+            kyber_pre_key: None,
             device_identity: None,
         };
 
@@ -1406,5 +1617,198 @@ mod tests {
     #[test]
     fn test_encode_iq_direct_matches_marshal_1_key() {
         assert_direct_encode_matches_marshal(1);
+    }
+    fn kyber_entry(id: u32) -> KyberPreKeyNode {
+        KyberPreKeyNode {
+            id,
+            public: vec![7; crate::libsignal::protocol::KYBER_PUBLIC_KEY_SIZE],
+            signature: [9; 64],
+        }
+    }
+
+    fn content_nodes<'a>(iq: &'a InfoQuery<'_>) -> &'a [Node] {
+        match &iq.content {
+            Some(NodeContent::Nodes(nodes)) => nodes,
+            _ => panic!("expected child nodes"),
+        }
+    }
+
+    fn tags(nodes: &[Node]) -> Vec<&str> {
+        nodes.iter().map(|node| node.tag.as_ref()).collect()
+    }
+
+    #[test]
+    fn kyber_prekey_node_round_trips_with_a_three_byte_id() {
+        let key = kyber_entry(0x01_02_03);
+        let node = key.to_node("pqkey");
+        assert_eq!(tags(node.children().unwrap()), ["id", "value", "signature"]);
+        assert_eq!(
+            node.get_optional_child("id").unwrap().content,
+            Some(NodeContent::Bytes(vec![1, 2, 3]))
+        );
+        assert_eq!(KyberPreKeyNode::parse(&node.as_node_ref()), Some(key));
+    }
+
+    #[test]
+    fn malformed_kyber_prekey_entries_read_as_absent() {
+        let short_key = KyberPreKeyNode {
+            public: vec![7; crate::libsignal::protocol::KYBER_PUBLIC_KEY_SIZE - 1],
+            ..kyber_entry(1)
+        };
+        let reserved_id = kyber_entry(crate::libsignal::protocol::KYBER_PRE_KEY_ID_LIMIT);
+        let short_signature = NodeBuilder::new("pqkey")
+            .children([
+                NodeBuilder::new("id").bytes(vec![0, 0, 1]).build(),
+                NodeBuilder::new("value")
+                    .bytes(vec![7; crate::libsignal::protocol::KYBER_PUBLIC_KEY_SIZE])
+                    .build(),
+                NodeBuilder::new("signature").bytes(vec![9; 63]).build(),
+            ])
+            .build();
+        let long_id = NodeBuilder::new("pqkey")
+            .children([
+                NodeBuilder::new("id").bytes(vec![0, 0, 0, 1]).build(),
+                NodeBuilder::new("value")
+                    .bytes(vec![7; crate::libsignal::protocol::KYBER_PUBLIC_KEY_SIZE])
+                    .build(),
+                NodeBuilder::new("signature").bytes(vec![9; 64]).build(),
+            ])
+            .build();
+        for node in [
+            short_key.to_node("pqkey"),
+            reserved_id.to_node("pqkey"),
+            short_signature,
+            long_id,
+        ] {
+            assert_eq!(KyberPreKeyNode::parse(&node.as_node_ref()), None);
+        }
+    }
+
+    #[test]
+    fn a_bundle_reads_pqkey_before_the_deprecated_pq() {
+        let user = |children: Vec<Node>| NodeBuilder::new("user").children(children).build();
+        let both = user(vec![
+            kyber_entry(5).to_node("pq"),
+            kyber_entry(6).to_node("pqkey"),
+        ]);
+        assert_eq!(
+            KyberPreKeyNode::from_bundle_node(&both.as_node_ref()).map(|key| key.id),
+            Some(6)
+        );
+        let legacy = user(vec![kyber_entry(5).to_node("pq")]);
+        assert_eq!(
+            KyberPreKeyNode::from_bundle_node(&legacy.as_node_ref()).map(|key| key.id),
+            Some(5)
+        );
+        // WAWebRetryRequestParser takes `pqkey ?? pq` first and only then
+        // parses, so a malformed `pqkey` hides a valid `pq`.
+        let malformed = user(vec![
+            kyber_entry(5).to_node("pq"),
+            KyberPreKeyNode {
+                public: vec![1; 10],
+                ..kyber_entry(6)
+            }
+            .to_node("pqkey"),
+        ]);
+        assert_eq!(
+            KyberPreKeyNode::from_bundle_node(&malformed.as_node_ref()),
+            None
+        );
+        assert_eq!(
+            KyberPreKeyNode::from_bundle_node(&user(vec![]).as_node_ref()),
+            None
+        );
+    }
+
+    #[test]
+    fn pq_set_and_add_follow_the_wa_web_stanza_order() {
+        let set = PqPreKeySetSpec {
+            last_resort: kyber_entry(201),
+            keys: vec![kyber_entry(1), kyber_entry(2)],
+        }
+        .build_iq();
+        assert_eq!(set.namespace, "encrypt");
+        assert_eq!(set.query_type, crate::request::InfoQueryType::Set);
+        let nodes = content_nodes(&set);
+        assert_eq!(tags(nodes), ["pq_last_resort_key", "pq_list"]);
+        assert_eq!(tags(nodes[1].children().unwrap()), ["key", "key"]);
+        assert_eq!(
+            KyberPreKeyNode::parse(&nodes[0].as_node_ref()),
+            Some(kyber_entry(201))
+        );
+
+        let add = PqPreKeyAddSpec {
+            keys: vec![kyber_entry(3)],
+        }
+        .build_iq();
+        let nodes = content_nodes(&add);
+        assert_eq!(tags(nodes), ["op", "pq_list"]);
+        assert_eq!(
+            nodes[0]
+                .as_node_ref()
+                .attrs()
+                .optional_string("mode")
+                .as_deref(),
+            Some("add")
+        );
+        assert_eq!(
+            KyberPreKeyNode::parse(&nodes[1].children().unwrap()[0].as_node_ref()),
+            Some(kyber_entry(3))
+        );
+    }
+
+    #[test]
+    fn a_prekey_fetch_asks_for_kyber_keys_only_when_told_to() {
+        let jids = vec!["1234567890:1@lid".parse().unwrap()];
+        let pqsupport = |spec: PreKeyFetchSpec| {
+            let iq = spec.build_iq();
+            content_nodes(&iq)[0]
+                .as_node_ref()
+                .attrs()
+                .optional_string("pqsupport")
+                .map(|value| value.into_owned())
+        };
+        assert_eq!(pqsupport(PreKeyFetchSpec::new(jids.clone())), None);
+        assert_eq!(
+            pqsupport(PreKeyFetchSpec::new(jids).with_pq_support(true)).as_deref(),
+            Some("true")
+        );
+    }
+
+    #[test]
+    fn a_pq_digest_response_names_its_kyber_keys() {
+        let id = |value: u8| NodeBuilder::new("id").bytes(vec![0, 0, value]).build();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("digest")
+                .children([
+                    NodeBuilder::new("registration")
+                        .bytes(12345u32.to_be_bytes().to_vec())
+                        .build(),
+                    NodeBuilder::new("type").bytes(vec![5]).build(),
+                    NodeBuilder::new("identity").bytes(vec![0x01; 32]).build(),
+                    NodeBuilder::new("skey")
+                        .children([
+                            id(1),
+                            NodeBuilder::new("value").bytes(vec![0x02; 32]).build(),
+                            NodeBuilder::new("signature").bytes(vec![0x03; 64]).build(),
+                        ])
+                        .build(),
+                    NodeBuilder::new("list").children([id(10)]).build(),
+                    NodeBuilder::new("pq_list").children([id(8), id(7)]).build(),
+                    NodeBuilder::new("pq_last_resort_key")
+                        .children([id(201)])
+                        .build(),
+                    NodeBuilder::new("hash").bytes(vec![0xAA; 32]).build(),
+                ])
+                .build()])
+            .build();
+        let result = DigestKeyBundleSpec::new()
+            .parse_response(&response.as_node_ref())
+            .unwrap();
+        assert!(result.is_pq_hash());
+        assert_eq!(result.prekey_ids, [10]);
+        assert_eq!(result.pq_prekey_ids, [8, 7]);
+        assert_eq!(result.pq_last_resort_id, Some(201));
     }
 }

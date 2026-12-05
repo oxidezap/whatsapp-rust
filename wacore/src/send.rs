@@ -34,6 +34,16 @@ pub(crate) mod stanza {
     pub const ENC_TYPE_PKMSG: &str = "pkmsg";
     pub const ENC_TYPE_SKMSG: &str = "skmsg";
     pub const MSG_TYPE_PAY: &str = "pay";
+    /// `<enc session_type>` of a message encrypted in a PQ session.
+    pub const PQ_SESSION_TYPE: &str = "pq";
+
+    /// A PQXDH session's ciphertext carries version 4 in its high nibble.
+    /// WhatsApp Web marks such an `<enc>` with `session_type="pq"`
+    /// (`WAWebEncryptMsgProtobuf.isPqxdhCiphertext`) so the receiver
+    /// decrypts it in the PQ session.
+    pub fn is_pq_ciphertext(ciphertext: &[u8]) -> bool {
+        ciphertext.first().is_some_and(|byte| byte >> 4 == 4)
+    }
 }
 
 /// Type-safe `<message type="...">` value for the send-time override.

@@ -21,6 +21,50 @@ use wacore_binary::Jid;
 /// unrepresentable without a heap allocation or pointer indirection per row.
 pub type MessageSecretBytes = [u8; crate::reporting_token::MESSAGE_SECRET_SIZE];
 
+/// A stored Kyber (ML-KEM-1024) prekey of this device.
+///
+/// `record` is a serialized `KyberPreKeyRecord`: the 64-byte decapsulation
+/// seed, the identity key's signature over the public key, its timestamp and
+/// whether it is the last-resort key. The other fields duplicate what a
+/// backend needs to query without parsing the record.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KyberPreKeyRow {
+    /// Below 2^24 - 1, the 3-byte wire limit.
+    pub id: u32,
+    pub record: Bytes,
+    /// Last-resort keys survive use; one-time keys are deleted after use.
+    pub last_resort: bool,
+    pub uploaded: bool,
+    /// Creation time in milliseconds. IDs wrap, so recency is ordered by this.
+    pub created_at_ms: i64,
+}
+
+impl std::fmt::Debug for KyberPreKeyRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KyberPreKeyRow")
+            .field("id", &self.id)
+            .field("last_resort", &self.last_resort)
+            .field("uploaded", &self.uploaded)
+            .field("created_at_ms", &self.created_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The reserved range and batch size of one persisted Kyber SET.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KyberSetPlan {
+    pub start: u32,
+    pub max_keys: u32,
+    pub batch: u32,
+}
+
+fn kyber_unsupported() -> crate::store::error::StoreError {
+    crate::store::error::StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "backend does not store Kyber prekeys",
+    ))
+}
+
 /// Encoded prekeys with consecutive IDs held in one buffer.
 pub struct PackedPreKeys {
     pub(crate) first: u32,
@@ -779,6 +823,25 @@ pub trait SignalStore: Send + Sync {
         Ok(())
     }
 
+    /// Whether this backend publishes a session and retires its consumed
+    /// one-time Kyber prekey in a single durable operation.
+    fn supports_atomic_kyber_retirement(&self) -> bool {
+        false
+    }
+
+    /// Publish sessions and retire their consumed one-time Kyber keys in
+    /// one durable operation. A backend that enables Kyber must implement it.
+    async fn put_sessions_and_retire_kyber_prekeys(
+        &self,
+        sessions: &[(Arc<str>, Bytes)],
+        consumed: &[u32],
+    ) -> Result<()> {
+        if !consumed.is_empty() {
+            return Err(kyber_unsupported());
+        }
+        self.put_sessions_batch(sessions).await
+    }
+
     /// Load multiple encrypted sessions in a single backend operation.
     /// Returns only the addresses that exist, like [`Self::load_prekeys_batch`].
     /// Default implementation falls back to individual `get_session` calls.
@@ -934,6 +997,89 @@ pub trait SignalStore: Send + Sync {
             self.delete_sender_key(address).await?;
         }
         Ok(())
+    }
+
+    // --- Kyber PreKey Operations (post-quantum Signal) ---
+    //
+    // A backend that leaves these at their defaults keeps the client classic:
+    // it never uploads Kyber prekeys or starts PQXDH sessions, and a PQXDH
+    // prekey message addressed to it fails like one naming an unknown prekey.
+
+    /// Whether this backend implements every Kyber prekey operation below.
+    fn supports_kyber_prekeys(&self) -> bool {
+        false
+    }
+
+    /// Insert keys, not yet uploaded. Storing the same record again under its
+    /// ID is a no-op; an ID that holds a different key is an error, which can
+    /// only follow an ID counter wrap.
+    async fn store_kyber_prekeys(&self, keys: &[KyberPreKeyRow]) -> Result<()> {
+        let _ = keys;
+        Err(kyber_unsupported())
+    }
+
+    /// Load a Kyber prekey by ID.
+    async fn load_kyber_prekey(&self, id: u32) -> Result<Option<KyberPreKeyRow>> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Mark stored keys as uploaded. UPDATE semantics, like
+    /// [`Self::mark_prekeys_uploaded`]: a deleted key stays deleted.
+    async fn mark_kyber_prekeys_uploaded(&self, ids: &[u32]) -> Result<()> {
+        let _ = ids;
+        Err(kyber_unsupported())
+    }
+
+    /// Delete Kyber prekeys: one-time keys after use, and keys the server
+    /// rejected.
+    async fn remove_kyber_prekeys(&self, ids: &[u32]) -> Result<()> {
+        let _ = ids;
+        Err(kyber_unsupported())
+    }
+
+    /// The most recently created last-resort key whose `uploaded` flag
+    /// equals `uploaded`. An uploaded one is what a retry receipt carries; a
+    /// not-uploaded one heads a SET whose outcome was unknown, which the
+    /// client sends again. Ordered by creation time because IDs wrap.
+    async fn load_latest_kyber_last_resort(
+        &self,
+        uploaded: bool,
+    ) -> Result<Option<KyberPreKeyRow>> {
+        let _ = uploaded;
+        Ok(None)
+    }
+
+    /// Advance the persistent ID counter by `count` and return the first
+    /// reserved ID. The counter starts at 1 and wraps below 2^24 - 1, as
+    /// `WAWebUploadPQPrekeysJob` does; reserved IDs are `(start + i) % limit`.
+    async fn reserve_kyber_prekey_ids(&self, count: u32) -> Result<u32> {
+        let _ = count;
+        Err(kyber_unsupported())
+    }
+
+    async fn load_kyber_set_plan(&self) -> Result<Option<KyberSetPlan>> {
+        Ok(None)
+    }
+
+    /// Persist the exact reserved IDs before sending the SET.
+    async fn set_kyber_set_plan(&self, plan: Option<KyberSetPlan>) -> Result<()> {
+        if plan.is_some() {
+            Err(kyber_unsupported())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether the Kyber upload completed after the last classic prekey SET.
+    async fn load_pq_migrated(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Record the Kyber upload state. Cleared before every classic SET.
+    async fn set_pq_migrated(&self, migrated: bool) -> Result<()> {
+        let _ = migrated;
+        Err(kyber_unsupported())
     }
 }
 

@@ -32,6 +32,7 @@ async-lock.workspace = true
 portable-atomic.workspace = true
 hex.workspace = true
 itoa.workspace = true
+libcrux-ml-kem.workspace = true
 wacore-binary.workspace = true
 # Only the opt-in legacy wire enums use the derive macro.
 wacore-derive = { workspace = true, optional = true }

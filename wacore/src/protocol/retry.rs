@@ -264,6 +264,32 @@ pub fn build_retry_keys_node_with_device_identity(
     signed_prekey_signature: Vec<u8>,
     device_identity: Option<Vec<u8>>,
 ) -> Node {
+    build_retry_keys_node_with_kyber(
+        identity_pub,
+        prekey_id,
+        prekey_pub,
+        signed_prekey_id,
+        signed_prekey_pub,
+        signed_prekey_signature,
+        None,
+        device_identity,
+    )
+}
+
+/// [`build_retry_keys_node_with_device_identity`] with an optional `<pqkey>`
+/// after `<skey>`, where `WAWebSendRetryReceiptJob` places this device's
+/// Kyber last-resort key so the peer can rebuild a PQXDH session.
+#[allow(clippy::too_many_arguments)]
+pub fn build_retry_keys_node_with_kyber(
+    identity_pub: &PublicKey,
+    prekey_id: u32,
+    prekey_pub: &PublicKey,
+    signed_prekey_id: u32,
+    signed_prekey_pub: &PublicKey,
+    signed_prekey_signature: Vec<u8>,
+    kyber_pre_key: Option<&crate::iq::prekeys::KyberPreKeyNode>,
+    device_identity: Option<Vec<u8>>,
+) -> Node {
     let children = [
         NodeBuilder::new("type").bytes(vec![5u8]).build(),
         NodeBuilder::new("identity")
@@ -279,10 +305,14 @@ pub fn build_retry_keys_node_with_device_identity(
     ];
     NodeBuilder::new("keys")
         .children(
-            children.into_iter().chain(
-                device_identity
-                    .map(|identity| NodeBuilder::new("device-identity").bytes(identity).build()),
-            ),
+            children
+                .into_iter()
+                .chain(kyber_pre_key.map(|kyber| kyber.to_node("pqkey")))
+                .chain(
+                    device_identity.map(|identity| {
+                        NodeBuilder::new("device-identity").bytes(identity).build()
+                    }),
+                ),
         )
         .build()
 }
@@ -292,6 +322,53 @@ mod tests {
     use super::*;
     use std::borrow::Cow;
     use wacore_binary::Attrs;
+
+    #[test]
+    fn a_retry_receipt_puts_the_kyber_key_before_the_device_identity() {
+        use crate::libsignal::protocol::KeyPair;
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let key = KeyPair::generate(&mut rng).public_key;
+        let kyber = crate::iq::prekeys::KyberPreKeyNode {
+            id: 201,
+            public: vec![7; crate::libsignal::protocol::KYBER_PUBLIC_KEY_SIZE],
+            signature: [9; 64],
+        };
+        let tags = |node: Node| -> Vec<String> {
+            node.children()
+                .unwrap_or_default()
+                .iter()
+                .map(|child| child.tag.to_string())
+                .collect()
+        };
+        let with = build_retry_keys_node_with_kyber(
+            &key,
+            1,
+            &key,
+            2,
+            &key,
+            vec![0; 64],
+            Some(&kyber),
+            Some(vec![1, 2, 3]),
+        );
+        assert_eq!(
+            tags(with.clone()),
+            [
+                "type",
+                "identity",
+                "key",
+                "skey",
+                "pqkey",
+                "device-identity"
+            ]
+        );
+        assert_eq!(
+            crate::iq::prekeys::KyberPreKeyNode::from_bundle_node(&with.as_node_ref()),
+            Some(kyber)
+        );
+        let without =
+            build_retry_keys_node_with_device_identity(&key, 1, &key, 2, &key, vec![0; 64], None);
+        assert_eq!(tags(without), ["type", "identity", "key", "skey"]);
+    }
 
     #[test]
     fn get_bytes_content_extracts_bytes() {

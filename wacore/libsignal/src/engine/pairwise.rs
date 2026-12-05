@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT
-//! X3DH and the v3 Double Ratchet profile. Parameters are explicit; the caller
-//! resolves prekey IDs and applies its identity trust policy before initialization.
+//! X3DH, PQXDH and the WhatsApp Double Ratchet profile. Parameters are
+//! explicit; the caller resolves prekey IDs and applies its identity trust
+//! policy before initialization.
+//!
+//! PQXDH follows WhatsApp's `WASignalPQXDH`: the ML-KEM-1024 shared secret is
+//! appended to the X3DH transcript and the HKDF info becomes
+//! [`PQXDH_INFO`]. The resulting session is version 4. Everything after
+//! session setup is the classic Double Ratchet.
 use crate::engine::{
     CryptoProvider, Engine, Error, RandomSource, Result,
     crypto::{authenticate, root_step},
@@ -9,6 +15,25 @@ use crate::engine::{
 };
 use subtle::{Choice, ConstantTimeEq};
 use zeroize::{Zeroize, Zeroizing};
+/// HKDF info of a PQXDH master secret (`WASignalPQXDH`).
+pub const PQXDH_INFO: &[u8] = b"WhisperText_X25519_SHA-256_CRYSTALS-KYBER-1024";
+/// Session version of a PQXDH session (`WASignalSessions.PQXDH_FORMAT_VERSION`).
+pub const PQXDH_VERSION: u32 = 4;
+/// A peer's signed Kyber prekey from a bundle.
+#[derive(Clone, Debug)]
+pub struct RemoteKyberPreKey {
+    pub id: u32,
+    /// The raw 1568-byte ML-KEM-1024 encapsulation key.
+    pub public: Vec<u8>,
+    /// The peer identity's XEdDSA signature over `public`, without a type byte.
+    pub signature: [u8; 64],
+}
+/// The local Kyber prekey a PQXDH prekey message named, with its ciphertext.
+#[derive(Clone)]
+pub struct LocalKyberPreKey {
+    pub seed: Zeroizing<[u8; super::kem::SEED_SIZE]>,
+    pub ciphertext: Vec<u8>,
+}
 #[derive(Clone)]
 pub struct InitiatorParameters {
     pub local_identity: KeyPair,
@@ -19,6 +44,9 @@ pub struct InitiatorParameters {
     pub remote_signed_pre_key_id: u32,
     pub remote_signed_pre_key_signature: [u8; 64],
     pub remote_one_time_pre_key: Option<(u32, [u8; 32])>,
+    /// Present for PQXDH. The caller decides whether a bundle's Kyber prekey
+    /// is used; WhatsApp uses it only for 1:1 chats with PQ sending enabled.
+    pub remote_kyber_pre_key: Option<RemoteKyberPreKey>,
     pub base_key: KeyPair,
 }
 #[derive(Clone)]
@@ -30,6 +58,8 @@ pub struct ResponderParameters {
     pub remote_identity: [u8; 32],
     pub remote_base_key: [u8; 32],
     pub remote_registration: u32,
+    /// Present when the prekey message carries Kyber fields.
+    pub local_kyber_pre_key: Option<LocalKyberPreKey>,
 }
 
 pub(crate) struct PreparedReceive {
@@ -110,12 +140,17 @@ fn initial_secrets<C: CryptoProvider>(
     crypto: &C,
     pairs: [(&[u8; 32], &[u8; 32]); 3],
     one_time: Option<(&[u8; 32], &[u8; 32])>,
+    kem: Option<&[u8; 32]>,
 ) -> Result<([u8; 32], [u8; 32])> {
-    let mut input = Zeroizing::new([[0; 32]; 5]);
+    // 0xFF * 32, DH1..DH3, optional DH4 and optional KEM secret.
+    let mut input = Zeroizing::new([[0; 32]; 6]);
     let [prefix, shared @ ..] = &mut *input;
     *prefix = [255; 32];
     let shared_count = if let Some(one_time) = one_time {
         let [first, second, third] = pairs;
+        let shared = shared
+            .first_chunk_mut::<4>()
+            .expect("four X3DH secrets fit");
         crypto.agreement_batch(&[first, second, third, one_time], shared)?;
         4
     } else {
@@ -125,8 +160,7 @@ fn initial_secrets<C: CryptoProvider>(
         crypto.agreement_batch(&pairs, shared)?;
         3
     };
-    let transcript = &input[..=shared_count];
-    let has_zero = transcript[1..]
+    let has_zero = input[1..=shared_count]
         .iter()
         .fold(Choice::from(0), |found, secret| {
             found | secret.ct_eq(&[0; 32])
@@ -134,9 +168,16 @@ fn initial_secrets<C: CryptoProvider>(
     if bool::from(has_zero) {
         return Err(Error::Crypto);
     }
+    let (transcript_len, info): (usize, &[u8]) = if let Some(kem) = kem {
+        input[shared_count + 1] = *kem;
+        (shared_count + 2, PQXDH_INFO)
+    } else {
+        (shared_count + 1, b"WhisperText")
+    };
+    let transcript = &input[..transcript_len];
 
     let mut expanded = [0; 64];
-    crypto.hkdf_sha256_zero_salt(transcript.as_flattened(), b"WhisperText", &mut expanded)?;
+    crypto.hkdf_sha256_zero_salt(transcript.as_flattened(), info, &mut expanded)?;
     let mut root = [0; 32];
     let mut chain = [0; 32];
     root.copy_from_slice(&expanded[..32]);
@@ -145,6 +186,7 @@ fn initial_secrets<C: CryptoProvider>(
     Ok((root, chain))
 }
 fn state(
+    version: u32,
     local: &KeyPair,
     remote: [u8; 32],
     local_registration: u32,
@@ -153,7 +195,7 @@ fn state(
 ) -> SessionState {
     SessionState {
         metadata: std::sync::Arc::new(SessionMetadata {
-            version: 3,
+            version,
             local_identity: local.public,
             remote_identity: remote,
             root,
@@ -177,6 +219,18 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
             &wire::tagged_key(&p.remote_signed_pre_key),
             &p.remote_signed_pre_key_signature,
         )?;
+        // WACryptoPQSession checks the Kyber signature after the signed
+        // prekey's, over the raw key, and before encapsulating.
+        let kem = if let Some(kyber) = &p.remote_kyber_pre_key {
+            if kyber.id >= KYBER_PRE_KEY_ID_LIMIT {
+                return Err(Error::Encoding("kyber prekey id out of range"));
+            }
+            self.crypto
+                .verify(&p.remote_identity, &kyber.public, &kyber.signature)?;
+            Some(super::kem::encapsulate(&kyber.public, &mut *self.random)?)
+        } else {
+            None
+        };
         let pairs = [
             (&p.local_identity.private, &p.remote_signed_pre_key),
             (&p.base_key.private, &p.remote_identity),
@@ -186,10 +240,16 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
             .remote_one_time_pre_key
             .as_ref()
             .map(|(_, public)| (&p.base_key.private, public));
-        let (root, initial_chain) = initial_secrets(self.crypto, pairs, one_time)?;
+        let (root, initial_chain) = initial_secrets(
+            self.crypto,
+            pairs,
+            one_time,
+            kem.as_ref().map(|(_, shared)| &**shared),
+        )?;
         let (ratchet, next_root, sending) =
             self.fresh_root_step(&root, &p.remote_signed_pre_key)?;
         let mut session = state(
+            if kem.is_some() { PQXDH_VERSION } else { 3 },
             &p.local_identity,
             p.remote_identity,
             p.local_registration,
@@ -205,8 +265,8 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
             pre_key_id: p.remote_one_time_pre_key.as_ref().map(|(id, _)| *id),
             signed_pre_key_id: Some(p.remote_signed_pre_key_id as i32),
             base_key: p.base_key.public,
-            kyber_pre_key_id: None,
-            kyber_ciphertext: None,
+            kyber_pre_key_id: p.remote_kyber_pre_key.as_ref().map(|kyber| kyber.id),
+            kyber_ciphertext: kem.map(|(ciphertext, _)| ciphertext),
         }));
         Ok(session)
     }
@@ -220,8 +280,14 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
             .local_one_time_pre_key
             .as_ref()
             .map(|key| (&key.private, &p.remote_base_key));
-        let (root, chain) = initial_secrets(self.crypto, pairs, one_time)?;
+        let kem = p
+            .local_kyber_pre_key
+            .as_ref()
+            .map(|kyber| super::kem::decapsulate(&kyber.seed, &kyber.ciphertext))
+            .transpose()?;
+        let (root, chain) = initial_secrets(self.crypto, pairs, one_time, kem.as_deref())?;
         let mut session = state(
+            if kem.is_some() { PQXDH_VERSION } else { 3 },
             &p.local_identity,
             p.remote_identity,
             p.local_registration,
@@ -261,6 +327,8 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
                 base_key: pending.base_key,
                 identity: session.local_identity,
                 message: Vec::new(),
+                kyber_pre_key_id: pending.kyber_pre_key_id,
+                kyber_ciphertext: pending.kyber_ciphertext.clone(),
             });
         let mut output = wrapper.as_ref().map_or_else(Vec::new, |wrapper| {
             wrapper.prefix(
@@ -304,8 +372,8 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
             return Err(Error::Encoding("protobuf size limit"));
         }
         if let Some(pending) = &session.pending_pre_key {
-            if pending.kyber_pre_key_id.is_some() || pending.kyber_ciphertext.is_some() {
-                return Err(Error::Version);
+            if pending.kyber_pre_key_id.is_some() != pending.kyber_ciphertext.is_some() {
+                return Err(Error::MissingKey);
             }
             pending.signed_pre_key_id.ok_or(Error::MissingKey)?;
             if let Some(wrapper) = &wrapper {
@@ -325,16 +393,15 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
         &mut self,
         record: &mut SessionRecord,
         input: &[u8],
-        version: u32,
         base_key: [u8; 32],
     ) -> Result<Vec<u8>> {
-        self.decrypt_selected(record, input, Some((version, base_key)))
+        self.decrypt_selected(record, input, Some(base_key))
     }
     fn decrypt_selected(
         &mut self,
         record: &mut SessionRecord,
         input: &[u8],
-        selection: Option<(u32, [u8; 32])>,
+        selection: Option<[u8; 32]>,
     ) -> Result<Vec<u8>> {
         let message = SignalMessageView::decode(input)?;
         let mut failure = Error::MissingKey;
@@ -359,7 +426,7 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
         &mut self,
         record: &mut SessionRecord,
         message: &SignalMessageView<'_>,
-        selection: Option<(u32, [u8; 32])>,
+        selection: Option<[u8; 32]>,
         mut failure: Error,
     ) -> Result<Vec<u8>> {
         for index in 0..record.previous.len() {
@@ -455,16 +522,16 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
         {
             return Err(Error::IdentityChanged);
         }
+        // WASignalCipher.findMatchingSession matches on the base key alone:
+        // a PQXDH session is version 4, but a sender with its PQ gate off
+        // frames the same session's messages as version 3.
         let mut existing = record.current.as_ref().is_some_and(|s| {
-            s.version == u32::from(wrapper.bytes[0] >> 4)
-                && s.alice_base_key == Some(wrapper.base_key)
-                && s.remote_identity == wrapper.identity
+            s.alice_base_key == Some(wrapper.base_key) && s.remote_identity == wrapper.identity
         });
         if !existing {
             for archive in &record.previous {
                 let s = archive.decode()?;
-                if s.version == u32::from(wrapper.bytes[0] >> 4)
-                    && s.alice_base_key == Some(wrapper.base_key)
+                if s.alice_base_key == Some(wrapper.base_key)
                     && s.remote_identity == wrapper.identity
                 {
                     existing = true;
@@ -473,15 +540,20 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
             }
         }
         if existing {
-            return self.decrypt_existing_pre_key(
-                record,
-                wrapper.message,
-                u32::from(wrapper.bytes[0] >> 4),
-                wrapper.base_key,
-            );
+            return self.decrypt_existing_pre_key(record, wrapper.message, wrapper.base_key);
         }
         if wrapper.pre_key_id.is_some() != p.local_one_time_pre_key.is_some() {
             return Err(Error::MissingKey);
+        }
+        match (&wrapper.kyber_ciphertext, &p.local_kyber_pre_key) {
+            (None, None) => {}
+            (Some(sent), Some(local)) if *sent == local.ciphertext.as_slice() => {}
+            _ => return Err(Error::MissingKey),
+        }
+        // WASignalCipher.decryptPkMsgWithNewSession refuses a base key that is
+        // not a canonical prime-order point before deriving anything from it.
+        if !crate::curve::is_canonical_public_key(&wrapper.base_key) {
+            return Err(Error::NonCanonicalBaseKey);
         }
         if record
             .current
@@ -493,14 +565,12 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
         let mut candidate = record.clone();
         candidate.materialize_reservation(self.crypto)?;
         let mut state = self.initialize_responder(p)?;
-        state.version = u32::from(wrapper.bytes[0] >> 4);
+        if p.local_kyber_pre_key.is_none() {
+            state.version = u32::from(wrapper.bytes[0] >> 4);
+        }
         candidate.install(state);
-        let plaintext = self.decrypt_existing_pre_key(
-            &mut candidate,
-            wrapper.message,
-            u32::from(wrapper.bytes[0] >> 4),
-            wrapper.base_key,
-        )?;
+        let plaintext =
+            self.decrypt_existing_pre_key(&mut candidate, wrapper.message, wrapper.base_key)?;
         *record = candidate;
         Ok(plaintext)
     }
@@ -509,8 +579,9 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
         session: &SessionState,
         message: &SignalMessageView<'_>,
     ) -> Result<PreparedReceive> {
-        if !matches!(session.version, 3 | 4) || session.version != u32::from(message.bytes[0] >> 4)
-        {
+        // WASignalCipher.readContent accepts versions 3 and 4 on any session.
+        // The MAC covers the received version byte, so it cannot be altered.
+        if !matches!(session.version, 3 | 4) || !matches!(message.bytes[0] >> 4, 3 | 4) {
             return Err(Error::Version);
         }
         let (receiver, authenticated) = if let Some(index) = session
@@ -556,10 +627,8 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
     }
 }
 
-fn matches_selection(session: &SessionState, selection: Option<(u32, [u8; 32])>) -> bool {
-    selection.is_none_or(|(version, base)| {
-        session.version == version && session.alice_base_key == Some(base)
-    })
+fn matches_selection(session: &SessionState, selection: Option<[u8; 32]>) -> bool {
+    selection.is_none_or(|base| session.alice_base_key == Some(base))
 }
 
 #[cfg(test)]
@@ -626,12 +695,12 @@ mod tests {
         let pair = (&private, &public);
         for one_time in [None, Some(pair)] {
             assert_eq!(
-                initial_secrets(&BatchProvider(None), [pair; 3], one_time),
+                initial_secrets(&BatchProvider(None), [pair; 3], one_time, None),
                 Ok(([7; 32], [7; 32]))
             );
             for slot in 0..(3 + usize::from(one_time.is_some())) {
                 assert_eq!(
-                    initial_secrets(&BatchProvider(Some(slot)), [pair; 3], one_time),
+                    initial_secrets(&BatchProvider(Some(slot)), [pair; 3], one_time, None),
                     Err(Error::Crypto)
                 );
             }

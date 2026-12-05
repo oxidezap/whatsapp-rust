@@ -869,6 +869,7 @@ impl Client {
             skip_history_sync: AtomicBool::new(false),
             ab_props_fetch: AtomicBool::new(true),
             automatic_presence: AtomicBool::new(true),
+            pq_follow_server: AtomicBool::new(false),
             wanted_pre_key_count: AtomicUsize::new(crate::prekeys::DEFAULT_WANTED_PRE_KEY_COUNT),
             cache_config: runtime_cache_config,
             self_weak: std::sync::OnceLock::new(),

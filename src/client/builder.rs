@@ -186,6 +186,8 @@ pub struct ClientOptions {
     /// clamped to the same range. Per-chat ordering is unaffected — the chat
     /// lane owns that regardless of pool width.
     pub offline_drain_permits: usize,
+    /// Post-quantum (PQXDH) 1:1 sessions; see [`ClientBuilder::with_pq_signal_policy`].
+    pub pq_signal_policy: crate::pq_signal::PqSignalPolicy,
 }
 
 impl Default for ClientOptions {
@@ -203,6 +205,7 @@ impl Default for ClientOptions {
             resend_rate_limit: None,
             background_saver_interval: None,
             offline_drain_permits: 0,
+            pq_signal_policy: crate::pq_signal::PqSignalPolicy::default(),
         }
     }
 }
@@ -647,6 +650,13 @@ impl ClientBuilder {
         self
     }
 
+    /// Choose whether the client uploads Kyber prekeys and creates
+    /// post-quantum (PQXDH) 1:1 sessions; see [`crate::PqSignalPolicy`].
+    pub fn with_pq_signal_policy(mut self, policy: crate::pq_signal::PqSignalPolicy) -> Self {
+        self.options.pq_signal_policy = policy;
+        self
+    }
+
     /// Choose who announces the account's own `available` presence; see
     /// [`PresencePolicy`].
     pub fn with_presence_policy(mut self, policy: PresencePolicy) -> Self {
@@ -968,6 +978,7 @@ impl ClientBuilder {
             client.ab_props.watch_many(&options.watched_ab_props).await;
         }
         client.set_presence_policy(options.presence_policy);
+        client.set_pq_signal_policy(options.pq_signal_policy);
         if let Some(count) = options.wanted_pre_key_count {
             client.set_wanted_pre_key_count(count);
         }

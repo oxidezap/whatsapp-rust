@@ -86,6 +86,7 @@ macro_rules! key_id {
 }
 key_id!(PreKeyId);
 key_id!(SignedPreKeyId);
+key_id!(KyberPreKeyId);
 
 /// An opaque millisecond count supplied by the caller, with no clock access.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]

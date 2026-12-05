@@ -3,7 +3,11 @@ use super::error::Result;
 use super::*;
 use async_trait::async_trait;
 use portable_atomic::AtomicBool;
-use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    num::NonZeroUsize,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionCheckoutKey {
@@ -21,6 +25,150 @@ impl SessionCheckoutKey {
         self.token
     }
 }
+
+/// Identity changes whose session checkout did not finish. Share this with
+/// every identity adapter for the same store so a retry can report the change.
+pub struct PqIdentityChanges {
+    max_entries: NonZeroUsize,
+    state: Mutex<PqIdentityChangeState>,
+}
+
+#[derive(Default)]
+struct PqIdentityChangeState {
+    generation: u64,
+    reserved: usize,
+    pending: HashMap<ProtocolAddress, PendingPqIdentityChange>,
+}
+
+struct PendingPqIdentityChange {
+    identity: IdentityKey,
+    change: IdentityChange,
+}
+
+impl PqIdentityChanges {
+    pub fn new(max_entries: NonZeroUsize) -> Self {
+        Self {
+            max_entries,
+            state: Mutex::new(PqIdentityChangeState::default()),
+        }
+    }
+
+    /// Invalidate incomplete publications when the host discards its store cache.
+    pub fn clear(&self) {
+        let mut state = self.lock();
+        *state = PqIdentityChangeState {
+            generation: state.generation.wrapping_add(1),
+            ..PqIdentityChangeState::default()
+        };
+    }
+
+    /// Drop the pending change when the host deletes a state under its session lock.
+    pub fn discard(&self, address: &ProtocolAddress) {
+        self.lock().pending.remove(address);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, PqIdentityChangeState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    pub(super) fn reserve<'a>(
+        self: Arc<Self>,
+        generation: u64,
+        address: &'a ProtocolAddress,
+        identity: IdentityKey,
+    ) -> Result<PqIdentityPublication<'a>> {
+        let reserved = {
+            let mut state = self.lock();
+            if state.generation != generation {
+                return Err(SignalProtocolError::InvalidState(
+                    "PQ identity publication",
+                    "identity cache was discarded".into(),
+                ));
+            }
+            let reserved = !state.pending.contains_key(address);
+            if reserved {
+                // Reserve before saving an identity so a failed checkout can
+                // retain its change even when the last slot is occupied.
+                if state.reserved + state.pending.len() == self.max_entries.get() {
+                    return Err(SignalProtocolError::InvalidState(
+                        "PQ identity publication",
+                        "identity recovery is full".into(),
+                    ));
+                }
+                state.reserved += 1;
+            }
+            reserved
+        };
+        Ok(PqIdentityPublication {
+            pending: self,
+            generation,
+            address,
+            identity,
+            reserved,
+            change: Some(IdentityChange::NewOrUnchanged),
+        })
+    }
+}
+
+pub(super) struct PqIdentityPublication<'a> {
+    pending: Arc<PqIdentityChanges>,
+    generation: u64,
+    address: &'a ProtocolAddress,
+    identity: IdentityKey,
+    reserved: bool,
+    change: Option<IdentityChange>,
+}
+
+impl PqIdentityPublication<'_> {
+    pub(super) fn record_change(&mut self, change: IdentityChange) {
+        self.change = Some(change);
+    }
+
+    fn release(&self, state: &mut PqIdentityChangeState) -> bool {
+        if state.generation != self.generation {
+            return false;
+        }
+        if self.reserved {
+            state.reserved -= 1;
+        }
+        true
+    }
+
+    pub(super) fn committed(mut self) -> IdentityChange {
+        let change = self.change.take().unwrap_or_default();
+        let mut state = self.pending.lock();
+        if !self.release(&mut state) {
+            return IdentityChange::NewOrUnchanged;
+        }
+        match state.pending.remove(self.address) {
+            Some(prior) if prior.identity == self.identity && !change.is_changed() => prior.change,
+            _ => change,
+        }
+    }
+}
+
+impl Drop for PqIdentityPublication<'_> {
+    fn drop(&mut self) {
+        let Some(change) = self.change.take() else {
+            return;
+        };
+        let mut state = self.pending.lock();
+        if self.release(&mut state) && change.is_changed() {
+            state.pending.insert(
+                self.address.clone(),
+                PendingPqIdentityChange {
+                    identity: self.identity,
+                    change,
+                },
+            );
+        }
+    }
+}
+
 // An unhandled handoff returns ownership without allocating a box per checkout.
 #[allow(clippy::large_enum_variant)]
 pub enum SessionCheckoutStoreResult {
@@ -76,6 +224,27 @@ pub trait SessionStore: ThreadSafe {
     ) -> SessionCheckoutStoreResult {
         self.try_store_session_from_checkout(address, record, checkout, had_session)
     }
+    /// Whether this store can commit a received session and retire its
+    /// one-time Kyber prekey as a single transition.
+    fn supports_atomic_kyber_retirement(&self) -> bool {
+        false
+    }
+
+    /// Atomically publish a received PQ session and its deferred prekey
+    /// deletions. Implementations opting in must retain deferred deletions
+    /// through checkout completion and any subsequent persistence retry.
+    fn try_store_received_pq_session_from_checkout(
+        &mut self,
+        _address: &ProtocolAddress,
+        record: SessionRecord,
+        _checkout: Option<SessionCheckoutKey>,
+        _had_session: bool,
+        _consumed_prekey: Option<PreKeyId>,
+        _consumed_kyber: KyberPreKeyId,
+    ) -> SessionCheckoutStoreResult {
+        SessionCheckoutStoreResult::Unhandled(record)
+    }
+
     fn cancel_session_checkout(
         &mut self,
         _address: &ProtocolAddress,
@@ -103,6 +272,19 @@ pub trait IdentityKeyStore: ThreadSafe {
         address: &ProtocolAddress,
         identity: &IdentityKey,
     ) -> Result<IdentityChange>;
+    /// Publish the authenticated identity before committing a new PQ session.
+    async fn save_identity_for_new_pq_session(
+        &mut self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> Result<IdentityChange> {
+        self.save_identity(address, identity).await
+    }
+    /// Shared recovery state for new PQ sessions. The host serializes
+    /// operations for the same session address through checkout completion.
+    fn pq_identity_changes(&self) -> Option<Arc<PqIdentityChanges>> {
+        None
+    }
     async fn is_trusted_identity(
         &self,
         address: &ProtocolAddress,
@@ -132,6 +314,17 @@ pub trait PreKeyStore: ThreadSafe {
     async fn get_pre_key(&self, id: PreKeyId) -> Result<PreKeyRecord>;
     async fn save_pre_key(&mut self, id: PreKeyId, record: &PreKeyRecord) -> Result<()>;
     async fn remove_pre_key(&mut self, id: PreKeyId) -> Result<()>;
+    fn kyber_prekeys(&mut self) -> Option<&mut dyn KyberPreKeyStore> {
+        None
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+pub trait KyberPreKeyStore: ThreadSafe {
+    /// Load this device's signed Kyber prekey. A missing or consumed ID
+    /// returns [`SignalProtocolError::InvalidKyberPreKeyId`].
+    async fn get_kyber_pre_key(&self, id: KyberPreKeyId) -> Result<KyberPreKeyRecord>;
 }
 #[cfg_attr(target_arch="wasm32",async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -203,6 +396,10 @@ impl<'a, S: SessionStore + ?Sized> SessionCheckout<'a, S> {
             had_session,
         })
     }
+    pub(super) fn supports_atomic_kyber_retirement(&self) -> bool {
+        self.store.supports_atomic_kyber_retirement()
+    }
+
     pub fn record(&self) -> &SessionRecord {
         self.record
             .as_ref()
@@ -228,16 +425,36 @@ impl<'a, S: SessionStore + ?Sized> SessionCheckout<'a, S> {
         &mut self,
         consumed_prekey: Option<PreKeyId>,
     ) -> Result<()> {
+        self.commit_received_with_kyber(consumed_prekey, None).await
+    }
+
+    pub(super) async fn commit_received_with_kyber(
+        &mut self,
+        consumed_prekey: Option<PreKeyId>,
+        consumed_kyber: Option<KyberPreKeyId>,
+    ) -> Result<()> {
         let record = self.record.take().ok_or_else(|| {
             SignalProtocolError::InvalidState("checkout", "record already consumed".into())
         })?;
-        match self.store.try_store_received_session_from_checkout(
-            &self.address,
-            record,
-            self.checkout,
-            self.had_session,
-            consumed_prekey,
-        ) {
+        let result = if let Some(kyber) = consumed_kyber {
+            self.store.try_store_received_pq_session_from_checkout(
+                &self.address,
+                record,
+                self.checkout,
+                self.had_session,
+                consumed_prekey,
+                kyber,
+            )
+        } else {
+            self.store.try_store_received_session_from_checkout(
+                &self.address,
+                record,
+                self.checkout,
+                self.had_session,
+                consumed_prekey,
+            )
+        };
+        match result {
             SessionCheckoutStoreResult::Stored => {
                 self.checkout = None;
             }
@@ -261,6 +478,14 @@ impl<'a, S: SessionStore + ?Sized> SessionCheckout<'a, S> {
                 }
             }
             SessionCheckoutStoreResult::Unhandled(record) => {
+                if consumed_kyber.is_some() {
+                    self.store
+                        .cancel_session_checkout(&self.address, self.checkout.take());
+                    return Err(SignalProtocolError::InvalidState(
+                        "checkout",
+                        "Kyber retirement was not handled".into(),
+                    ));
+                }
                 if self.checkout.is_some() {
                     self.record = Some(record);
                     return Err(SignalProtocolError::InvalidState(
@@ -336,5 +561,87 @@ pub(crate) async fn save_identity<I: IdentityKeyStore + ?Sized>(
         answer
     } else {
         store.save_identity(address, identity).await
+    }
+}
+
+#[cfg(test)]
+mod pq_identity_tests {
+    use super::*;
+
+    #[test]
+    fn full_pq_identity_recovery_preserves_existing_changes() {
+        let pending = Arc::new(PqIdentityChanges::new(NonZeroUsize::MIN));
+        let identity = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[7; 32]).unwrap());
+        let generation = pending.generation();
+        let first = ProtocolAddress::new("first", 0.into());
+        let second = ProtocolAddress::new("second", 0.into());
+        let reserve = |address| pending.clone().reserve(generation, address, identity);
+
+        let mut unfinished = reserve(&first).unwrap();
+        assert!(reserve(&second).is_err());
+        unfinished.record_change(IdentityChange::ReplacedExisting);
+        drop(unfinished);
+        assert!(reserve(&second).is_err());
+        assert_eq!(
+            reserve(&first).unwrap().committed(),
+            IdentityChange::ReplacedExisting
+        );
+
+        drop(reserve(&first).unwrap());
+        assert_eq!(
+            reserve(&second).unwrap().committed(),
+            IdentityChange::NewOrUnchanged
+        );
+
+        let mut deleted = reserve(&first).unwrap();
+        deleted.record_change(IdentityChange::ReplacedExisting);
+        drop(deleted);
+        pending.discard(&first);
+        assert_eq!(
+            reserve(&first).unwrap().committed(),
+            IdentityChange::NewOrUnchanged
+        );
+    }
+
+    #[test]
+    fn cache_reset_fences_in_flight_pq_identity_publications() {
+        let pending = Arc::new(PqIdentityChanges::new(2.try_into().unwrap()));
+        let identity = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[7; 32]).unwrap());
+        let sender = ProtocolAddress::new("sender", 0.into());
+        let other = ProtocolAddress::new("other", 0.into());
+        let reserve = |generation, address| {
+            pending
+                .clone()
+                .reserve(generation, address, identity)
+                .unwrap()
+        };
+        let old = pending.generation();
+        let mut before_reset = reserve(old, &sender);
+        before_reset.record_change(IdentityChange::ReplacedExisting);
+        drop(before_reset);
+        let mut stale = reserve(old, &sender);
+        stale.record_change(IdentityChange::ReplacedExisting);
+        let stale_commit = reserve(old, &other);
+        pending.clear();
+        let current = pending.generation();
+        assert_eq!(
+            reserve(current, &sender).committed(),
+            IdentityChange::NewOrUnchanged
+        );
+
+        drop(stale);
+        assert_eq!(
+            reserve(current, &sender).committed(),
+            IdentityChange::NewOrUnchanged
+        );
+
+        let mut new = reserve(current, &other);
+        new.record_change(IdentityChange::ReplacedExisting);
+        drop(new);
+        assert_eq!(stale_commit.committed(), IdentityChange::NewOrUnchanged);
+        assert_eq!(
+            reserve(current, &other).committed(),
+            IdentityChange::ReplacedExisting
+        );
     }
 }

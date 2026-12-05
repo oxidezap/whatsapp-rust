@@ -607,7 +607,9 @@ pub mod voip_control;
 pub use upload::{ClientUploadError, UploadOptions};
 
 pub mod pdo;
+pub mod pq_signal;
 pub mod prekeys;
+pub use pq_signal::{PqPreKeyError, PqSignalPolicy};
 mod receipt;
 mod retry;
 pub(crate) mod unified_session;

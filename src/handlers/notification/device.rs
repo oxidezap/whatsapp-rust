@@ -36,13 +36,11 @@ pub(crate) async fn handle_encrypt_notification(client: &Arc<Client>, nr: &NodeR
             // start a session with this device.
             Some("count" | "pq_count") => {
                 if nr.get_optional_child("count").is_some() {
+                    // The classic upload resets the PQ migration, so it is
+                    // followed by the full Kyber upload, not a replenish.
                     handle_prekey_low(client).await;
                 } else {
-                    // PQ-only: this client uploads no Kyber prekeys, so there
-                    // is nothing to refill. The stanza is still acked by the
-                    // router, which is what WA Web does when its own PQ gate
-                    // is off.
-                    debug!("encrypt notification carried only <pq_count>; no PQ prekeys to upload");
+                    handle_pq_prekey_low(client);
                 }
             }
             Some("digest") => handle_digest_key(client),
@@ -123,27 +121,58 @@ pub(crate) async fn handle_prekey_low(client: &Arc<Client>) {
                 return;
             }
 
-            let _guard = client_clone.prekey_upload_lock.lock().await;
-
-            // Dedup: check persisted flag in case another task already uploaded
-            if client_clone
-                .persistence_manager
-                .get_device_snapshot()
-                .server_has_prekeys
             {
-                debug!("Pre-key upload already completed by another task, skipping");
-                return;
+                let _guard = client_clone.prekey_upload_lock.lock().await;
+
+                // Dedup: check persisted flag in case another task already uploaded
+                if client_clone
+                    .persistence_manager
+                    .get_device_snapshot()
+                    .server_has_prekeys
+                {
+                    debug!("Pre-key upload already completed by another task, skipping");
+                    return;
+                }
+
+                // WA Web's handlePreKeyLow uploads unconditionally (no server-count query).
+                // Force past the count guard: the server only emits prekey-low after crossing
+                // its own (higher) threshold, so re-querying and skipping when count >= 5 lets
+                // the pool keep draining.
+                if let Err(e) = client_clone.upload_pre_keys_with_retry(true).await {
+                    warn!(
+                        "Failed to upload pre-keys after prekey_low notification: {:?}",
+                        e
+                    );
+                    return;
+                }
             }
 
-            // WA Web's handlePreKeyLow uploads unconditionally (no server-count query).
-            // Force past the count guard: the server only emits prekey-low after crossing
-            // its own (higher) threshold, so re-querying and skipping when count >= 5 lets
-            // the pool keep draining.
-            if let Err(e) = client_clone.upload_pre_keys_with_retry(true).await {
-                warn!(
-                    "Failed to upload pre-keys after prekey_low notification: {:?}",
-                    e
-                );
+            // WA Web follows a successful classic upload with the Kyber one
+            // when `pq_keys_upload` is on. It runs outside the classic lock:
+            // its batches take several round trips.
+            if let Err(e) = client_clone.upload_pq_pre_keys().await {
+                warn!("Failed to upload Kyber prekeys after prekey_low notification: {e}");
+            }
+        }))
+        .detach();
+}
+
+/// Handle a `<pq_count>` low-key notification: add one batch of Kyber
+/// prekeys once the device is PQ-migrated (`WAWebHandlePreKeyLow`).
+pub(crate) fn handle_pq_prekey_low(client: &Arc<Client>) {
+    let client_clone = client.clone();
+    client
+        .runtime
+        .spawn(Box::pin(async move {
+            // A passive task, like the classic prekey-low upload: it waits
+            // for the offline backlog and needs a live connection.
+            client_clone.wait_for_offline_delivery_end().await;
+            if !client_clone.is_logged_in() {
+                debug!("Kyber prekey replenish skipped: disconnected during offline delivery wait");
+                return;
+            }
+            if let Err(e) = client_clone.replenish_pq_pre_keys().await {
+                warn!("Failed to replenish Kyber prekeys: {e}");
             }
         }))
         .detach();
@@ -295,7 +324,7 @@ pub(crate) async fn handle_identity_change(client: &Arc<Client>, node: &NodeRef<
 
     let status_addrs: Vec<_> = reset_addrs
         .iter()
-        .filter_map(wacore::types::jid::status_session_address)
+        .flat_map(wacore::types::jid::scoped_session_addresses)
         .collect();
     reset_addrs.extend(status_addrs);
 
