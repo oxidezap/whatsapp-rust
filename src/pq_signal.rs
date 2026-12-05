@@ -1209,15 +1209,22 @@ mod tests {
         let CiphertextMessage::PreKeySignalMessage(ciphertext) = ciphertext else {
             panic!("new PQ session must send a prekey envelope");
         };
-        for (kind, wire) in [
-            (EncType::PreKeyMessage, ciphertext.serialized()),
-            (EncType::Message, ciphertext.message().serialized()),
-        ] {
-            assert!(matches!(
-                client.signal().decrypt_message(&peer, kind, wire).await,
-                Err(crate::SignalError::Unsupported(_))
-            ));
-        }
+        assert!(matches!(
+            client
+                .signal()
+                .decrypt_message(&peer, EncType::PreKeyMessage, ciphertext.serialized())
+                .await,
+            Err(crate::SignalError::Unsupported(_))
+        ));
+        assert!(matches!(
+            client
+                .signal()
+                .decrypt_message(&peer, EncType::Message, ciphertext.message().serialized())
+                .await,
+            Err(crate::SignalError::Protocol(
+                SignalProtocolError::SessionNotFound(_)
+            ))
+        ));
     }
 
     async fn test_resend_client() -> (

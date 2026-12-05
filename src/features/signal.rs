@@ -4,10 +4,9 @@
 
 use thiserror::Error;
 use wacore::libsignal::protocol::{
-    CIPHERTEXT_MESSAGE_CURRENT_VERSION, CiphertextMessage, DecryptionResult, IdentityChange,
-    PreKeyBundle, PreKeySignalMessage, PublicKey, SENDERKEY_MESSAGE_CURRENT_VERSION,
-    SenderKeyDistributionMessage, SenderKeyStore, SignalMessage, SignalProtocolError, UsePQRatchet,
-    message_decrypt, message_encrypt,
+    CiphertextMessage, DecryptionResult, IdentityChange, PreKeyBundle, PreKeySignalMessage,
+    PublicKey, SENDERKEY_MESSAGE_CURRENT_VERSION, SenderKeyDistributionMessage, SenderKeyStore,
+    SignalMessage, SignalProtocolError, UsePQRatchet, message_decrypt, message_encrypt,
 };
 use wacore::message_processing::EncType;
 use wacore::messages::MessageUtils;
@@ -577,13 +576,15 @@ impl<'a> Signal<'a> {
         let parsed = match enc_type {
             EncType::PreKeyMessage => {
                 let message = PreKeySignalMessage::try_from(ciphertext)?;
-                require_classic_message_version(message.message_version())?;
+                if message.kyber_pre_key_id().is_some() {
+                    return Err(SignalError::Unsupported(
+                        "PQ prekey messages require the scoped message receive path".into(),
+                    ));
+                }
                 CiphertextMessage::PreKeySignalMessage(message)
             }
             EncType::Message => {
-                let message = SignalMessage::try_from(ciphertext)?;
-                require_classic_message_version(message.message_version())?;
-                CiphertextMessage::SignalMessage(message)
+                CiphertextMessage::SignalMessage(SignalMessage::try_from(ciphertext)?)
             }
             EncType::SenderKey => {
                 return Err(SignalError::Unsupported(
@@ -859,16 +860,6 @@ impl<'a> Signal<'a> {
     }
 }
 
-fn require_classic_message_version(version: u8) -> Result<(), SignalError> {
-    if version == CIPHERTEXT_MESSAGE_CURRENT_VERSION {
-        Ok(())
-    } else {
-        Err(SignalError::Unsupported(
-            "PQ ciphertext requires the scoped message receive path".into(),
-        ))
-    }
-}
-
 impl Client {
     /// Access low-level Signal protocol operations.
     pub fn signal(&self) -> Signal<'_> {
@@ -1061,6 +1052,76 @@ impl Signal<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_pairwise_decrypt_accepts_classic_v4_messages() {
+        use wacore::libsignal::engine::{RustCrypto, codec};
+        use wacore::libsignal::protocol::{IdentityKey, SessionRecord};
+
+        let (sender, _) = crate::test_utils::create_iq_test_client().await;
+        let (receiver, _) = crate::test_utils::create_iq_test_client().await;
+        let peer = Jid::lid("100000000000089");
+        let recipient = Jid::lid("100000000000090");
+        let address = recipient.to_protocol_address();
+        let device = receiver.persistence_manager.get_device_snapshot();
+        let bundle = PreKeyBundle::new(
+            device.registration_id,
+            1.into(),
+            None,
+            device.signed_pre_key_id.into(),
+            device.signed_pre_key.public_key,
+            device.signed_pre_key_signature.to_vec(),
+            IdentityKey::new(device.identity_key.public_key),
+        )
+        .unwrap();
+        sender
+            .signal()
+            .install_prekey_bundle(&recipient, &bundle)
+            .await
+            .unwrap();
+        let stored = sender
+            .persistence_manager
+            .backend_ref()
+            .get_session(address.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut record = codec::decode_session_record(&RustCrypto, &stored).unwrap();
+        record.current.as_mut().unwrap().version = 4;
+        sender
+            .signal_cache
+            .put_session(
+                &address,
+                SessionRecord::deserialize(&codec::encode_session_record(&record)).unwrap(),
+            )
+            .await;
+
+        let (kind, wire) = sender
+            .signal()
+            .encrypt_message(&recipient, b"classic v4")
+            .await
+            .unwrap();
+        assert_eq!(kind, EncType::PreKeyMessage);
+        let plaintext = receiver
+            .signal()
+            .decrypt_message(&peer, kind, &wire)
+            .await
+            .unwrap();
+        assert_eq!(plaintext, b"classic v4");
+
+        let (_, wire) = sender
+            .signal()
+            .encrypt_message(&recipient, b"next")
+            .await
+            .unwrap();
+        let wrapper = PreKeySignalMessage::try_from(wire.as_slice()).unwrap();
+        let plaintext = receiver
+            .signal()
+            .decrypt_message(&peer, EncType::Message, wrapper.message().serialized())
+            .await
+            .unwrap();
+        assert_eq!(plaintext, b"next");
+    }
 
     /// Gate the real cold session read after encryption/decryption has taken
     /// its guards, so recovery cannot retire the account during identity writes.
