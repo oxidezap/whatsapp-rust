@@ -9,7 +9,7 @@ use crate::request::IqError;
 use wacore::iq::abprops::web as abprops;
 use wacore::iq::prekeys::{KyberPreKeyNode, PqPreKeyAddSpec, PqPreKeySetSpec};
 use wacore::libsignal::protocol::{
-    IdentityKeyPair, KYBER_PRE_KEY_ID_LIMIT, KyberPreKeyRecord, ProtocolAddress,
+    IdentityKeyPair, KYBER_PRE_KEY_ID_LIMIT, KyberPreKeyRecord, ProtocolAddress, SessionRecord,
     SignalProtocolError, Timestamp,
 };
 use wacore::store::error::StoreError;
@@ -143,6 +143,15 @@ fn kyber_ids(records: &[KyberPreKeyRecord]) -> Vec<u32> {
 
 fn kyber_nodes(records: &[KyberPreKeyRecord]) -> Vec<KyberPreKeyNode> {
     records.iter().map(KyberPreKeyNode::from_record).collect()
+}
+
+pub(crate) enum PqRetryRefresh {
+    Classic,
+    Installed,
+    RetireAfterClassic {
+        address: ProtocolAddress,
+        previous: std::sync::Arc<SessionRecord>,
+    },
 }
 
 impl Client {
@@ -500,18 +509,31 @@ impl Client {
         mode: SessionInstallMode,
         adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
         rng: &mut rand::rngs::StdRng,
-    ) -> bool {
+    ) -> PqRetryRefresh {
         if !self.pq_gates().await.one_to_one {
-            return false;
+            return PqRetryRefresh::Classic;
         }
         let Some(address) = pq_eligible_address(requester) else {
-            return false;
+            return PqRetryRefresh::Classic;
         };
         let Some(kyber) = kyber else {
             let session_mutex = self.session_lock_for(address.as_str()).await;
             let _session_guard = session_mutex.lock().await;
             self.signal_cache.delete_session(&address).await;
-            return false;
+            return PqRetryRefresh::Classic;
+        };
+        let previous = self
+            .signal_cache
+            .peek_session(&address, self.persistence_manager.backend_ref())
+            .await
+            .ok()
+            .flatten();
+        let fallback = || match previous {
+            Some(previous) => PqRetryRefresh::RetireAfterClassic {
+                address: address.clone(),
+                previous,
+            },
+            None => PqRetryRefresh::Classic,
         };
         let bundle = match classic.clone().with_kyber_pre_key(
             kyber.id.into(),
@@ -521,7 +543,7 @@ impl Client {
             Ok(bundle) => bundle,
             Err(error) => {
                 log::warn!("Retry bundle Kyber key is unusable: {error}");
-                return false;
+                return fallback();
             }
         };
         match self
@@ -533,15 +555,34 @@ impl Client {
                     "Built a PQXDH session from a retry bundle for {}",
                     requester.observe()
                 );
-                true
+                PqRetryRefresh::Installed
             }
             Err(error) => {
                 log::warn!(
                     "Failed to build a PQXDH session for {} from a retry bundle: {error}",
                     requester.observe()
                 );
-                false
+                fallback()
             }
+        }
+    }
+
+    pub(crate) async fn retire_pq_session_after_classic_retry(
+        &self,
+        address: &ProtocolAddress,
+        previous: &std::sync::Arc<SessionRecord>,
+    ) {
+        let lock = self.session_lock_for(address.as_str()).await;
+        let _guard = lock.lock().await;
+        if self
+            .signal_cache
+            .peek_session(address, self.persistence_manager.backend_ref())
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|current| std::sync::Arc::ptr_eq(&current, previous))
+        {
+            self.signal_cache.delete_session(address).await;
         }
     }
 
@@ -637,9 +678,8 @@ impl Client {
                             .await
                             .map(drop),
                         _ => self
-                            .install_prekey_bundle_at(
+                            .install_classic_prekey_bundle(
                                 device,
-                                &device.to_protocol_address(),
                                 bundle,
                                 &mut adapter,
                                 &mut rng,
@@ -667,7 +707,17 @@ impl Client {
                 Err(error) => log::warn!("Failed to flush sessions during PQ ensure: {error}"),
             }
         }
-        classic.extend(reservation.wait().await);
+        for device in reservation.wait().await {
+            if let Some(address) = pq_eligible_address(&device)
+                && matches!(
+                    self.signal_cache.has_session(&address, &*backend).await,
+                    Ok(true)
+                )
+            {
+                continue;
+            }
+            classic.push(device);
+        }
         classic
     }
 
@@ -957,6 +1007,93 @@ mod tests {
         assert!(add.get_optional_child("pq_last_resort_key").is_none());
         answer_iq(&client, &id, &result(&id)).await;
         replenish.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_pq_install_keeps_a_classic_session_that_finished_first() {
+        use wacore::libsignal::protocol::{KeyPair, PreKeyBundle};
+        let (client, _) = pq_client().await;
+        let peer = wacore_binary::Jid::lid("100000000000089");
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let identity = IdentityKeyPair::generate(&mut rng);
+        let signed = KeyPair::generate(&mut rng);
+        let signature = identity
+            .private_key()
+            .calculate_signature(&signed.public_key.serialize(), &mut rng)
+            .unwrap();
+        let classic = PreKeyBundle::new(
+            42,
+            1.into(),
+            None,
+            3.into(),
+            signed.public_key,
+            signature.to_vec(),
+            *identity.identity_key(),
+        )
+        .unwrap();
+        let key = KyberPreKeyRecord::generate(
+            4.into(),
+            &identity,
+            Timestamp::from_epoch_millis(1),
+            true,
+            &mut rng,
+        )
+        .unwrap();
+        let pq = classic
+            .clone()
+            .with_kyber_pre_key(key.id(), key.public_key(), key.signature())
+            .unwrap();
+        let mut adapter = client.signal_adapter();
+        client
+            .install_prekey_bundle_cached(&peer, &classic, &mut adapter, &mut rng)
+            .await
+            .unwrap();
+
+        let pq_address = pq_eligible_address(&peer).unwrap();
+        client
+            .install_prekey_bundle_at(
+                &peer,
+                &pq_address,
+                &pq,
+                &mut adapter,
+                &mut rng,
+                SessionInstallMode::IfMissing,
+            )
+            .await
+            .unwrap();
+
+        let backend = client.persistence_manager.backend_ref();
+        assert!(
+            client
+                .signal_cache
+                .has_session(&peer.to_protocol_address(), backend)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !client
+                .signal_cache
+                .has_session(&pq_address, backend)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_classic_refresh_schedules_the_kyber_set() {
+        let (client, transport) = pq_client().await;
+        let refresh = tokio::spawn({
+            let client = client.clone();
+            async move { client.refresh_pre_keys_with_count(1).await }
+        });
+        let (id, classic) = sent(&transport, 0).await;
+        assert!(classic.get_optional_child("list").is_some());
+        answer_iq(&client, &id, &result(&id)).await;
+        refresh.await.unwrap().unwrap();
+
+        let (id, pq) = sent(&transport, 1).await;
+        assert!(pq.get_optional_child("pq_last_resort_key").is_some());
+        answer_iq(&client, &id, &error(&id, 500)).await;
     }
 
     #[tokio::test]

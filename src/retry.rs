@@ -2034,10 +2034,12 @@ impl Client {
             .then(|| wacore::iq::prekeys::KyberPreKeyNode::from_bundle_node(keys_node))
             .flatten();
 
+        use crate::pq_signal::PqRetryRefresh;
+
         // A receipt carries only one X25519 one-time key. If the PQ resend
         // takes it, a later classic send must fetch its own bundle.
         let pq_gets_one_time = kyber.is_some() && bundle.pre_key_id()?.is_some();
-        let pq_ready = if pq_gets_one_time {
+        let pq_refresh = if pq_gets_one_time {
             Box::pin(self.refresh_pq_session_from_retry(
                 requester_jid,
                 kyber.take(),
@@ -2048,13 +2050,13 @@ impl Client {
             ))
             .await
         } else {
-            false
+            PqRetryRefresh::Classic
         };
-        if !pq_ready {
+        if !matches!(pq_refresh, PqRetryRefresh::Installed) {
             self.install_prekey_bundle_cached(requester_jid, &bundle, &mut adapter, &mut rng)
                 .await?;
         }
-        let pq_ready = if may_use_pq && !pq_gets_one_time {
+        let pq_refresh = if may_use_pq && !pq_gets_one_time {
             Box::pin(self.refresh_pq_session_from_retry(
                 requester_jid,
                 kyber,
@@ -2065,7 +2067,16 @@ impl Client {
             ))
             .await
         } else {
-            pq_ready
+            pq_refresh
+        };
+        let policy = match pq_refresh {
+            PqRetryRefresh::Installed => RetrySessionPolicy::AllowPq,
+            PqRetryRefresh::Classic => RetrySessionPolicy::Classic,
+            PqRetryRefresh::RetireAfterClassic { address, previous } => {
+                self.retire_pq_session_after_classic_retry(&address, &previous)
+                    .await;
+                RetrySessionPolicy::Classic
+            }
         };
 
         // Logged, not propagated: the session is installed either way, and the
@@ -2081,11 +2092,7 @@ impl Client {
             signal_address.observe()
         );
 
-        Ok(if pq_ready {
-            RetrySessionPolicy::AllowPq
-        } else {
-            RetrySessionPolicy::Classic
-        })
+        Ok(policy)
     }
 
     /// Sends a retry receipt to request the sender to resend a message.
@@ -4478,16 +4485,6 @@ mod tests {
             &mut rng,
         )
         .unwrap();
-        let keys = wacore::protocol::retry::build_retry_keys_node_with_kyber(
-            identity.identity_key().public_key(),
-            7,
-            &prekey.public_key,
-            100,
-            &signed.public_key,
-            signature.to_vec(),
-            Some(&KyberPreKeyNode::from_record(&kyber)),
-            None,
-        );
         let peer = Jid::lid("100000000000089");
         let classic = peer.to_protocol_address();
         let backend = client.persistence_manager.backend();
@@ -4498,15 +4495,29 @@ mod tests {
             )
             .await
             .unwrap();
-        let receipt = NodeBuilder::new("receipt")
-            .attr("from", peer.clone())
-            .children([
-                NodeBuilder::new("registration")
-                    .bytes(4242u32.to_be_bytes().to_vec())
-                    .build(),
-                keys,
-            ])
-            .build();
+        let receipt_for = |kyber_node: &KyberPreKeyNode| {
+            let keys = wacore::protocol::retry::build_retry_keys_node_with_kyber(
+                identity.identity_key().public_key(),
+                7,
+                &prekey.public_key,
+                100,
+                &signed.public_key,
+                signature.to_vec(),
+                Some(kyber_node),
+                None,
+            );
+            NodeBuilder::new("receipt")
+                .attr("from", peer.clone())
+                .children([
+                    NodeBuilder::new("registration")
+                        .bytes(4242u32.to_be_bytes().to_vec())
+                        .build(),
+                    keys,
+                ])
+                .build()
+        };
+        let kyber = KyberPreKeyNode::from_record(&kyber);
+        let receipt = receipt_for(&kyber);
         client
             .process_retry_key_bundle(&receipt.as_node_ref(), &peer, false, false)
             .await
@@ -4526,6 +4537,23 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+
+        let mut invalid = kyber;
+        invalid.signature[0] ^= 1;
+        let receipt = receipt_for(&invalid);
+        let policy = client
+            .process_retry_key_bundle(&receipt.as_node_ref(), &peer, false, false)
+            .await
+            .unwrap();
+        assert_eq!(policy, RetrySessionPolicy::Classic);
+        assert!(client.pq_resend_address(&peer).await.is_none());
+        assert!(
+            client
+                .signal_cache
+                .has_session(&classic, backend.as_ref())
+                .await
+                .unwrap()
         );
     }
 

@@ -2255,7 +2255,9 @@ impl Client {
                     // The checkout commit already coupled consumed-prekey deletion
                     // intent to this session. Cancellation after staging cannot lose it.
                     if !local_identity_reacted {
-                        let change = if is_prekey && let Some(anchor) = &pq_primary_anchor {
+                        let change = if decrypted.used_kyber_prekey_id.is_some()
+                            && let Some(anchor) = &pq_primary_anchor
+                        {
                             Box::pin(self.publish_received_pq_anchor(
                                 anchor,
                                 &signal_address,
@@ -2526,18 +2528,19 @@ impl Client {
                                 // but mirror the main-decode gate so a concurrent
                                 // re-save can't drop the signal.
                                 if !local_identity_reacted {
-                                    let change =
-                                        if is_prekey && let Some(anchor) = &pq_primary_anchor {
-                                            Box::pin(self.publish_received_pq_anchor(
-                                                anchor,
-                                                &signal_address,
-                                                &mut adapter,
-                                            ))
-                                            .await
-                                            .unwrap_or(decrypted.identity_change)
-                                        } else {
-                                            decrypted.identity_change
-                                        };
+                                    let change = if decrypted.used_kyber_prekey_id.is_some()
+                                        && let Some(anchor) = &pq_primary_anchor
+                                    {
+                                        Box::pin(self.publish_received_pq_anchor(
+                                            anchor,
+                                            &signal_address,
+                                            &mut adapter,
+                                        ))
+                                        .await
+                                        .unwrap_or(decrypted.identity_change)
+                                    } else {
+                                        decrypted.identity_change
+                                    };
                                     if change.is_changed() {
                                         local_identity_reacted = true;
                                         self.react_to_local_identity_change(

@@ -589,6 +589,11 @@ impl std::fmt::Debug for PreKeyFetchError {
     }
 }
 
+enum ClassicPreKeyUpload {
+    Uploaded,
+    Skipped,
+}
+
 impl Client {
     /// Allocate flight coordination only when an account needs cold ADV discovery.
     fn adv_bootstrap(&self) -> &Arc<AdvBootstrapRegistry> {
@@ -1028,7 +1033,7 @@ impl Client {
         &self,
         force: bool,
         wanted: Option<usize>,
-    ) -> Result<(), PreKeyUploadError> {
+    ) -> Result<ClassicPreKeyUpload, PreKeyUploadError> {
         // Decision is should_upload_pre_keys(force, count), but a forced upload short-circuits
         // and skips the server-count IQ entirely: WA Web's handlePreKeyLow uploads
         // unconditionally, so a stale or transiently-failing count must never block or delay
@@ -1038,7 +1043,7 @@ impl Client {
 
             if !should_upload_pre_keys(force, server_count) {
                 log::debug!("Server has {server_count} pre-keys, no upload needed.");
-                return Ok(());
+                return Ok(ClassicPreKeyUpload::Skipped);
             }
 
             log::debug!("Server has {server_count} pre-keys, uploading.");
@@ -1048,6 +1053,7 @@ impl Client {
             Some(wanted) => self.upload_pre_keys_inner_with_count(wanted).await,
             None => self.upload_pre_keys_inner().await,
         }
+        .map(|()| ClassicPreKeyUpload::Uploaded)
     }
 
     /// Get-or-generate ONE one-time prekey, mirroring WA Web's
@@ -1504,7 +1510,9 @@ impl Client {
         &self,
         force: bool,
     ) -> Result<(), PreKeyUploadError> {
-        self.upload_pre_keys_with_retry_count(force, None).await
+        self.upload_pre_keys_with_retry_count(force, None)
+            .await
+            .map(drop)
     }
 
     #[cfg_attr(
@@ -1521,7 +1529,7 @@ impl Client {
         &self,
         force: bool,
         wanted: Option<usize>,
-    ) -> Result<(), PreKeyUploadError> {
+    ) -> Result<ClassicPreKeyUpload, PreKeyUploadError> {
         let mut delay_a: u64 = 1;
         let mut delay_b: u64 = 2;
         const MAX_DELAY_SECS: u64 = 610;
@@ -1529,11 +1537,11 @@ impl Client {
         loop {
             let result = self.upload_pre_keys_with_count(force, wanted).await;
             match result {
-                Ok(()) => {
+                Ok(outcome) => {
                     log::info!("Pre-key upload succeeded");
                     // Operation-level outcome: one emit per logical upload, not per attempt.
                     wacore::telemetry::prekey_upload("ok");
-                    return Ok(());
+                    return Ok(outcome);
                 }
                 Err(e) => {
                     let delay = delay_a.min(MAX_DELAY_SECS);
@@ -1562,6 +1570,31 @@ impl Client {
         }
     }
 
+    async fn upload_pre_keys_and_schedule_pq(
+        &self,
+        guard: async_lock::MutexGuard<'_, ()>,
+        force: bool,
+        wanted: Option<usize>,
+    ) -> Result<(), PreKeyUploadError> {
+        let generation = self.connection_generation.load(Ordering::Acquire);
+        let outcome = self.upload_pre_keys_with_retry_count(force, wanted).await?;
+        drop(guard);
+        if matches!(outcome, ClassicPreKeyUpload::Uploaded)
+            && self.pq_signal_policy() == crate::pq_signal::PqSignalPolicy::FollowServer
+            && let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade())
+        {
+            self.runtime.spawn_detached(Box::pin(async move {
+                if client.connection_generation.load(Ordering::Acquire) == generation
+                    && !client.is_shutting_down()
+                    && let Err(error) = client.upload_pq_pre_keys().await
+                {
+                    log::warn!("Kyber prekey upload after classic SET failed: {error}");
+                }
+            }));
+        }
+        Ok(())
+    }
+
     /// Force-refresh the server's one-time pre-key pool with a fresh batch.
     ///
     /// Intended for callers that just restored a device from an external source
@@ -1584,8 +1617,9 @@ impl Client {
         )
     )]
     pub async fn refresh_pre_keys(&self) -> Result<(), PreKeyUploadError> {
-        let _guard = self.prekey_upload_lock.lock().await;
-        self.upload_pre_keys_with_retry(true).await
+        let guard = self.prekey_upload_lock.lock().await;
+        self.upload_pre_keys_and_schedule_pq(guard, true, None)
+            .await
     }
 
     /// Force-refresh the server pool using a caller-selected batch size without
@@ -1602,8 +1636,8 @@ impl Client {
         )
     )]
     pub async fn refresh_pre_keys_with_count(&self, count: usize) -> Result<(), PreKeyUploadError> {
-        let _guard = self.prekey_upload_lock.lock().await;
-        self.upload_pre_keys_with_retry_count(true, Some(count))
+        let guard = self.prekey_upload_lock.lock().await;
+        self.upload_pre_keys_and_schedule_pq(guard, true, Some(count))
             .await
     }
 
@@ -1618,8 +1652,9 @@ impl Client {
         )
     )]
     pub async fn ensure_pre_keys(&self) -> Result<(), PreKeyUploadError> {
-        let _guard = self.prekey_upload_lock.lock().await;
-        self.upload_pre_keys_with_retry(false).await
+        let guard = self.prekey_upload_lock.lock().await;
+        self.upload_pre_keys_and_schedule_pq(guard, false, None)
+            .await
     }
 
     /// Validate server key bundle digest, re-uploading only when the server has no record.
@@ -1645,13 +1680,15 @@ impl Client {
         // Hold the lock across the whole pass so the 404 re-upload can't race with
         // `upload_pre_keys_at_login`, `handle_prekey_low`, or `refresh_pre_keys` on
         // `next_pre_key_id` allocation.
-        let _guard = self.prekey_upload_lock.lock().await;
+        let guard = self.prekey_upload_lock.lock().await;
 
         let response = match self.execute(DigestKeyBundleSpec::new()).await {
             Ok(resp) => resp,
             Err(crate::request::IqError::ServerError { code: 404, .. }) => {
                 log::warn!("digestKey: no record found for current user, re-uploading");
-                return self.upload_pre_keys_with_retry(true).await;
+                return self
+                    .upload_pre_keys_and_schedule_pq(guard, true, None)
+                    .await;
             }
             Err(crate::request::IqError::ServerError { code: 406, .. }) => {
                 log::warn!("digestKey: malformed request");

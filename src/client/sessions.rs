@@ -406,30 +406,27 @@ impl Client {
         adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
         rng: &mut StdRng,
     ) -> Result<IdentityChange, SignalProtocolError> {
-        // The classic session never runs PQXDH, even when the server sent a
-        // Kyber key; a PQ session is installed at its own address.
-        if bundle.has_kyber_pre_key() {
-            let classic = bundle.clone().without_kyber_pre_key();
-            return self
-                .install_prekey_bundle_at(
-                    jid,
-                    &jid.to_protocol_address(),
-                    &classic,
-                    adapter,
-                    rng,
-                    SessionInstallMode::Replace,
-                )
-                .await;
-        }
-        self.install_prekey_bundle_at(
-            jid,
-            &jid.to_protocol_address(),
-            bundle,
-            adapter,
-            rng,
-            SessionInstallMode::Replace,
-        )
-        .await
+        self.install_classic_prekey_bundle(jid, bundle, adapter, rng, SessionInstallMode::Replace)
+            .await
+    }
+
+    pub(crate) async fn install_classic_prekey_bundle(
+        &self,
+        jid: &Jid,
+        bundle: &PreKeyBundle,
+        adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
+        rng: &mut StdRng,
+        mode: SessionInstallMode,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        let classic;
+        let bundle = if bundle.has_kyber_pre_key() {
+            classic = bundle.clone().without_kyber_pre_key();
+            &classic
+        } else {
+            bundle
+        };
+        self.install_prekey_bundle_at(jid, &jid.to_protocol_address(), bundle, adapter, rng, mode)
+            .await
     }
 
     /// [`Self::install_prekey_bundle_cached`] at a scoped session address,
@@ -464,7 +461,10 @@ impl Client {
         } else {
             self.lock_companion_account(jid).await
         };
-        let classic_guard = if invalidate_classic && jid.device != 0 {
+        let classic_guard = if scoped
+            && jid.device != 0
+            && (invalidate_classic || mode == SessionInstallMode::IfMissing)
+        {
             Some(
                 self.session_lock_for(ordinary.as_str())
                     .await
@@ -478,14 +478,16 @@ impl Client {
         let session_guard = session_mutex.lock().await;
 
         if mode == SessionInstallMode::IfMissing {
-            let backend = self.persistence_manager.backend();
-            if self
-                .signal_cache
-                .has_session(signal_address, &*backend)
-                .await
-                .map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?
-            {
-                return Ok(IdentityChange::NewOrUnchanged);
+            let backend = self.persistence_manager.backend_ref();
+            for address in std::iter::once(signal_address).chain(scoped.then_some(&ordinary)) {
+                if self
+                    .signal_cache
+                    .has_session(address, backend)
+                    .await
+                    .map_err(|error| SignalProtocolError::InvalidArgument(error.to_string()))?
+                {
+                    return Ok(IdentityChange::NewOrUnchanged);
+                }
             }
         }
 
@@ -1336,11 +1338,12 @@ impl Client {
 
         for jid in jids {
             if let Some(bundle) = prekey_bundles.bundles.get(jid) {
-                match Box::pin(self.install_prekey_bundle_cached(
+                match Box::pin(self.install_classic_prekey_bundle(
                     jid,
                     bundle,
                     &mut adapter,
                     &mut rng,
+                    SessionInstallMode::IfMissing,
                 ))
                 .await
                 {
