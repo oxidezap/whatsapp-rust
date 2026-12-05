@@ -493,7 +493,7 @@ impl Client {
 
         self.check_prekey_account_identity(jid, bundle).await?;
 
-        let mut identity_change = process_prekey_bundle(
+        let identity_change = process_prekey_bundle(
             signal_address,
             &mut adapter.session_store,
             &mut adapter.identity_store,
@@ -507,29 +507,6 @@ impl Client {
         // Invalidate under the ordinary lock while installing the PQ replacement.
         if invalidate_classic {
             self.signal_cache.delete_session(&ordinary).await;
-        }
-
-        // A scoped identity is session state, not the account anchor that
-        // companion bundles are checked against. A primary reached only
-        // through its PQ session would leave that anchor stale after a key
-        // change, so the identity this bundle authenticated is published
-        // there too, as a classic install of the same bundle would. The
-        // ordinary primary lock is held, like for that install.
-        if jid.device == 0 && scoped {
-            match wacore::libsignal::protocol::IdentityKeyStore::save_identity(
-                &mut adapter.identity_store,
-                &ordinary,
-                bundle.identity_key()?,
-            )
-            .await
-            {
-                Ok(anchor) if anchor.is_changed() => identity_change = anchor,
-                Ok(_) => {}
-                Err(error) => log::warn!(
-                    "PQ session installed for {}, but publishing its account anchor failed: {error}",
-                    jid.observe()
-                ),
-            }
         }
 
         drop(session_guard);

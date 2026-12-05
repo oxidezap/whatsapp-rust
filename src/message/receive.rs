@@ -1993,41 +1993,6 @@ impl Client {
         outcome
     }
 
-    /// The caller holds the ordinary primary lock and the scoped session lock.
-    async fn publish_received_pq_anchor(
-        &self,
-        anchor: &wacore::libsignal::protocol::ProtocolAddress,
-        scoped: &wacore::libsignal::protocol::ProtocolAddress,
-        adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
-    ) -> Option<wacore::libsignal::protocol::IdentityChange> {
-        use wacore::libsignal::protocol::IdentityKeyStore;
-        let identity = match adapter.identity_store.get_identity(scoped).await {
-            Ok(Some(identity)) => identity,
-            Ok(None) => return None,
-            Err(error) => {
-                log::warn!(
-                    "Failed to read the authenticated PQ identity for {}: {error}",
-                    anchor.observe()
-                );
-                return None;
-            }
-        };
-        match adapter
-            .identity_store
-            .save_identity(anchor, &identity)
-            .await
-        {
-            Ok(change) => Some(change),
-            Err(error) => {
-                log::warn!(
-                    "Failed to publish the authenticated PQ identity for {}: {error}",
-                    anchor.observe()
-                );
-                None
-            }
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     async fn decrypt_session_enc_batch_with_origin(
         self: Arc<Self>,
@@ -2255,19 +2220,7 @@ impl Client {
                     // The checkout commit already coupled consumed-prekey deletion
                     // intent to this session. Cancellation after staging cannot lose it.
                     if !local_identity_reacted {
-                        let change = if decrypted.used_kyber_prekey_id.is_some()
-                            && let Some(anchor) = &pq_primary_anchor
-                        {
-                            Box::pin(self.publish_received_pq_anchor(
-                                anchor,
-                                &signal_address,
-                                &mut adapter,
-                            ))
-                            .await
-                            .unwrap_or(decrypted.identity_change)
-                        } else {
-                            decrypted.identity_change
-                        };
+                        let change = decrypted.identity_change;
                         if change.is_changed() {
                             local_identity_reacted = true;
                             self.react_to_local_identity_change(sender_encryption_jid, change);
@@ -2528,19 +2481,7 @@ impl Client {
                                 // but mirror the main-decode gate so a concurrent
                                 // re-save can't drop the signal.
                                 if !local_identity_reacted {
-                                    let change = if decrypted.used_kyber_prekey_id.is_some()
-                                        && let Some(anchor) = &pq_primary_anchor
-                                    {
-                                        Box::pin(self.publish_received_pq_anchor(
-                                            anchor,
-                                            &signal_address,
-                                            &mut adapter,
-                                        ))
-                                        .await
-                                        .unwrap_or(decrypted.identity_change)
-                                    } else {
-                                        decrypted.identity_change
-                                    };
+                                    let change = decrypted.identity_change;
                                     if change.is_changed() {
                                         local_identity_reacted = true;
                                         self.react_to_local_identity_change(

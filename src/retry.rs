@@ -1073,6 +1073,16 @@ impl Client {
                 None
             };
             let ordinary = resolved_jid.to_protocol_address();
+            let classic_guard = if pq_address.is_some() {
+                Some(
+                    self.session_lock_for(ordinary.as_str())
+                        .await
+                        .lock_arc()
+                        .await,
+                )
+            } else {
+                None
+            };
             let signal_address = pq_address.as_ref().unwrap_or(&ordinary);
             let lock = self.session_lock_for(signal_address.as_str()).await;
             let guard = lock.lock().await;
@@ -1087,9 +1097,11 @@ impl Client {
                 );
                 self.signal_cache.delete_session(signal_address).await;
                 if pq_address.is_some() {
+                    self.signal_cache.delete_session(&ordinary).await;
                     session_policy = RetrySessionPolicy::Classic;
                 }
                 drop(guard);
+                drop(classic_guard);
                 self.flush_signal_cache_batch_safe_logged(
                     "should_recreate_session",
                     Some(&message_id),
@@ -2048,7 +2060,7 @@ impl Client {
                 &mut adapter,
                 &mut rng,
             ))
-            .await
+            .await?
         } else {
             PqRetryRefresh::Classic
         };
@@ -2065,7 +2077,7 @@ impl Client {
                 &mut adapter,
                 &mut rng,
             ))
-            .await
+            .await?
         } else {
             pq_refresh
         };
@@ -2074,7 +2086,7 @@ impl Client {
             PqRetryRefresh::Classic => RetrySessionPolicy::Classic,
             PqRetryRefresh::RetireAfterClassic { address, previous } => {
                 self.retire_pq_session_after_classic_retry(&address, &previous)
-                    .await;
+                    .await?;
                 RetrySessionPolicy::Classic
             }
         };

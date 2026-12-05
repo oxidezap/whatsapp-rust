@@ -124,6 +124,14 @@ pub trait IdentityKeyStore: ThreadSafe {
         address: &ProtocolAddress,
         identity: &IdentityKey,
     ) -> Result<IdentityChange>;
+    /// Publish the authenticated identity before committing a new PQ session.
+    async fn save_identity_for_new_pq_session(
+        &mut self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> Result<IdentityChange> {
+        self.save_identity(address, identity).await
+    }
     async fn is_trusted_identity(
         &self,
         address: &ProtocolAddress,

@@ -126,6 +126,9 @@ macro_rules! forward_domains {
                 fn load_pq_migrated<'s>(this: &'s Self) -> Result<bool>;
                 fn set_pq_migrated<'s>(this: &'s Self, migrated: bool) -> Result<()>;
             }
+            fn supports_atomic_kyber_retirement(&self) -> bool {
+                self.backend.supports_atomic_kyber_retirement()
+            }
             fn supports_kyber_prekeys(&self) -> bool {
                 self.backend.supports_kyber_prekeys()
             }

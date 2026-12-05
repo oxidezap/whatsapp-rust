@@ -891,6 +891,10 @@ impl SignalStore for InMemoryBackend {
         Ok(())
     }
 
+    fn supports_atomic_kyber_retirement(&self) -> bool {
+        true
+    }
+
     async fn put_sessions_and_retire_kyber_prekeys(
         &self,
         sessions: &[(Arc<str>, Bytes)],

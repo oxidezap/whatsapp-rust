@@ -3718,6 +3718,10 @@ impl SignalStore for SqliteStore {
             .await
     }
 
+    fn supports_atomic_kyber_retirement(&self) -> bool {
+        true
+    }
+
     async fn put_sessions_and_retire_kyber_prekeys(
         &self,
         sessions: &[(Arc<str>, Bytes)],
@@ -6632,6 +6636,61 @@ mod tests {
             uploaded: true,
             created_at_ms,
         }
+    }
+
+    #[tokio::test]
+    async fn pq_anchor_stays_unchanged_when_durable_write_fails() {
+        use wacore::libsignal::protocol::{IdentityKey, ProtocolAddress, PublicKey};
+        use wacore::store::signal_cache::SignalStoreCache;
+
+        let store = create_test_store().await;
+        let cache = SignalStoreCache::new();
+        let anchor = ProtocolAddress::new("100000000000007@lid", 1.into());
+        let old = [7u8; 32];
+        let new = [8u8; 32];
+        store.put_identity(anchor.as_str(), old).await.unwrap();
+        {
+            let mut conn = store.pool.get().unwrap();
+            diesel::sql_query(
+                "CREATE TRIGGER reject_pq_anchor BEFORE UPDATE ON identities \
+                 BEGIN SELECT RAISE(ABORT, 'test rollback'); END",
+            )
+            .execute(&mut *conn)
+            .unwrap();
+        }
+        let identity = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&new).unwrap());
+        assert!(
+            cache
+                .save_identity_durable(&anchor, &identity, &store)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            cache
+                .get_identity(&anchor, &store)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(old.as_slice())
+        );
+
+        {
+            let mut conn = store.pool.get().unwrap();
+            diesel::sql_query("DROP TRIGGER reject_pq_anchor")
+                .execute(&mut *conn)
+                .unwrap();
+        }
+        assert!(
+            cache
+                .save_identity_durable(&anchor, &identity, &store)
+                .await
+                .unwrap()
+                .is_changed()
+        );
+        assert_eq!(
+            store.load_identity(anchor.as_str()).await.unwrap(),
+            Some(new)
+        );
     }
 
     #[tokio::test]

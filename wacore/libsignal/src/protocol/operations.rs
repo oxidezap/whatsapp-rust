@@ -33,8 +33,9 @@ async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore +
     identities: &mut I,
     consumed_prekey: Option<PreKeyId>,
     consumed_kyber: Option<KyberPreKeyId>,
+    new_pq: bool,
 ) -> Result<IdentityChange> {
-    let change = accept_received_identity(&candidate, address, identities).await?;
+    let change = accept_received_identity(&candidate, address, identities, new_pq).await?;
     // The original session remains recoverable until the identity step succeeds.
     *checkout.record_mut() = candidate;
     checkout
@@ -48,6 +49,7 @@ async fn accept_received_identity<I: IdentityKeyStore + ?Sized>(
     record: &SessionRecord,
     address: &ProtocolAddress,
     identities: &mut I,
+    new_pq: bool,
 ) -> Result<IdentityChange> {
     // Authentication selects the session, including an archive-only record.
     // Its identity governs trust and the identity row update.
@@ -61,7 +63,13 @@ async fn accept_received_identity<I: IdentityKeyStore + ?Sized>(
             address.clone().into(),
         ));
     }
-    save_identity(identities, address, &remote).await
+    if new_pq {
+        identities
+            .save_identity_for_new_pq_session(address, &remote)
+            .await
+    } else {
+        save_identity(identities, address, &remote).await
+    }
 }
 pub async fn process_prekey_bundle<
     S: SessionStore + ?Sized,
@@ -126,7 +134,13 @@ pub async fn process_prekey_bundle<
         record.install(state);
         Ok(())
     })?;
-    let change = save_identity(identities, address, &bundle.identity).await?;
+    let change = if bundle.has_kyber_pre_key() {
+        identities
+            .save_identity_for_new_pq_session(address, &bundle.identity)
+            .await?
+    } else {
+        save_identity(identities, address, &bundle.identity).await?
+    };
     *checkout.record_mut() = candidate;
     checkout.commit().await?;
     Ok(change)
@@ -796,7 +810,7 @@ async fn message_decrypt_signal_using<
         SignalReceiveUpdate::Current(_) => checkout.record(),
         SignalReceiveUpdate::Archived(candidate) => candidate,
     };
-    accept_received_identity(selected, address, identities).await?;
+    accept_received_identity(selected, address, identities, false).await?;
     match update {
         SignalReceiveUpdate::Current(update) => {
             checkout.record_mut().commit_current_receive(update)
@@ -1010,6 +1024,7 @@ async fn message_decrypt_prekey_using<
         identities,
         consumed_prekey_id,
         consumed_kyber,
+        used_kyber_prekey_id.is_some(),
     )
     .await?;
     Ok(DecryptionResult {

@@ -2186,7 +2186,19 @@ impl SignalStoreCache {
         identity: &IdentityKey,
     ) -> Result<IdentityChange, SignalProtocolError> {
         let previous = state.cache.get(address.as_str()).and_then(Option::as_deref);
-        let change = match previous.filter(|bytes| !bytes.is_empty()) {
+        let change = Self::identity_change(previous, identity)?;
+        let data = identity.public_key().public_key_bytes();
+        let _change = self.identity_write_change(state, address, data);
+        state.put_dedup(address.as_str(), data);
+        state.evict_if_needed(self.max_entries);
+        Ok(change)
+    }
+
+    fn identity_change(
+        previous: Option<&[u8]>,
+        identity: &IdentityKey,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        Ok(match previous.filter(|bytes| !bytes.is_empty()) {
             None => IdentityChange::NewOrUnchanged,
             Some(bytes) => {
                 let previous = IdentityKey::new(
@@ -2206,10 +2218,38 @@ impl SignalStoreCache {
                     }
                 }
             }
-        };
-        let data = identity.public_key().public_key_bytes();
-        let _change = self.identity_write_change(state, address, data);
-        state.put_dedup(address.as_str(), data);
+        })
+    }
+
+    /// Store a verified account anchor before publishing its PQ session.
+    /// The caller holds the ordinary account lock.
+    pub async fn save_identity_durable(
+        &self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+        backend: &dyn SignalStore,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        let _flush_guard = self.flush_lock.lock().await;
+        let previous = self.get_identity(address, backend).await.map_err(|error| {
+            SignalProtocolError::BackendError("load account anchor", Box::new(error))
+        })?;
+        let change = Self::identity_change(previous.as_deref(), identity)?;
+        let key = address.as_str();
+        let bytes = identity.public_key().public_key_bytes();
+        if previous.as_deref() == Some(bytes.as_slice())
+            && !self.identities.lock().await.dirty.contains(key)
+        {
+            return Ok(change);
+        }
+        let _change = change
+            .is_changed()
+            .then(|| self.identity_address_change(address));
+        backend.put_identity(key, *bytes).await.map_err(|error| {
+            SignalProtocolError::BackendError("store account anchor", Box::new(error))
+        })?;
+        let mut state = self.identities.lock().await;
+        state.put_dedup(key, bytes);
+        state.dirty.remove(key);
         state.evict_if_needed(self.max_entries);
         Ok(change)
     }
@@ -3092,8 +3132,8 @@ impl SignalStoreCache {
     }
 
     async fn flush_sessions(&self, backend: &dyn SignalStore) -> crate::store::error::Result<()> {
-        let (snapshot, sessions_committed) = {
-            let mut state = self.lock_sessions().await;
+        let (snapshot, consumed) = {
+            let state = self.lock_sessions().await;
             let snapshot = state.collect_flush_records();
             let consumed: Vec<_> = snapshot
                 .prekeys
@@ -3102,30 +3142,16 @@ impl SignalStoreCache {
                     let ConsumedPrekey::Kyber(id) = *id else {
                         return None;
                     };
-                    let address = address.as_ref();
-                    (state.dirty.contains(address)
+                    (state.dirty.contains(address.as_ref())
                         && state
                             .cache
-                            .get(address)
+                            .get(address.as_ref())
                             .and_then(SessionEntry::flushable_record)
                             .is_some())
-                    .then_some(id)
+                    .then(|| (id, address.clone()))
                 })
                 .collect();
-
-            // Match the published session snapshot while holding its cache
-            // lock. A restart cannot split this write from key retirement.
-            if consumed.is_empty() {
-                (snapshot, false)
-            } else {
-                backend
-                    .put_sessions_and_retire_kyber_prekeys(&snapshot.records.batch, &consumed)
-                    .await?;
-                for id in consumed {
-                    state.removed_prekeys.remove(&ConsumedPrekey::Kyber(id));
-                }
-                (snapshot, true)
-            }
+            (snapshot, consumed)
         };
         let SessionFlush {
             records:
@@ -3138,10 +3164,27 @@ impl SignalStoreCache {
         } = snapshot;
 
         if !batch.is_empty() {
-            if !sessions_committed {
+            if consumed.is_empty() {
                 backend.put_sessions_batch(&batch).await?;
+            } else {
+                // Pending keys remain reserved while the transaction is in flight.
+                // The flush gate orders this commit against later flushes and discards.
+                let ids: Vec<_> = consumed.iter().map(|(id, _)| *id).collect();
+                backend
+                    .put_sessions_and_retire_kyber_prekeys(&batch, &ids)
+                    .await?;
             }
             let mut state = self.lock_sessions().await;
+            for (id, address) in consumed {
+                let key = ConsumedPrekey::Kyber(id);
+                if state
+                    .removed_prekeys
+                    .get(&key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &address))
+                {
+                    state.removed_prekeys.remove(&key);
+                }
+            }
             for (address, version) in &versions {
                 if state
                     .cache
@@ -9129,6 +9172,17 @@ mod flush_contention_reproduction_tests {
             self.inner.put_sessions_batch(sessions).await
         }
 
+        async fn put_sessions_and_retire_kyber_prekeys(
+            &self,
+            sessions: &[(Arc<str>, bytes::Bytes)],
+            consumed: &[u32],
+        ) -> crate::store::error::Result<()> {
+            self.gate(FlushTarget::Sessions).await;
+            self.inner
+                .put_sessions_and_retire_kyber_prekeys(sessions, consumed)
+                .await
+        }
+
         async fn put_identities_batch(
             &self,
             rows: &[(Arc<str>, [u8; 32])],
@@ -9280,6 +9334,44 @@ mod flush_contention_reproduction_tests {
         async fn delete_sender_key(&self, address: &str) -> crate::store::error::Result<()> {
             self.inner.delete_sender_key(address).await
         }
+    }
+
+    #[tokio::test]
+    async fn kyber_transaction_does_not_block_an_unrelated_session_checkout() {
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        let backend = ContentionGatedBackend::new(entered_tx, release_rx);
+        let cache = SignalStoreCache::new();
+        let peer = ProtocolAddress::new("100000000000007@lid_pq", 1.into());
+        let unrelated = signal_address("100000000000008");
+        cache.put_session(&unrelated, session_at_index(1)).await;
+
+        let (_, token) = cache.checkout_session(&peer, &backend).await.unwrap();
+        assert!(matches!(
+            cache.restore_session_with_consumed_prekeys(
+                &peer,
+                session_at_index(2),
+                token,
+                false,
+                None,
+                Some(7)
+            ),
+            SessionCheckoutStoreResult::Stored
+        ));
+        backend.enable_gating();
+
+        let (result, during_io) = tokio::join!(cache.flush(&backend), async {
+            entered_rx.recv().await.unwrap();
+            let mut checkout = pin!(cache.checkout_session(&unrelated, &backend));
+            let progress = poll_fn(|cx| Poll::Ready(checkout.as_mut().poll(cx).is_ready())).await;
+            release_tx.send(()).await.unwrap();
+            progress
+        });
+        result.unwrap();
+        assert!(
+            during_io,
+            "unrelated checkouts must not wait for the Kyber transaction"
+        );
     }
 
     #[tokio::test]

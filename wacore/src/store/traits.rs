@@ -823,6 +823,12 @@ pub trait SignalStore: Send + Sync {
         Ok(())
     }
 
+    /// Whether this backend publishes a session and retires its consumed
+    /// one-time Kyber prekey in a single durable operation.
+    fn supports_atomic_kyber_retirement(&self) -> bool {
+        false
+    }
+
     /// Publish sessions and retire their consumed one-time Kyber keys in
     /// one durable operation. A backend that enables Kyber must implement it.
     async fn put_sessions_and_retire_kyber_prekeys(

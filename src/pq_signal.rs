@@ -178,11 +178,10 @@ impl Client {
 
     /// The gates in effect. A backend without Kyber storage stays classic.
     pub(crate) async fn pq_gates(&self) -> PqGates {
+        let backend = self.persistence_manager.backend_ref();
         if self.pq_signal_policy() != PqSignalPolicy::FollowServer
-            || !self
-                .persistence_manager
-                .backend_ref()
-                .supports_kyber_prekeys()
+            || !backend.supports_kyber_prekeys()
+            || !backend.supports_atomic_kyber_retirement()
         {
             return PqGates::default();
         }
@@ -509,25 +508,20 @@ impl Client {
         mode: SessionInstallMode,
         adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
         rng: &mut rand::rngs::StdRng,
-    ) -> PqRetryRefresh {
+    ) -> Result<PqRetryRefresh, SignalProtocolError> {
         if !self.pq_gates().await.one_to_one {
-            return PqRetryRefresh::Classic;
+            return Ok(PqRetryRefresh::Classic);
         }
         let Some(address) = pq_eligible_address(requester) else {
-            return PqRetryRefresh::Classic;
+            return Ok(PqRetryRefresh::Classic);
         };
         let Some(kyber) = kyber else {
             let session_mutex = self.session_lock_for(address.as_str()).await;
             let _session_guard = session_mutex.lock().await;
             self.signal_cache.delete_session(&address).await;
-            return PqRetryRefresh::Classic;
+            return Ok(PqRetryRefresh::Classic);
         };
-        let previous = self
-            .signal_cache
-            .peek_session(&address, self.persistence_manager.backend_ref())
-            .await
-            .ok()
-            .flatten();
+        let previous = self.peek_pq_retry_session(&address).await?;
         let fallback = || match previous {
             Some(previous) => PqRetryRefresh::RetireAfterClassic {
                 address: address.clone(),
@@ -543,7 +537,7 @@ impl Client {
             Ok(bundle) => bundle,
             Err(error) => {
                 log::warn!("Retry bundle Kyber key is unusable: {error}");
-                return fallback();
+                return Ok(fallback());
             }
         };
         match self
@@ -555,35 +549,45 @@ impl Client {
                     "Built a PQXDH session from a retry bundle for {}",
                     requester.observe()
                 );
-                PqRetryRefresh::Installed
+                Ok(PqRetryRefresh::Installed)
             }
             Err(error) => {
                 log::warn!(
                     "Failed to build a PQXDH session for {} from a retry bundle: {error}",
                     requester.observe()
                 );
-                fallback()
+                Ok(fallback())
             }
         }
+    }
+
+    async fn peek_pq_retry_session(
+        &self,
+        address: &ProtocolAddress,
+    ) -> Result<Option<std::sync::Arc<SessionRecord>>, SignalProtocolError> {
+        self.signal_cache
+            .peek_session(address, self.persistence_manager.backend_ref())
+            .await
+            .map_err(|error| {
+                SignalProtocolError::BackendError("load PQ retry session", Box::new(error))
+            })
     }
 
     pub(crate) async fn retire_pq_session_after_classic_retry(
         &self,
         address: &ProtocolAddress,
         previous: &std::sync::Arc<SessionRecord>,
-    ) {
+    ) -> Result<(), SignalProtocolError> {
         let lock = self.session_lock_for(address.as_str()).await;
         let _guard = lock.lock().await;
         if self
-            .signal_cache
-            .peek_session(address, self.persistence_manager.backend_ref())
-            .await
-            .ok()
-            .flatten()
+            .peek_pq_retry_session(address)
+            .await?
             .is_some_and(|current| std::sync::Arc::ptr_eq(&current, previous))
         {
             self.signal_cache.delete_session(address).await;
         }
+        Ok(())
     }
 
     /// Create PQ sessions for the devices of a 1:1 fan-out that have no
@@ -1077,6 +1081,26 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn pq_retry_snapshot_propagates_a_backend_failure() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::AtomicBool;
+
+        let (mut backend, _) = ProbeBackend::new();
+        backend.fail_before_method = Some(("get_session", Arc::new(AtomicBool::new(true))));
+        let (client, _) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+        let peer = wacore_binary::Jid::lid("100000000000089");
+        let address = pq_eligible_address(&peer).unwrap();
+        assert!(matches!(
+            client.peek_pq_retry_session(&address).await,
+            Err(SignalProtocolError::BackendError(
+                "load PQ retry session",
+                _
+            ))
+        ));
     }
 
     #[tokio::test]

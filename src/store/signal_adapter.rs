@@ -309,7 +309,7 @@ impl SessionStore for SessionAdapter {
     }
 
     fn supports_atomic_kyber_retirement(&self) -> bool {
-        self.0.device().backend.supports_kyber_prekeys()
+        self.0.device().backend.supports_atomic_kyber_retirement()
     }
 
     fn try_store_received_pq_session_from_checkout(
@@ -432,6 +432,29 @@ impl IdentityKeyStore for IdentityAdapter {
                 .save_identity(address, identity, self.0.device().backend.as_ref())
                 .await
         })
+    }
+
+    async fn save_identity_for_new_pq_session(
+        &mut self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        let Some(ordinary) = address.name().strip_suffix("_pq").filter(|name| {
+            name.parse::<wacore_binary::Jid>()
+                .is_ok_and(|jid| jid.server == wacore_binary::Server::Lid && jid.device == 0)
+        }) else {
+            return self.save_identity(address, identity).await;
+        };
+        let anchor = ProtocolAddress::from_writer(address.device_id(), |name| {
+            name.push_str(ordinary);
+        });
+        let change = self
+            .0
+            .cache
+            .save_identity_durable(&anchor, identity, self.0.device().backend.as_ref())
+            .await?;
+        self.save_identity(address, identity).await?;
+        Ok(change)
     }
 
     // Boxing a future whose whole body is `Ok(true)` costs an allocation per
