@@ -987,10 +987,14 @@ mod tests {
     #[test]
     fn default_connector_uses_selected_provider_without_installing_it() {
         let connector = default_tls_connector().unwrap();
-        assert!(Arc::ptr_eq(
-            rustls_config(&connector).crypto_provider(),
-            &BUILT_IN_PROVIDER,
-        ));
+        let provider = rustls_config(&connector).crypto_provider();
+        assert!(Arc::ptr_eq(provider, &BUILT_IN_PROVIDER));
+        let expected = if cfg!(feature = "aws-lc-rs") {
+            "AwsLcRs"
+        } else {
+            "Ring"
+        };
+        assert_eq!(format!("{:?}", provider.key_provider), expected);
         assert!(CryptoProvider::get_default().is_none());
     }
 

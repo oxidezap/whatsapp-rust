@@ -1678,6 +1678,12 @@ mod tests {
             .as_ref()
             .unwrap();
         assert!(Arc::ptr_eq(provider, &BUILT_IN_PROVIDER));
+        let expected = if cfg!(feature = "aws-lc-rs") {
+            "AwsLcRs"
+        } else {
+            "Ring"
+        };
+        assert_eq!(format!("{:?}", provider.key_provider), expected);
         assert!(CryptoProvider::get_default().is_none());
     }
 }
