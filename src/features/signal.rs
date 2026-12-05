@@ -10,7 +10,7 @@ use wacore::libsignal::protocol::{
 };
 use wacore::message_processing::EncType;
 use wacore::messages::MessageUtils;
-use wacore::types::jid::{JidExt, make_sender_key_name};
+use wacore::types::jid::{JidExt, make_sender_key_name, pq_session_address};
 use wacore_binary::Node;
 use wacore_binary::{Jid, JidExt as _};
 
@@ -309,10 +309,27 @@ impl<'a> Signal<'a> {
 
     async fn delete_pairwise_state_at(&self, jid: &Jid) {
         let address = jid.to_protocol_address();
+        let pq = pq_session_address(&address);
+        let _account_guard = self.client.lock_companion_account(jid).await;
         let lock = self.client.session_lock_for(address.as_str()).await;
         let _guard = lock.lock().await;
-        self.client.signal_cache.delete_session(&address).await;
-        self.client.signal_cache.delete_identity(&address).await;
+        let _pq_guard = if let Some(address) = &pq {
+            Some(
+                self.client
+                    .session_lock_for(address.as_str())
+                    .await
+                    .lock_arc()
+                    .await,
+            )
+        } else {
+            None
+        };
+        for address in std::iter::once(&address).chain(pq.as_ref()) {
+            self.client
+                .signal_cache
+                .delete_pairwise_state(address)
+                .await;
+        }
     }
 
     /// Install a supplied pairwise pre-key bundle and durably expose the new
@@ -784,6 +801,8 @@ impl<'a> Signal<'a> {
     /// Matches WA Web's `deleteRemoteSession` which removes both session
     /// and identity as a paired operation. Changes are flushed to the
     /// persistent backend before returning.
+    ///
+    /// Eligible LID devices have both their ordinary and PQ state removed.
     ///
     /// When a supplied PN JID resolves to LID, both namespace representations
     /// are removed so legacy PN state cannot be migrated back after deletion.
@@ -2382,28 +2401,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_sessions_removes_legacy_and_resolved_namespaces() {
+    async fn delete_sessions_removes_legacy_resolved_and_scoped_state() {
         let (client, backend) = memory_client().await;
         let pn = Jid::pn_device("15550002005", 5);
         let lid = Jid::lid_device("100000000000005", 5);
         seed_legacy_pn_session_with_mapping(&client, &pn, &lid, 4247).await;
         let pn_address = pn.to_protocol_address();
         let lid_address = lid.to_protocol_address();
-
-        assert!(
+        let pq_address = pq_session_address(&lid_address).unwrap();
+        let session = backend
+            .get_session(pn_address.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        let identity = backend
+            .load_identity(pn_address.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        let addresses = [pn_address, lid_address, pq_address];
+        for address in &addresses[1..] {
             backend
-                .get_session(pn_address.as_str())
+                .put_session(address.as_str(), &session)
                 .await
-                .unwrap()
-                .is_some()
-        );
-        assert!(
+                .unwrap();
             backend
-                .load_identity(pn_address.as_str())
+                .put_identity(address.as_str(), identity)
                 .await
-                .unwrap()
-                .is_some()
-        );
+                .unwrap();
+        }
 
         client
             .signal()
@@ -2411,13 +2437,14 @@ mod tests {
             .await
             .expect("delete both known namespaces");
 
-        for address in [&pn_address, &lid_address] {
+        for address in &addresses {
             assert!(
                 backend
                     .get_session(address.as_str())
                     .await
                     .unwrap()
-                    .is_none()
+                    .is_none(),
+                "session remained at {address:?}"
             );
             assert!(
                 backend

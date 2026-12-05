@@ -2778,6 +2778,16 @@ impl SignalStoreCache {
         state.delete(address.as_str());
     }
 
+    /// Delete a session, its identity, and any pending identity notification.
+    /// The caller holds the session address lock.
+    pub async fn delete_pairwise_state(&self, address: &ProtocolAddress) {
+        self.delete_session(address).await;
+        self.delete_identity(address).await;
+        if let Some(pending) = self.pq_identity_changes.get() {
+            pending.discard(address);
+        }
+    }
+
     /// Move an unchanged primary between aliases without retiring its authentication.
     /// The caller must hold both session guards and prove current reciprocal alias
     /// ownership under its mapping guard. Cache eviction is not proof of absence.

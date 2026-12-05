@@ -62,6 +62,11 @@ impl PqIdentityChanges {
         };
     }
 
+    /// Drop the pending change when the host deletes a state under its session lock.
+    pub fn discard(&self, address: &ProtocolAddress) {
+        self.lock().pending.remove(address);
+    }
+
     fn lock(&self) -> MutexGuard<'_, PqIdentityChangeState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -585,6 +590,15 @@ mod pq_identity_tests {
         drop(reserve(&first).unwrap());
         assert_eq!(
             reserve(&second).unwrap().committed(),
+            IdentityChange::NewOrUnchanged
+        );
+
+        let mut deleted = reserve(&first).unwrap();
+        deleted.record_change(IdentityChange::ReplacedExisting);
+        drop(deleted);
+        pending.discard(&first);
+        assert_eq!(
+            reserve(&first).unwrap().committed(),
             IdentityChange::NewOrUnchanged
         );
     }
