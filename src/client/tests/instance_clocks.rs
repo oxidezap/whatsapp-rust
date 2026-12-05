@@ -1,6 +1,7 @@
 use super::*;
 use crate::{Clock, ClockedRuntime, VirtualClock};
 use wacore::time::Instant;
+use wacore::types::jid::JidExt as _;
 
 struct CountedClock {
     inner: Arc<VirtualClock>,
@@ -104,17 +105,17 @@ async fn client_cache_expiry_follows_its_instance_clock() {
     let b = Arc::new(VirtualClock::new(1_800_000_000_000, Instant::ZERO).unwrap());
     let ca = client(a.clone()).await;
     let cb = client(b.clone()).await;
-    let jid: Jid = "15550000101@s.whatsapp.net".parse().unwrap();
+    let address = Jid::pn("15550000101").to_protocol_address();
     ca.session_recreate_history
-        .insert(jid.clone(), Instant::ZERO)
+        .insert(address.clone(), Instant::ZERO)
         .await;
     cb.session_recreate_history
-        .insert(jid.clone(), Instant::ZERO)
+        .insert(address.clone(), Instant::ZERO)
         .await;
     a.advance(Duration::from_secs(7200)).unwrap();
-    assert_eq!(ca.session_recreate_history.get(&jid).await, None);
+    assert_eq!(ca.session_recreate_history.get(&address).await, None);
     assert_eq!(
-        cb.session_recreate_history.get(&jid).await,
+        cb.session_recreate_history.get(&address).await,
         Some(Instant::ZERO)
     );
 }
