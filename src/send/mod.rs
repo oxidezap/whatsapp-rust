@@ -1670,14 +1670,31 @@ impl Client {
     /// Canonical send entry point. All content shortcuts use this implementation.
     ///
     /// Newsletter content remains plaintext; status uses the dedicated facade.
-    pub async fn send(&self, request: SendRequest) -> Result<SendResult, SendError> {
-        Box::pin(self.send_message_with_options_inner(
-            request.to,
-            request.message,
-            request.options,
-            None,
-        ))
-        .await
+    pub fn send(
+        &self,
+        request: SendRequest,
+    ) -> impl Future<Output = Result<SendResult, SendError>> + '_ {
+        use futures::FutureExt as _;
+
+        // Reuse the request's space once polling moves it into the boxed send.
+        futures::future::lazy(move |_| self.box_message_send(request)).flatten()
+    }
+
+    fn box_message_send(
+        &self,
+        request: SendRequest,
+    ) -> wacore::runtime::BoxFuture<'_, Result<SendResult, SendError>> {
+        let SendRequest {
+            to,
+            message,
+            options,
+        } = request;
+        // Plaintext sends never allocate room for the encrypted pipeline.
+        if to.is_newsletter() {
+            Box::pin(self.send_newsletter_message_inner(to, message, options))
+        } else {
+            Box::pin(self.send_encrypted_message_inner(to, message, options, None))
+        }
     }
 
     /// Send a message to a user, group, or newsletter with default options.
@@ -1750,7 +1767,7 @@ impl Client {
             ));
         }
         let mut creator = None;
-        let result = Box::pin(self.send_message_with_options_inner(
+        let result = Box::pin(self.send_encrypted_message_inner(
             to.clone(),
             std::sync::Arc::new(message),
             SendOptions::default(),
@@ -1761,6 +1778,42 @@ impl Client {
             SendError::InvalidRequest("creation send did not report a sender identity".into())
         })?;
         Ok((result, creator.to_non_ad()))
+    }
+
+    fn begin_message_send(
+        &self,
+        to: &Jid,
+        message: &mut std::sync::Arc<wa::Message>,
+        options: &mut SendOptions,
+    ) -> Result<(wacore::telemetry::Timer, SendInstant, crate::MessageId), SendError> {
+        #[cfg(feature = "tracing")]
+        self.record_identity_on_span(&tracing::Span::current());
+
+        validate_extra_stanza_nodes(&options.extra_stanza_nodes)?;
+        let timer = wacore::telemetry::timer(wacore::telemetry::SEND_DURATION);
+        self.stats.record_message_sent();
+        wacore::telemetry::send(match to.server {
+            Server::Group => "group",
+            Server::Broadcast => "status",
+            Server::Newsletter => "newsletter",
+            _ => "dm",
+        });
+        if let Some(exp) = options.ephemeral_expiration
+            && exp > 0
+        {
+            use wacore::proto_helpers::MessageExt;
+            if !std::sync::Arc::make_mut(message).set_ephemeral_expiration(exp) {
+                // Bare `conversation` messages have no contextInfo field.
+                log::warn!("Could not set contextInfo.expiration on this message type");
+            }
+        }
+
+        let sent_at = SendInstant::from_runtime(&self.runtime);
+        let request_id = options
+            .message_id
+            .take()
+            .unwrap_or_else(|| self.new_message_id_at(sent_at));
+        Ok((timer, sent_at, request_id))
     }
 
     #[cfg_attr(
@@ -1777,109 +1830,94 @@ impl Client {
             err(Debug)
         )
     )]
-    async fn send_message_with_options_inner(
+    async fn send_newsletter_message_inner(
         &self,
         to: Jid,
         mut message: std::sync::Arc<wa::Message>,
-        options: SendOptions,
+        mut options: SendOptions,
+    ) -> Result<SendResult, SendError> {
+        let (_timer, _, request_id) = self.begin_message_send(&to, &mut message, &mut options)?;
+        let result_to = to.clone();
+        // Matches WA Web's OutMessagePublishNewsletterRequest + ContentType mixins.
+        let stanza_type = options
+            .stanza_type_override
+            .map(StanzaType::as_wire)
+            .unwrap_or_else(|| wacore::send::stanza_type_from_message(&message));
+        let (_, mut meta_node) = infer_stanza_metadata(&message);
+        // Newsletter publication adds contenttype to the poll creation meta.
+        // E2E metadata does not carry this newsletter-specific attribute.
+        if let Some(poll) = message
+            .poll_creation_message_v3
+            .as_option()
+            .or_else(|| message.poll_creation_message.as_option())
+            && let Some(meta) = meta_node.as_mut()
+        {
+            let content_type =
+                if poll.poll_content_type == Some(wa::message::PollContentType::IMAGE) {
+                    "image"
+                } else {
+                    "text"
+                };
+            meta.attrs.insert("contenttype", content_type);
+        }
+        let mut plaintext_builder = NodeBuilder::new("plaintext");
+        if let Some(mt) = wacore::send::media_type_from_message(&message) {
+            plaintext_builder = plaintext_builder.attr("mediatype", mt);
+        }
+        let mut children = vec![
+            plaintext_builder
+                .bytes(waproto::codec::message_to_vec(&message))
+                .build(),
+        ];
+        children.extend(meta_node);
+        children.extend(options.extra_stanza_nodes);
+        let stanza = NodeBuilder::new("message")
+            .attr("to", to)
+            .attr("type", stanza_type)
+            .attr("id", request_id.as_str())
+            .children(children)
+            .build();
+        self.send_node(stanza).await?;
+        Ok(SendResult {
+            message_id: request_id,
+            to: result_to,
+            recipient_fanout: None,
+            message,
+        })
+    }
+
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(
+            name = "wa.send.message",
+            level = "debug",
+            skip_all,
+            fields(
+                to = %to.observe(),
+                lid = tracing::field::Empty,
+                pn = tracing::field::Empty
+            ),
+            err(Debug)
+        )
+    )]
+    async fn send_encrypted_message_inner(
+        &self,
+        to: Jid,
+        mut message: std::sync::Arc<wa::Message>,
+        mut options: SendOptions,
         creation_sender: Option<&mut Option<Jid>>,
     ) -> Result<SendResult, SendError> {
-        #[cfg(feature = "tracing")]
-        self.record_identity_on_span(&tracing::Span::current());
-
-        validate_extra_stanza_nodes(&options.extra_stanza_nodes)?;
-        let _t = wacore::telemetry::timer(wacore::telemetry::SEND_DURATION);
-        self.stats.record_message_sent();
-        wacore::telemetry::send(match to.server {
-            Server::Group => "group",
-            Server::Broadcast => "status",
-            Server::Newsletter => "newsletter",
-            _ => "dm",
-        });
-        if let Some(exp) = options.ephemeral_expiration
-            && exp > 0
-        {
-            use wacore::proto_helpers::MessageExt;
-            // The shim above created this `Arc` and nothing else holds it, so
-            // `make_mut` edits in place and never clones.
-            if !std::sync::Arc::make_mut(&mut message).set_ephemeral_expiration(exp) {
-                // Bare `conversation` messages have no contextInfo field.
-                log::warn!("Could not set contextInfo.expiration on this message type");
-            }
-        }
-
-        let stanza_type_override = options.stanza_type_override;
-        let group_metadata_freshness = options.group_metadata_freshness;
-        let device_freshness = options.device_freshness;
-        let sent_at = SendInstant::from_runtime(&self.runtime);
-        let request_id = options
-            .message_id
-            .unwrap_or_else(|| self.new_message_id_at(sent_at));
-        // Both paths below consume `to`, so save a copy for the result. The id
-        // is not copied: it is lent to the pipeline as `&str` and moved into
-        // the result once the send returns.
+        let (_timer, sent_at, request_id) =
+            self.begin_message_send(&to, &mut message, &mut options)?;
         let result_to = to.clone();
-
-        // Newsletters are not E2E encrypted — send as plaintext via SMAX stanza.
-        // Matches WA Web's OutMessagePublishNewsletterRequest + ContentType mixins.
-        if to.is_newsletter() {
-            let stanza_type = stanza_type_override
-                .map(StanzaType::as_wire)
-                .unwrap_or_else(|| wacore::send::stanza_type_from_message(&message));
-            let (_, mut meta_node) = infer_stanza_metadata(&message);
-            // Newsletter publication adds contenttype to the poll creation meta.
-            // E2E metadata does not carry this newsletter-specific attribute.
-            if let Some(poll) = message
-                .poll_creation_message_v3
-                .as_option()
-                .or_else(|| message.poll_creation_message.as_option())
-                && let Some(meta) = meta_node.as_mut()
-            {
-                let content_type =
-                    if poll.poll_content_type == Some(wa::message::PollContentType::IMAGE) {
-                        "image"
-                    } else {
-                        "text"
-                    };
-                meta.attrs.insert("contenttype", content_type);
-            }
-            let mut plaintext_builder = NodeBuilder::new("plaintext");
-            if let Some(mt) = wacore::send::media_type_from_message(&message) {
-                plaintext_builder = plaintext_builder.attr("mediatype", mt);
-            }
-            let mut children = vec![
-                plaintext_builder
-                    .bytes(waproto::codec::message_to_vec(&message))
-                    .build(),
-            ];
-            children.extend(meta_node);
-            children.extend(options.extra_stanza_nodes);
-            let stanza = NodeBuilder::new("message")
-                .attr("to", to)
-                .attr("type", stanza_type)
-                .attr("id", request_id.as_str())
-                .children(children)
-                .build();
-            self.send_node(stanza).await?;
-            return Ok(SendResult {
-                message_id: request_id,
-                to: result_to,
-                recipient_fanout: None,
-                message,
-            });
-        }
-
         let (edit, inferred_meta) = infer_stanza_metadata(&message);
         let biz = infer_biz_node(&message, sent_at.unix_secs_u64());
 
         let extra_nodes =
             build_extra_stanza_nodes(&to, inferred_meta, biz, options.extra_stanza_nodes)?;
-        // send_message_impl now boxes each branch future itself, so its own
-        // frame (prologue + epilogue) embeds here without a second box; the
-        // shim's Box::pin above still keeps `send_message`'s future
-        // pointer-sized for callers embedding it in their own futures.
-        let recipient_fanout = self
-            .send_message_impl(
+        // The public send already boxes this frame, so it can hold the pipeline.
+        let recipient_fanout = {
+            let mut pipeline = std::pin::pin!(self.send_message_impl_inner(
                 to,
                 &message,
                 SendPipelineOptions {
@@ -1887,14 +1925,15 @@ impl Client {
                     request_id: Some(request_id.as_str()),
                     edit,
                     extra_stanza_nodes: extra_nodes,
-                    stanza_type: stanza_type_override,
-                    group_metadata_freshness,
-                    device_freshness,
+                    stanza_type: options.stanza_type_override,
+                    group_metadata_freshness: options.group_metadata_freshness,
+                    device_freshness: options.device_freshness,
                     creation_sender,
                     ..Default::default()
                 },
-            )
-            .await?;
+            ));
+            std::future::poll_fn(move |cx| poll_send_pipeline(pipeline.as_mut(), cx)).await?
+        };
         Ok(SendResult {
             message_id: request_id,
             to: result_to,
@@ -3191,7 +3230,6 @@ impl Client {
         Ok(())
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.impl", level = "debug", skip_all, fields(to = %to.observe()), err(Debug)))]
     pub(crate) async fn send_message_impl(
         &self,
         to: Jid,
@@ -3202,6 +3240,7 @@ impl Client {
         std::future::poll_fn(move |cx| poll_send_pipeline(pipeline.as_mut(), cx)).await
     }
 
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.impl", level = "debug", skip_all, fields(to = %to.observe()), err(Debug)))]
     async fn send_message_impl_inner(
         &self,
         to: Jid,
@@ -12872,9 +12911,13 @@ mod future_size_tests {
         );
         drop(f);
         let f = client.send(super::SendRequest::new(&jid, msg));
+        #[cfg(target_pointer_width = "64")]
+        let budget = 128;
+        #[cfg(not(target_pointer_width = "64"))]
+        let budget = 192;
         assert!(
-            size_of_val(&f) <= 192,
-            "canonical send future grew to {} B (budget 192)",
+            size_of_val(&f) <= budget,
+            "canonical send future grew to {} B (budget {budget})",
             size_of_val(&f)
         );
         drop(f);
