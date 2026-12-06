@@ -36,7 +36,12 @@ impl Client {
     ) {
         use wacore::proto_helpers::MessageExt;
 
-        let mci = msg.message_context_info.as_option();
+        let mci = msg.message_context_info.as_option().or_else(|| {
+            msg.device_sent_message
+                .as_option()
+                .and_then(|d| d.message.as_option())
+                .and_then(|inner| inner.message_context_info.as_option())
+        });
         let Some(secret_bytes) = mci.and_then(|m| m.message_secret.as_deref()) else {
             return;
         };
@@ -46,6 +51,45 @@ impl Client {
 
         let policy = self.cache_config.msg_secret_policy;
         if !policy.persists() {
+            return;
+        }
+
+        // WASA root secret distributed live via RootSecretDistributeMessage (from me).
+        let distribute_chat = if info.source.is_from_me {
+            msg.root_secret_distribute_message
+                .as_option()
+                .and_then(|r| r.chat_jid.as_deref())
+                .or_else(|| {
+                    msg.device_sent_message
+                        .as_option()
+                        .and_then(|d| d.message.as_option())
+                        .and_then(|inner| inner.root_secret_distribute_message.as_option())
+                        .and_then(|r| r.chat_jid.as_deref())
+                })
+        } else {
+            None
+        };
+        if let Some(target_chat_str) = distribute_chat
+            && let Ok(target_chat) = target_chat_str.parse::<Jid>()
+            && let Ok(secret_arr) =
+                <&[u8; wacore::reporting_token::MESSAGE_SECRET_SIZE]>::try_from(secret_bytes)
+        {
+            let target_non_ad = target_chat.to_non_ad();
+            let own_sender = self
+                .lid()
+                .map(|j| j.to_non_ad())
+                .unwrap_or_else(|| info.source.sender.to_non_ad());
+            let now = info.timestamp.as_secs();
+            let entry = wacore::store::traits::MsgSecretEntry::new(
+                &target_non_ad,
+                &own_sender,
+                &info.id,
+                *secret_arr,
+                0,
+                now,
+            );
+            self.msg_secret_buffer.queue_one(entry).await;
+            self.set_wasa_active_root(target_non_ad.to_string(), info.id.to_string(), now.max(1));
             return;
         }
         let chat_is_bot = info.source.chat.is_bot();

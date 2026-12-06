@@ -5093,6 +5093,71 @@ impl Client {
             return report("pn_for_lid_chat", m, outcome, effect_detail);
         }
 
+        if m.index[0] == wacore::appstate::schemas::WASA_ROOT_SECRET.name {
+            let outcome = if m.index.len() >= 2
+                && let Ok(bot_jid) = m.index[1].parse::<Jid>()
+                && let Some(own_lid) = self.lid().map(|j| j.to_non_ad())
+                && let Some(act) = m
+                    .action_value
+                    .as_ref()
+                    .and_then(|v| v.wasa_root_secret_action.as_option())
+            {
+                use wa::sync_action_value::wasa_root_secret_action::root_secret_entry::Status;
+                let now = self.runtime.wall_time_secs();
+                let bot_non_ad = bot_jid.to_non_ad();
+                let mut entries = Vec::new();
+                let mut best_active: Option<(String, i64)> = None;
+                let mut best_any: Option<(String, i64)> = None;
+                for entry in &act.secrets {
+                    let (Some(id), Some(secret_bytes)) =
+                        (entry.id.as_deref(), entry.root_secret.as_deref())
+                    else {
+                        continue;
+                    };
+                    let Ok(secret_arr) = <&[u8; 32]>::try_from(secret_bytes) else {
+                        continue;
+                    };
+                    entries.push(wacore::store::traits::MsgSecretEntry::new(
+                        &bot_non_ad,
+                        &own_lid,
+                        id,
+                        *secret_arr,
+                        0,
+                        now,
+                    ));
+                    let epoch = entry.epoch.unwrap_or(0);
+                    if best_any
+                        .as_ref()
+                        .is_none_or(|(_, best_epoch)| epoch >= *best_epoch)
+                    {
+                        best_any = Some((id.to_owned(), epoch));
+                    }
+                    if entry.status == Some(Status::ACTIVE)
+                        && best_active
+                            .as_ref()
+                            .is_none_or(|(_, best_epoch)| epoch >= *best_epoch)
+                    {
+                        best_active = Some((id.to_owned(), epoch));
+                    }
+                }
+                let count = entries.len();
+                if !entries.is_empty() {
+                    self.msg_secret_buffer.queue(entries).await;
+                }
+                if let Some((active_id, active_epoch)) = best_active.or(best_any) {
+                    self.set_wasa_active_root(bot_non_ad.to_string(), active_id, active_epoch);
+                }
+                info!(
+                    target: "Client/AppState",
+                    "Stored {count} WASA root secret(s) for bot"
+                );
+                AppStateDispatchOutcome::Event("WasaRootSecretStored")
+            } else {
+                AppStateDispatchOutcome::Malformed("WasaRootSecretStored")
+            };
+            return report("wasa_root_secret", m, outcome, effect_detail);
+        }
+
         // WA Web's WAWebStatusPrivacySettingSync (whatspec .wa-cache,
         // 1N0AcCuvvZU.js, build 2.3000.1044770897) applies only a single
         // Set with a present mode. Keep the full action rather than guessing

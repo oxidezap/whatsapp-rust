@@ -228,6 +228,7 @@ pub struct DmStanzaRequest<'a> {
     /// neither the device list nor its phash is rebuilt here.
     pub devices: &'a ResolvedDmDevices,
     pub pre_encoded: Option<&'a [u8]>,
+    pub recipient_plaintext_override: Option<Vec<u8>>,
 }
 
 pub fn prepare_dm_stanza(
@@ -276,6 +277,7 @@ async fn prepare_dm_stanza_inner(
         extra_nodes: extra_stanza_nodes,
         devices: resolved_devices,
         pre_encoded,
+        recipient_plaintext_override,
     } = request;
     // Encode the message at most once (reusing the caller's `pre_encoded` bytes when
     // provided) and thread those bytes through both the reporting token
@@ -342,15 +344,30 @@ async fn prepare_dm_stanza_inner(
     let crate::messages::DmPlaintexts {
         recipient: recipient_plaintext,
         own_devices: own_devices_plaintext,
-    } = match &shared_content {
-        Some(content) if own_other_devices.is_empty() => crate::messages::DmPlaintexts {
+    } = match (recipient_plaintext_override, &shared_content) {
+        (Some(override_bytes), _) => {
+            let own_devices = if own_other_devices.is_empty() {
+                Vec::new()
+            } else if let Some(content) = &shared_content {
+                MessageUtils::dm_plaintexts_from_encoded(content, extra_context.as_ref(), to_jid)
+                    .own_devices
+            } else {
+                MessageUtils::encode_dm_plaintexts(message, extra_context.as_ref(), to_jid)
+                    .own_devices
+            };
+            crate::messages::DmPlaintexts {
+                recipient: override_bytes,
+                own_devices,
+            }
+        }
+        (None, Some(content)) if own_other_devices.is_empty() => crate::messages::DmPlaintexts {
             recipient: MessageUtils::pad_with_context_from_encoded(content, extra_context.as_ref()),
             own_devices: Vec::new(),
         },
-        Some(content) => {
+        (None, Some(content)) => {
             MessageUtils::dm_plaintexts_from_encoded(content, extra_context.as_ref(), to_jid)
         }
-        None => MessageUtils::encode_dm_plaintexts(message, extra_context.as_ref(), to_jid),
+        (None, None) => MessageUtils::encode_dm_plaintexts(message, extra_context.as_ref(), to_jid),
     };
 
     let mut participant_nodes = Vec::with_capacity(total_devices);

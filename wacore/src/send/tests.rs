@@ -6681,6 +6681,7 @@ mod local_identity_change_on_send {
                         extra_nodes: &[],
                         devices: &devices,
                         pre_encoded: None,
+                        recipient_plaintext_override: None,
                     },
                 )
                 .await;
@@ -6768,6 +6769,7 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &devices,
                     pre_encoded: None,
+                    recipient_plaintext_override: None,
                 },
             )
             .await
@@ -6854,6 +6856,7 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices,
                     pre_encoded: None,
+                    recipient_plaintext_override: None,
                 },
             )
             .await

@@ -191,6 +191,40 @@ pub fn encrypt_bot_message(
     Ok((payload, iv))
 }
 
+/// Encrypt an outbound WASA (Muse AI) message using the active WASA root secret.
+///
+/// Mirrors `whatsmeow`'s `encryptWASAMessage`:
+/// - `k1 = HKDF-SHA256(root_secret, None, "Bot Message", 32)`
+/// - `k2 = HKDF-SHA256(k1, None, msg_id || own_lid_user_jid || bot_user_jid, 32)`
+/// - `AAD = msg_id || 0x00 || own_lid_user_jid`
+pub fn encrypt_wasa_message(
+    plaintext: &[u8],
+    root_secret: &[u8],
+    msg_id: &str,
+    own_lid_user_jid: &str,
+    bot_user_jid: &str,
+) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE]), BotMessageError> {
+    use rand::Rng;
+    let base = derive_base_bot_key(root_secret)?;
+    let ctx = BotMessageContext {
+        msg_id,
+        target_sender_user_jid: own_lid_user_jid,
+        bot_user_jid,
+    };
+    let key = derive_per_message_key(&base, &ctx);
+
+    let mut aad = Vec::with_capacity(msg_id.len() + 1 + own_lid_user_jid.len());
+    aad.extend_from_slice(msg_id.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(own_lid_user_jid.as_bytes());
+
+    let mut iv = [0u8; GCM_IV_SIZE];
+    rand::make_rng::<rand::rngs::StdRng>().fill_bytes(&mut iv);
+    let mut payload = Vec::with_capacity(plaintext.len() + GCM_TAG_SIZE);
+    aes_256_gcm_encrypt(&key, &iv, &aad, plaintext, &mut payload)?;
+    Ok((payload, iv))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +410,35 @@ mod tests {
         // Correct context succeeds.
         let got = decrypt_bot_message(&secret, &iv, &payload, &ctx).unwrap();
         assert_eq!(got, plaintext);
+    }
+
+    #[test]
+    fn encrypt_wasa_message_roundtrips_with_own_lid_aad() {
+        let root_secret = [0x42u8; 32];
+        let msg_id = "3EB0WASA123456";
+        let own_lid = "123456789012345@lid";
+        let bot_jid = "1807055946647697@bot";
+        let plaintext = b"wasa protobuf payload";
+
+        let (payload, iv) =
+            encrypt_wasa_message(plaintext, &root_secret, msg_id, own_lid, bot_jid).unwrap();
+
+        let base = derive_base_bot_key(&root_secret).unwrap();
+        let key = derive_per_message_key(
+            &base,
+            &BotMessageContext {
+                msg_id,
+                target_sender_user_jid: own_lid,
+                bot_user_jid: bot_jid,
+            },
+        );
+        let mut aad = Vec::new();
+        aad.extend_from_slice(msg_id.as_bytes());
+        aad.push(0);
+        aad.extend_from_slice(own_lid.as_bytes());
+
+        let mut decrypted = Vec::new();
+        aes_256_gcm_decrypt(&key, &iv, &aad, &payload, &mut decrypted).unwrap();
+        assert_eq!(decrypted, plaintext);
     }
 }

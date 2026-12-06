@@ -2100,6 +2100,8 @@ pub struct Client {
     /// Write-behind buffer for inbound messageSecret captures; readers check
     /// it before the backend so the durable write can leave the receive lane.
     pub(crate) msg_secret_buffer: Arc<crate::msg_secret_buffer::MsgSecretWriteBuffer>,
+    /// Active WASA root secret ID + epoch per bot JID (e.g. Muse AI).
+    pub(crate) wasa_active_roots: Arc<std::sync::RwLock<HashMap<String, (String, i64)>>>,
     /// Accumulates decrypted messages during the offline drain for per-batch
     /// commit (WA Web MessageProcessorCache parity).
     pub(crate) inbound_commit_batch: crate::message::commit_batch::InboundCommitBatcher,
@@ -3089,3 +3091,41 @@ pub(crate) fn release_after_burst<T: Eq + std::hash::Hash>(set: &mut HashSet<T>)
 
 #[cfg(test)]
 mod tests;
+
+pub const MUSE_BOT_USER: &str = "1807055946647697";
+
+pub(crate) fn is_muse_bot(jid: &Jid) -> bool {
+    jid.server == wacore_binary::Server::Bot && jid.user == MUSE_BOT_USER
+}
+
+impl Client {
+    pub fn wasa_active_root(&self, bot_jid: &str) -> Option<(String, i64)> {
+        self.wasa_active_roots
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(bot_jid)
+            .cloned()
+    }
+
+    pub fn set_wasa_active_root(&self, bot_jid: impl Into<String>, root_id: String, epoch: i64) {
+        let bot_jid = bot_jid.into();
+        let mut guard = self
+            .wasa_active_roots
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let replace = match guard.get(&bot_jid) {
+            Some((_, existing_epoch)) => epoch >= *existing_epoch,
+            None => true,
+        };
+        if replace {
+            guard.insert(bot_jid, (root_id, epoch));
+        }
+    }
+
+    pub fn wasa_active_roots_snapshot(&self) -> HashMap<String, (String, i64)> {
+        self.wasa_active_roots
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}

@@ -1267,6 +1267,16 @@ impl Client {
         let mut store_adapter = self.signal_adapter();
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let edit = wacore::types::message::EditAttribute::infer_from_message(&message);
+        let (message, pre_encoded) = if matches!(route, RetransmissionRoute::Direct)
+            && crate::client::is_muse_bot(&wire_requester)
+        {
+            let wrapped = self
+                .encrypt_wasa_message(&wire_requester.to_non_ad(), &message_id, &message)
+                .await?;
+            (wrapped, None)
+        } else {
+            (message, pre_encoded)
+        };
 
         let destination = match route {
             RetransmissionRoute::Direct => wacore::send::PairwiseRetryDestination::Direct {
