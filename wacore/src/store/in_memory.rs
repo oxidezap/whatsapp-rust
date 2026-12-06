@@ -494,6 +494,7 @@ struct InMemoryState {
     /// evictable-row scan. Purely an optimisation: a stale value can only cause
     /// an extra scan, never a missed eviction.
     msg_secrets_rescan_at: usize,
+    wasa_active_roots: HashMap<String, (String, Option<i64>)>,
 
     // --- Device ---
     device: Option<Device>,
@@ -2049,6 +2050,35 @@ impl MsgSecretStore for InMemoryBackend {
             .msg_secrets
             .retain(|_, (_, expires_at, _)| *expires_at == 0 || *expires_at > cutoff_timestamp);
         Ok((before - state.msg_secrets.len()) as u32)
+    }
+
+    async fn get_wasa_active_root(&self, bot_jid: &str) -> Result<Option<(String, Option<i64>)>> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .wasa_active_roots
+            .get(bot_jid)
+            .cloned())
+    }
+
+    async fn put_wasa_active_root(
+        &self,
+        bot_jid: &str,
+        root_id: &str,
+        epoch: Option<i64>,
+    ) -> Result<()> {
+        self.state
+            .lock()
+            .await
+            .wasa_active_roots
+            .insert(bot_jid.to_owned(), (root_id.to_owned(), epoch));
+        Ok(())
+    }
+
+    async fn delete_wasa_active_root(&self, bot_jid: &str) -> Result<()> {
+        self.state.lock().await.wasa_active_roots.remove(bot_jid);
+        Ok(())
     }
 }
 

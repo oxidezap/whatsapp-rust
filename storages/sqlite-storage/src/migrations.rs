@@ -124,6 +124,7 @@ const SQLITE_MIGRATIONS: &[SqliteMigration] = &[
         "2026-11-05-000000_add_mobile_session_binding"
     ),
     sqlite_migration!("20261129000000", "2026-11-29-000000_add_chat_labels"),
+    sqlite_migration!("20261206000000", "2026-12-06-000000_add_wasa_active_roots"),
 ];
 
 #[derive(diesel::QueryableByName)]

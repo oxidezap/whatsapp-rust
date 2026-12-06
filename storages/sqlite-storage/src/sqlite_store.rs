@@ -5938,6 +5938,74 @@ impl MsgSecretStore for SqliteStore {
         })
         .await
     }
+
+    async fn get_wasa_active_root(&self, bot_jid: &str) -> Result<Option<(String, Option<i64>)>> {
+        let pool = self.pool.clone();
+        let device_id = self.device_id;
+        let bot_jid = bot_jid.to_string();
+        self.with_semaphore(move || -> Result<Option<(String, Option<i64>)>> {
+            let mut conn = pool.get().map_err(connection_error)?;
+            wasa_active_roots::table
+                .select((wasa_active_roots::root_id, wasa_active_roots::epoch))
+                .filter(wasa_active_roots::bot_jid.eq(&bot_jid))
+                .filter(wasa_active_roots::device_id.eq(device_id))
+                .first(&mut *conn)
+                .optional()
+                .map_err(database_error)
+        })
+        .await
+    }
+
+    async fn put_wasa_active_root(
+        &self,
+        bot_jid: &str,
+        root_id: &str,
+        epoch: Option<i64>,
+    ) -> Result<()> {
+        let device_id = self.device_id;
+        let bot_jid = bot_jid.to_string();
+        let root_id = root_id.to_string();
+        self.with_retry("put_wasa_active_root", || {
+            let bot_jid = bot_jid.clone();
+            let root_id = root_id.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                diesel::insert_into(wasa_active_roots::table)
+                    .values((
+                        wasa_active_roots::bot_jid.eq(&bot_jid),
+                        wasa_active_roots::device_id.eq(device_id),
+                        wasa_active_roots::root_id.eq(&root_id),
+                        wasa_active_roots::epoch.eq(epoch),
+                    ))
+                    .on_conflict((wasa_active_roots::bot_jid, wasa_active_roots::device_id))
+                    .do_update()
+                    .set((
+                        wasa_active_roots::root_id.eq(excluded(wasa_active_roots::root_id)),
+                        wasa_active_roots::epoch.eq(excluded(wasa_active_roots::epoch)),
+                    ))
+                    .execute(conn)?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    async fn delete_wasa_active_root(&self, bot_jid: &str) -> Result<()> {
+        let device_id = self.device_id;
+        let bot_jid = bot_jid.to_string();
+        self.with_retry("delete_wasa_active_root", || {
+            let bot_jid = bot_jid.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                diesel::delete(
+                    wasa_active_roots::table
+                        .filter(wasa_active_roots::bot_jid.eq(&bot_jid))
+                        .filter(wasa_active_roots::device_id.eq(device_id)),
+                )
+                .execute(conn)?;
+                Ok(())
+            })
+        })
+        .await
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -10667,6 +10735,34 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn wasa_active_root_round_trip_sqlite() {
+        let store = create_test_store().await;
+        let bot = "1807055946647697@bot";
+        assert_eq!(store.get_wasa_active_root(bot).await.unwrap(), None);
+
+        store
+            .put_wasa_active_root(bot, "root-live", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_wasa_active_root(bot).await.unwrap(),
+            Some(("root-live".into(), None))
+        );
+
+        store
+            .put_wasa_active_root(bot, "root-appstate", Some(42))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_wasa_active_root(bot).await.unwrap(),
+            Some(("root-appstate".into(), Some(42)))
+        );
+
+        store.delete_wasa_active_root(bot).await.unwrap();
+        assert_eq!(store.get_wasa_active_root(bot).await.unwrap(), None);
     }
 
     #[tokio::test]

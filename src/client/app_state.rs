@@ -323,6 +323,87 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
                 wacore::store::error::StoreError::Io(std::io::Error::other(error.to_string()))
             })
     }
+
+    async fn persist_wasa_root_secrets(
+        &self,
+        updates: Vec<(Jid, wa::sync_action_value::WASARootSecretAction)>,
+    ) -> wacore::store::error::Result<()> {
+        let client = self.client.upgrade().ok_or_else(|| {
+            wacore::store::error::StoreError::Io(std::io::Error::other(
+                "app-state client dropped before WASA root persistence",
+            ))
+        })?;
+        if !client.cache_config.msg_secret_policy.persists() {
+            return Ok(());
+        }
+        let Some(own_lid) = client.lid().map(|j| j.to_non_ad()) else {
+            return Ok(());
+        };
+        use wa::sync_action_value::wasa_root_secret_action::root_secret_entry::Status;
+        let now = client.runtime.wall_time_secs();
+        let backend = self.persistence.backend();
+        let mut all_entries = Vec::new();
+        let mut active_updates: Vec<(String, Option<(String, i64)>)> =
+            Vec::with_capacity(updates.len());
+
+        for (bot_jid, act) in &updates {
+            let bot_non_ad = bot_jid.to_non_ad();
+            let mut best_active: Option<(String, i64)> = None;
+            let mut best_unspecified: Option<(String, i64)> = None;
+            for entry in &act.secrets {
+                let (Some(id), Some(secret_bytes)) =
+                    (entry.id.as_deref(), entry.root_secret.as_deref())
+                else {
+                    continue;
+                };
+                let Ok(secret_arr) = <&[u8; 32]>::try_from(secret_bytes) else {
+                    continue;
+                };
+                all_entries.push(wacore::store::traits::MsgSecretEntry::new(
+                    &bot_non_ad,
+                    &own_lid,
+                    id,
+                    *secret_arr,
+                    0,
+                    now,
+                ));
+                let epoch = entry.epoch.unwrap_or(0);
+                if entry.status == Some(Status::ACTIVE)
+                    && best_active
+                        .as_ref()
+                        .is_none_or(|(_, best_epoch)| epoch >= *best_epoch)
+                {
+                    best_active = Some((id.to_owned(), epoch));
+                } else if entry.status.is_none()
+                    && best_unspecified
+                        .as_ref()
+                        .is_none_or(|(_, best_epoch)| epoch >= *best_epoch)
+                {
+                    best_unspecified = Some((id.to_owned(), epoch));
+                }
+            }
+            active_updates.push((bot_non_ad.to_string(), best_active.or(best_unspecified)));
+        }
+
+        if !all_entries.is_empty() {
+            backend.put_msg_secrets(all_entries).await?;
+        }
+        for (bot_str, selected) in active_updates {
+            match selected {
+                Some((root_id, epoch)) => {
+                    backend
+                        .put_wasa_active_root(&bot_str, &root_id, Some(epoch))
+                        .await?;
+                    client.set_wasa_active_root_from_app_state(bot_str, root_id, epoch);
+                }
+                None => {
+                    backend.delete_wasa_active_root(&bot_str).await?;
+                    client.clear_wasa_active_root(&bot_str);
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 const APP_STATE_KEY_REQUEST_DEDUP: Duration = Duration::from_secs(24 * 3600);
@@ -5094,63 +5175,9 @@ impl Client {
         }
 
         if m.index[0] == wacore::appstate::schemas::WASA_ROOT_SECRET.name {
-            let outcome = if m.index.len() >= 2
-                && let Ok(bot_jid) = m.index[1].parse::<Jid>()
-                && let Some(own_lid) = self.lid().map(|j| j.to_non_ad())
-                && let Some(act) = m
-                    .action_value
-                    .as_ref()
-                    .and_then(|v| v.wasa_root_secret_action.as_option())
-            {
-                use wa::sync_action_value::wasa_root_secret_action::root_secret_entry::Status;
-                let now = self.runtime.wall_time_secs();
-                let bot_non_ad = bot_jid.to_non_ad();
-                let mut entries = Vec::new();
-                let mut best_active: Option<(String, i64)> = None;
-                let mut best_any: Option<(String, i64)> = None;
-                for entry in &act.secrets {
-                    let (Some(id), Some(secret_bytes)) =
-                        (entry.id.as_deref(), entry.root_secret.as_deref())
-                    else {
-                        continue;
-                    };
-                    let Ok(secret_arr) = <&[u8; 32]>::try_from(secret_bytes) else {
-                        continue;
-                    };
-                    entries.push(wacore::store::traits::MsgSecretEntry::new(
-                        &bot_non_ad,
-                        &own_lid,
-                        id,
-                        *secret_arr,
-                        0,
-                        now,
-                    ));
-                    let epoch = entry.epoch.unwrap_or(0);
-                    if best_any
-                        .as_ref()
-                        .is_none_or(|(_, best_epoch)| epoch >= *best_epoch)
-                    {
-                        best_any = Some((id.to_owned(), epoch));
-                    }
-                    if entry.status == Some(Status::ACTIVE)
-                        && best_active
-                            .as_ref()
-                            .is_none_or(|(_, best_epoch)| epoch >= *best_epoch)
-                    {
-                        best_active = Some((id.to_owned(), epoch));
-                    }
-                }
-                let count = entries.len();
-                if !entries.is_empty() {
-                    self.msg_secret_buffer.queue(entries).await;
-                }
-                if let Some((active_id, active_epoch)) = best_active.or(best_any) {
-                    self.set_wasa_active_root(bot_non_ad.to_string(), active_id, active_epoch);
-                }
-                info!(
-                    target: "Client/AppState",
-                    "Stored {count} WASA root secret(s) for bot"
-                );
+            // The processor's mutation hook already persisted valid WASA roots and
+            // updated active root selection before committing the cursor.
+            let outcome = if wacore::appstate_sync::wasa_root_secret_action(m).is_some() {
                 AppStateDispatchOutcome::Event("WasaRootSecretStored")
             } else {
                 AppStateDispatchOutcome::Malformed("WasaRootSecretStored")
@@ -10296,6 +10323,174 @@ mod critical_bootstrap_tests {
                 "12025550111"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn wasa_root_secret_persists_before_cursor_and_clears_on_inactive() {
+        use wa::sync_action_value::wasa_root_secret_action::{
+            RootSecretEntry, root_secret_entry::Status,
+        };
+        let client = crate::test_utils::create_test_client().await;
+        client
+            .persistence_manager
+            .modify_device(|d| {
+                d.lid = Some("100000010@lid".parse().unwrap());
+            })
+            .await;
+
+        let bot_jid = format!("{}@bot", MUSE_BOT_USER);
+        let mk_entry = |id: &str, byte: u8, epoch: i64, status: Option<Status>| {
+            let mut e = RootSecretEntry::default();
+            e.id = Some(id.to_owned());
+            e.root_secret = Some(vec![byte; 32]);
+            e.epoch = Some(epoch);
+            e.status = status;
+            e
+        };
+        let mk_mutation = |entries: Vec<RootSecretEntry>| {
+            let mut act = wa::sync_action_value::WASARootSecretAction::default();
+            act.secrets = entries;
+            let mut val = wa::SyncActionValue::default();
+            val.wasa_root_secret_action = waproto::protobuf::MessageField::some(act);
+            crate::appstate_sync::Mutation {
+                index: vec!["wasa_root_secret".into(), bot_jid.clone()],
+                operation: wa::syncd_mutation::SyncdOperation::Set,
+                action_value: Some(val),
+            }
+        };
+
+        // Live distribution should be persisted and cleanly superseded by AppState epoch=1.
+        client.set_wasa_active_root_live(&bot_jid, "live-0".into());
+        let mut active_mut = mk_mutation(vec![
+            mk_entry("r-old", 0x11, 2, Some(Status::INACTIVE)),
+            mk_entry("r-active", 0x22, 1, Some(Status::ACTIVE)),
+        ]);
+        let (parsed_bot, parsed_act) =
+            wacore::appstate_sync::wasa_root_secret_action(&active_mut).unwrap();
+        AppStateClientPersistence {
+            client: Arc::downgrade(&client),
+            persistence: client.persistence_manager.clone(),
+        }
+        .persist_wasa_root_secrets(vec![(parsed_bot, parsed_act.clone())])
+        .await
+        .unwrap();
+
+        assert_eq!(
+            client.wasa_active_root(&bot_jid),
+            Some(("r-active".into(), Some(1)))
+        );
+        // Simulate restart by clearing volatile map: send path hydrates from backend.
+        client.clear_wasa_active_root(&bot_jid);
+        let mut msg = wa::Message::default();
+        msg.conversation = Some("hello muse".into());
+        let wrapped = client
+            .encrypt_wasa_message(&bot_jid.parse().unwrap(), "M1", &msg)
+            .await
+            .expect("restart hydration should succeed");
+        let sem = wrapped.secret_encrypted_message.as_option().unwrap();
+        assert_eq!(
+            sem.target_message_key
+                .as_option()
+                .and_then(|k| k.id.as_deref()),
+            Some("r-active")
+        );
+
+        // An all-inactive revocation must clear active root instead of promoting an inactive key.
+        let revoked_mut = mk_mutation(vec![mk_entry("r-revoked", 0x33, 9, Some(Status::INACTIVE))]);
+        let (parsed_bot, parsed_act) =
+            wacore::appstate_sync::wasa_root_secret_action(&revoked_mut).unwrap();
+        AppStateClientPersistence {
+            client: Arc::downgrade(&client),
+            persistence: client.persistence_manager.clone(),
+        }
+        .persist_wasa_root_secrets(vec![(parsed_bot, parsed_act.clone())])
+        .await
+        .unwrap();
+        assert_eq!(client.wasa_active_root(&bot_jid), None);
+        assert_eq!(
+            client
+                .persistence_manager
+                .backend()
+                .get_wasa_active_root(&bot_jid)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Dispatch outcome works cleanly.
+        assert_eq!(
+            client
+                .dispatch_app_state_mutation(
+                    &mut active_mut,
+                    false,
+                    (WAPatchName::RegularHigh, 1, 1, 1)
+                )
+                .await,
+            AppStateDispatchOutcome::Event("WasaRootSecretStored")
+        );
+    }
+
+    #[tokio::test]
+    async fn wasa_root_secret_respects_disabled_msg_secret_policy() {
+        use wa::sync_action_value::wasa_root_secret_action::{
+            RootSecretEntry, root_secret_entry::Status,
+        };
+        let client = crate::test_utils::create_test_client_with_config(
+            "wasa_disabled_policy",
+            Arc::new(crate::test_utils::MockHttpClient),
+            CacheConfig {
+                msg_secret_policy: crate::cache_config::MsgSecretPolicy::Disabled,
+                ..Default::default()
+            },
+        )
+        .await;
+        client
+            .persistence_manager
+            .modify_device(|d| {
+                d.lid = Some("100000010@lid".parse().unwrap());
+            })
+            .await;
+        let bot_jid = format!("{}@bot", MUSE_BOT_USER);
+        let mut act = wa::sync_action_value::WASARootSecretAction::default();
+        let mut entry = RootSecretEntry::default();
+        entry.id = Some("r-disabled".into());
+        entry.root_secret = Some(vec![0x55; 32]);
+        entry.epoch = Some(1);
+        entry.status = Some(Status::ACTIVE);
+        act.secrets = vec![entry];
+        let mut val = wa::SyncActionValue::default();
+        val.wasa_root_secret_action = waproto::protobuf::MessageField::some(act);
+        let m = crate::appstate_sync::Mutation {
+            index: vec!["wasa_root_secret".into(), bot_jid.clone()],
+            operation: wa::syncd_mutation::SyncdOperation::Set,
+            action_value: Some(val),
+        };
+        let (parsed_bot, parsed_act) = wacore::appstate_sync::wasa_root_secret_action(&m).unwrap();
+        AppStateClientPersistence {
+            client: Arc::downgrade(&client),
+            persistence: client.persistence_manager.clone(),
+        }
+        .persist_wasa_root_secrets(vec![(parsed_bot, parsed_act.clone())])
+        .await
+        .unwrap();
+        assert_eq!(
+            client
+                .persistence_manager
+                .backend()
+                .get_wasa_active_root(&bot_jid)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            client
+                .persistence_manager
+                .backend()
+                .get_stored_msg_secret(&bot_jid, "100000010@lid", "r-disabled")
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

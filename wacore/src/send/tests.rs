@@ -6808,6 +6808,303 @@ mod local_identity_change_on_send {
             );
         }
 
+        #[tokio::test]
+        async fn recipient_plaintext_override_encrypts_distinct_copies_for_bot_and_companion() {
+            use crate::libsignal::protocol::{
+                PreKeySignalMessage, PreKeyStore, SignedPreKeyStore, UsePQRatchet,
+                message_decrypt_prekey, process_prekey_bundle,
+            };
+
+            struct PeerPreKeyStore(HashMap<PreKeyId, PreKeyRecord>);
+            #[async_trait::async_trait]
+            impl PreKeyStore for PeerPreKeyStore {
+                async fn get_pre_key(&self, id: PreKeyId) -> SigResult<PreKeyRecord> {
+                    self.0
+                        .get(&id)
+                        .cloned()
+                        .ok_or(crate::libsignal::protocol::SignalProtocolError::InvalidPreKeyId)
+                }
+                async fn save_pre_key(&mut self, id: PreKeyId, r: &PreKeyRecord) -> SigResult<()> {
+                    self.0.insert(id, r.clone());
+                    Ok(())
+                }
+                async fn remove_pre_key(&mut self, id: PreKeyId) -> SigResult<()> {
+                    self.0.remove(&id);
+                    Ok(())
+                }
+            }
+
+            struct PeerSignedPreKeyStore(HashMap<SignedPreKeyId, SignedPreKeyRecord>);
+            #[async_trait::async_trait]
+            impl SignedPreKeyStore for PeerSignedPreKeyStore {
+                async fn get_signed_pre_key(
+                    &self,
+                    id: SignedPreKeyId,
+                ) -> SigResult<SignedPreKeyRecord> {
+                    self.0.get(&id).cloned().ok_or(
+                        crate::libsignal::protocol::SignalProtocolError::InvalidSignedPreKeyId,
+                    )
+                }
+                async fn save_signed_pre_key(
+                    &mut self,
+                    id: SignedPreKeyId,
+                    r: &SignedPreKeyRecord,
+                ) -> SigResult<()> {
+                    self.0.insert(id, r.clone());
+                    Ok(())
+                }
+            }
+
+            struct PeerStores {
+                sessions: MemSessionStore,
+                identities: MemIdentityStore,
+                prekeys: PeerPreKeyStore,
+                signed_prekeys: PeerSignedPreKeyStore,
+            }
+
+            async fn make_peer(
+                rng: &mut rand::rngs::StdRng,
+                device: &Jid,
+                sender_sessions: &mut MemSessionStore,
+                sender_identities: &mut MemIdentityStore,
+            ) -> PeerStores {
+                let identity = IdentityKeyPair::generate(rng);
+                let spk = KeyPair::generate(rng);
+                let opk = KeyPair::generate(rng);
+                let sig = identity
+                    .private_key()
+                    .calculate_signature(&spk.public_key.serialize(), rng)
+                    .unwrap();
+                let bundle = PreKeyBundle::new(
+                    1,
+                    1u32.into(),
+                    Some((1u32.into(), opk.public_key)),
+                    1u32.into(),
+                    spk.public_key,
+                    sig.to_vec(),
+                    *identity.identity_key(),
+                )
+                .unwrap();
+                process_prekey_bundle(
+                    &device.to_protocol_address(),
+                    sender_sessions,
+                    sender_identities,
+                    &bundle,
+                    rng,
+                    UsePQRatchet::No,
+                )
+                .await
+                .unwrap();
+
+                let mut prekeys = HashMap::new();
+                prekeys.insert(1u32.into(), PreKeyRecord::new(1u32.into(), &opk));
+                let mut signed_prekeys = HashMap::new();
+                signed_prekeys.insert(
+                    1u32.into(),
+                    SignedPreKeyRecord::new(1u32.into(), 0u64, &spk, &sig).unwrap(),
+                );
+                PeerStores {
+                    sessions: MemSessionStore::default(),
+                    identities: MemIdentityStore {
+                        pair: identity,
+                        known: HashMap::new(),
+                    },
+                    prekeys: PeerPreKeyStore(prekeys),
+                    signed_prekeys: PeerSignedPreKeyStore(signed_prekeys),
+                }
+            }
+
+            async fn decrypt_pkmsg(
+                peer: &mut PeerStores,
+                sender_addr: &ProtocolAddress,
+                enc_bytes: &[u8],
+                rng: &mut rand::rngs::StdRng,
+            ) -> Vec<u8> {
+                let pk = PreKeySignalMessage::try_from(enc_bytes).unwrap();
+                message_decrypt_prekey(
+                    &pk,
+                    sender_addr,
+                    &mut peer.sessions,
+                    &mut peer.identities,
+                    &mut peer.prekeys,
+                    &peer.signed_prekeys,
+                    rng,
+                    UsePQRatchet::No,
+                )
+                .await
+                .unwrap()
+                .plaintext
+            }
+
+            let own_jid: Jid = "100000010:0@lid".parse().unwrap();
+            let bot_dev: Jid = "1807000000000001:0@bot".parse().unwrap();
+            let own_companion: Jid = "100000010:2@lid".parse().unwrap();
+            let to = bot_dev.to_non_ad();
+            let sender_addr = own_jid.to_protocol_address();
+
+            let mut original_msg = wa::Message::default();
+            original_msg.conversation = Some("hi muse".into());
+            let pre_encoded_bytes = waproto::codec::message_to_vec(&original_msg);
+
+            let mut override_msg = wa::Message::default();
+            override_msg.conversation = Some("wasa-wrapped-secret".into());
+            let override_padded = MessageUtils::encode_and_pad(&override_msg);
+
+            // Case 1: With companion device + pre_encoded (without caller message_secret -> returned secret is None).
+            let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+            let mut sender_sessions = MemSessionStore::default();
+            let mut sender_identities = MemIdentityStore {
+                pair: IdentityKeyPair::generate(&mut rng),
+                known: HashMap::new(),
+            };
+            let mut bot_peer = make_peer(
+                &mut rng,
+                &bot_dev,
+                &mut sender_sessions,
+                &mut sender_identities,
+            )
+            .await;
+            let mut companion_peer = make_peer(
+                &mut rng,
+                &own_companion,
+                &mut sender_sessions,
+                &mut sender_identities,
+            )
+            .await;
+
+            let mut prekey_store = UnusedPreKeyStore;
+            let signed_prekey_store = UnusedSignedPreKeyStore;
+            let mut sender_key_store = MemSenderKeyStore::default();
+            let mut stores = raw_fanout_stores(
+                &mut sender_key_store,
+                &mut sender_sessions,
+                &mut sender_identities,
+                &mut prekey_store,
+                &signed_prekey_store,
+            );
+            let resolver = MockSendContextResolver::new();
+            let devices = ResolvedDmDevices::new(
+                vec![bot_dev.clone(), own_companion.clone(), own_jid.clone()],
+                &own_jid,
+                Some(&own_jid),
+            );
+            let prepared = prepare_dm_stanza(
+                &TokioTestRuntime,
+                &mut stores,
+                &resolver,
+                DmStanzaRequest {
+                    own_jid: &own_jid,
+                    own_lid: Some(&own_jid),
+                    account: None,
+                    to: &to,
+                    peer_recipient_pn: None,
+                    message: &original_msg,
+                    message_id: "WASA_OVERRIDE_1",
+                    edit: None,
+                    extra_nodes: &[],
+                    devices: &devices,
+                    pre_encoded: Some(&pre_encoded_bytes),
+                    recipient_plaintext_override: Some(override_padded.clone()),
+                },
+            )
+            .await
+            .expect("override with companion");
+            assert!(
+                prepared.message_secret.is_none(),
+                "unshared reporting secret must not be returned when caller supplied none"
+            );
+
+            let participants = prepared.node.get_optional_child("participants").unwrap();
+            let children = participants.children().unwrap();
+            assert_eq!(children.len(), 2);
+
+            let bot_enc = match &children[0].get_optional_child("enc").unwrap().content {
+                Some(wacore_binary::NodeContent::Bytes(b)) => b.clone(),
+                other => panic!("unexpected bot enc content: {other:?}"),
+            };
+            let comp_enc = match &children[1].get_optional_child("enc").unwrap().content {
+                Some(wacore_binary::NodeContent::Bytes(b)) => b.clone(),
+                other => panic!("unexpected companion enc content: {other:?}"),
+            };
+
+            let bot_plain = decrypt_pkmsg(&mut bot_peer, &sender_addr, &bot_enc, &mut rng).await;
+            assert_eq!(bot_plain, override_padded);
+
+            let comp_plain =
+                decrypt_pkmsg(&mut companion_peer, &sender_addr, &comp_enc, &mut rng).await;
+            let comp_unpadded = MessageUtils::unpad_message_ref(&comp_plain, 2).unwrap();
+            let comp_decoded = waproto::codec::message_decode(comp_unpadded).unwrap();
+            let dsm = comp_decoded
+                .device_sent_message
+                .as_option()
+                .expect("own companion must receive DeviceSentMessage");
+            assert_eq!(
+                dsm.destination_jid.as_deref(),
+                Some(to.to_string().as_str())
+            );
+            assert_eq!(
+                dsm.message
+                    .as_option()
+                    .and_then(|m| m.conversation.as_deref()),
+                Some("hi muse")
+            );
+
+            // Case 2: No companion devices + pre_encoded=None + caller-set message_secret -> secret preserved.
+            let caller_secret = [0x42u8; 32];
+            let mut msg_with_mci = original_msg.clone();
+            let mci = msg_with_mci.message_context_info.get_or_insert_default();
+            mci.message_secret = Some(caller_secret.to_vec());
+
+            let mut s2 = MemSessionStore::default();
+            let mut i2 = MemIdentityStore {
+                pair: IdentityKeyPair::generate(&mut rng),
+                known: HashMap::new(),
+            };
+            let mut bot_peer_solo = make_peer(&mut rng, &bot_dev, &mut s2, &mut i2).await;
+            let mut pk2 = UnusedPreKeyStore;
+            let spk2 = UnusedSignedPreKeyStore;
+            let mut sk2 = MemSenderKeyStore::default();
+            let mut stores2 = raw_fanout_stores(&mut sk2, &mut s2, &mut i2, &mut pk2, &spk2);
+            let solo_devices =
+                ResolvedDmDevices::new(vec![bot_dev.clone(), own_jid.clone()], &own_jid, None);
+            let prepared_solo = prepare_dm_stanza(
+                &TokioTestRuntime,
+                &mut stores2,
+                &resolver,
+                DmStanzaRequest {
+                    own_jid: &own_jid,
+                    own_lid: Some(&own_jid),
+                    account: None,
+                    to: &to,
+                    peer_recipient_pn: None,
+                    message: &msg_with_mci,
+                    message_id: "WASA_OVERRIDE_2",
+                    edit: None,
+                    extra_nodes: &[],
+                    devices: &solo_devices,
+                    pre_encoded: None,
+                    recipient_plaintext_override: Some(override_padded.clone()),
+                },
+            )
+            .await
+            .expect("override without companion");
+            assert_eq!(prepared_solo.message_secret, Some(caller_secret));
+            let solo_children = prepared_solo
+                .node
+                .get_optional_child("participants")
+                .unwrap()
+                .children()
+                .unwrap();
+            assert_eq!(solo_children.len(), 1);
+            let solo_enc = match &solo_children[0].get_optional_child("enc").unwrap().content {
+                Some(wacore_binary::NodeContent::Bytes(b)) => b.clone(),
+                other => panic!("unexpected solo bot enc: {other:?}"),
+            };
+            let solo_plain =
+                decrypt_pkmsg(&mut bot_peer_solo, &sender_addr, &solo_enc, &mut rng).await;
+            assert_eq!(solo_plain, override_padded);
+        }
+
         /// Every case below runs through the real fan-out; only the device set,
         /// the sessions we hold and the bundles the resolver refuses change.
         async fn prepare_dm(

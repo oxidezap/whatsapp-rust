@@ -88,8 +88,28 @@ impl Client {
                 0,
                 now,
             );
-            self.msg_secret_buffer.queue_one(entry).await;
-            self.set_wasa_active_root(target_non_ad.to_string(), info.id.to_string(), now.max(1));
+            let target_str = target_non_ad.to_string();
+            let backend = self.persistence_manager.backend();
+            if let Err(err) = backend.put_msg_secrets(vec![entry]).await {
+                warn!(
+                    target: "Client/MsgSecret",
+                    "Failed to persist live WASA root secret for {}: {err}",
+                    target_non_ad.observe()
+                );
+                return;
+            }
+            if let Err(err) = backend
+                .put_wasa_active_root(&target_str, &info.id, None)
+                .await
+            {
+                warn!(
+                    target: "Client/MsgSecret",
+                    "Failed to persist active WASA root pointer for {}: {err}",
+                    target_non_ad.observe()
+                );
+                return;
+            }
+            self.set_wasa_active_root_live(target_str, info.id.to_string());
             return;
         }
         let chat_is_bot = info.source.chat.is_bot();

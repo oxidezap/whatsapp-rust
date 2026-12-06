@@ -1846,6 +1846,28 @@ pub trait MsgSecretStore: Send + Sync {
     /// with `expires_at = 0` (never) are kept. Returns the number removed so
     /// the keepalive cleanup can log/throttle.
     async fn delete_expired_msg_secrets(&self, cutoff_timestamp: i64) -> Result<u32>;
+
+    /// Read the active WASA root `(root_id, epoch)` for a `@bot` JID.
+    /// `epoch` is `Some(...)` when reconciled from AppState sync, or `None` when
+    /// set by a live root-distribution stanza.
+    async fn get_wasa_active_root(&self, _bot_jid: &str) -> Result<Option<(String, Option<i64>)>> {
+        Ok(None)
+    }
+
+    /// Persist or update the active WASA root `(root_id, epoch)` for a `@bot` JID.
+    async fn put_wasa_active_root(
+        &self,
+        _bot_jid: &str,
+        _root_id: &str,
+        _epoch: Option<i64>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Clear any persisted active WASA root for a `@bot` JID (e.g. revocation).
+    async fn delete_wasa_active_root(&self, _bot_jid: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Merge two `expires_at` deadlines on key conflict: `0` ("never") wins,

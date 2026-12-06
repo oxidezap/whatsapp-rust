@@ -341,6 +341,7 @@ async fn prepare_dm_stanza_inner(
     // account with nothing else linked), the DSM plaintext would be built only to
     // go unused, so encode just the recipient. The mci-hoist path re-encodes via
     // `encode_dm_plaintexts` (see `shared_content`).
+    let used_override = recipient_plaintext_override.is_some();
     let crate::messages::DmPlaintexts {
         recipient: recipient_plaintext,
         own_devices: own_devices_plaintext,
@@ -349,11 +350,13 @@ async fn prepare_dm_stanza_inner(
             let own_devices = if own_other_devices.is_empty() {
                 Vec::new()
             } else if let Some(content) = &shared_content {
-                MessageUtils::dm_plaintexts_from_encoded(content, extra_context.as_ref(), to_jid)
-                    .own_devices
+                MessageUtils::own_device_plaintext_from_encoded(
+                    content,
+                    extra_context.as_ref(),
+                    to_jid,
+                )
             } else {
-                MessageUtils::encode_dm_plaintexts(message, extra_context.as_ref(), to_jid)
-                    .own_devices
+                MessageUtils::encode_own_device_plaintext(message, extra_context.as_ref(), to_jid)
             };
             crate::messages::DmPlaintexts {
                 recipient: override_bytes,
@@ -505,7 +508,11 @@ async fn prepare_dm_stanza_inner(
         recipient_fanout,
         unreached_devices,
         phash,
-        message_secret: reporting_result.map(|r| r.message_secret),
+        message_secret: if used_override && existing_secret.is_none() {
+            None
+        } else {
+            reporting_result.map(|r| r.message_secret)
+        },
     })
 }
 

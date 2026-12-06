@@ -448,40 +448,20 @@ impl MessageUtils {
             )
         });
         let content_len = content.len();
-        let dest_len = destination_jid.encoded_len();
 
         let mut recipient = Vec::with_capacity(content_len + mci_field_len + MAX_PAD);
         recipient.extend_from_slice(content);
-
-        let dsm_len = len_delimited_len(TAG_DSM_DESTINATION_JID, dest_len)
-            + len_delimited_len(TAG_DSM_MESSAGE, content_len);
-        let own_cap = len_delimited_len(TAG_DEVICE_SENT_MESSAGE, dsm_len) + mci_field_len + MAX_PAD;
-        let mut own_devices = Vec::with_capacity(own_cap);
-        push_wire_tag(
-            TAG_DEVICE_SENT_MESSAGE,
-            waproto::protobuf::encoding::WireType::LengthDelimited,
-            &mut own_devices,
-        );
-        push_varint(dsm_len as u64, &mut own_devices); // DeviceSentMessage length
-        push_wire_tag(
-            TAG_DSM_DESTINATION_JID,
-            waproto::protobuf::encoding::WireType::LengthDelimited,
-            &mut own_devices,
-        );
-        push_varint(dest_len as u64, &mut own_devices);
-        destination_jid.write_into(&mut own_devices);
-        push_len_delimited(TAG_DSM_MESSAGE, content, &mut own_devices);
-        if let Some(extra) = extra_context {
-            push_message_field(TAG_MESSAGE_CONTEXT_INFO, extra, &mut own_devices);
-        }
-
         if let Some(extra) = extra_context {
             push_message_field(TAG_MESSAGE_CONTEXT_INFO, extra, &mut recipient);
         }
 
         DmPlaintexts {
             recipient: Self::pad_message_v2(recipient),
-            own_devices: Self::pad_message_v2(own_devices),
+            own_devices: Self::own_device_plaintext_from_encoded(
+                content,
+                extra_context,
+                destination_jid,
+            ),
         }
     }
 
@@ -543,6 +523,80 @@ impl MessageUtils {
             recipient: Self::pad_message_v2(recipient),
             own_devices: Self::pad_message_v2(own_devices),
         }
+    }
+
+    /// Encode + pad ONLY the own-device `DeviceSentMessage` plaintext, without
+    /// allocating or encoding a separate recipient plaintext.
+    pub fn encode_own_device_plaintext(
+        message: &wa::Message,
+        extra_context: Option<&wa::MessageContextInfo>,
+        destination_jid: impl DsmDestination,
+    ) -> Vec<u8> {
+        if message.message_context_info.is_set() {
+            let mut owned = message.clone();
+            if let Some(extra) = extra_context {
+                let ctx = owned
+                    .message_context_info
+                    .as_option_mut()
+                    .expect("mci is set");
+                waproto::codec::message_context_info_merge(
+                    ctx,
+                    &waproto::codec::message_context_info_to_vec(extra),
+                )
+                .expect("merge MessageContextInfo");
+            }
+            let mci = owned.message_context_info.take();
+            let content = waproto::codec::message_to_vec(&owned);
+            return Self::own_device_plaintext_from_encoded(
+                &content,
+                mci.as_ref(),
+                destination_jid,
+            );
+        }
+        let content = waproto::codec::message_to_vec(message);
+        Self::own_device_plaintext_from_encoded(&content, extra_context, destination_jid)
+    }
+
+    /// Encode + pad ONLY the own-device `DeviceSentMessage` plaintext from
+    /// pre-encoded inner `content` bytes (without building a recipient buffer).
+    pub fn own_device_plaintext_from_encoded(
+        content: &[u8],
+        extra_context: Option<&wa::MessageContextInfo>,
+        destination_jid: impl DsmDestination,
+    ) -> Vec<u8> {
+        const MAX_PAD: usize = 16;
+
+        let mci_field_len = extra_context.map_or(0, |m| {
+            let mut c = waproto::protobuf::SizeCache::new();
+            len_delimited_len(
+                TAG_MESSAGE_CONTEXT_INFO,
+                waproto::codec::message_context_info_compute_size(m, &mut c),
+            )
+        });
+        let content_len = content.len();
+        let dest_len = destination_jid.encoded_len();
+        let dsm_len = len_delimited_len(TAG_DSM_DESTINATION_JID, dest_len)
+            + len_delimited_len(TAG_DSM_MESSAGE, content_len);
+        let own_cap = len_delimited_len(TAG_DEVICE_SENT_MESSAGE, dsm_len) + mci_field_len + MAX_PAD;
+        let mut own_devices = Vec::with_capacity(own_cap);
+        push_wire_tag(
+            TAG_DEVICE_SENT_MESSAGE,
+            waproto::protobuf::encoding::WireType::LengthDelimited,
+            &mut own_devices,
+        );
+        push_varint(dsm_len as u64, &mut own_devices);
+        push_wire_tag(
+            TAG_DSM_DESTINATION_JID,
+            waproto::protobuf::encoding::WireType::LengthDelimited,
+            &mut own_devices,
+        );
+        push_varint(dest_len as u64, &mut own_devices);
+        destination_jid.write_into(&mut own_devices);
+        push_len_delimited(TAG_DSM_MESSAGE, content, &mut own_devices);
+        if let Some(extra) = extra_context {
+            push_message_field(TAG_MESSAGE_CONTEXT_INFO, extra, &mut own_devices);
+        }
+        Self::pad_message_v2(own_devices)
     }
 
     /// The participant hash: `2:` plus the eight base64 characters of six hash

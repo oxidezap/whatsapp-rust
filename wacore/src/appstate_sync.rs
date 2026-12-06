@@ -135,6 +135,18 @@ pub trait AppStateMutationPersistence: crate::sync_marker::MaybeSendSync {
     ) -> crate::store::error::Result<()> {
         Ok(())
     }
+
+    /// Persist validated `wasa_root_secret` mutations before advancing the collection cursor.
+    /// The default preserves compatibility with adapters that ignore WASA root secrets.
+    async fn persist_wasa_root_secrets(
+        &self,
+        _updates: Vec<(
+            wacore_binary::Jid,
+            wa::sync_action_value::WASARootSecretAction,
+        )>,
+    ) -> crate::store::error::Result<()> {
+        Ok(())
+    }
 }
 
 /// Return a complete `status_privacy` SET action with a mode.
@@ -188,6 +200,30 @@ pub fn pn_for_lid_chat_pair(m: &Mutation) -> Option<(wacore_binary::Jid, wacore_
             && jid.integrator == 0
     };
     (lid.is_lid() && pn.is_pn() && valid_user(&lid) && valid_user(&pn)).then_some((lid, pn))
+}
+
+/// Extract a validated `wasa_root_secret` SET action along with the bot JID it targets.
+pub fn wasa_root_secret_action(
+    m: &Mutation,
+) -> Option<(
+    wacore_binary::Jid,
+    &wa::sync_action_value::WASARootSecretAction,
+)> {
+    let [command, bot] = m.index.as_slice() else {
+        return None;
+    };
+    if command != crate::appstate::schemas::WASA_ROOT_SECRET.name
+        || m.operation != wa::syncd_mutation::SyncdOperation::Set
+    {
+        return None;
+    }
+    let bot_jid: wacore_binary::Jid = bot.parse().ok()?;
+    let action = m
+        .action_value
+        .as_ref()?
+        .wasa_root_secret_action
+        .as_option()?;
+    Some((bot_jid.to_non_ad(), action))
 }
 
 /// Extract ordered chat label definitions and membership operations from
@@ -958,6 +994,13 @@ impl AppStateProcessor {
             .collect();
         if !mappings.is_empty() {
             persistence.persist_lid_pn_mappings(mappings).await?;
+        }
+        let wasa_updates: Vec<_> = mutations
+            .iter()
+            .filter_map(|m| wasa_root_secret_action(m).map(|(bot, action)| (bot, action.clone())))
+            .collect();
+        if !wasa_updates.is_empty() {
+            persistence.persist_wasa_root_secrets(wasa_updates).await?;
         }
         Ok(())
     }

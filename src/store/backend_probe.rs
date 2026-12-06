@@ -194,6 +194,9 @@ macro_rules! forward_domains {
                 fn get_msg_secret<'s, 'a, 'b, 'c>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str) -> Result<Option<Vec<u8>>>;
                 fn get_stored_msg_secret<'s, 'a, 'b, 'c>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str) -> Result<Option<StoredMessageSecret>>;
                 fn delete_expired_msg_secrets<'s>(this: &'s Self, cutoff_timestamp: i64) -> Result<u32>;
+                fn get_wasa_active_root<'s, 'a>(this: &'s Self, bot_jid: &'a str) -> Result<Option<(String, Option<i64>)>>;
+                fn put_wasa_active_root<'s, 'a, 'b>(this: &'s Self, bot_jid: &'a str, root_id: &'b str, epoch: Option<i64>) -> Result<()>;
+                fn delete_wasa_active_root<'s, 'a>(this: &'s Self, bot_jid: &'a str) -> Result<()>;
             }
         }
     };

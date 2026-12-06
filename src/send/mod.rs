@@ -4165,29 +4165,30 @@ impl Client {
             // Per-device locking to match decrypt path (message.rs:684),
             // preventing ratchet desync on concurrent send/receive.
 
-            let effective_message: std::borrow::Cow<'_, wa::Message> = if to.is_bot() {
-                let mut owned = message.clone();
-                let mci = owned.message_context_info.get_or_insert_default();
-                if mci.message_secret.is_none() {
-                    mci.message_secret =
-                        Some(wacore::reporting_token::generate_message_secret().to_vec());
-                }
-                if mci.bot_metadata.is_unset() {
-                    let persona_id = if crate::client::is_muse_bot(to) {
-                        "1807055946647697$1"
-                    } else {
-                        "867051314767696$760019659443059"
-                    };
-                    let mut meta = wa::BotMetadata::default();
-                    meta.persona_id = Some(persona_id.to_owned());
-                    meta.capability_metadata =
-                        waproto::protobuf::MessageField::some(wa::BotCapabilityMetadata::default());
-                    mci.bot_metadata = waproto::protobuf::MessageField::some(meta);
-                }
-                std::borrow::Cow::Owned(owned)
-            } else {
-                std::borrow::Cow::Borrowed(message)
-            };
+            let effective_message: std::borrow::Cow<'_, wa::Message> =
+                if crate::client::is_muse_bot(to) {
+                    let mut owned = message.clone();
+                    let mci = owned.message_context_info.get_or_insert_default();
+                    if mci
+                        .message_secret
+                        .as_deref()
+                        .is_none_or(|s| s.len() != wacore::reporting_token::MESSAGE_SECRET_SIZE)
+                    {
+                        mci.message_secret =
+                            Some(wacore::reporting_token::generate_message_secret().to_vec());
+                    }
+                    if mci.bot_metadata.is_unset() {
+                        let mut meta = wa::BotMetadata::default();
+                        meta.persona_id = Some("1807055946647697$1".to_owned());
+                        meta.capability_metadata = waproto::protobuf::MessageField::some(
+                            wa::BotCapabilityMetadata::default(),
+                        );
+                        mci.bot_metadata = waproto::protobuf::MessageField::some(meta);
+                    }
+                    std::borrow::Cow::Owned(owned)
+                } else {
+                    std::borrow::Cow::Borrowed(message)
+                };
 
             // One encode feeds retry cache and wire; mci-hoist re-encodes (folded context).
             let shared_content = effective_message
@@ -4324,12 +4325,6 @@ impl Client {
                 debug!(target: "Client/TcToken", "Scheduled tc token issuance after send for {}", to.observe());
             }
 
-            let session_guards = self.session_guards_for(addressing.lock_keys()).await;
-
-            let mut store_adapter = self.signal_adapter().with_session_fence(session_guards);
-
-            let mut stores = store_adapter.as_signal_stores();
-
             let recipient_plaintext_override = if crate::client::is_muse_bot(to) {
                 let wrapped = self
                     .encrypt_wasa_message(to, request_id, effective_message.as_ref())
@@ -4340,6 +4335,12 @@ impl Client {
             } else {
                 None
             };
+
+            let session_guards = self.session_guards_for(addressing.lock_keys()).await;
+
+            let mut store_adapter = self.signal_adapter().with_session_fence(session_guards);
+
+            let mut stores = store_adapter.as_signal_stores();
 
             let prepared = Box::pin(wacore::send::prepare_dm_stanza(
                 &*self.runtime,
@@ -4634,9 +4635,34 @@ impl Client {
         let bot_str = bot_non_ad.to_string();
         let own_lid = self.lid().ok_or(ClientError::NotLoggedIn)?.to_non_ad();
         let own_lid_str = own_lid.to_string();
-        let (root_id, _) = self.wasa_active_root(&bot_str).ok_or_else(|| {
-            SendInternalError::MissingWasaRootSecret(bot_non_ad.observe().to_string())
-        })?;
+        let (root_id, _) = match self.wasa_active_root(&bot_str) {
+            Some(active) => active,
+            None => match self
+                .persistence_manager
+                .backend()
+                .get_wasa_active_root(&bot_str)
+                .await?
+            {
+                Some((root_id, Some(epoch))) => {
+                    self.set_wasa_active_root_from_app_state(
+                        bot_str.clone(),
+                        root_id.clone(),
+                        epoch,
+                    );
+                    (root_id, Some(epoch))
+                }
+                Some((root_id, None)) => {
+                    self.set_wasa_active_root_live(bot_str.clone(), root_id.clone());
+                    (root_id, None)
+                }
+                None => {
+                    return Err(SendInternalError::MissingWasaRootSecret(
+                        bot_non_ad.observe().to_string(),
+                    )
+                    .into());
+                }
+            },
+        };
         let stored = match self
             .msg_secret_buffer
             .lookup_stored(&bot_str, &own_lid_str, &root_id)
