@@ -71,6 +71,8 @@ impl Client {
         };
         if let Some(target_chat_str) = distribute_chat
             && let Ok(target_chat) = target_chat_str.parse::<Jid>()
+            && target_chat.server == wacore_binary::Server::Bot
+            && !target_chat.user.is_empty()
             && let Ok(secret_arr) =
                 <&[u8; wacore::reporting_token::MESSAGE_SECRET_SIZE]>::try_from(secret_bytes)
         {
@@ -90,26 +92,36 @@ impl Client {
             );
             let target_str = target_non_ad.to_string();
             let backend = self.persistence_manager.backend();
-            if let Err(err) = backend.put_msg_secrets(vec![entry]).await {
+            if let Err(err) = backend.put_msg_secrets(vec![entry.clone()]).await {
                 warn!(
                     target: "Client/MsgSecret",
-                    "Failed to persist live WASA root secret for {}: {err}",
+                    "Failed to persist live WASA root secret for {}: {err}; buffering in memory",
                     target_non_ad.observe()
                 );
-                return;
+                self.msg_secret_buffer.queue_one(entry).await;
             }
-            if let Err(err) = backend
-                .put_wasa_active_root(&target_str, &info.id, None)
-                .await
-            {
-                warn!(
-                    target: "Client/MsgSecret",
-                    "Failed to persist active WASA root pointer for {}: {err}",
-                    target_non_ad.observe()
-                );
-                return;
+            let incoming = wacore::store::traits::WasaActiveRoot {
+                root_id: info.id.to_string(),
+                epoch: None,
+                updated_at: now,
+            };
+            match backend.put_wasa_active_root(&target_str, &incoming).await {
+                Ok(true) => {
+                    self.apply_wasa_active_root(target_str, incoming);
+                }
+                Ok(false) => {
+                    // Existing stored pointer is already newer (e.g. resent older
+                    // RootSecretDistributeMessage); keep storage and cache intact.
+                }
+                Err(err) => {
+                    warn!(
+                        target: "Client/MsgSecret",
+                        "Failed to persist active WASA root pointer for {}: {err}; updating in-memory cache",
+                        target_non_ad.observe()
+                    );
+                    self.apply_wasa_active_root(target_str, incoming);
+                }
             }
-            self.set_wasa_active_root_live(target_str, info.id.to_string());
             return;
         }
         let chat_is_bot = info.source.chat.is_bot();
@@ -1217,5 +1229,141 @@ impl Client {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod wasa_live_root_tests {
+    use super::*;
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::AtomicBool;
+    use wacore::time::Timestamp;
+    use wacore::types::message::{MessageInfo, MessageSource};
+
+    fn make_distribute_msg(
+        bot_jid: &str,
+        id: &str,
+        ts_secs: i64,
+        secret_byte: u8,
+    ) -> (wa::Message, Arc<MessageInfo>) {
+        let mut dist = wa::message::RootSecretDistributeMessage::default();
+        dist.chat_jid = Some(bot_jid.to_owned());
+        let mut mci = wa::MessageContextInfo::default();
+        mci.message_secret = Some(vec![secret_byte; 32]);
+        let mut msg = wa::Message::default();
+        msg.root_secret_distribute_message = waproto::protobuf::MessageField::some(dist);
+        msg.message_context_info = waproto::protobuf::MessageField::some(mci);
+
+        let info = Arc::new(MessageInfo {
+            id: id.into(),
+            timestamp: Timestamp::from_secs(ts_secs).unwrap(),
+            source: MessageSource {
+                chat: "100000010@lid".parse().unwrap(),
+                sender: "100000010@lid".parse().unwrap(),
+                is_from_me: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        (msg, info)
+    }
+
+    #[tokio::test]
+    async fn live_wasa_root_rejects_older_resend_and_survives_write_failures() {
+        let bot_jid = format!("{}@bot", crate::client::MUSE_BOT_USER);
+
+        // Part 1: Newer distribution must not be overwritten by an older resend.
+        let client = crate::test_utils::create_test_client().await;
+        client
+            .persistence_manager
+            .modify_device(|d| {
+                d.lid = Some("100000010@lid".parse().unwrap());
+            })
+            .await;
+
+        let (msg_new, info_new) = make_distribute_msg(&bot_jid, "LIVE-NEW", 200, 0x22);
+        client
+            .maybe_capture_inbound_msg_secret(&msg_new, &info_new)
+            .await;
+        assert_eq!(
+            client.wasa_active_root(&bot_jid).map(|r| r.root_id),
+            Some("LIVE-NEW".into())
+        );
+
+        let (msg_old, info_old) = make_distribute_msg(&bot_jid, "LIVE-OLD", 100, 0x11);
+        client
+            .maybe_capture_inbound_msg_secret(&msg_old, &info_old)
+            .await;
+        assert_eq!(
+            client.wasa_active_root(&bot_jid).map(|r| r.root_id),
+            Some("LIVE-NEW".into())
+        );
+        assert_eq!(
+            client
+                .persistence_manager
+                .backend()
+                .get_wasa_active_root(&bot_jid)
+                .await
+                .unwrap()
+                .map(|r| r.root_id),
+            Some("LIVE-NEW".into())
+        );
+
+        // Part 2: Secret/pointer storage failure still buffers secret + sets live cache.
+        let (mut probe, _) = ProbeBackend::new();
+        probe.fail_before_method = Some(("put_msg_secrets", Arc::new(AtomicBool::new(true))));
+        let fail_secret_client =
+            crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        fail_secret_client
+            .persistence_manager
+            .modify_device(|d| {
+                d.lid = Some("100000010@lid".parse().unwrap());
+            })
+            .await;
+        let (msg_fail_s, info_fail_s) = make_distribute_msg(&bot_jid, "LIVE-FALLBACK-1", 300, 0x33);
+        fail_secret_client
+            .maybe_capture_inbound_msg_secret(&msg_fail_s, &info_fail_s)
+            .await;
+        let mut out_msg = wa::Message::default();
+        out_msg.conversation = Some("hi".into());
+        let wrapped = fail_secret_client
+            .encrypt_wasa_message(&bot_jid.parse().unwrap(), "M-FAIL-1", &out_msg)
+            .await
+            .expect("buffered secret + live cache must still encrypt");
+        assert_eq!(
+            wrapped
+                .secret_encrypted_message
+                .as_option()
+                .and_then(|s| s.target_message_key.as_option())
+                .and_then(|k| k.id.as_deref()),
+            Some("LIVE-FALLBACK-1")
+        );
+
+        let (mut probe2, _) = ProbeBackend::new();
+        probe2.fail_before_method = Some(("put_wasa_active_root", Arc::new(AtomicBool::new(true))));
+        let fail_ptr_client =
+            crate::test_utils::create_test_client_with_backend(Arc::new(probe2)).await;
+        fail_ptr_client
+            .persistence_manager
+            .modify_device(|d| {
+                d.lid = Some("100000010@lid".parse().unwrap());
+            })
+            .await;
+        let (msg_fail_p, info_fail_p) = make_distribute_msg(&bot_jid, "LIVE-FALLBACK-2", 400, 0x44);
+        fail_ptr_client
+            .maybe_capture_inbound_msg_secret(&msg_fail_p, &info_fail_p)
+            .await;
+        let wrapped2 = fail_ptr_client
+            .encrypt_wasa_message(&bot_jid.parse().unwrap(), "M-FAIL-2", &out_msg)
+            .await
+            .expect("pointer write failure must still keep in-memory live root usable");
+        assert_eq!(
+            wrapped2
+                .secret_encrypted_message
+                .as_option()
+                .and_then(|s| s.target_message_key.as_option())
+                .and_then(|k| k.id.as_deref()),
+            Some("LIVE-FALLBACK-2")
+        );
     }
 }

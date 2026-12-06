@@ -391,10 +391,14 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
         for (bot_str, selected) in active_updates {
             match selected {
                 Some((root_id, epoch)) => {
-                    backend
-                        .put_wasa_active_root(&bot_str, &root_id, Some(epoch))
-                        .await?;
-                    client.set_wasa_active_root_from_app_state(bot_str, root_id, epoch);
+                    let incoming = wacore::store::traits::WasaActiveRoot {
+                        root_id,
+                        epoch: Some(epoch),
+                        updated_at: now,
+                    };
+                    if backend.put_wasa_active_root(&bot_str, &incoming).await? {
+                        client.apply_wasa_active_root(bot_str, incoming);
+                    }
                 }
                 None => {
                     backend.delete_wasa_active_root(&bot_str).await?;
@@ -10360,7 +10364,14 @@ mod critical_bootstrap_tests {
         };
 
         // Live distribution should be persisted and cleanly superseded by AppState epoch=1.
-        client.set_wasa_active_root_live(&bot_jid, "live-0".into());
+        client.apply_wasa_active_root(
+            &bot_jid,
+            wacore::store::traits::WasaActiveRoot {
+                root_id: "live-0".into(),
+                epoch: None,
+                updated_at: 10,
+            },
+        );
         let mut active_mut = mk_mutation(vec![
             mk_entry("r-old", 0x11, 2, Some(Status::INACTIVE)),
             mk_entry("r-active", 0x22, 1, Some(Status::ACTIVE)),
@@ -10375,10 +10386,49 @@ mod critical_bootstrap_tests {
         .await
         .unwrap();
 
+        let active_after = client
+            .wasa_active_root(&bot_jid)
+            .expect("active root cached");
+        assert_eq!(active_after.root_id, "r-active");
+        assert_eq!(active_after.epoch, Some(1));
+
+        // Older AppState epoch must be rejected in BOTH backend and memory (even if cache was empty).
+        client.clear_wasa_active_root(&bot_jid);
+        let older_mut = mk_mutation(vec![mk_entry("r-stale", 0x44, 0, Some(Status::ACTIVE))]);
+        let (stale_bot, stale_act) =
+            wacore::appstate_sync::wasa_root_secret_action(&older_mut).unwrap();
+        AppStateClientPersistence {
+            client: Arc::downgrade(&client),
+            persistence: client.persistence_manager.clone(),
+        }
+        .persist_wasa_root_secrets(vec![(stale_bot, stale_act.clone())])
+        .await
+        .unwrap();
+        assert_eq!(client.wasa_active_root(&bot_jid), None);
         assert_eq!(
-            client.wasa_active_root(&bot_jid),
+            client
+                .persistence_manager
+                .backend()
+                .get_wasa_active_root(&bot_jid)
+                .await
+                .unwrap()
+                .map(|r| (r.root_id, r.epoch)),
             Some(("r-active".into(), Some(1)))
         );
+
+        // Concurrent revocation must prevent stale backend read from repopulating the cache.
+        let gen_before = client.wasa_active_root_or_gen(&bot_jid).unwrap_err();
+        let stored_before = client
+            .persistence_manager
+            .backend()
+            .get_wasa_active_root(&bot_jid)
+            .await
+            .unwrap()
+            .unwrap();
+        client.clear_wasa_active_root(&bot_jid);
+        assert!(!client.hydrate_wasa_active_root(bot_jid.clone(), stored_before, gen_before));
+        assert_eq!(client.wasa_active_root(&bot_jid), None);
+
         // Simulate restart by clearing volatile map: send path hydrates from backend.
         client.clear_wasa_active_root(&bot_jid);
         let mut msg = wa::Message::default();

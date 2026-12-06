@@ -2100,8 +2100,8 @@ pub struct Client {
     /// Write-behind buffer for inbound messageSecret captures; readers check
     /// it before the backend so the durable write can leave the receive lane.
     pub(crate) msg_secret_buffer: Arc<crate::msg_secret_buffer::MsgSecretWriteBuffer>,
-    /// Active WASA root secret ID + epoch per bot JID (e.g. Muse AI).
-    pub(crate) wasa_active_roots: Arc<std::sync::RwLock<WasaActiveRootMap>>,
+    /// Active WASA root secret pointer cache per bot JID (e.g. Muse AI).
+    pub(crate) wasa_active_roots: Arc<std::sync::RwLock<WasaActiveRootCache>>,
     /// Accumulates decrypted messages during the offline drain for per-batch
     /// commit (WA Web MessageProcessorCache parity).
     pub(crate) inbound_commit_batch: crate::message::commit_batch::InboundCommitBatcher,
@@ -3092,7 +3092,11 @@ pub(crate) fn release_after_burst<T: Eq + std::hash::Hash>(set: &mut HashSet<T>)
 #[cfg(test)]
 mod tests;
 
-pub(crate) type WasaActiveRootMap = HashMap<String, (String, Option<i64>)>;
+#[derive(Default)]
+pub(crate) struct WasaActiveRootCache {
+    generation: u64,
+    roots: HashMap<String, wacore::store::traits::WasaActiveRoot>,
+}
 
 pub(crate) const MUSE_BOT_USER: &str = "1807055946647697";
 
@@ -3101,47 +3105,78 @@ pub(crate) fn is_muse_bot(jid: &Jid) -> bool {
 }
 
 impl Client {
-    pub(crate) fn wasa_active_root(&self, bot_jid: &str) -> Option<(String, Option<i64>)> {
+    #[cfg(test)]
+    pub(crate) fn wasa_active_root(
+        &self,
+        bot_jid: &str,
+    ) -> Option<wacore::store::traits::WasaActiveRoot> {
         self.wasa_active_roots
             .read()
             .unwrap_or_else(|p| p.into_inner())
+            .roots
             .get(bot_jid)
             .cloned()
     }
 
-    pub(crate) fn set_wasa_active_root_from_app_state(
+    /// Return the cached active root or the current cache generation on a miss,
+    /// so a concurrent revocation or rotation cancels stale backend hydration.
+    pub(crate) fn wasa_active_root_or_gen(
+        &self,
+        bot_jid: &str,
+    ) -> Result<wacore::store::traits::WasaActiveRoot, u64> {
+        let guard = self
+            .wasa_active_roots
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        match guard.roots.get(bot_jid) {
+            Some(root) => Ok(root.clone()),
+            None => Err(guard.generation),
+        }
+    }
+
+    pub(crate) fn hydrate_wasa_active_root(
+        &self,
+        bot_jid: String,
+        root: wacore::store::traits::WasaActiveRoot,
+        expected_gen: u64,
+    ) -> bool {
+        let mut guard = self
+            .wasa_active_roots
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.generation != expected_gen {
+            return false;
+        }
+        guard.roots.insert(bot_jid, root);
+        true
+    }
+
+    pub(crate) fn apply_wasa_active_root(
         &self,
         bot_jid: impl Into<String>,
-        root_id: String,
-        epoch: i64,
-    ) {
+        incoming: wacore::store::traits::WasaActiveRoot,
+    ) -> bool {
         let bot_jid = bot_jid.into();
         let mut guard = self
             .wasa_active_roots
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        let replace = match guard.get(&bot_jid) {
-            // AppState epochs are monotonic protocol counters; supersede live (None)
-            // or older/equal AppState entries cleanly.
-            Some((_, Some(existing_epoch))) => epoch >= *existing_epoch,
-            _ => true,
+        let Some(merged) =
+            wacore::store::traits::WasaActiveRoot::merge(guard.roots.get(&bot_jid), &incoming)
+        else {
+            return false;
         };
-        if replace {
-            guard.insert(bot_jid, (root_id, Some(epoch)));
-        }
-    }
-
-    pub(crate) fn set_wasa_active_root_live(&self, bot_jid: impl Into<String>, root_id: String) {
-        self.wasa_active_roots
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(bot_jid.into(), (root_id, None));
+        guard.roots.insert(bot_jid, merged);
+        guard.generation = guard.generation.wrapping_add(1);
+        true
     }
 
     pub(crate) fn clear_wasa_active_root(&self, bot_jid: &str) {
-        self.wasa_active_roots
+        let mut guard = self
+            .wasa_active_roots
             .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(bot_jid);
+            .unwrap_or_else(|p| p.into_inner());
+        guard.roots.remove(bot_jid);
+        guard.generation = guard.generation.wrapping_add(1);
     }
 }

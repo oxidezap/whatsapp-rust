@@ -218,6 +218,9 @@ pub fn wasa_root_secret_action(
         return None;
     }
     let bot_jid: wacore_binary::Jid = bot.parse().ok()?;
+    if bot_jid.server != wacore_binary::Server::Bot || bot_jid.user.is_empty() {
+        return None;
+    }
     let action = m
         .action_value
         .as_ref()?
@@ -3172,5 +3175,35 @@ mod prepared_validation_tests {
                 Some(&[(position + 1) as u8][..])
             );
         }
+    }
+
+    #[test]
+    fn wasa_root_secret_action_rejects_non_bot_jids() {
+        let mut act = wa::sync_action_value::WASARootSecretAction::default();
+        act.secrets =
+            vec![wa::sync_action_value::wasa_root_secret_action::RootSecretEntry::default()];
+        let mut val = wa::SyncActionValue::default();
+        val.wasa_root_secret_action = waproto::protobuf::MessageField::some(act);
+
+        for invalid_jid in ["12345@s.whatsapp.net", "12345@lid", "@bot", "not-a-jid"] {
+            let m = Mutation {
+                index: vec!["wasa_root_secret".into(), invalid_jid.into()],
+                operation: wa::syncd_mutation::SyncdOperation::Set,
+                action_value: Some(val.clone()),
+            };
+            assert!(
+                wasa_root_secret_action(&m).is_none(),
+                "expected non-bot JID {invalid_jid} to be rejected"
+            );
+        }
+
+        let valid = Mutation {
+            index: vec!["wasa_root_secret".into(), "1807055946647697@bot".into()],
+            operation: wa::syncd_mutation::SyncdOperation::Set,
+            action_value: Some(val),
+        };
+        let (bot, _) = wasa_root_secret_action(&valid).expect("valid @bot JID should parse");
+        assert_eq!(bot.server, wacore_binary::Server::Bot);
+        assert_eq!(bot.user, "1807055946647697");
     }
 }

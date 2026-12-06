@@ -1847,26 +1847,21 @@ pub trait MsgSecretStore: Send + Sync {
     /// the keepalive cleanup can log/throttle.
     async fn delete_expired_msg_secrets(&self, cutoff_timestamp: i64) -> Result<u32>;
 
-    /// Read the active WASA root `(root_id, epoch)` for a `@bot` JID.
-    /// `epoch` is `Some(...)` when reconciled from AppState sync, or `None` when
-    /// set by a live root-distribution stanza.
-    async fn get_wasa_active_root(&self, _bot_jid: &str) -> Result<Option<(String, Option<i64>)>> {
-        Ok(None)
+    /// Read the active WASA root pointer for a `@bot` JID.
+    async fn get_wasa_active_root(&self, _bot_jid: &str) -> Result<Option<WasaActiveRoot>> {
+        Err(unsupported_wasa_active_root())
     }
 
-    /// Persist or update the active WASA root `(root_id, epoch)` for a `@bot` JID.
-    async fn put_wasa_active_root(
-        &self,
-        _bot_jid: &str,
-        _root_id: &str,
-        _epoch: Option<i64>,
-    ) -> Result<()> {
-        Ok(())
+    /// Persist or update the active WASA root pointer for a `@bot` JID.
+    /// Returns `Ok(true)` if the pointer was inserted or updated, or `Ok(false)`
+    /// if a newer existing pointer was kept.
+    async fn put_wasa_active_root(&self, _bot_jid: &str, _root: &WasaActiveRoot) -> Result<bool> {
+        Err(unsupported_wasa_active_root())
     }
 
     /// Clear any persisted active WASA root for a `@bot` JID (e.g. revocation).
     async fn delete_wasa_active_root(&self, _bot_jid: &str) -> Result<()> {
-        Ok(())
+        Err(unsupported_wasa_active_root())
     }
 }
 
@@ -1885,6 +1880,63 @@ pub fn merge_msg_secret_expiry(existing: i64, incoming: i64) -> i64 {
 /// time. `max` already yields this because every real timestamp is `> 0`.
 pub fn merge_msg_secret_message_ts(existing: i64, incoming: i64) -> i64 {
     existing.max(incoming)
+}
+
+/// Active WASA root pointer stored per `(bot_jid, device_id)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaActiveRoot {
+    pub root_id: String,
+    /// Authoritative AppState epoch, or `None` when learned only from a
+    /// live `RootSecretDistributeMessage`.
+    pub epoch: Option<i64>,
+    /// Unix timestamp (seconds) of the newest live distribution or
+    /// AppState persistence that set this pointer; rejects older resent
+    /// `RootSecretDistributeMessage` stanzas.
+    pub updated_at: i64,
+}
+
+impl WasaActiveRoot {
+    /// Decide whether `incoming` should replace `existing`, returning the
+    /// merged pointer if it applies or `None` if `existing` is newer.
+    pub fn merge(existing: Option<&Self>, incoming: &Self) -> Option<Self> {
+        match (existing, incoming.epoch) {
+            (None, _) => Some(incoming.clone()),
+            // AppState update: supersedes live (`None`) or older/equal epoch.
+            (Some(cur), Some(new_epoch)) => {
+                if cur.epoch.is_none_or(|cur_epoch| new_epoch >= cur_epoch) {
+                    Some(Self {
+                        root_id: incoming.root_id.clone(),
+                        epoch: Some(new_epoch),
+                        updated_at: cur.updated_at.max(incoming.updated_at),
+                    })
+                } else {
+                    None
+                }
+            }
+            // Live distribution: applies only when strictly newer than the
+            // stored timestamp; preserves any known AppState epoch so an
+            // older AppState patch cannot regress past it.
+            (Some(cur), None) => {
+                if incoming.updated_at > cur.updated_at {
+                    Some(Self {
+                        root_id: incoming.root_id.clone(),
+                        epoch: cur.epoch,
+                        updated_at: incoming.updated_at,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Error returned by the default WASA active-root methods so a backend that
+/// does not override them fails closed instead of silently losing roots.
+fn unsupported_wasa_active_root() -> crate::store::error::StoreError {
+    crate::store::error::StoreError::Validation(
+        "backend does not support persisting active WASA root secrets".to_string(),
+    )
 }
 
 /// Combined storage backend trait.

@@ -611,7 +611,7 @@ impl Client {
                 persistence_manager.backend_lease(),
                 runtime.clone(),
             ),
-            wasa_active_roots: Arc::new(std::sync::RwLock::new(HashMap::new())),
+            wasa_active_roots: Arc::new(std::sync::RwLock::new(WasaActiveRootCache::default())),
             persistence_manager: persistence_manager.clone(),
             media_conn: RwLock::new(None),
             media_conn_flight: Arc::new(std::sync::Mutex::new(None)),

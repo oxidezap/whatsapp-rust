@@ -4635,33 +4635,52 @@ impl Client {
         let bot_str = bot_non_ad.to_string();
         let own_lid = self.lid().ok_or(ClientError::NotLoggedIn)?.to_non_ad();
         let own_lid_str = own_lid.to_string();
-        let (root_id, _) = match self.wasa_active_root(&bot_str) {
-            Some(active) => active,
-            None => match self
-                .persistence_manager
-                .backend()
-                .get_wasa_active_root(&bot_str)
-                .await?
-            {
-                Some((root_id, Some(epoch))) => {
-                    self.set_wasa_active_root_from_app_state(
-                        bot_str.clone(),
-                        root_id.clone(),
-                        epoch,
-                    );
-                    (root_id, Some(epoch))
+        let root_id = {
+            let mut resolved = None;
+            for _ in 0..4 {
+                match self.wasa_active_root_or_gen(&bot_str) {
+                    Ok(active) => {
+                        resolved = Some(active.root_id);
+                        break;
+                    }
+                    Err(expected_gen) => {
+                        match self
+                            .persistence_manager
+                            .backend()
+                            .get_wasa_active_root(&bot_str)
+                            .await?
+                        {
+                            Some(stored_root) => {
+                                if self.hydrate_wasa_active_root(
+                                    bot_str.clone(),
+                                    stored_root.clone(),
+                                    expected_gen,
+                                ) {
+                                    resolved = Some(stored_root.root_id);
+                                    break;
+                                }
+                                // Generation changed concurrently (rotation or revocation);
+                                // retry so we never use or cache a revoked root.
+                            }
+                            None => {
+                                return Err(SendInternalError::MissingWasaRootSecret(
+                                    bot_non_ad.observe().to_string(),
+                                )
+                                .into());
+                            }
+                        }
+                    }
                 }
-                Some((root_id, None)) => {
-                    self.set_wasa_active_root_live(bot_str.clone(), root_id.clone());
-                    (root_id, None)
-                }
+            }
+            match resolved {
+                Some(id) => id,
                 None => {
                     return Err(SendInternalError::MissingWasaRootSecret(
                         bot_non_ad.observe().to_string(),
                     )
                     .into());
                 }
-            },
+            }
         };
         let stored = match self
             .msg_secret_buffer

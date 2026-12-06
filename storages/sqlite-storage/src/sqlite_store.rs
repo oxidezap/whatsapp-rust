@@ -435,6 +435,7 @@ const ACCOUNT_SCOPED_TABLES: &[&str] = &[
     "sessions",
     "signed_prekeys",
     "tc_tokens",
+    "wasa_active_roots",
 ];
 
 const LABEL_ENTRIES_TABLE: &str = "chat_label_entries";
@@ -5939,51 +5940,78 @@ impl MsgSecretStore for SqliteStore {
         .await
     }
 
-    async fn get_wasa_active_root(&self, bot_jid: &str) -> Result<Option<(String, Option<i64>)>> {
+    async fn get_wasa_active_root(&self, bot_jid: &str) -> Result<Option<WasaActiveRoot>> {
         let pool = self.pool.clone();
         let device_id = self.device_id;
         let bot_jid = bot_jid.to_string();
-        self.with_semaphore(move || -> Result<Option<(String, Option<i64>)>> {
+        self.with_semaphore(move || -> Result<Option<WasaActiveRoot>> {
             let mut conn = pool.get().map_err(connection_error)?;
-            wasa_active_roots::table
-                .select((wasa_active_roots::root_id, wasa_active_roots::epoch))
+            let row: Option<(String, Option<i64>, i64)> = wasa_active_roots::table
+                .select((
+                    wasa_active_roots::root_id,
+                    wasa_active_roots::epoch,
+                    wasa_active_roots::updated_at,
+                ))
                 .filter(wasa_active_roots::bot_jid.eq(&bot_jid))
                 .filter(wasa_active_roots::device_id.eq(device_id))
                 .first(&mut *conn)
                 .optional()
-                .map_err(database_error)
+                .map_err(database_error)?;
+            Ok(row.map(|(root_id, epoch, updated_at)| WasaActiveRoot {
+                root_id,
+                epoch,
+                updated_at,
+            }))
         })
         .await
     }
 
-    async fn put_wasa_active_root(
-        &self,
-        bot_jid: &str,
-        root_id: &str,
-        epoch: Option<i64>,
-    ) -> Result<()> {
+    async fn put_wasa_active_root(&self, bot_jid: &str, root: &WasaActiveRoot) -> Result<bool> {
         let device_id = self.device_id;
         let bot_jid = bot_jid.to_string();
-        let root_id = root_id.to_string();
+        let incoming = root.clone();
         self.with_retry("put_wasa_active_root", || {
             let bot_jid = bot_jid.clone();
-            let root_id = root_id.clone();
+            let incoming = incoming.clone();
             Box::new(move |conn: &mut SqliteConnection| {
-                diesel::insert_into(wasa_active_roots::table)
-                    .values((
-                        wasa_active_roots::bot_jid.eq(&bot_jid),
-                        wasa_active_roots::device_id.eq(device_id),
-                        wasa_active_roots::root_id.eq(&root_id),
-                        wasa_active_roots::epoch.eq(epoch),
-                    ))
-                    .on_conflict((wasa_active_roots::bot_jid, wasa_active_roots::device_id))
-                    .do_update()
-                    .set((
-                        wasa_active_roots::root_id.eq(excluded(wasa_active_roots::root_id)),
-                        wasa_active_roots::epoch.eq(excluded(wasa_active_roots::epoch)),
-                    ))
-                    .execute(conn)?;
-                Ok(())
+                conn.immediate_transaction(|conn| -> std::result::Result<bool, DieselError> {
+                    let existing: Option<(String, Option<i64>, i64)> = wasa_active_roots::table
+                        .select((
+                            wasa_active_roots::root_id,
+                            wasa_active_roots::epoch,
+                            wasa_active_roots::updated_at,
+                        ))
+                        .filter(wasa_active_roots::bot_jid.eq(&bot_jid))
+                        .filter(wasa_active_roots::device_id.eq(device_id))
+                        .first(conn)
+                        .optional()?;
+                    let existing = existing.map(|(root_id, epoch, updated_at)| WasaActiveRoot {
+                        root_id,
+                        epoch,
+                        updated_at,
+                    });
+                    let Some(merged) = WasaActiveRoot::merge(existing.as_ref(), &incoming) else {
+                        return Ok(false);
+                    };
+                    diesel::insert_into(wasa_active_roots::table)
+                        .values((
+                            wasa_active_roots::bot_jid.eq(&bot_jid),
+                            wasa_active_roots::device_id.eq(device_id),
+                            wasa_active_roots::root_id.eq(&merged.root_id),
+                            wasa_active_roots::epoch.eq(merged.epoch),
+                            wasa_active_roots::updated_at.eq(merged.updated_at),
+                        ))
+                        .on_conflict((wasa_active_roots::bot_jid, wasa_active_roots::device_id))
+                        .do_update()
+                        .set((
+                            wasa_active_roots::root_id.eq(excluded(wasa_active_roots::root_id)),
+                            wasa_active_roots::epoch.eq(excluded(wasa_active_roots::epoch)),
+                            wasa_active_roots::updated_at
+                                .eq(excluded(wasa_active_roots::updated_at)),
+                        ))
+                        .execute(conn)?;
+                    Ok(true)
+                })
             })
         })
         .await
@@ -10740,26 +10768,81 @@ mod tests {
     #[tokio::test]
     async fn wasa_active_root_round_trip_sqlite() {
         let store = create_test_store().await;
+        store.create_new_device().await.expect("device row");
         let bot = "1807055946647697@bot";
         assert_eq!(store.get_wasa_active_root(bot).await.unwrap(), None);
 
-        store
-            .put_wasa_active_root(bot, "root-live", None)
-            .await
-            .unwrap();
+        let live_100 = WasaActiveRoot {
+            root_id: "root-live-100".into(),
+            epoch: None,
+            updated_at: 100,
+        };
+        assert!(store.put_wasa_active_root(bot, &live_100).await.unwrap());
         assert_eq!(
             store.get_wasa_active_root(bot).await.unwrap(),
-            Some(("root-live".into(), None))
+            Some(live_100.clone())
         );
 
-        store
-            .put_wasa_active_root(bot, "root-appstate", Some(42))
-            .await
-            .unwrap();
+        // Older/equal live resend must not overwrite.
+        let live_old = WasaActiveRoot {
+            root_id: "root-live-90".into(),
+            epoch: None,
+            updated_at: 90,
+        };
+        assert!(!store.put_wasa_active_root(bot, &live_old).await.unwrap());
         assert_eq!(
             store.get_wasa_active_root(bot).await.unwrap(),
-            Some(("root-appstate".into(), Some(42)))
+            Some(live_100)
         );
+
+        // Newer live distribution updates cleanly.
+        let live_200 = WasaActiveRoot {
+            root_id: "root-live-200".into(),
+            epoch: None,
+            updated_at: 200,
+        };
+        assert!(store.put_wasa_active_root(bot, &live_200).await.unwrap());
+
+        // AppState epoch=42 supersedes live, preserving max updated_at.
+        let app_42 = WasaActiveRoot {
+            root_id: "root-app-42".into(),
+            epoch: Some(42),
+            updated_at: 180,
+        };
+        assert!(store.put_wasa_active_root(bot, &app_42).await.unwrap());
+        let expected_after_42 = WasaActiveRoot {
+            root_id: "root-app-42".into(),
+            epoch: Some(42),
+            updated_at: 200,
+        };
+        assert_eq!(
+            store.get_wasa_active_root(bot).await.unwrap(),
+            Some(expected_after_42.clone())
+        );
+
+        // Older AppState epoch=10 must be rejected.
+        let app_10 = WasaActiveRoot {
+            root_id: "root-app-10".into(),
+            epoch: Some(10),
+            updated_at: 300,
+        };
+        assert!(!store.put_wasa_active_root(bot, &app_10).await.unwrap());
+        assert_eq!(
+            store.get_wasa_active_root(bot).await.unwrap(),
+            Some(expected_after_42)
+        );
+
+        // Older live resend after AppState must be rejected.
+        assert!(!store.put_wasa_active_root(bot, &live_200).await.unwrap());
+
+        // Equal/newer AppState applies cleanly.
+        let app_43 = WasaActiveRoot {
+            root_id: "root-app-43".into(),
+            epoch: Some(43),
+            updated_at: 250,
+        };
+        assert!(store.put_wasa_active_root(bot, &app_43).await.unwrap());
+        assert_eq!(store.get_wasa_active_root(bot).await.unwrap(), Some(app_43));
 
         store.delete_wasa_active_root(bot).await.unwrap();
         assert_eq!(store.get_wasa_active_root(bot).await.unwrap(), None);

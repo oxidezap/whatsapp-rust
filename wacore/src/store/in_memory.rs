@@ -494,7 +494,7 @@ struct InMemoryState {
     /// evictable-row scan. Purely an optimisation: a stale value can only cause
     /// an extra scan, never a missed eviction.
     msg_secrets_rescan_at: usize,
-    wasa_active_roots: HashMap<String, (String, Option<i64>)>,
+    wasa_active_roots: HashMap<String, WasaActiveRoot>,
 
     // --- Device ---
     device: Option<Device>,
@@ -2052,7 +2052,7 @@ impl MsgSecretStore for InMemoryBackend {
         Ok((before - state.msg_secrets.len()) as u32)
     }
 
-    async fn get_wasa_active_root(&self, bot_jid: &str) -> Result<Option<(String, Option<i64>)>> {
+    async fn get_wasa_active_root(&self, bot_jid: &str) -> Result<Option<WasaActiveRoot>> {
         Ok(self
             .state
             .lock()
@@ -2062,18 +2062,13 @@ impl MsgSecretStore for InMemoryBackend {
             .cloned())
     }
 
-    async fn put_wasa_active_root(
-        &self,
-        bot_jid: &str,
-        root_id: &str,
-        epoch: Option<i64>,
-    ) -> Result<()> {
-        self.state
-            .lock()
-            .await
-            .wasa_active_roots
-            .insert(bot_jid.to_owned(), (root_id.to_owned(), epoch));
-        Ok(())
+    async fn put_wasa_active_root(&self, bot_jid: &str, root: &WasaActiveRoot) -> Result<bool> {
+        let mut state = self.state.lock().await;
+        let Some(merged) = WasaActiveRoot::merge(state.wasa_active_roots.get(bot_jid), root) else {
+            return Ok(false);
+        };
+        state.wasa_active_roots.insert(bot_jid.to_owned(), merged);
+        Ok(true)
     }
 
     async fn delete_wasa_active_root(&self, bot_jid: &str) -> Result<()> {
@@ -2120,6 +2115,7 @@ impl DeviceStore for InMemoryBackend {
             || !state.sent_messages.is_empty()
             || !state.pending_inbound.is_empty()
             || !state.msg_secrets.is_empty()
+            || !state.wasa_active_roots.is_empty()
         {
             return Err(crate::store::error::StoreError::InvalidConfig(
                 "mobile initialization requires an empty namespace".into(),
@@ -2289,6 +2285,10 @@ impl DeviceStore for InMemoryBackend {
                 }
             }
         }
+
+        account!(state.wasa_active_roots, |k: &String, v: &WasaActiveRoot| k
+            .capacity()
+            + v.root_id.capacity());
 
         if state.device.is_some() {
             bytes += size_of::<Device>();
@@ -4657,5 +4657,73 @@ mod tests {
             populated.memory_bytes.unwrap() - cleared.memory_bytes.unwrap()
                 >= size_of::<InMemoryLabelProjection>() as u64
         );
+    }
+
+    #[tokio::test]
+    async fn wasa_active_root_merge_and_mobile_guard_in_memory() {
+        let backend = InMemoryBackend::new();
+        let bot = "1807055946647697@bot";
+
+        let live_new = WasaActiveRoot {
+            root_id: "live-200".into(),
+            epoch: None,
+            updated_at: 200,
+        };
+        assert!(backend.put_wasa_active_root(bot, &live_new).await.unwrap());
+
+        // Older live resend must not overwrite.
+        let live_old = WasaActiveRoot {
+            root_id: "live-100".into(),
+            epoch: None,
+            updated_at: 100,
+        };
+        assert!(!backend.put_wasa_active_root(bot, &live_old).await.unwrap());
+        assert_eq!(
+            backend.get_wasa_active_root(bot).await.unwrap(),
+            Some(live_new)
+        );
+
+        // AppState epoch=5 supersedes live, preserving max updated_at.
+        let app_5 = WasaActiveRoot {
+            root_id: "app-5".into(),
+            epoch: Some(5),
+            updated_at: 150,
+        };
+        assert!(backend.put_wasa_active_root(bot, &app_5).await.unwrap());
+        assert_eq!(
+            backend.get_wasa_active_root(bot).await.unwrap(),
+            Some(WasaActiveRoot {
+                root_id: "app-5".into(),
+                epoch: Some(5),
+                updated_at: 200,
+            })
+        );
+
+        // Older AppState epoch=3 must be rejected.
+        let app_3 = WasaActiveRoot {
+            root_id: "app-3".into(),
+            epoch: Some(3),
+            updated_at: 300,
+        };
+        assert!(!backend.put_wasa_active_root(bot, &app_3).await.unwrap());
+
+        // Mobile init must reject non-empty wasa_active_roots.
+        use crate::store::commands::{DeviceCommand, apply_command_to_device};
+        use crate::store::{MobileSessionBinding, StoredMobilePlatform};
+        let mut device = Device::new();
+        let binding = MobileSessionBinding::new(
+            [1; 32],
+            device.mobile_identity_hash(),
+            StoredMobilePlatform::Android,
+            vec![1],
+            Some(vec![2]),
+        )
+        .unwrap();
+        apply_command_to_device(&mut device, DeviceCommand::SetMobileSessionBinding(binding));
+        assert!(backend.initialize_mobile_device(&device).await.is_err());
+
+        backend.delete_wasa_active_root(bot).await.unwrap();
+        assert_eq!(backend.get_wasa_active_root(bot).await.unwrap(), None);
+        backend.initialize_mobile_device(&device).await.unwrap();
     }
 }
