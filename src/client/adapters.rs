@@ -291,21 +291,20 @@ impl Client {
     /// A failure must abort the send — transmitting a ciphertext whose lease
     /// could not be persisted reintroduces the counter-reuse window.
     ///
-    /// The gate is deliberately a GLOBAL predicate, not one scoped to the
-    /// addresses this stanza encrypted for: the send path does not carry them
-    /// back up, and erring toward an extra flush is the safe direction (it can
-    /// over-flush, never under-flush). The cost is a sharp edge under a failing
-    /// backend: another session's pending lease makes this send flush, and that
-    /// flush's failure aborts this send too — the same collateral every send
-    /// took before leases existed, now limited to the window where some lease
-    /// is actually unpersisted. So "a lease-covered send needs no flush" is a
-    /// statement about what this send REQUIRES, not a promise it never flushes.
+    /// A memoized DM fanout carries the full set of possible Signal addresses.
+    /// Other sends still use the global predicate because their session and
+    /// sender-key dependencies are not carried through publication.
     pub(crate) async fn confirm_signal_state_pre_wire(
         &self,
+        dm_devices: Option<&wacore::send::ResolvedDmDevices>,
     ) -> Result<wacore::session_engine::publication::SignalCommitOutcome, SignalMaintenanceError>
     {
         use wacore::session_engine::publication::SignalCommitOutcome;
-        if self.signal_cache.needs_pre_wire_flush().await {
+        let needs_flush = match dm_devices {
+            Some(devices) => self.signal_cache.needs_pre_wire_flush_for_dm(devices).await,
+            None => self.signal_cache.needs_pre_wire_flush().await,
+        };
+        if needs_flush {
             Box::pin(self.flush_signal_cache_batch_safe()).await?;
             return Ok(SignalCommitOutcome::CommittedWrite);
         }

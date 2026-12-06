@@ -3236,6 +3236,39 @@ impl SignalStoreCache {
         false
     }
 
+    /// A memoized DM fanout can encrypt under either the original device
+    /// address or its resolved LID. Check both, including own companions,
+    /// since a missing LID session can fall back to the original address.
+    pub async fn needs_pre_wire_flush_for_dm(
+        &self,
+        devices: &crate::send::ResolvedDmDevices,
+    ) -> bool {
+        use crate::types::jid::{JidExt, make_reusable_protocol_address};
+
+        let Some(addressing) = devices
+            .signal_addressing()
+            .filter(|addressing| addressing.encryption().len() == devices.devices().len())
+        else {
+            return self.needs_pre_wire_flush().await;
+        };
+        if !self.session_wire_gate.load(Ordering::Acquire)
+            && !self.has_pending_session_restores.load(Ordering::Acquire)
+        {
+            return false;
+        }
+
+        let state = self.lock_sessions().await;
+        let mut address = make_reusable_protocol_address();
+        devices
+            .devices()
+            .iter()
+            .chain(addressing.encryption())
+            .any(|jid| {
+                jid.reset_protocol_address(&mut address);
+                state.reservation_pending.contains(address.as_str())
+            })
+    }
+
     /// `Acquire` pairs with the gates' `Release` publish: observing a lowered
     /// flag also observes the set mutation that lowered it. A `Relaxed` load
     /// would let a send read "no lease pending" against a set another task has
