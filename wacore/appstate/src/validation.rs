@@ -67,29 +67,65 @@ pub fn validate_snapshot(
     collection: &str,
     snapshot: &wa::SyncdSnapshot,
 ) -> Result<(), ValidationError> {
+    validate_snapshot_fields(
+        collection,
+        snapshot
+            .version
+            .as_option()
+            .map_or(Value::Undefined, version_view),
+        snapshot.records.iter().map(record_view).collect(),
+        snapshot.mac.as_deref(),
+        snapshot
+            .key_id
+            .as_option()
+            .map_or(Value::Undefined, key_view),
+    )
+}
+
+pub fn validate_snapshot_view(
+    collection: &str,
+    snapshot: &wa::SyncdSnapshotView<'_>,
+) -> Result<(), ValidationError> {
+    validate_snapshot_fields(
+        collection,
+        snapshot
+            .version
+            .as_option()
+            .map_or(Value::Undefined, |v| version_field(v.version)),
+        snapshot
+            .records
+            .iter()
+            .map(|record| {
+                record_fields(
+                    record.index.as_option().map(|index| index.blob),
+                    record.value.as_option().map(|value| value.blob),
+                    record.key_id.as_option().map(|key| key.id),
+                )
+            })
+            .collect(),
+        snapshot.mac,
+        snapshot
+            .key_id
+            .as_option()
+            .map_or(Value::Undefined, |key| key_field(key.id)),
+    )
+}
+
+fn validate_snapshot_fields<'a>(
+    collection: &str,
+    version: Value<'a>,
+    records: Vec<Value<'a>>,
+    mac: Option<&'a [u8]>,
+    key_id: Value<'a>,
+) -> Result<(), ValidationError> {
     generated::validate_snapshot_protobuf(
         &mut NativeTransforms::default(),
         &Value::Text(collection.into()),
         &object(vec![
-            (
-                "version",
-                snapshot
-                    .version
-                    .as_option()
-                    .map_or(Value::Undefined, version_view),
-            ),
-            (
-                "records",
-                Value::list(snapshot.records.iter().map(record_view).collect()),
-            ),
-            ("mac", bytes(snapshot.mac.as_deref())),
-            (
-                "keyId",
-                snapshot
-                    .key_id
-                    .as_option()
-                    .map_or(Value::Undefined, key_view),
-            ),
+            ("version", version),
+            ("records", Value::list(records)),
+            ("mac", bytes(mac)),
+            ("keyId", key_id),
         ]),
     )?;
     Ok(())
@@ -188,34 +224,36 @@ fn long(value: u64) -> Value<'static> {
 }
 #[inline(never)]
 fn key_view(key: &wa::KeyId) -> Value<'_> {
-    object(vec![("id", bytes(key.id.as_deref()))])
+    key_field(key.id.as_deref())
+}
+fn key_field(id: Option<&[u8]>) -> Value<'_> {
+    object(vec![("id", bytes(id))])
 }
 #[inline(never)]
 fn version_view(version: &wa::SyncdVersion) -> Value<'_> {
-    object(vec![(
-        "version",
-        version.version.map_or(Value::Undefined, long),
-    )])
+    version_field(version.version)
+}
+fn version_field(version: Option<u64>) -> Value<'static> {
+    object(vec![("version", version.map_or(Value::Undefined, long))])
 }
 #[inline(never)]
 fn record_view(record: &wa::SyncdRecord) -> Value<'_> {
+    record_fields(
+        record.index.as_option().map(|index| index.blob.as_deref()),
+        record.value.as_option().map(|value| value.blob.as_deref()),
+        record.key_id.as_option().map(|key| key.id.as_deref()),
+    )
+}
+fn record_fields<'a>(
+    index: Option<Option<&'a [u8]>>,
+    value: Option<Option<&'a [u8]>>,
+    key_id: Option<Option<&'a [u8]>>,
+) -> Value<'a> {
+    let blob = |value| object(vec![("blob", bytes(value))]);
     object(vec![
-        (
-            "index",
-            record.index.as_option().map_or(Value::Undefined, |index| {
-                object(vec![("blob", bytes(index.blob.as_deref()))])
-            }),
-        ),
-        (
-            "value",
-            record.value.as_option().map_or(Value::Undefined, |value| {
-                object(vec![("blob", bytes(value.blob.as_deref()))])
-            }),
-        ),
-        (
-            "keyId",
-            record.key_id.as_option().map_or(Value::Undefined, key_view),
-        ),
+        ("index", index.map_or(Value::Undefined, blob)),
+        ("value", value.map_or(Value::Undefined, blob)),
+        ("keyId", key_id.map_or(Value::Undefined, key_field)),
     ])
 }
 #[inline(never)]

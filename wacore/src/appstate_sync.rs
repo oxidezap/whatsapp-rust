@@ -7,12 +7,12 @@ use async_lock::Mutex;
 use async_trait::async_trait;
 use thiserror::Error;
 
+use crate::appstate::expand_app_state_keys;
 use crate::appstate::hash::HashState;
 use crate::appstate::hash::generate_index_mac;
 use crate::appstate::keys::ExpandedAppStateKeys;
-use crate::appstate::patch_decode::{CollectionSyncError, PatchList, WAPatchName};
+use crate::appstate::patch_decode::{CollectionSyncError, PatchList, PatchSnapshot, WAPatchName};
 use crate::appstate::processor::AppStateMutationMAC;
-use crate::appstate::{collect_key_id_refs_from_patch_list, expand_app_state_keys};
 use crate::store::traits::Backend;
 use crate::types::labels::{ChatLabel, ChatLabelMembership, LabelCommit, LabelMutationOp};
 use waproto::whatsapp as wa;
@@ -538,9 +538,17 @@ pub fn validate_patch_list_metadata(pl: &PatchList) -> Result<(), AppStatePrepar
 #[inline(never)]
 fn validate_snapshot_for_processing(
     collection: &str,
-    snapshot: &wa::SyncdSnapshot,
+    snapshot: &PatchSnapshot,
 ) -> Result<(), AppStatePreparationError> {
-    crate::appstate::validation::validate_snapshot(collection, snapshot).map_err(|error| {
+    let result = match snapshot {
+        PatchSnapshot::Owned(snapshot) => {
+            crate::appstate::validation::validate_snapshot(collection, snapshot)
+        }
+        PatchSnapshot::Downloaded(snapshot) => {
+            crate::appstate::validation::validate_snapshot_view(collection, snapshot.view())
+        }
+    };
+    result.map_err(|error| {
         if matches!(
             error.metric.as_deref(),
             Some("MISSING_SNAPSHOT_MAC" | "MISSING_SNAPSHOT_KEY_ID")
@@ -578,12 +586,13 @@ fn decode_external_blobs(
                 source,
             })
         })?;
-        let snapshot = waproto::codec::syncd_snapshot_decode(&data).map_err(|source| {
+        let snapshot = wa::SyncdSnapshotOwnedView::decode(data).map_err(|source| {
             AppStatePreparationError::new(AppStatePreparationErrorKind::DecodeSnapshot {
                 name,
                 source,
             })
         })?;
+        let snapshot = PatchSnapshot::Downloaded(snapshot);
         if validate {
             validate_snapshot_for_processing(collection, &snapshot)?;
         }
@@ -1580,7 +1589,7 @@ impl AppStateProcessor {
         &self,
         pl: &PatchList,
     ) -> Result<HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>, AppStateSyncError> {
-        let key_ids = collect_key_id_refs_from_patch_list(pl.snapshot.as_ref(), &pl.patches);
+        let key_ids = pl.key_id_refs();
         let mut keys = HashMap::with_capacity(key_ids.len());
         for key_id in key_ids {
             match self.get_app_state_key(key_id).await {
@@ -1864,7 +1873,7 @@ impl AppStateProcessor {
         // roll the collection backward. No-op on the benign first-sync path, where snapshots
         // are requested only at version 0.
         let snapshot_fresh = pl.snapshot.as_ref().is_some_and(|snapshot| {
-            let snapshot_version = snapshot.version.as_option().and_then(|v| v.version).unwrap_or(0);
+            let snapshot_version = snapshot.version().unwrap_or(0);
             if snapshot_is_stale(state.version, snapshot_version) {
                 log::warn!(
                     target: "AppState",
@@ -2137,7 +2146,7 @@ impl AppStateProcessor {
         &self,
         pl: &PatchList,
     ) -> crate::store::error::Result<Vec<Vec<u8>>> {
-        let key_ids = collect_key_id_refs_from_patch_list(pl.snapshot.as_ref(), &pl.patches);
+        let key_ids = pl.key_id_refs();
         let mut missing = Vec::with_capacity(key_ids.len());
         for id in key_ids {
             if self.backend.get_sync_key(id).await?.is_none() {
@@ -2149,7 +2158,7 @@ impl AppStateProcessor {
 
     async fn apply_patch_list_snapshot(
         &self,
-        snapshot: wa::SyncdSnapshot,
+        snapshot: PatchSnapshot,
         pl: &mut PatchList,
         keys_map: Arc<HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>>,
         progress: &mut PatchListProgress,
@@ -2651,7 +2660,7 @@ mod future_layout_tests {
         };
         let snapshot = {
             let future = processor.apply_patch_list_snapshot(
-                wa::SyncdSnapshot::default(),
+                wa::SyncdSnapshot::default().into(),
                 &mut pl,
                 keys.clone(),
                 &mut progress,
@@ -2749,7 +2758,7 @@ mod prepared_validation_tests {
             name: WAPatchName::Regular,
             has_more_patches: false,
             patches: vec![],
-            snapshot: Some(snapshot),
+            snapshot: Some(snapshot.into()),
             snapshot_ref: None,
             error: None,
         }
@@ -2860,13 +2869,11 @@ mod prepared_validation_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(metadata_calls.load(Ordering::SeqCst), 1);
         METADATA_VALIDATION_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        let Some(PatchSnapshot::Owned(snapshot)) = &prepared.list().snapshot else {
+            panic!("an inline snapshot must preserve its owned records");
+        };
         assert_eq!(
-            prepared.list().snapshot.as_ref().unwrap().records[0]
-                .value
-                .blob
-                .as_ref()
-                .unwrap()
-                .as_ptr() as usize,
+            snapshot.records[0].value.blob.as_ref().unwrap().as_ptr() as usize,
             ptr
         );
         assert!(

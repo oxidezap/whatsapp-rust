@@ -6,7 +6,7 @@
 
 use subtle::ConstantTimeEq;
 
-use crate::decode::{BatchRecordDecoder, Mutation, decode_record};
+use crate::decode::{BatchRecordDecoder, Mutation, RecordParts};
 use crate::hash::{FoldReport, HashState, generate_patch_mac, value_mac_tail};
 use crate::keys::ExpandedAppStateKeys;
 use crate::{AppStateError, WAPATCH_INTEGRITY};
@@ -276,6 +276,77 @@ pub struct PatchProcessingResult {
 pub fn process_snapshot<F>(
     snapshot: &wa::SyncdSnapshot,
     initial_state: &mut HashState,
+    get_keys: F,
+    validate_macs: bool,
+    collection_name: &str,
+) -> Result<ProcessedSnapshot, AppStateError>
+where
+    F: FnMut(&[u8]) -> Result<Arc<ExpandedAppStateKeys>, AppStateError>,
+{
+    process_snapshot_parts(
+        SnapshotHeader {
+            version: snapshot.version.version.unwrap_or(0),
+            mac: snapshot.mac.as_deref(),
+            key_id: snapshot.key_id.id.as_deref(),
+        },
+        &snapshot.records,
+        initial_state,
+        get_keys,
+        validate_macs,
+        collection_name,
+    )
+}
+
+pub fn process_snapshot_view<F>(
+    snapshot: &wa::SyncdSnapshotView<'_>,
+    initial_state: &mut HashState,
+    get_keys: F,
+    validate_macs: bool,
+    collection_name: &str,
+) -> Result<ProcessedSnapshot, AppStateError>
+where
+    F: FnMut(&[u8]) -> Result<Arc<ExpandedAppStateKeys>, AppStateError>,
+{
+    process_snapshot_parts(
+        SnapshotHeader {
+            version: snapshot.version.version.unwrap_or(0),
+            mac: snapshot.mac,
+            key_id: snapshot.key_id.id,
+        },
+        &snapshot.records,
+        initial_state,
+        get_keys,
+        validate_macs,
+        collection_name,
+    )
+}
+
+trait SnapshotRecord {
+    fn parts(&self) -> RecordParts<'_>;
+}
+
+impl SnapshotRecord for wa::SyncdRecord {
+    fn parts(&self) -> RecordParts<'_> {
+        self.into()
+    }
+}
+
+impl SnapshotRecord for wa::SyncdRecordView<'_> {
+    fn parts(&self) -> RecordParts<'_> {
+        self.into()
+    }
+}
+
+struct SnapshotHeader<'a> {
+    version: u64,
+    mac: Option<&'a [u8]>,
+    key_id: Option<&'a [u8]>,
+}
+
+fn process_snapshot_parts<F>(
+    header: SnapshotHeader<'_>,
+    records: &[impl SnapshotRecord],
+    initial_state: &mut HashState,
     mut get_keys: F,
     validate_macs: bool,
     collection_name: &str,
@@ -283,11 +354,15 @@ pub fn process_snapshot<F>(
 where
     F: FnMut(&[u8]) -> Result<Arc<ExpandedAppStateKeys>, AppStateError>,
 {
-    let version = snapshot.version.version.unwrap_or(0);
+    let SnapshotHeader {
+        version,
+        mac,
+        key_id: snapshot_key_id,
+    } = header;
     initial_state.version = version;
 
-    let winners = last_record_per_index(&snapshot.records);
-    let fold = fold_snapshot_winners(initial_state, &snapshot.records, &winners);
+    let winners = last_record_per_index(records);
+    let fold = fold_snapshot_winners(initial_state, records, &winners);
 
     // A record with no value blob is one nobody can agree about: WA Web reads
     // `.byteLength` off the absent buffer and the whole fold throws. Refused
@@ -312,7 +387,7 @@ where
         "Snapshot {} v{}: {} records, ltHash ends with ...{}",
         collection_name,
         version,
-        snapshot.records.len(),
+        records.len(),
         hex::encode(&initial_state.hash[120..])
     );
 
@@ -323,16 +398,13 @@ where
     // answers its own variant, though: the two failures need different fixes and
     // reaching the log as one string cost a production investigation.
     if validate_macs {
-        let (Some(mac_expected), Some(key_id)) = (
-            snapshot.mac.as_ref(),
-            snapshot.key_id.as_option().and_then(|k| k.id.as_deref()),
-        ) else {
+        let (Some(mac_expected), Some(key_id)) = (mac, snapshot_key_id) else {
             warn!(
                 target: "AppState",
                 "Snapshot {} v{} carries no {}; refusing it rather than accepting unverified records",
                 collection_name,
                 version,
-                if snapshot.mac.is_none() { "MAC" } else { "key id" }
+                if mac.is_none() { "MAC" } else { "key id" }
             );
             return Err(AppStateError::SnapshotMACMissing);
         };
@@ -359,14 +431,14 @@ where
                 // and failing to decode it accuses a key the snapshot never
                 // claimed. Across an app-state key rotation a snapshot may carry
                 // both, so the record has to be chosen, not taken.
-                match snapshot
-                    .records
+                match records
                     .iter()
-                    .find(|rec| rec.key_id.id.as_deref() == Some(key_id))
+                    .map(SnapshotRecord::parts)
+                    .find(|record| record.key_id == Some(key_id))
                 {
                     None => "inconclusive: no record is keyed with the snapshot's own key id"
                         .to_string(),
-                    Some(rec) => match decode_record(
+                    Some(rec) => match BatchRecordDecoder::default().decode_parts(
                         wa::syncd_mutation::SyncdOperation::SET,
                         rec,
                         &keys,
@@ -401,7 +473,7 @@ where
                 "Snapshot {} v{} MAC mismatch over {} records",
                 collection_name,
                 version,
-                snapshot.records.len()
+                records.len()
             );
             debug!(
                 target: "AppState",
@@ -414,7 +486,7 @@ where
                 hex::encode(mac_expected),
                 hex::encode(&initial_state.hash[120..]),
                 fold.folded,
-                snapshot.records.len(),
+                records.len(),
                 fold.unkeyed,
                 key_probe
             );
@@ -440,12 +512,13 @@ where
     let mut decoder = BatchRecordDecoder::default();
 
     for rec in winners {
-        let key_id = rec.key_id.id.as_ref().ok_or(AppStateError::MissingKeyId)?;
+        let parts = rec.parts();
+        let key_id = parts.key_id.ok_or(AppStateError::MissingKeyId)?;
         let keys = get_keys(key_id)?;
 
-        let (mutation, macs) = decoder.decode(
+        let (mutation, macs) = decoder.decode_parts(
             wa::syncd_mutation::SyncdOperation::SET,
-            rec,
+            parts,
             &keys,
             key_id,
             validate_macs,
@@ -883,15 +956,12 @@ pub fn validate_patch_macs(
 /// more than either answer on its own -- the fold decides which MAC we accept
 /// and this decides what we then decrypt, so a disagreement means accepting a
 /// snapshot on one set of records and storing another.
-fn last_record_per_index(records: &[wa::SyncdRecord]) -> Vec<&wa::SyncdRecord> {
+fn last_record_per_index<R: SnapshotRecord>(records: &[R]) -> Vec<&R> {
     if records.len() > crate::hash::MAC_DEDUP_SCAN_LIMIT {
         let mut positions = Vec::with_capacity(records.len());
-        positions.extend(
-            records
-                .iter()
-                .enumerate()
-                .filter_map(|(position, record)| record.value.blob.is_some().then_some(position)),
-        );
+        positions.extend(records.iter().enumerate().filter_map(|(position, record)| {
+            record.parts().value_blob.is_some().then_some(position)
+        }));
         // Within an index, put the last record first for deduplication.
         positions.sort_unstable_by(|&a, &b| {
             snapshot_index_mac(&records[a])
@@ -907,7 +977,7 @@ fn last_record_per_index(records: &[wa::SyncdRecord]) -> Vec<&wa::SyncdRecord> {
             .collect();
     }
 
-    let mut winners: Vec<&wa::SyncdRecord> = Vec::with_capacity(records.len());
+    let mut winners = Vec::with_capacity(records.len());
     let mut seen: Vec<&[u8]> = Vec::new();
     // Backwards, so the first hit for an index is its last record.
     for rec in records.iter().rev() {
@@ -916,7 +986,7 @@ fn last_record_per_index(records: &[wa::SyncdRecord]) -> Vec<&wa::SyncdRecord> {
         // MAC describes. Letting it win an index anyway is worse than letting it
         // through -- it displaces the record that *was* folded, so the two
         // passes disagree about a snapshot that is otherwise perfectly ordinary.
-        if rec.value.blob.is_none() {
+        if rec.parts().value_blob.is_none() {
             continue;
         }
         let index_mac = snapshot_index_mac(rec);
@@ -929,23 +999,19 @@ fn last_record_per_index(records: &[wa::SyncdRecord]) -> Vec<&wa::SyncdRecord> {
     winners
 }
 
-fn snapshot_index_mac(record: &wa::SyncdRecord) -> &[u8] {
-    record
-        .index
-        .as_option()
-        .and_then(|idx| idx.blob.as_deref())
-        .unwrap_or_default()
+fn snapshot_index_mac(record: &impl SnapshotRecord) -> &[u8] {
+    record.parts().index_mac.unwrap_or_default()
 }
 
-fn fold_snapshot_winners(
+fn fold_snapshot_winners<R: SnapshotRecord>(
     state: &mut HashState,
-    records: &[wa::SyncdRecord],
-    winners: &[&wa::SyncdRecord],
+    records: &[R],
+    winners: &[&R],
 ) -> FoldReport {
     let mut valueless = 0;
     let mut unkeyed = 0;
     for record in records {
-        if record.value.blob.is_none() {
+        if record.parts().value_blob.is_none() {
             valueless += 1;
         } else if snapshot_index_mac(record).is_empty() {
             unkeyed += 1;
@@ -953,7 +1019,7 @@ fn fold_snapshot_winners(
     }
     let operands = winners
         .iter()
-        .filter_map(|record| record.value.blob.as_deref().map(value_mac_tail));
+        .filter_map(|record| record.parts().value_blob.map(value_mac_tail));
     let folded = WAPATCH_INTEGRITY.add_from_iter(&mut state.hash, operands);
     FoldReport {
         folded,
@@ -1299,6 +1365,26 @@ mod tests {
                 .as_ref()
                 .and_then(|v| v.timestamp),
             Some(1234567890)
+        );
+
+        let view = wa::SyncdSnapshotOwnedView::from_owned(&snapshot).unwrap();
+        let mut view_state = HashState::default();
+        let viewed =
+            process_snapshot_view(view.view(), &mut view_state, get_keys, false, "regular")
+                .expect("view and owned snapshots decode the same records");
+        assert_eq!(view_state.hash, state.hash);
+        assert_eq!(viewed.state.version, result.state.version);
+        assert_eq!(
+            viewed.mutations[0].action_value,
+            result.mutations[0].action_value
+        );
+        assert_eq!(
+            viewed.mutation_macs[0].index_mac,
+            result.mutation_macs[0].index_mac
+        );
+        assert_eq!(
+            viewed.mutation_macs[0].value_mac,
+            result.mutation_macs[0].value_mac
         );
     }
 
