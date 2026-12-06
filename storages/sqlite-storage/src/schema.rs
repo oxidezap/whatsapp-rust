@@ -182,7 +182,7 @@ diesel::table! {
         device_id -> Integer,
         root_id -> Text,
         epoch -> Nullable<BigInt>,
-        updated_at -> BigInt,
+        live_ts -> Nullable<BigInt>,
     }
 }
 

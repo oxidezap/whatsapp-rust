@@ -2101,7 +2101,9 @@ pub struct Client {
     /// it before the backend so the durable write can leave the receive lane.
     pub(crate) msg_secret_buffer: Arc<crate::msg_secret_buffer::MsgSecretWriteBuffer>,
     /// Active WASA root secret pointer cache per bot JID (e.g. Muse AI).
-    pub(crate) wasa_active_roots: Arc<std::sync::RwLock<WasaActiveRootCache>>,
+    pub(crate) wasa_active_roots: Arc<std::sync::RwLock<HashMap<String, CachedWasaActiveRoot>>>,
+    /// Per-bot async lock serializing durable WASA root writes and cache updates.
+    pub(crate) wasa_root_locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
     /// Accumulates decrypted messages during the offline drain for per-batch
     /// commit (WA Web MessageProcessorCache parity).
     pub(crate) inbound_commit_batch: crate::message::commit_batch::InboundCommitBatcher,
@@ -3092,10 +3094,13 @@ pub(crate) fn release_after_burst<T: Eq + std::hash::Hash>(set: &mut HashSet<T>)
 #[cfg(test)]
 mod tests;
 
-#[derive(Default)]
-pub(crate) struct WasaActiveRootCache {
-    generation: u64,
-    roots: HashMap<String, wacore::store::traits::WasaActiveRoot>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CachedWasaActiveRoot {
+    pub(crate) root: wacore::store::traits::WasaActiveRoot,
+    /// Volatile secret retained only when durable `put_msg_secrets` failed
+    /// for a live distribution, so the current session can still encrypt
+    /// without persisting a dangling durable pointer.
+    pub(crate) volatile_secret: Option<[u8; 32]>,
 }
 
 pub(crate) const MUSE_BOT_USER: &str = "1807055946647697";
@@ -3105,78 +3110,115 @@ pub(crate) fn is_muse_bot(jid: &Jid) -> bool {
 }
 
 impl Client {
+    /// Return the per-bot async mutex serializing backend WASA root operations
+    /// with cache updates so storage and cache converge on the same root.
+    pub(crate) fn wasa_bot_lock(&self, bot_jid: &str) -> Arc<Mutex<()>> {
+        let mut guard = self
+            .wasa_root_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        Arc::clone(
+            guard
+                .entry(bot_jid.to_owned())
+                .or_insert_with(|| Arc::new(Mutex::new(()))),
+        )
+    }
+
+    pub(crate) fn cached_wasa_active_root(&self, bot_jid: &str) -> Option<CachedWasaActiveRoot> {
+        self.wasa_active_roots
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(bot_jid)
+            .cloned()
+    }
+
     #[cfg(test)]
     pub(crate) fn wasa_active_root(
         &self,
         bot_jid: &str,
     ) -> Option<wacore::store::traits::WasaActiveRoot> {
-        self.wasa_active_roots
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .roots
-            .get(bot_jid)
-            .cloned()
+        self.cached_wasa_active_root(bot_jid).map(|c| c.root)
     }
 
-    /// Return the cached active root or the current cache generation on a miss,
-    /// so a concurrent revocation or rotation cancels stale backend hydration.
-    pub(crate) fn wasa_active_root_or_gen(
+    /// Install the exact root pointer committed to (or hydrated from) backend
+    /// storage. Callers must hold [`Self::wasa_bot_lock`] for `bot_jid`.
+    pub(crate) fn set_wasa_active_root_exact(
         &self,
-        bot_jid: &str,
-    ) -> Result<wacore::store::traits::WasaActiveRoot, u64> {
-        let guard = self
-            .wasa_active_roots
-            .read()
-            .unwrap_or_else(|p| p.into_inner());
-        match guard.roots.get(bot_jid) {
-            Some(root) => Ok(root.clone()),
-            None => Err(guard.generation),
-        }
-    }
-
-    pub(crate) fn hydrate_wasa_active_root(
-        &self,
-        bot_jid: String,
+        bot_jid: impl Into<String>,
         root: wacore::store::traits::WasaActiveRoot,
-        expected_gen: u64,
-    ) -> bool {
-        let mut guard = self
-            .wasa_active_roots
+        volatile_secret: Option<[u8; 32]>,
+    ) {
+        self.wasa_active_roots
             .write()
-            .unwrap_or_else(|p| p.into_inner());
-        if guard.generation != expected_gen {
-            return false;
-        }
-        guard.roots.insert(bot_jid, root);
-        true
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                bot_jid.into(),
+                CachedWasaActiveRoot {
+                    root,
+                    volatile_secret,
+                },
+            );
     }
 
-    pub(crate) fn apply_wasa_active_root(
+    /// Merge into the in-memory cache when durable pointer persistence is
+    /// unavailable (e.g. unsupported backend or transient pointer-write error).
+    /// Callers must hold [`Self::wasa_bot_lock`] for `bot_jid`.
+    pub(crate) fn merge_wasa_active_root_in_memory(
         &self,
         bot_jid: impl Into<String>,
         incoming: wacore::store::traits::WasaActiveRoot,
+        volatile_secret: Option<[u8; 32]>,
     ) -> bool {
         let bot_jid = bot_jid.into();
         let mut guard = self
             .wasa_active_roots
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        let Some(merged) =
-            wacore::store::traits::WasaActiveRoot::merge(guard.roots.get(&bot_jid), &incoming)
-        else {
+        let existing = guard.get(&bot_jid).map(|c| &c.root);
+        let Some(merged) = wacore::store::traits::WasaActiveRoot::merge(existing, &incoming) else {
             return false;
         };
-        guard.roots.insert(bot_jid, merged);
-        guard.generation = guard.generation.wrapping_add(1);
+        let retained_volatile = match volatile_secret {
+            Some(s) => Some(s),
+            None => guard
+                .get(&bot_jid)
+                .filter(|c| c.root.root_id == merged.root_id)
+                .and_then(|c| c.volatile_secret),
+        };
+        guard.insert(
+            bot_jid,
+            CachedWasaActiveRoot {
+                root: merged,
+                volatile_secret: retained_volatile,
+            },
+        );
         true
     }
 
     pub(crate) fn clear_wasa_active_root(&self, bot_jid: &str) {
-        let mut guard = self
-            .wasa_active_roots
+        self.wasa_active_roots
             .write()
-            .unwrap_or_else(|p| p.into_inner());
-        guard.roots.remove(bot_jid);
-        guard.generation = guard.generation.wrapping_add(1);
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(bot_jid);
+    }
+}
+
+#[cfg(test)]
+mod wasa_bot_filter_tests {
+    use super::*;
+
+    #[test]
+    fn is_muse_bot_targets_only_muse_bot_jid() {
+        let muse: Jid = "1807055946647697@bot".parse().unwrap();
+        let muse_dev: Jid = "1807055946647697:0@bot".parse().unwrap();
+        let meta_ai: Jid = "13135550002@bot".parse().unwrap();
+        let regular_pn: Jid = "1807055946647697@s.whatsapp.net".parse().unwrap();
+        let regular_lid: Jid = "1807055946647697@lid".parse().unwrap();
+
+        assert!(is_muse_bot(&muse));
+        assert!(is_muse_bot(&muse_dev));
+        assert!(!is_muse_bot(&meta_ai));
+        assert!(!is_muse_bot(&regular_pn));
+        assert!(!is_muse_bot(&regular_lid));
     }
 }

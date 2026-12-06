@@ -1260,13 +1260,6 @@ impl Client {
         } else {
             None
         };
-        let signal_address = encryption_jid.to_protocol_address();
-        let account_guard = self.lock_companion_account(&encryption_jid).await;
-        let session_mutex = self.session_lock_for(signal_address.as_str()).await;
-        let session_guard = session_mutex.lock().await;
-        let mut store_adapter = self.signal_adapter();
-        let device_snapshot = self.persistence_manager.get_device_snapshot();
-        let edit = wacore::types::message::EditAttribute::infer_from_message(&message);
         let pre_encoded = if matches!(route, RetransmissionRoute::Direct)
             && crate::client::is_muse_bot(&wire_requester)
         {
@@ -1277,6 +1270,13 @@ impl Client {
         } else {
             pre_encoded
         };
+        let signal_address = encryption_jid.to_protocol_address();
+        let account_guard = self.lock_companion_account(&encryption_jid).await;
+        let session_mutex = self.session_lock_for(signal_address.as_str()).await;
+        let session_guard = session_mutex.lock().await;
+        let mut store_adapter = self.signal_adapter();
+        let device_snapshot = self.persistence_manager.get_device_snapshot();
+        let edit = wacore::types::message::EditAttribute::infer_from_message(&message);
 
         let destination = match route {
             RetransmissionRoute::Direct => wacore::send::PairwiseRetryDestination::Direct {

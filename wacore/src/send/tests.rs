@@ -7103,6 +7103,121 @@ mod local_identity_change_on_send {
             let solo_plain =
                 decrypt_pkmsg(&mut bot_peer_solo, &sender_addr, &solo_enc, &mut rng).await;
             assert_eq!(solo_plain, override_padded);
+
+            // Case 3: With companion device + pre_encoded=None + caller-set message_secret.
+            let mut s3 = MemSessionStore::default();
+            let mut i3 = MemIdentityStore {
+                pair: IdentityKeyPair::generate(&mut rng),
+                known: HashMap::new(),
+            };
+            let mut bot_peer_3 = make_peer(&mut rng, &bot_dev, &mut s3, &mut i3).await;
+            let mut comp_peer_3 = make_peer(&mut rng, &own_companion, &mut s3, &mut i3).await;
+            let mut pk3 = UnusedPreKeyStore;
+            let spk3 = UnusedSignedPreKeyStore;
+            let mut sk3 = MemSenderKeyStore::default();
+            let mut stores3 = raw_fanout_stores(&mut sk3, &mut s3, &mut i3, &mut pk3, &spk3);
+            let prepared_3 = prepare_dm_stanza(
+                &TokioTestRuntime,
+                &mut stores3,
+                &resolver,
+                DmStanzaRequest {
+                    own_jid: &own_jid,
+                    own_lid: Some(&own_jid),
+                    account: None,
+                    to: &to,
+                    peer_recipient_pn: None,
+                    message: &msg_with_mci,
+                    message_id: "WASA_OVERRIDE_3",
+                    edit: None,
+                    extra_nodes: &[],
+                    devices: &devices,
+                    pre_encoded: None,
+                    recipient_plaintext_override: Some(override_padded.clone()),
+                },
+            )
+            .await
+            .expect("override with companion and pre_encoded=None");
+            assert_eq!(prepared_3.message_secret, Some(caller_secret));
+            let c3 = prepared_3
+                .node
+                .get_optional_child("participants")
+                .unwrap()
+                .children()
+                .unwrap();
+            assert_eq!(c3.len(), 2);
+            let bot_enc_3 = match &c3[0].get_optional_child("enc").unwrap().content {
+                Some(wacore_binary::NodeContent::Bytes(b)) => b.clone(),
+                other => panic!("unexpected bot enc 3: {other:?}"),
+            };
+            let comp_enc_3 = match &c3[1].get_optional_child("enc").unwrap().content {
+                Some(wacore_binary::NodeContent::Bytes(b)) => b.clone(),
+                other => panic!("unexpected companion enc 3: {other:?}"),
+            };
+            assert_eq!(
+                decrypt_pkmsg(&mut bot_peer_3, &sender_addr, &bot_enc_3, &mut rng).await,
+                override_padded
+            );
+            let comp_plain_3 =
+                decrypt_pkmsg(&mut comp_peer_3, &sender_addr, &comp_enc_3, &mut rng).await;
+            let comp_unpadded_3 = MessageUtils::unpad_message_ref(&comp_plain_3, 2).unwrap();
+            let comp_decoded_3 = waproto::codec::message_decode(comp_unpadded_3).unwrap();
+            assert_eq!(
+                comp_decoded_3
+                    .device_sent_message
+                    .as_option()
+                    .and_then(|d| d.message.as_option())
+                    .and_then(|m| m.conversation.as_deref()),
+                Some("hi muse")
+            );
+
+            // Case 4: No companion devices + pre_encoded=Some(...) + no caller secret.
+            let mut s4 = MemSessionStore::default();
+            let mut i4 = MemIdentityStore {
+                pair: IdentityKeyPair::generate(&mut rng),
+                known: HashMap::new(),
+            };
+            let mut bot_peer_4 = make_peer(&mut rng, &bot_dev, &mut s4, &mut i4).await;
+            let mut pk4 = UnusedPreKeyStore;
+            let spk4 = UnusedSignedPreKeyStore;
+            let mut sk4 = MemSenderKeyStore::default();
+            let mut stores4 = raw_fanout_stores(&mut sk4, &mut s4, &mut i4, &mut pk4, &spk4);
+            let prepared_4 = prepare_dm_stanza(
+                &TokioTestRuntime,
+                &mut stores4,
+                &resolver,
+                DmStanzaRequest {
+                    own_jid: &own_jid,
+                    own_lid: Some(&own_jid),
+                    account: None,
+                    to: &to,
+                    peer_recipient_pn: None,
+                    message: &original_msg,
+                    message_id: "WASA_OVERRIDE_4",
+                    edit: None,
+                    extra_nodes: &[],
+                    devices: &solo_devices,
+                    pre_encoded: Some(&pre_encoded_bytes),
+                    recipient_plaintext_override: Some(override_padded.clone()),
+                },
+            )
+            .await
+            .expect("override without companion and with pre_encoded");
+            assert!(prepared_4.message_secret.is_none());
+            let c4 = prepared_4
+                .node
+                .get_optional_child("participants")
+                .unwrap()
+                .children()
+                .unwrap();
+            assert_eq!(c4.len(), 1);
+            let bot_enc_4 = match &c4[0].get_optional_child("enc").unwrap().content {
+                Some(wacore_binary::NodeContent::Bytes(b)) => b.clone(),
+                other => panic!("unexpected bot enc 4: {other:?}"),
+            };
+            assert_eq!(
+                decrypt_pkmsg(&mut bot_peer_4, &sender_addr, &bot_enc_4, &mut rng).await,
+                override_padded
+            );
         }
 
         /// Every case below runs through the real fan-out; only the device set,

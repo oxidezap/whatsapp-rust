@@ -4,7 +4,7 @@ pub use wacore::appstate_sync::{AppStateProcessor, AppStateSyncError};
 
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use async_lock::Mutex;
     use async_trait::async_trait;
@@ -30,7 +30,7 @@ mod tests {
     type MockMacMap = Arc<Mutex<HashMap<(String, Vec<u8>), Vec<u8>>>>;
 
     #[derive(Default, Clone)]
-    struct MockBackend {
+    pub(crate) struct MockBackend {
         token_store: Arc<wacore::store::InMemoryBackend>,
         versions: Arc<Mutex<HashMap<String, HashState>>>,
         macs: MockMacMap,

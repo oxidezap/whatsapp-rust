@@ -205,6 +205,27 @@ pub fn encrypt_wasa_message(
     bot_user_jid: &str,
 ) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE]), BotMessageError> {
     use rand::Rng;
+    let mut iv = [0u8; GCM_IV_SIZE];
+    rand::make_rng::<rand::rngs::StdRng>().fill_bytes(&mut iv);
+    let payload = encrypt_wasa_message_with_iv(
+        plaintext,
+        root_secret,
+        msg_id,
+        own_lid_user_jid,
+        bot_user_jid,
+        iv,
+    )?;
+    Ok((payload, iv))
+}
+
+fn encrypt_wasa_message_with_iv(
+    plaintext: &[u8],
+    root_secret: &[u8],
+    msg_id: &str,
+    own_lid_user_jid: &str,
+    bot_user_jid: &str,
+    iv: [u8; GCM_IV_SIZE],
+) -> Result<Vec<u8>, BotMessageError> {
     let base = derive_base_bot_key(root_secret)?;
     let ctx = BotMessageContext {
         msg_id,
@@ -218,11 +239,9 @@ pub fn encrypt_wasa_message(
     aad.push(0);
     aad.extend_from_slice(own_lid_user_jid.as_bytes());
 
-    let mut iv = [0u8; GCM_IV_SIZE];
-    rand::make_rng::<rand::rngs::StdRng>().fill_bytes(&mut iv);
     let mut payload = Vec::with_capacity(plaintext.len() + GCM_TAG_SIZE);
     aes_256_gcm_encrypt(&key, &iv, &aad, plaintext, &mut payload)?;
-    Ok((payload, iv))
+    Ok(payload)
 }
 
 #[cfg(test)]
@@ -440,5 +459,56 @@ mod tests {
         let mut decrypted = Vec::new();
         aes_256_gcm_decrypt(&key, &iv, &aad, &payload, &mut decrypted).unwrap();
         assert_eq!(decrypted, plaintext);
+    }
+
+    /// Independent known-answer vector computed externally via RFC 5869
+    /// HKDF-SHA256 + AES-256-GCM matching `whatsmeow`'s `encryptWASAMessage`.
+    #[test]
+    fn encrypt_wasa_message_known_answer_vector() {
+        let root_secret: [u8; 32] = [
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
+            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
+            0x1c, 0x1d, 0x1e, 0x1f,
+        ];
+        let msg_id = "3EB0WASA00000001";
+        let own_lid = "100000010@lid";
+        let bot_jid = "1807055946647697@bot";
+        let iv = [
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb,
+        ];
+        let plaintext = b"hello muse kat";
+
+        let expected_k1: [u8; 32] = [
+            0xd1, 0xcb, 0xc0, 0x44, 0x33, 0xbd, 0x04, 0x6e, 0xb8, 0x26, 0xf6, 0xc5, 0xbd, 0xde,
+            0xe5, 0x7b, 0x83, 0x8b, 0x80, 0x3f, 0x65, 0x77, 0x23, 0x9a, 0x4d, 0x67, 0x67, 0x6d,
+            0xf1, 0x20, 0x78, 0x39,
+        ];
+        let expected_k2: [u8; 32] = [
+            0xe1, 0x95, 0x3a, 0x3e, 0xe5, 0xeb, 0x0c, 0x9b, 0xcf, 0xae, 0x65, 0xbe, 0x61, 0xfc,
+            0x2c, 0xa0, 0x08, 0xe9, 0xd4, 0x75, 0x3a, 0xf2, 0x59, 0x90, 0x57, 0x87, 0x68, 0x94,
+            0xa4, 0xe3, 0xab, 0x42,
+        ];
+        let expected_payload: &[u8] = &[
+            0x10, 0xff, 0x7d, 0x70, 0xd2, 0xcc, 0x4d, 0x2d, 0x47, 0xd1, 0xf5, 0xb9, 0xaa, 0x5f,
+            0x4b, 0x4b, 0xe2, 0x99, 0x6d, 0x21, 0x49, 0x16, 0x9d, 0x89, 0xc7, 0x83, 0x86, 0x7b,
+            0x7f, 0x39,
+        ];
+
+        let k1 = derive_base_bot_key(&root_secret).unwrap();
+        assert_eq!(k1, expected_k1);
+        let k2 = derive_per_message_key(
+            &k1,
+            &BotMessageContext {
+                msg_id,
+                target_sender_user_jid: own_lid,
+                bot_user_jid: bot_jid,
+            },
+        );
+        assert_eq!(k2, expected_k2);
+
+        let payload =
+            encrypt_wasa_message_with_iv(plaintext, &root_secret, msg_id, own_lid, bot_jid, iv)
+                .unwrap();
+        assert_eq!(payload.as_slice(), expected_payload);
     }
 }

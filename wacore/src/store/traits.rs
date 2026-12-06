@@ -1847,15 +1847,27 @@ pub trait MsgSecretStore: Send + Sync {
     /// the keepalive cleanup can log/throttle.
     async fn delete_expired_msg_secrets(&self, cutoff_timestamp: i64) -> Result<u32>;
 
+    /// Whether this backend persists active WASA root pointers.
+    /// Backends that do not override the WASA active-root methods return
+    /// `false` so unrelated AppState syncs are not blocked while direct calls
+    /// to the WASA methods still fail closed.
+    fn supports_wasa_active_root(&self) -> bool {
+        false
+    }
+
     /// Read the active WASA root pointer for a `@bot` JID.
     async fn get_wasa_active_root(&self, _bot_jid: &str) -> Result<Option<WasaActiveRoot>> {
         Err(unsupported_wasa_active_root())
     }
 
     /// Persist or update the active WASA root pointer for a `@bot` JID.
-    /// Returns `Ok(true)` if the pointer was inserted or updated, or `Ok(false)`
-    /// if a newer existing pointer was kept.
-    async fn put_wasa_active_root(&self, _bot_jid: &str, _root: &WasaActiveRoot) -> Result<bool> {
+    /// Returns `Ok(Some(merged))` if the pointer was inserted or updated, or
+    /// `Ok(None)` if a newer existing pointer was kept.
+    async fn put_wasa_active_root(
+        &self,
+        _bot_jid: &str,
+        _root: &WasaActiveRoot,
+    ) -> Result<Option<WasaActiveRoot>> {
         Err(unsupported_wasa_active_root())
     }
 
@@ -1886,47 +1898,47 @@ pub fn merge_msg_secret_message_ts(existing: i64, incoming: i64) -> i64 {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasaActiveRoot {
     pub root_id: String,
-    /// Authoritative AppState epoch, or `None` when learned only from a
-    /// live `RootSecretDistributeMessage`.
+    /// Authoritative AppState epoch, if any AppState sync has been applied.
     pub epoch: Option<i64>,
-    /// Unix timestamp (seconds) of the newest live distribution or
-    /// AppState persistence that set this pointer; rejects older resent
-    /// `RootSecretDistributeMessage` stanzas.
-    pub updated_at: i64,
+    /// Server timestamp (unix seconds) of the newest accepted live
+    /// `RootSecretDistributeMessage`, kept separate from local wall-clock
+    /// AppState save times so client clock skew never blocks rotation.
+    pub live_ts: Option<i64>,
 }
 
 impl WasaActiveRoot {
     /// Decide whether `incoming` should replace `existing`, returning the
     /// merged pointer if it applies or `None` if `existing` is newer.
     pub fn merge(existing: Option<&Self>, incoming: &Self) -> Option<Self> {
-        match (existing, incoming.epoch) {
-            (None, _) => Some(incoming.clone()),
-            // AppState update: supersedes live (`None`) or older/equal epoch.
-            (Some(cur), Some(new_epoch)) => {
+        match (existing, incoming.epoch, incoming.live_ts) {
+            (None, _, _) => Some(incoming.clone()),
+            // AppState update: compares strictly against previous AppState epoch
+            // and preserves any recorded live_ts watermark.
+            (Some(cur), Some(new_epoch), _) => {
                 if cur.epoch.is_none_or(|cur_epoch| new_epoch >= cur_epoch) {
                     Some(Self {
                         root_id: incoming.root_id.clone(),
                         epoch: Some(new_epoch),
-                        updated_at: cur.updated_at.max(incoming.updated_at),
+                        live_ts: cur.live_ts,
                     })
                 } else {
                     None
                 }
             }
-            // Live distribution: applies only when strictly newer than the
-            // stored timestamp; preserves any known AppState epoch so an
-            // older AppState patch cannot regress past it.
-            (Some(cur), None) => {
-                if incoming.updated_at > cur.updated_at {
+            // Live distribution: compares strictly against previous live server
+            // timestamp and preserves any known AppState epoch.
+            (Some(cur), None, Some(new_ts)) => {
+                if cur.live_ts.is_none_or(|cur_ts| new_ts > cur_ts) {
                     Some(Self {
                         root_id: incoming.root_id.clone(),
                         epoch: cur.epoch,
-                        updated_at: incoming.updated_at,
+                        live_ts: Some(new_ts),
                     })
                 } else {
                     None
                 }
             }
+            (Some(_), None, None) => None,
         }
     }
 }

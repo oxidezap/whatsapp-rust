@@ -4635,72 +4635,56 @@ impl Client {
         let bot_str = bot_non_ad.to_string();
         let own_lid = self.lid().ok_or(ClientError::NotLoggedIn)?.to_non_ad();
         let own_lid_str = own_lid.to_string();
-        let root_id = {
-            let mut resolved = None;
-            for _ in 0..4 {
-                match self.wasa_active_root_or_gen(&bot_str) {
-                    Ok(active) => {
-                        resolved = Some(active.root_id);
-                        break;
-                    }
-                    Err(expected_gen) => {
-                        match self
+        let cached = if let Some(cached) = self.cached_wasa_active_root(&bot_str) {
+            cached
+        } else {
+            let bot_lock = self.wasa_bot_lock(&bot_str);
+            let _bot_guard = bot_lock.lock().await;
+            if let Some(cached) = self.cached_wasa_active_root(&bot_str) {
+                cached
+            } else {
+                let stored_root = self
+                    .persistence_manager
+                    .backend()
+                    .get_wasa_active_root(&bot_str)
+                    .await?
+                    .ok_or_else(|| {
+                        SendInternalError::MissingWasaRootSecret(bot_non_ad.observe().to_string())
+                    })?;
+                self.set_wasa_active_root_exact(bot_str.clone(), stored_root.clone(), None);
+                crate::client::CachedWasaActiveRoot {
+                    root: stored_root,
+                    volatile_secret: None,
+                }
+            }
+        };
+        let root_id = cached.root.root_id;
+        let secret_bytes: [u8; wacore::reporting_token::MESSAGE_SECRET_SIZE] =
+            if let Some(volatile) = cached.volatile_secret {
+                volatile
+            } else {
+                let stored =
+                    match self
+                        .msg_secret_buffer
+                        .lookup_stored(&bot_str, &own_lid_str, &root_id)
+                    {
+                        Some(found) => found,
+                        None => self
                             .persistence_manager
                             .backend()
-                            .get_wasa_active_root(&bot_str)
+                            .get_stored_msg_secret(&bot_str, &own_lid_str, &root_id)
                             .await?
-                        {
-                            Some(stored_root) => {
-                                if self.hydrate_wasa_active_root(
-                                    bot_str.clone(),
-                                    stored_root.clone(),
-                                    expected_gen,
-                                ) {
-                                    resolved = Some(stored_root.root_id);
-                                    break;
-                                }
-                                // Generation changed concurrently (rotation or revocation);
-                                // retry so we never use or cache a revoked root.
-                            }
-                            None => {
-                                return Err(SendInternalError::MissingWasaRootSecret(
-                                    bot_non_ad.observe().to_string(),
-                                )
-                                .into());
-                            }
-                        }
-                    }
-                }
-            }
-            match resolved {
-                Some(id) => id,
-                None => {
-                    return Err(SendInternalError::MissingWasaRootSecret(
-                        bot_non_ad.observe().to_string(),
-                    )
-                    .into());
-                }
-            }
-        };
-        let stored = match self
-            .msg_secret_buffer
-            .lookup_stored(&bot_str, &own_lid_str, &root_id)
-        {
-            Some(found) => found,
-            None => self
-                .persistence_manager
-                .backend()
-                .get_stored_msg_secret(&bot_str, &own_lid_str, &root_id)
-                .await?
-                .ok_or_else(|| SendInternalError::WasaRootSecretNotFound {
-                    root_id: root_id.clone(),
-                    bot: bot_non_ad.observe().to_string(),
-                })?,
-        };
+                            .ok_or_else(|| SendInternalError::WasaRootSecretNotFound {
+                                root_id: root_id.clone(),
+                                bot: bot_non_ad.observe().to_string(),
+                            })?,
+                    };
+                *stored.secret.as_bytes()
+            };
         let plaintext = waproto::codec::message_to_vec(message);
         let (enc_payload, enc_iv) = wacore::bot_message::encrypt_wasa_message(
             &plaintext,
-            stored.secret.as_bytes(),
+            &secret_bytes,
             msg_id,
             &own_lid_str,
             &bot_str,

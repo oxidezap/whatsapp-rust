@@ -5940,33 +5940,41 @@ impl MsgSecretStore for SqliteStore {
         .await
     }
 
+    fn supports_wasa_active_root(&self) -> bool {
+        true
+    }
+
     async fn get_wasa_active_root(&self, bot_jid: &str) -> Result<Option<WasaActiveRoot>> {
         let pool = self.pool.clone();
         let device_id = self.device_id;
         let bot_jid = bot_jid.to_string();
         self.with_semaphore(move || -> Result<Option<WasaActiveRoot>> {
             let mut conn = pool.get().map_err(connection_error)?;
-            let row: Option<(String, Option<i64>, i64)> = wasa_active_roots::table
+            let row: Option<(String, Option<i64>, Option<i64>)> = wasa_active_roots::table
                 .select((
                     wasa_active_roots::root_id,
                     wasa_active_roots::epoch,
-                    wasa_active_roots::updated_at,
+                    wasa_active_roots::live_ts,
                 ))
                 .filter(wasa_active_roots::bot_jid.eq(&bot_jid))
                 .filter(wasa_active_roots::device_id.eq(device_id))
                 .first(&mut *conn)
                 .optional()
                 .map_err(database_error)?;
-            Ok(row.map(|(root_id, epoch, updated_at)| WasaActiveRoot {
+            Ok(row.map(|(root_id, epoch, live_ts)| WasaActiveRoot {
                 root_id,
                 epoch,
-                updated_at,
+                live_ts,
             }))
         })
         .await
     }
 
-    async fn put_wasa_active_root(&self, bot_jid: &str, root: &WasaActiveRoot) -> Result<bool> {
+    async fn put_wasa_active_root(
+        &self,
+        bot_jid: &str,
+        root: &WasaActiveRoot,
+    ) -> Result<Option<WasaActiveRoot>> {
         let device_id = self.device_id;
         let bot_jid = bot_jid.to_string();
         let incoming = root.clone();
@@ -5974,44 +5982,47 @@ impl MsgSecretStore for SqliteStore {
             let bot_jid = bot_jid.clone();
             let incoming = incoming.clone();
             Box::new(move |conn: &mut SqliteConnection| {
-                conn.immediate_transaction(|conn| -> std::result::Result<bool, DieselError> {
-                    let existing: Option<(String, Option<i64>, i64)> = wasa_active_roots::table
-                        .select((
-                            wasa_active_roots::root_id,
-                            wasa_active_roots::epoch,
-                            wasa_active_roots::updated_at,
-                        ))
-                        .filter(wasa_active_roots::bot_jid.eq(&bot_jid))
-                        .filter(wasa_active_roots::device_id.eq(device_id))
-                        .first(conn)
-                        .optional()?;
-                    let existing = existing.map(|(root_id, epoch, updated_at)| WasaActiveRoot {
-                        root_id,
-                        epoch,
-                        updated_at,
-                    });
-                    let Some(merged) = WasaActiveRoot::merge(existing.as_ref(), &incoming) else {
-                        return Ok(false);
-                    };
-                    diesel::insert_into(wasa_active_roots::table)
-                        .values((
-                            wasa_active_roots::bot_jid.eq(&bot_jid),
-                            wasa_active_roots::device_id.eq(device_id),
-                            wasa_active_roots::root_id.eq(&merged.root_id),
-                            wasa_active_roots::epoch.eq(merged.epoch),
-                            wasa_active_roots::updated_at.eq(merged.updated_at),
-                        ))
-                        .on_conflict((wasa_active_roots::bot_jid, wasa_active_roots::device_id))
-                        .do_update()
-                        .set((
-                            wasa_active_roots::root_id.eq(excluded(wasa_active_roots::root_id)),
-                            wasa_active_roots::epoch.eq(excluded(wasa_active_roots::epoch)),
-                            wasa_active_roots::updated_at
-                                .eq(excluded(wasa_active_roots::updated_at)),
-                        ))
-                        .execute(conn)?;
-                    Ok(true)
-                })
+                conn.immediate_transaction(
+                    |conn| -> std::result::Result<Option<WasaActiveRoot>, DieselError> {
+                        let existing: Option<(String, Option<i64>, Option<i64>)> =
+                            wasa_active_roots::table
+                                .select((
+                                    wasa_active_roots::root_id,
+                                    wasa_active_roots::epoch,
+                                    wasa_active_roots::live_ts,
+                                ))
+                                .filter(wasa_active_roots::bot_jid.eq(&bot_jid))
+                                .filter(wasa_active_roots::device_id.eq(device_id))
+                                .first(conn)
+                                .optional()?;
+                        let existing = existing.map(|(root_id, epoch, live_ts)| WasaActiveRoot {
+                            root_id,
+                            epoch,
+                            live_ts,
+                        });
+                        let Some(merged) = WasaActiveRoot::merge(existing.as_ref(), &incoming)
+                        else {
+                            return Ok(None);
+                        };
+                        diesel::insert_into(wasa_active_roots::table)
+                            .values((
+                                wasa_active_roots::bot_jid.eq(&bot_jid),
+                                wasa_active_roots::device_id.eq(device_id),
+                                wasa_active_roots::root_id.eq(&merged.root_id),
+                                wasa_active_roots::epoch.eq(merged.epoch),
+                                wasa_active_roots::live_ts.eq(merged.live_ts),
+                            ))
+                            .on_conflict((wasa_active_roots::bot_jid, wasa_active_roots::device_id))
+                            .do_update()
+                            .set((
+                                wasa_active_roots::root_id.eq(excluded(wasa_active_roots::root_id)),
+                                wasa_active_roots::epoch.eq(excluded(wasa_active_roots::epoch)),
+                                wasa_active_roots::live_ts.eq(excluded(wasa_active_roots::live_ts)),
+                            ))
+                            .execute(conn)?;
+                        Ok(Some(merged))
+                    },
+                )
             })
         })
         .await
@@ -10768,6 +10779,7 @@ mod tests {
     #[tokio::test]
     async fn wasa_active_root_round_trip_sqlite() {
         let store = create_test_store().await;
+        assert!(store.supports_wasa_active_root());
         store.create_new_device().await.expect("device row");
         let bot = "1807055946647697@bot";
         assert_eq!(store.get_wasa_active_root(bot).await.unwrap(), None);
@@ -10775,9 +10787,12 @@ mod tests {
         let live_100 = WasaActiveRoot {
             root_id: "root-live-100".into(),
             epoch: None,
-            updated_at: 100,
+            live_ts: Some(100),
         };
-        assert!(store.put_wasa_active_root(bot, &live_100).await.unwrap());
+        assert_eq!(
+            store.put_wasa_active_root(bot, &live_100).await.unwrap(),
+            Some(live_100.clone())
+        );
         assert_eq!(
             store.get_wasa_active_root(bot).await.unwrap(),
             Some(live_100.clone())
@@ -10787,9 +10802,12 @@ mod tests {
         let live_old = WasaActiveRoot {
             root_id: "root-live-90".into(),
             epoch: None,
-            updated_at: 90,
+            live_ts: Some(90),
         };
-        assert!(!store.put_wasa_active_root(bot, &live_old).await.unwrap());
+        assert_eq!(
+            store.put_wasa_active_root(bot, &live_old).await.unwrap(),
+            None
+        );
         assert_eq!(
             store.get_wasa_active_root(bot).await.unwrap(),
             Some(live_100)
@@ -10799,22 +10817,28 @@ mod tests {
         let live_200 = WasaActiveRoot {
             root_id: "root-live-200".into(),
             epoch: None,
-            updated_at: 200,
+            live_ts: Some(200),
         };
-        assert!(store.put_wasa_active_root(bot, &live_200).await.unwrap());
+        assert_eq!(
+            store.put_wasa_active_root(bot, &live_200).await.unwrap(),
+            Some(live_200.clone())
+        );
 
-        // AppState epoch=42 supersedes live, preserving max updated_at.
+        // AppState epoch=42 supersedes live and preserves existing live_ts watermark.
         let app_42 = WasaActiveRoot {
             root_id: "root-app-42".into(),
             epoch: Some(42),
-            updated_at: 180,
+            live_ts: None,
         };
-        assert!(store.put_wasa_active_root(bot, &app_42).await.unwrap());
         let expected_after_42 = WasaActiveRoot {
             root_id: "root-app-42".into(),
             epoch: Some(42),
-            updated_at: 200,
+            live_ts: Some(200),
         };
+        assert_eq!(
+            store.put_wasa_active_root(bot, &app_42).await.unwrap(),
+            Some(expected_after_42.clone())
+        );
         assert_eq!(
             store.get_wasa_active_root(bot).await.unwrap(),
             Some(expected_after_42.clone())
@@ -10824,25 +10848,58 @@ mod tests {
         let app_10 = WasaActiveRoot {
             root_id: "root-app-10".into(),
             epoch: Some(10),
-            updated_at: 300,
+            live_ts: None,
         };
-        assert!(!store.put_wasa_active_root(bot, &app_10).await.unwrap());
+        assert_eq!(
+            store.put_wasa_active_root(bot, &app_10).await.unwrap(),
+            None
+        );
         assert_eq!(
             store.get_wasa_active_root(bot).await.unwrap(),
             Some(expected_after_42)
         );
 
-        // Older live resend after AppState must be rejected.
-        assert!(!store.put_wasa_active_root(bot, &live_200).await.unwrap());
+        // Older/equal live resend after AppState must be rejected.
+        assert_eq!(
+            store.put_wasa_active_root(bot, &live_200).await.unwrap(),
+            None
+        );
 
-        // Equal/newer AppState applies cleanly.
+        // Newer live distribution after AppState succeeds and preserves epoch.
+        let live_201 = WasaActiveRoot {
+            root_id: "root-live-201".into(),
+            epoch: None,
+            live_ts: Some(201),
+        };
+        let expected_after_201 = WasaActiveRoot {
+            root_id: "root-live-201".into(),
+            epoch: Some(42),
+            live_ts: Some(201),
+        };
+        assert_eq!(
+            store.put_wasa_active_root(bot, &live_201).await.unwrap(),
+            Some(expected_after_201.clone())
+        );
+
+        // Newer AppState applies cleanly and preserves live_ts.
         let app_43 = WasaActiveRoot {
             root_id: "root-app-43".into(),
             epoch: Some(43),
-            updated_at: 250,
+            live_ts: None,
         };
-        assert!(store.put_wasa_active_root(bot, &app_43).await.unwrap());
-        assert_eq!(store.get_wasa_active_root(bot).await.unwrap(), Some(app_43));
+        let expected_after_43 = WasaActiveRoot {
+            root_id: "root-app-43".into(),
+            epoch: Some(43),
+            live_ts: Some(201),
+        };
+        assert_eq!(
+            store.put_wasa_active_root(bot, &app_43).await.unwrap(),
+            Some(expected_after_43.clone())
+        );
+        assert_eq!(
+            store.get_wasa_active_root(bot).await.unwrap(),
+            Some(expected_after_43)
+        );
 
         store.delete_wasa_active_root(bot).await.unwrap();
         assert_eq!(store.get_wasa_active_root(bot).await.unwrap(), None);

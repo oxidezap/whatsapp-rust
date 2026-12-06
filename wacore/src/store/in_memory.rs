@@ -2052,6 +2052,10 @@ impl MsgSecretStore for InMemoryBackend {
         Ok((before - state.msg_secrets.len()) as u32)
     }
 
+    fn supports_wasa_active_root(&self) -> bool {
+        true
+    }
+
     async fn get_wasa_active_root(&self, bot_jid: &str) -> Result<Option<WasaActiveRoot>> {
         Ok(self
             .state
@@ -2062,13 +2066,19 @@ impl MsgSecretStore for InMemoryBackend {
             .cloned())
     }
 
-    async fn put_wasa_active_root(&self, bot_jid: &str, root: &WasaActiveRoot) -> Result<bool> {
+    async fn put_wasa_active_root(
+        &self,
+        bot_jid: &str,
+        root: &WasaActiveRoot,
+    ) -> Result<Option<WasaActiveRoot>> {
         let mut state = self.state.lock().await;
         let Some(merged) = WasaActiveRoot::merge(state.wasa_active_roots.get(bot_jid), root) else {
-            return Ok(false);
+            return Ok(None);
         };
-        state.wasa_active_roots.insert(bot_jid.to_owned(), merged);
-        Ok(true)
+        state
+            .wasa_active_roots
+            .insert(bot_jid.to_owned(), merged.clone());
+        Ok(Some(merged))
     }
 
     async fn delete_wasa_active_root(&self, bot_jid: &str) -> Result<()> {
@@ -4662,50 +4672,97 @@ mod tests {
     #[tokio::test]
     async fn wasa_active_root_merge_and_mobile_guard_in_memory() {
         let backend = InMemoryBackend::new();
+        assert!(backend.supports_wasa_active_root());
         let bot = "1807055946647697@bot";
 
         let live_new = WasaActiveRoot {
             root_id: "live-200".into(),
             epoch: None,
-            updated_at: 200,
+            live_ts: Some(200),
         };
-        assert!(backend.put_wasa_active_root(bot, &live_new).await.unwrap());
+        assert_eq!(
+            backend.put_wasa_active_root(bot, &live_new).await.unwrap(),
+            Some(live_new.clone())
+        );
 
         // Older live resend must not overwrite.
         let live_old = WasaActiveRoot {
             root_id: "live-100".into(),
             epoch: None,
-            updated_at: 100,
+            live_ts: Some(100),
         };
-        assert!(!backend.put_wasa_active_root(bot, &live_old).await.unwrap());
+        assert_eq!(
+            backend.put_wasa_active_root(bot, &live_old).await.unwrap(),
+            None
+        );
         assert_eq!(
             backend.get_wasa_active_root(bot).await.unwrap(),
             Some(live_new)
         );
 
-        // AppState epoch=5 supersedes live, preserving max updated_at.
+        // AppState epoch=5 supersedes live and preserves existing live_ts watermark.
         let app_5 = WasaActiveRoot {
             root_id: "app-5".into(),
             epoch: Some(5),
-            updated_at: 150,
+            live_ts: None,
         };
-        assert!(backend.put_wasa_active_root(bot, &app_5).await.unwrap());
+        let expected_app_5 = WasaActiveRoot {
+            root_id: "app-5".into(),
+            epoch: Some(5),
+            live_ts: Some(200),
+        };
+        assert_eq!(
+            backend.put_wasa_active_root(bot, &app_5).await.unwrap(),
+            Some(expected_app_5.clone())
+        );
         assert_eq!(
             backend.get_wasa_active_root(bot).await.unwrap(),
+            Some(expected_app_5)
+        );
+
+        // AppState save with no prior live_ts must still accept a live distribution
+        // regardless of client clock skew.
+        let skewed_bot = "999999999@bot";
+        let app_only = WasaActiveRoot {
+            root_id: "app-init".into(),
+            epoch: Some(1),
+            live_ts: None,
+        };
+        assert!(
+            backend
+                .put_wasa_active_root(skewed_bot, &app_only)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let live_after_app = WasaActiveRoot {
+            root_id: "live-skewed".into(),
+            epoch: None,
+            live_ts: Some(50),
+        };
+        assert_eq!(
+            backend
+                .put_wasa_active_root(skewed_bot, &live_after_app)
+                .await
+                .unwrap(),
             Some(WasaActiveRoot {
-                root_id: "app-5".into(),
-                epoch: Some(5),
-                updated_at: 200,
+                root_id: "live-skewed".into(),
+                epoch: Some(1),
+                live_ts: Some(50),
             })
         );
+        backend.delete_wasa_active_root(skewed_bot).await.unwrap();
 
         // Older AppState epoch=3 must be rejected.
         let app_3 = WasaActiveRoot {
             root_id: "app-3".into(),
             epoch: Some(3),
-            updated_at: 300,
+            live_ts: None,
         };
-        assert!(!backend.put_wasa_active_root(bot, &app_3).await.unwrap());
+        assert_eq!(
+            backend.put_wasa_active_root(bot, &app_3).await.unwrap(),
+            None
+        );
 
         // Mobile init must reject non-empty wasa_active_roots.
         use crate::store::commands::{DeviceCommand, apply_command_to_device};
