@@ -464,18 +464,32 @@ mod tests {
         assert!(validate_patch("test", &patch()).is_ok());
     }
     #[test]
-    fn snapshot_records_precede_mac_and_key_errors() {
-        let snapshot = make(|s: &mut wa::SyncdSnapshot| {
-            s.version = version().into();
-            s.records.push(wa::SyncdRecord::default());
-        });
-        assert_eq!(
-            validate_snapshot("test", &snapshot)
-                .unwrap_err()
-                .metric
-                .as_deref(),
-            Some("MISSING_MUTATION_INDEX")
-        );
+    fn snapshot_owned_and_view_validation_agree() {
+        let assert_validation = |snapshot: &wa::SyncdSnapshot, expected_metric: Option<&str>| {
+            let downloaded = wa::SyncdSnapshotOwnedView::from_owned(snapshot).unwrap();
+            let owned = validate_snapshot("test", snapshot);
+            assert_eq!(validate_snapshot_view("test", downloaded.view()), owned);
+            match expected_metric {
+                Some(metric) => assert_eq!(owned.unwrap_err().metric.as_deref(), Some(metric)),
+                None => assert!(owned.is_ok()),
+            }
+        };
+
+        let mut snapshot = wa::SyncdSnapshot::default();
+        snapshot.records.push(wa::SyncdRecord::default());
+        assert_validation(&snapshot, Some("MISSING_SNAPSHOT_VERSION"));
+
+        snapshot.version = version().into();
+        assert_validation(&snapshot, Some("MISSING_MUTATION_INDEX"));
+
+        snapshot.records[0] = record();
+        assert_validation(&snapshot, Some("MISSING_SNAPSHOT_MAC"));
+
+        snapshot.mac = Some(vec![]);
+        assert_validation(&snapshot, Some("MISSING_SNAPSHOT_KEY_ID"));
+
+        snapshot.key_id = key().into();
+        assert_validation(&snapshot, None);
     }
     #[test]
     fn inline_external_exclusion_precedes_mac_and_selects_projection() {
