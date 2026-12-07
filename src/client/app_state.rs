@@ -418,9 +418,9 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
                         epoch: Some(epoch),
                         live_ts: None,
                     };
-                    if let Some(merged) = backend.put_wasa_active_root(&bot_str, &incoming).await? {
-                        client.publish_durable_wasa_active_root(bot_str, merged);
-                    }
+                    client
+                        .commit_durable_wasa_active_root(bot_str, incoming)
+                        .await?;
                 }
                 None => {
                     backend.delete_wasa_active_root(&bot_str).await?;

@@ -3175,59 +3175,57 @@ impl Client {
             );
     }
 
-    /// Publish a durable root committed to storage while preserving any newer
-    /// volatile-only root in memory (e.g. if an earlier secret write failed) and
-    /// promoting the volatile root to durable once redelivered.
+    /// Persist a durable active-root update (whose secret is already stored in
+    /// the backend) and synchronize the in-memory cache while carrying any cached
+    /// `live_ts` watermark into storage before clearing `volatile_secret`.
     /// Callers must hold [`Self::wasa_bot_lock`] for `bot_jid`.
-    pub(crate) fn publish_durable_wasa_active_root(
+    pub(crate) async fn commit_durable_wasa_active_root(
         &self,
-        bot_jid: impl Into<String>,
-        durable: wacore::store::traits::WasaActiveRoot,
-    ) {
-        let bot_jid = bot_jid.into();
-        let mut guard = self
-            .wasa_active_roots
-            .write()
-            .unwrap_or_else(|p| p.into_inner());
-        if let Some(cur) = guard.get(&bot_jid)
-            && cur.volatile_secret.is_some()
-        {
-            if durable.root_id == cur.root.root_id {
-                let promoted = wacore::store::traits::WasaActiveRoot {
-                    root_id: durable.root_id,
-                    epoch: cur.root.epoch.max(durable.epoch),
-                    live_ts: cur.root.live_ts.max(durable.live_ts),
-                };
-                guard.insert(
-                    bot_jid,
-                    CachedWasaActiveRoot {
-                        root: promoted,
-                        volatile_secret: None,
-                    },
-                );
-                return;
+        bot_jid: String,
+        mut incoming: wacore::store::traits::WasaActiveRoot,
+    ) -> wacore::store::error::Result<()> {
+        let backend = self.persistence_manager.backend();
+        let cached = self.cached_wasa_active_root(&bot_jid);
+        if let Some(cur) = &cached {
+            if cur.volatile_secret.is_some() && cur.root.root_id == incoming.root_id {
+                incoming.live_ts = incoming.live_ts.max(cur.root.live_ts);
+                match backend.put_wasa_active_root(&bot_jid, &incoming).await? {
+                    Some(durable) => {
+                        self.set_wasa_active_root_exact(bot_jid, durable, None);
+                    }
+                    None => {
+                        if let Some(stored) = backend.get_wasa_active_root(&bot_jid).await?
+                            && stored.root_id == cur.root.root_id
+                            && stored.live_ts >= cur.root.live_ts
+                        {
+                            self.set_wasa_active_root_exact(bot_jid, stored, None);
+                        }
+                    }
+                }
+                return Ok(());
             }
-            let Some(merged) =
-                wacore::store::traits::WasaActiveRoot::merge(Some(&cur.root), &durable)
-            else {
-                return;
-            };
-            guard.insert(
-                bot_jid,
-                CachedWasaActiveRoot {
-                    root: merged,
-                    volatile_secret: None,
-                },
-            );
-            return;
+            if let Some(merged) =
+                wacore::store::traits::WasaActiveRoot::merge(Some(&cur.root), &incoming)
+            {
+                incoming.live_ts = incoming.live_ts.max(merged.live_ts);
+            } else {
+                if cur.volatile_secret.is_some() {
+                    // Cached volatile root is newer than `incoming`, whose secret IS
+                    // on disk: advance storage for crash recovery while keeping the
+                    // newer volatile root active in memory.
+                    let _ = backend.put_wasa_active_root(&bot_jid, &incoming).await?;
+                } else {
+                    // Cached durable root beats `incoming`: opportunistically heal
+                    // storage in case an earlier pointer write failed transiently.
+                    let _ = backend.put_wasa_active_root(&bot_jid, &cur.root).await?;
+                }
+                return Ok(());
+            }
         }
-        guard.insert(
-            bot_jid,
-            CachedWasaActiveRoot {
-                root: durable,
-                volatile_secret: None,
-            },
-        );
+        if let Some(durable) = backend.put_wasa_active_root(&bot_jid, &incoming).await? {
+            self.set_wasa_active_root_exact(bot_jid, durable, None);
+        }
+        Ok(())
     }
 
     /// Merge into the in-memory cache when durable pointer persistence is
