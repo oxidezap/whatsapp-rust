@@ -2948,7 +2948,6 @@ impl<'a> Groups<'a> {
                     GroupHistorySkipReason::NoEligibleMessages,
                 );
             }
-            let active_retry = retry.clone();
             let (message, message_id) = if notice_stage {
                 (&retry.notice_message, &retry.notice_message_id)
             } else {
@@ -2980,12 +2979,12 @@ impl<'a> Groups<'a> {
                             GroupHistoryShareOutcome::NoticeIndeterminate {
                                 bundle_message_id: retry.bundle_message_id.clone(),
                                 notice_message_id: retry.notice_message_id.clone(),
-                                retry: active_retry,
+                                retry: retry.retained_for_retry(),
                             }
                         } else {
                             GroupHistoryShareOutcome::BundleIndeterminate {
                                 bundle_message_id: retry.bundle_message_id.clone(),
-                                retry: active_retry,
+                                retry: retry.retained_for_retry(),
                             }
                         };
                     }
@@ -2994,13 +2993,13 @@ impl<'a> Groups<'a> {
                             bundle_message_id: retry.bundle_message_id.clone(),
                             notice_message_id: retry.notice_message_id.clone(),
                             error: error_message,
-                            retry: active_retry,
+                            retry: retry.retained_for_retry(),
                         }
                     } else {
                         GroupHistoryShareOutcome::BundleNotSent {
                             bundle_message_id: retry.bundle_message_id.clone(),
                             error: error_message,
-                            retry: active_retry,
+                            retry: retry.retained_for_retry(),
                         }
                     };
                 }
@@ -3016,14 +3015,14 @@ impl<'a> Groups<'a> {
                                 notice_message_id: retry.notice_message_id.clone(),
                                 error,
                                 code: retry_code.clone(),
-                                retry: active_retry,
+                                retry: retry.retained_for_retry(),
                             }
                         } else {
                             GroupHistoryShareOutcome::BundleRetryableRejection {
                                 bundle_message_id: retry.bundle_message_id.clone(),
                                 error,
                                 code: retry_code.clone(),
-                                retry: active_retry,
+                                retry: retry.retained_for_retry(),
                             }
                         }
                     } else if notice_stage {
@@ -3046,12 +3045,12 @@ impl<'a> Groups<'a> {
                         GroupHistoryShareOutcome::NoticeIndeterminate {
                             bundle_message_id: retry.bundle_message_id.clone(),
                             notice_message_id: retry.notice_message_id.clone(),
-                            retry: active_retry,
+                            retry: retry.retained_for_retry(),
                         }
                     } else {
                         GroupHistoryShareOutcome::BundleIndeterminate {
                             bundle_message_id: retry.bundle_message_id.clone(),
-                            retry: active_retry,
+                            retry: retry.retained_for_retry(),
                         }
                     };
                 }
@@ -3064,7 +3063,7 @@ impl<'a> Groups<'a> {
             let Some(fanout) = send.recipient_fanout else {
                 return GroupHistoryShareOutcome::BundleIndeterminate {
                     bundle_message_id: retry.bundle_message_id.clone(),
-                    retry: active_retry,
+                    retry: retry.retained_for_retry(),
                 };
             };
             if fanout.is_partial() {
@@ -3072,7 +3071,7 @@ impl<'a> Groups<'a> {
                     bundle_message_id: retry.bundle_message_id.clone(),
                     encrypted_devices: fanout.encrypted,
                     addressed_devices: fanout.addressed,
-                    retry: active_retry,
+                    retry: retry.retained_for_retry(),
                 };
             }
             // Checkpoint the ACK before any await in the notice stage.

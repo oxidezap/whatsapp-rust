@@ -174,6 +174,11 @@ impl GroupHistoryRetryToken {
             message_count: self.message_count,
         }
     }
+
+    #[inline(never)]
+    pub(crate) fn retained_for_retry(&self) -> Self {
+        self.clone()
+    }
 }
 
 pub(crate) fn group_history_bundle_fits_current_limits(
