@@ -179,22 +179,16 @@ pub trait RelayTransport: crate::sync_marker::MaybeSendSync {
 /// Both are derived rather than invented, and *which* credential is which matters: the relay block
 /// carries two separately indexed token sets and swapping them is a call that will not connect.
 ///
-/// - `ice_ufrag` is [`endpoint_ice_ufrag`](crate::voip_control::relay_parse::endpoint_ice_ufrag):
-///   base64 of the selected endpoint's `<auth_token>`, indexed by its `auth_token_id`, falling
-///   back to the allocate `<token>` only when the relay carried no auth token, as WA Web does.
+/// - `ice_ufrag` is [`endpoint_ice_ufrag`](crate::voip_control::relay_parse::endpoint_ice_ufrag)
+///   of the selected endpoint's tokens; its doc says which token it picks and why.
 /// - `ice_pwd` is the relay `<key>` in the ASCII base64 form it arrived in -- the same bytes the
 ///   engine keys STUN MESSAGE-INTEGRITY with.
-///
-/// The `<token>` beside them, indexed by `token_id`, is the STUN *allocation* credential and goes
-/// on the wire as `RELAY-TOKEN`. When an auth token exists, a ufrag built from the allocate token
-/// instead is refused at the browser's first connectivity check, which surfaces as a call that
-/// will not connect rather than as anything resembling a bad credential -- so it is worth naming
-/// here rather than leaving to be inferred from a neighbouring field name.
 #[derive(Clone)]
 pub struct RelayEndpointParams {
     /// Where the relay is.
     pub addr: SocketAddr,
-    /// `a=ice-ufrag` for a synthetic SDP answer.
+    /// `a=ice-ufrag` for a synthetic SDP answer. Credential material: with no auth token it is
+    /// the relay allocation token.
     pub ice_ufrag: String,
     /// `a=ice-pwd` for a synthetic SDP answer. Live credential material.
     pub ice_pwd: String,
@@ -219,13 +213,13 @@ impl RelayEndpointParams {
     }
 }
 
-// Manual Debug: `ice_pwd` is the relay key, and this struct is the kind of thing a `{:?}` in a
+// Manual Debug: `ice_pwd` is the relay key and `ice_ufrag` may be the relay token, and this struct is the kind of thing a `{:?}` in a
 // transport implementation reaches for. Matches the redaction `RelayData` and `CallConfig` apply.
 impl core::fmt::Debug for RelayEndpointParams {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RelayEndpointParams")
             .field("addr", &self.addr)
-            .field("ice_ufrag", &self.ice_ufrag)
+            .field("ice_ufrag", &"[redacted]")
             .field("ice_pwd", &"[redacted]")
             .finish()
     }
@@ -329,6 +323,17 @@ mod tests {
             RelayEndpointParams::from_spec(&spec_with_tokens(vec![0x11, 0x22, 0x33], Vec::new()))
                 .expect("endpoint");
         assert_eq!(without_auth.ice_ufrag, "ESIz");
+    }
+
+    #[test]
+    fn debug_redacts_both_ice_credentials() {
+        let params =
+            RelayEndpointParams::from_spec(&spec_with_tokens(vec![0x11, 0x22, 0x33], Vec::new()))
+                .expect("endpoint");
+        let debug = format!("{params:?}");
+        assert!(!debug.contains(&params.ice_ufrag), "{debug}");
+        assert!(!debug.contains(&params.ice_pwd), "{debug}");
+        assert!(debug.contains("198.51.100.9:3480"), "{debug}");
     }
 
     #[test]

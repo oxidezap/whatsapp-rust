@@ -564,6 +564,12 @@ pub fn token_to_ice_ufrag(token_bytes: &[u8]) -> String {
 /// `authToken` is null when `auth_tokens` is absent or `auth_token_id` is out of range. An
 /// offer ack without `<auth_token>` children (the shape an Android login sees) therefore still
 /// gets a ufrag the relay accepts instead of an empty one.
+///
+/// The two are separately indexed sets (`auth_token_id` and `token_id`), and the `<token>` is
+/// the STUN allocation credential that goes on the wire as `RELAY-TOKEN`. When an auth token
+/// exists, a ufrag built from the allocate token instead is refused at the browser's first
+/// connectivity check, which surfaces as a call that will not connect rather than as a bad
+/// credential.
 pub fn endpoint_ice_ufrag(auth_token: &[u8], relay_token: &[u8]) -> String {
     if auth_token.is_empty() {
         token_to_ice_ufrag(relay_token)
