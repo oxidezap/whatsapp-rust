@@ -8,4 +8,4 @@ CREATE TABLE wasa_active_roots (
     root_history TEXT NOT NULL DEFAULT '{"known":{},"retired":[]}',
     PRIMARY KEY (device_id, bot_jid),
     FOREIGN KEY(device_id) REFERENCES device(id) ON DELETE CASCADE
-);
+) WITHOUT ROWID;
