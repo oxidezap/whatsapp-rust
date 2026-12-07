@@ -373,14 +373,14 @@ impl<'a> GroupControl<'a> {
                         heartbeat_call_id,
                     );
                     if consecutive_failures >= WAITING_ROOM_HEARTBEAT_MAX_CONSECUTIVE_FAILURES {
-                        client.call_registry().send_call_event_if_current(
+                        // Admission can commit while the failed send was in flight. Give up only
+                        // on a generation still waiting; an admitted call no longer heartbeats.
+                        client.call_registry().end_if_current_in_phase(
                             &heartbeat_call_id,
                             generation,
+                            CallPhase::WaitingRoom,
                             CallEvent::WaitingRoomHeartbeatFailed,
                         );
-                        client
-                            .call_registry()
-                            .remove_if_current(&heartbeat_call_id, generation);
                         break;
                     }
                     continue;

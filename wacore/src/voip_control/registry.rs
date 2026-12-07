@@ -3445,6 +3445,34 @@ impl CallRegistry {
             .is_some()
     }
 
+    /// Publish `event` and remove the call, both only while `generation` still owns this call-id
+    /// in `phase`. One registry claim covers the check, the event and the removal, so a phase
+    /// change committed just before (an admission out of the waiting room, say) wins over a
+    /// terminal decision taken against the old phase. Returns whether the call was removed.
+    pub fn end_if_current_in_phase(
+        &self,
+        call_id: &str,
+        generation: u64,
+        phase: CallPhase,
+        event: CallEvent,
+    ) -> bool {
+        let removed = {
+            let mut map = self.active_calls();
+            let Some(entry) = map
+                .get(call_id)
+                .filter(|entry| entry.generation == generation && entry.session.phase() == phase)
+            else {
+                return false;
+            };
+            if let Some(media) = entry.media.clone() {
+                media.publish(event);
+            }
+            map.remove(call_id)
+        };
+        // `removed` drops here, off-lock, as in `remove_if_current_with_phase`.
+        removed.is_some()
+    }
+
     /// Remove exactly one call generation and return the phase it had at the atomic claim.
     ///
     /// Call-link setup uses the returned phase to distinguish local waiting-room cancellation from
@@ -4824,6 +4852,38 @@ mod tests {
             listener.now_or_never().is_some(),
             "admission wakes the media attachment waiter"
         );
+    }
+
+    #[test]
+    fn a_terminal_waiting_room_decision_spares_an_admitted_call() {
+        let reg = CallRegistry::new();
+        let mut waiting = session("GROUP-CALL");
+        assert!(waiting.transition_to(CallPhase::Calling));
+        assert!(waiting.transition_to(CallPhase::WaitingRoom));
+        let generation = reg.insert_call_link_checked(waiting).expect("call-link");
+        // Admission committed after the heartbeat decided against the waiting room.
+        assert!(reg.transition_if_current("GROUP-CALL", generation, CallPhase::Connecting));
+        assert!(!reg.end_if_current_in_phase(
+            "GROUP-CALL",
+            generation,
+            CallPhase::WaitingRoom,
+            CallEvent::WaitingRoomHeartbeatFailed,
+        ));
+        assert_eq!(reg.phase("GROUP-CALL"), Some(CallPhase::Connecting));
+
+        let mut still_waiting = session("WAITING-CALL");
+        assert!(still_waiting.transition_to(CallPhase::Calling));
+        assert!(still_waiting.transition_to(CallPhase::WaitingRoom));
+        let waiting_generation = reg
+            .insert_call_link_checked(still_waiting)
+            .expect("call-link");
+        assert!(reg.end_if_current_in_phase(
+            "WAITING-CALL",
+            waiting_generation,
+            CallPhase::WaitingRoom,
+            CallEvent::WaitingRoomHeartbeatFailed,
+        ));
+        assert!(reg.generation_of("WAITING-CALL").is_none());
     }
 
     #[test]
