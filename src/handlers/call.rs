@@ -314,14 +314,15 @@ impl StanzaHandler for CallHandler {
                             {
                                 Ok(Some(generation)) => {
                                     call.set_ringing_generation(generation);
-                                    buffered_initial_group_controls = client
+                                    let discarded;
+                                    (buffered_initial_group_controls, discarded) = client
                                         .call_registry()
-                                        .take_initial_group_controls_with_now(
+                                        .take_initial_group_controls_reporting_discards(
                                             call.action.call_id(),
                                             call.action.call_creator(),
                                             || client.runtime.monotonic_time(),
                                         );
-                                    answer_discarded_initial_rekeys(&client).await;
+                                    answer_discarded_initial_rekeys(&client, discarded).await;
                                     false
                                 }
                                 Ok(None) => true,
@@ -475,46 +476,51 @@ impl StanzaHandler for CallHandler {
                                 ) =>
                         {
                             let sender = routed_call_sender(&call);
-                            dispatch_call =
-                                match decrypt_group_epoch_answering(&client, &call, rekey, &sender)
-                                    .await
-                                {
-                                    Ok(raw_epoch) => {
-                                        let buffered = client.buffer_pending_call_link_epoch(
-                                            &rekey.call_id,
-                                            &rekey.call_creator,
-                                            &sender,
-                                            rekey.transaction_id,
-                                            &raw_epoch,
-                                        );
-                                        if buffered.suppresses_dispatch() {
-                                            false
-                                        } else {
-                                            apply_current_decrypted_group_epoch(
-                                                &client, rekey, &sender, &raw_epoch,
-                                            )
-                                            .await;
-                                            false
-                                        }
-                                    }
-                                    Err(error) => {
-                                        warn!(
-                                            "call: rejected encrypted group epoch for {}: {error}",
-                                            rekey.call_id
-                                        );
+                            let (decrypted, answer) =
+                                decrypt_group_epoch_with_answer(&client, &call, rekey, &sender)
+                                    .await;
+                            dispatch_call = match decrypted {
+                                Ok(raw_epoch) => {
+                                    let buffered = client.buffer_pending_call_link_epoch(
+                                        &rekey.call_id,
+                                        &rekey.call_creator,
+                                        &sender,
+                                        rekey.transaction_id,
+                                        &raw_epoch,
+                                    );
+                                    if buffered.suppresses_dispatch() {
+                                        false
+                                    } else {
+                                        apply_current_decrypted_group_epoch(
+                                            &client, rekey, &sender, &raw_epoch,
+                                        )
+                                        .await;
                                         false
                                     }
-                                };
+                                }
+                                Err(error) => {
+                                    warn!(
+                                        "call: rejected encrypted group epoch for {}: {error}",
+                                        rekey.call_id
+                                    );
+                                    false
+                                }
+                            };
+                            send_enc_rekey_answer(&client, rekey, answer).await;
                         }
                         CallAction::GroupUpdate { .. } | CallAction::EncRekey { .. }
                             if group_transition_generation.is_none() =>
                         {
                             let registry = client.call_registry();
-                            let buffered = registry
-                                .buffer_initial_group_control_with_now(call.clone(), || {
-                                    client.runtime.monotonic_time()
-                                });
-                            answer_discarded_initial_rekeys(&client).await;
+                            let (buffered, discarded) = registry
+                                .buffer_initial_group_control_reporting_discards(
+                                    call.clone(),
+                                    || client.runtime.monotonic_time(),
+                                );
+                            answer_discarded_initial_rekeys(&client, discarded).await;
+                            if buffered && matches!(&call.action, CallAction::EncRekey { .. }) {
+                                schedule_initial_rekey_sweep(&client);
+                            }
                             dispatch_call = if buffered {
                                 false
                             } else {
@@ -1328,7 +1334,9 @@ async fn apply_group_control(client: &Client, call: &IncomingCall, generation: u
                 answer_undecrypted_enc_rekey(client, call).await;
                 return false;
             }
-            match decrypt_group_epoch_answering(client, call, rekey, &sender).await {
+            let (decrypted, answer) =
+                decrypt_group_epoch_with_answer(client, call, rekey, &sender).await;
+            match decrypted {
                 Ok(raw_epoch) => {
                     commit_decrypted_group_epoch(client, rekey, generation, &raw_epoch)
                 }
@@ -1339,6 +1347,7 @@ async fn apply_group_control(client: &Client, call: &IncomingCall, generation: u
                     );
                 }
             }
+            send_enc_rekey_answer(client, rekey, answer).await;
             false
         }
         _ => false,
@@ -1393,17 +1402,23 @@ impl std::fmt::Debug for GroupEpochDecryptError {
     }
 }
 
-/// Decrypt an `<enc_rekey>` epoch and answer its stanza the way WA Web does
+/// Decrypt an `<enc_rekey>` epoch and build the answer WA Web gives its stanza
 /// (`WAWebHandleVoipCall` ENC_REKEY branch, `WAWebVoipValidateAndDecryptEnc`):
 /// a receipt once it decrypts, an `enc_rekey_retry` receipt when the Signal
-/// decrypt itself fails, and nothing for a malformed payload.
+/// decrypt itself fails, and nothing for a malformed payload. The caller
+/// commits or buffers the epoch first and sends the answer after, as WA Web
+/// hands the key to its stack before the receipt, so media is not left on the
+/// old key while the receipt write is pending.
 #[cfg(feature = "voip-control")]
-async fn decrypt_group_epoch_answering(
+async fn decrypt_group_epoch_with_answer(
     client: &Client,
     call: &IncomingCall,
     rekey: &GroupCallEncRekey,
     sender: &Jid,
-) -> Result<Zeroizing<Vec<u8>>, GroupEpochDecryptError> {
+) -> (
+    Result<Zeroizing<Vec<u8>>, GroupEpochDecryptError>,
+    Option<wacore_binary::Node>,
+) {
     let result = decrypt_group_epoch(client, rekey, sender).await;
     let answer = match &result {
         Ok(_) => Some(wacore::stanza::group_call::build_enc_rekey_receipt(
@@ -1425,6 +1440,15 @@ async fn decrypt_group_epoch_answering(
         }
         Err(_) => None,
     };
+    (result, answer)
+}
+
+#[cfg(feature = "voip-control")]
+async fn send_enc_rekey_answer(
+    client: &Client,
+    rekey: &GroupCallEncRekey,
+    answer: Option<wacore_binary::Node>,
+) {
     if let Some(answer) = answer
         && let Err(error) = send_node_boxed(client, answer).await
     {
@@ -1433,7 +1457,6 @@ async fn decrypt_group_epoch_answering(
             rekey.call_id
         );
     }
-    result
 }
 
 /// Confirm an `<enc_rekey>` dropped before its decrypt (stale generation, no
@@ -1457,10 +1480,44 @@ async fn answer_undecrypted_enc_rekey(client: &Client, call: &IncomingCall) {
 /// Confirm buffered `<enc_rekey>` controls the registry dropped before their
 /// offer registered, as for any other rekey dropped before its decrypt.
 #[cfg(feature = "voip-control")]
-async fn answer_discarded_initial_rekeys(client: &Client) {
-    for call in client.call_registry().take_discarded_initial_rekeys() {
+async fn answer_discarded_initial_rekeys(client: &Client, discarded: Vec<IncomingCall>) {
+    for call in discarded {
         answer_undecrypted_enc_rekey(client, &call).await;
     }
+}
+
+/// Answer buffered pre-offer `<enc_rekey>` controls once they expire, even when no later
+/// stanza touches the buffer. One sweeper runs at a time and exits once no rekey is buffered.
+#[cfg(feature = "voip-control")]
+fn schedule_initial_rekey_sweep(client: &Arc<Client>) {
+    if !client.call_registry().claim_initial_rekey_sweep() {
+        return;
+    }
+    let weak = Arc::downgrade(client);
+    let runtime = client.runtime.clone();
+    client.runtime.spawn_detached(Box::pin(async move {
+        loop {
+            runtime
+                .sleep(wacore::voip_control::registry::PENDING_INITIAL_GROUP_CONTROL_TTL)
+                .await;
+            let Some(client) = weak.upgrade() else {
+                return;
+            };
+            let registry = client.call_registry();
+            let expired =
+                registry.take_expired_initial_rekeys_with_now(|| client.runtime.monotonic_time());
+            answer_discarded_initial_rekeys(&client, expired).await;
+            if registry.has_pending_initial_rekeys() {
+                continue;
+            }
+            registry.release_initial_rekey_sweep();
+            // A rekey buffered between the check and the release found the sweeper still
+            // claimed; take the claim back for it.
+            if !registry.has_pending_initial_rekeys() || !registry.claim_initial_rekey_sweep() {
+                return;
+            }
+        }
+    }));
 }
 
 #[cfg(feature = "voip-control")]
