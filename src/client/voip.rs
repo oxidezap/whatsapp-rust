@@ -25,8 +25,8 @@ use wacore::types::call::IncomingCall;
 use wacore::types::call::{CallAction, VideoState};
 #[cfg(feature = "voip-control")]
 use wacore::types::group_call::{
-    CallLink, CallLinkJoin, CallLinkMedia, CallLinkPreview, GroupCallUpdate, ScreenShare,
-    ScreenShareState, WaitingRoom,
+    CallLink, CallLinkJoin, CallLinkMedia, CallLinkPreview, ScreenShare, ScreenShareState,
+    WaitingRoom,
 };
 #[cfg(feature = "voip-control")]
 use wacore::voip_control::control::VideoControl;
@@ -59,13 +59,15 @@ const RELAY_PROVIDER_TIMEOUT: Duration = Duration::from_secs(15);
 const WAITING_ROOM_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 #[cfg(feature = "voip-control")]
 const WAITING_ROOM_HEARTBEAT_MAX_CONSECUTIVE_FAILURES: u8 = 3;
-#[cfg(feature = "voip-control")]
-pub(crate) use crate::voip::call_link_pending::PendingCallLinkBuffer;
+#[cfg(all(test, feature = "voip-control"))]
+use crate::voip::call_link_pending::PendingCallLinkBuffer;
 #[cfg(all(test, feature = "voip-control"))]
 use crate::voip::call_link_pending::{
     MAX_PENDING_CALL_LINK_SATURATION_FINGERPRINTS, MAX_PENDING_CALL_LINK_TRANSITION_BYTES,
     MAX_PENDING_CALL_LINK_TRANSITIONS,
 };
+#[cfg(all(test, feature = "voip-control"))]
+use wacore::types::group_call::GroupCallUpdate;
 
 /// Opaque call-control handle obtained via [`Client::voip`]. Borrows the client;
 /// kept as a newtype so the surface can grow without breaking callers.
@@ -301,18 +303,6 @@ impl Client {
     }
 
     #[cfg(feature = "voip-control")]
-    pub(crate) fn pending_call_link_control_candidate(
-        &self,
-        call_id: &str,
-        call_creator: &Jid,
-        sender: &Jid,
-    ) -> bool {
-        self.voip_state()
-            .direct
-            .pending_call_link_control_candidate(call_id, call_creator, sender)
-    }
-
-    #[cfg(feature = "voip-control")]
     pub(crate) fn bind_pending_call_link_join_ack(&self, response: &wacore_binary::NodeRef<'_>) {
         self.voip_state()
             .direct
@@ -326,7 +316,7 @@ impl Client {
             .prepare_pending_call_link_join_retry(call_id)
     }
 
-    #[cfg(feature = "voip-control")]
+    #[cfg(all(test, feature = "voip-control"))]
     pub(crate) fn buffer_pending_call_link_update(
         &self,
         update: &GroupCallUpdate,
@@ -337,7 +327,7 @@ impl Client {
             .buffer_pending_call_link_update(update, sender)
     }
 
-    #[cfg(feature = "voip-control")]
+    #[cfg(all(test, feature = "voip-control"))]
     pub(crate) fn buffer_pending_call_link_epoch(
         &self,
         call_id: &str,
@@ -367,7 +357,7 @@ impl Client {
             .buffer_pending_call_link_terminate(call_id, call_creator, sender)
     }
 
-    #[cfg(feature = "voip-control")]
+    #[cfg(all(test, feature = "voip-control"))]
     pub(crate) async fn retain_or_apply_pending_call_link_terminate(
         &self,
         call_id: &str,
@@ -380,7 +370,7 @@ impl Client {
             .await
     }
 
-    #[cfg(feature = "voip-control")]
+    #[cfg(all(test, feature = "voip-control"))]
     pub(crate) fn buffer_pending_call_link_waiting_room(
         &self,
         room: &WaitingRoom,

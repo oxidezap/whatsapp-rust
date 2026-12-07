@@ -271,8 +271,9 @@ pub fn disconnect(host: &dyn DirectCallHost) {
     super::facade::drain_direct_pending(host);
 }
 
+pub use super::call_ingress::{CallNotice, Ingested};
 pub use super::direct_ingress::ingest_direct_call as ingest;
-pub use super::direct_ingress::{AckOwnership, Ingested, ingest_call};
+pub use super::direct_ingress::{AckOwnership, ingest_call};
 
 /// Send termination through the same generation-fenced path as native call control.
 pub async fn terminate(

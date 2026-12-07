@@ -32,6 +32,7 @@ compile_error!(
 );
 
 pub mod audio;
+pub(crate) mod call_ingress;
 pub(crate) mod call_link_pending;
 pub mod direct;
 mod direct_client;

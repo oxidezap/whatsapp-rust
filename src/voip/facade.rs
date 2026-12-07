@@ -2490,11 +2490,7 @@ impl SetupStop {
     }
 }
 
-fn fail_pending_outgoing(client: &Client, call_id: &str, generation: u64) {
-    fail_pending_outgoing_with(client, call_id, generation, None);
-}
-
-/// The same teardown, with the reason the media path never came up.
+/// Tear down a pending or attached generation, with the reason the media path never came up.
 ///
 /// `wait_ended()` resolving is all a caller used to get from this, which says a call is over and
 /// not that it never started -- so a setup failure was indistinguishable from an ordinary remote
@@ -2511,15 +2507,6 @@ fn fail_pending_outgoing(client: &Client, call_id: &str, generation: u64) {
 ///
 /// A terminal stanza (`<reject>`, `<terminate>`) passes `None`: that is a call the peer ended, not
 /// a relay that failed, and dressing it as one would be a worse lie than saying nothing.
-fn fail_pending_outgoing_with(
-    client: &Client,
-    call_id: &str,
-    generation: u64,
-    reason: Option<String>,
-) {
-    fail_pending_outgoing_host(client, call_id, generation, reason)
-}
-
 fn fail_pending_outgoing_host(
     client: &dyn DirectCallHost,
     call_id: &str,
@@ -2549,15 +2536,17 @@ fn fail_pending_outgoing_host(
 /// task, drains a still-dormant pending-outgoing entry, and notifies `ended` so
 /// `CallHandle::wait_ended()` resolves instead of hanging until an unrelated relay timeout. A no-op
 /// for a call_id we don't track.
+#[cfg(test)]
 pub(crate) fn terminate_call(client: &Client, call_id: &str) {
     if let Some(generation) = client.call_registry().generation_of(call_id) {
-        fail_pending_outgoing(client, call_id, generation);
+        terminate_direct_local(client, call_id, generation);
     }
 }
 
 /// Tear down only the generation whose terminal stanza was authorized.
+#[cfg(test)]
 pub(crate) fn terminate_call_if_current(client: &Client, call_id: &str, generation: u64) {
-    fail_pending_outgoing(client, call_id, generation);
+    terminate_direct_local(client, call_id, generation);
 }
 
 pub(crate) fn terminate_direct_local(client: &dyn DirectCallHost, call_id: &str, generation: u64) {
@@ -4761,13 +4750,13 @@ impl CallHandle {
             .ok_or(CallError::Media("call no longer active"))?;
         let _transition_guard = transition_lock.lock().await;
         self.ensure_current()?;
-        self.resume_video_under_transition_locks(&client, Arc::new(source), Arc::new(sink))
+        self.resume_video_under_transition_locks(&*client, Arc::new(source), Arc::new(sink))
             .await
     }
 
     async fn resume_video_under_transition_locks(
         &self,
-        client: &Client,
+        client: &dyn DirectCallHost,
         source: Arc<dyn VideoSource>,
         sink: Arc<dyn VideoSink>,
     ) -> Result<(), CallError> {
@@ -4911,7 +4900,7 @@ impl CallHandle {
         {
             return match role {
                 VideoUpgradeRole::Initiate => {
-                    self.resume_video_under_transition_locks(&client, source, sink)
+                    self.resume_video_under_transition_locks(&*client, source, sink)
                         .await
                 }
                 VideoUpgradeRole::Accept(_) => Err(CallError::VideoUpgradeExpired),
@@ -8003,7 +7992,7 @@ mod tests {
     ///
     /// `attach_outgoing_relay` removes the `PendingOutgoing` on its way in, so by the time the
     /// backend's `open` gives up on the dial there is no pending entry left for the relay
-    /// waiter's `fail_pending_outgoing_with` to publish through. The held session still
+    /// waiter's `fail_pending_outgoing_host` to publish through. The held session still
     /// publishes, so the reason is said on the handle's own stream or nowhere.
     ///
     /// Through a `connect()` that refuses rather than one that stalls, deliberately. The stalling
@@ -12238,7 +12227,7 @@ mod tests {
     /// A refusing transport provider reaches the handle, not only the log.
     ///
     /// The regression this pins is subtle and was live: publishing the reason from
-    /// `fail_pending_outgoing_with` looks right and cannot work, because `attach_outgoing_relay`
+    /// `fail_pending_outgoing_host` looks right and cannot work, because `attach_outgoing_relay`
     /// takes the pending entry out of the map on its way in -- so by the time the relay waiter
     /// tries, the `ev_tx` it needs has already been dropped with the entry. The event has to be
     /// sent from inside `attach_outgoing_relay`, which is the last place that still holds it.

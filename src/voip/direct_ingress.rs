@@ -1,5 +1,6 @@
 //! Direct-call ingress shared by the native dispatcher and external socket adapters.
 
+use super::call_ingress::Ingested;
 use super::direct::DirectCallHost;
 use crate::client::CallError;
 use log::{debug, warn};
@@ -768,25 +769,6 @@ pub enum AckOwnership {
     Engine,
 }
 
-/// What one ingested `<call>` stanza produced.
-#[derive(Debug)]
-#[non_exhaustive]
-pub struct Ingested {
-    /// The authenticated, committed call event to surface, if any.
-    pub call: Option<IncomingCall>,
-    /// Whether the host still owes the stanza its generic `<ack>`.
-    pub ack: AckOwnership,
-}
-
-impl Ingested {
-    fn host(call: Option<IncomingCall>) -> Self {
-        Self {
-            call,
-            ack: AckOwnership::Host,
-        }
-    }
-}
-
 /// Outcome of applying an in-call `<video state>`.
 pub(crate) struct VideoStateIngress {
     /// The transition committed and the stanza may be surfaced.
@@ -1056,28 +1038,43 @@ pub(crate) async fn apply_video_state(
 
 /// Apply a parsed 1:1 stanza for a host that always sends its own generic `<ack>`.
 ///
-/// Kept for hosts written before [`ingest_call`]: stanzas whose ack the engine must own (a typed
-/// `<video>` ack) are refused unapplied, as they always were, so such a host never double-acks.
-/// New hosts call [`ingest_call`] and honour its [`AckOwnership`].
+/// Kept for hosts written before [`ingest_call`]: stanzas whose ack the engine must own (typed
+/// `<video>`, raise-hand, screen-share and waiting-room acks) and group stanzas are refused
+/// unapplied, as they always were, so such a host never double-acks. Offline-replay and
+/// ended-elsewhere notices are dropped. New hosts call [`ingest_call`] and honour its
+/// [`AckOwnership`].
 pub async fn ingest_direct_call(
     host: Arc<dyn DirectCallHost>,
     node: &NodeRef<'_>,
 ) -> Result<Option<IncomingCall>, CallError> {
-    let needs_typed_ack = node.children().is_some_and(|children| {
-        children.iter().any(|child| {
-            CallActionTag::try_from(child.tag.as_ref()) == Ok(CallActionTag::VideoState)
-        })
-    });
-    if needs_typed_ack {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    if super::call_ingress::engine_owns_ack(node) {
         return Err(CallError::Media(
             "this stanza needs an engine-owned typed ack; use direct::ingest_call",
         ));
     }
-    ingest_call(host, node).await.map(|ingested| ingested.call)
+    let Some(call) =
+        parse_call_stanza(node).map_err(|error| CallError::Setup(error.to_string()))?
+    else {
+        return Ok(None);
+    };
+    if super::call_ingress::needs_group_host(&*host, &call) {
+        return Err(CallError::Media(
+            "external call control currently supports 1:1 calls only",
+        ));
+    }
+    Ok(super::call_ingress::ingest_stanza(host, node, true)
+        .await
+        .call)
 }
 
 /// Apply one `<call>` stanza received by the host. The returned [`Ingested::ack`] says whether
 /// the host still owes the stanza its generic `<ack>`.
+///
+/// Group stanzas need a host whose [`DirectCallHost::as_group_host`] returns one; any other host
+/// gets them refused unapplied, with the ack left to it.
 pub async fn ingest_call(
     host: Arc<dyn DirectCallHost>,
     node: &NodeRef<'_>,
@@ -1085,92 +1082,15 @@ pub async fn ingest_call(
     if !host.is_connected() {
         return Err(CallError::Connect("host is disconnected".into()));
     }
-    let epoch = host.call_state().epoch();
-    let Some(mut call) =
-        parse_call_stanza(node).map_err(|error| CallError::Setup(error.to_string()))?
-    else {
-        return Ok(Ingested::host(None));
-    };
-    if call.group.is_some()
-        || host.call_registry().is_group_call(call.action.call_id())
-        || !matches!(
-            &call.action,
-            CallAction::Offer {
-                group_jid: None,
-                ..
-            } | CallAction::PreAccept { .. }
-                | CallAction::Accept { .. }
-                | CallAction::Reject { .. }
-                | CallAction::Terminate { .. }
-                | CallAction::Transport { .. }
-                | CallAction::RelayLatency { .. }
-                | CallAction::VideoState { .. }
-        )
+    if host.as_group_host().is_none()
+        && let Ok(Some(call)) = parse_call_stanza(node)
+        && super::call_ingress::needs_group_host(&*host, &call)
     {
         return Err(CallError::Media(
-            "external call control currently supports 1:1 calls only",
+            "group call stanzas need a host implementing GroupCallHost",
         ));
     }
-    let terminal_generation = host.call_registry().generation_of(call.action.call_id());
-    let (answer, alias) = match authorize_answer(&*host, &mut call, node).await {
-        AnswerAuthorization::Continue { answer, alias } => (answer, alias),
-        AnswerAuthorization::Observe => return Ok(Ingested::host(Some(call))),
-        AnswerAuthorization::Ignore => return Ok(Ingested::host(None)),
-    };
-    if host.call_state().ensure_epoch(epoch).is_err() {
-        return Ok(Ingested::host(None));
-    }
-    let mut offer = if matches!(&call.action, CallAction::Offer { .. }) {
-        if call.offline {
-            return Ok(Ingested::host(None));
-        }
-        let Some(token) = host
-            .call_registry()
-            .admit_incoming_offer(call.action.call_id())
-        else {
-            return Ok(Ingested::host(None));
-        };
-        call.set_ringing_generation(token);
-        let pending = PendingOffer::new(host.call_registry(), call.action.call_id(), token);
-        if let Err(error) = send_offer_receipt(&*host, &call).await {
-            warn!("call: failed to send offer ack receipt: {error}");
-        }
-        Some(pending)
-    } else {
-        None
-    };
-    learn_offer_identity(&*host, &call).await?;
-    if !host.is_connected() || host.call_state().ensure_epoch(epoch).is_err() {
-        return Ok(Ingested::host(None));
-    }
-    if !apply_answer(&host, &call, node, answer.as_ref(), alias.as_ref()).await
-        || host.call_state().ensure_epoch(epoch).is_err()
-    {
-        return Ok(Ingested::host(None));
-    }
-    if matches!(&call.action, CallAction::VideoState { .. }) {
-        let video = apply_video_state(&*host, &call, node).await;
-        return Ok(Ingested {
-            call: video.dispatch.then_some(call),
-            ack: video.ack,
-        });
-    }
-    if matches!(&call.action, CallAction::Terminate { .. }) {
-        host.call_registry().take_ringing(call.action.call_id());
-    }
-    if (matches!(&call.action, CallAction::Terminate { .. })
-        || matches!(&call.action, CallAction::Reject { .. } if !reject_is_device_busy(&call.action)))
-        && let Some(generation) = terminal_generation
-    {
-        super::direct::terminate_local_if_current(&*host, call.action.call_id(), generation);
-    }
-    if offer.as_ref().is_some_and(|pending| !pending.is_current()) {
-        return Ok(Ingested::host(None));
-    }
-    if let Some(pending) = &mut offer {
-        pending.retain();
-    }
-    Ok(Ingested::host(Some(call)))
+    Ok(super::call_ingress::ingest_stanza(host, node, true).await)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1880,5 +1800,110 @@ mod tests {
                 .is_current("DIRECT-INGRESS", generation)
         );
         assert!(host.sent.lock().expect("sent").is_empty());
+    }
+
+    #[tokio::test]
+    async fn generic_ingest_reports_offline_and_elsewhere_outcomes_as_notices() {
+        use crate::voip::call_ingress::CallNotice;
+        let host = Host::new();
+        let offline = NodeBuilder::new("call")
+            .attr("id", "OFFLINE-NOTICE")
+            .attr("from", peer())
+            .attr("offline", "1")
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("offer")
+                .attr("call-id", "DIRECT-INGRESS")
+                .attr("call-creator", peer())
+                .build()])
+            .build();
+        let ingested = ingest_call(host.clone(), &offline.as_node_ref())
+            .await
+            .expect("offline offer");
+        assert!(ingested.call.is_none());
+        assert_eq!(ingested.ack, AckOwnership::Host);
+        assert!(matches!(
+            ingested.notices.as_slice(),
+            [CallNotice::Missed(_)]
+        ));
+
+        let offer = stanza("offer", peer().with_device(2), peer(), &[]);
+        assert!(
+            ingest_call(host.clone(), &offer.as_node_ref())
+                .await
+                .expect("offer")
+                .call
+                .is_some()
+        );
+        let elsewhere = stanza(
+            "terminate",
+            peer().with_device(2),
+            peer(),
+            &[("reason", "accepted_elsewhere")],
+        );
+        let ingested = ingest_call(host.clone(), &elsewhere.as_node_ref())
+            .await
+            .expect("terminate");
+        assert!(matches!(
+            ingested.notices.as_slice(),
+            [CallNotice::EndedElsewhere(_)]
+        ));
+        assert!(!host.call_registry().is_ringing("DIRECT-INGRESS"));
+    }
+
+    #[tokio::test]
+    async fn typed_controls_are_acked_by_the_engine_even_without_a_call() {
+        let host = Host::new();
+        let mut node = wacore::stanza::group_call::build_screen_share(
+            "DIRECT-INGRESS",
+            &own(),
+            &peer(),
+            "SHARE-IN",
+            wacore::types::group_call::ScreenShareState::Started,
+            None,
+        )
+        .expect("screen share");
+        node.attrs.insert("from", peer().with_device(2));
+        node.attrs.insert("t", "1766847151");
+        let ingested = ingest_call(host.clone(), &node.as_node_ref())
+            .await
+            .expect("screen share");
+        assert_eq!(ingested.ack, AckOwnership::Engine);
+        assert!(ingested.call.is_none());
+        let sent = host.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].tag.as_ref(), "ack");
+        assert_eq!(
+            sent[0]
+                .as_node_ref()
+                .get_attr("type")
+                .map(|value| value.as_str().into_owned()),
+            Some("screen_share".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_without_group_support_refuses_group_stanzas_unapplied() {
+        let host = Host::new();
+        let mut node = wacore::stanza::group_call::build_raise_hand(
+            "DIRECT-INGRESS",
+            &own(),
+            &peer(),
+            "HAND-IN",
+            true,
+        )
+        .expect("raise hand");
+        node.attrs
+            .insert("from", Jid::new("DIRECT-INGRESS", Server::Call));
+        node.attrs.insert("t", "1766847151");
+        assert!(
+            parse_call_stanza(&node.as_node_ref())
+                .expect("parses")
+                .is_some()
+        );
+        assert!(matches!(
+            ingest_call(host.clone(), &node.as_node_ref()).await,
+            Err(CallError::Media(_))
+        ));
+        assert!(host.sent.lock().unwrap().is_empty());
     }
 }
