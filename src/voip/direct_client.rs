@@ -96,6 +96,11 @@ impl DirectCallHost for Client {
         if peer.server == Server::Lid {
             return Ok(peer.clone());
         }
+        // Cache-aside: a durable mapping counts even while the in-process cache is cold, because
+        // device discovery below can answer from a warm device list without learning it again.
+        if let Some(lid) = self.resolve_recipient_to_lid(peer).await {
+            return Ok(lid);
+        }
         if let Some(lid) = self.lid_pn_cache.get_current_lid(&peer.user).await {
             return Ok(Jid::new(lid.as_str(), Server::Lid));
         }
@@ -409,6 +414,37 @@ mod tests {
             .expect("raw ack remains a successful host result");
         assert_eq!(received, ack);
         assert!(client.try_register_ack_waiter("DIRECT-ERROR").is_some());
+    }
+
+    #[tokio::test]
+    async fn resolve_peer_reads_a_durable_mapping_the_in_process_cache_lacks() {
+        use wacore::store::traits::LidPnMappingEntry;
+        let client = crate::test_utils::create_test_client().await;
+        client
+            .persistence_manager
+            .backend()
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: "100000000000077".into(),
+                phone_number: "15550000077".into(),
+                created_at: 0,
+                updated_at: 0,
+                learning_source: "test".into(),
+            })
+            .await
+            .expect("durable mapping");
+        assert!(
+            client
+                .lid_pn_cache
+                .get_current_lid("15550000077")
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            DirectCallHost::resolve_peer(&*client, &Jid::pn("15550000077"))
+                .await
+                .expect("resolved from the durable mapping"),
+            Jid::lid("100000000000077")
+        );
     }
 
     #[tokio::test]
