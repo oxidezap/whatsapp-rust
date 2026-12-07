@@ -21,7 +21,8 @@ use wacore::store::Device as CoreDevice;
 use wacore::store::error::{Result, StoreError};
 use wacore::store::traits::*;
 use wacore::types::labels::{
-    ChatLabel, ChatLabelsView, LabelCommit, LabelMutationOp, build_chat_labels_view,
+    ChatLabel, ChatLabelsView, LabelCommit, LabelMutationOp, build_all_chat_labels_view,
+    build_chat_labels_view,
 };
 use wacore_binary::Jid;
 
@@ -794,6 +795,7 @@ fn load_label_version(
 fn read_sqlite_chat_labels(
     conn: &mut SqliteConnection,
     device_id: i32,
+    custom_only: bool,
 ) -> QueryResult<ChatLabelsView> {
     use diesel::connection::DefaultLoadingMode;
     use diesel::sql_types::{Integer, Text};
@@ -851,12 +853,21 @@ fn read_sqlite_chat_labels(
         raw_labels.clear();
         raw_memberships.clear();
     }
-    Ok(build_chat_labels_view(
-        version.hash_state().as_ref(),
-        Some((label_state.version, label_state.complete)),
-        raw_labels,
-        raw_memberships,
-    ))
+    if custom_only {
+        Ok(build_chat_labels_view(
+            version.hash_state().as_ref(),
+            Some((label_state.version, label_state.complete)),
+            raw_labels,
+            raw_memberships,
+        ))
+    } else {
+        Ok(build_all_chat_labels_view(
+            version.hash_state().as_ref(),
+            Some((label_state.version, label_state.complete)),
+            raw_labels,
+            raw_memberships,
+        ))
+    }
 }
 
 #[inline(never)]
@@ -3324,9 +3335,10 @@ impl SqliteStore {
     }
 
     #[inline(never)]
-    pub fn read_chat_labels_for_device(
+    fn read_chat_labels_for_device_inner(
         &self,
         device_id: i32,
+        custom_only: bool,
     ) -> StoreFuture<'_, Result<ChatLabelsView>> {
         Box::pin(async move {
             // Reuse `read_erased::<bool>` so
@@ -3337,7 +3349,8 @@ impl SqliteStore {
             let slot_writer = Arc::clone(&slot);
             self.read_erased(
                 Box::new(move |conn| -> Result<bool> {
-                    let view = read_sqlite_chat_labels(conn, device_id).map_err(database_error)?;
+                    let view = read_sqlite_chat_labels(conn, device_id, custom_only)
+                        .map_err(database_error)?;
                     let mut guard = slot_writer
                         .lock()
                         .map_err(|_| StoreError::Database("chat labels mutex poisoned".into()))?;
@@ -3354,6 +3367,20 @@ impl SqliteStore {
                 .take()
                 .ok_or_else(|| StoreError::Database("missing chat labels result".into()))
         })
+    }
+
+    pub fn read_chat_labels_for_device(
+        &self,
+        device_id: i32,
+    ) -> StoreFuture<'_, Result<ChatLabelsView>> {
+        self.read_chat_labels_for_device_inner(device_id, true)
+    }
+
+    pub fn read_all_chat_labels_for_device(
+        &self,
+        device_id: i32,
+    ) -> StoreFuture<'_, Result<ChatLabelsView>> {
+        self.read_chat_labels_for_device_inner(device_id, false)
     }
 
     async fn get_app_state_mutation_mac_for_device(
@@ -4243,6 +4270,10 @@ impl AppSyncStore for SqliteStore {
 
     async fn read_chat_labels(&self) -> Result<ChatLabelsView> {
         self.read_chat_labels_for_device(self.device_id).await
+    }
+
+    async fn read_all_chat_labels(&self) -> Result<ChatLabelsView> {
+        self.read_all_chat_labels_for_device(self.device_id).await
     }
 }
 
