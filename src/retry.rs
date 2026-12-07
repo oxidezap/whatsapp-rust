@@ -260,7 +260,7 @@ fn history_retry_recipient_allowed(
 struct HistoryRetryPolicyContext {
     metadata: crate::features::GroupMetadata,
     limits: crate::features::GroupHistoryLimits,
-    post_join_threshold: Option<u64>,
+    post_join_window: Option<(u64, std::num::NonZeroU64)>,
 }
 
 async fn resolve_history_retry_policy(
@@ -274,15 +274,18 @@ async fn resolve_history_retry_policy(
             Ok(HistoryRetryPolicyContext {
                 metadata,
                 limits,
-                post_join_threshold: None,
+                post_join_window: None,
             })
         }
-        crate::features::GroupHistoryShareKind::PostJoin => {
+        crate::features::GroupHistoryShareKind::PostJoin { newest_timestamp } => {
             let (metadata, post_join_limits) = groups.group_history_post_join_context(chat).await?;
             Ok(HistoryRetryPolicyContext {
                 metadata,
                 limits: post_join_limits.limits,
-                post_join_threshold: Some(post_join_limits.new_user_threshold_seconds),
+                post_join_window: Some((
+                    post_join_limits.new_user_threshold_seconds,
+                    newest_timestamp,
+                )),
             })
         }
     }
@@ -317,15 +320,15 @@ fn validate_history_bundle_audience(
                         .any(|jid| crate::send::same_group_user(jid, recipient, routing))
                 });
                 member_matches
-                    && match policy.post_join_threshold {
-                        Some(threshold) => {
-                            crate::features::group_history_post_join_audience_is_current(
-                                std::slice::from_ref(member),
-                                std::slice::from_ref(&member.jid),
+                    && match policy.post_join_window {
+                        Some((threshold, newest_timestamp)) => {
+                            crate::features::post_join_history_fits_join_time(
+                                member,
                                 own_pn,
                                 own_lid,
                                 now,
                                 threshold,
+                                newest_timestamp,
                             )
                         }
                         None => true,
@@ -352,13 +355,13 @@ fn post_join_retry_accepts_companions_and_verified_aliases() {
     member.details = Some(Box::new(details));
     let mut metadata = GroupMetadata::new("123@g.us".parse().unwrap());
     metadata.participants.push(member);
-    let policy = HistoryRetryPolicyContext {
+    let mut policy = HistoryRetryPolicyContext {
         metadata,
         limits: GroupHistoryLimits {
             max_messages: 10,
             time_window_seconds: 1000,
         },
-        post_join_threshold: Some(100),
+        post_join_window: Some((100, std::num::NonZeroU64::new(950).unwrap())),
     };
     let routing = wacore::client::context::GroupRoutingInfo::with_lid_to_pn_map(
         vec![pn.clone()],
@@ -398,6 +401,35 @@ fn post_join_retry_accepts_companions_and_verified_aliases() {
         )
         .is_ok()
     );
+    policy.metadata.participants[0]
+        .details
+        .as_mut()
+        .unwrap()
+        .group_history_sent = Some(true);
+    assert!(
+        validate_history_bundle_audience(
+            &policy,
+            &[pn.clone(), lid.clone()],
+            &routing,
+            Some(&own),
+            None,
+            1000
+        )
+        .is_ok()
+    );
+    policy.post_join_window = Some((100, std::num::NonZeroU64::new(951).unwrap()));
+    assert!(
+        validate_history_bundle_audience(
+            &policy,
+            &[pn.clone(), lid.clone()],
+            &routing,
+            Some(&own),
+            None,
+            1000
+        )
+        .is_err()
+    );
+    policy.post_join_window = Some((100, std::num::NonZeroU64::new(950).unwrap()));
     let unmapped = wacore::client::context::GroupRoutingInfo::new(
         vec![pn.clone()],
         wacore::types::message::AddressingMode::Pn,
@@ -1406,7 +1438,7 @@ impl Client {
         &self,
         stanza: wacore::session_engine::publication::CommittingSignal<Node>,
     ) -> Result<(), SendError> {
-        let confirmation = self.confirm_signal_state_pre_wire().await?;
+        let confirmation = self.confirm_signal_state_pre_wire(None).await?;
         self.send_node(stanza.confirm(confirmation).into_payload())
             .await?;
         Ok(())
@@ -1623,7 +1655,7 @@ impl Client {
         drop(session_guard);
         drop(account_guard);
         if let Some(provenance) = history_provenance {
-            let confirmation = self.confirm_signal_state_pre_wire().await?;
+            let confirmation = self.confirm_signal_state_pre_wire(None).await?;
             let own = self.persistence_manager.get_device_snapshot();
             if !crate::features::account_matches_owner(
                 &own,
@@ -4346,7 +4378,9 @@ mod tests {
             },
             make_provenance(
                 HistoryPayloadKind::Notice,
-                crate::features::GroupHistoryShareKind::PostJoin,
+                crate::features::GroupHistoryShareKind::PostJoin {
+                    newest_timestamp: std::num::NonZeroU64::new(1_700_000_000).unwrap(),
+                },
             ),
         );
         assert_eq!(
@@ -4817,7 +4851,9 @@ mod tests {
                 group.clone(),
                 "HIST-POSTJOIN-1".into(),
                 HistoryPayloadKind::Bundle,
-                crate::features::GroupHistoryShareKind::PostJoin,
+                crate::features::GroupHistoryShareKind::PostJoin {
+                    newest_timestamp: std::num::NonZeroU64::new(now - 60).unwrap(),
+                },
                 &bundle,
             );
 
@@ -4870,7 +4906,9 @@ mod tests {
                 group.clone(),
                 "HIST-POSTJOIN-2".into(),
                 HistoryPayloadKind::Bundle,
-                crate::features::GroupHistoryShareKind::PostJoin,
+                crate::features::GroupHistoryShareKind::PostJoin {
+                    newest_timestamp: std::num::NonZeroU64::new(now - 60).unwrap(),
+                },
                 &bundle,
             );
 
@@ -4942,7 +4980,12 @@ mod tests {
             group.clone(),
             "HIST-NOTICE-1".into(),
             HistoryPayloadKind::Notice,
-            crate::features::GroupHistoryShareKind::PostJoin,
+            crate::features::GroupHistoryShareKind::PostJoin {
+                newest_timestamp: std::num::NonZeroU64::new(
+                    client.runtime.wall_time_secs_u64() - 60,
+                )
+                .unwrap(),
+            },
             &notice,
         );
 

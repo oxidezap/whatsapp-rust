@@ -38,7 +38,9 @@ pub enum GroupHistorySkipReason {
 pub(crate) enum GroupHistoryShareKind {
     #[default]
     DirectAdd,
-    PostJoin,
+    PostJoin {
+        newest_timestamp: std::num::NonZeroU64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -540,6 +542,7 @@ fn is_shareable_history_text(content: &waproto::whatsapp::Message) -> bool {
 pub(crate) struct SelectedGroupHistory {
     pub messages: Vec<waproto::whatsapp::WebMessageInfo>,
     pub oldest_timestamp: u64,
+    pub newest_timestamp: std::num::NonZeroU64,
 }
 
 /// Keep only well-formed messages from this exact group which fit both
@@ -641,6 +644,7 @@ pub(crate) fn select_group_history_messages_before(
     // for metadata and retry-window checks.
     selected.sort_unstable();
     let oldest_timestamp = selected.last()?.0.0;
+    let newest_timestamp = std::num::NonZeroU64::new(selected.first()?.0.0)?;
     let messages = selected
         .into_iter()
         .map(|std::cmp::Reverse((timestamp, index))| {
@@ -678,6 +682,7 @@ pub(crate) fn select_group_history_messages_before(
     Some(SelectedGroupHistory {
         messages,
         oldest_timestamp,
+        newest_timestamp,
     })
 }
 

@@ -504,7 +504,7 @@ impl Client {
         }
         let participants =
             wacore::session_engine::publication::PreparedSignal::new(participants).begin_commit();
-        let confirmation = self.confirm_signal_state_pre_wire().await?;
+        let confirmation = self.confirm_signal_state_pre_wire(None).await?;
         let participants = participants.confirm(confirmation).into_payload();
         // Discard ciphertext for accounts changed during encryption or flush.
         // Later changes cannot re-encrypt these bytes under a replacement key.

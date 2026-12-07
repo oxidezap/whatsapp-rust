@@ -2185,7 +2185,7 @@ impl Client {
         // (same rule as the DM/group send path); a failure aborts the send.
         let pending_stanza =
             wacore::session_engine::publication::PreparedSignal::new(stanza).begin_commit();
-        let confirmation = self.confirm_signal_state_pre_wire().await?;
+        let confirmation = self.confirm_signal_state_pre_wire(None).await?;
         let stanza = pending_stanza.confirm(confirmation).into_payload();
 
         let ack = stanza
@@ -3040,7 +3040,7 @@ impl Client {
         prepared.node.attrs.insert("device_fanout", "false");
         let pending =
             wacore::session_engine::publication::PreparedSignal::new(prepared.node).begin_commit();
-        let confirmation = self.confirm_signal_state_pre_wire().await?;
+        let confirmation = self.confirm_signal_state_pre_wire(None).await?;
         for target in devices.devices().iter().chain(addressing.encryption()) {
             if !scheduled.identity.unchanged_for(self, &target.user).await {
                 return Ok(());
@@ -3209,7 +3209,7 @@ impl Client {
         mode: crate::features::GroupHistoryShareKind,
     ) -> Result<(), SendError> {
         let groups = crate::features::Groups::new(self);
-        let (metadata, limits, post_join_threshold) = match mode {
+        let (metadata, limits, post_join_window) = match mode {
             crate::features::GroupHistoryShareKind::DirectAdd => {
                 let (metadata, limits) =
                     groups.group_history_context(group).await.map_err(|_| {
@@ -3219,7 +3219,7 @@ impl Client {
                     })?;
                 (metadata, limits, None)
             }
-            crate::features::GroupHistoryShareKind::PostJoin => {
+            crate::features::GroupHistoryShareKind::PostJoin { newest_timestamp } => {
                 let (metadata, post_join_limits) = groups
                     .group_history_post_join_context(group)
                     .await
@@ -3231,20 +3231,23 @@ impl Client {
                 (
                     metadata,
                     post_join_limits.limits,
-                    Some(post_join_limits.new_user_threshold_seconds),
+                    Some((
+                        post_join_limits.new_user_threshold_seconds,
+                        newest_timestamp,
+                    )),
                 )
             }
         };
         let now = self.runtime.wall_time_secs_u64();
         if !message.message_history_bundle.is_unset() {
-            let audience_valid = match post_join_threshold {
+            let audience_valid = match post_join_window {
                 None => recipients.is_some_and(|recipients| {
                     crate::features::group_history_audience_is_current(
                         &metadata.participants,
                         recipients,
                     )
                 }),
-                Some(threshold) => {
+                Some((threshold, newest_timestamp)) => {
                     let own = self.persistence_manager.get_device_snapshot();
                     recipients.is_some_and(|recipients| {
                         crate::features::group_history_post_join_audience_is_current(
@@ -3254,6 +3257,7 @@ impl Client {
                             own.lid.as_ref(),
                             now,
                             threshold,
+                            newest_timestamp,
                         )
                     })
                 }
@@ -3482,7 +3486,9 @@ impl Client {
         // flushes synchronously, and a persistence failure must abort the send
         // rather than transmit an advance we couldn't save.
         let pending_stanza = stanza_to_send.begin_commit();
-        let confirmation = self.confirm_signal_state_pre_wire().await?;
+        let confirmation = self
+            .confirm_signal_state_pre_wire(covered_dm_devices.as_deref())
+            .await?;
         let mut stanza_to_send = pending_stanza.confirm(confirmation).into_payload();
 
         // A borrowed id must not register a phash ack-waiter: the waiter map is
@@ -10353,6 +10359,51 @@ mod tests {
     async fn seed_dm_wire_namespace_state(client: &Arc<Client>) -> (Jid, Jid) {
         let peer_lid: Jid = "555000000000777@lid".parse().unwrap();
         seed_dm_wire_namespace_state_for_peer_lid(client, peer_lid).await
+    }
+
+    #[tokio::test]
+    async fn a_dm_waits_for_its_own_signal_reservation() {
+        use wacore::store::InMemoryBackend;
+
+        let backend = Arc::new(InMemoryBackend::new());
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(backend.clone()).await;
+        let (peer, lid) = seed_dm_wire_namespace_state(&client).await;
+        client
+            .send_message(peer.clone(), wa::Message::text("warm"))
+            .await
+            .expect("warm DM");
+
+        let target = lid.to_protocol_address();
+        let session = client
+            .signal_cache
+            .peek_session(&target, &*backend)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut pending = (*session).clone();
+        pending.reserve_sender_chain_counters(pending.reserved_sender_chain_index());
+        let unrelated = Jid::new("12025550199", Server::Pn).to_protocol_address();
+        client
+            .signal_cache
+            .put_session(&unrelated, pending.clone())
+            .await;
+
+        backend.set_fail_session_writes(true);
+        client
+            .send_message(peer.clone(), wa::Message::text("covered DM"))
+            .await
+            .expect("another conversation's reservation must not delay the send");
+
+        client.signal_cache.put_session(&target, pending).await;
+        let frames_before = transport.sent_count();
+        assert!(
+            client
+                .send_message(peer, wa::Message::text("needs flush"))
+                .await
+                .is_err()
+        );
+        assert_eq!(transport.sent_count(), frames_before);
     }
 
     async fn seed_dm_wire_namespace_state_for_peer_lid(

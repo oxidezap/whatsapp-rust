@@ -264,6 +264,21 @@ fn is_restricted_history_participant(
         || own_lid.is_some_and(|lid| group_participant_matches_jid(member, lid))
 }
 
+fn post_join_recipient_join_time(
+    member: &GroupParticipant,
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+    now: u64,
+    new_user_threshold_seconds: u64,
+) -> Option<u64> {
+    if is_restricted_history_participant(member, own_pn, own_lid) {
+        return None;
+    }
+    let join_time = member.details.as_deref()?.join_time?;
+    (join_time > 0 && join_time <= now && now - join_time <= new_user_threshold_seconds)
+        .then_some(join_time)
+}
+
 fn is_post_join_recipient_eligible(
     member: &GroupParticipant,
     own_pn: Option<&Jid>,
@@ -271,19 +286,25 @@ fn is_post_join_recipient_eligible(
     now: u64,
     new_user_threshold_seconds: u64,
 ) -> bool {
-    if is_restricted_history_participant(member, own_pn, own_lid) {
-        return false;
-    }
-    let Some(details) = member.details.as_deref() else {
-        return false;
-    };
-    if details.group_history_sent == Some(true) {
-        return false;
-    }
-    let Some(join_time) = details.join_time else {
-        return false;
-    };
-    join_time > 0 && join_time <= now && now.saturating_sub(join_time) <= new_user_threshold_seconds
+    member
+        .details
+        .as_deref()
+        .is_some_and(|details| details.group_history_sent != Some(true))
+        && post_join_recipient_join_time(member, own_pn, own_lid, now, new_user_threshold_seconds)
+            .is_some()
+}
+
+// A receipt retry recovers an already authorized bundle, including after its notice.
+pub(crate) fn post_join_history_fits_join_time(
+    member: &GroupParticipant,
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+    now: u64,
+    new_user_threshold_seconds: u64,
+    newest_timestamp: std::num::NonZeroU64,
+) -> bool {
+    post_join_recipient_join_time(member, own_pn, own_lid, now, new_user_threshold_seconds)
+        .is_some_and(|joined| newest_timestamp.get() <= joined)
 }
 
 pub(crate) fn group_history_post_join_audience_is_current(
@@ -293,11 +314,17 @@ pub(crate) fn group_history_post_join_audience_is_current(
     own_lid: Option<&Jid>,
     now: u64,
     new_user_threshold_seconds: u64,
+    newest_timestamp: std::num::NonZeroU64,
 ) -> bool {
     !recipients.is_empty()
         && recipients.iter().all(|recipient| {
             participants.iter().any(|member| {
                 group_participant_matches_jid(member, recipient)
+                    && member
+                        .details
+                        .as_deref()
+                        .and_then(|details| details.join_time)
+                        .is_some_and(|joined| newest_timestamp.get() <= joined)
                     && is_post_join_recipient_eligible(
                         member,
                         own_pn,
@@ -339,6 +366,7 @@ fn select_post_join_history_recipients<'a>(
     Some((eligible, min_join_time))
 }
 
+// Web sends the notice after the bundle ACK, when a receiver may already be marked served.
 pub(crate) fn notice_receivers_are_current(
     message: &wa::Message,
     participants: &[GroupParticipant],
@@ -2660,6 +2688,9 @@ impl<'a> Groups<'a> {
             ));
         };
 
+        let kind = GroupHistoryShareKind::PostJoin {
+            newest_timestamp: selected.newest_timestamp,
+        };
         let message_count = selected.messages.len();
         let history_receivers: Vec<Jid> = history_members
             .iter()
@@ -2714,11 +2745,7 @@ impl<'a> Groups<'a> {
             notice_message_id.clone(),
             message_count,
         )
-        .with_context(
-            GroupHistoryShareKind::PostJoin,
-            owner_pn.clone(),
-            owner_lid.clone(),
-        );
+        .with_context(kind, owner_pn.clone(), owner_lid.clone());
 
         let upload = match self
             .client
@@ -2757,6 +2784,7 @@ impl<'a> Groups<'a> {
             current_device.lid.as_ref(),
             current_now,
             current_post_join_limits.new_user_threshold_seconds,
+            selected.newest_timestamp,
         ) {
             return settled(GroupHistoryShareOutcome::Skipped(
                 GroupHistorySkipReason::NoOptedInSuccessfulRecipients,
@@ -2781,7 +2809,7 @@ impl<'a> Groups<'a> {
             notice_message_id,
             message_count,
             oldest_timestamp: selected.oldest_timestamp,
-            kind: GroupHistoryShareKind::PostJoin,
+            kind,
             owner_pn,
             owner_lid,
         }))
@@ -2812,19 +2840,22 @@ impl<'a> Groups<'a> {
             );
         }
 
-        let (current_metadata, current_limits, post_join_threshold) = match prepared.kind {
+        let (current_metadata, current_limits, post_join_window) = match prepared.kind {
             GroupHistoryShareKind::DirectAdd => {
                 match self.group_history_context(&prepared.group).await {
                     Ok((metadata, limits)) => (metadata, limits, None),
                     Err(reason) => return GroupHistoryShareOutcome::Skipped(reason),
                 }
             }
-            GroupHistoryShareKind::PostJoin => {
+            GroupHistoryShareKind::PostJoin { newest_timestamp } => {
                 match self.group_history_post_join_context(&prepared.group).await {
                     Ok((metadata, post_join_limits)) => (
                         metadata,
                         post_join_limits.limits,
-                        Some(post_join_limits.new_user_threshold_seconds),
+                        Some((
+                            post_join_limits.new_user_threshold_seconds,
+                            newest_timestamp,
+                        )),
                     ),
                     Err(reason) => return GroupHistoryShareOutcome::Skipped(reason),
                 }
@@ -2840,7 +2871,7 @@ impl<'a> Groups<'a> {
             return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SenderNotAuthorized);
         }
 
-        let audience_valid = match post_join_threshold {
+        let audience_valid = match post_join_window {
             None => {
                 !prepared.recipients.is_empty()
                     && prepared.recipients.iter().all(|recipient| {
@@ -2853,13 +2884,14 @@ impl<'a> Groups<'a> {
                         })
                     })
             }
-            Some(threshold) => group_history_post_join_audience_is_current(
+            Some((threshold, newest_timestamp)) => group_history_post_join_audience_is_current(
                 &current_metadata.participants,
                 &prepared.recipients,
                 device_snapshot.pn.as_ref(),
                 device_snapshot.lid.as_ref(),
                 now,
                 threshold,
+                newest_timestamp,
             ),
         };
         if !audience_valid {
@@ -3088,19 +3120,22 @@ impl<'a> Groups<'a> {
             return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SenderNotAuthorized);
         }
 
-        let (current_metadata, limits, post_join_threshold) = match retry.kind {
+        let (current_metadata, limits, post_join_window) = match retry.kind {
             GroupHistoryShareKind::DirectAdd => {
                 match self.group_history_context(&retry.group).await {
                     Ok((metadata, limits)) => (metadata, limits, None),
                     Err(reason) => return GroupHistoryShareOutcome::Skipped(reason),
                 }
             }
-            GroupHistoryShareKind::PostJoin => {
+            GroupHistoryShareKind::PostJoin { newest_timestamp } => {
                 match self.group_history_post_join_context(&retry.group).await {
                     Ok((metadata, post_join_limits)) => (
                         metadata,
                         post_join_limits.limits,
-                        Some(post_join_limits.new_user_threshold_seconds),
+                        Some((
+                            post_join_limits.new_user_threshold_seconds,
+                            newest_timestamp,
+                        )),
                     ),
                     Err(reason) => return GroupHistoryShareOutcome::Skipped(reason),
                 }
@@ -3116,7 +3151,7 @@ impl<'a> Groups<'a> {
             return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SenderNotAuthorized);
         }
         if !retry.is_notice_stage() {
-            let audience_valid = match post_join_threshold {
+            let audience_valid = match post_join_window {
                 None => {
                     !retry.recipients.is_empty()
                         && retry.recipients.iter().all(|recipient| {
@@ -3128,13 +3163,14 @@ impl<'a> Groups<'a> {
                             })
                         })
                 }
-                Some(threshold) => group_history_post_join_audience_is_current(
+                Some((threshold, newest_timestamp)) => group_history_post_join_audience_is_current(
                     &current_metadata.participants,
                     &retry.recipients,
                     device_snapshot.pn.as_ref(),
                     device_snapshot.lid.as_ref(),
                     now,
                     threshold,
+                    newest_timestamp,
                 ),
             };
             if !audience_valid {
@@ -6461,7 +6497,11 @@ mod tests {
     #[test]
     fn notice_receivers_must_still_be_members() {
         let receiver = Jid::pn("15550000002");
-        let members = vec![GroupParticipant::new(receiver.clone())];
+        let mut member = GroupParticipant::new(receiver.clone());
+        let mut details = GroupParticipantDetails::default();
+        details.group_history_sent = Some(true);
+        member.details = Some(Box::new(details));
+        let members = [member];
         let mut message = wa::Message::default();
         let mut notice = wa::message::MessageHistoryNotice::default();
         let mut metadata = wa::message::MessageHistoryMetadata::default();
@@ -6530,6 +6570,16 @@ mod tests {
             Some(&own_lid),
             now,
             threshold,
+            std::num::NonZeroU64::new(now - 60).unwrap(),
+        ));
+        assert!(!group_history_post_join_audience_is_current(
+            &participants,
+            std::slice::from_ref(&valid_joiner),
+            Some(&own_pn),
+            Some(&own_lid),
+            now,
+            threshold,
+            std::num::NonZeroU64::new(now - 59).unwrap(),
         ));
         for rejected in [
             &own_pn,
@@ -6549,6 +6599,7 @@ mod tests {
                     Some(&own_lid),
                     now,
                     threshold,
+                    std::num::NonZeroU64::new(now - threshold).unwrap(),
                 ),
                 "expected {rejected} to be rejected"
             );
