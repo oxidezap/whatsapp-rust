@@ -12,13 +12,12 @@ use wacore::stanza::call::parse_call_stanza;
 #[cfg(feature = "voip-control")]
 use wacore::stanza::call::{
     TERMINATE_REASON_ACCEPTED_ELSEWHERE, TERMINATE_REASON_GROUP_CALL_ENDED,
-    TERMINATE_REASON_REJECTED_ELSEWHERE, TERMINATE_REASON_TIMEOUT, VideoStateParams,
-    build_call_video_ack, build_video_state,
+    TERMINATE_REASON_REJECTED_ELSEWHERE, TERMINATE_REASON_TIMEOUT,
 };
 use wacore::stanza::group_call::build_call_control_ack;
 use wacore::types::call::{CallAction, CallActionTag, IncomingCall, MissedCall, MissedReason};
 #[cfg(feature = "voip-control")]
-use wacore::types::call::{CallEndedElsewhere, ElsewhereOutcome, VideoState};
+use wacore::types::call::{CallEndedElsewhere, ElsewhereOutcome};
 use wacore::types::events::Event;
 #[cfg(all(test, feature = "voip-control"))]
 use wacore::types::group_call::GroupCallDevice;
@@ -27,11 +26,7 @@ use wacore::types::group_call::{GroupCallEncRekey, ScreenShareState};
 #[cfg(feature = "voip-control")]
 use wacore::voip_control::CallEvent;
 #[cfg(feature = "voip-control")]
-use wacore::voip_control::control::VideoControl;
-#[cfg(feature = "voip-control")]
 use wacore::voip_control::group::GroupStateApply;
-#[cfg(feature = "voip-control")]
-use wacore::voip_control::registry::PeerVideoTransition;
 #[cfg(feature = "voip-control")]
 use wacore_binary::Jid;
 use wacore_binary::{OwnedNodeRef, Server};
@@ -646,289 +641,15 @@ impl StanzaHandler for CallHandler {
                         }
                         _ => {}
                     }
-                    // In-call <video state> signaling: send the TYPED ack (`type="video"`) and
-                    // suppress the router's generic one — an untyped ack makes the upgrade
-                    // requester assume failure and revert after ~5s. Serialize event publication,
-                    // then expose the state only after that ack commits it.
                     #[cfg(feature = "voip-control")]
-                    if let CallAction::VideoState {
-                        state, orientation, ..
-                    } = &call.action
-                    {
-                        let call_id = call.action.call_id();
-                        let registry = client.call_registry();
-                        let Some((generation, transition_lock)) =
-                            registry.current_video_transition(call_id)
-                        else {
-                            warn!(
-                                "call: video state has no active call; leaving the transition unacknowledged"
-                            );
-                            return true;
-                        };
-                        let _transition_guard = transition_lock.lock().await;
-                        let group_sender = if registry
-                            .group_state_if_current(call_id, generation)
-                            .is_some()
-                        {
-                            let sender = routed_call_sender(&call);
-                            if registry
-                                .canonical_group_participant_if_current(
-                                    call_id,
-                                    generation,
-                                    call.action.call_creator(),
-                                    &sender,
-                                )
-                                .is_none()
-                            {
-                                warn!(
-                                    "call: rejected video state from unauthorized group sender for {call_id}"
-                                );
-                                return true;
-                            }
-                            Some(sender)
-                        } else {
-                            None
-                        };
-                        let event_permit = group_sender
-                            .is_none()
-                            .then(|| {
-                                registry
-                                    .is_current(call_id, generation)
-                                    .then(|| registry.reserve_call_event(call_id))
-                                    .flatten()
-                                    .filter(|permit| permit.generation() == generation)
-                            })
-                            .flatten();
-                        if group_sender.is_none() && event_permit.is_none() {
-                            warn!(
-                                "call: video state event queue is unavailable; leaving the transition unacknowledged"
-                            );
-                        }
-                        let acked = if group_sender.is_some() || event_permit.is_some() {
-                            match build_call_video_ack(&call, nr) {
-                                Some(ack) => {
-                                    *cancelled = true;
-                                    match client.send_node(ack).await {
-                                        Ok(()) => true,
-                                        Err(e) => {
-                                            warn!("call: failed to send typed video ack: {e}");
-                                            false
-                                        }
-                                    }
-                                }
-                                None => {
-                                    warn!(
-                                        "call: video stanza has no id; cannot send the typed ack"
-                                    );
-                                    false
-                                }
-                            }
-                        } else {
-                            false
-                        };
-                        if let Some(sender) = group_sender {
-                            // Sending the ACK crosses a transport await. Reauthorize the sender
-                            // against the current roster before publishing participant-scoped state.
-                            let participant = acked
-                                .then(|| {
-                                    registry.canonical_group_participant_if_current(
-                                        call_id,
-                                        generation,
-                                        call.action.call_creator(),
-                                        &sender,
-                                    )
-                                })
-                                .flatten();
-                            dispatch_call = participant.is_some();
-                            if let (Some(participant), Some(orientation)) =
-                                (participant, orientation)
-                            {
-                                let orientation_key = (sender.device != 0)
-                                    .then(|| {
-                                        registry.canonical_group_device_if_current(
-                                            call_id,
-                                            generation,
-                                            call.action.call_creator(),
-                                            &sender,
-                                        )
-                                    })
-                                    .flatten()
-                                    .unwrap_or(participant);
-                                // Through the registry rather than straight down
-                                // the channel: a rotation the peer states once
-                                // has to survive the plane it was stated to.
-                                registry.set_peer_video_orientation(
-                                    call_id,
-                                    generation,
-                                    &orientation_key,
-                                    *orientation,
-                                );
-                            }
-                            // A group participant's `<video>` state describes only that sender.
-                            // The authoritative roster owns group media mode; never feed this into
-                            // the 1:1 negotiation state machine or tear down the local plane.
-                            if dispatch_call {
-                                registry.send_call_event_if_current(
-                                    call_id,
-                                    generation,
-                                    CallEvent::PeerVideoStateChanged {
-                                        source: sender,
-                                        call_creator: call.action.call_creator().clone(),
-                                        state: *state,
-                                        orientation: *orientation,
-                                        upgrade_token: None,
-                                    },
-                                );
-                            }
-                            drop(event_permit);
-                            drop(_transition_guard);
-                            if dispatch_call {
-                                client
-                                    .core
-                                    .event_bus
-                                    .dispatch(Event::IncomingCall(Box::new(call)));
-                            }
-                            replay_initial_group_controls(&client, buffered_initial_group_controls)
+                    if matches!(&call.action, CallAction::VideoState { .. }) {
+                        let video =
+                            crate::voip::direct_ingress::apply_video_state(&*client, &call, nr)
                                 .await;
-                            return true;
+                        if video.ack == crate::voip::direct_ingress::AckOwnership::Engine {
+                            *cancelled = true;
                         }
-                        let mut transition_current =
-                            acked && registry.is_current(call_id, generation);
-                        let transition = if transition_current
-                            || matches!(
-                                state,
-                                VideoState::UpgradeReject
-                                    | VideoState::UpgradeRejectByTimeout
-                                    | VideoState::UpgradeCancel
-                                    | VideoState::UpgradeCancelByTimeout
-                                    | VideoState::Disabled
-                                    | VideoState::Error
-                            ) {
-                            registry.apply_peer_video_state(call_id, generation, *state)
-                        } else {
-                            PeerVideoTransition::Ignored
-                        };
-
-                        let mut upgrade_token = None;
-                        match transition {
-                            PeerVideoTransition::Ignored => {
-                                transition_current = false;
-                            }
-                            PeerVideoTransition::UpgradeRequested(token) => {
-                                upgrade_token = Some(token);
-                            }
-                            PeerVideoTransition::Applied {
-                                enable_plane,
-                                teardown_local,
-                                answer_upgrade,
-                            } => {
-                                if teardown_local
-                                    && !registry.run_video_teardown(call_id, generation)
-                                {
-                                    registry.send_video_ctl(
-                                        call_id,
-                                        generation,
-                                        VideoControl::Disable,
-                                    );
-                                }
-                                if transition_current
-                                    && (answer_upgrade || *state == VideoState::UpgradeAccept)
-                                {
-                                    if answer_upgrade {
-                                        let accept = build_video_state(&VideoStateParams {
-                                            call_id,
-                                            to: &call.from,
-                                            id: &client.generate_request_id(),
-                                            call_creator: call.action.call_creator(),
-                                            state: VideoState::UpgradeAccept,
-                                            dec: Some("H264,AV1"),
-                                            // Ours, not the peer's: accepting an
-                                            // upgrade announces a direction, so it
-                                            // carries the rotation the app set.
-                                            device_orientation: Some(
-                                                registry
-                                                    .local_video_orientation(call_id, generation)
-                                                    .unwrap_or(0),
-                                            ),
-                                        });
-                                        if let Err(e) = client.send_node(accept).await {
-                                            warn!(
-                                                "call: failed to answer concurrent video upgrade: {e}"
-                                            );
-                                            transition_current = false;
-                                        }
-                                    }
-                                    if transition_current {
-                                        let enabled = build_video_state(&VideoStateParams {
-                                            call_id,
-                                            to: &call.from,
-                                            id: &client.generate_request_id(),
-                                            call_creator: call.action.call_creator(),
-                                            state: VideoState::Enabled,
-                                            dec: Some("H264"),
-                                            device_orientation: Some(
-                                                registry
-                                                    .local_video_orientation(call_id, generation)
-                                                    .unwrap_or(0),
-                                            ),
-                                        });
-                                        if let Err(e) = client.send_node(enabled).await {
-                                            warn!(
-                                                "call: failed to announce accepted video upgrade: {e}"
-                                            );
-                                            transition_current = false;
-                                        }
-                                    }
-                                    if !transition_current {
-                                        if !registry.run_video_teardown(call_id, generation) {
-                                            registry.send_video_ctl(
-                                                call_id,
-                                                generation,
-                                                VideoControl::Disable,
-                                            );
-                                        }
-                                        registry.reset_video(call_id, generation);
-                                    }
-                                }
-                                if enable_plane && transition_current {
-                                    registry.send_video_ctl(
-                                        call_id,
-                                        generation,
-                                        VideoControl::Enable,
-                                    );
-                                }
-                            }
-                            _ => {
-                                transition_current = false;
-                            }
-                        }
-
-                        transition_current &= registry.is_current(call_id, generation);
-                        if transition_current {
-                            if let Some(orientation) = orientation {
-                                registry.set_peer_video_orientation(
-                                    call_id,
-                                    generation,
-                                    &routed_call_sender(&call),
-                                    *orientation,
-                                );
-                            }
-                            let event_delivered = event_permit.as_ref().is_some_and(|permit| {
-                                permit.send(CallEvent::PeerVideoStateChanged {
-                                    source: routed_call_sender(&call),
-                                    call_creator: call.action.call_creator().clone(),
-                                    state: *state,
-                                    orientation: *orientation,
-                                    upgrade_token,
-                                })
-                            });
-                            if !event_delivered {
-                                warn!("call: video state event receiver closed after typed ack");
-                            }
-                        }
-                        dispatch_call = transition_current;
-                        // Keep the transition serialized through every committed side effect.
-                        drop(event_permit);
+                        dispatch_call = video.dispatch;
                     }
                     #[cfg(feature = "voip-control")]
                     if is_offer && !client.call_registry().is_ringing(call.action.call_id()) {
@@ -1549,6 +1270,8 @@ mod tests {
     use super::*;
     use crate::test_utils::node_to_owned_ref;
     use std::sync::Arc;
+    #[cfg(feature = "voip-control")]
+    use wacore::types::call::VideoState;
     use wacore::types::events::{ChannelEventHandler, Event};
     #[cfg(feature = "voip-control")]
     use wacore::types::group_call::{GroupCallParticipant, GroupCallUpdate};

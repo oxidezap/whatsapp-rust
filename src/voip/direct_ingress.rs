@@ -753,11 +753,335 @@ impl Drop for PendingOffer {
     }
 }
 
-/// Apply a parsed 1:1 stanza without taking ownership of the host's generic transport ACK.
+/// Who acknowledges a `<call>` stanza on the wire.
+///
+/// Most call actions take the transport's generic `<ack>`. A few need a typed one (`type="video"`,
+/// `type="raise_hand"`, ...) whose absence makes the sender assume failure and revert; an untyped
+/// ack for those is just as wrong as none. The engine sends those itself, so a host that acks
+/// every `<call>` must skip its own when this says [`AckOwnership::Engine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AckOwnership {
+    /// The host sends its usual generic `<ack>`.
+    Host,
+    /// The engine sent (or deliberately withheld) a typed ack; the host must not ack.
+    Engine,
+}
+
+/// What one ingested `<call>` stanza produced.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Ingested {
+    /// The authenticated, committed call event to surface, if any.
+    pub call: Option<IncomingCall>,
+    /// Whether the host still owes the stanza its generic `<ack>`.
+    pub ack: AckOwnership,
+}
+
+impl Ingested {
+    fn host(call: Option<IncomingCall>) -> Self {
+        Self {
+            call,
+            ack: AckOwnership::Host,
+        }
+    }
+}
+
+/// Outcome of applying an in-call `<video state>`.
+pub(crate) struct VideoStateIngress {
+    /// The transition committed and the stanza may be surfaced.
+    pub(crate) dispatch: bool,
+    pub(crate) ack: AckOwnership,
+}
+
+/// Apply in-call `<video state>` signaling: send the TYPED ack (`type="video"`) — an untyped ack
+/// makes the upgrade requester assume failure and revert after ~5s — then expose the state only
+/// after that ack commits it. Event publication is serialized on the call's video transition lane.
+pub(crate) async fn apply_video_state(
+    host: &dyn DirectCallHost,
+    call: &IncomingCall,
+    nr: &NodeRef<'_>,
+) -> VideoStateIngress {
+    use wacore::stanza::call::build_call_video_ack;
+    use wacore::voip_control::control::VideoControl;
+    use wacore::voip_control::registry::PeerVideoTransition;
+
+    let mut outcome = VideoStateIngress {
+        dispatch: false,
+        ack: AckOwnership::Host,
+    };
+    let CallAction::VideoState {
+        state, orientation, ..
+    } = &call.action
+    else {
+        return outcome;
+    };
+    let call_id = call.action.call_id();
+    let registry = host.call_registry();
+    let Some((generation, transition_lock)) = registry.current_video_transition(call_id) else {
+        warn!("call: video state has no active call; leaving the transition unacknowledged");
+        return outcome;
+    };
+    let _transition_guard = transition_lock.lock().await;
+    let group_sender = if registry
+        .group_state_if_current(call_id, generation)
+        .is_some()
+    {
+        let sender = routed_call_sender(call);
+        if registry
+            .canonical_group_participant_if_current(
+                call_id,
+                generation,
+                call.action.call_creator(),
+                &sender,
+            )
+            .is_none()
+        {
+            warn!("call: rejected video state from unauthorized group sender for {call_id}");
+            return outcome;
+        }
+        Some(sender)
+    } else {
+        None
+    };
+    let event_permit = group_sender
+        .is_none()
+        .then(|| {
+            registry
+                .is_current(call_id, generation)
+                .then(|| registry.reserve_call_event(call_id))
+                .flatten()
+                .filter(|permit| permit.generation() == generation)
+        })
+        .flatten();
+    if group_sender.is_none() && event_permit.is_none() {
+        warn!(
+            "call: video state event queue is unavailable; leaving the transition unacknowledged"
+        );
+    }
+    let acked = if group_sender.is_some() || event_permit.is_some() {
+        match build_call_video_ack(call, nr) {
+            Some(ack) => {
+                // Owned from here on even if the write fails: a generic ack would be read as a
+                // refusal, which is worse than the sender's own retry on silence.
+                outcome.ack = AckOwnership::Engine;
+                match host.send_node(ack).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!("call: failed to send typed video ack: {e}");
+                        false
+                    }
+                }
+            }
+            None => {
+                warn!("call: video stanza has no id; cannot send the typed ack");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if let Some(sender) = group_sender {
+        // Sending the ACK crosses a transport await. Reauthorize the sender
+        // against the current roster before publishing participant-scoped state.
+        let participant = acked
+            .then(|| {
+                registry.canonical_group_participant_if_current(
+                    call_id,
+                    generation,
+                    call.action.call_creator(),
+                    &sender,
+                )
+            })
+            .flatten();
+        outcome.dispatch = participant.is_some();
+        if let (Some(participant), Some(orientation)) = (participant, orientation) {
+            let orientation_key = (sender.device != 0)
+                .then(|| {
+                    registry.canonical_group_device_if_current(
+                        call_id,
+                        generation,
+                        call.action.call_creator(),
+                        &sender,
+                    )
+                })
+                .flatten()
+                .unwrap_or(participant);
+            // Through the registry rather than straight down
+            // the channel: a rotation the peer states once
+            // has to survive the plane it was stated to.
+            registry.set_peer_video_orientation(
+                call_id,
+                generation,
+                &orientation_key,
+                *orientation,
+            );
+        }
+        // A group participant's `<video>` state describes only that sender.
+        // The authoritative roster owns group media mode; never feed this into
+        // the 1:1 negotiation state machine or tear down the local plane.
+        if outcome.dispatch {
+            registry.send_call_event_if_current(
+                call_id,
+                generation,
+                CallEvent::PeerVideoStateChanged {
+                    source: sender,
+                    call_creator: call.action.call_creator().clone(),
+                    state: *state,
+                    orientation: *orientation,
+                    upgrade_token: None,
+                },
+            );
+        }
+        return outcome;
+    }
+    let mut transition_current = acked && registry.is_current(call_id, generation);
+    let transition = if transition_current
+        || matches!(
+            state,
+            VideoState::UpgradeReject
+                | VideoState::UpgradeRejectByTimeout
+                | VideoState::UpgradeCancel
+                | VideoState::UpgradeCancelByTimeout
+                | VideoState::Disabled
+                | VideoState::Error
+        ) {
+        registry.apply_peer_video_state(call_id, generation, *state)
+    } else {
+        PeerVideoTransition::Ignored
+    };
+
+    let mut upgrade_token = None;
+    match transition {
+        PeerVideoTransition::Ignored => {
+            transition_current = false;
+        }
+        PeerVideoTransition::UpgradeRequested(token) => {
+            upgrade_token = Some(token);
+        }
+        PeerVideoTransition::Applied {
+            enable_plane,
+            teardown_local,
+            answer_upgrade,
+        } => {
+            if teardown_local && !registry.run_video_teardown(call_id, generation) {
+                registry.send_video_ctl(call_id, generation, VideoControl::Disable);
+            }
+            if transition_current && (answer_upgrade || *state == VideoState::UpgradeAccept) {
+                if answer_upgrade {
+                    let accept = build_video_state(&VideoStateParams {
+                        call_id,
+                        to: &call.from,
+                        id: &host.generate_request_id(),
+                        call_creator: call.action.call_creator(),
+                        state: VideoState::UpgradeAccept,
+                        dec: Some("H264,AV1"),
+                        // Ours, not the peer's: accepting an
+                        // upgrade announces a direction, so it
+                        // carries the rotation the app set.
+                        device_orientation: Some(
+                            registry
+                                .local_video_orientation(call_id, generation)
+                                .unwrap_or(0),
+                        ),
+                    });
+                    if let Err(e) = host.send_node(accept).await {
+                        warn!("call: failed to answer concurrent video upgrade: {e}");
+                        transition_current = false;
+                    }
+                }
+                if transition_current {
+                    let enabled = build_video_state(&VideoStateParams {
+                        call_id,
+                        to: &call.from,
+                        id: &host.generate_request_id(),
+                        call_creator: call.action.call_creator(),
+                        state: VideoState::Enabled,
+                        dec: Some("H264"),
+                        device_orientation: Some(
+                            registry
+                                .local_video_orientation(call_id, generation)
+                                .unwrap_or(0),
+                        ),
+                    });
+                    if let Err(e) = host.send_node(enabled).await {
+                        warn!("call: failed to announce accepted video upgrade: {e}");
+                        transition_current = false;
+                    }
+                }
+                if !transition_current {
+                    if !registry.run_video_teardown(call_id, generation) {
+                        registry.send_video_ctl(call_id, generation, VideoControl::Disable);
+                    }
+                    registry.reset_video(call_id, generation);
+                }
+            }
+            if enable_plane && transition_current {
+                registry.send_video_ctl(call_id, generation, VideoControl::Enable);
+            }
+        }
+        _ => {
+            transition_current = false;
+        }
+    }
+
+    transition_current &= registry.is_current(call_id, generation);
+    if transition_current {
+        if let Some(orientation) = orientation {
+            registry.set_peer_video_orientation(
+                call_id,
+                generation,
+                &routed_call_sender(call),
+                *orientation,
+            );
+        }
+        let event_delivered = event_permit.as_ref().is_some_and(|permit| {
+            permit.send(CallEvent::PeerVideoStateChanged {
+                source: routed_call_sender(call),
+                call_creator: call.action.call_creator().clone(),
+                state: *state,
+                orientation: *orientation,
+                upgrade_token,
+            })
+        });
+        if !event_delivered {
+            warn!("call: video state event receiver closed after typed ack");
+        }
+    }
+    outcome.dispatch = transition_current;
+    // Keep the transition serialized through every committed side effect.
+    drop(event_permit);
+    outcome
+}
+
+/// Apply a parsed 1:1 stanza for a host that always sends its own generic `<ack>`.
+///
+/// Kept for hosts written before [`ingest_call`]: stanzas whose ack the engine must own (a typed
+/// `<video>` ack) are refused unapplied, as they always were, so such a host never double-acks.
+/// New hosts call [`ingest_call`] and honour its [`AckOwnership`].
 pub async fn ingest_direct_call(
     host: Arc<dyn DirectCallHost>,
     node: &NodeRef<'_>,
 ) -> Result<Option<IncomingCall>, CallError> {
+    let needs_typed_ack = node.children().is_some_and(|children| {
+        children.iter().any(|child| {
+            CallActionTag::try_from(child.tag.as_ref()) == Ok(CallActionTag::VideoState)
+        })
+    });
+    if needs_typed_ack {
+        return Err(CallError::Media(
+            "this stanza needs an engine-owned typed ack; use direct::ingest_call",
+        ));
+    }
+    ingest_call(host, node).await.map(|ingested| ingested.call)
+}
+
+/// Apply one `<call>` stanza received by the host. The returned [`Ingested::ack`] says whether
+/// the host still owes the stanza its generic `<ack>`.
+pub async fn ingest_call(
+    host: Arc<dyn DirectCallHost>,
+    node: &NodeRef<'_>,
+) -> Result<Ingested, CallError> {
     if !host.is_connected() {
         return Err(CallError::Connect("host is disconnected".into()));
     }
@@ -765,14 +1089,13 @@ pub async fn ingest_direct_call(
     let Some(mut call) =
         parse_call_stanza(node).map_err(|error| CallError::Setup(error.to_string()))?
     else {
-        return Ok(None);
+        return Ok(Ingested::host(None));
     };
     if call.group.is_some()
         || host.call_registry().is_group_call(call.action.call_id())
         || !matches!(
             &call.action,
             CallAction::Offer {
-                is_video: false,
                 group_jid: None,
                 ..
             } | CallAction::PreAccept { .. }
@@ -781,30 +1104,31 @@ pub async fn ingest_direct_call(
                 | CallAction::Terminate { .. }
                 | CallAction::Transport { .. }
                 | CallAction::RelayLatency { .. }
+                | CallAction::VideoState { .. }
         )
     {
         return Err(CallError::Media(
-            "external call control currently supports 1:1 audio only",
+            "external call control currently supports 1:1 calls only",
         ));
     }
     let terminal_generation = host.call_registry().generation_of(call.action.call_id());
     let (answer, alias) = match authorize_answer(&*host, &mut call, node).await {
         AnswerAuthorization::Continue { answer, alias } => (answer, alias),
-        AnswerAuthorization::Observe => return Ok(Some(call)),
-        AnswerAuthorization::Ignore => return Ok(None),
+        AnswerAuthorization::Observe => return Ok(Ingested::host(Some(call))),
+        AnswerAuthorization::Ignore => return Ok(Ingested::host(None)),
     };
     if host.call_state().ensure_epoch(epoch).is_err() {
-        return Ok(None);
+        return Ok(Ingested::host(None));
     }
     let mut offer = if matches!(&call.action, CallAction::Offer { .. }) {
         if call.offline {
-            return Ok(None);
+            return Ok(Ingested::host(None));
         }
         let Some(token) = host
             .call_registry()
             .admit_incoming_offer(call.action.call_id())
         else {
-            return Ok(None);
+            return Ok(Ingested::host(None));
         };
         call.set_ringing_generation(token);
         let pending = PendingOffer::new(host.call_registry(), call.action.call_id(), token);
@@ -817,12 +1141,19 @@ pub async fn ingest_direct_call(
     };
     learn_offer_identity(&*host, &call).await?;
     if !host.is_connected() || host.call_state().ensure_epoch(epoch).is_err() {
-        return Ok(None);
+        return Ok(Ingested::host(None));
     }
     if !apply_answer(&host, &call, node, answer.as_ref(), alias.as_ref()).await
         || host.call_state().ensure_epoch(epoch).is_err()
     {
-        return Ok(None);
+        return Ok(Ingested::host(None));
+    }
+    if matches!(&call.action, CallAction::VideoState { .. }) {
+        let video = apply_video_state(&*host, &call, node).await;
+        return Ok(Ingested {
+            call: video.dispatch.then_some(call),
+            ack: video.ack,
+        });
     }
     if matches!(&call.action, CallAction::Terminate { .. }) {
         host.call_registry().take_ringing(call.action.call_id());
@@ -834,12 +1165,12 @@ pub async fn ingest_direct_call(
         super::direct::terminate_local_if_current(&*host, call.action.call_id(), generation);
     }
     if offer.as_ref().is_some_and(|pending| !pending.is_current()) {
-        return Ok(None);
+        return Ok(Ingested::host(None));
     }
     if let Some(pending) = &mut offer {
         pending.retain();
     }
-    Ok(Some(call))
+    Ok(Ingested::host(Some(call)))
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]

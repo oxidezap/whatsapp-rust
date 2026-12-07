@@ -123,6 +123,67 @@ pub(crate) fn terminate_local_if_current(
     super::facade::terminate_direct_local(host, call_id, generation);
 }
 
+/// Audio endpoints for a host-driven call, mirroring the native builders' `audio`,
+/// `audio_opus` and `encoded_audio` choices.
+#[derive(Clone)]
+pub enum DirectAudio {
+    /// PCM I/O negotiated as MLow.
+    Pcm {
+        source: Arc<dyn wacore::voip_control::AudioSource>,
+        sink: Arc<dyn wacore::voip_control::AudioSink>,
+    },
+    /// PCM I/O negotiated as standard Opus.
+    PcmOpus {
+        source: Arc<dyn wacore::voip_control::AudioSource>,
+        sink: Arc<dyn wacore::voip_control::AudioSink>,
+    },
+    /// Complete codec payloads in `format`.
+    Encoded {
+        format: wacore::voip_control::MediaAudioFormat,
+        source: Arc<dyn wacore::voip_control::EncodedAudioSource>,
+        sink: Arc<dyn wacore::voip_control::EncodedAudioSink>,
+    },
+}
+
+/// Encoded H.264 video endpoints for a host-driven call.
+#[derive(Clone)]
+pub struct DirectVideo {
+    pub source: Arc<dyn super::VideoSource>,
+    pub sink: Arc<dyn super::VideoSink>,
+}
+
+/// Place a direct call over the host's connection and Signal sessions. `video` makes it a
+/// video-from-start offer; an audio call can still upgrade later through the handle.
+pub async fn call(
+    host: Arc<dyn DirectCallHost>,
+    peer: &Jid,
+    audio: DirectAudio,
+    video: Option<DirectVideo>,
+) -> Result<super::CallHandle, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::call_direct(host, peer, audio, video).await
+}
+
+/// Accept a retained direct offer. `video` answers a video offer with video; supplying it for an
+/// audio-only offer fails with [`CallError::VideoNotOffered`].
+///
+/// `local_only_on_cancel` has the meaning of
+/// [`AcceptCall::local_only_on_cancel`](super::AcceptCall::local_only_on_cancel).
+pub async fn accept(
+    host: Arc<dyn DirectCallHost>,
+    incoming: &wacore::types::call::IncomingCall,
+    audio: DirectAudio,
+    video: Option<DirectVideo>,
+    local_only_on_cancel: bool,
+) -> Result<super::CallHandle, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::accept_direct(host, incoming, audio, video, local_only_on_cancel).await
+}
+
 /// Start a direct PCM call using the host's existing connection and Signal sessions.
 pub async fn call_pcm(
     host: Arc<dyn DirectCallHost>,
@@ -130,10 +191,7 @@ pub async fn call_pcm(
     source: Arc<dyn wacore::voip_control::AudioSource>,
     sink: Arc<dyn wacore::voip_control::AudioSink>,
 ) -> Result<super::CallHandle, CallError> {
-    if !host.is_connected() {
-        return Err(CallError::Connect("host is disconnected".into()));
-    }
-    super::facade::call_direct_pcm(host, peer, source, sink).await
+    call(host, peer, DirectAudio::Pcm { source, sink }, None).await
 }
 
 /// Accept a retained direct offer. Media I/O stays on the same bounded backend.
@@ -143,10 +201,14 @@ pub async fn accept_pcm(
     source: Arc<dyn wacore::voip_control::AudioSource>,
     sink: Arc<dyn wacore::voip_control::AudioSink>,
 ) -> Result<super::CallHandle, CallError> {
-    if !host.is_connected() {
-        return Err(CallError::Connect("host is disconnected".into()));
-    }
-    super::facade::accept_direct_pcm(host, incoming, source, sink).await
+    accept(
+        host,
+        incoming,
+        DirectAudio::Pcm { source, sink },
+        None,
+        false,
+    )
+    .await
 }
 
 /// Synchronous local cleanup; disconnect never sends stale signaling on another connection.
@@ -159,6 +221,7 @@ pub fn disconnect(host: &dyn DirectCallHost) {
 }
 
 pub use super::direct_ingress::ingest_direct_call as ingest;
+pub use super::direct_ingress::{AckOwnership, Ingested, ingest_call};
 
 /// Send termination through the same generation-fenced path as native call control.
 pub async fn terminate(

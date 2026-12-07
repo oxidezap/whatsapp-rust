@@ -888,3 +888,219 @@ async fn a_synchronous_disconnect_in_ack_registration_cannot_publish_a_stale_off
     }
     host.assert_empty();
 }
+
+fn video_channels() -> (
+    async_channel::Receiver<Vec<u8>>,
+    async_channel::Sender<wacore::voip_control::VideoFrame>,
+) {
+    let (_source, source) = async_channel::bounded::<Vec<u8>>(1);
+    let (sink, _frames) = async_channel::bounded::<wacore::voip_control::VideoFrame>(1);
+    (source, sink)
+}
+
+fn video_ports() -> direct::DirectVideo {
+    let (source, sink) = video_channels();
+    direct::DirectVideo {
+        source: Arc::new(source),
+        sink: Arc::new(sink),
+    }
+}
+
+fn pcm() -> direct::DirectAudio {
+    let (source, sink) = ports();
+    direct::DirectAudio::Pcm { source, sink }
+}
+
+fn video_state_node(id: &str, state: &str) -> Node {
+    NodeBuilder::new("call")
+        .attr("from", peer())
+        .attr("id", id)
+        .attr("t", "1700000001")
+        .children([NodeBuilder::new("video")
+            .attr("call-id", "DIRECT-INCOMING")
+            .attr("call-creator", peer())
+            .attr("state", state)
+            .attr("dec", "H264")
+            .build()])
+        .build()
+}
+
+fn video_states_sent(host: &Host) -> Vec<String> {
+    host.sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|node| node.tag == "call")
+        .filter_map(|node| {
+            node.as_node_ref()
+                .get_optional_child("video")
+                .and_then(|video| video.get_attr("state").map(|state| state.as_str().into()))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn host_video_call_offers_video_from_start() {
+    let host = Host::new();
+    let handle = direct::call(host.clone(), &peer(), pcm(), Some(video_ports()))
+        .await
+        .expect("video call");
+    {
+        let sent = host.sent.lock().unwrap();
+        let offer = sent[0].as_node_ref();
+        let action = offer.get_optional_child("offer").expect("offer");
+        assert!(action.get_optional_child("video").is_some());
+    }
+    handle.terminate().await;
+    handle.wait_ended().await;
+}
+
+#[tokio::test]
+async fn host_answers_a_video_offer_with_video() {
+    let host = Host::new();
+    let node = NodeBuilder::new("call")
+        .attr("from", peer())
+        .attr("id", "INCOMING-VIDEO-STANZA")
+        .attr("t", "1700000000")
+        .children([
+            NodeBuilder::new("offer")
+                .attr("call-id", "DIRECT-INCOMING")
+                .attr("call-creator", peer())
+                .children([
+                    NodeBuilder::new("audio")
+                        .attr("enc", "opus")
+                        .attr("rate", "16000")
+                        .build(),
+                    NodeBuilder::new("video")
+                        .attr("enc", "H264")
+                        .attr("dec", "H264")
+                        .build(),
+                    NodeBuilder::new("enc")
+                        .attr("v", "2")
+                        .attr("type", "msg")
+                        .bytes(vec![0x61, 0x62])
+                        .build(),
+                    NodeBuilder::new("capability")
+                        .attr("ver", "1")
+                        .bytes(CAPABILITY_OFFER.to_vec())
+                        .build(),
+                ])
+                .build(),
+            relay(),
+        ])
+        .build();
+    let offer = parse_call_stanza(&node.as_node_ref())
+        .expect("valid")
+        .expect("call");
+    assert!(matches!(
+        offer.action,
+        wacore::types::call::CallAction::Offer { is_video: true, .. }
+    ));
+    let handle = direct::accept(host.clone(), &offer, pcm(), Some(video_ports()), false)
+        .await
+        .expect("video accept");
+    assert!(host.backend.opened.lock().unwrap()[0].enable_video);
+    handle.terminate().await;
+    host.assert_empty();
+}
+
+#[tokio::test]
+async fn host_video_upgrade_is_typed_acked_and_answered_through_the_host() {
+    let host = Host::new();
+    let (source, sink) = ports();
+    let handle = direct::accept_pcm(host.clone(), &incoming(), source, sink)
+        .await
+        .expect("accept");
+    let mut events = handle.take_events().expect("events");
+
+    let request = video_state_node("VIDEO-REQUEST", "11");
+    // A host written against the generic-ack contract must never apply a stanza whose ack the
+    // engine owns, or the requester would see both acks.
+    assert!(matches!(
+        direct::ingest(host.clone(), &request.as_node_ref()).await,
+        Err(CallError::Media(_))
+    ));
+    assert!(video_states_sent(&host).is_empty());
+
+    let ingested = direct::ingest_call(host.clone(), &request.as_node_ref())
+        .await
+        .expect("video request");
+    assert_eq!(ingested.ack, direct::AckOwnership::Engine);
+    assert!(ingested.call.is_some());
+    {
+        let sent = host.sent.lock().unwrap();
+        let ack = sent.last().expect("typed ack").as_node_ref();
+        assert_eq!(ack.tag, "ack");
+        assert_eq!(ack.get_attr("type").unwrap().as_str(), "video");
+        assert_eq!(ack.get_attr("id").unwrap().as_str(), "VIDEO-REQUEST");
+    }
+    let token = loop {
+        match events.recv().await.expect("event") {
+            wacore::voip_control::CallEvent::PeerVideoStateChanged {
+                upgrade_token: Some(token),
+                ..
+            } => break token,
+            _ => continue,
+        }
+    };
+    let (source, sink) = video_channels();
+    handle
+        .accept_video(token, source, sink)
+        .await
+        .expect("accept upgrade through the host");
+    assert_eq!(video_states_sent(&host), ["4", "1"]);
+
+    handle.stop_video().await.expect("stop through the host");
+    assert_eq!(video_states_sent(&host), ["4", "1", "6"]);
+    handle.terminate().await;
+}
+
+#[tokio::test]
+async fn host_initiated_video_upgrade_and_orientation_use_the_host() {
+    let host = Host::new();
+    let (source, sink) = ports();
+    let handle = direct::accept_pcm(host.clone(), &incoming(), source, sink)
+        .await
+        .expect("accept");
+    let (source, sink) = video_channels();
+    handle
+        .start_video(source, sink)
+        .await
+        .expect("upgrade request through the host");
+    assert_eq!(video_states_sent(&host), ["11"]);
+    handle
+        .re_request_video_upgrade()
+        .await
+        .expect("re-request through the host");
+    assert_eq!(video_states_sent(&host), ["11", "11"]);
+
+    let accepted = video_state_node("VIDEO-ACCEPT", "4");
+    let ingested = direct::ingest_call(host.clone(), &accepted.as_node_ref())
+        .await
+        .expect("peer accept");
+    assert_eq!(ingested.ack, direct::AckOwnership::Engine);
+    assert!(ingested.call.is_some());
+    handle
+        .set_video_orientation(1)
+        .await
+        .expect("orientation through the host");
+    assert_eq!(
+        video_states_sent(&host).last().map(String::as_str),
+        Some("1")
+    );
+    handle.terminate().await;
+}
+
+#[tokio::test]
+async fn video_state_for_an_unknown_call_leaves_the_ack_with_the_host() {
+    let host = Host::new();
+    let ingested = direct::ingest_call(
+        host.clone(),
+        &video_state_node("VIDEO-UNKNOWN", "11").as_node_ref(),
+    )
+    .await
+    .expect("ingest");
+    assert_eq!(ingested.ack, direct::AckOwnership::Host);
+    assert!(ingested.call.is_none());
+    assert!(host.sent.lock().unwrap().is_empty());
+}

@@ -1,6 +1,6 @@
 //! Native call builders and the shared lifecycle used by injected hosts. Signal sessions stay
-//! host-owned; media runs through the registry's selected backend. Native group/video extensions
-//! retain their Client access, while direct PCM calls use the same host-neutral startup and handle.
+//! host-owned; media runs through the registry's selected backend. Native group extensions
+//! retain their Client access, while direct audio and video calls use the same host-neutral startup and handle.
 
 use std::future::Future;
 #[cfg(all(test, feature = "voip-engine-wacore", not(target_arch = "wasm32")))]
@@ -253,27 +253,56 @@ async fn build_direct_spec(
     Ok((spec, call_id.clone()))
 }
 
-pub(super) async fn call_direct_pcm(
-    host: Arc<dyn DirectCallHost>,
-    peer: &Jid,
-    source: Arc<dyn AudioSource>,
-    sink: Arc<dyn AudioSink>,
-) -> Result<CallHandle, CallError> {
-    start_direct_outgoing(host, peer, AudioEndpoints::Pcm { source, sink }, None).await
+impl From<super::direct::DirectAudio> for AudioEndpoints {
+    fn from(audio: super::direct::DirectAudio) -> Self {
+        use super::direct::DirectAudio;
+        match audio {
+            DirectAudio::Pcm { source, sink } => Self::Pcm { source, sink },
+            DirectAudio::PcmOpus { source, sink } => Self::PcmOpus { source, sink },
+            DirectAudio::Encoded {
+                format,
+                source,
+                sink,
+            } => Self::Encoded {
+                format,
+                source,
+                sink,
+            },
+        }
+    }
 }
 
-pub(super) async fn accept_direct_pcm(
+impl From<super::direct::DirectVideo> for VideoEndpoints {
+    fn from(video: super::direct::DirectVideo) -> Self {
+        Self {
+            source: video.source,
+            sink: video.sink,
+        }
+    }
+}
+
+pub(super) async fn call_direct(
+    host: Arc<dyn DirectCallHost>,
+    peer: &Jid,
+    audio: super::direct::DirectAudio,
+    video: Option<super::direct::DirectVideo>,
+) -> Result<CallHandle, CallError> {
+    start_direct_outgoing(host, peer, audio.into(), video.map(Into::into)).await
+}
+
+pub(super) async fn accept_direct(
     host: Arc<dyn DirectCallHost>,
     incoming: &IncomingCall,
-    source: Arc<dyn AudioSource>,
-    sink: Arc<dyn AudioSink>,
+    audio: super::direct::DirectAudio,
+    video: Option<super::direct::DirectVideo>,
+    local_only_on_cancel: bool,
 ) -> Result<CallHandle, CallError> {
     start_direct_accept(
         host,
         incoming,
-        AudioEndpoints::Pcm { source, sink },
-        None,
-        false,
+        audio.into(),
+        video.map(Into::into),
+        local_only_on_cancel,
         #[cfg(test)]
         None,
     )
@@ -4510,7 +4539,7 @@ impl CallHandle {
             return Ok(());
         }
 
-        let client = self.upgrade_client()?;
+        let client = self.upgrade_host()?;
         let stanza = build_video_state(&VideoStateParams {
             call_id: &self.call_id,
             to: &self.peer_jid(),
@@ -4611,7 +4640,7 @@ impl CallHandle {
             .ok_or(CallError::Media("call no longer active"))?;
         let _transition_guard = transition_lock.lock().await;
         self.ensure_current()?;
-        let client = self.upgrade_client()?;
+        let client = self.upgrade_host()?;
         let stanza = build_video_state(&VideoStateParams {
             call_id: &self.call_id,
             to: &self.peer_jid(),
@@ -4662,7 +4691,7 @@ impl CallHandle {
             .ok_or(CallError::Media("call no longer active"))?;
         let _transition_guard = transition_lock.lock().await;
         self.ensure_current()?;
-        let client = self.upgrade_client()?;
+        let client = self.upgrade_host()?;
         let (previous, epoch) = self
             .client_registry
             .re_request_local_video(&self.call_id, self.generation)
@@ -4690,7 +4719,7 @@ impl CallHandle {
                 previous,
                 epoch,
             );
-            return Err(e.into());
+            return Err(e);
         }
         Ok(())
     }
@@ -4711,7 +4740,7 @@ impl CallHandle {
         self.stop_local_source();
         self.client_registry
             .stop_local_video(&self.call_id, self.generation);
-        let client = self.upgrade_client()?;
+        let client = self.upgrade_host()?;
         let stanza = build_video_state(&VideoStateParams {
             call_id: &self.call_id,
             to: &self.peer_jid(),
@@ -4752,7 +4781,7 @@ impl CallHandle {
                 "video RTP timestamp stride must be non-zero",
             ));
         }
-        let client = self.upgrade_client()?;
+        let client = self.upgrade_host()?;
         // Same lanes as `begin_video`: a group downgrade resets video
         // negotiation, so eligibility, attachment, and the announce are one
         // transition relative to it, and one video transition at a time.
@@ -4821,7 +4850,7 @@ impl CallHandle {
             self.release_local_video();
             self.client_registry
                 .restore_self_video_state(&self.call_id, self.generation, previous);
-            return Err(e.into());
+            return Err(e);
         }
         Ok(())
     }
@@ -4894,7 +4923,7 @@ impl CallHandle {
                 "video RTP timestamp stride must be non-zero",
             ));
         }
-        let client = self.upgrade_client()?;
+        let client = self.upgrade_host()?;
         // Group downgrades also reset video negotiation and release its endpoints. Take their lane
         // first so eligibility, request publication, endpoint attachment, and teardown-hook
         // replacement are one transition relative to an authoritative audio-only snapshot.
@@ -5022,7 +5051,7 @@ impl CallHandle {
                 self.client_registry
                     .reset_video(&self.call_id, self.generation);
             }
-            return Err(e.into());
+            return Err(e);
         }
 
         match role {
@@ -5063,12 +5092,13 @@ impl CallHandle {
         })
     }
 
-    fn spawn_video_upgrade_timeout(&self, epoch: u64, client: Arc<Client>) {
-        let runtime = client.runtime.clone();
+    fn spawn_video_upgrade_timeout(&self, epoch: u64, client: Arc<dyn DirectCallHost>) {
+        let runtime = client.runtime();
         let sleeper = runtime.clone();
         let registry = self.client_registry.clone();
         let pending = self.pending_outgoing_calls.clone();
         let video = self.video.clone();
+        // Weak so a pending timer never keeps a dropped host (or its socket) alive.
         let weak_client = Arc::downgrade(&client);
         let call_id = self.call_id.clone();
         let generation = self.generation;
@@ -5145,7 +5175,7 @@ impl CallHandle {
         self.client
             .upgrade()
             .ok_or(CallError::Media(if self.host.is_some() {
-                "operation requires native group/video call control"
+                "operation requires native group call control"
             } else {
                 "client dropped"
             }))
