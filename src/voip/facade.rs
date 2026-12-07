@@ -4543,13 +4543,6 @@ impl CallHandle {
         S: VideoSource,
         K: VideoSink,
     {
-        if self
-            .client_registry
-            .group_state_if_current(&self.call_id, self.generation)
-            .is_some()
-        {
-            return self.resume_video(source, sink).await;
-        }
         self.begin_video(Arc::new(source), Arc::new(sink), VideoUpgradeRole::Initiate)
             .await
     }
@@ -4768,6 +4761,16 @@ impl CallHandle {
             .group_transition_lock(&self.call_id, self.generation)
             .ok_or(CallError::Media("call no longer active"))?;
         let _group_transition_guard = group_transition_lock.lock().await;
+        self.resume_video_under_group_lock(&client, Arc::new(source), Arc::new(sink))
+            .await
+    }
+
+    async fn resume_video_under_group_lock(
+        &self,
+        client: &Client,
+        source: Arc<dyn VideoSource>,
+        sink: Arc<dyn VideoSink>,
+    ) -> Result<(), CallError> {
         self.ensure_current()?;
         if let Some(group) = self
             .client_registry
@@ -4791,10 +4794,8 @@ impl CallHandle {
             Some(previous) => previous,
             None => return Err(self.unresumable_video_refusal()),
         };
-        let source: Arc<dyn VideoSource> = Arc::new(source);
-        let sink: Arc<dyn VideoSink> = Arc::new(sink);
         self.video
-            .attach_endpoints(&*client, &source, &sink, self.ended.clone());
+            .attach_endpoints(client, &source, &sink, self.ended.clone());
         if !self.client_registry.set_video_teardown(
             &self.call_id,
             self.generation,
@@ -4903,22 +4904,25 @@ impl CallHandle {
             .ok_or(CallError::Media("call no longer active"))?;
         let _group_transition_guard = group_transition_lock.lock().await;
         self.ensure_current()?;
+        if self
+            .client_registry
+            .group_state_if_current(&self.call_id, self.generation)
+            .is_some()
+        {
+            return match role {
+                VideoUpgradeRole::Initiate => {
+                    self.resume_video_under_group_lock(&client, source, sink)
+                        .await
+                }
+                VideoUpgradeRole::Accept(_) => Err(CallError::VideoUpgradeExpired),
+            };
+        }
         let transition_lock = self
             .client_registry
             .video_transition_lock(&self.call_id, self.generation)
             .ok_or(CallError::Media("call no longer active"))?;
         let transition_guard = transition_lock.lock().await;
         self.ensure_current()?;
-        if matches!(role, VideoUpgradeRole::Initiate)
-            && let Some(group) = self
-                .client_registry
-                .group_state_if_current(&self.call_id, self.generation)
-            && !group_video_upgrade_allowed(&group)
-        {
-            return Err(CallError::Media(
-                "group media mode does not allow a video upgrade",
-            ));
-        }
         let request_epoch = match role {
             VideoUpgradeRole::Initiate => Some(
                 self.client_registry
@@ -13195,6 +13199,64 @@ mod tests {
             Some((VideoState::Enabled, VideoState::Disabled))
         );
         assert_bare_group_enabled(&node);
+        handle.hangup_local().await;
+    }
+
+    #[tokio::test]
+    async fn direct_video_upgrade_survives_promotion_to_a_video_group() {
+        let (client, sends, handle, _relay_keepalive) = sending_handle().await;
+        let drops = Arc::new(AtomicUsize::new(0));
+        start_tracked_video(&client, &handle, &drops).await;
+
+        apply_group_media(&client, 1, "video");
+        let sent = sends.load(Ordering::SeqCst);
+        pass_video_upgrade_timeout().await;
+
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert!(handle.video.sink_slot.lock().unwrap().is_some());
+        assert_eq!(sends.load(Ordering::SeqCst), sent);
+        assert_eq!(
+            handle.video_states(),
+            Some((VideoState::Enabled, VideoState::Disabled))
+        );
+        handle.hangup_local().await;
+    }
+
+    #[tokio::test]
+    async fn direct_video_upgrade_stops_on_promotion_to_an_audio_group() {
+        let (client, sends, handle, _relay_keepalive) = sending_handle().await;
+        let drops = Arc::new(AtomicUsize::new(0));
+        start_tracked_video(&client, &handle, &drops).await;
+
+        apply_group_media(&client, 1, "audio");
+        assert!(handle.video.sink_slot.lock().unwrap().is_none());
+        let sent = sends.load(Ordering::SeqCst);
+        pass_video_upgrade_timeout().await;
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(sends.load(Ordering::SeqCst), sent);
+        handle.hangup_local().await;
+    }
+
+    #[tokio::test]
+    async fn start_video_uses_group_mode_when_promotion_wins_the_transition() {
+        let (client, _sends, handle, _relay_keepalive) = sending_handle().await;
+        let lane = client
+            .call_registry()
+            .group_transition_lock("CID-FACADE", handle.generation)
+            .unwrap();
+        let guard = lane.lock().await;
+        let started = {
+            let client = client.clone();
+            let handle = handle.clone();
+            tokio::spawn(async move {
+                start_tracked_video(&client, &handle, &Arc::new(AtomicUsize::new(0))).await
+            })
+        };
+        tokio::task::yield_now().await;
+        apply_group_media(&client, 1, "video");
+        drop(guard);
+
+        assert_bare_group_enabled(&started.await.unwrap());
         handle.hangup_local().await;
     }
 

@@ -1193,6 +1193,22 @@ impl CallRegistry {
                 entry.session.is_video = false;
                 entry.video_teardown.take()
             } else {
+                // Group participants cannot answer a direct upgrade. Adopt the video roster
+                // as authorization for our existing endpoints and invalidate the old timeout.
+                if applied == GroupStateApply::Applied
+                    && entry.group.as_ref().is_some_and(|group| {
+                        group
+                            .snapshot()
+                            .is_some_and(|snapshot| snapshot.media == "video")
+                            && !group.waiting_room().is_some_and(|room| {
+                                room.media == crate::types::group_call::CallLinkMedia::Audio
+                            })
+                    })
+                    && entry.video.pending_self_request.take().is_some()
+                {
+                    entry.video.self_state = VideoState::Enabled;
+                    entry.session.is_video = true;
+                }
                 None
             };
             (
