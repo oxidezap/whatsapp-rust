@@ -61,7 +61,7 @@ async fn handle_with_voip(
     nr: &wacore_binary::NodeRef<'_>,
     cancelled: &mut bool,
 ) -> bool {
-    use crate::voip::call_ingress::{CallNotice, ingest_stanza_observed};
+    use crate::voip::call_ingress::{CallNotice, IdentityFailure, ingest_stanza_observed};
     use crate::voip::direct_ingress::AckOwnership;
     use wacore::types::call::CallAction;
 
@@ -72,14 +72,21 @@ async fn handle_with_voip(
     let mut pending_offer = None;
     let pending_offers = &client.pending_call_offers;
     let host: Arc<dyn crate::voip::direct::DirectCallHost> = client.clone();
-    let ingested = ingest_stanza_observed(host, nr, false, &mut |call| match &call.action {
-        CallAction::Offer { .. } => {
-            pending_offer = Some(pending_offers.register(call.action.call_id()));
-        }
-        CallAction::Terminate { .. } => pending_offers.terminate(call.action.call_id()),
-        _ => {}
-    })
-    .await;
+    let ingested =
+        ingest_stanza_observed(
+            host,
+            nr,
+            false,
+            IdentityFailure::Ring,
+            &mut |call| match &call.action {
+                CallAction::Offer { .. } => {
+                    pending_offer = Some(pending_offers.register(call.action.call_id()));
+                }
+                CallAction::Terminate { .. } => pending_offers.terminate(call.action.call_id()),
+                _ => {}
+            },
+        )
+        .await;
     if ingested.ack == AckOwnership::Engine {
         *cancelled = true;
     }

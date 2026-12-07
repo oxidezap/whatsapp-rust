@@ -110,6 +110,7 @@ struct Host {
     gate_offer: AtomicBool,
     gate_sends: AtomicBool,
     without_group_support: AtomicBool,
+    fail_learn: AtomicBool,
     during_group_ack: OnceHook,
     disconnect_during_keys: AtomicBool,
     disconnect_during_token: AtomicBool,
@@ -145,6 +146,7 @@ impl Host {
             gate_offer: AtomicBool::new(false),
             gate_sends: AtomicBool::new(false),
             without_group_support: AtomicBool::new(false),
+            fail_learn: AtomicBool::new(false),
             during_group_ack: Mutex::new(None),
             disconnect_during_keys: AtomicBool::new(false),
             disconnect_during_token: AtomicBool::new(false),
@@ -192,6 +194,9 @@ impl DirectCallHost for Host {
         _offline: bool,
         _has_username: bool,
     ) -> Result<(), CallError> {
+        if self.fail_learn.load(Ordering::Relaxed) {
+            return Err(CallError::Setup("synthetic identity store failure".into()));
+        }
         Ok(())
     }
     fn is_connected(&self) -> bool {
@@ -404,14 +409,22 @@ fn relay() -> Node {
 }
 
 fn incoming_node() -> Node {
+    incoming_node_with_caller_pn(None)
+}
+
+fn incoming_node_with_caller_pn(caller_pn: Option<Jid>) -> Node {
+    let mut offer = NodeBuilder::new("offer")
+        .attr("call-id", "DIRECT-INCOMING")
+        .attr("call-creator", peer());
+    if let Some(caller_pn) = caller_pn {
+        offer = offer.attr("caller_pn", caller_pn);
+    }
     NodeBuilder::new("call")
         .attr("from", peer())
         .attr("id", "INCOMING-STANZA")
         .attr("t", "1700000000")
         .children([
-            NodeBuilder::new("offer")
-                .attr("call-id", "DIRECT-INCOMING")
-                .attr("call-creator", peer())
+            offer
                 .children([
                     NodeBuilder::new("audio")
                         .attr("enc", "opus")
@@ -2021,4 +2034,24 @@ async fn a_join_acked_before_a_disconnect_does_not_register_afterwards() {
             .any(|action| action == "heartbeat"),
         "nothing goes out on the new connection for the old join"
     );
+}
+
+#[tokio::test]
+async fn legacy_ingest_drops_an_offer_whose_identity_learning_fails() {
+    let host = Host::new();
+    host.fail_learn.store(true, Ordering::Relaxed);
+    let offer = incoming_node_with_caller_pn(Some(Jid::new("15550002222", Server::Pn)));
+    assert!(matches!(
+        direct::ingest(host.clone(), &offer.as_node_ref()).await,
+        Err(CallError::Setup(_))
+    ));
+    assert!(
+        !host.call_registry().is_ringing("DIRECT-INCOMING"),
+        "the legacy entry point keeps no ringing token for an offer it refused"
+    );
+    // The host-generic entry point rings anyway, as the native handler does.
+    let ingested = direct::ingest_call(host.clone(), &offer.as_node_ref())
+        .await
+        .expect("ingest");
+    assert!(ingested.call.is_some());
 }

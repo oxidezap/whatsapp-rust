@@ -1099,9 +1099,18 @@ pub async fn ingest_direct_call(
             "external call control currently supports 1:1 calls only",
         ));
     }
-    Ok(super::call_ingress::ingest_stanza(host, node, true)
-        .await
-        .call)
+    let ingested = super::call_ingress::ingest_stanza_observed(
+        host,
+        node,
+        true,
+        super::call_ingress::IdentityFailure::DropOffer,
+        &mut |_| {},
+    )
+    .await;
+    match ingested.identity_error {
+        Some(error) => Err(error),
+        None => Ok(ingested.call),
+    }
 }
 
 /// Apply one `<call>` stanza received by the host. The returned [`Ingested::ack`] says whether

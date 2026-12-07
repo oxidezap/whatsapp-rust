@@ -60,6 +60,8 @@ pub struct Ingested {
     pub controls: Vec<IncomingCall>,
     /// Whether the host still owes the stanza its generic `<ack>`.
     pub ack: AckOwnership,
+    /// Why a live offer was dropped under [`IdentityFailure::DropOffer`].
+    pub(crate) identity_error: Option<CallError>,
 }
 
 impl Ingested {
@@ -69,8 +71,19 @@ impl Ingested {
             call: None,
             controls: Vec::new(),
             ack,
+            identity_error: None,
         }
     }
+}
+
+/// What a live offer does when the host fails to learn its caller's LID-PN mapping.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdentityFailure {
+    /// Log it and ring anyway, as the native handler always has.
+    Ring,
+    /// Drop the offer (and its ringing token) and report the error: the legacy `direct::ingest`
+    /// contract, whose callers may rely on the mapping being in place before they answer.
+    DropOffer,
 }
 
 /// Stanzas whose handling commits group state or needs [`GroupCallHost`](super::direct::GroupCallHost)
@@ -132,7 +145,14 @@ pub(crate) async fn ingest_stanza(
     nr: &NodeRef<'_>,
     check_connection: bool,
 ) -> Ingested {
-    ingest_stanza_observed(host, nr, check_connection, &mut |_| {}).await
+    ingest_stanza_observed(
+        host,
+        nr,
+        check_connection,
+        IdentityFailure::Ring,
+        &mut |_| {},
+    )
+    .await
 }
 
 /// [`ingest_stanza`], telling `on_accepted` about a live stanza once it parsed and passed sender
@@ -142,6 +162,7 @@ pub(crate) async fn ingest_stanza_observed(
     host: Arc<dyn DirectCallHost>,
     nr: &NodeRef<'_>,
     check_connection: bool,
+    identity_failure: IdentityFailure,
     on_accepted: &mut (dyn FnMut(&IncomingCall) + Send),
 ) -> Ingested {
     let epoch = host.call_state().epoch();
@@ -373,7 +394,14 @@ pub(crate) async fn ingest_stanza_observed(
     if is_offer && let Err(e) = send_offer_receipt(&*host, &call).await {
         warn!("call: failed to send offer ack receipt: {e}");
     }
-    learn_identity(&*host, &call).await;
+    if let Err(error) = learn_offer_identity(&*host, &call).await {
+        warn!("call: failed to persist/migrate caller LID-PN mapping: {error}");
+        if identity_failure == IdentityFailure::DropOffer {
+            // Returning drops the unretained ringing token with the offer.
+            out.identity_error = Some(error);
+            return out;
+        }
+    }
     if !live() {
         return out;
     }
