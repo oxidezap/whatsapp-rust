@@ -2993,7 +2993,6 @@ impl Client {
                     extra_nodes: &[meta],
                     devices: &devices,
                     pre_encoded: None,
-                    recipient_plaintext_override: None,
                 },
             )
             .await?
@@ -4325,13 +4324,18 @@ impl Client {
                 debug!(target: "Client/TcToken", "Scheduled tc token issuance after send for {}", to.observe());
             }
 
-            let recipient_plaintext_override = if crate::client::is_muse_bot(to) {
-                let wrapped = self
-                    .encrypt_wasa_message(to, request_id, effective_message.as_ref())
-                    .await?;
-                Some(wacore::messages::MessageUtils::pad_message_v2(
-                    waproto::codec::message_to_vec(&wrapped),
-                ))
+            let wasa_recipient_message = if crate::client::is_muse_bot(to)
+                && !wacore::send::is_bot_request_welcome_message(effective_message.as_ref())
+            {
+                Some(
+                    self.encrypt_wasa_message(
+                        to,
+                        request_id,
+                        effective_message.as_ref(),
+                        shared_content.as_deref().map(Vec::as_slice),
+                    )
+                    .await?,
+                )
             } else {
                 None
             };
@@ -4342,27 +4346,38 @@ impl Client {
 
             let mut stores = store_adapter.as_signal_stores();
 
-            let prepared = Box::pin(wacore::send::prepare_dm_stanza(
-                &*self.runtime,
-                &mut stores,
-                self,
-                wacore::send::DmStanzaRequest {
-                    own_jid,
-                    own_lid: device_snapshot.lid.as_ref(),
-                    account: device_snapshot.account.as_deref(),
-                    to: &stanza_to,
-                    peer_recipient_pn: peer_recipient_pn.as_ref(),
-                    message: effective_message.as_ref(),
-                    message_id: request_id,
-                    edit: edit.as_ref(),
-                    extra_nodes: &extra_stanza_nodes,
-                    devices: &dm_devices,
-                    pre_encoded: shared_content.as_deref().map(Vec::as_slice),
-                    recipient_plaintext_override,
-                },
-            ))
-            .await
-            .map_err(SendError::from)?;
+            let dm_request = wacore::send::DmStanzaRequest {
+                own_jid,
+                own_lid: device_snapshot.lid.as_ref(),
+                account: device_snapshot.account.as_deref(),
+                to: &stanza_to,
+                peer_recipient_pn: peer_recipient_pn.as_ref(),
+                message: effective_message.as_ref(),
+                message_id: request_id,
+                edit: edit.as_ref(),
+                extra_nodes: &extra_stanza_nodes,
+                devices: &dm_devices,
+                pre_encoded: shared_content.as_deref().map(Vec::as_slice),
+            };
+            let prepared = match wasa_recipient_message.as_ref() {
+                Some(wrapped) => Box::pin(wacore::send::prepare_dm_stanza_with_recipient_message(
+                    &*self.runtime,
+                    &mut stores,
+                    self,
+                    dm_request,
+                    wrapped,
+                ))
+                .await
+                .map_err(SendError::from)?,
+                None => Box::pin(wacore::send::prepare_dm_stanza(
+                    &*self.runtime,
+                    &mut stores,
+                    self,
+                    dm_request,
+                ))
+                .await
+                .map_err(SendError::from)?,
+            };
             (prepared, dm_devices)
         };
         Ok(SendBranchOutput {
@@ -4528,7 +4543,6 @@ impl Client {
                 extra_nodes: &[],
                 devices: &dm_devices,
                 pre_encoded: shared_content.as_deref().map(Vec::as_slice),
-                recipient_plaintext_override: None,
             },
         )
         .await
@@ -4630,59 +4644,27 @@ impl Client {
         bot: &Jid,
         msg_id: &str,
         message: &wa::Message,
+        pre_encoded: Option<&[u8]>,
     ) -> Result<wa::Message, SendError> {
         let bot_non_ad = bot.to_non_ad();
         let bot_str = bot_non_ad.to_string();
         let own_lid = self.lid().ok_or(ClientError::NotLoggedIn)?.to_non_ad();
         let own_lid_str = own_lid.to_string();
-        // Serialize root selection, secret lookup, and encryption against concurrent
-        // rotations or revocations for the same bot.
-        let bot_lock = self.wasa_bot_lock(&bot_str);
-        let _bot_guard = bot_lock.lock().await;
-        let cached = if let Some(cached) = self.cached_wasa_active_root(&bot_str) {
-            cached
-        } else {
-            let stored_root = self
-                .persistence_manager
-                .backend()
-                .get_wasa_active_root(&bot_str)
-                .await?
-                .ok_or_else(|| {
-                    SendInternalError::MissingWasaRootSecret(bot_non_ad.observe().to_string())
-                })?;
-            self.set_wasa_active_root_exact(bot_str.clone(), stored_root.clone(), None);
-            crate::client::CachedWasaActiveRoot {
-                root: stored_root,
-                volatile_secret: None,
+        let (active, secret) = self
+            .wasa
+            .resolve_active_for_send(self.persistence_manager.backend().as_ref(), &bot_non_ad)
+            .await?;
+        let owned_plaintext;
+        let plaintext = match pre_encoded {
+            Some(bytes) => bytes,
+            None => {
+                owned_plaintext = waproto::codec::message_to_vec(message);
+                &owned_plaintext
             }
         };
-        let root_id = cached.root.root_id;
-        let secret_bytes: [u8; wacore::reporting_token::MESSAGE_SECRET_SIZE] =
-            if let Some(volatile) = cached.volatile_secret {
-                volatile
-            } else {
-                let stored =
-                    match self
-                        .msg_secret_buffer
-                        .lookup_stored(&bot_str, &own_lid_str, &root_id)
-                    {
-                        Some(found) => found,
-                        None => self
-                            .persistence_manager
-                            .backend()
-                            .get_stored_msg_secret(&bot_str, &own_lid_str, &root_id)
-                            .await?
-                            .ok_or_else(|| SendInternalError::WasaRootSecretNotFound {
-                                root_id: root_id.clone(),
-                                bot: bot_non_ad.observe().to_string(),
-                            })?,
-                    };
-                *stored.secret.as_bytes()
-            };
-        let plaintext = waproto::codec::message_to_vec(message);
         let (enc_payload, enc_iv) = wacore::bot_message::encrypt_wasa_message(
-            &plaintext,
-            &secret_bytes,
+            plaintext,
+            secret.as_bytes(),
             msg_id,
             &own_lid_str,
             &bot_str,
@@ -4691,7 +4673,7 @@ impl Client {
         let mut target_key = wa::MessageKey::default();
         target_key.remote_jid = Some(bot_str);
         target_key.from_me = Some(true);
-        target_key.id = Some(root_id);
+        target_key.id = Some(active.root_id);
 
         let mut secret_msg = wa::message::SecretEncryptedMessage::default();
         secret_msg.target_message_key = waproto::protobuf::MessageField::some(target_key);

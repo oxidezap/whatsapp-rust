@@ -1262,9 +1262,10 @@ impl Client {
         };
         let pre_encoded = if matches!(route, RetransmissionRoute::Direct)
             && crate::client::is_muse_bot(&wire_requester)
+            && !wacore::send::is_bot_request_welcome_message(&message)
         {
             let wrapped = self
-                .encrypt_wasa_message(&wire_requester.to_non_ad(), &message_id, &message)
+                .encrypt_wasa_message(&wire_requester.to_non_ad(), &message_id, &message, None)
                 .await?;
             Some(Arc::new(waproto::codec::message_to_vec(&wrapped)))
         } else {

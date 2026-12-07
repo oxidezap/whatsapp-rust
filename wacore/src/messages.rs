@@ -317,6 +317,17 @@ impl MessageUtils {
         buf
     }
 
+    #[inline]
+    fn compute_mci_field_len(extra_context: Option<&wa::MessageContextInfo>) -> usize {
+        extra_context.map_or(0, |m| {
+            let mut c = waproto::protobuf::SizeCache::new();
+            len_delimited_len(
+                TAG_MESSAGE_CONTEXT_INFO,
+                waproto::codec::message_context_info_compute_size(m, &mut c),
+            )
+        })
+    }
+
     /// Build both DM plaintexts (recipient and own-device DeviceSentMessage) from a
     /// single encode of the shared message content, splicing in the reporting-token
     /// `extra_context` (message_secret + reporting_token_version) without cloning the
@@ -369,16 +380,9 @@ impl MessageUtils {
         // worst-case pad without reallocating.
         const MAX_PAD: usize = 16;
 
-        let mci_field_len = extra_context.map_or(0, |m| {
-            let mut c = waproto::protobuf::SizeCache::new();
-            len_delimited_len(
-                TAG_MESSAGE_CONTEXT_INFO,
-                waproto::codec::message_context_info_compute_size(m, &mut c),
-            )
-        });
+        let mci_field_len = Self::compute_mci_field_len(extra_context);
         let mut msg_cache = waproto::protobuf::SizeCache::new();
         let content_len = waproto::codec::message_compute_size(message, &mut msg_cache);
-        let dest_len = destination_jid.encoded_len();
 
         // recipient = content (encoded once) + the extra message_context_info field.
         // Pre-size for content + the appended mci field + padding so it never
@@ -386,32 +390,12 @@ impl MessageUtils {
         let mut recipient = Vec::with_capacity(content_len + mci_field_len + MAX_PAD);
         waproto::codec::message_write_to(message, &mut msg_cache, &mut recipient);
 
-        // own-device plaintext = Message { device_sent_message { destination_jid,
-        // message }, [message_context_info] }. The DeviceSentMessage length is
-        // pre-computed so the spliced content goes straight in, and the buffer is sized
-        // exactly (device_sent_message field + mci field + padding): one allocation, no
-        // reallocation regardless of whether extra_context is present.
-        let dsm_len = len_delimited_len(TAG_DSM_DESTINATION_JID, dest_len)
-            + len_delimited_len(TAG_DSM_MESSAGE, content_len);
-        let own_cap = len_delimited_len(TAG_DEVICE_SENT_MESSAGE, dsm_len) + mci_field_len + MAX_PAD;
-        let mut own_devices = Vec::with_capacity(own_cap);
-        push_wire_tag(
-            TAG_DEVICE_SENT_MESSAGE,
-            waproto::protobuf::encoding::WireType::LengthDelimited,
-            &mut own_devices,
+        let own_devices = Self::encode_own_device_plaintext_with_mci_len(
+            &recipient[..content_len],
+            extra_context,
+            mci_field_len,
+            destination_jid,
         );
-        push_varint(dsm_len as u64, &mut own_devices); // DeviceSentMessage length
-        push_wire_tag(
-            TAG_DSM_DESTINATION_JID,
-            waproto::protobuf::encoding::WireType::LengthDelimited,
-            &mut own_devices,
-        );
-        push_varint(dest_len as u64, &mut own_devices);
-        destination_jid.write_into(&mut own_devices);
-        push_len_delimited(TAG_DSM_MESSAGE, &recipient[..content_len], &mut own_devices);
-        if let Some(extra) = extra_context {
-            push_message_field(TAG_MESSAGE_CONTEXT_INFO, extra, &mut own_devices);
-        }
 
         // Finish the recipient now that its content has been spliced into own_devices.
         if let Some(extra) = extra_context {
@@ -420,7 +404,7 @@ impl MessageUtils {
 
         DmPlaintexts {
             recipient: Self::pad_message_v2(recipient),
-            own_devices: Self::pad_message_v2(own_devices),
+            own_devices,
         }
     }
 
@@ -440,13 +424,7 @@ impl MessageUtils {
     ) -> DmPlaintexts {
         const MAX_PAD: usize = 16;
 
-        let mci_field_len = extra_context.map_or(0, |m| {
-            let mut c = waproto::protobuf::SizeCache::new();
-            len_delimited_len(
-                TAG_MESSAGE_CONTEXT_INFO,
-                waproto::codec::message_context_info_compute_size(m, &mut c),
-            )
-        });
+        let mci_field_len = Self::compute_mci_field_len(extra_context);
         let content_len = content.len();
 
         let mut recipient = Vec::with_capacity(content_len + mci_field_len + MAX_PAD);
@@ -457,9 +435,10 @@ impl MessageUtils {
 
         DmPlaintexts {
             recipient: Self::pad_message_v2(recipient),
-            own_devices: Self::own_device_plaintext_from_encoded(
+            own_devices: Self::encode_own_device_plaintext_with_mci_len(
                 content,
                 extra_context,
+                mci_field_len,
                 destination_jid,
             ),
         }
@@ -479,41 +458,19 @@ impl MessageUtils {
         // remaining content is identical for both plaintexts and encoded once. Keep the
         // mci struct (not a temp Vec): it is small and encoded straight into each buffer.
         let mci = message.message_context_info.take();
-        let mci_field_len = mci.as_ref().map_or(0, |m| {
-            let mut c = waproto::protobuf::SizeCache::new();
-            len_delimited_len(
-                TAG_MESSAGE_CONTEXT_INFO,
-                waproto::codec::message_context_info_compute_size(m, &mut c),
-            )
-        });
+        let mci_field_len = Self::compute_mci_field_len(mci.as_ref());
         let mut msg_cache = waproto::protobuf::SizeCache::new();
         let content_len = waproto::codec::message_compute_size(&message, &mut msg_cache);
-        let dest_len = destination_jid.encoded_len();
 
         let mut recipient = Vec::with_capacity(content_len + mci_field_len + MAX_PAD);
         waproto::codec::message_write_to(&message, &mut msg_cache, &mut recipient);
 
-        let dsm_len = len_delimited_len(TAG_DSM_DESTINATION_JID, dest_len)
-            + len_delimited_len(TAG_DSM_MESSAGE, content_len);
-        let own_cap = len_delimited_len(TAG_DEVICE_SENT_MESSAGE, dsm_len) + mci_field_len + MAX_PAD;
-        let mut own_devices = Vec::with_capacity(own_cap);
-        push_wire_tag(
-            TAG_DEVICE_SENT_MESSAGE,
-            waproto::protobuf::encoding::WireType::LengthDelimited,
-            &mut own_devices,
+        let own_devices = Self::encode_own_device_plaintext_with_mci_len(
+            &recipient[..content_len],
+            mci.as_ref(),
+            mci_field_len,
+            destination_jid,
         );
-        push_varint(dsm_len as u64, &mut own_devices); // DeviceSentMessage length
-        push_wire_tag(
-            TAG_DSM_DESTINATION_JID,
-            waproto::protobuf::encoding::WireType::LengthDelimited,
-            &mut own_devices,
-        );
-        push_varint(dest_len as u64, &mut own_devices);
-        destination_jid.write_into(&mut own_devices);
-        push_len_delimited(TAG_DSM_MESSAGE, &recipient[..content_len], &mut own_devices);
-        if let Some(mci) = &mci {
-            push_message_field(TAG_MESSAGE_CONTEXT_INFO, mci, &mut own_devices);
-        }
 
         if let Some(mci) = &mci {
             push_message_field(TAG_MESSAGE_CONTEXT_INFO, mci, &mut recipient);
@@ -521,7 +478,7 @@ impl MessageUtils {
 
         DmPlaintexts {
             recipient: Self::pad_message_v2(recipient),
-            own_devices: Self::pad_message_v2(own_devices),
+            own_devices,
         }
     }
 
@@ -564,15 +521,25 @@ impl MessageUtils {
         extra_context: Option<&wa::MessageContextInfo>,
         destination_jid: impl DsmDestination,
     ) -> Vec<u8> {
+        let mci_field_len = Self::compute_mci_field_len(extra_context);
+        Self::encode_own_device_plaintext_with_mci_len(
+            content,
+            extra_context,
+            mci_field_len,
+            destination_jid,
+        )
+    }
+
+    /// Shared DSM sizing + encoder reused by every DM plaintext path so
+    /// `extra_context` size is computed at most once per send.
+    fn encode_own_device_plaintext_with_mci_len(
+        content: &[u8],
+        extra_context: Option<&wa::MessageContextInfo>,
+        mci_field_len: usize,
+        destination_jid: impl DsmDestination,
+    ) -> Vec<u8> {
         const MAX_PAD: usize = 16;
 
-        let mci_field_len = extra_context.map_or(0, |m| {
-            let mut c = waproto::protobuf::SizeCache::new();
-            len_delimited_len(
-                TAG_MESSAGE_CONTEXT_INFO,
-                waproto::codec::message_context_info_compute_size(m, &mut c),
-            )
-        });
         let content_len = content.len();
         let dest_len = destination_jid.encoded_len();
         let dsm_len = len_delimited_len(TAG_DSM_DESTINATION_JID, dest_len)

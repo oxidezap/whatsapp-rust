@@ -73,8 +73,8 @@ impl Client {
             && let Ok(target_chat) = target_chat_str.parse::<Jid>()
             && target_chat.server == wacore_binary::Server::Bot
             && !target_chat.user.is_empty()
-            && let Ok(secret_arr) =
-                <&[u8; wacore::reporting_token::MESSAGE_SECRET_SIZE]>::try_from(secret_bytes)
+            && !info.id.is_empty()
+            && let Ok(secret) = wacore::store::traits::MessageSecret::try_from(secret_bytes)
         {
             let target_non_ad = target_chat.to_non_ad();
             let own_sender = self
@@ -82,99 +82,24 @@ impl Client {
                 .map(|j| j.to_non_ad())
                 .unwrap_or_else(|| info.source.sender.to_non_ad());
             let now = info.timestamp.as_secs();
-            let entry = wacore::store::traits::MsgSecretEntry::new(
-                &target_non_ad,
-                &own_sender,
-                &info.id,
-                *secret_arr,
-                0,
-                now,
-            );
             let target_str = target_non_ad.to_string();
             let backend = self.persistence_manager.backend();
-            let bot_lock = self.wasa_bot_lock(&target_str);
-            let _bot_guard = bot_lock.lock().await;
-            let incoming = wacore::store::traits::WasaActiveRoot {
+            let update = wacore::store::traits::WasaRootUpdate::Live {
                 root_id: info.id.to_string(),
-                epoch: None,
-                live_ts: Some(now),
+                sender_jid: own_sender.to_string(),
+                secret,
+                live_ts: now,
             };
-            if let Err(err) = backend.put_msg_secrets(vec![entry]).await {
-                // Keep secret-before-pointer durability invariant: never advance the
-                // durable pointer when its secret failed to persist (a restart would
-                // otherwise hit WasaRootSecretNotFound). Keep it volatile for the
-                // current session if it is newer than any known baseline.
-                warn!(
-                    target: "Client/MsgSecret",
-                    "Failed to persist live WASA root secret for {}: {err}; retaining in volatile session cache without advancing durable pointer",
-                    target_non_ad.observe()
-                );
-                let baseline = match self.cached_wasa_active_root(&target_str) {
-                    Some(c) => Some(c.root),
-                    None if backend.supports_wasa_active_root() => {
-                        match backend.get_wasa_active_root(&target_str).await {
-                            Ok(stored) => stored,
-                            Err(read_err) => {
-                                warn!(
-                                    target: "Client/MsgSecret",
-                                    "Failed to read active WASA root pointer for {}: {read_err}; not installing volatile root",
-                                    target_non_ad.observe()
-                                );
-                                return;
-                            }
-                        }
-                    }
-                    None => None,
-                };
-                if let Some(merged) =
-                    wacore::store::traits::WasaActiveRoot::merge(baseline.as_ref(), &incoming)
-                {
-                    self.set_wasa_active_root_exact(target_str, merged, Some(*secret_arr));
-                }
-                return;
-            }
-            if !backend.supports_wasa_active_root() {
-                warn!(
-                    target: "Client/MsgSecret",
-                    "Backend does not support durable WASA active-root pointers for {}; caching live root in memory",
-                    target_non_ad.observe()
-                );
-                self.merge_wasa_active_root_in_memory(target_str, incoming, None);
-                return;
-            }
             if let Err(err) = self
-                .commit_durable_wasa_active_root(target_str.clone(), incoming.clone())
+                .wasa
+                .apply_update(backend.as_ref(), &target_str, update, now)
                 .await
             {
                 warn!(
                     target: "Client/MsgSecret",
-                    "Failed to persist active WASA root pointer for {}: {err}; updating in-memory cache",
+                    "Failed to persist live WASA root secret for {}: {err}",
                     target_non_ad.observe()
                 );
-                let cached = self.cached_wasa_active_root(&target_str);
-                let baseline = match &cached {
-                    Some(c) => Some(c.root.clone()),
-                    None => match backend.get_wasa_active_root(&target_str).await {
-                        Ok(stored) => stored,
-                        Err(read_err) => {
-                            warn!(
-                                target: "Client/MsgSecret",
-                                "Failed to read active WASA root pointer for {}: {read_err}; not updating cache",
-                                target_non_ad.observe()
-                            );
-                            return;
-                        }
-                    },
-                };
-                if let Some(merged) =
-                    wacore::store::traits::WasaActiveRoot::merge(baseline.as_ref(), &incoming)
-                {
-                    let retained_volatile = cached
-                        .as_ref()
-                        .filter(|c| c.root.root_id == merged.root_id)
-                        .and_then(|c| c.volatile_secret);
-                    self.set_wasa_active_root_exact(target_str, merged, retained_volatile);
-                }
             }
             return;
         }
@@ -1353,7 +1278,10 @@ mod wasa_live_root_tests {
             .maybe_capture_inbound_msg_secret(&msg_new, &info_new)
             .await;
         assert_eq!(
-            client.wasa_active_root(&bot_jid).map(|r| r.root_id),
+            client
+                .wasa
+                .cached(&bot_jid)
+                .and_then(|h| h.state.active.map(|a| a.root_id)),
             Some("LIVE-NEW".into())
         );
 
@@ -1362,26 +1290,27 @@ mod wasa_live_root_tests {
             .maybe_capture_inbound_msg_secret(&msg_old, &info_old)
             .await;
         assert_eq!(
-            client.wasa_active_root(&bot_jid).map(|r| r.root_id),
+            client
+                .wasa
+                .cached(&bot_jid)
+                .and_then(|h| h.state.active.map(|a| a.root_id)),
             Some("LIVE-NEW".into())
         );
         assert_eq!(
             client
                 .persistence_manager
                 .backend()
-                .get_wasa_active_root(&bot_jid)
+                .get_wasa_active_root_with_secret(&bot_jid)
                 .await
                 .unwrap()
-                .map(|r| r.root_id),
+                .and_then(|h| h.state.active.map(|a| a.root_id)),
             Some("LIVE-NEW".into())
         );
 
-        // Part 2: Permanent `put_msg_secrets` failure keeps prior durable pointer intact
-        // across buffer flush and restart while allowing current-session encryption via
-        // the volatile secret.
-        let fail_secret = Arc::new(AtomicBool::new(false));
+        // Part 2: DB write failure records failure, does not advance storage, and does not revive stale cache.
+        let fail_update = Arc::new(AtomicBool::new(false));
         let (mut probe, _) = ProbeBackend::new();
-        probe.fail_before_method = Some(("put_msg_secrets", fail_secret.clone()));
+        probe.fail_before_method = Some(("apply_wasa_root_update", fail_update.clone()));
         let secret_fail_client =
             crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
         secret_fail_client
@@ -1395,141 +1324,51 @@ mod wasa_live_root_tests {
         secret_fail_client
             .maybe_capture_inbound_msg_secret(&msg_prev, &info_prev)
             .await;
+        assert_eq!(secret_fail_client.wasa.db_failure_count(), 0);
+
+        fail_update.store(true, Ordering::SeqCst);
+        let (msg_fail, info_fail) = make_distribute_msg(&bot_jid, "ROOT-FAIL", 300, 0x33, false);
+        secret_fail_client
+            .maybe_capture_inbound_msg_secret(&msg_fail, &info_fail)
+            .await;
+        assert_eq!(secret_fail_client.wasa.db_failure_count(), 1);
         assert_eq!(
             secret_fail_client
                 .persistence_manager
                 .backend()
-                .get_wasa_active_root(&bot_jid)
+                .get_wasa_active_root_with_secret(&bot_jid)
                 .await
                 .unwrap()
-                .map(|r| r.root_id),
+                .and_then(|h| h.state.active.map(|a| a.root_id)),
             Some("ROOT-PREV".into())
         );
 
-        fail_secret.store(true, Ordering::SeqCst);
-        let (msg_unpersisted, info_unpersisted) =
-            make_distribute_msg(&bot_jid, "ROOT-UNPERSISTED", 300, 0x33, false);
-        secret_fail_client
-            .maybe_capture_inbound_msg_secret(&msg_unpersisted, &info_unpersisted)
+        // Part 3: Fallback PN write when LID is initially unset must still hydrate on later LID read.
+        let pn_client = crate::test_utils::create_test_client().await;
+        let (msg_pn, info_pn) = make_distribute_msg(&bot_jid, "ROOT-PN", 250, 0x55, false);
+        pn_client
+            .maybe_capture_inbound_msg_secret(&msg_pn, &info_pn)
             .await;
-        secret_fail_client.msg_secret_buffer.flush().await;
-
-        // Current session encrypts using ROOT-UNPERSISTED from volatile memory.
+        pn_client
+            .persistence_manager
+            .modify_device(|d| {
+                d.lid = Some("100000010@lid".parse().unwrap());
+            })
+            .await;
+        pn_client.wasa.clear_cache(&bot_jid);
         let mut out_msg = wa::Message::default();
-        out_msg.conversation = Some("hi".into());
-        let wrapped = secret_fail_client
-            .encrypt_wasa_message(&bot_jid.parse().unwrap(), "M-FAIL-1", &out_msg)
+        out_msg.conversation = Some("after lid".into());
+        let wrapped = pn_client
+            .encrypt_wasa_message(&bot_jid.parse().unwrap(), "M-PN-LID", &out_msg, None)
             .await
-            .expect("volatile secret + live cache must still encrypt");
+            .expect("stored sender_jid must hydrate even after LID is set");
         assert_eq!(
             wrapped
                 .secret_encrypted_message
                 .as_option()
                 .and_then(|s| s.target_message_key.as_option())
                 .and_then(|k| k.id.as_deref()),
-            Some("ROOT-UNPERSISTED")
-        );
-
-        // Durable storage must NEVER advance past ROOT-PREV while ROOT-UNPERSISTED's secret failed.
-        assert_eq!(
-            secret_fail_client
-                .persistence_manager
-                .backend()
-                .get_wasa_active_root(&bot_jid)
-                .await
-                .unwrap()
-                .map(|r| r.root_id),
-            Some("ROOT-PREV".into())
-        );
-
-        // Storage recovers, then an older resend (ts=200) arrives. Backend advances
-        // 150 -> 200, while memory must retain newer volatile ROOT-UNPERSISTED (ts=300)
-        // and its secret until ROOT-UNPERSISTED itself is redelivered.
-        fail_secret.store(false, Ordering::SeqCst);
-        let (msg_mid, info_mid) = make_distribute_msg(&bot_jid, "ROOT-MID", 200, 0x25, false);
-        secret_fail_client
-            .maybe_capture_inbound_msg_secret(&msg_mid, &info_mid)
-            .await;
-        assert_eq!(
-            secret_fail_client
-                .persistence_manager
-                .backend()
-                .get_wasa_active_root(&bot_jid)
-                .await
-                .unwrap()
-                .map(|r| r.root_id),
-            Some("ROOT-MID".into())
-        );
-        let wrapped_still_unpersisted = secret_fail_client
-            .encrypt_wasa_message(&bot_jid.parse().unwrap(), "M-STILL-300", &out_msg)
-            .await
-            .expect("newer volatile root must stay active over older durable resend");
-        assert_eq!(
-            wrapped_still_unpersisted
-                .secret_encrypted_message
-                .as_option()
-                .and_then(|s| s.target_message_key.as_option())
-                .and_then(|k| k.id.as_deref()),
-            Some("ROOT-UNPERSISTED")
-        );
-
-        // Redelivery of ROOT-UNPERSISTED (ts=300) persists its secret + pointer and
-        // promotes the cache entry from volatile to durable across restarts.
-        secret_fail_client
-            .maybe_capture_inbound_msg_secret(&msg_unpersisted, &info_unpersisted)
-            .await;
-        assert_eq!(
-            secret_fail_client
-                .persistence_manager
-                .backend()
-                .get_wasa_active_root(&bot_jid)
-                .await
-                .unwrap()
-                .map(|r| r.root_id),
-            Some("ROOT-UNPERSISTED".into())
-        );
-
-        secret_fail_client.clear_wasa_active_root(&bot_jid);
-        let wrapped_after_restart = secret_fail_client
-            .encrypt_wasa_message(&bot_jid.parse().unwrap(), "M-AFTER-RESTART", &out_msg)
-            .await
-            .expect("restart must recover promoted ROOT-UNPERSISTED");
-        assert_eq!(
-            wrapped_after_restart
-                .secret_encrypted_message
-                .as_option()
-                .and_then(|s| s.target_message_key.as_option())
-                .and_then(|k| k.id.as_deref()),
-            Some("ROOT-UNPERSISTED")
-        );
-
-        // Part 3: Pointer write failure after durable `put_msg_secrets` keeps live cache usable.
-        let (mut probe2, _) = ProbeBackend::new();
-        probe2.fail_before_method = Some(("put_wasa_active_root", Arc::new(AtomicBool::new(true))));
-        let fail_ptr_client =
-            crate::test_utils::create_test_client_with_backend(Arc::new(probe2)).await;
-        fail_ptr_client
-            .persistence_manager
-            .modify_device(|d| {
-                d.lid = Some("100000010@lid".parse().unwrap());
-            })
-            .await;
-        let (msg_fail_p, info_fail_p) =
-            make_distribute_msg(&bot_jid, "LIVE-FALLBACK-2", 400, 0x44, false);
-        fail_ptr_client
-            .maybe_capture_inbound_msg_secret(&msg_fail_p, &info_fail_p)
-            .await;
-        let wrapped2 = fail_ptr_client
-            .encrypt_wasa_message(&bot_jid.parse().unwrap(), "M-FAIL-2", &out_msg)
-            .await
-            .expect("pointer write failure must still keep in-memory live root usable");
-        assert_eq!(
-            wrapped2
-                .secret_encrypted_message
-                .as_option()
-                .and_then(|s| s.target_message_key.as_option())
-                .and_then(|k| k.id.as_deref()),
-            Some("LIVE-FALLBACK-2")
+            Some("ROOT-PN")
         );
     }
 
@@ -1558,25 +1397,25 @@ mod wasa_live_root_tests {
             let c_app = Arc::clone(&client);
             let bot2 = bot_jid.clone();
             tasks.push(tokio::spawn(async move {
-                let mut e =
-                    wa::sync_action_value::wasa_root_secret_action::RootSecretEntry::default();
-                e.id = Some(format!("APP-{i}"));
-                e.root_secret = Some(vec![0x80 + i as u8; 32]);
-                e.epoch = Some(i);
-                e.status = Some(
-                    wa::sync_action_value::wasa_root_secret_action::root_secret_entry::Status::ACTIVE,
-                );
-                let mut act = wa::sync_action_value::WASARootSecretAction::default();
-                act.secrets = vec![e];
-                let bot_lock = c_app.wasa_bot_lock(&bot2);
-                let _guard = bot_lock.lock().await;
-                let incoming = wacore::store::traits::WasaActiveRoot {
-                    root_id: format!("APP-{i}"),
-                    epoch: Some(i),
-                    live_ts: None,
+                let update = wacore::store::traits::WasaRootUpdate::AppState {
+                    sender_jid: "100000010@lid".into(),
+                    entries: vec![wacore::store::traits::WasaAppStateRootEntry {
+                        id: format!("APP-{i}"),
+                        secret: wacore::store::traits::MessageSecret::from_bytes(
+                            [0x80 + i as u8; 32],
+                        ),
+                        epoch: i,
+                        is_active: true,
+                    }],
                 };
                 c_app
-                    .commit_durable_wasa_active_root(bot2, incoming)
+                    .wasa
+                    .apply_update(
+                        c_app.persistence_manager.backend().as_ref(),
+                        &bot2,
+                        update,
+                        100 + i,
+                    )
                     .await
                     .unwrap();
             }));
@@ -1588,121 +1427,54 @@ mod wasa_live_root_tests {
         let stored = client
             .persistence_manager
             .backend()
-            .get_wasa_active_root(&bot_jid)
+            .get_wasa_active_root_with_secret(&bot_jid)
             .await
             .unwrap();
-        let cached = client.wasa_active_root(&bot_jid);
+        let cached = client.wasa.cached(&bot_jid);
         assert_eq!(cached, stored);
     }
 
     #[tokio::test]
-    async fn appstate_promotion_persists_live_watermark_and_cold_read_error_fails_closed() {
-        let bot_jid = format!("{}@bot", crate::client::MUSE_BOT_USER);
-
-        // 1. Durable root A (ts=100) -> failed secret write C (ts=300, volatile in cache)
-        // -> AppState C (epoch=5, live_ts=None) persists live_ts=300 to storage
-        // -> subsequent live B (ts=200) must be rejected by both storage and cache.
-        let fail_secret = Arc::new(AtomicBool::new(false));
-        let (mut probe, _) = ProbeBackend::new();
-        probe.fail_before_method = Some(("put_msg_secrets", fail_secret.clone()));
-        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+    async fn bot_request_welcome_exempt_without_root_while_ordinary_prompt_requires_key() {
+        let client = crate::test_utils::create_test_client().await;
         client
             .persistence_manager
             .modify_device(|d| {
                 d.lid = Some("100000010@lid".parse().unwrap());
             })
             .await;
-
-        let (msg_a, info_a) = make_distribute_msg(&bot_jid, "ROOT-A", 100, 0x10, false);
-        client
-            .maybe_capture_inbound_msg_secret(&msg_a, &info_a)
-            .await;
-
-        fail_secret.store(true, Ordering::SeqCst);
-        let (msg_c, info_c) = make_distribute_msg(&bot_jid, "ROOT-C", 300, 0x30, false);
-        client
-            .maybe_capture_inbound_msg_secret(&msg_c, &info_c)
-            .await;
-        fail_secret.store(false, Ordering::SeqCst);
-
-        // Persist C's secret cleanly and promote C via AppState (epoch=5, live_ts=None).
-        let backend = client.persistence_manager.backend();
-        let own_lid: Jid = "100000010@lid".parse().unwrap();
-        let bot_parsed: Jid = bot_jid.parse().unwrap();
-        backend
-            .put_msg_secrets(vec![wacore::store::traits::MsgSecretEntry::new(
-                &bot_parsed,
-                &own_lid,
-                "ROOT-C",
-                [0x30; 32],
-                0,
-                300,
-            )])
-            .await
+        let muse_bot: Jid = format!("{}@bot", crate::client::MUSE_BOT_USER)
+            .parse()
             .unwrap();
-        {
-            let lock = client.wasa_bot_lock(&bot_jid);
-            let _guard = lock.lock().await;
-            client
-                .commit_durable_wasa_active_root(
-                    bot_jid.clone(),
-                    wacore::store::traits::WasaActiveRoot {
-                        root_id: "ROOT-C".into(),
-                        epoch: Some(5),
-                        live_ts: None,
-                    },
-                )
-                .await
-                .unwrap();
-        }
 
-        let stored = backend
-            .get_wasa_active_root(&bot_jid)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.root_id, "ROOT-C");
-        assert_eq!(stored.epoch, Some(5));
-        assert_eq!(stored.live_ts, Some(300));
+        let mut direct_welcome = wa::Message::default();
+        direct_welcome
+            .protocol_message
+            .get_or_insert_default()
+            .r#type = Some(wa::message::protocol_message::Type::RequestWelcomeMessage);
+        assert!(wacore::send::is_bot_request_welcome_message(
+            &direct_welcome
+        ));
 
-        // Older live root B (ts=200 < 300) must now be rejected.
-        let (msg_b, info_b) = make_distribute_msg(&bot_jid, "ROOT-B", 200, 0x20, false);
-        client
-            .maybe_capture_inbound_msg_secret(&msg_b, &info_b)
+        let mut wrapped_welcome = wa::Message::default();
+        wrapped_welcome
+            .bot_invoke_message
+            .get_or_insert_default()
+            .message = waproto::protobuf::MessageField::some(direct_welcome.clone());
+        assert!(wacore::send::is_bot_request_welcome_message(
+            &wrapped_welcome
+        ));
+
+        // Sending without a root secret: welcome is exempt, ordinary prompt is rejected.
+        let mut ordinary_prompt = wa::Message::default();
+        ordinary_prompt.conversation = Some("hello muse".into());
+        assert!(!wacore::send::is_bot_request_welcome_message(
+            &ordinary_prompt
+        ));
+
+        let prompt_err = client
+            .encrypt_wasa_message(&muse_bot, "M-PROMPT", &ordinary_prompt, None)
             .await;
-        assert_eq!(
-            client.wasa_active_root(&bot_jid).map(|r| r.root_id),
-            Some("ROOT-C".into())
-        );
-        assert_eq!(
-            backend
-                .get_wasa_active_root(&bot_jid)
-                .await
-                .unwrap()
-                .map(|r| r.root_id),
-            Some("ROOT-C".into())
-        );
-
-        // 2. Cold cache + `put_msg_secrets` error + `get_wasa_active_root` read error
-        // must fail closed without installing a volatile root.
-        let (mut inner, _) = ProbeBackend::new();
-        inner.fail_before_method = Some(("get_wasa_active_root", Arc::new(AtomicBool::new(true))));
-        let (mut outer, _) = ProbeBackend::new();
-        outer.backend = Arc::new(inner);
-        outer.fail_before_method = Some(("put_msg_secrets", Arc::new(AtomicBool::new(true))));
-        let fail_read_client =
-            crate::test_utils::create_test_client_with_backend(Arc::new(outer)).await;
-        fail_read_client
-            .persistence_manager
-            .modify_device(|d| {
-                d.lid = Some("100000010@lid".parse().unwrap());
-            })
-            .await;
-
-        let (msg_old, info_old) = make_distribute_msg(&bot_jid, "ROOT-STALE", 50, 0x05, false);
-        fail_read_client
-            .maybe_capture_inbound_msg_secret(&msg_old, &info_old)
-            .await;
-        assert!(fail_read_client.wasa_active_root(&bot_jid).is_none());
+        assert!(prompt_err.is_err());
     }
 }

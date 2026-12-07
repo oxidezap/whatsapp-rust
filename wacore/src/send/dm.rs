@@ -228,7 +228,6 @@ pub struct DmStanzaRequest<'a> {
     /// neither the device list nor its phash is rebuilt here.
     pub devices: &'a ResolvedDmDevices,
     pub pre_encoded: Option<&'a [u8]>,
-    pub recipient_plaintext_override: Option<Vec<u8>>,
 }
 
 pub fn prepare_dm_stanza(
@@ -237,7 +236,27 @@ pub fn prepare_dm_stanza(
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
 ) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
-    prepare_dm_stanza_inner(runtime, stores, resolver, request, false)
+    prepare_dm_stanza_inner(runtime, stores, resolver, request, None, false)
+}
+
+/// Prepare a DM stanza whose recipient copy uses a dedicated wrapped message
+/// (e.g. `SecretEncryptedMessage` for WASA bot sends), while own companion
+/// devices still receive the standard `DeviceSentMessage`.
+pub fn prepare_dm_stanza_with_recipient_message(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    request: DmStanzaRequest<'_>,
+    recipient_message: &wa::Message,
+) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
+    prepare_dm_stanza_inner(
+        runtime,
+        stores,
+        resolver,
+        request,
+        Some(recipient_message),
+        false,
+    )
 }
 
 /// Prepare a device-list resend to an existing chat, including a delta
@@ -249,7 +268,7 @@ pub fn prepare_dm_resend_stanza(
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
 ) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
-    prepare_dm_stanza_inner(runtime, stores, resolver, request, true)
+    prepare_dm_stanza_inner(runtime, stores, resolver, request, None, true)
 }
 
 #[cfg_attr(
@@ -261,6 +280,7 @@ async fn prepare_dm_stanza_inner(
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
+    recipient_message_override: Option<&wa::Message>,
     allow_own_only: bool,
 ) -> Result<PreparedDmStanza, DmStanzaError> {
     let sender_role = resolver.sender_identity_role();
@@ -277,7 +297,6 @@ async fn prepare_dm_stanza_inner(
         extra_nodes: extra_stanza_nodes,
         devices: resolved_devices,
         pre_encoded,
-        recipient_plaintext_override,
     } = request;
     // Encode the message at most once (reusing the caller's `pre_encoded` bytes when
     // provided) and thread those bytes through both the reporting token
@@ -341,12 +360,12 @@ async fn prepare_dm_stanza_inner(
     // account with nothing else linked), the DSM plaintext would be built only to
     // go unused, so encode just the recipient. The mci-hoist path re-encodes via
     // `encode_dm_plaintexts` (see `shared_content`).
-    let used_override = recipient_plaintext_override.is_some();
+    let used_override = recipient_message_override.is_some();
     let crate::messages::DmPlaintexts {
         recipient: recipient_plaintext,
         own_devices: own_devices_plaintext,
-    } = match (recipient_plaintext_override, &shared_content) {
-        (Some(override_bytes), _) => {
+    } = match (recipient_message_override, &shared_content) {
+        (Some(wrapped_msg), _) => {
             let own_devices = if own_other_devices.is_empty() {
                 Vec::new()
             } else if let Some(content) = &shared_content {
@@ -359,7 +378,9 @@ async fn prepare_dm_stanza_inner(
                 MessageUtils::encode_own_device_plaintext(message, extra_context.as_ref(), to_jid)
             };
             crate::messages::DmPlaintexts {
-                recipient: override_bytes,
+                recipient: MessageUtils::pad_message_v2(waproto::codec::message_to_vec(
+                    wrapped_msg,
+                )),
                 own_devices,
             }
         }

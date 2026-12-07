@@ -494,7 +494,7 @@ struct InMemoryState {
     /// evictable-row scan. Purely an optimisation: a stale value can only cause
     /// an extra scan, never a missed eviction.
     msg_secrets_rescan_at: usize,
-    wasa_active_roots: HashMap<String, WasaActiveRoot>,
+    wasa_active_roots: HashMap<String, WasaRootState>,
 
     // --- Device ---
     device: Option<Device>,
@@ -2056,34 +2056,98 @@ impl MsgSecretStore for InMemoryBackend {
         true
     }
 
-    async fn get_wasa_active_root(&self, bot_jid: &str) -> Result<Option<WasaActiveRoot>> {
-        Ok(self
-            .state
-            .lock()
-            .await
-            .wasa_active_roots
-            .get(bot_jid)
-            .cloned())
-    }
-
-    async fn put_wasa_active_root(
+    async fn get_wasa_active_root_with_secret(
         &self,
         bot_jid: &str,
-        root: &WasaActiveRoot,
-    ) -> Result<Option<WasaActiveRoot>> {
-        let mut state = self.state.lock().await;
-        let Some(merged) = WasaActiveRoot::merge(state.wasa_active_roots.get(bot_jid), root) else {
+    ) -> Result<Option<WasaHydratedRoot>> {
+        let state = self.state.lock().await;
+        let Some(root_state) = state.wasa_active_roots.get(bot_jid).cloned() else {
             return Ok(None);
         };
-        state
-            .wasa_active_roots
-            .insert(bot_jid.to_owned(), merged.clone());
-        Ok(Some(merged))
+        let active_secret = root_state.active.as_ref().and_then(|active| {
+            let key = MsgSecretKey {
+                chat: Arc::from(bot_jid),
+                sender: Arc::from(active.sender_jid.as_str()),
+                msg_id: active.root_id.as_str().into(),
+            };
+            state
+                .msg_secrets
+                .get(&key)
+                .map(|(bytes, _, _)| MessageSecret::from_bytes(*bytes))
+        });
+        Ok(Some(WasaHydratedRoot {
+            state: root_state,
+            active_secret,
+        }))
     }
 
-    async fn delete_wasa_active_root(&self, bot_jid: &str) -> Result<()> {
-        self.state.lock().await.wasa_active_roots.remove(bot_jid);
-        Ok(())
+    async fn apply_wasa_root_update(
+        &self,
+        bot_jid: &str,
+        update: &WasaRootUpdate,
+        now: i64,
+    ) -> Result<WasaApplyResult> {
+        let mut state = self.state.lock().await;
+        let existing = state.wasa_active_roots.get(bot_jid).cloned();
+        let outcome = WasaRootState::apply_transition(existing.as_ref(), update);
+        if !outcome.accepted {
+            let root_state = existing.unwrap_or_default();
+            let active_secret = root_state.active.as_ref().and_then(|active| {
+                let key = MsgSecretKey {
+                    chat: Arc::from(bot_jid),
+                    sender: Arc::from(active.sender_jid.as_str()),
+                    msg_id: active.root_id.as_str().into(),
+                };
+                state
+                    .msg_secrets
+                    .get(&key)
+                    .map(|(bytes, _, _)| MessageSecret::from_bytes(*bytes))
+            });
+            return Ok(WasaApplyResult {
+                accepted: false,
+                hydrated: WasaHydratedRoot {
+                    state: root_state,
+                    active_secret,
+                },
+            });
+        }
+
+        if !outcome.retire_ids.is_empty() {
+            state.msg_secrets.retain(|k, _| {
+                !(k.chat.as_ref() == bot_jid
+                    && outcome
+                        .retire_ids
+                        .iter()
+                        .any(|id| id.as_str() == k.msg_id.as_str()))
+            });
+        }
+        for (sender, root_id, secret) in &outcome.upsert_secrets {
+            let key = MsgSecretKey {
+                chat: Arc::from(bot_jid),
+                sender: Arc::from(sender.as_str()),
+                msg_id: root_id.as_str().into(),
+            };
+            let next = state
+                .msg_secrets
+                .get(&key)
+                .map_or(now, |(_, _, existing_ts)| {
+                    merge_msg_secret_message_ts(*existing_ts, now)
+                });
+            state.msg_secrets.insert(key, (*secret.as_bytes(), 0, next));
+        }
+
+        let new_state = outcome.new_state.unwrap_or_default();
+        state
+            .wasa_active_roots
+            .insert(bot_jid.to_owned(), new_state.clone());
+
+        Ok(WasaApplyResult {
+            accepted: true,
+            hydrated: WasaHydratedRoot {
+                state: new_state,
+                active_secret: outcome.active_secret,
+            },
+        })
     }
 }
 
@@ -2296,9 +2360,11 @@ impl DeviceStore for InMemoryBackend {
             }
         }
 
-        account!(state.wasa_active_roots, |k: &String, v: &WasaActiveRoot| k
+        account!(state.wasa_active_roots, |k: &String, v: &WasaRootState| k
             .capacity()
-            + v.root_id.capacity());
+            + v.active.as_ref().map_or(0, |a| a.root_id.capacity()
+                + a.sender_jid.capacity())
+            + v.known_root_ids.iter().map(|s| s.capacity()).sum::<usize>());
 
         if state.device.is_some() {
             bytes += size_of::<Device>();
@@ -4674,112 +4740,229 @@ mod tests {
         let backend = InMemoryBackend::new();
         assert!(backend.supports_wasa_active_root());
         let bot = "1807055946647697@bot";
+        let sender = "100000010@lid";
 
-        let live_new = WasaActiveRoot {
+        // Unrelated prompt msg_secret for the same bot must never be deleted by WASA reconciliation.
+        backend
+            .put_msg_secrets(vec![MsgSecretEntry::new(
+                &bot.parse().unwrap(),
+                &sender.parse().unwrap(),
+                "PROMPT-MSG-1",
+                [0x99; 32],
+                1_900_000_000,
+                100,
+            )])
+            .await
+            .unwrap();
+
+        let live_200 = WasaRootUpdate::Live {
             root_id: "live-200".into(),
-            epoch: None,
-            live_ts: Some(200),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([0x11; 32]),
+            live_ts: 200,
         };
+        let res = backend
+            .apply_wasa_root_update(bot, &live_200, 200)
+            .await
+            .unwrap();
+        assert!(res.accepted);
         assert_eq!(
-            backend.put_wasa_active_root(bot, &live_new).await.unwrap(),
-            Some(live_new.clone())
+            res.hydrated
+                .state
+                .active
+                .as_ref()
+                .map(|a| a.root_id.as_str()),
+            Some("live-200")
         );
 
-        // Older live resend must not overwrite.
-        let live_old = WasaActiveRoot {
-            root_id: "live-100".into(),
-            epoch: None,
-            live_ts: Some(100),
-        };
-        assert_eq!(
-            backend.put_wasa_active_root(bot, &live_old).await.unwrap(),
-            None
-        );
-        assert_eq!(
-            backend.get_wasa_active_root(bot).await.unwrap(),
-            Some(live_new)
-        );
+        // Older and equal live resends must be rejected.
+        for ts in [100, 200] {
+            let stale_live = WasaRootUpdate::Live {
+                root_id: format!("live-{ts}"),
+                sender_jid: sender.into(),
+                secret: MessageSecret::from_bytes([0x12; 32]),
+                live_ts: ts,
+            };
+            let res = backend
+                .apply_wasa_root_update(bot, &stale_live, ts)
+                .await
+                .unwrap();
+            assert!(!res.accepted);
+            assert_eq!(
+                res.hydrated
+                    .state
+                    .active
+                    .as_ref()
+                    .map(|a| a.root_id.as_str()),
+                Some("live-200")
+            );
+        }
 
-        // AppState epoch=5 supersedes live and preserves existing live_ts watermark.
-        let app_5 = WasaActiveRoot {
-            root_id: "app-5".into(),
-            epoch: Some(5),
-            live_ts: None,
+        // AppState selects only explicit ACTIVE, chooses first on equal epoch (>),
+        // preserves inactive roots still listed, and retains live_ts.
+        let app_5 = WasaRootUpdate::AppState {
+            sender_jid: sender.into(),
+            entries: vec![
+                WasaAppStateRootEntry {
+                    id: "".into(),
+                    secret: MessageSecret::from_bytes([0x01; 32]),
+                    epoch: 99,
+                    is_active: true,
+                },
+                WasaAppStateRootEntry {
+                    id: "app-unspec".into(),
+                    secret: MessageSecret::from_bytes([0x02; 32]),
+                    epoch: 99,
+                    is_active: false,
+                },
+                WasaAppStateRootEntry {
+                    id: "app-5-first".into(),
+                    secret: MessageSecret::from_bytes([0x21; 32]),
+                    epoch: 5,
+                    is_active: true,
+                },
+                WasaAppStateRootEntry {
+                    id: "app-5-second".into(),
+                    secret: MessageSecret::from_bytes([0x22; 32]),
+                    epoch: 5,
+                    is_active: true,
+                },
+                WasaAppStateRootEntry {
+                    id: "app-inactive-kept".into(),
+                    secret: MessageSecret::from_bytes([0x23; 32]),
+                    epoch: 4,
+                    is_active: false,
+                },
+            ],
         };
-        let expected_app_5 = WasaActiveRoot {
-            root_id: "app-5".into(),
-            epoch: Some(5),
-            live_ts: Some(200),
-        };
+        let res = backend
+            .apply_wasa_root_update(bot, &app_5, 500)
+            .await
+            .unwrap();
+        assert!(res.accepted);
         assert_eq!(
-            backend.put_wasa_active_root(bot, &app_5).await.unwrap(),
-            Some(expected_app_5.clone())
+            res.hydrated
+                .state
+                .active
+                .as_ref()
+                .map(|a| a.root_id.as_str()),
+            Some("app-5-first")
         );
-        assert_eq!(
-            backend.get_wasa_active_root(bot).await.unwrap(),
-            Some(expected_app_5)
-        );
-
-        // AppState save with no prior live_ts must still accept a live distribution
-        // regardless of client clock skew.
-        let skewed_bot = "999999999@bot";
-        let app_only = WasaActiveRoot {
-            root_id: "app-init".into(),
-            epoch: Some(1),
-            live_ts: None,
-        };
+        assert_eq!(res.hydrated.state.epoch, Some(99));
+        assert_eq!(res.hydrated.state.live_ts, Some(200));
         assert!(
             backend
-                .put_wasa_active_root(skewed_bot, &app_only)
+                .get_msg_secret(bot, sender, "app-inactive-kept")
                 .await
                 .unwrap()
                 .is_some()
         );
-        let live_after_app = WasaActiveRoot {
-            root_id: "live-skewed".into(),
-            epoch: None,
-            live_ts: Some(50),
-        };
-        assert_eq!(
-            backend
-                .put_wasa_active_root(skewed_bot, &live_after_app)
-                .await
-                .unwrap(),
-            Some(WasaActiveRoot {
-                root_id: "live-skewed".into(),
-                epoch: Some(1),
-                live_ts: Some(50),
-            })
-        );
-        backend.delete_wasa_active_root(skewed_bot).await.unwrap();
 
         // Older AppState epoch=3 must be rejected.
-        let app_3 = WasaActiveRoot {
-            root_id: "app-3".into(),
-            epoch: Some(3),
-            live_ts: None,
+        let app_3 = WasaRootUpdate::AppState {
+            sender_jid: sender.into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "app-3".into(),
+                secret: MessageSecret::from_bytes([0x30; 32]),
+                epoch: 3,
+                is_active: true,
+            }],
         };
-        assert_eq!(
-            backend.put_wasa_active_root(bot, &app_3).await.unwrap(),
-            None
+        let res = backend
+            .apply_wasa_root_update(bot, &app_3, 501)
+            .await
+            .unwrap();
+        assert!(!res.accepted);
+
+        // Active -> Revoked (all inactive) retains ordering state and retires omitted IDs.
+        let revoke = WasaRootUpdate::AppState {
+            sender_jid: sender.into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "app-5-first".into(),
+                secret: MessageSecret::from_bytes([0x21; 32]),
+                epoch: 100,
+                is_active: false,
+            }],
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &revoke, 600)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(res.hydrated.state.active, None);
+        assert_eq!(res.hydrated.state.epoch, Some(100));
+        assert_eq!(res.hydrated.state.live_ts, Some(200));
+        // Omitted WASA IDs were retired, while unrelated prompt secret remains intact!
+        assert!(
+            backend
+                .get_msg_secret(bot, sender, "app-5-second")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .get_msg_secret(bot, sender, "app-inactive-kept")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .get_msg_secret(bot, sender, "PROMPT-MSG-1")
+                .await
+                .unwrap()
+                .is_some()
         );
 
-        // Accepted AppState update carrying a newer live_ts preserves the higher live_ts.
-        let app_5_newer_ts = WasaActiveRoot {
-            root_id: "app-5b".into(),
-            epoch: Some(5),
-            live_ts: Some(250),
+        // Replaying old live (ts=150 <= 200) or old AppState (epoch=5 < 6) or known-inactive
+        // root cannot restore revoked selection.
+        let replay_live = WasaRootUpdate::Live {
+            root_id: "live-old".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([0x40; 32]),
+            live_ts: 150,
         };
-        assert_eq!(
-            backend
-                .put_wasa_active_root(bot, &app_5_newer_ts)
+        assert!(
+            !backend
+                .apply_wasa_root_update(bot, &replay_live, 601)
                 .await
-                .unwrap(),
-            Some(app_5_newer_ts.clone())
+                .unwrap()
+                .accepted
         );
+        let replay_known_inactive = WasaRootUpdate::Live {
+            root_id: "app-5-first".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([0x21; 32]),
+            live_ts: 999,
+        };
+        assert!(
+            !backend
+                .apply_wasa_root_update(bot, &replay_known_inactive, 602)
+                .await
+                .unwrap()
+                .accepted
+        );
+
+        // Valid new rotation succeeds.
+        let valid_new = WasaRootUpdate::Live {
+            root_id: "live-300".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([0x55; 32]),
+            live_ts: 300,
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &valid_new, 700)
+            .await
+            .unwrap();
+        assert!(res.accepted);
         assert_eq!(
-            backend.get_wasa_active_root(bot).await.unwrap(),
-            Some(app_5_newer_ts)
+            res.hydrated
+                .state
+                .active
+                .as_ref()
+                .map(|a| a.root_id.as_str()),
+            Some("live-300")
         );
 
         // Mobile init must reject non-empty wasa_active_roots.
@@ -4797,8 +4980,11 @@ mod tests {
         apply_command_to_device(&mut device, DeviceCommand::SetMobileSessionBinding(binding));
         assert!(backend.initialize_mobile_device(&device).await.is_err());
 
-        backend.delete_wasa_active_root(bot).await.unwrap();
-        assert_eq!(backend.get_wasa_active_root(bot).await.unwrap(), None);
+        {
+            let mut state = backend.state.lock().await;
+            state.wasa_active_roots.clear();
+            state.msg_secrets.clear();
+        }
         backend.initialize_mobile_device(&device).await.unwrap();
     }
 }

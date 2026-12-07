@@ -1855,24 +1855,24 @@ pub trait MsgSecretStore: Send + Sync {
         false
     }
 
-    /// Read the active WASA root pointer for a `@bot` JID.
-    async fn get_wasa_active_root(&self, _bot_jid: &str) -> Result<Option<WasaActiveRoot>> {
-        Err(unsupported_wasa_active_root())
-    }
-
-    /// Persist or update the active WASA root pointer for a `@bot` JID.
-    /// Returns `Ok(Some(merged))` if the pointer was inserted or updated, or
-    /// `Ok(None)` if a newer existing pointer was kept.
-    async fn put_wasa_active_root(
+    /// Hydrate the persisted WASA root state together with the validated active
+    /// `MessageSecret` (if an active root is selected) for a `@bot` JID.
+    async fn get_wasa_active_root_with_secret(
         &self,
         _bot_jid: &str,
-        _root: &WasaActiveRoot,
-    ) -> Result<Option<WasaActiveRoot>> {
+    ) -> Result<Option<WasaHydratedRoot>> {
         Err(unsupported_wasa_active_root())
     }
 
-    /// Clear any persisted active WASA root for a `@bot` JID (e.g. revocation).
-    async fn delete_wasa_active_root(&self, _bot_jid: &str) -> Result<()> {
+    /// Atomically apply a WASA root state transition (AppState sync or live
+    /// distribution), upserting listed secrets, retiring removed historical
+    /// WASA roots, and updating the persisted selection/ordering state.
+    async fn apply_wasa_root_update(
+        &self,
+        _bot_jid: &str,
+        _update: &WasaRootUpdate,
+        _now: i64,
+    ) -> Result<WasaApplyResult> {
         Err(unsupported_wasa_active_root())
     }
 }
@@ -1894,51 +1894,260 @@ pub fn merge_msg_secret_message_ts(existing: i64, incoming: i64) -> i64 {
     existing.max(incoming)
 }
 
-/// Active WASA root pointer stored per `(bot_jid, device_id)`.
+/// Origin of a WASA root selection update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WasaUpdateSource {
+    AppState,
+    Live,
+}
+
+impl WasaUpdateSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AppState => "app_state",
+            Self::Live => "live",
+        }
+    }
+
+    pub fn from_stored(s: &str) -> Option<Self> {
+        match s {
+            "app_state" => Some(Self::AppState),
+            "live" => Some(Self::Live),
+            _ => None,
+        }
+    }
+}
+
+/// Currently selected active WASA root and the `msg_secrets` sender key it was
+/// stored under.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WasaActiveRoot {
+pub struct WasaSelectedRoot {
     pub root_id: String,
+    pub sender_jid: String,
+    pub source: WasaUpdateSource,
+}
+
+/// Persisted WASA root selection and ordering state per `(device_id, bot_jid)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WasaRootState {
+    pub active: Option<WasaSelectedRoot>,
     /// Authoritative AppState epoch, if any AppState sync has been applied.
     pub epoch: Option<i64>,
     /// Server timestamp (unix seconds) of the newest accepted live
-    /// `RootSecretDistributeMessage`, kept separate from local wall-clock
-    /// AppState save times so client clock skew never blocks rotation.
+    /// `RootSecretDistributeMessage`, kept separate from AppState epoch.
     pub live_ts: Option<i64>,
+    /// Validated root IDs from the latest authoritative AppState action.
+    pub known_root_ids: Vec<String>,
 }
 
-impl WasaActiveRoot {
-    /// Decide whether `incoming` should replace `existing`, returning the
-    /// merged pointer if it applies or `None` if `existing` is newer.
-    pub fn merge(existing: Option<&Self>, incoming: &Self) -> Option<Self> {
-        match (existing, incoming.epoch, incoming.live_ts) {
-            (None, _, _) => Some(incoming.clone()),
-            // AppState update: accepts equal or newer epochs (>=) against the previous
-            // AppState epoch and preserves the newer live_ts watermark.
-            (Some(cur), Some(new_epoch), _) => {
-                if cur.epoch.is_none_or(|cur_epoch| new_epoch >= cur_epoch) {
-                    Some(Self {
-                        root_id: incoming.root_id.clone(),
-                        epoch: Some(new_epoch),
-                        live_ts: cur.live_ts.max(incoming.live_ts),
-                    })
-                } else {
-                    None
+/// One validated entry from an AppState `WASARootSecretAction`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaAppStateRootEntry {
+    pub id: String,
+    pub secret: MessageSecret,
+    pub epoch: i64,
+    pub is_active: bool,
+}
+
+/// Input to [`WasaRootState::apply_transition`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WasaRootUpdate {
+    AppState {
+        sender_jid: String,
+        entries: Vec<WasaAppStateRootEntry>,
+    },
+    Live {
+        root_id: String,
+        sender_jid: String,
+        secret: MessageSecret,
+        live_ts: i64,
+    },
+}
+
+/// Pure result of [`WasaRootState::apply_transition`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaTransitionOutcome {
+    pub accepted: bool,
+    pub new_state: Option<WasaRootState>,
+    pub upsert_secrets: Vec<(String, String, MessageSecret)>,
+    pub retire_ids: Vec<String>,
+    pub active_secret: Option<MessageSecret>,
+}
+
+/// Hydrated WASA root state together with the validated active secret (if any).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaHydratedRoot {
+    pub state: WasaRootState,
+    pub active_secret: Option<MessageSecret>,
+}
+
+/// Result of [`MsgSecretStore::apply_wasa_root_update`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaApplyResult {
+    pub accepted: bool,
+    pub hydrated: WasaHydratedRoot,
+}
+
+impl WasaRootState {
+    /// Single shared transition for AppState sync and live `RootSecretDistributeMessage`.
+    ///
+    /// - AppState selects only explicit `is_active` (`Status::ACTIVE`) entries,
+    ///   rejects empty IDs, chooses the first entry on equal epoch (`>`),
+    ///   retains inactive entries still listed, and retires IDs omitted from
+    ///   the previous authoritative list.
+    /// - Removing active selection retains `epoch`, `live_ts`, and `known_root_ids`
+    ///   so replayed old distributions cannot restore a revoked root.
+    /// - AppState `epoch` and live `live_ts` are ordered independently.
+    pub fn apply_transition(
+        existing: Option<&Self>,
+        update: &WasaRootUpdate,
+    ) -> WasaTransitionOutcome {
+        match update {
+            WasaRootUpdate::AppState {
+                sender_jid,
+                entries,
+            } => {
+                let action_max_epoch = entries
+                    .iter()
+                    .filter(|e| !e.id.is_empty())
+                    .map(|e| e.epoch)
+                    .max();
+                if let (Some(cur_epoch), Some(new_epoch)) =
+                    (existing.and_then(|s| s.epoch), action_max_epoch)
+                    && new_epoch < cur_epoch
+                {
+                    return WasaTransitionOutcome {
+                        accepted: false,
+                        new_state: None,
+                        upsert_secrets: Vec::new(),
+                        retire_ids: Vec::new(),
+                        active_secret: None,
+                    };
+                }
+
+                let mut selected: Option<(&str, i64, &MessageSecret)> = None;
+                let mut upsert_secrets = Vec::with_capacity(entries.len());
+                let mut new_known_ids = Vec::with_capacity(entries.len());
+
+                for entry in entries {
+                    if entry.id.is_empty() {
+                        continue;
+                    }
+                    if !new_known_ids.iter().any(|k| k == &entry.id) {
+                        new_known_ids.push(entry.id.clone());
+                    }
+                    upsert_secrets.push((
+                        sender_jid.clone(),
+                        entry.id.clone(),
+                        entry.secret.clone(),
+                    ));
+                    if entry.is_active
+                        && selected
+                            .as_ref()
+                            .is_none_or(|(_, best_epoch, _)| entry.epoch > *best_epoch)
+                    {
+                        selected = Some((&entry.id, entry.epoch, &entry.secret));
+                    }
+                }
+
+                let retire_ids = existing.map_or_else(Vec::new, |cur| {
+                    cur.known_root_ids
+                        .iter()
+                        .filter(|old_id| !new_known_ids.iter().any(|new_id| new_id == *old_id))
+                        .cloned()
+                        .collect()
+                });
+
+                let next_epoch = match (existing.and_then(|s| s.epoch), action_max_epoch) {
+                    (Some(cur), Some(new)) => Some(cur.max(new)),
+                    (None, Some(new)) => Some(new),
+                    (cur, None) => cur,
+                };
+
+                let (active, active_secret) = match selected {
+                    Some((id, _, secret)) => (
+                        Some(WasaSelectedRoot {
+                            root_id: id.to_owned(),
+                            sender_jid: sender_jid.clone(),
+                            source: WasaUpdateSource::AppState,
+                        }),
+                        Some(secret.clone()),
+                    ),
+                    None => (None, None),
+                };
+
+                let new_state = Self {
+                    active,
+                    epoch: next_epoch,
+                    live_ts: existing.and_then(|s| s.live_ts),
+                    known_root_ids: new_known_ids,
+                };
+
+                WasaTransitionOutcome {
+                    accepted: true,
+                    new_state: Some(new_state),
+                    upsert_secrets,
+                    retire_ids,
+                    active_secret,
                 }
             }
-            // Live distribution: compares strictly against previous live server
-            // timestamp and preserves any known AppState epoch.
-            (Some(cur), None, Some(new_ts)) => {
-                if cur.live_ts.is_none_or(|cur_ts| new_ts > cur_ts) {
-                    Some(Self {
-                        root_id: incoming.root_id.clone(),
-                        epoch: cur.epoch,
-                        live_ts: Some(new_ts),
-                    })
-                } else {
-                    None
+            WasaRootUpdate::Live {
+                root_id,
+                sender_jid,
+                secret,
+                live_ts,
+            } => {
+                if root_id.is_empty() {
+                    return WasaTransitionOutcome {
+                        accepted: false,
+                        new_state: None,
+                        upsert_secrets: Vec::new(),
+                        retire_ids: Vec::new(),
+                        active_secret: None,
+                    };
+                }
+                if let Some(cur) = existing {
+                    if cur.live_ts.is_some_and(|cur_ts| *live_ts <= cur_ts) {
+                        return WasaTransitionOutcome {
+                            accepted: false,
+                            new_state: None,
+                            upsert_secrets: Vec::new(),
+                            retire_ids: Vec::new(),
+                            active_secret: None,
+                        };
+                    }
+                    if cur.known_root_ids.iter().any(|k| k == root_id)
+                        && cur.active.as_ref().is_none_or(|a| a.root_id != *root_id)
+                    {
+                        return WasaTransitionOutcome {
+                            accepted: false,
+                            new_state: None,
+                            upsert_secrets: Vec::new(),
+                            retire_ids: Vec::new(),
+                            active_secret: None,
+                        };
+                    }
+                }
+
+                let new_state = Self {
+                    active: Some(WasaSelectedRoot {
+                        root_id: root_id.clone(),
+                        sender_jid: sender_jid.clone(),
+                        source: WasaUpdateSource::Live,
+                    }),
+                    epoch: existing.and_then(|s| s.epoch),
+                    live_ts: Some(*live_ts),
+                    known_root_ids: existing.map_or_else(Vec::new, |s| s.known_root_ids.clone()),
+                };
+
+                WasaTransitionOutcome {
+                    accepted: true,
+                    new_state: Some(new_state),
+                    upsert_secrets: vec![(sender_jid.clone(), root_id.clone(), secret.clone())],
+                    retire_ids: Vec::new(),
+                    active_secret: Some(secret.clone()),
                 }
             }
-            (Some(_), None, None) => None,
         }
     }
 }

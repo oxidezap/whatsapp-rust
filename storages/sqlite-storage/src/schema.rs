@@ -177,12 +177,15 @@ diesel::table! {
 }
 
 diesel::table! {
-    wasa_active_roots (bot_jid, device_id) {
-        bot_jid -> Text,
+    wasa_active_roots (device_id, bot_jid) {
         device_id -> Integer,
-        root_id -> Text,
+        bot_jid -> Text,
+        root_id -> Nullable<Text>,
+        sender_jid -> Nullable<Text>,
+        source -> Nullable<Text>,
         epoch -> Nullable<BigInt>,
         live_ts -> Nullable<BigInt>,
+        known_root_ids -> Text,
     }
 }
 

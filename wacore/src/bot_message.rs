@@ -128,12 +128,16 @@ fn derive_per_message_key(
     out
 }
 
-fn build_aad(ctx: &BotMessageContext<'_>) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(ctx.msg_id.len() + 1 + ctx.bot_user_jid.len());
-    aad.extend_from_slice(ctx.msg_id.as_bytes());
+fn build_aad_with_sender(msg_id: &str, sender_user_jid: &str) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(msg_id.len() + 1 + sender_user_jid.len());
+    aad.extend_from_slice(msg_id.as_bytes());
     aad.push(0);
-    aad.extend_from_slice(ctx.bot_user_jid.as_bytes());
+    aad.extend_from_slice(sender_user_jid.as_bytes());
     aad
+}
+
+fn build_aad(ctx: &BotMessageContext<'_>) -> Vec<u8> {
+    build_aad_with_sender(ctx.msg_id, ctx.bot_user_jid)
 }
 
 /// Decrypt the contents of `<enc type="msmsg">`.
@@ -170,6 +174,20 @@ pub fn decrypt_bot_message(
     Ok(out)
 }
 
+fn encrypt_bot_message_with_aad(
+    plaintext: &[u8],
+    message_secret: &[u8],
+    ctx: &BotMessageContext<'_>,
+    aad: &[u8],
+    iv: [u8; GCM_IV_SIZE],
+) -> Result<Vec<u8>, BotMessageError> {
+    let base = derive_base_bot_key(message_secret)?;
+    let key = derive_per_message_key(&base, ctx);
+    let mut payload = Vec::with_capacity(plaintext.len() + GCM_TAG_SIZE);
+    aes_256_gcm_encrypt(&key, &iv, aad, plaintext, &mut payload)?;
+    Ok(payload)
+}
+
 /// Encrypt counterpart, only used by tests / a future outbound bot path.
 ///
 /// Returns `(ciphertext_with_tag, iv)`.
@@ -180,14 +198,10 @@ pub fn encrypt_bot_message(
     ctx: &BotMessageContext<'_>,
 ) -> Result<(Vec<u8>, [u8; GCM_IV_SIZE]), BotMessageError> {
     use rand::Rng;
-    let base = derive_base_bot_key(message_secret)?;
-    let key = derive_per_message_key(&base, ctx);
     let aad = build_aad(ctx);
-
     let mut iv = [0u8; GCM_IV_SIZE];
     rand::make_rng::<rand::rngs::StdRng>().fill_bytes(&mut iv);
-    let mut payload = Vec::with_capacity(plaintext.len() + GCM_TAG_SIZE);
-    aes_256_gcm_encrypt(&key, &iv, &aad, plaintext, &mut payload)?;
+    let payload = encrypt_bot_message_with_aad(plaintext, message_secret, ctx, &aad, iv)?;
     Ok((payload, iv))
 }
 
@@ -226,22 +240,13 @@ fn encrypt_wasa_message_with_iv(
     bot_user_jid: &str,
     iv: [u8; GCM_IV_SIZE],
 ) -> Result<Vec<u8>, BotMessageError> {
-    let base = derive_base_bot_key(root_secret)?;
     let ctx = BotMessageContext {
         msg_id,
         target_sender_user_jid: own_lid_user_jid,
         bot_user_jid,
     };
-    let key = derive_per_message_key(&base, &ctx);
-
-    let mut aad = Vec::with_capacity(msg_id.len() + 1 + own_lid_user_jid.len());
-    aad.extend_from_slice(msg_id.as_bytes());
-    aad.push(0);
-    aad.extend_from_slice(own_lid_user_jid.as_bytes());
-
-    let mut payload = Vec::with_capacity(plaintext.len() + GCM_TAG_SIZE);
-    aes_256_gcm_encrypt(&key, &iv, &aad, plaintext, &mut payload)?;
-    Ok(payload)
+    let aad = build_aad_with_sender(msg_id, own_lid_user_jid);
+    encrypt_bot_message_with_aad(plaintext, root_secret, &ctx, &aad, iv)
 }
 
 #[cfg(test)]

@@ -1,0 +1,281 @@
+//! Focused WASA (Muse AI) root-secret state, serialization, and cache ownership.
+
+use crate::send::{SendError, SendInternalError};
+use crate::store::traits::Backend;
+use async_lock::Mutex as AsyncMutex;
+use portable_atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use wacore::store::traits::{
+    MessageSecret, WasaApplyResult, WasaHydratedRoot, WasaRootState, WasaRootUpdate,
+    WasaSelectedRoot,
+};
+use wacore_binary::{Jid, Server};
+
+pub(crate) const MUSE_BOT_USER: &str = "1807055946647697";
+
+pub(crate) fn is_muse_bot(jid: &Jid) -> bool {
+    jid.server == Server::Bot && jid.user == MUSE_BOT_USER
+}
+
+/// Owns the per-bot in-memory WASA root cache, per-bot serialization lock, and
+/// DB failure counter.
+pub(crate) struct WasaRootManager {
+    roots: RwLock<HashMap<String, WasaHydratedRoot>>,
+    locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
+    db_failures: AtomicU64,
+}
+
+impl Default for WasaRootManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WasaRootManager {
+    pub(crate) fn new() -> Self {
+        Self {
+            roots: RwLock::new(HashMap::new()),
+            locks: Mutex::new(HashMap::new()),
+            db_failures: AtomicU64::new(0),
+        }
+    }
+
+    /// Return the per-bot async mutex serializing backend WASA root operations
+    /// with cache updates. Reclaims idle lock entries so the map stays bounded.
+    pub(crate) fn bot_lock(&self, bot_jid: &str) -> Arc<AsyncMutex<()>> {
+        let mut guard = self.locks.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = guard.get(bot_jid).and_then(Weak::upgrade) {
+            return existing;
+        }
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        let arc = Arc::new(AsyncMutex::new(()));
+        guard.insert(bot_jid.to_owned(), Arc::downgrade(&arc));
+        arc
+    }
+
+    pub(crate) fn cached(&self, bot_jid: &str) -> Option<WasaHydratedRoot> {
+        self.roots
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(bot_jid)
+            .cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_cache(&self, bot_jid: &str) {
+        self.roots
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(bot_jid);
+        self.locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, weak| weak.strong_count() > 0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn db_failure_count(&self) -> u64 {
+        self.db_failures.load(Ordering::Relaxed)
+    }
+
+    fn set_cached(&self, bot_jid: &str, hydrated: WasaHydratedRoot) {
+        self.roots
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(bot_jid.to_owned(), hydrated);
+    }
+
+    /// Atomically apply a WASA root update through the backend (or cache-only
+    /// when `!backend.supports_wasa_active_root()`) under the per-bot lock.
+    ///
+    /// On backend error, records the DB failure and never revives stale cache.
+    pub(crate) async fn apply_update(
+        &self,
+        backend: &dyn Backend,
+        bot_jid: &str,
+        update: WasaRootUpdate,
+        now: i64,
+    ) -> wacore::store::error::Result<WasaApplyResult> {
+        let lock = self.bot_lock(bot_jid);
+        let _guard = lock.lock().await;
+
+        if !backend.supports_wasa_active_root() {
+            log::warn!(
+                "Backend does not support durable WASA active-root persistence; keeping cache-only state for {} so AppState sync proceeds",
+                bot_jid
+            );
+            let existing = self.cached(bot_jid);
+            let outcome =
+                WasaRootState::apply_transition(existing.as_ref().map(|h| &h.state), &update);
+            let hydrated = if outcome.accepted {
+                WasaHydratedRoot {
+                    state: outcome.new_state.unwrap_or_default(),
+                    active_secret: outcome.active_secret,
+                }
+            } else {
+                existing.unwrap_or(WasaHydratedRoot {
+                    state: WasaRootState::default(),
+                    active_secret: None,
+                })
+            };
+            self.set_cached(bot_jid, hydrated.clone());
+            return Ok(WasaApplyResult {
+                accepted: outcome.accepted,
+                hydrated,
+            });
+        }
+
+        match backend.apply_wasa_root_update(bot_jid, &update, now).await {
+            Ok(result) => {
+                self.set_cached(bot_jid, result.hydrated.clone());
+                Ok(result)
+            }
+            Err(err) => {
+                self.db_failures.fetch_add(1, Ordering::Relaxed);
+                Err(err)
+            }
+        }
+    }
+
+    /// Resolve the active WASA root and validated `MessageSecret` for outbound
+    /// encryption, using the warm cache when populated and hydrating both
+    /// together from the backend on a cold send.
+    pub(crate) async fn resolve_active_for_send(
+        &self,
+        backend: &dyn Backend,
+        bot: &Jid,
+    ) -> Result<(WasaSelectedRoot, MessageSecret), SendError> {
+        let bot_non_ad = bot.to_non_ad();
+        let bot_str = bot_non_ad.to_string();
+
+        if let Some(hydrated) = self.cached(&bot_str) {
+            return match (hydrated.state.active, hydrated.active_secret) {
+                (Some(active), Some(secret)) => Ok((active, secret)),
+                (Some(active), None) => Err(SendInternalError::WasaRootSecretNotFound {
+                    root_id: active.root_id,
+                    bot: bot_non_ad.observe().to_string(),
+                }
+                .into()),
+                (None, _) => Err(SendInternalError::MissingWasaRootSecret(
+                    bot_non_ad.observe().to_string(),
+                )
+                .into()),
+            };
+        }
+
+        let lock = self.bot_lock(&bot_str);
+        let _guard = lock.lock().await;
+
+        if let Some(hydrated) = self.cached(&bot_str) {
+            return match (hydrated.state.active, hydrated.active_secret) {
+                (Some(active), Some(secret)) => Ok((active, secret)),
+                (Some(active), None) => Err(SendInternalError::WasaRootSecretNotFound {
+                    root_id: active.root_id,
+                    bot: bot_non_ad.observe().to_string(),
+                }
+                .into()),
+                (None, _) => Err(SendInternalError::MissingWasaRootSecret(
+                    bot_non_ad.observe().to_string(),
+                )
+                .into()),
+            };
+        }
+
+        if !backend.supports_wasa_active_root() {
+            return Err(
+                SendInternalError::MissingWasaRootSecret(bot_non_ad.observe().to_string()).into(),
+            );
+        }
+
+        let hydrated = match backend.get_wasa_active_root_with_secret(&bot_str).await {
+            Ok(Some(hydrated)) => hydrated,
+            Ok(None) => {
+                return Err(SendInternalError::MissingWasaRootSecret(
+                    bot_non_ad.observe().to_string(),
+                )
+                .into());
+            }
+            Err(err) => {
+                self.db_failures.fetch_add(1, Ordering::Relaxed);
+                return Err(err.into());
+            }
+        };
+
+        self.set_cached(&bot_str, hydrated.clone());
+        match (hydrated.state.active, hydrated.active_secret) {
+            (Some(active), Some(secret)) => Ok((active, secret)),
+            (Some(active), None) => Err(SendInternalError::WasaRootSecretNotFound {
+                root_id: active.root_id,
+                bot: bot_non_ad.observe().to_string(),
+            }
+            .into()),
+            (None, _) => Err(SendInternalError::MissingWasaRootSecret(
+                bot_non_ad.observe().to_string(),
+            )
+            .into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wacore::store::traits::WasaUpdateSource;
+
+    #[test]
+    fn is_muse_bot_targets_only_muse_bot_jid() {
+        let muse: Jid = "1807055946647697@bot".parse().unwrap();
+        let muse_dev: Jid = "1807055946647697:0@bot".parse().unwrap();
+        let meta_ai: Jid = "867051314767696@bot".parse().unwrap();
+        let regular_pn: Jid = "5511999999999@s.whatsapp.net".parse().unwrap();
+        let regular_lid: Jid = "1234567890@lid".parse().unwrap();
+
+        assert!(is_muse_bot(&muse));
+        assert!(is_muse_bot(&muse_dev));
+        assert!(!is_muse_bot(&meta_ai));
+        assert!(!is_muse_bot(&regular_pn));
+        assert!(!is_muse_bot(&regular_lid));
+    }
+
+    #[test]
+    fn hydrated_root_debug_redacts_secret() {
+        let entry = WasaHydratedRoot {
+            state: WasaRootState {
+                active: Some(WasaSelectedRoot {
+                    root_id: "R1".to_string(),
+                    sender_jid: "123@lid".to_string(),
+                    source: WasaUpdateSource::Live,
+                }),
+                epoch: None,
+                live_ts: Some(100),
+                known_root_ids: Vec::new(),
+            },
+            active_secret: Some(MessageSecret::from_bytes([0xAB; 32])),
+        };
+        let dbg = format!("{entry:?}");
+        assert!(!dbg.contains("171"));
+        assert!(!dbg.contains("ab"));
+    }
+
+    #[test]
+    fn bot_lock_reclaims_idle_entries_while_preserving_inflight_identity() {
+        let mgr = WasaRootManager::new();
+        let lock_a1 = mgr.bot_lock("1@bot");
+        let lock_a2 = mgr.bot_lock("1@bot");
+        assert!(Arc::ptr_eq(&lock_a1, &lock_a2));
+
+        drop(lock_a1);
+        drop(lock_a2);
+
+        let lock_b = mgr.bot_lock("2@bot");
+        {
+            let guard = mgr.locks.lock().unwrap();
+            assert!(!guard.contains_key("1@bot"));
+            assert!(guard.contains_key("2@bot"));
+        }
+        drop(lock_b);
+        mgr.clear_cache("2@bot");
+        assert!(mgr.locks.lock().unwrap().is_empty());
+    }
+}

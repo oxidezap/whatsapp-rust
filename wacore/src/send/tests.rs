@@ -6681,7 +6681,6 @@ mod local_identity_change_on_send {
                         extra_nodes: &[],
                         devices: &devices,
                         pre_encoded: None,
-                        recipient_plaintext_override: None,
                     },
                 )
                 .await;
@@ -6769,7 +6768,6 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &devices,
                     pre_encoded: None,
-                    recipient_plaintext_override: None,
                 },
             )
             .await
@@ -6948,7 +6946,7 @@ mod local_identity_change_on_send {
 
             let mut override_msg = wa::Message::default();
             override_msg.conversation = Some("wasa-wrapped-secret".into());
-            let override_padded = MessageUtils::encode_and_pad(&override_msg);
+            let override_encoded = waproto::codec::message_to_vec(&override_msg);
 
             // Case 1: With companion device + pre_encoded (without caller message_secret -> returned secret is None).
             let mut rng = rand::make_rng::<rand::rngs::StdRng>();
@@ -6988,7 +6986,7 @@ mod local_identity_change_on_send {
                 &own_jid,
                 Some(&own_jid),
             );
-            let prepared = prepare_dm_stanza(
+            let prepared = prepare_dm_stanza_with_recipient_message(
                 &TokioTestRuntime,
                 &mut stores,
                 &resolver,
@@ -7004,8 +7002,8 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &devices,
                     pre_encoded: Some(&pre_encoded_bytes),
-                    recipient_plaintext_override: Some(override_padded.clone()),
                 },
+                &override_msg,
             )
             .await
             .expect("override with companion");
@@ -7028,7 +7026,10 @@ mod local_identity_change_on_send {
             };
 
             let bot_plain = decrypt_pkmsg(&mut bot_peer, &sender_addr, &bot_enc, &mut rng).await;
-            assert_eq!(bot_plain, override_padded);
+            assert_eq!(
+                MessageUtils::unpad_message_ref(&bot_plain, 2).unwrap(),
+                override_encoded
+            );
 
             let comp_plain =
                 decrypt_pkmsg(&mut companion_peer, &sender_addr, &comp_enc, &mut rng).await;
@@ -7067,7 +7068,7 @@ mod local_identity_change_on_send {
             let mut stores2 = raw_fanout_stores(&mut sk2, &mut s2, &mut i2, &mut pk2, &spk2);
             let solo_devices =
                 ResolvedDmDevices::new(vec![bot_dev.clone(), own_jid.clone()], &own_jid, None);
-            let prepared_solo = prepare_dm_stanza(
+            let prepared_solo = prepare_dm_stanza_with_recipient_message(
                 &TokioTestRuntime,
                 &mut stores2,
                 &resolver,
@@ -7083,8 +7084,8 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &solo_devices,
                     pre_encoded: None,
-                    recipient_plaintext_override: Some(override_padded.clone()),
                 },
+                &override_msg,
             )
             .await
             .expect("override without companion");
@@ -7102,7 +7103,10 @@ mod local_identity_change_on_send {
             };
             let solo_plain =
                 decrypt_pkmsg(&mut bot_peer_solo, &sender_addr, &solo_enc, &mut rng).await;
-            assert_eq!(solo_plain, override_padded);
+            assert_eq!(
+                MessageUtils::unpad_message_ref(&solo_plain, 2).unwrap(),
+                override_encoded
+            );
 
             // Case 3: With companion device + pre_encoded=None + caller-set message_secret.
             let mut s3 = MemSessionStore::default();
@@ -7116,7 +7120,7 @@ mod local_identity_change_on_send {
             let spk3 = UnusedSignedPreKeyStore;
             let mut sk3 = MemSenderKeyStore::default();
             let mut stores3 = raw_fanout_stores(&mut sk3, &mut s3, &mut i3, &mut pk3, &spk3);
-            let prepared_3 = prepare_dm_stanza(
+            let prepared_3 = prepare_dm_stanza_with_recipient_message(
                 &TokioTestRuntime,
                 &mut stores3,
                 &resolver,
@@ -7132,8 +7136,8 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &devices,
                     pre_encoded: None,
-                    recipient_plaintext_override: Some(override_padded.clone()),
                 },
+                &override_msg,
             )
             .await
             .expect("override with companion and pre_encoded=None");
@@ -7154,8 +7158,12 @@ mod local_identity_change_on_send {
                 other => panic!("unexpected companion enc 3: {other:?}"),
             };
             assert_eq!(
-                decrypt_pkmsg(&mut bot_peer_3, &sender_addr, &bot_enc_3, &mut rng).await,
-                override_padded
+                MessageUtils::unpad_message_ref(
+                    &decrypt_pkmsg(&mut bot_peer_3, &sender_addr, &bot_enc_3, &mut rng).await,
+                    2
+                )
+                .unwrap(),
+                override_encoded
             );
             let comp_plain_3 =
                 decrypt_pkmsg(&mut comp_peer_3, &sender_addr, &comp_enc_3, &mut rng).await;
@@ -7181,7 +7189,7 @@ mod local_identity_change_on_send {
             let spk4 = UnusedSignedPreKeyStore;
             let mut sk4 = MemSenderKeyStore::default();
             let mut stores4 = raw_fanout_stores(&mut sk4, &mut s4, &mut i4, &mut pk4, &spk4);
-            let prepared_4 = prepare_dm_stanza(
+            let prepared_4 = prepare_dm_stanza_with_recipient_message(
                 &TokioTestRuntime,
                 &mut stores4,
                 &resolver,
@@ -7197,8 +7205,8 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices: &solo_devices,
                     pre_encoded: Some(&pre_encoded_bytes),
-                    recipient_plaintext_override: Some(override_padded.clone()),
                 },
+                &override_msg,
             )
             .await
             .expect("override without companion and with pre_encoded");
@@ -7215,8 +7223,12 @@ mod local_identity_change_on_send {
                 other => panic!("unexpected bot enc 4: {other:?}"),
             };
             assert_eq!(
-                decrypt_pkmsg(&mut bot_peer_4, &sender_addr, &bot_enc_4, &mut rng).await,
-                override_padded
+                MessageUtils::unpad_message_ref(
+                    &decrypt_pkmsg(&mut bot_peer_4, &sender_addr, &bot_enc_4, &mut rng).await,
+                    2
+                )
+                .unwrap(),
+                override_encoded
             );
         }
 
@@ -7268,7 +7280,6 @@ mod local_identity_change_on_send {
                     extra_nodes: &[],
                     devices,
                     pre_encoded: None,
-                    recipient_plaintext_override: None,
                 },
             )
             .await

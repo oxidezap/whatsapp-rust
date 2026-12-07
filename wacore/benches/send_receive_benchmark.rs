@@ -972,7 +972,6 @@ fn run_dm_fanout(d: &mut DmFanoutData) {
             extra_nodes: &[],
             devices: &d.devices,
             pre_encoded: None,
-            recipient_plaintext_override: None,
         },
     ))
     .unwrap();
