@@ -657,7 +657,23 @@ pub(crate) async fn ingest_stanza_observed(
         }
         out.call = Some(call);
     }
+    if buffered_initial_group_controls.is_empty() {
+        return out;
+    }
     out.controls = replay_initial_group_controls(&host, buffered_initial_group_controls).await;
+    // Replay can end the call it just registered (a buffered rekey whose fan-out fails tears the
+    // generation down). Neither the offer nor its controls may then reach the app.
+    let offer_survived = out.call.as_ref().is_none_or(|offer| {
+        offer.ringing_generation().is_some_and(|generation| {
+            host.call_registry()
+                .ringing_group_generation(offer.action.call_id(), offer.action.call_creator())
+                == Some(generation)
+        })
+    });
+    if !offer_survived {
+        out.call = None;
+        out.controls.clear();
+    }
     out
 }
 

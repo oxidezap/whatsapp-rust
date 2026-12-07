@@ -1669,6 +1669,14 @@ mod tests {
 
     #[cfg(feature = "voip-control")]
     fn active_group_update_stanza(transaction_id: u32) -> wacore_binary::Node {
+        active_group_update_stanza_with_rekey(transaction_id, false)
+    }
+
+    #[cfg(feature = "voip-control")]
+    fn active_group_update_stanza_with_rekey(
+        transaction_id: u32,
+        rekey: bool,
+    ) -> wacore_binary::Node {
         let caller = fake_caller_lid();
         NodeBuilder::new("call")
             .attr("from", &caller)
@@ -1682,7 +1690,7 @@ mod tests {
                     .attr("connected-limit", "32")
                     .attr("media", "audio")
                     .attr("joinable", "1")
-                    .attr("rekey", "0")
+                    .attr("rekey", if rekey { "1" } else { "0" })
                     .children([NodeBuilder::new("user")
                         .attr("jid", &caller)
                         .attr("state", "connected")
@@ -1998,6 +2006,46 @@ mod tests {
                 .and_then(|state| state.snapshot().map(|snapshot| snapshot.transaction_id)),
             Some(8),
             "the control that overtook registration must apply after the matching offer"
+        );
+    }
+
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn an_offer_whose_buffered_rekey_ends_the_call_does_not_ring() {
+        let client = make_sending_client().await;
+        let (handler, events) = ChannelEventHandler::new();
+        let _subscription = client.subscribe_handler(handler);
+        let mut cancelled = false;
+        // A rekey-requesting roster that overtakes its offer. This client holds no Signal
+        // session for the roster, so the epoch fan-out it asks for fails and ends the call.
+        let rekey_update = active_group_update_stanza_with_rekey(8, true);
+        assert!(
+            CallHandler
+                .handle(
+                    client.clone(),
+                    node_to_owned_ref(&rekey_update),
+                    &mut cancelled
+                )
+                .await
+        );
+        while events.try_recv().is_ok() {}
+        assert!(
+            CallHandler
+                .handle(
+                    client.clone(),
+                    node_to_owned_ref(&active_group_offer_stanza()),
+                    &mut cancelled,
+                )
+                .await
+        );
+        assert!(
+            client.call_registry().generation_of("GROUP-CALL").is_none(),
+            "the failed fan-out tears the call down"
+        );
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(&*event, Event::IncomingCall(_))),
+            "a call that ended during replay must not ring"
         );
     }
 
