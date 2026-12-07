@@ -106,6 +106,7 @@ struct Host {
     fail_send: AtomicBool,
     gate_offer: AtomicBool,
     gate_sends: AtomicBool,
+    without_group_support: AtomicBool,
     disconnect_during_keys: AtomicBool,
     disconnect_during_token: AtomicBool,
     disconnect_during_watch: AtomicBool,
@@ -139,6 +140,7 @@ impl Host {
             fail_send: AtomicBool::new(false),
             gate_offer: AtomicBool::new(false),
             gate_sends: AtomicBool::new(false),
+            without_group_support: AtomicBool::new(false),
             disconnect_during_keys: AtomicBool::new(false),
             disconnect_during_token: AtomicBool::new(false),
             disconnect_during_watch: AtomicBool::new(false),
@@ -279,7 +281,7 @@ impl DirectCallHost for Host {
         Ok(())
     }
     fn as_group_host(&self) -> Option<&dyn GroupCallHost> {
-        Some(self)
+        (!self.without_group_support.load(Ordering::Relaxed)).then_some(self as _)
     }
     fn watch_ack(&self, id: &str) -> Result<CallAckFuture, CallError> {
         if self.disconnect_during_watch.swap(false, Ordering::AcqRel) {
@@ -1662,4 +1664,27 @@ async fn an_admitted_call_link_join_cancelled_before_registration_leaves_the_cal
     })
     .await
     .expect("the admitted join must leave the call it never registered");
+}
+
+#[tokio::test]
+async fn a_call_link_join_needs_a_host_with_group_support() {
+    use wacore::types::group_call::CallLinkMedia;
+    let host = Host::new();
+    host.without_group_support.store(true, Ordering::Relaxed);
+    // Admission into a waiting room arrives as a group update, which this host cannot ingest.
+    // The join must fail up front rather than wait for it.
+    let joined = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        direct::call_link(
+            host.clone(),
+            "TEST-CALL-LINK",
+            CallLinkMedia::Audio,
+            pcm(),
+            None,
+        ),
+    )
+    .await
+    .expect("the join fails without waiting");
+    assert!(matches!(joined, Err(CallError::Media(_))));
+    assert!(host.sent.lock().unwrap().is_empty());
 }

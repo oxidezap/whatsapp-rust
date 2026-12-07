@@ -369,6 +369,13 @@ pub async fn call_link(
     if !host.is_connected() {
         return Err(CallError::Connect("host is disconnected".into()));
     }
+    // Waiting-room admission arrives as a group update, which ingress refuses on a host without
+    // group support; such a join would wait in the room forever.
+    if host.as_group_host().is_none() {
+        return Err(CallError::Media(
+            "call links need a host implementing GroupCallHost",
+        ));
+    }
     super::facade::call_link_direct(host, token_or_url, media, audio, video).await
 }
 
