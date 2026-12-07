@@ -1481,11 +1481,26 @@ impl Client {
         jid: &'a Jid,
     ) -> wacore::runtime::BoxFuture<'a, Option<Jid>> {
         Box::pin(async move {
-            let entry = self.get_lid_pn_entry(jid).await.ok()??;
+            use wacore_binary::Server;
+
+            let is_lid = match jid.server {
+                Server::Lid | Server::HostedLid => true,
+                Server::Pn | Server::Hosted => false,
+                _ => return None,
+            };
             let guard = self.lid_pn_cache.lock_mutation().await;
-            // Reading a historical reverse row can populate a cold cache.
-            // The durable forward row must be allowed to veto that alias.
             let backend = self.persistence_manager.backend();
+            let cached = if is_lid {
+                self.lid_pn_cache.get_entry_by_lid(&jid.user).await
+            } else {
+                self.lid_pn_cache.get_entry_by_phone(&jid.user).await
+            };
+            // Historical reverse rows must not seed a cold forward cache.
+            let entry = match cached {
+                Some(entry) => entry,
+                None if is_lid => mapping_to_entry(backend.get_lid_mapping(&jid.user).await.ok()??),
+                None => mapping_to_entry(backend.get_pn_mapping(&jid.user).await.ok()??),
+            };
             if backend
                 .get_pn_mapping(&entry.phone_number)
                 .await
@@ -1498,7 +1513,16 @@ impl Client {
             {
                 return None;
             }
-            self.swap_pn_lid_namespace(jid).await
+            let mut alias = jid.clone();
+            let hosted = matches!(jid.server, Server::Hosted | Server::HostedLid);
+            if is_lid {
+                alias.user = entry.phone_number.as_ref().into();
+                alias.server = Server::Pn.with_hosting(hosted);
+            } else {
+                alias.user = entry.lid.as_ref().into();
+                alias.server = Server::Lid.with_hosting(hosted);
+            }
+            Some(alias)
         })
     }
 
@@ -3070,6 +3094,48 @@ mod tests {
 
     /// Cache-aside fallback: if the in-memory cache is missing an entry the
     /// backend has, the lookup should still succeed and re-populate the cache.
+    #[tokio::test]
+    async fn history_recipient_alias_rejects_a_stale_reverse_row_in_a_cold_cache() {
+        let client = create_test_client().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !client.lid_pn_cache.startup_finished_for_tests() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let backend = client.persistence_manager.backend();
+        let pn = "15555550123";
+        let old = "100000000000123";
+        let current = "100000000000124";
+        for (lid, timestamp) in [(old, 1), (current, 2)] {
+            backend
+                .put_lid_mapping(&LidPnMappingEntry {
+                    lid: lid.into(),
+                    phone_number: pn.into(),
+                    created_at: timestamp,
+                    updated_at: timestamp,
+                    learning_source: "usync".into(),
+                })
+                .await
+                .unwrap();
+        }
+        assert!(backend.get_lid_mapping(old).await.unwrap().is_some());
+        assert!(
+            client
+                .known_history_recipient_alias(&Jid::lid(old))
+                .await
+                .is_none()
+        );
+        assert!(client.lid_pn_cache.get_current_lid(pn).await.is_none());
+        assert_eq!(
+            client
+                .known_history_recipient_alias(&Jid::lid(current))
+                .await,
+            Some(Jid::pn(pn))
+        );
+    }
+
     #[tokio::test]
     async fn test_get_lid_pn_entry_falls_back_to_backend() {
         use wacore::store::traits::LidPnMappingEntry;
