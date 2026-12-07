@@ -78,12 +78,16 @@ impl StanzaHandler for CallHandler {
                         Ok(CallActionTag::WaitingRoomUpdate)
                             | Ok(CallActionTag::RaiseHand)
                             | Ok(CallActionTag::ScreenShare)
+                            | Ok(CallActionTag::GroupUpdate)
                     )
                 })
             })
             .map(|child| child.tag.as_ref());
-        let typed_control_ack =
+        // WA Web acks every non-receipt call action with `type=<action tag>`
+        // (WAWebHandleVoipCall, ack builder fed `payloadTag`).
+        let mut typed_control_ack =
             typed_control_type.and_then(|action_type| build_call_control_ack(nr, action_type));
+        let mut typed_control_acked = false;
         if typed_control_type.is_some() {
             // These actions require a typed ACK. Never let the router send its generic ACK,
             // including when parsing fails or the typed send itself fails.
@@ -124,13 +128,22 @@ impl StanzaHandler for CallHandler {
                 ) {
                     // This is a transport receipt, independent of whether the authoritative
                     // transition later commits. Send it before Signal fanout can block for every
-                    // participant, and suppress the router's deferred generic ACK.
-                    *cancelled = true;
-                    if let Err(error) = client.send_ack_for(nr, None).await {
+                    // participant.
+                    typed_control_acked = true;
+                    if let Some(ack) = typed_control_ack.take()
+                        && let Err(error) = send_node_boxed(&client, ack).await
+                    {
                         warn!(
                             "call: failed to acknowledge group update before epoch fanout: {error}"
                         );
                     }
+                }
+                // enc_rekey is receipt-bearing: WA Web never acks it, and answers with a receipt
+                // (or an enc_rekey_retry receipt) once it has tried to decrypt the epoch
+                // (WAWebHandleVoipCall ENC_REKEY branch returns NO_ACK).
+                #[cfg(feature = "voip-control")]
+                if matches!(&call.action, CallAction::EncRekey { .. }) {
+                    *cancelled = true;
                 }
                 #[cfg(feature = "voip-control")]
                 let is_terminate = matches!(&call.action, CallAction::Terminate { .. });
@@ -160,8 +173,10 @@ impl StanzaHandler for CallHandler {
                 } else {
                     None
                 };
-                if let Some(action_type) = typed_control_type {
-                    let Some(ack) = typed_control_ack else {
+                if let Some(action_type) = typed_control_type
+                    && !typed_control_acked
+                {
+                    let Some(ack) = typed_control_ack.take() else {
                         warn!(
                             "call: {action_type} stanza has no routable id; leaving it uncommitted"
                         );
@@ -183,6 +198,7 @@ impl StanzaHandler for CallHandler {
                         call.action.wire_tag(),
                         call.action.call_id()
                     );
+                    answer_undecrypted_enc_rekey(&client, &call).await;
                     return true;
                 }
                 #[cfg(feature = "voip-control")]
@@ -446,34 +462,36 @@ impl StanzaHandler for CallHandler {
                                 ) =>
                         {
                             let sender = routed_call_sender(&call);
-                            dispatch_call = match decrypt_group_epoch(&client, rekey, &sender).await
-                            {
-                                Ok(raw_epoch) => {
-                                    let buffered = client.buffer_pending_call_link_epoch(
-                                        &rekey.call_id,
-                                        &rekey.call_creator,
-                                        &sender,
-                                        rekey.transaction_id,
-                                        &raw_epoch,
-                                    );
-                                    if buffered.suppresses_dispatch() {
-                                        false
-                                    } else {
-                                        apply_current_decrypted_group_epoch(
-                                            &client, rekey, &sender, &raw_epoch,
-                                        )
-                                        .await;
+                            dispatch_call =
+                                match decrypt_group_epoch_answering(&client, &call, rekey, &sender)
+                                    .await
+                                {
+                                    Ok(raw_epoch) => {
+                                        let buffered = client.buffer_pending_call_link_epoch(
+                                            &rekey.call_id,
+                                            &rekey.call_creator,
+                                            &sender,
+                                            rekey.transaction_id,
+                                            &raw_epoch,
+                                        );
+                                        if buffered.suppresses_dispatch() {
+                                            false
+                                        } else {
+                                            apply_current_decrypted_group_epoch(
+                                                &client, rekey, &sender, &raw_epoch,
+                                            )
+                                            .await;
+                                            false
+                                        }
+                                    }
+                                    Err(error) => {
+                                        warn!(
+                                            "call: rejected encrypted group epoch for {}: {error}",
+                                            rekey.call_id
+                                        );
                                         false
                                     }
-                                }
-                                Err(error) => {
-                                    warn!(
-                                        "call: rejected encrypted group epoch for {}: {error}",
-                                        rekey.call_id
-                                    );
-                                    false
-                                }
-                            };
+                                };
                         }
                         CallAction::GroupUpdate { .. } | CallAction::EncRekey { .. }
                             if group_transition_generation.is_none() =>
@@ -958,7 +976,7 @@ impl StanzaHandler for CallHandler {
                 }
             }
             Ok(None) => {
-                if let Some(ack) = typed_control_ack
+                if let Some(ack) = typed_control_ack.take()
                     && let Err(error) = send_node_boxed(&client, ack).await
                 {
                     warn!("call: failed to acknowledge unrecognized typed control: {error}");
@@ -966,7 +984,7 @@ impl StanzaHandler for CallHandler {
                 debug!("call: ignoring unrecognized action (forward-compat)");
             }
             Err(e) => {
-                if let Some(ack) = typed_control_ack
+                if let Some(ack) = typed_control_ack.take()
                     && let Err(error) = send_node_boxed(&client, ack).await
                 {
                     warn!("call: failed to acknowledge malformed typed control: {error}");
@@ -995,10 +1013,12 @@ async fn apply_current_group_control(client: &Client, call: &IncomingCall) -> bo
             "call: rejected {} without a matching group offer for {call_id}",
             call.action.wire_tag()
         );
+        answer_undecrypted_enc_rekey(client, call).await;
         return false;
     };
     let _guard = lock.lock().await;
     if !registry.is_current(call_id, generation) {
+        answer_undecrypted_enc_rekey(client, call).await;
         return false;
     }
     apply_group_control(client, call, generation).await
@@ -1290,9 +1310,10 @@ async fn apply_group_control(client: &Client, call: &IncomingCall, generation: u
                     "call: rejected group epoch from unauthorized sender for {}",
                     rekey.call_id
                 );
+                answer_undecrypted_enc_rekey(client, call).await;
                 return false;
             }
-            match decrypt_group_epoch(client, rekey, &sender).await {
+            match decrypt_group_epoch_answering(client, call, rekey, &sender).await {
                 Ok(raw_epoch) => {
                     commit_decrypted_group_epoch(client, rekey, generation, &raw_epoch)
                 }
@@ -1354,6 +1375,67 @@ impl std::fmt::Debug for GroupEpochDecryptError {
     #[inline(never)]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(self, f)
+    }
+}
+
+/// Decrypt an `<enc_rekey>` epoch and answer its stanza the way WA Web does
+/// (`WAWebHandleVoipCall` ENC_REKEY branch, `WAWebVoipValidateAndDecryptEnc`):
+/// a receipt once it decrypts, an `enc_rekey_retry` receipt when the Signal
+/// decrypt itself fails, and nothing for a malformed payload.
+#[cfg(feature = "voip-control")]
+async fn decrypt_group_epoch_answering(
+    client: &Client,
+    call: &IncomingCall,
+    rekey: &GroupCallEncRekey,
+    sender: &Jid,
+) -> Result<Zeroizing<Vec<u8>>, GroupEpochDecryptError> {
+    let result = decrypt_group_epoch(client, rekey, sender).await;
+    let answer = match &result {
+        Ok(_) => Some(wacore::stanza::group_call::build_enc_rekey_receipt(
+            &call.from,
+            &call.stanza_id,
+            rekey,
+        )),
+        Err(GroupEpochDecryptError::Decrypt(crate::features::SignalError::Protocol(_))) => {
+            let registration_id = client
+                .persistence_manager
+                .get_device_snapshot()
+                .registration_id;
+            Some(wacore::stanza::group_call::build_enc_rekey_retry_receipt(
+                &call.from,
+                &call.stanza_id,
+                rekey,
+                registration_id,
+            ))
+        }
+        Err(_) => None,
+    };
+    if let Some(answer) = answer
+        && let Err(error) = send_node_boxed(client, answer).await
+    {
+        warn!(
+            "call: failed to answer enc_rekey for {}: {error}",
+            rekey.call_id
+        );
+    }
+    result
+}
+
+/// Confirm an `<enc_rekey>` dropped before its decrypt (stale generation, no
+/// group, unauthorized sender). WA Web decrypts every one it receives and
+/// confirms it, so the sender must not be left waiting for a receipt.
+#[cfg(feature = "voip-control")]
+async fn answer_undecrypted_enc_rekey(client: &Client, call: &IncomingCall) {
+    let CallAction::EncRekey { rekey } = &call.action else {
+        return;
+    };
+    let receipt =
+        wacore::stanza::group_call::build_enc_rekey_receipt(&call.from, &call.stanza_id, rekey);
+    if let Err(error) = send_node_boxed(client, receipt).await {
+        warn!(
+            "call: failed to answer enc_rekey for {}: {error}",
+            rekey.call_id
+        );
     }
 }
 
@@ -2151,6 +2233,182 @@ mod tests {
         assert_eq!(
             ack.as_node_ref().attrs().optional_string("type").as_deref(),
             Some("user_action")
+        );
+    }
+
+    /// A group call with the creator and one member device, for enc_rekey answers. Returns the
+    /// creator.
+    #[cfg(feature = "voip-control")]
+    fn enc_rekey_group(client: &Client, call_id: &str) -> Jid {
+        use wacore::types::group_call::{GroupCallParticipant, GroupCallUpdate};
+        use wacore::voip_control::CallSession;
+        use wacore::voip_control::group::GroupStateApply;
+
+        let creator = fake_caller_lid();
+        let member = Jid::new("200000000000002", Server::Lid);
+        let registry = client.call_registry();
+        registry.insert(CallSession::new_outgoing(
+            call_id,
+            Jid::new(call_id, Server::Call),
+            creator.clone(),
+        ));
+        let update = GroupCallUpdate::builder()
+            .call_id(call_id.to_string())
+            .call_creator(creator.clone())
+            .transaction_id(1)
+            .media("audio".to_string())
+            .connected_limit(32)
+            .joinable(true)
+            .av_upgradable(true)
+            .rekey_requested(false)
+            .participants(vec![
+                GroupCallParticipant::new(
+                    creator.clone(),
+                    vec![GroupCallDevice::new(creator.clone().with_device(1))],
+                ),
+                GroupCallParticipant::new(
+                    member.clone(),
+                    vec![GroupCallDevice::new(member.clone().with_device(2))],
+                ),
+            ])
+            .build();
+        assert_eq!(
+            registry.apply_group_update(update),
+            GroupStateApply::Applied
+        );
+        creator
+    }
+
+    #[cfg(feature = "voip-control")]
+    fn enc_rekey_stanza(
+        from: &Jid,
+        stanza_id: &str,
+        call_id: &str,
+        creator: &Jid,
+    ) -> wacore_binary::Node {
+        NodeBuilder::new("call")
+            .attr("from", from.clone())
+            .attr("id", stanza_id)
+            .children([NodeBuilder::new("enc_rekey")
+                .attr("call-id", call_id)
+                .attr("call-creator", creator.clone())
+                .attr("transaction-id", "2")
+                .children([
+                    NodeBuilder::new("encopt").attr("keygen", "2").build(),
+                    NodeBuilder::new("enc")
+                        .attr("type", "msg")
+                        .attr("v", "2")
+                        .attr("count", "1")
+                        .bytes(vec![0x33; 48])
+                        .build(),
+                ])
+                .build()])
+            .build()
+    }
+
+    // WA Web never acks an enc_rekey: an undecryptable Signal payload is answered with an
+    // enc_rekey_retry receipt carrying count+1 and our registration id
+    // (WAWebHandleVoipCall ENC_REKEY branch, WAWebVoipSendGroupCallRekeyRetryReceiptJob).
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn undecryptable_enc_rekey_gets_a_retry_receipt_not_an_ack() {
+        let client = make_sending_client().await;
+        let call_id = "ENC-REKEY-RETRY";
+        let creator = enc_rekey_group(&client, call_id);
+        // The creator's own device is always an authorized epoch sender.
+        let sender = creator.clone().with_device(1);
+        let stanza = enc_rekey_stanza(&sender, "ENC-REKEY-RETRY-STANZA", call_id, &creator);
+        let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("receipt"));
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&stanza), &mut cancelled)
+                .await
+        );
+        assert!(
+            cancelled,
+            "enc_rekey must not receive the router's generic ACK"
+        );
+        let receipt = waiter.await.expect("retry receipt");
+        let receipt = receipt.as_node_ref();
+        assert_eq!(
+            receipt.attrs().optional_string("type").as_deref(),
+            Some("enc_rekey_retry")
+        );
+        assert_eq!(
+            receipt.attrs().optional_string("id").as_deref(),
+            Some("ENC-REKEY-RETRY-STANZA")
+        );
+        let child = receipt.get_optional_child("enc_rekey").expect("enc_rekey");
+        assert_eq!(child.attrs().optional_string("count").as_deref(), Some("2"));
+        assert!(receipt.get_optional_child("registration").is_some());
+    }
+
+    // An enc_rekey dropped before its decrypt is still confirmed with the plain receipt.
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn rejected_enc_rekey_is_confirmed_with_a_receipt_not_an_ack() {
+        let client = make_sending_client().await;
+        let call_id = "ENC-REKEY-OUTSIDER";
+        let creator = enc_rekey_group(&client, call_id);
+        let outsider = Jid::new("999999999999999", Server::Lid).with_device(9);
+        let stanza = enc_rekey_stanza(&outsider, "ENC-REKEY-OUTSIDER-STANZA", call_id, &creator);
+        let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("receipt"));
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&stanza), &mut cancelled)
+                .await
+        );
+        assert!(
+            cancelled,
+            "enc_rekey must not receive the router's generic ACK"
+        );
+        let receipt = waiter.await.expect("receipt");
+        let receipt = receipt.as_node_ref();
+        assert!(receipt.attrs().optional_string("type").is_none());
+        let child = receipt.get_optional_child("enc_rekey").expect("enc_rekey");
+        assert_eq!(
+            child.attrs().optional_string("call-id").as_deref(),
+            Some(call_id)
+        );
+        assert!(child.attrs().optional_string("count").is_none());
+    }
+
+    // WA Web acks a non-receipt call action with type=<action tag> (WAWebHandleVoipCall).
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn group_update_gets_a_typed_ack() {
+        let client = make_sending_client().await;
+        let call_id = "GROUP-UPDATE-TYPED-ACK";
+        let creator = enc_rekey_group(&client, call_id);
+        let stanza = NodeBuilder::new("call")
+            .attr("from", creator.clone())
+            .attr("id", "GROUP-UPDATE-TYPED-ACK-STANZA")
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("group_update")
+                .attr("call-id", call_id)
+                .attr("call-creator", creator)
+                .children([NodeBuilder::new("group_info")
+                    .attr("transaction-id", "2")
+                    .attr("connected-limit", "32")
+                    .attr("media", "audio")
+                    .attr("joinable", "1")
+                    .build()])
+                .build()])
+            .build();
+        let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("ack"));
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&stanza), &mut cancelled)
+                .await
+        );
+        assert!(cancelled, "the router must not add an untyped ACK");
+        let ack = waiter.await.expect("typed ACK");
+        assert_eq!(
+            ack.as_node_ref().attrs().optional_string("type").as_deref(),
+            Some("group_update")
         );
     }
 
