@@ -34,9 +34,7 @@ use wacore::voip_control::group::GroupStateApply;
 use wacore::voip_control::registry::PeerVideoTransition;
 #[cfg(feature = "voip-control")]
 use wacore_binary::Jid;
-use wacore_binary::OwnedNodeRef;
-#[cfg(any(test, not(feature = "voip-control")))]
-use wacore_binary::Server;
+use wacore_binary::{OwnedNodeRef, Server};
 #[cfg(feature = "voip-control")]
 use zeroize::Zeroizing;
 
@@ -1125,6 +1123,14 @@ async fn apply_group_control(client: &Client, call: &IncomingCall, generation: u
                 );
                 return false;
             }
+            let Some(video_lane) = registry.video_transition_lock(&update.call_id, generation)
+            else {
+                return false;
+            };
+            let video_guard = video_lane.lock().await;
+            let had_local_request = registry
+                .video_states(&update.call_id, generation)
+                .is_some_and(|(local, _)| local.is_upgrade_request());
             let (applied, roster) = registry
                 .apply_group_update_if_current_with_roster(update.as_ref().clone(), generation);
             match applied {
@@ -1154,6 +1160,43 @@ async fn apply_group_control(client: &Client, call: &IncomingCall, generation: u
                         registry.remove_if_current(&update.call_id, generation);
                         return false;
                     }
+                    if had_local_request
+                        && registry
+                            .video_states(&update.call_id, generation)
+                            .is_some_and(|(local, _)| local == VideoState::Enabled)
+                    {
+                        let enabled = build_video_state(&VideoStateParams {
+                            call_id: &update.call_id,
+                            to: &Jid::new(&update.call_id, Server::Call),
+                            id: &client.generate_request_id(),
+                            call_creator: &update.call_creator,
+                            state: VideoState::Enabled,
+                            dec: Some("H264"),
+                            device_orientation: registry
+                                .local_video_orientation(&update.call_id, generation),
+                        });
+                        if let Err(error) = send_node_boxed(client, enabled).await {
+                            warn!(
+                                "call: failed to announce promoted video for {}: {error}",
+                                update.call_id
+                            );
+                            if !registry.run_video_teardown(&update.call_id, generation) {
+                                registry.send_video_ctl(
+                                    &update.call_id,
+                                    generation,
+                                    VideoControl::Disable,
+                                );
+                            }
+                            registry.reset_video(&update.call_id, generation);
+                        } else {
+                            registry.send_video_ctl(
+                                &update.call_id,
+                                generation,
+                                VideoControl::Enable,
+                            );
+                        }
+                    }
+                    drop(video_guard);
                     // A late relay is not a new roster epoch. Only a fresh committed roster may
                     // fan out a key, with inherited PIDs included and its original transaction.
                     if let Some(roster) = roster {
@@ -3244,6 +3287,60 @@ mod tests {
         assert_eq!(committed.group_jid, Some(group_jid));
         assert_eq!(committed.relay, Some(relay));
         registry.remove_if_current(call_id, generation);
+    }
+
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn video_group_promotion_announces_and_enables_pending_direct_video() {
+        let client = make_sending_client().await;
+        let registry = client.call_registry();
+        let call_id = "PROMOTED-VIDEO";
+        let creator = fake_caller_lid();
+        let generation = registry.insert(wacore::voip_control::CallSession::new_outgoing(
+            call_id,
+            creator.clone(),
+            creator.clone(),
+        ));
+        let (group_tx, _group_rx) = async_channel::bounded(1);
+        assert!(registry.set_group_control_sender(call_id, generation, Some(4), group_tx));
+        let (event_tx, _event_rx) = async_channel::unbounded();
+        let (video_tx, video_rx) = video_control_channel();
+        registry.set_video_channels(call_id, generation, event_tx, video_tx, Box::new(|| {}));
+        let epoch = registry
+            .begin_local_video_request(call_id, generation)
+            .unwrap();
+        let update = GroupCallUpdate::builder()
+            .call_id(call_id.to_string())
+            .call_creator(creator.clone())
+            .transaction_id(1)
+            .media("video".to_string())
+            .connected_limit(32)
+            .joinable(true)
+            .av_upgradable(true)
+            .rekey_requested(false)
+            .participants(Vec::new())
+            .build();
+        let call = IncomingCall::new_for_test(
+            creator,
+            "PROMOTED-VIDEO-STANZA".to_string(),
+            wacore::time::from_secs(1).unwrap(),
+            CallAction::GroupUpdate {
+                update: Box::new(update),
+            },
+        );
+        let sent = client.wait_for_sent_node(crate::client::NodeFilter::tag("call"));
+        assert!(apply_group_control(&client, &call, generation).await);
+        let node = sent.await.expect("video announcement");
+        let node = node.as_node_ref();
+        assert_eq!(
+            node.attrs().optional_string("to").as_deref(),
+            Some("PROMOTED-VIDEO@call")
+        );
+        let video = node.children().unwrap().first().unwrap();
+        assert_eq!(video.tag, "video");
+        assert_eq!(video.attrs().optional_string("state").as_deref(), Some("1"));
+        assert_eq!(video_rx.try_recv(), Ok(VideoControl::Enable));
+        assert!(!registry.end_local_video_request(call_id, generation, epoch));
     }
 
     async fn make_client() -> Arc<Client> {

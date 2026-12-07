@@ -1193,6 +1193,26 @@ impl CallRegistry {
                 entry.session.is_video = false;
                 entry.video_teardown.take()
             } else {
+                // Group participants cannot answer a direct upgrade. Adopt the video roster
+                // as authorization for our existing endpoints and invalidate the old timeout.
+                if roster.is_some() && entry.video.pending_peer_request.take().is_some() {
+                    entry.video.peer_state = VideoState::Disabled;
+                    entry.session.is_video = entry.video.is_video();
+                }
+                if roster.is_some()
+                    && entry.group.as_ref().is_some_and(|group| {
+                        group
+                            .snapshot()
+                            .is_some_and(|snapshot| snapshot.media == "video")
+                            && !group.waiting_room().is_some_and(|room| {
+                                room.media == crate::types::group_call::CallLinkMedia::Audio
+                            })
+                    })
+                    && entry.video.pending_self_request.take().is_some()
+                {
+                    entry.video.self_state = VideoState::Enabled;
+                    entry.session.is_video = true;
+                }
                 None
             };
             (
@@ -4059,6 +4079,26 @@ mod tests {
     }
 
     #[test]
+    fn relay_only_adoption_preserves_pending_direct_video_request() {
+        let reg = CallRegistry::new();
+        let mut initial = group_update(15);
+        initial.media = "video".to_string();
+        let mut session = session("GROUP-CALL");
+        session.group = Some(initial);
+        let generation = reg.insert_group_checked(session).expect("group");
+        let epoch = reg
+            .begin_local_video_request("GROUP-CALL", generation)
+            .unwrap();
+
+        let mut older = group_update(13);
+        older.relay = Some(group_relay(1));
+        let (applied, roster) = reg.apply_group_update_if_current_with_roster(older, generation);
+        assert_eq!(applied, GroupStateApply::Applied);
+        assert!(roster.is_none());
+        assert!(reg.end_local_video_request("GROUP-CALL", generation, epoch));
+    }
+
+    #[test]
     fn fresh_group_commit_exposes_only_pid_stabilized_rekey_rosters() {
         let reg = CallRegistry::new();
         let mut initial = group_update(15);
@@ -6505,6 +6545,28 @@ mod tests {
 
     // No participant state feeds a group's negotiation, so its peer direction
     // reads disabled in a video group and cannot be what the re-add requires.
+    #[test]
+    fn group_promotion_retires_a_pending_direct_peer_request() {
+        let reg = CallRegistry::new();
+        let generation = reg.insert(session("GROUP-CALL"));
+        let PeerVideoTransition::UpgradeRequested(token) =
+            reg.apply_peer_video_state("GROUP-CALL", generation, VideoState::UpgradeRequestV2)
+        else {
+            panic!("expected a direct peer request");
+        };
+        let mut roster = group_update(1);
+        roster.media = "video".to_string();
+        assert_eq!(
+            reg.apply_group_update_if_current(roster, generation),
+            GroupStateApply::Applied
+        );
+        assert!(!reg.peer_video_request_is_current("GROUP-CALL", token));
+        assert_eq!(
+            reg.resume_local_video("GROUP-CALL", generation),
+            Some(VideoState::Disabled)
+        );
+    }
+
     #[test]
     fn resume_enables_a_group_direction_without_an_active_peer() {
         let reg = CallRegistry::new();
