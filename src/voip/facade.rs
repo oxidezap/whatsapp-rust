@@ -1790,7 +1790,7 @@ async fn fanout_group_epoch_for_generation(
     let encrypted =
         wacore::session_engine::publication::PreparedSignal::new(encrypted).begin_commit();
     let confirmation = client
-        .confirm_signal_state_pre_wire()
+        .confirm_signal_state_pre_wire(None)
         .await
         .map_err(|error| CallError::Setup(error.to_string()))?;
     let encrypted = encrypted.confirm(confirmation).into_payload();
