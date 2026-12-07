@@ -734,6 +734,11 @@ pub use wacore::stats::{
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct MemoryReport {
+    /// Cached bot roots, pending updates, retained history entries and lock slots.
+    pub wasa_roots: usize,
+    pub wasa_pending_updates: usize,
+    pub wasa_history_entries: usize,
+    pub wasa_locks: usize,
     // -- TTL/capacity-bounded caches --
     pub group_cache: CollectionStats,
     pub device_registry_cache: CollectionStats,
@@ -1053,6 +1058,10 @@ impl MemoryReport {
     pub fn unbounded_counts(&self) -> Vec<(&'static str, u64)> {
         let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
         vec![
+            ("wasa_roots", n(self.wasa_roots)),
+            ("wasa_pending_updates", n(self.wasa_pending_updates)),
+            ("wasa_history_entries", n(self.wasa_history_entries)),
+            ("wasa_locks", n(self.wasa_locks)),
             ("lid_pn_lid_entries", self.lid_pn_lid_entries.entries),
             ("lid_pn_pn_entries", self.lid_pn_pn_entries.entries),
             (
@@ -1194,6 +1203,10 @@ impl std::fmt::Display for MemoryReport {
         writeln!(f, "  chat_lane_backlog:      {}", self.chat_lane_backlog)?;
         writeln!(f, "  transport_ack_queue:    {}", self.transport_ack_queue)?;
         writeln!(f, "--- Unbounded collections ---")?;
+        writeln!(f, "  wasa_roots:             {}", self.wasa_roots)?;
+        writeln!(f, "  wasa_pending_updates:   {}", self.wasa_pending_updates)?;
+        writeln!(f, "  wasa_history_entries:   {}", self.wasa_history_entries)?;
+        writeln!(f, "  wasa_locks:             {}", self.wasa_locks)?;
         writeln!(
             f,
             "  delivery_receipt_queue: {}",

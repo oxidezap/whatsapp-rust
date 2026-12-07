@@ -374,6 +374,8 @@ impl Client {
     pub async fn memory_report(&self) -> MemoryReport {
         use wacore::stats::{CollectionStats, HeapSize};
 
+        let (wasa_roots, wasa_pending_updates, wasa_history_entries, wasa_locks) =
+            self.wasa.memory_counts();
         let (signal_sessions, signal_identities, signal_sender_keys) =
             self.signal_cache.memory_stats().await;
         let lid_pn = self.lid_pn_cache.memory_stats().await;
@@ -595,6 +597,10 @@ impl Client {
             .unwrap_or_default();
 
         MemoryReport {
+            wasa_roots,
+            wasa_pending_updates,
+            wasa_history_entries,
+            wasa_locks,
             group_cache,
             device_registry_cache: self.device_registry_cache.memory_stats().await,
             lid_pn_lid_entries: lid_pn.lid,
