@@ -203,7 +203,7 @@ fn same_participant_jid(left: &Jid, right: &Jid) -> bool {
     left.user == right.user && left.server == right.server
 }
 
-fn group_participant_matches_jid(participant: &GroupParticipant, jid: &Jid) -> bool {
+pub(crate) fn group_participant_matches_jid(participant: &GroupParticipant, jid: &Jid) -> bool {
     same_participant_jid(&participant.jid, jid)
         || participant
             .phone_number
@@ -319,27 +319,48 @@ pub(crate) fn group_history_post_join_audience_is_current(
     own_pn: Option<&Jid>,
     own_lid: Option<&Jid>,
     now: u64,
-    new_user_threshold_seconds: u64,
-    newest_timestamp: std::num::NonZeroU64,
+    threshold: u64,
+    newest: std::num::NonZeroU64,
 ) -> bool {
-    !recipients.is_empty()
-        && recipients.iter().all(|recipient| {
-            participants.iter().any(|member| {
-                group_participant_matches_jid(member, recipient)
-                    && member
-                        .details
-                        .as_deref()
-                        .and_then(|details| details.join_time)
-                        .is_some_and(|joined| newest_timestamp.get() <= joined)
-                    && is_post_join_recipient_eligible(
-                        member,
-                        own_pn,
-                        own_lid,
-                        now,
-                        new_user_threshold_seconds,
-                    )
-            })
-        })
+    group_history_post_join_deadline(
+        participants,
+        recipients,
+        own_pn,
+        own_lid,
+        now,
+        threshold,
+        newest,
+    )
+    .is_some()
+}
+
+pub(crate) fn group_history_post_join_deadline(
+    participants: &[GroupParticipant],
+    recipients: &[Jid],
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+    now: u64,
+    threshold: u64,
+    newest: std::num::NonZeroU64,
+) -> Option<u64> {
+    if recipients.is_empty() {
+        return None;
+    }
+    recipients.iter().try_fold(u64::MAX, |deadline, recipient| {
+        let joined = participants.iter().find_map(|member| {
+            if !group_participant_matches_jid(member, recipient)
+                || !member
+                    .details
+                    .as_deref()
+                    .is_some_and(|details| details.group_history_sent != Some(true))
+            {
+                return None;
+            }
+            post_join_recipient_join_time(member, own_pn, own_lid, now, threshold)
+                .filter(|joined| newest.get() <= *joined)
+        })?;
+        Some(deadline.min(joined.saturating_add(threshold)))
+    })
 }
 
 fn select_post_join_history_recipients<'a>(
@@ -1879,6 +1900,14 @@ impl<'a> Groups<'a> {
     /// members as absent. No-op outside LID-addressed groups or when the PN is
     /// already present; unknown mappings leave the participant untouched.
     pub(super) async fn fill_participant_pns(&self, meta: &mut GroupMetadata) {
+        self.fill_participant_pns_with_freshness(meta, false).await;
+    }
+
+    async fn fill_participant_pns_with_freshness(
+        &self,
+        meta: &mut GroupMetadata,
+        current_only: bool,
+    ) {
         if meta.addressing_mode != AddressingMode::Lid {
             return;
         }
@@ -1900,13 +1929,16 @@ impl<'a> Groups<'a> {
         const LID_PN_RESOLVE_CONCURRENCY: usize = 16;
         let resolved: Vec<(usize, Jid)> = futures::stream::iter(pending)
             .map(|(i, jid)| async move {
-                let pn = self
-                    .client
-                    .get_lid_pn_entry(&jid)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|e| Jid::pn(&*e.phone_number));
+                let pn = if current_only {
+                    self.client.known_history_recipient_alias(&jid).await
+                } else {
+                    self.client
+                        .get_lid_pn_entry(&jid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|e| Jid::pn(&*e.phone_number))
+                };
                 (i, pn)
             })
             .buffer_unordered(LID_PN_RESOLVE_CONCURRENCY)
@@ -2252,7 +2284,8 @@ impl<'a> Groups<'a> {
                 log::warn!("Could not verify group history sharing metadata: {error}");
                 GroupHistorySkipReason::GroupMetadataUnavailable
             })?;
-        self.resolve_participant_addresses(&mut metadata).await;
+        self.fill_participant_pns_with_freshness(&mut metadata, true)
+            .await;
         if metadata.has_capi || metadata.is_parent_group {
             return Err(GroupHistorySkipReason::UnsupportedGroup);
         }

@@ -165,7 +165,7 @@ fn is_own_account_jid(jid: &Jid, own_pn: Option<&Jid>, own_lid: Option<&Jid>) ->
 
 #[cfg(test)]
 #[test]
-fn group_history_retry_audience_requires_opt_in_and_membership() {
+fn group_history_retry_audience_requires_opt_in() {
     let opted: Jid = "10001@s.whatsapp.net".parse().unwrap();
     let other: Jid = "10002@s.whatsapp.net".parse().unwrap();
     let own: Jid = "10003:1@s.whatsapp.net".parse().unwrap();
@@ -175,50 +175,27 @@ fn group_history_retry_audience_requires_opt_in_and_membership() {
         proto.history_receivers = vec![opted.to_string()];
         proto
     };
-    let mut group = wacore::client::context::GroupRoutingInfo::new(
-        vec![opted.clone(), other.clone(), own.to_non_ad()],
-        wacore::types::message::AddressingMode::Pn,
-    );
     assert!(history_retry_recipient_allowed(
         &metadata,
         std::slice::from_ref(&opted),
-        &group,
         Some(&own),
         None
     ));
     assert!(!history_retry_recipient_allowed(
         &metadata,
         std::slice::from_ref(&other),
-        &group,
         Some(&own),
         None
     ));
     assert!(history_retry_recipient_allowed(
         &metadata,
         std::slice::from_ref(&peer),
-        &group,
         Some(&own),
         None
     ));
     assert!(!history_retry_recipient_allowed(
         &metadata,
         std::slice::from_ref(&own),
-        &group,
-        Some(&own),
-        None
-    ));
-    group.participants.clear();
-    assert!(!history_retry_recipient_allowed(
-        &metadata,
-        std::slice::from_ref(&opted),
-        &group,
-        Some(&own),
-        None
-    ));
-    assert!(history_retry_recipient_allowed(
-        &metadata,
-        std::slice::from_ref(&peer),
-        &group,
         Some(&own),
         None
     ));
@@ -227,7 +204,6 @@ fn group_history_retry_audience_requires_opt_in_and_membership() {
 fn history_retry_recipient_allowed(
     metadata: &wa::message::MessageHistoryMetadata,
     requesters: &[Jid],
-    group: &wacore::client::context::GroupRoutingInfo,
     own_pn: Option<&Jid>,
     own_lid: Option<&Jid>,
 ) -> bool {
@@ -246,46 +222,52 @@ fn history_retry_recipient_allowed(
                 .any(|own| requester.is_same_user_as(own) && requester.device == own.device)
         });
     }
-    let matches = |candidate: &Jid| {
-        requesters
-            .iter()
-            .any(|jid| crate::send::same_group_user(candidate, jid, group))
-    };
-    group.participants.iter().any(matches)
-        && metadata.history_receivers.iter().any(|receiver| {
-            receiver
-                .parse::<Jid>()
-                .is_ok_and(|receiver| matches(&receiver))
+    metadata.history_receivers.iter().any(|receiver| {
+        receiver.parse::<Jid>().is_ok_and(|receiver| {
+            requesters
+                .iter()
+                .any(|jid| jid.server == receiver.server && jid.user == receiver.user)
         })
+    })
 }
 
-fn history_member_matches(
-    member: &crate::features::GroupParticipant,
-    requester: &Jid,
-    routing: &wacore::client::context::GroupRoutingInfo,
-) -> bool {
-    std::iter::once(&member.jid)
-        .chain(member.phone_number.as_ref())
-        .chain(member.lid.as_ref())
-        .any(|jid| crate::send::same_group_user(jid, requester, routing))
+async fn verified_history_retry_addresses(
+    client: &Client,
+    [wire, encryption]: &[Jid; 2],
+) -> Option<[Jid; 2]> {
+    if client.resolve_encryption_jid(wire).await != *encryption {
+        return None;
+    }
+    if wire != encryption {
+        return (client.known_history_recipient_alias(wire).await.as_ref() == Some(encryption))
+            .then(|| [wire.clone(), encryption.clone()]);
+    }
+    let alias = if wire.server.is_lid_family() {
+        client.known_history_recipient_alias(wire).await
+    } else {
+        None
+    };
+    Some([wire.clone(), alias.unwrap_or_else(|| encryption.clone())])
 }
 
 async fn history_notice_requester_is_member(
     client: &Client,
     members: &[crate::features::GroupParticipant],
-    [wire, encryption]: &[Jid; 2],
-    routing: &wacore::client::context::GroupRoutingInfo,
+    addresses: &[Jid; 2],
 ) -> bool {
-    members
-        .iter()
-        .any(|member| history_member_matches(member, wire, routing))
-        && client.resolve_encryption_jid(wire).await == *encryption
+    let Some(recipients) = verified_history_retry_addresses(client, addresses).await else {
+        return false;
+    };
+    members.iter().any(|member| {
+        recipients
+            .iter()
+            .any(|jid| crate::features::group_participant_matches_jid(member, jid))
+    })
 }
 
 fn validate_history_bundle_audience(
     policy: &GroupHistorySendContext,
     recipients: &[Jid],
-    routing: &wacore::client::context::GroupRoutingInfo,
     own_pn: Option<&Jid>,
     own_lid: Option<&Jid>,
     now: u64,
@@ -297,7 +279,7 @@ fn validate_history_bundle_audience(
         || policy.metadata.participants.iter().any(|member| {
             let member_matches = recipients
                 .iter()
-                .any(|recipient| history_member_matches(member, recipient, routing));
+                .any(|recipient| crate::features::group_participant_matches_jid(member, recipient));
             member_matches
                 && match policy.post_join_window {
                     Some((threshold, newest_timestamp)) => {
@@ -323,28 +305,17 @@ async fn validate_history_bundle_retry(
     client: &Client,
     policy: &GroupHistorySendContext,
     message: &wa::Message,
-    [wire, encryption]: &[Jid; 2],
-    group: &wacore::client::context::GroupRoutingInfo,
+    addresses: &[Jid; 2],
 ) -> Result<(), RetryPrepareError> {
-    if client.resolve_encryption_jid(wire).await != *encryption {
-        return Err(RetryPrepareError::HistoryRequesterUnauthorized);
-    }
-    let alias = if wire.is_lid() && !wire.is_hosted() {
-        client
-            .known_history_recipient_alias(wire)
-            .await
-            .map(|jid| jid.with_device(wire.device()))
-    } else {
-        None
-    };
-    let recipients = [wire.clone(), alias.unwrap_or_else(|| encryption.clone())];
+    let recipients = verified_history_retry_addresses(client, addresses)
+        .await
+        .ok_or(RetryPrepareError::HistoryRequesterUnauthorized)?;
     let own = client.persistence_manager.get_device_snapshot();
     let own_pn = own.pn.as_ref();
     let own_lid = own.lid.as_ref();
     validate_history_bundle_audience(
         policy,
         &recipients,
-        group,
         own_pn,
         own_lid,
         client.runtime.wall_time_secs_u64(),
@@ -354,7 +325,7 @@ async fn validate_history_bundle_retry(
         .as_option()
         .and_then(|bundle| bundle.message_history_metadata.as_option())
         .ok_or(RetryPrepareError::HistoryLacksAudienceMetadata)?;
-    if !history_retry_recipient_allowed(metadata, &recipients, group, own_pn, own_lid) {
+    if !history_retry_recipient_allowed(metadata, &recipients, own_pn, own_lid) {
         return Err(RetryPrepareError::HistoryRequesterUnauthorized);
     }
     Ok(())
@@ -383,16 +354,10 @@ fn post_join_retry_accepts_companions_and_verified_aliases() {
         },
         post_join_window: Some((100, std::num::NonZeroU64::new(950).unwrap())),
     };
-    let routing = wacore::client::context::GroupRoutingInfo::with_lid_to_pn_map(
-        vec![pn.clone()],
-        wacore::types::message::AddressingMode::Pn,
-        [(lid.user.clone(), pn.clone())].into_iter().collect(),
-    );
     assert!(
         validate_history_bundle_audience(
             &policy,
             &[companion.clone(), companion],
-            &routing,
             Some(&own),
             None,
             1000
@@ -403,7 +368,6 @@ fn post_join_retry_accepts_companions_and_verified_aliases() {
         validate_history_bundle_audience(
             &policy,
             &[pn.clone(), lid.clone()],
-            &routing,
             Some(&own),
             None,
             1000
@@ -414,7 +378,6 @@ fn post_join_retry_accepts_companions_and_verified_aliases() {
         validate_history_bundle_audience(
             &policy,
             &[lid.clone(), lid.clone()],
-            &routing,
             Some(&own),
             None,
             1000,
@@ -430,7 +393,6 @@ fn post_join_retry_accepts_companions_and_verified_aliases() {
         validate_history_bundle_audience(
             &policy,
             &[pn.clone(), lid.clone()],
-            &routing,
             Some(&own),
             None,
             1000
@@ -442,7 +404,6 @@ fn post_join_retry_accepts_companions_and_verified_aliases() {
         validate_history_bundle_audience(
             &policy,
             &[pn.clone(), lid.clone()],
-            &routing,
             Some(&own),
             None,
             1000
@@ -450,14 +411,7 @@ fn post_join_retry_accepts_companions_and_verified_aliases() {
         .is_err()
     );
     policy.post_join_window = Some((100, std::num::NonZeroU64::new(950).unwrap()));
-    let unmapped = wacore::client::context::GroupRoutingInfo::new(
-        vec![pn.clone()],
-        wacore::types::message::AddressingMode::Pn,
-    );
-    assert!(
-        validate_history_bundle_audience(&policy, &[lid], &unmapped, Some(&own), None, 1000)
-            .is_err()
-    );
+    assert!(validate_history_bundle_audience(&policy, &[lid], Some(&own), None, 1000).is_err());
 }
 
 /// Group- and message-ID-scoped key for locally sent history payloads.
@@ -1798,8 +1752,7 @@ impl Client {
             };
             match provenance.kind {
                 HistoryPayloadKind::Bundle => {
-                    validate_history_bundle_retry(self, &policy, message, recipients, &routing)
-                        .await?;
+                    validate_history_bundle_retry(self, &policy, message, recipients).await?;
                     if !crate::features::group_history_bundle_fits_current_limits(
                         message,
                         policy.limits,
@@ -1821,7 +1774,6 @@ impl Client {
                         self,
                         &policy.metadata.participants,
                         recipients,
-                        &routing,
                     )
                     .await
                     {
@@ -5098,13 +5050,10 @@ mod tests {
     #[tokio::test]
     async fn history_retry_accepts_signal_alias_with_pn_only_group_metadata() {
         use crate::features::{GroupHistoryLimits, GroupMetadata, GroupParticipant};
-        use wacore::client::context::GroupRoutingInfo;
-        use wacore::types::message::AddressingMode;
 
         let (client, _, _) = setup_history_retry_contract_client(true).await;
         let pn = Jid::pn("15550000002");
         let lid = Jid::lid("100000000000002");
-        let routing = GroupRoutingInfo::new(vec![pn.clone()], AddressingMode::Pn);
         let member = GroupParticipant::new(pn.clone());
         let recipients = [pn.clone(), lid.clone()];
         let mut metadata = GroupMetadata::new("120363021033254960@g.us".parse().unwrap());
@@ -5123,7 +5072,7 @@ mod tests {
             (client.runtime.wall_time_secs_u64() - 60) as i64,
         );
         assert!(
-            validate_history_bundle_retry(&client, &policy, &bundle, &recipients, &routing)
+            validate_history_bundle_retry(&client, &policy, &bundle, &recipients)
                 .await
                 .is_err()
         );
@@ -5132,30 +5081,31 @@ mod tests {
                 &client,
                 std::slice::from_ref(&member),
                 &recipients,
-                &routing
             )
             .await
         );
 
-        client
-            .learn_lid_pn_mapping_fast(
-                &lid.user,
-                &pn.user,
+        let mapping = |jid: &Jid, timestamp| {
+            crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                jid.user.to_string(),
+                pn.user.to_string(),
+                timestamp,
                 crate::lid_pn_cache::LearningSource::Usync,
-                true,
             )
-            .await;
+        };
+        client.lid_pn_cache.add(&mapping(&lid, 100)).await;
         assert!(
-            history_notice_requester_is_member(&client, &[member], &recipients, &routing).await
+            history_notice_requester_is_member(&client, std::slice::from_ref(&member), &recipients)
+                .await
         );
-        assert!(!history_notice_requester_is_member(&client, &[], &recipients, &routing).await);
+        assert!(!history_notice_requester_is_member(&client, &[], &recipients).await);
         assert!(
-            validate_history_bundle_retry(&client, &policy, &bundle, &recipients, &routing)
+            validate_history_bundle_retry(&client, &policy, &bundle, &recipients)
                 .await
                 .is_ok()
         );
         assert!(
-            validate_history_bundle_retry(&client, &policy, &bundle, &[lid.clone(), lid], &routing)
+            validate_history_bundle_retry(&client, &policy, &bundle, &[lid.clone(), lid.clone()])
                 .await
                 .is_ok()
         );
@@ -5164,12 +5114,37 @@ mod tests {
                 &client,
                 &policy,
                 &bundle,
-                &[pn, Jid::lid("100000000000003")],
-                &routing
+                &[pn.clone(), Jid::lid("100000000000003")],
             )
             .await
             .is_err()
         );
+        assert!(
+            history_notice_requester_is_member(
+                &client,
+                std::slice::from_ref(&member),
+                &[lid.clone(), lid.clone()]
+            )
+            .await
+        );
+        let hosted = lid.with_device_hosting(3, true);
+        let alias = client.known_history_recipient_alias(&hosted).await.unwrap();
+        assert_eq!(alias.server, wacore_binary::Server::Hosted);
+        assert_eq!(alias.device(), 3);
+
+        client
+            .lid_pn_cache
+            .add(&mapping(&Jid::lid("100000000000003"), 200))
+            .await;
+        assert!(client.get_lid_pn_entry(&lid).await.unwrap().is_some());
+        assert!(client.known_history_recipient_alias(&lid).await.is_none());
+        let old = [lid.clone(), lid];
+        assert!(
+            validate_history_bundle_retry(&client, &policy, &bundle, &old)
+                .await
+                .is_err()
+        );
+        assert!(!history_notice_requester_is_member(&client, &[member], &old).await);
     }
 
     #[tokio::test]

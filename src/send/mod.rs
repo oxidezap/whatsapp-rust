@@ -290,30 +290,38 @@ impl From<GroupError> for SendError {
     }
 }
 
-pub(crate) fn same_group_user(
-    left: &Jid,
-    right: &Jid,
-    info: &wacore::client::context::GroupRoutingInfo,
-) -> bool {
-    if left.user == right.user && left.server == right.server {
-        return true;
+pub(crate) struct HistoryDeadlineObserver {
+    pub(crate) runtime: std::sync::Arc<dyn wacore::runtime::Runtime>,
+    pub(crate) deadline: u64,
+    pub(crate) inner: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+}
+
+impl wacore::socket::noise_socket::SendObserver for HistoryDeadlineObserver {
+    fn should_discard(&self) -> bool {
+        self.runtime.wall_time_secs_u64() > self.deadline
+            || self
+                .inner
+                .as_ref()
+                .is_some_and(|observer| observer.should_discard())
     }
-    (left.is_lid()
-        && info
-            .phone_jid_for_lid_user(&left.user)
-            .is_some_and(|phone| phone.user == right.user && right.is_pn()))
-        || (right.is_lid()
-            && info
-                .phone_jid_for_lid_user(&right.user)
-                .is_some_and(|phone| phone.user == left.user && left.is_pn()))
-        || (left.is_pn()
-            && info
-                .lid_user_for_phone_user(&left.user)
-                .is_some_and(|lid_user| right.is_lid() && lid_user == right.user))
-        || (right.is_pn()
-            && info
-                .lid_user_for_phone_user(&right.user)
-                .is_some_and(|lid_user| left.is_lid() && lid_user == left.user))
+
+    fn flush_after(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(|observer| observer.flush_after())
+    }
+
+    fn sending(&self) {
+        if let Some(observer) = &self.inner {
+            observer.sending();
+        }
+    }
+
+    fn sent(&self) {
+        if let Some(observer) = &self.inner {
+            observer.sent();
+        }
+    }
 }
 
 fn require_history_device_coverage(requested: &[Jid], devices: &[Jid]) -> Result<(), SendError> {
@@ -890,6 +898,23 @@ mod group_direct_tests {
                 code: Some("500".into()),
             }
         );
+    }
+
+    #[test]
+    fn group_history_writer_rejects_expired_deadline() {
+        use wacore::socket::noise_socket::SendObserver as _;
+
+        let runtime: std::sync::Arc<dyn wacore::runtime::Runtime> =
+            std::sync::Arc::new(crate::TokioRuntime);
+        let now = runtime.wall_time_secs_u64();
+        let mut observer = HistoryDeadlineObserver {
+            runtime,
+            deadline: now.saturating_add(60),
+            inner: None,
+        };
+        assert!(!observer.should_discard());
+        observer.deadline = now.saturating_sub(1);
+        assert!(observer.should_discard());
     }
 
     #[test]
@@ -3194,7 +3219,7 @@ impl Client {
         message: &wa::Message,
         recipients: Option<&[Jid]>,
         mode: crate::features::GroupHistoryShareKind,
-    ) -> Result<(), SendError> {
+    ) -> Result<Option<u64>, SendError> {
         let groups = crate::features::Groups::new(self);
         let crate::features::GroupHistorySendContext {
             metadata,
@@ -3210,44 +3235,44 @@ impl Client {
             })?;
         let now = self.runtime.wall_time_secs_u64();
         if !message.message_history_bundle.is_unset() {
-            let audience_valid = match post_join_window {
-                None => recipients.is_some_and(|recipients| {
-                    crate::features::group_history_audience_is_current(
-                        &metadata.participants,
-                        recipients,
-                    )
-                }),
-                Some((threshold, newest_timestamp)) => {
+            let recipients = recipients.unwrap_or_default();
+            let deadline = match post_join_window {
+                None if crate::features::group_history_audience_is_current(
+                    &metadata.participants,
+                    recipients,
+                ) =>
+                {
+                    None
+                }
+                Some((threshold, newest)) => {
                     let own = self.persistence_manager.get_device_snapshot();
-                    recipients.is_some_and(|recipients| {
-                        crate::features::group_history_post_join_audience_is_current(
+                    Some(
+                        crate::features::group_history_post_join_deadline(
                             &metadata.participants,
                             recipients,
                             own.pn.as_ref(),
                             own.lid.as_ref(),
                             now,
                             threshold,
-                            newest_timestamp,
+                            newest,
                         )
-                    })
+                        .ok_or(SendInternalError::GroupDirectRecipientNotMember)?,
+                    )
                 }
+                None => return Err(SendInternalError::GroupDirectRecipientNotMember.into()),
             };
-            if !audience_valid {
-                return Err(SendError::InvalidRequest(
-                    "group history recipient is no longer a group member".into(),
-                ));
-            }
             if !crate::features::group_history_bundle_fits_current_limits(message, limits, now) {
                 return Err(SendError::InvalidRequest(
                     "group history expired before publication".into(),
                 ));
             }
+            return Ok(deadline);
         } else if !crate::features::notice_receivers_are_current(message, &metadata.participants) {
             return Err(SendError::InvalidRequest(
                 "group history notice recipient is no longer a group member".into(),
             ));
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(crate) async fn send_message_impl(
@@ -3273,7 +3298,7 @@ impl Client {
             peer,
             expected_peer_identity,
             send_scope,
-            send_observer,
+            mut send_observer,
             edit,
             extra_stanza_nodes,
             stanza_type: stanza_type_override,
@@ -3476,15 +3501,21 @@ impl Client {
             Some(request_id),
             "branch stanza must carry the id this send was named with"
         );
-        if !message.message_history_bundle.is_unset() || !message.message_history_notice.is_unset()
-        {
-            Box::pin(self.validate_history_publication(
+        if (!message.message_history_bundle.is_unset()
+            || !message.message_history_notice.is_unset())
+            && let Some(deadline) = Box::pin(self.validate_history_publication(
                 &to,
                 message,
                 group_direct_recipients,
                 group_history_mode,
             ))
-            .await?;
+            .await?
+        {
+            send_observer = Some(Box::new(HistoryDeadlineObserver {
+                runtime: self.runtime.clone(),
+                deadline,
+                inner: send_observer,
+            }));
         }
         if (group_devices.is_some() || requires_connection_generation_check)
             && self
@@ -4442,18 +4473,24 @@ impl Client {
 
         let mut group_recipients = Vec::with_capacity(recipients.len());
         for requested in recipients {
-            let Some(member) = group_info
-                .participants
-                .iter()
-                .find(|member| same_group_user(member, requested, &group_info))
-            else {
-                return Err(SendInternalError::GroupDirectRecipientNotMember.into());
+            let find_member = |jid: &Jid| {
+                group_info
+                    .participants
+                    .iter()
+                    .find(|member| member.user == jid.user && member.server == jid.server)
             };
-            if !group_recipients
-                .iter()
-                .any(|jid: &Jid| same_group_user(jid, member, &group_info))
-            {
-                group_recipients.push(member.to_non_ad());
+            let member = match find_member(requested) {
+                Some(member) => Some(member),
+                None => self
+                    .known_history_recipient_alias(requested)
+                    .await
+                    .as_ref()
+                    .and_then(find_member),
+            }
+            .ok_or(SendInternalError::GroupDirectRecipientNotMember)?;
+            let member = member.to_non_ad();
+            if !group_recipients.contains(&member) {
+                group_recipients.push(member);
             }
         }
         if group_recipients.is_empty() {
@@ -4461,16 +4498,16 @@ impl Client {
         }
 
         let mut device_queries = Vec::with_capacity(group_recipients.len() + 1);
-        for recipient in &group_recipients {
-            device_queries.push(
-                if recipient.is_lid()
-                    && let Some(phone) = group_info.phone_jid_for_lid_user(&recipient.user)
-                {
-                    phone.to_non_ad()
-                } else {
-                    recipient.to_non_ad()
-                },
-            );
+        let mut current_lids = std::collections::HashMap::new();
+        for recipient in group_recipients {
+            if recipient.is_lid()
+                && let Some(phone) = self.known_history_recipient_alias(&recipient).await
+            {
+                current_lids.insert(phone.user.clone(), recipient);
+                device_queries.push(phone);
+            } else {
+                device_queries.push(recipient);
+            }
         }
         device_queries.push(own_jid.to_non_ad());
         wacore::types::jid::sort_dedup_by_user(&mut device_queries);
@@ -4483,8 +4520,12 @@ impl Client {
                 .map(|device| {
                     if device.is_pn() && device.user == own_jid.user {
                         own_lid.with_device(device.device)
+                    } else if device.is_pn()
+                        && let Some(lid) = current_lids.get(&device.user)
+                    {
+                        lid.with_device_hosting(device.device(), device.is_hosted())
                     } else {
-                        group_info.phone_device_jid_into_lid(device)
+                        device
                     }
                 })
                 .collect();

@@ -1475,21 +1475,31 @@ impl Client {
         self.get_lid_pn_entry_by_user(&jid.user, is_lid).await
     }
 
-    pub(crate) async fn known_history_recipient_alias(&self, jid: &Jid) -> Option<Jid> {
-        if !matches!(
-            jid.server,
-            wacore_binary::Server::Pn | wacore_binary::Server::Lid
-        ) {
-            return None;
-        }
-        let entry = self.get_lid_pn_entry(jid).await.ok()??;
-        if jid.is_lid() && jid.user.as_str() == &*entry.lid {
-            Some(Jid::pn(&*entry.phone_number))
-        } else if jid.is_pn() && jid.user.as_str() == &*entry.phone_number {
-            Some(Jid::lid(&*entry.lid))
-        } else {
-            None
-        }
+    #[inline(never)]
+    pub(crate) fn known_history_recipient_alias<'a>(
+        &'a self,
+        jid: &'a Jid,
+    ) -> wacore::runtime::BoxFuture<'a, Option<Jid>> {
+        Box::pin(async move {
+            let entry = self.get_lid_pn_entry(jid).await.ok()??;
+            let guard = self.lid_pn_cache.lock_mutation().await;
+            // Reading a historical reverse row can populate a cold cache.
+            // The durable forward row must be allowed to veto that alias.
+            let backend = self.persistence_manager.backend();
+            if backend
+                .get_pn_mapping(&entry.phone_number)
+                .await
+                .ok()?
+                .is_some_and(|current| current.lid != entry.lid.as_ref())
+                || !self
+                    .discovery_pair_is_current_guarded(&entry.phone_number, &entry.lid, &guard)
+                    .await
+                    .ok()?
+            {
+                return None;
+            }
+            self.swap_pn_lid_namespace(jid).await
+        })
     }
 
     pub(crate) async fn get_lid_pn_entry_by_user(
