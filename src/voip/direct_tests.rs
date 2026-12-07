@@ -19,7 +19,10 @@ use wacore::voip_control::{
 };
 use wacore_binary::{Jid, Node, Server, builder::NodeBuilder};
 
-use super::direct::{self, CallAckFuture, DirectCallHost, DirectCallKeys, DirectCallState};
+use super::direct::{
+    self, CallAckFuture, DeviceKeyPolicy, DirectCallHost, DirectCallKeys, DirectCallState,
+    GroupCallHost,
+};
 use crate::CallError;
 
 fn own() -> Jid {
@@ -106,6 +109,8 @@ struct Host {
     disconnect_during_token: AtomicBool,
     disconnect_during_watch: AtomicBool,
     ack: AckMap,
+    acks: Mutex<Vec<String>>,
+    encryptions: Mutex<Vec<(Vec<Jid>, DeviceKeyPolicy)>>,
     released_tx: async_channel::Sender<String>,
     released_rx: async_channel::Receiver<String>,
 }
@@ -136,6 +141,8 @@ impl Host {
             disconnect_during_token: AtomicBool::new(false),
             disconnect_during_watch: AtomicBool::new(false),
             ack: Arc::new(Mutex::new(HashMap::new())),
+            acks: Mutex::new(Vec::new()),
+            encryptions: Mutex::new(Vec::new()),
             released_tx,
             released_rx,
         })
@@ -267,6 +274,9 @@ impl DirectCallHost for Host {
         }
         Ok(())
     }
+    fn as_group_host(&self) -> Option<&dyn GroupCallHost> {
+        Some(self)
+    }
     fn watch_ack(&self, id: &str) -> Result<CallAckFuture, CallError> {
         if self.disconnect_during_watch.swap(false, Ordering::AcqRel) {
             self.connected.store(false, Ordering::Release);
@@ -293,6 +303,55 @@ impl DirectCallHost for Host {
                 .map_err(|_| CallError::Response("synthetic ACK channel closed".into()))
         }))
     }
+}
+
+#[async_trait]
+impl GroupCallHost for Host {
+    async fn send_ack(&self, node: &wacore_binary::NodeRef<'_>) -> Result<(), CallError> {
+        let id = node
+            .get_attr("id")
+            .map(|id| id.as_str().into_owned())
+            .unwrap_or_default();
+        self.acks.lock().unwrap().push(id);
+        Ok(())
+    }
+    async fn user_devices(&self, users: &[Jid]) -> Result<Vec<Jid>, CallError> {
+        Ok(users
+            .iter()
+            .flat_map(|user| [user.to_non_ad(), user.to_non_ad().with_device(3)])
+            .collect())
+    }
+    async fn group_participants(&self, _group: &Jid) -> Result<Vec<Jid>, CallError> {
+        Ok(vec![own().to_non_ad(), peer(), group_peer()])
+    }
+    async fn encrypt_for_devices(
+        &self,
+        devices: &[Jid],
+        plaintext: &[u8],
+        policy: DeviceKeyPolicy,
+    ) -> Result<DirectCallKeys, CallError> {
+        self.encryptions
+            .lock()
+            .unwrap()
+            .push((devices.to_vec(), policy));
+        self.plaintexts.lock().unwrap().push(plaintext.to_vec());
+        Ok(DirectCallKeys {
+            device_keys: devices
+                .iter()
+                .map(|device| OfferDeviceKey {
+                    device_jid: device.clone(),
+                    ciphertext: vec![0x71, device.device as u8],
+                    enc_type: "msg".into(),
+                })
+                .collect(),
+            ring_devices: devices.to_vec(),
+            device_identity: None,
+        })
+    }
+}
+
+fn group_peer() -> Jid {
+    Jid::new("333333333333333", Server::Lid)
 }
 
 fn ports() -> (Arc<dyn AudioSource>, Arc<dyn AudioSink>) {
@@ -1103,4 +1162,159 @@ async fn video_state_for_an_unknown_call_leaves_the_ack_with_the_host() {
     assert_eq!(ingested.ack, direct::AckOwnership::Host);
     assert!(ingested.call.is_none());
     assert!(host.sent.lock().unwrap().is_empty());
+}
+
+fn group_offer_node() -> Node {
+    NodeBuilder::new("call")
+        .attr("from", peer())
+        .attr("id", "STANZA-GROUP")
+        .attr("t", "1766847151")
+        .children([NodeBuilder::new("offer")
+            .attr("call-creator", peer())
+            .attr("call-id", "GROUP-CALL")
+            .attr("joinable", "1")
+            .children([
+                NodeBuilder::new("audio")
+                    .attr("enc", "opus")
+                    .attr("rate", "16000")
+                    .build(),
+                NodeBuilder::new("net").attr("medium", "2").build(),
+                NodeBuilder::new("group_info")
+                    .attr("transaction-id", "7")
+                    .attr("connected-limit", "32")
+                    .attr("media", "audio")
+                    .attr("joinable", "1")
+                    .attr("rekey", "0")
+                    .children([NodeBuilder::new("user")
+                        .attr("jid", peer())
+                        .attr("state", "connected")
+                        .children([NodeBuilder::new("device")
+                            .attr("jid", peer().with_device(1))
+                            .attr("pid", "4")
+                            .build()])
+                        .build()])
+                    .build(),
+            ])
+            .build()])
+        .build()
+}
+
+fn sent_actions(host: &Host) -> Vec<String> {
+    host.sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|node| node.tag == "call")
+        .filter_map(|node| {
+            node.as_node_ref()
+                .children()
+                .and_then(|children| children.first().map(|child| child.tag.to_string()))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn host_group_invitation_rings_preaccepts_and_rejects() {
+    let host = Host::new();
+    let ingested = direct::ingest_call(host.clone(), &group_offer_node().as_node_ref())
+        .await
+        .expect("group offer");
+    assert_eq!(ingested.ack, direct::AckOwnership::Host);
+    let offer = ingested.call.expect("group offer surfaced");
+    assert!(offer.group.is_some());
+    assert!(host.call_registry().is_ringing("GROUP-CALL"));
+
+    direct::preaccept_group_invite(&*host, &offer)
+        .await
+        .expect("preaccept through the host");
+    direct::accept_group_invite(&*host, &offer)
+        .await
+        .expect("early accept through the host");
+    direct::reject(&*host, &offer)
+        .await
+        .expect("reject through the host");
+    assert_eq!(sent_actions(&host), ["preaccept", "accept", "reject"]);
+    assert!(!host.call_registry().is_ringing("GROUP-CALL"));
+    assert!(matches!(
+        direct::preaccept_group_invite(&*host, &offer).await,
+        Err(CallError::CallEndedDuringSetup)
+    ));
+}
+
+#[tokio::test]
+async fn host_group_offer_uses_host_device_discovery() {
+    let host = Host::new();
+    let targets = [peer(), group_peer()];
+    let placing = {
+        let host = host.clone();
+        tokio::spawn(async move { direct::group_call(host, &targets, None, pcm(), None).await })
+    };
+    let offer = loop {
+        if let Some(offer) = host
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|node| node.as_node_ref().get_optional_child("offer").is_some())
+            .cloned()
+        {
+            break offer;
+        }
+        tokio::task::yield_now().await;
+    };
+    placing.abort();
+    let offer = offer.as_node_ref();
+    let rendered = format!("{offer:?}");
+    // Our own device plus the two devices the host's discovery reported for each target.
+    assert_eq!(rendered.matches("tag: \"device\"").count(), 5);
+    assert!(rendered.contains(r#"user: "333333333333333", server: Lid, agent: 0, device: 3"#));
+}
+
+#[tokio::test]
+async fn host_epoch_fanout_requires_every_device_and_sends_one_rekey_each() {
+    use wacore::types::group_call::{GroupCallDevice, GroupCallParticipant, GroupCallUpdate};
+    let host = Host::new();
+    let participant = |jid: Jid, pid: u32| {
+        let mut device = GroupCallDevice::new(jid.clone());
+        device.pid = Some(pid);
+        let mut participant = GroupCallParticipant::new(jid.to_non_ad(), vec![device]);
+        participant.state = Some("connected".to_string());
+        participant
+    };
+    let update = GroupCallUpdate::builder()
+        .call_id("00abcdef0123456789abcdef01234567".to_string())
+        .call_creator(own())
+        .transaction_id(7)
+        .media("audio".to_string())
+        .connected_limit(32)
+        .joinable(true)
+        .av_upgradable(true)
+        .rekey_requested(true)
+        .participants(vec![
+            participant(own(), 1),
+            participant(peer().with_device(1), 2),
+            participant(group_peer(), 3),
+        ])
+        .build();
+    let mut session =
+        wacore::voip_control::CallSession::new_incoming(&update.call_id, own(), own());
+    session.group = Some(update.clone());
+    let generation = host.call_registry().insert(session);
+
+    let fanout = super::facade::fanout_group_epoch_host(host.clone(), &update)
+        .await
+        .expect("fan-out through the host");
+    assert_eq!(fanout.generation(), Some(generation));
+    fanout.commit(|_| Ok(())).expect("commit");
+    {
+        let encryptions = host.encryptions.lock().unwrap();
+        assert_eq!(
+            *encryptions,
+            vec![(
+                vec![peer().with_device(1), group_peer()],
+                DeviceKeyPolicy::RequireAll
+            )]
+        );
+    }
+    assert_eq!(sent_actions(&host), ["enc_rekey", "enc_rekey"]);
 }

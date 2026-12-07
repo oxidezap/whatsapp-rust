@@ -1,6 +1,8 @@
 //! Signaling controls shared by native and injected direct-call hosts.
 
-use wacore::stanza::call::{TerminateParams, build_mute_v2, build_terminate};
+use wacore::stanza::call::{TerminateParams, build_mute_v2, build_reject, build_terminate};
+use wacore::stanza::group_call::{build_active_group_accept, build_active_group_preaccept};
+use wacore::types::call::{CallAction, IncomingCall};
 use wacore_binary::Jid;
 
 use super::direct::DirectCallHost;
@@ -126,4 +128,94 @@ impl Drop for DirectTeardown<'_> {
     fn drop(&mut self) {
         super::direct::terminate_local_if_current(self.host, self.call_id, self.generation);
     }
+}
+
+/// Decline a call. A retained offer (`ringing_generation`) is declined only while it is still the
+/// ringing generation; without one, whatever rings under the call id is dropped.
+pub(crate) async fn reject(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    peer: &Jid,
+    call_creator: &Jid,
+    ringing_generation: Option<u64>,
+    direct_offer: bool,
+) -> Result<(), CallError> {
+    if call_id.is_empty() {
+        return Err(CallError::EmptyCallId);
+    }
+    let _transition = if direct_offer && ringing_generation.is_some() {
+        let epoch = host.call_state().epoch();
+        let lane = host.lock_answer_transition(call_id).await;
+        host.call_state().ensure_epoch(epoch)?;
+        Some(lane)
+    } else {
+        None
+    };
+    let id = host.generate_request_id();
+    let stanza = build_reject(call_id, peer, call_creator, &id);
+    // Consume the ringing flag BEFORE the async send: a caller <terminate> processed while we await
+    // the send would otherwise hit take_ringing first and surface a phantom missed call for a call
+    // we already declined (WA Web deletes it from _ringingCalls on reject). No-op if never ringing.
+    let registry = host.call_registry();
+    if let Some(generation) = ringing_generation {
+        let removed = if direct_offer {
+            registry.take_current_ringing_offer(call_id, generation)
+        } else {
+            registry.reject_ringing_if_current(call_id, generation)
+        };
+        if !removed {
+            return Err(CallError::CallEndedDuringSetup);
+        }
+    } else {
+        let generation = registry.ringing_group_generation(call_id, call_creator);
+        registry.take_ringing(call_id);
+        if let Some(generation) = generation {
+            registry.remove_if_current(call_id, generation);
+        }
+    }
+    host.send_node(stanza).await
+}
+
+/// Send the eager `<preaccept>` (or, with `accept`, the early call-scoped `<accept>`) for a
+/// retained active group invitation. The offer keeps ringing so a later media accept attaches to
+/// the same generation.
+pub(crate) async fn answer_group_invite(
+    host: &dyn DirectCallHost,
+    incoming: &IncomingCall,
+    accept: bool,
+) -> Result<(), CallError> {
+    let CallAction::Offer {
+        call_id,
+        call_creator,
+        is_video,
+        ..
+    } = &incoming.action
+    else {
+        return Err(CallError::NotAnOffer);
+    };
+    if incoming.group.is_none() {
+        return Err(CallError::Media("offer is not an active group invitation"));
+    }
+    let registry = host.call_registry();
+    let Some(retained_generation) = incoming.ringing_generation() else {
+        return Err(CallError::CallEndedDuringSetup);
+    };
+    let generation = registry
+        .ringing_group_generation(call_id, call_creator)
+        .ok_or(CallError::CallEndedDuringSetup)?;
+    if generation != retained_generation {
+        return Err(CallError::CallEndedDuringSetup);
+    }
+    let id = host.generate_request_id();
+    let node = if accept {
+        build_active_group_accept(call_id, call_creator, &id, *is_video)
+    } else {
+        build_active_group_preaccept(call_id, call_creator, &id, *is_video)
+    }
+    .map_err(|error| CallError::Response(error.to_string()))?;
+    host.send_node(node).await?;
+    if registry.ringing_group_generation(call_id, call_creator) != Some(generation) {
+        return Err(CallError::CallEndedDuringSetup);
+    }
+    Ok(())
 }

@@ -8,21 +8,21 @@ use std::time::Duration;
 
 #[cfg(feature = "voip-control")]
 use log::warn;
+#[cfg(not(feature = "voip-control"))]
 use wacore::stanza::call::build_reject;
 #[cfg(not(feature = "voip-control"))]
 use wacore::stanza::call::{TerminateParams, build_terminate};
 #[cfg(feature = "voip-control")]
 use wacore::stanza::group_call::{
-    build_active_group_accept, build_active_group_preaccept, build_call_link_create,
-    build_call_link_join_with_capability, build_call_link_query, build_raise_hand,
-    build_screen_share, build_waiting_room_admit, build_waiting_room_deny,
+    build_call_link_create, build_call_link_join_with_capability, build_call_link_query,
+    build_raise_hand, build_screen_share, build_waiting_room_admit, build_waiting_room_deny,
     build_waiting_room_heartbeat, build_waiting_room_toggle, parse_call_link_create_ack,
     parse_call_link_join_ack, parse_call_link_query_ack, parse_waiting_room_admit_ack,
     parse_waiting_room_deny_ack, parse_waiting_room_toggle_ack,
 };
 use wacore::types::call::IncomingCall;
 #[cfg(feature = "voip-control")]
-use wacore::types::call::{CallAction, VideoState};
+use wacore::types::call::VideoState;
 #[cfg(feature = "voip-control")]
 use wacore::types::group_call::{
     CallLink, CallLinkJoin, CallLinkMedia, CallLinkPreview, ScreenShare, ScreenShareState,
@@ -547,45 +547,29 @@ impl Voip<'_> {
         _ringing_generation: Option<u64>,
         _direct_offer: bool,
     ) -> Result<(), CallError> {
-        if call_id.is_empty() {
-            return Err(CallError::EmptyCallId);
-        }
-        #[cfg(feature = "voip-control")]
-        let _transition = if _direct_offer && _ringing_generation.is_some() {
-            let epoch = self.client.voip_state().direct.epoch();
-            let lane = self.client.lock_answer_transition(call_id).await;
-            self.client.voip_state().direct.ensure_epoch(epoch)?;
-            Some(lane)
-        } else {
-            None
-        };
-        let id = self.client.generate_request_id();
-        let stanza = build_reject(call_id, peer, call_creator, &id);
-        // Consume the ringing flag BEFORE the async send: a caller <terminate> processed while we await
-        // the send would otherwise hit take_ringing first and surface a phantom missed call for a call
-        // we already declined (WA Web deletes it from _ringingCalls on reject). No-op if never ringing.
         #[cfg(feature = "voip-control")]
         {
-            let registry = self.client.call_registry();
-            if let Some(generation) = _ringing_generation {
-                let removed = if _direct_offer {
-                    registry.take_current_ringing_offer(call_id, generation)
-                } else {
-                    registry.reject_ringing_if_current(call_id, generation)
-                };
-                if !removed {
-                    return Err(CallError::CallEndedDuringSetup);
-                }
-            } else {
-                let generation = registry.ringing_group_generation(call_id, call_creator);
-                registry.take_ringing(call_id);
-                if let Some(generation) = generation {
-                    registry.remove_if_current(call_id, generation);
-                }
-            }
+            crate::voip::direct_control::reject(
+                self.client,
+                call_id,
+                peer,
+                call_creator,
+                _ringing_generation,
+                _direct_offer,
+            )
+            .await
         }
-        self.client.send_node(stanza).await?;
-        Ok(())
+        #[cfg(not(feature = "voip-control"))]
+        {
+            if call_id.is_empty() {
+                return Err(CallError::EmptyCallId);
+            }
+            let id = self.client.generate_request_id();
+            self.client
+                .send_node(build_reject(call_id, peer, call_creator, &id))
+                .await?;
+            Ok(())
+        }
     }
 
     /// Begin answering an incoming call: returns a builder; call `.audio(source, sink)` then
@@ -637,40 +621,7 @@ impl Voip<'_> {
     /// Send the eager preparation response for an active group-call invitation.
     #[cfg(feature = "voip-control")]
     pub async fn preaccept_group_invite(&self, incoming: &IncomingCall) -> Result<(), CallError> {
-        let CallAction::Offer {
-            call_id,
-            call_creator,
-            is_video,
-            ..
-        } = &incoming.action
-        else {
-            return Err(CallError::NotAnOffer);
-        };
-        if incoming.group.is_none() {
-            return Err(CallError::Media("offer is not an active group invitation"));
-        }
-        let registry = self.client.call_registry();
-        let Some(retained_generation) = incoming.ringing_generation() else {
-            return Err(CallError::CallEndedDuringSetup);
-        };
-        let generation = registry
-            .ringing_group_generation(call_id, call_creator)
-            .ok_or(CallError::CallEndedDuringSetup)?;
-        if generation != retained_generation {
-            return Err(CallError::CallEndedDuringSetup);
-        }
-        let node = build_active_group_preaccept(
-            call_id,
-            call_creator,
-            &self.client.generate_request_id(),
-            *is_video,
-        )
-        .map_err(|error| CallError::Response(error.to_string()))?;
-        self.client.send_node(node).await?;
-        if registry.ringing_group_generation(call_id, call_creator) != Some(generation) {
-            return Err(CallError::CallEndedDuringSetup);
-        }
-        Ok(())
+        crate::voip::direct_control::answer_group_invite(self.client, incoming, false).await
     }
 
     /// Send an early call-scoped accept for an active group invitation.
@@ -679,40 +630,7 @@ impl Voip<'_> {
     /// application's media endpoints to the exact same generation.
     #[cfg(feature = "voip-control")]
     pub async fn accept_group_invite(&self, incoming: &IncomingCall) -> Result<(), CallError> {
-        let CallAction::Offer {
-            call_id,
-            call_creator,
-            is_video,
-            ..
-        } = &incoming.action
-        else {
-            return Err(CallError::NotAnOffer);
-        };
-        if incoming.group.is_none() {
-            return Err(CallError::Media("offer is not an active group invitation"));
-        }
-        let registry = self.client.call_registry();
-        let Some(retained_generation) = incoming.ringing_generation() else {
-            return Err(CallError::CallEndedDuringSetup);
-        };
-        let generation = registry
-            .ringing_group_generation(call_id, call_creator)
-            .ok_or(CallError::CallEndedDuringSetup)?;
-        if generation != retained_generation {
-            return Err(CallError::CallEndedDuringSetup);
-        }
-        let node = build_active_group_accept(
-            call_id,
-            call_creator,
-            &self.client.generate_request_id(),
-            *is_video,
-        )
-        .map_err(|error| CallError::Response(error.to_string()))?;
-        self.client.send_node(node).await?;
-        if registry.ringing_group_generation(call_id, call_creator) != Some(generation) {
-            return Err(CallError::CallEndedDuringSetup);
-        }
-        Ok(())
+        crate::voip::direct_control::answer_group_invite(self.client, incoming, true).await
     }
 
     /// Create a reusable audio or video call link.

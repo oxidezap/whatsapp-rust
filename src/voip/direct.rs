@@ -217,8 +217,9 @@ pub async fn call(
     super::facade::call_direct(host, peer, audio, video).await
 }
 
-/// Accept a retained direct offer. `video` answers a video offer with video; supplying it for an
-/// audio-only offer fails with [`CallError::VideoNotOffered`].
+/// Accept a retained offer: a direct one, or a group invitation (which needs
+/// [`DirectCallHost::as_group_host`] only for later rekeys). `video` answers a video offer with
+/// video; supplying it for an audio-only offer fails with [`CallError::VideoNotOffered`].
 ///
 /// `local_only_on_cancel` has the meaning of
 /// [`AcceptCall::local_only_on_cancel`](super::AcceptCall::local_only_on_cancel).
@@ -233,6 +234,34 @@ pub async fn accept(
         return Err(CallError::Connect("host is disconnected".into()));
     }
     super::facade::accept_direct(host, incoming, audio, video, local_only_on_cancel).await
+}
+
+/// Place an ad-hoc group call to `targets` (two or more remote users), or, with `group_jid`, a
+/// call bound to that WhatsApp group (one or more). Needs [`DirectCallHost::as_group_host`].
+pub async fn group_call(
+    host: Arc<dyn DirectCallHost>,
+    targets: &[Jid],
+    group_jid: Option<Jid>,
+    audio: DirectAudio,
+    video: Option<DirectVideo>,
+) -> Result<super::CallHandle, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::call_group_direct(host, targets, group_jid, audio, video).await
+}
+
+/// Ring every current member of a WhatsApp group, as `Voip::group_call_by_id` does natively.
+pub async fn group_call_by_id(
+    host: Arc<dyn DirectCallHost>,
+    group_jid: &Jid,
+    audio: DirectAudio,
+    video: Option<DirectVideo>,
+) -> Result<super::CallHandle, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::call_group_by_id_direct(host, group_jid, audio, video).await
 }
 
 /// Start a direct PCM call using the host's existing connection and Signal sessions.
@@ -283,4 +312,47 @@ pub async fn terminate(
     creator: &Jid,
 ) -> Result<(), CallError> {
     super::direct_control::terminate(host, call_id, peer, creator).await
+}
+
+/// Decline a retained incoming offer (direct or group), as `Voip::reject` does natively.
+pub async fn reject(
+    host: &dyn DirectCallHost,
+    incoming: &wacore::types::call::IncomingCall,
+) -> Result<(), CallError> {
+    super::direct_control::reject(
+        host,
+        incoming.action.call_id(),
+        &incoming.from,
+        incoming.action.call_creator(),
+        incoming.ringing_generation(),
+        incoming.group.is_none(),
+    )
+    .await
+}
+
+/// Decline by signaling identifiers alone, as `Voip::reject_call` does natively.
+pub async fn reject_call(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    peer: &Jid,
+    call_creator: &Jid,
+) -> Result<(), CallError> {
+    super::direct_control::reject(host, call_id, peer, call_creator, None, false).await
+}
+
+/// Send the eager `<preaccept>` for a retained active group invitation.
+pub async fn preaccept_group_invite(
+    host: &dyn DirectCallHost,
+    incoming: &wacore::types::call::IncomingCall,
+) -> Result<(), CallError> {
+    super::direct_control::answer_group_invite(host, incoming, false).await
+}
+
+/// Send the early call-scoped `<accept>` for a retained active group invitation; a later
+/// [`accept`] attaches media to the same generation.
+pub async fn accept_group_invite(
+    host: &dyn DirectCallHost,
+    incoming: &wacore::types::call::IncomingCall,
+) -> Result<(), CallError> {
+    super::direct_control::answer_group_invite(host, incoming, true).await
 }

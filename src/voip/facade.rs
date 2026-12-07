@@ -50,7 +50,7 @@ use waproto::whatsapp as wa;
 use zeroize::{Zeroize, Zeroizing};
 
 use super::direct::{CallAckFuture, DeviceKeyPolicy, DirectCallHost, DirectCallKeys};
-use crate::client::{CallError, Client, ResponseWaiter};
+use crate::client::{CallError, Client};
 #[cfg(all(test, feature = "voip-engine-wacore"))]
 use crate::voip::audio::WA_FRAME_SAMPLES;
 use crate::voip::audio::{AudioSink, AudioSource, EncodedAudioSink, EncodedAudioSource};
@@ -295,6 +295,18 @@ pub(super) async fn accept_direct(
     video: Option<super::direct::DirectVideo>,
     local_only_on_cancel: bool,
 ) -> Result<CallHandle, CallError> {
+    if incoming.group.is_some() {
+        return start_group_accept(
+            host,
+            incoming,
+            audio.into(),
+            video.map(Into::into),
+            local_only_on_cancel,
+            #[cfg(test)]
+            None,
+        )
+        .await;
+    }
     start_direct_accept(
         host,
         incoming,
@@ -558,82 +570,161 @@ impl<'a> AcceptCall<'a> {
             return Ok(handle);
         }
 
-        // Take the audio endpoints out first; the offline setup (decrypt + config + addr) only
-        // borrows `&self`, so move the fields before those borrows to avoid a partial-move clash.
         let audio = self.audio.take().ok_or(CallError::MissingAudio)?;
-        let mut audio_config = audio.config();
-        // The callee learns the peer's capability in the `<offer>`, before anything is fixed, so it
-        // simply starts on the right codec: no mutable format, no mid-call switch, no first packet
-        // decoded under the wrong grammar. MLow survives only if we asked for it and the peer
-        // announced index 31; a peer outside that rollout emits standard Opus on the same payload
-        // type, and decoding it as MLow is what makes the call silent (issue #1105).
-        let selected = peer_selected_codec_from_offer(self.incoming, audio_config.format);
-        let plan = negotiated_audio_plan(
-            audio_config.format,
-            matches!(&audio, AudioEndpoints::Encoded { .. }),
-            selected,
-        )?;
-        audio_config.format = plan.engine_format;
-        let wire_format = plan.wire_format;
-        let engine_switch = plan.engine_switch;
-        let audio_config = audio_config;
-        if let CallAction::Offer { audio, .. } = &self.incoming.action
-            && !audio.is_empty()
-            && !audio.iter().any(|codec| {
-                codec.enc.eq_ignore_ascii_case("opus") && codec.rate == wire_format.signaling_rate
-            })
-        {
-            return Err(CallError::AudioFormatNotOffered(wire_format.signaling_rate));
+        let mut handle = start_group_accept(
+            self.client.direct_host()?,
+            self.incoming,
+            audio,
+            self.video.take(),
+            self.local_only_on_cancel,
+            #[cfg(test)]
+            self.cleanup_completed.take(),
+        )
+        .await?;
+        handle.client = client_weak(self.client);
+        Ok(handle)
+    }
+}
+
+/// Answer a group offer (an invitation to an ad-hoc, group-bound or promoted call) over any host.
+async fn start_group_accept(
+    host: Arc<dyn DirectCallHost>,
+    incoming: &IncomingCall,
+    audio: AudioEndpoints,
+    video: Option<VideoEndpoints>,
+    local_only_on_cancel: bool,
+    #[cfg(test)] cleanup_completed: Option<async_channel::Sender<()>>,
+) -> Result<CallHandle, CallError> {
+    let mut audio_config = audio.config();
+    // The callee learns the peer's capability in the `<offer>`, before anything is fixed, so it
+    // simply starts on the right codec: no mutable format, no mid-call switch, no first packet
+    // decoded under the wrong grammar. MLow survives only if we asked for it and the peer
+    // announced index 31; a peer outside that rollout emits standard Opus on the same payload
+    // type, and decoding it as MLow is what makes the call silent (issue #1105).
+    let selected = peer_selected_codec_from_offer(incoming, audio_config.format);
+    let plan = negotiated_audio_plan(
+        audio_config.format,
+        matches!(&audio, AudioEndpoints::Encoded { .. }),
+        selected,
+    )?;
+    audio_config.format = plan.engine_format;
+    let wire_format = plan.wire_format;
+    let engine_switch = plan.engine_switch;
+    let audio_config = audio_config;
+    if let CallAction::Offer { audio, .. } = &incoming.action
+        && !audio.is_empty()
+        && !audio.iter().any(|codec| {
+            codec.enc.eq_ignore_ascii_case("opus") && codec.rate == wire_format.signaling_rate
+        })
+    {
+        return Err(CallError::AudioFormatNotOffered(wire_format.signaling_rate));
+    }
+    let CallAction::Offer {
+        call_id,
+        call_creator,
+        is_video: offered_video,
+        ..
+    } = &incoming.action
+    else {
+        return Err(CallError::NotAnOffer);
+    };
+    if call_id.is_empty() {
+        return Err(CallError::EmptyCallId);
+    }
+    let has_video = video.is_some();
+    if video.as_ref().is_some_and(|v| !v.has_valid_timing()) {
+        return Err(CallError::Media(
+            "video RTP timestamp stride must be non-zero",
+        ));
+    }
+    if video.is_some() && !offered_video {
+        return Err(CallError::VideoNotOffered);
+    }
+    let registry = host.call_registry();
+    let group_generation = if incoming.group.is_some() {
+        let generation = incoming
+            .ringing_generation()
+            .ok_or(CallError::CallEndedDuringSetup)?;
+        if registry.ringing_group_generation(call_id, call_creator) != Some(generation) {
+            return Err(CallError::CallEndedDuringSetup);
         }
-        let CallAction::Offer {
-            call_id,
-            call_creator,
-            is_video: offered_video,
-            ..
-        } = &self.incoming.action
-        else {
-            return Err(CallError::NotAnOffer);
-        };
-        if call_id.is_empty() {
-            return Err(CallError::EmptyCallId);
+        Some(generation)
+    } else {
+        if registry.is_group_call(call_id) {
+            // The application retained a direct offer past a same-id group replacement. It
+            // must not borrow that newer roster or replace its eagerly registered generation.
+            return Err(CallError::CallEndedDuringSetup);
         }
-        let video = self.video.take();
-        let has_video = video.is_some();
-        if video.as_ref().is_some_and(|v| !v.has_valid_timing()) {
-            return Err(CallError::Media(
-                "video RTP timestamp stride must be non-zero",
-            ));
+        None
+    };
+    let mut group = match group_generation {
+        Some(generation) => Some(
+            registry
+                .group_state_if_current(call_id, generation)
+                .and_then(|state| state.snapshot().cloned())
+                .ok_or(CallError::CallEndedDuringSetup)?,
+        ),
+        None => None,
+    };
+    if group
+        .as_ref()
+        .is_some_and(|group| (group.media == "video") != *offered_video)
+    {
+        return Err(CallError::Response(
+            "group offer signaling and roster media modes differ".to_string(),
+        ));
+    }
+    let is_group = group.is_some();
+    let mut needs_group_relay = is_group
+        && incoming.media().is_none()
+        && group
+            .as_ref()
+            .and_then(|group| group.relay.as_ref())
+            .is_none();
+    if !needs_group_relay
+        && incoming.media().is_none()
+        && group
+            .as_ref()
+            .and_then(|group| group.relay.as_ref())
+            .is_none()
+    {
+        return Err(CallError::Media("offer carried no media block"));
+    }
+    let peer_jid = if is_group {
+        Jid::new(call_id, Server::Call)
+    } else {
+        incoming.from.clone()
+    };
+    let mut session =
+        wacore::voip_control::CallSession::new_incoming(call_id, peer_jid, call_creator.clone());
+    session.audio_format = Some(wire_format);
+    session.is_video = has_video;
+    // Why this has to survive registration: `CallEntry::peer_video_orientations`.
+    // Keyed by the offering device, which for a group offer rides the outer
+    // `<call participant>` rather than its group-wrapper `from`.
+    session.peer_video_orientation = incoming.video_orientation.map(|orientation| {
+        let announcer = incoming
+            .participant
+            .clone()
+            .unwrap_or_else(|| incoming.from.clone());
+        (announcer, orientation)
+    });
+    session.group = group.clone();
+    if is_group {
+        session.transition_to(CallPhase::Connecting);
+    }
+    // Register BEFORE any invitation response or the decrypt await. A peer <terminate> can now reap this generation during
+    // setup, instead of falling through terminate_call as an unknown call and letting us accept
+    // a call that has already ended.
+    let mut registration = if let Some(generation) = group_generation {
+        let _answer_transition = host.lock_answer_transition(call_id).await;
+        // Claim once under the same lane as teardown/replacement, before any response is sent.
+        if registry.ringing_group_generation(call_id, call_creator) != Some(generation) {
+            return Err(CallError::CallEndedDuringSetup);
         }
-        if video.is_some() && !offered_video {
-            return Err(CallError::VideoNotOffered);
-        }
-        let registry = self.client.call_registry();
-        let group_generation = if self.incoming.group.is_some() {
-            let generation = self
-                .incoming
-                .ringing_generation()
-                .ok_or(CallError::CallEndedDuringSetup)?;
-            if registry.ringing_group_generation(call_id, call_creator) != Some(generation) {
-                return Err(CallError::CallEndedDuringSetup);
-            }
-            Some(generation)
-        } else {
-            if registry.is_group_call(call_id) {
-                // The application retained a direct offer past a same-id group replacement. It
-                // must not borrow that newer roster or replace its eagerly registered generation.
-                return Err(CallError::CallEndedDuringSetup);
-            }
-            None
-        };
-        let mut group = match group_generation {
-            Some(generation) => Some(
-                registry
-                    .group_state_if_current(call_id, generation)
-                    .and_then(|state| state.snapshot().cloned())
-                    .ok_or(CallError::CallEndedDuringSetup)?,
-            ),
-            None => None,
-        };
+        group = registry
+            .group_state_if_current(call_id, generation)
+            .and_then(|state| state.snapshot().cloned());
         if group
             .as_ref()
             .is_some_and(|group| (group.media == "video") != *offered_video)
@@ -642,61 +733,60 @@ impl<'a> AcceptCall<'a> {
                 "group offer signaling and roster media modes differ".to_string(),
             ));
         }
-        let is_group = group.is_some();
-        let mut needs_group_relay = is_group
-            && self.incoming.media().is_none()
+        // The transition lane may have waited while a relay arrived. A now-known context
+        // follows normal prepare-before-accept ordering instead of the relay-trigger path.
+        needs_group_relay = incoming.media().is_none()
             && group
                 .as_ref()
                 .and_then(|group| group.relay.as_ref())
                 .is_none();
-        if !needs_group_relay
-            && self.incoming.media().is_none()
-            && group
-                .as_ref()
-                .and_then(|group| group.relay.as_ref())
-                .is_none()
-        {
-            return Err(CallError::Media("offer carried no media block"));
+        if !registry.promote_ringing_group_if_current(session, generation) {
+            return Err(CallError::CallEndedDuringSetup);
         }
-        let peer_jid = if is_group {
-            Jid::new(call_id, Server::Call)
-        } else {
-            self.incoming.from.clone()
-        };
-        let mut session = wacore::voip_control::CallSession::new_incoming(
-            call_id,
-            peer_jid,
-            call_creator.clone(),
-        );
-        session.audio_format = Some(wire_format);
-        session.is_video = has_video;
-        // Why this has to survive registration: `CallEntry::peer_video_orientations`.
-        // Keyed by the offering device, which for a group offer rides the outer
-        // `<call participant>` rather than its group-wrapper `from`.
-        session.peer_video_orientation = self.incoming.video_orientation.map(|orientation| {
-            let announcer = self
-                .incoming
-                .participant
-                .clone()
-                .unwrap_or_else(|| self.incoming.from.clone());
-            (announcer, orientation)
-        });
-        session.group = group.clone();
-        if is_group {
-            session.transition_to(CallPhase::Connecting);
-        }
-        // Register BEFORE any invitation response or the decrypt await. A peer <terminate> can now reap this generation during
-        // setup, instead of falling through terminate_call as an unknown call and letting us accept
-        // a call that has already ended.
-        let mut registration = if let Some(generation) = group_generation {
-            let _answer_transition = self.client.lock_answer_transition(call_id).await;
-            // Claim once under the same lane as teardown/replacement, before any response is sent.
-            if registry.ringing_group_generation(call_id, call_creator) != Some(generation) {
-                return Err(CallError::CallEndedDuringSetup);
-            }
-            group = registry
-                .group_state_if_current(call_id, generation)
-                .and_then(|state| state.snapshot().cloned());
+        RegisteredCall::from_existing_host(&*host, call_id, generation)?
+    } else {
+        RegisteredCall::new_inner(&*host, session, false).await
+    };
+    let mut teardown = AnswerTeardown::for_host(&host, &registration);
+    teardown.local_only_on_cancel = local_only_on_cancel;
+    #[cfg(test)]
+    {
+        teardown.cleanup_completed = cleanup_completed;
+    }
+    let preaccept_id = host.generate_request_id();
+    let accept_id = host.generate_request_id();
+    let (preaccept, accept) = build_answer_signaling(
+        incoming,
+        wire_format,
+        has_video,
+        is_group,
+        &preaccept_id,
+        &accept_id,
+    )?;
+    // Transfer removal ownership to the generation-aware teardown before the first ambiguous
+    // write. RegisteredCall::drop must not reap the generation before teardown can claim it.
+    teardown.arm();
+    registration.disarm();
+    // Keep every post-answer error on the awaited cleanup path. Only dropping this future
+    // may select local-only cancellation; a timeout or invalid relay is still a setup failure.
+    let result = async {
+        let (preaccept, accept) = if needs_group_relay {
+            // An invitation with no relay must answer first to trigger the relay allocation. Use
+            // the selected media answer once, rather than sending a second pair after the wait.
+            send_answer_node(&*host, &registration, &mut teardown, preaccept).await?;
+            send_answer_node(&*host, &registration, &mut teardown, accept).await?;
+            group = Some(
+                match wacore::runtime::timeout(
+                    &*host.runtime(),
+                    OFFER_ACK_RELAY_TIMEOUT,
+                    wait_for_group_relay(&registry, call_id, registration.generation),
+                )
+                .await
+                {
+                    Ok(result) => result?,
+                    Err(_) => return Err(CallError::ResponseTimeout),
+                },
+            );
             if group
                 .as_ref()
                 .is_some_and(|group| (group.media == "video") != *offered_video)
@@ -705,176 +795,121 @@ impl<'a> AcceptCall<'a> {
                     "group offer signaling and roster media modes differ".to_string(),
                 ));
             }
-            // The transition lane may have waited while a relay arrived. A now-known context
-            // follows normal prepare-before-accept ordering instead of the relay-trigger path.
-            needs_group_relay = self.incoming.media().is_none()
-                && group
-                    .as_ref()
-                    .and_then(|group| group.relay.as_ref())
-                    .is_none();
-            if !registry.promote_ringing_group_if_current(session, generation) {
-                return Err(CallError::CallEndedDuringSetup);
-            }
-            RegisteredCall::from_existing(self.client, call_id, generation)?
+            (None, None)
         } else {
-            RegisteredCall::new(self.client, session).await
+            (Some(preaccept), Some(accept))
         };
-        let mut teardown = AnswerTeardown::new(self.client, &registration);
-        teardown.local_only_on_cancel = self.local_only_on_cancel;
-        #[cfg(test)]
-        {
-            teardown.cleanup_completed = self.cleanup_completed.take();
+        let (spec, built_call_id) = send_preaccept_then_prepare(
+            &*host,
+            &registration,
+            &mut teardown,
+            preaccept,
+            build_accept_spec(
+                &*host,
+                incoming,
+                has_video,
+                audio_config,
+                group,
+                registration.generation,
+            ),
+        )
+        .await?;
+        debug_assert_eq!(built_call_id, registration.call_id);
+        // The decrypt above may await on the network (prekey fetch). If the connection dropped
+        // meanwhile, cleanup_connection_state reaped the pending registration. Preserve the
+        // connection-specific error before checking the generation.
+        if !host.is_connected() {
+            return Err(CallError::Connect(ERR_DISCONNECTED_DURING_SETUP.into()));
         }
-        let preaccept_id = self.client.generate_request_id();
-        let accept_id = self.client.generate_request_id();
-        let (preaccept, accept) = build_answer_signaling(
-            self.incoming,
-            wire_format,
-            has_video,
-            is_group,
-            &preaccept_id,
-            &accept_id,
-        )?;
-        // Transfer removal ownership to the generation-aware teardown before the first ambiguous
-        // write. RegisteredCall::drop must not reap the generation before teardown can claim it.
-        teardown.arm();
-        registration.disarm();
-        // Keep every post-answer error on the awaited cleanup path. Only dropping this future
-        // may select local-only cancellation; a timeout or invalid relay is still a setup failure.
-        let result = async {
-            let (preaccept, accept) = if needs_group_relay {
-                // An invitation with no relay must answer first to trigger the relay allocation. Use
-                // the selected media answer once, rather than sending a second pair after the wait.
-                send_answer_node(self.client, &registration, &mut teardown, preaccept).await?;
-                send_answer_node(self.client, &registration, &mut teardown, accept).await?;
-                group = Some(
-                    match wacore::runtime::timeout(
-                        &*self.client.runtime,
-                        OFFER_ACK_RELAY_TIMEOUT,
-                        wait_for_group_relay(&registry, call_id, registration.generation),
-                    )
-                    .await
-                    {
-                        Ok(result) => result?,
-                        Err(_) => return Err(CallError::ResponseTimeout),
-                    },
-                );
-                if group
-                    .as_ref()
-                    .is_some_and(|group| (group.media == "video") != *offered_video)
-                {
-                    return Err(CallError::Response(
-                        "group offer signaling and roster media modes differ".to_string(),
-                    ));
-                }
-                (None, None)
-            } else {
-                (Some(preaccept), Some(accept))
-            };
-            let (spec, built_call_id) = send_preaccept_then_prepare(
-                self.client,
-                &registration,
-                &mut teardown,
-                preaccept,
-                self.build_spec(has_video, audio_config, group, registration.generation),
-            )
-            .await?;
-            debug_assert_eq!(built_call_id, registration.call_id);
-            // The decrypt above may await on the network (prekey fetch). If the connection dropped
-            // meanwhile, cleanup_connection_state reaped the pending registration. Preserve the
-            // connection-specific error before checking the generation.
-            if !self.client.is_socket_connected() {
-                return Err(CallError::Connect(ERR_DISCONNECTED_DURING_SETUP.into()));
-            }
-            registration.ensure_current()?;
-            // Final acceptance waits until media setup succeeded and the registered generation is still
-            // current; only then may the caller apply the participant keys and enter the call.
-            if let Some(accept) = accept {
-                send_answer_node(self.client, &registration, &mut teardown, accept).await?;
-            }
-            open_registered_media(
-                self.client,
-                &registration,
-                spec,
-                audio,
-                video,
-                // Incoming group epoch is applied through the roster replay, not here.
-                None,
-                engine_switch,
-            )
-            .await
+        registration.ensure_current()?;
+        // Final acceptance waits until media setup succeeded and the registered generation is still
+        // current; only then may the caller apply the participant keys and enter the call.
+        if let Some(accept) = accept {
+            send_answer_node(&*host, &registration, &mut teardown, accept).await?;
         }
-        .await;
-        let handle = match result {
-            Ok(handle) => {
-                teardown.disarm();
-                registration.disarm();
-                handle
-            }
-            Err(error) => {
-                teardown.terminate(self.client).await;
-                return Err(error);
-            }
-        };
-        Ok(handle)
+        open_registered_media_host(
+            host.clone(),
+            &registration,
+            spec,
+            audio,
+            video,
+            // Incoming group epoch is applied through the roster replay, not here.
+            None,
+            engine_switch,
+        )
+        .await
+    }
+    .await;
+    let handle = match result {
+        Ok(handle) => {
+            teardown.disarm();
+            registration.disarm();
+            handle
+        }
+        Err(error) => {
+            teardown.terminate(&*host).await;
+            return Err(error);
+        }
+    };
+    Ok(handle)
+}
+
+/// Build the neutral [`MediaSessionSpec`] from the offer: decrypt the callKey over the Signal
+/// session, then assemble the incoming-call spec from the parsed relay. No network I/O beyond
+/// the Signal session the decrypt needs. `self_lid` comes back so the caller can mark the
+/// session's participant identity without an engine.
+async fn build_accept_spec(
+    client: &dyn DirectCallHost,
+    incoming: &IncomingCall,
+    enable_video: bool,
+    audio: wacore::voip_control::MediaAudioSpec,
+    group: Option<GroupCallUpdate>,
+    generation: u64,
+) -> Result<(wacore::voip_control::MediaSessionSpec, String), CallError> {
+    let CallAction::Offer {
+        call_id,
+        call_creator,
+        ..
+    } = &incoming.action
+    else {
+        return Err(CallError::NotAnOffer);
+    };
+    if call_id.is_empty() {
+        return Err(CallError::EmptyCallId);
     }
 
-    /// Build the neutral [`MediaSessionSpec`] from the offer: decrypt the callKey over the Signal
-    /// session, then assemble the incoming-call spec from the parsed relay. No network I/O beyond
-    /// the Signal session the decrypt needs. `self_lid` comes back so the caller can mark the
-    /// session's participant identity without an engine.
-    async fn build_spec(
-        &self,
-        enable_video: bool,
-        audio: wacore::voip_control::MediaAudioSpec,
-        group: Option<GroupCallUpdate>,
-        generation: u64,
-    ) -> Result<(wacore::voip_control::MediaSessionSpec, String), CallError> {
-        let CallAction::Offer {
-            call_id,
-            call_creator,
-            ..
-        } = &self.incoming.action
-        else {
-            return Err(CallError::NotAnOffer);
-        };
-        if call_id.is_empty() {
-            return Err(CallError::EmptyCallId);
-        }
-
-        // Our own device LID: used both to pick the callKey enc for THIS device (a multi-device
-        // offer lists one per `<destination><to jid>`) and as the send-side SRTP participant id.
-        let own_lid = self.client.lid().ok_or(CallError::Media("no own LID"))?;
-        let key = wacore::voip_control::MediaSessionKey::builder()
-            .call_id(call_id.clone())
-            .generation(generation)
-            .build();
-        if let Some(group) = group.as_ref()
-            && let Some(relay) = group.relay.as_ref()
-        {
-            let self_lid = own_lid.to_string();
-            let mut spec = wacore::voip_control::MediaSessionSpec::for_group(
-                CallDirection::Incoming,
-                key,
-                &self_lid,
-                &call_creator.to_string(),
-                relay,
-            )
-            .map_err(|error| CallError::Setup(error.to_string()))?;
-            spec.audio = audio;
-            spec.enable_video = enable_video;
-            spec.group = Some(
-                crate::voip_control::MediaGroupSpec::builder()
-                    .call_creator(call_creator.clone())
-                    .self_jid(own_lid)
-                    .initial_update(group.clone())
-                    .build(),
-            );
-            return Ok((spec, call_id.clone()));
-        }
-
-        build_direct_spec(self.client, self.incoming, enable_video, audio, generation).await
+    // Our own device LID: used both to pick the callKey enc for THIS device (a multi-device
+    // offer lists one per `<destination><to jid>`) and as the send-side SRTP participant id.
+    let own_lid = client.own_lid().ok_or(CallError::Media("no own LID"))?;
+    let key = wacore::voip_control::MediaSessionKey::builder()
+        .call_id(call_id.clone())
+        .generation(generation)
+        .build();
+    if let Some(group) = group.as_ref()
+        && let Some(relay) = group.relay.as_ref()
+    {
+        let self_lid = own_lid.to_string();
+        let mut spec = wacore::voip_control::MediaSessionSpec::for_group(
+            CallDirection::Incoming,
+            key,
+            &self_lid,
+            &call_creator.to_string(),
+            relay,
+        )
+        .map_err(|error| CallError::Setup(error.to_string()))?;
+        spec.audio = audio;
+        spec.enable_video = enable_video;
+        spec.group = Some(
+            crate::voip_control::MediaGroupSpec::builder()
+                .call_creator(call_creator.clone())
+                .self_jid(own_lid)
+                .initial_update(group.clone())
+                .build(),
+        );
+        return Ok((spec, call_id.clone()));
     }
+
+    build_direct_spec(client, incoming, enable_video, audio, generation).await
 }
 
 /// Builder returned by [`Voip::call`](crate::Voip::call). Mirrors [`AcceptCall`]:
@@ -958,277 +993,329 @@ impl<'a> OutgoingGroupCall<'a> {
     /// Resolve all selected users/devices, send one call-scoped offer, wait for the authoritative
     /// relay snapshot, install a requested shared epoch, and start the group media driver.
     pub async fn start(mut self) -> Result<CallHandle, CallError> {
-        if self
-            .group_jid
-            .as_ref()
-            .is_some_and(|jid| jid.server != Server::Group || jid.user.is_empty())
-        {
-            return Err(CallError::Setup(
-                "group-bound call requires a valid group JID".to_string(),
-            ));
-        }
         let audio = self.audio.take().ok_or(CallError::MissingAudio)?;
-        let video = self.video.take();
-        if video
-            .as_ref()
-            .is_some_and(|video| !video.has_valid_timing())
-        {
-            return Err(CallError::Media(
-                "video RTP timestamp stride must be non-zero",
-            ));
-        }
-        let min_remote = group_call_min_remote_participants(self.group_jid.is_some());
-        let roster_error = || {
-            let kind = if self.group_jid.is_some() {
-                "group-bound"
-            } else {
-                "group"
-            };
-            CallError::Setup(format!(
-                "{kind} call requires {min_remote}..={GROUP_CALL_MAX_REMOTE_PARTICIPANTS} remote users"
-            ))
-        };
-        let own_lid = self.client.lid().ok_or(CallError::Media("no own LID"))?;
-        let own_user = own_lid.to_non_ad();
-        let own_pn = self.client.pn().map(|jid| jid.to_non_ad());
-        let mut candidates = Vec::with_capacity(self.targets.len());
-        for target in self.targets {
-            let target = target.to_non_ad();
-            if target == own_user || own_pn.as_ref() == Some(&target) {
-                if self.exclude_local_user {
-                    continue;
-                }
-                return Err(CallError::Setup(
-                    "group call target cannot be the local user".to_string(),
-                ));
-            }
-            candidates.push(target);
-        }
-        if candidates.len() > GROUP_CALL_MAX_REMOTE_PARTICIPANTS {
-            return Err(roster_error());
-        }
-        let resolved = futures::future::join_all(candidates.into_iter().map(|target| async move {
-            match target.server {
-                Server::Lid => Some(target),
-                _ => self
-                    .client
-                    .resolve_recipient_to_lid(&target)
-                    .await
-                    .map(|jid| jid.to_non_ad()),
-            }
-        }))
-        .await;
-        let mut seen = std::collections::HashSet::new();
-        let mut targets = Vec::with_capacity(resolved.len());
-        for resolved in resolved {
-            let resolved = resolved.ok_or(CallError::NoDevices)?;
-            if resolved == own_user {
-                if self.exclude_local_user {
-                    continue;
-                }
-                return Err(CallError::Setup(
-                    "group call target cannot be the local user".to_string(),
-                ));
-            }
-            if !seen.insert(resolved.clone()) {
-                return Err(CallError::Setup(
-                    "group call targets must be unique".to_string(),
-                ));
-            }
-            targets.push(resolved);
-            if targets.len() > GROUP_CALL_MAX_REMOTE_PARTICIPANTS {
-                return Err(roster_error());
-            }
-        }
-        if !(min_remote..=GROUP_CALL_MAX_REMOTE_PARTICIPANTS).contains(&targets.len()) {
-            return Err(roster_error());
-        }
-
-        let devices = drop_hosted_devices(
-            self.client
-                .signal()
-                .get_user_devices(&targets)
-                .await
-                .map_err(|error| CallError::Setup(error.to_string()))?,
-        );
-        let mut participants = Vec::with_capacity(targets.len() + 1);
-        let self_device = GroupCallDevice::new(own_lid.clone())
-            .with_capability(1, offer_capability(video.is_some(), audio.config().format));
-        participants.push(GroupCallParticipant::new(own_user, vec![self_device]));
-        for target in &targets {
-            let target_devices = devices
-                .iter()
-                .filter(|device| device.to_non_ad() == *target)
-                .cloned()
-                .collect::<Vec<_>>();
-            if target_devices.is_empty() {
-                return Err(CallError::NoDevices);
-            }
-            participants.push(GroupCallParticipant::new(
-                target.clone(),
-                target_devices
-                    .into_iter()
-                    .map(GroupCallDevice::new)
-                    .collect(),
-            ));
-        }
-
-        let call_id = gen_call_id();
-        let request_id = self.client.generate_request_id();
-        let offer = build_initial_group_offer(&InitialGroupOfferParams {
-            call_id: &call_id,
-            id: &request_id,
-            call_creator: &own_lid,
-            group_jid: self.group_jid.as_ref(),
-            participants: &participants,
-            audio_rate: audio.config().format.signaling_rate,
-            video: video.is_some(),
-        })
-        .map_err(|error| CallError::Response(error.to_string()))?;
-        let (tx, response) = futures::channel::oneshot::channel();
-        let cleanup_generation = self
-            .client
-            .response_waiters_guard()
-            .try_insert_guarded(request_id.clone(), ResponseWaiter::Iq(tx))
-            .ok_or_else(|| CallError::Response("duplicate group-offer request id".to_string()))?;
-        let _waiter_guard = crate::request::ResponseWaiterGuard::new(
-            self.client.response_waiters.clone(),
-            request_id.clone(),
-            cleanup_generation,
-        );
-        let mut session = wacore::voip_control::CallSession::new_outgoing(
-            &call_id,
-            Jid::new(&call_id, Server::Call),
-            own_lid.clone(),
-        );
-        session.audio_format = Some(audio.config().format);
-        session.is_video = video.is_some();
-        let _ = session.transition_to(CallPhase::Calling);
-        // Register before the offer reaches the wire. A creator-authenticated group update can
-        // overtake the ACK on the independent call-stanza path, and must have a generation where
-        // its roster and first epoch can be retained.
-        let mut registration = RegisteredCall::new_group(self.client, session).await;
-        // Sending is delivery-ambiguous: cancellation can drop this future after the server has
-        // accepted the bytes but before send_node returns. Arm cleanup before crossing that await.
-        let mut teardown = GroupOfferTeardown::new(self.client, &mut registration);
-        if let Err(error) = self.client.send_node(offer).await {
-            return Err(error.into());
-        }
-        let response = match wacore::runtime::timeout(
-            &*self.client.runtime,
-            OFFER_ACK_RELAY_TIMEOUT,
-            response,
-        )
-        .await
-        {
-            Ok(Ok(response)) => response,
-            Ok(Err(_)) => {
-                return Err(CallError::Response(
-                    "group offer response channel closed".to_string(),
-                ));
-            }
-            Err(_) => return Err(CallError::ResponseTimeout),
-        };
-        let ack_update = parse_initial_group_call_ack(response.get())
-            .map_err(|error| CallError::Response(error.to_string()))?
-            .ok_or_else(|| {
-                CallError::Response("group offer ack has no group snapshot".to_string())
-            })?;
-        if ack_update.call_id != call_id || ack_update.call_creator != own_lid {
-            return Err(CallError::Response(
-                "group offer ack identity mismatch".to_string(),
-            ));
-        }
-        ensure_group_offer_media(&ack_update, video.is_some())?;
-        let registry = self.client.call_registry();
-        let transition_lock = registry
-            .group_transition_lock(&call_id, registration.generation)
-            .ok_or(CallError::CallEndedDuringSetup)?;
-        let transition_guard = transition_lock.lock().await;
-        registration.ensure_current()?;
-        // The ack carries the roster the service accepted and not yet the update-plane integers,
-        // so it is admitted as the initial partial snapshot a call may hold. Waiting for the first
-        // `group_update` instead would stall an accepted call before its relay is set up.
-        let applied = registry
-            .apply_initial_offer_ack_if_current(ack_update.clone(), registration.generation);
-        if !matches!(
-            applied,
-            wacore::voip_control::group::GroupStateApply::Applied
-                | wacore::voip_control::group::GroupStateApply::Stale
-        ) {
-            return Err(CallError::Response(
-                "group offer ack snapshot was rejected".to_string(),
-            ));
-        }
-        let update = registry
-            .group_state_if_current(&call_id, registration.generation)
-            .and_then(|state| state.snapshot().cloned())
-            .ok_or(CallError::CallEndedDuringSetup)?;
-        ensure_group_offer_media(&update, video.is_some())?;
-        if !registry.transition_if_current(&call_id, registration.generation, CallPhase::Connecting)
-        {
-            return Err(CallError::CallEndedDuringSetup);
-        }
-        let relay = update
-            .relay
-            .as_ref()
-            .or(ack_update.relay.as_ref())
-            .ok_or(CallError::Media("group offer ack has no relay"))?;
-        let key = wacore::voip_control::MediaSessionKey::builder()
-            .call_id(call_id.clone())
-            .generation(registration.generation)
-            .build();
-        let mut spec = wacore::voip_control::MediaSessionSpec::for_group(
-            CallDirection::Outgoing,
-            key,
-            &own_lid.to_string(),
-            &own_lid.to_string(),
-            relay,
-        )
-        .map_err(|error| CallError::Setup(error.to_string()))?;
-        spec.group = Some(
-            crate::voip_control::MediaGroupSpec::builder()
-                .call_creator(own_lid.clone())
-                .self_jid(own_lid.clone())
-                .initial_update(update.clone())
-                .build(),
-        );
-        // A newer pre-ACK update may have overtaken this ACK without requesting its own rekey.
-        // Honor the ACK request unless the serialized signaling handler retained an equal/newer
-        // epoch; fan out against the current roster so newly arrived participants receive it too.
-        let retained_epoch =
-            registry.pending_group_epoch_transaction_if_current(&call_id, registration.generation);
-        let group_epoch = if let Some(rekey_update) =
-            group_offer_epoch_update(&ack_update, &update, retained_epoch)
-        {
-            let fanout = fanout_group_epoch(self.client, rekey_update).await?;
-            Some(
-                fanout
-                    .commit(|epoch| Ok(epoch.to_vec()))
-                    .map(|epoch| (rekey_update.transaction_id, epoch))?,
-            )
-        } else {
-            None
-        };
-        drop(transition_guard);
-
-        if !self.client.is_socket_connected() {
-            return Err(CallError::Connect(ERR_DISCONNECTED_DURING_SETUP.into()));
-        }
-        let handle = open_registered_media(
-            self.client,
-            &registration,
-            spec,
+        let mut handle = start_group_call(
+            self.client.direct_host()?,
+            self.targets,
+            self.group_jid.take(),
+            self.exclude_local_user,
             audio,
-            video,
-            group_epoch,
-            None,
+            self.video.take(),
         )
         .await?;
-        registration.disarm();
-        teardown.disarm();
+        handle.client = client_weak(self.client);
         Ok(handle)
     }
+}
+
+/// Place an ad-hoc call over a group-capable host (`group_jid: None`), or a group-bound one.
+pub(super) async fn call_group_direct(
+    host: Arc<dyn DirectCallHost>,
+    targets: &[Jid],
+    group_jid: Option<Jid>,
+    audio: super::direct::DirectAudio,
+    video: Option<super::direct::DirectVideo>,
+) -> Result<CallHandle, CallError> {
+    start_group_call(
+        host,
+        targets,
+        group_jid,
+        false,
+        audio.into(),
+        video.map(Into::into),
+    )
+    .await
+}
+
+/// Ring the current remote roster of a WhatsApp group over a group-capable host.
+pub(super) async fn call_group_by_id_direct(
+    host: Arc<dyn DirectCallHost>,
+    group_jid: &Jid,
+    audio: super::direct::DirectAudio,
+    video: Option<super::direct::DirectVideo>,
+) -> Result<CallHandle, CallError> {
+    start_group_bound_call(host, group_jid, audio.into(), video.map(Into::into)).await
+}
+
+async fn start_group_bound_call(
+    host: Arc<dyn DirectCallHost>,
+    group_jid: &Jid,
+    audio: AudioEndpoints,
+    video: Option<VideoEndpoints>,
+) -> Result<CallHandle, CallError> {
+    if group_jid.server != Server::Group || group_jid.user.is_empty() {
+        return Err(CallError::Setup(
+            "group-bound call requires a valid group JID".to_string(),
+        ));
+    }
+    let participants = host
+        .as_group_host()
+        .ok_or(CallError::Media(
+            "group calls need a host implementing GroupCallHost",
+        ))?
+        .group_participants(group_jid)
+        .await?;
+    start_group_call(
+        host,
+        &participants,
+        Some(group_jid.to_non_ad()),
+        true,
+        audio,
+        video,
+    )
+    .await
+}
+
+async fn start_group_call(
+    host: Arc<dyn DirectCallHost>,
+    targets: &[Jid],
+    group_jid: Option<Jid>,
+    exclude_local_user: bool,
+    audio: AudioEndpoints,
+    video: Option<VideoEndpoints>,
+) -> Result<CallHandle, CallError> {
+    if group_jid
+        .as_ref()
+        .is_some_and(|jid| jid.server != Server::Group || jid.user.is_empty())
+    {
+        return Err(CallError::Setup(
+            "group-bound call requires a valid group JID".to_string(),
+        ));
+    }
+    let group = host.as_group_host().ok_or(CallError::Media(
+        "group calls need a host implementing GroupCallHost",
+    ))?;
+    if video
+        .as_ref()
+        .is_some_and(|video| !video.has_valid_timing())
+    {
+        return Err(CallError::Media(
+            "video RTP timestamp stride must be non-zero",
+        ));
+    }
+    let min_remote = group_call_min_remote_participants(group_jid.is_some());
+    let roster_error = || {
+        let kind = if group_jid.is_some() {
+            "group-bound"
+        } else {
+            "group"
+        };
+        CallError::Setup(format!(
+            "{kind} call requires {min_remote}..={GROUP_CALL_MAX_REMOTE_PARTICIPANTS} remote users"
+        ))
+    };
+    let own_lid = host.own_lid().ok_or(CallError::Media("no own LID"))?;
+    let own_user = own_lid.to_non_ad();
+    let own_pn = host.own_pn().map(|jid| jid.to_non_ad());
+    let mut candidates = Vec::with_capacity(targets.len());
+    for target in targets {
+        let target = target.to_non_ad();
+        if target == own_user || own_pn.as_ref() == Some(&target) {
+            if exclude_local_user {
+                continue;
+            }
+            return Err(CallError::Setup(
+                "group call target cannot be the local user".to_string(),
+            ));
+        }
+        candidates.push(target);
+    }
+    if candidates.len() > GROUP_CALL_MAX_REMOTE_PARTICIPANTS {
+        return Err(roster_error());
+    }
+    let host_ref = &*host;
+    let resolved = futures::future::join_all(candidates.into_iter().map(|target| async move {
+        match target.server {
+            Server::Lid => Some(target),
+            _ => host_ref
+                .resolve_peer(&target)
+                .await
+                .ok()
+                .map(|jid| jid.to_non_ad()),
+        }
+    }))
+    .await;
+    let mut seen = std::collections::HashSet::new();
+    let mut targets = Vec::with_capacity(resolved.len());
+    for resolved in resolved {
+        let resolved = resolved.ok_or(CallError::NoDevices)?;
+        if resolved == own_user {
+            if exclude_local_user {
+                continue;
+            }
+            return Err(CallError::Setup(
+                "group call target cannot be the local user".to_string(),
+            ));
+        }
+        if !seen.insert(resolved.clone()) {
+            return Err(CallError::Setup(
+                "group call targets must be unique".to_string(),
+            ));
+        }
+        targets.push(resolved);
+        if targets.len() > GROUP_CALL_MAX_REMOTE_PARTICIPANTS {
+            return Err(roster_error());
+        }
+    }
+    if !(min_remote..=GROUP_CALL_MAX_REMOTE_PARTICIPANTS).contains(&targets.len()) {
+        return Err(roster_error());
+    }
+
+    let devices = group.user_devices(&targets).await?;
+    let mut participants = Vec::with_capacity(targets.len() + 1);
+    let self_device = GroupCallDevice::new(own_lid.clone())
+        .with_capability(1, offer_capability(video.is_some(), audio.config().format));
+    participants.push(GroupCallParticipant::new(own_user, vec![self_device]));
+    for target in &targets {
+        let target_devices = devices
+            .iter()
+            .filter(|device| device.to_non_ad() == *target)
+            .cloned()
+            .collect::<Vec<_>>();
+        if target_devices.is_empty() {
+            return Err(CallError::NoDevices);
+        }
+        participants.push(GroupCallParticipant::new(
+            target.clone(),
+            target_devices
+                .into_iter()
+                .map(GroupCallDevice::new)
+                .collect(),
+        ));
+    }
+
+    let call_id = gen_call_id();
+    let request_id = host.generate_request_id();
+    let offer = build_initial_group_offer(&InitialGroupOfferParams {
+        call_id: &call_id,
+        id: &request_id,
+        call_creator: &own_lid,
+        group_jid: group_jid.as_ref(),
+        participants: &participants,
+        audio_rate: audio.config().format.signaling_rate,
+        video: video.is_some(),
+    })
+    .map_err(|error| CallError::Response(error.to_string()))?;
+    // Registered before the send so a fast server reply cannot land unobserved; dropping the
+    // future unregisters it.
+    let response = host.watch_ack(&request_id)?;
+    let mut session = wacore::voip_control::CallSession::new_outgoing(
+        &call_id,
+        Jid::new(&call_id, Server::Call),
+        own_lid.clone(),
+    );
+    session.audio_format = Some(audio.config().format);
+    session.is_video = video.is_some();
+    let _ = session.transition_to(CallPhase::Calling);
+    // Register before the offer reaches the wire. A creator-authenticated group update can
+    // overtake the ACK on the independent call-stanza path, and must have a generation where
+    // its roster and first epoch can be retained.
+    let mut registration = RegisteredCall::new_inner(&*host, session, true).await;
+    // Sending is delivery-ambiguous: cancellation can drop this future after the server has
+    // accepted the bytes but before send_node returns. Arm cleanup before crossing that await.
+    let mut teardown = GroupOfferTeardown::new(&host, &mut registration);
+    host.send_node(offer).await?;
+    let response =
+        match wacore::runtime::timeout(&*host.runtime(), OFFER_ACK_RELAY_TIMEOUT, response).await {
+            Ok(response) => response?,
+            Err(_) => return Err(CallError::ResponseTimeout),
+        };
+    let ack_update = parse_initial_group_call_ack(&response.as_node_ref())
+        .map_err(|error| CallError::Response(error.to_string()))?
+        .ok_or_else(|| CallError::Response("group offer ack has no group snapshot".to_string()))?;
+    if ack_update.call_id != call_id || ack_update.call_creator != own_lid {
+        return Err(CallError::Response(
+            "group offer ack identity mismatch".to_string(),
+        ));
+    }
+    ensure_group_offer_media(&ack_update, video.is_some())?;
+    let registry = host.call_registry();
+    let transition_lock = registry
+        .group_transition_lock(&call_id, registration.generation)
+        .ok_or(CallError::CallEndedDuringSetup)?;
+    let transition_guard = transition_lock.lock().await;
+    registration.ensure_current()?;
+    // The ack carries the roster the service accepted and not yet the update-plane integers,
+    // so it is admitted as the initial partial snapshot a call may hold. Waiting for the first
+    // `group_update` instead would stall an accepted call before its relay is set up.
+    let applied =
+        registry.apply_initial_offer_ack_if_current(ack_update.clone(), registration.generation);
+    if !matches!(
+        applied,
+        wacore::voip_control::group::GroupStateApply::Applied
+            | wacore::voip_control::group::GroupStateApply::Stale
+    ) {
+        return Err(CallError::Response(
+            "group offer ack snapshot was rejected".to_string(),
+        ));
+    }
+    let update = registry
+        .group_state_if_current(&call_id, registration.generation)
+        .and_then(|state| state.snapshot().cloned())
+        .ok_or(CallError::CallEndedDuringSetup)?;
+    ensure_group_offer_media(&update, video.is_some())?;
+    if !registry.transition_if_current(&call_id, registration.generation, CallPhase::Connecting) {
+        return Err(CallError::CallEndedDuringSetup);
+    }
+    let relay = update
+        .relay
+        .as_ref()
+        .or(ack_update.relay.as_ref())
+        .ok_or(CallError::Media("group offer ack has no relay"))?;
+    let key = wacore::voip_control::MediaSessionKey::builder()
+        .call_id(call_id.clone())
+        .generation(registration.generation)
+        .build();
+    let mut spec = wacore::voip_control::MediaSessionSpec::for_group(
+        CallDirection::Outgoing,
+        key,
+        &own_lid.to_string(),
+        &own_lid.to_string(),
+        relay,
+    )
+    .map_err(|error| CallError::Setup(error.to_string()))?;
+    spec.group = Some(
+        crate::voip_control::MediaGroupSpec::builder()
+            .call_creator(own_lid.clone())
+            .self_jid(own_lid.clone())
+            .initial_update(update.clone())
+            .build(),
+    );
+    // A newer pre-ACK update may have overtaken this ACK without requesting its own rekey.
+    // Honor the ACK request unless the serialized signaling handler retained an equal/newer
+    // epoch; fan out against the current roster so newly arrived participants receive it too.
+    let retained_epoch =
+        registry.pending_group_epoch_transaction_if_current(&call_id, registration.generation);
+    let group_epoch = if let Some(rekey_update) =
+        group_offer_epoch_update(&ack_update, &update, retained_epoch)
+    {
+        let fanout = fanout_group_epoch_host(host.clone(), rekey_update).await?;
+        Some(
+            fanout
+                .commit(|epoch| Ok(epoch.to_vec()))
+                .map(|epoch| (rekey_update.transaction_id, epoch))?,
+        )
+    } else {
+        None
+    };
+    drop(transition_guard);
+
+    if !host.is_connected() {
+        return Err(CallError::Connect(ERR_DISCONNECTED_DURING_SETUP.into()));
+    }
+    let handle = open_registered_media_host(
+        host.clone(),
+        &registration,
+        spec,
+        audio,
+        video,
+        group_epoch,
+        None,
+    )
+    .await?;
+    registration.disarm();
+    teardown.disarm();
+    Ok(handle)
 }
 
 /// Builder for a call to the current remote roster of an existing WhatsApp group.
@@ -1253,30 +1340,16 @@ impl<'a> GroupBoundCall<'a> {
 
     /// Resolve the current group roster, exclude this account, and place one group-bound call.
     pub async fn start(mut self) -> Result<CallHandle, CallError> {
-        if self.audio.is_none() {
-            return Err(CallError::MissingAudio);
-        }
-        if self.group_jid.server != Server::Group || self.group_jid.user.is_empty() {
-            return Err(CallError::Setup(
-                "group-bound call requires a valid group JID".to_string(),
-            ));
-        }
-        let info = self
-            .client
-            .groups()
-            .routing_info(self.group_jid)
-            .await
-            .map_err(|error| CallError::Setup(error.to_string()))?;
-        OutgoingGroupCall {
-            client: self.client,
-            targets: &info.participants,
-            group_jid: Some(self.group_jid.to_non_ad()),
-            exclude_local_user: true,
-            audio: self.audio.take(),
-            video: self.video.take(),
-        }
-        .start()
-        .await
+        let audio = self.audio.take().ok_or(CallError::MissingAudio)?;
+        let mut handle = start_group_bound_call(
+            self.client.direct_host()?,
+            self.group_jid,
+            audio,
+            self.video.take(),
+        )
+        .await?;
+        handle.client = client_weak(self.client);
+        Ok(handle)
     }
 }
 
@@ -1352,7 +1425,8 @@ impl<'a> CallLinkCall<'a> {
         // Transfer cleanup ownership before admission can race with cancellation. The teardown
         // atomically inspects the claimed generation's phase: a waiting-room cancellation is local,
         // while an already admitted endpoint must also receive a terminal stanza.
-        let mut teardown = GroupOfferTeardown::new_call_link(self.client, &mut registration);
+        let mut teardown =
+            GroupOfferTeardown::new_call_link(&self.client.direct_host()?, &mut registration);
 
         let update = loop {
             let listener = registry
@@ -2871,12 +2945,9 @@ struct RegisteredCall {
 }
 
 impl RegisteredCall {
+    #[cfg(test)]
     async fn new(client: &Client, session: wacore::voip_control::CallSession) -> Self {
         Self::new_inner(client, session, false).await
-    }
-
-    async fn new_group(client: &Client, session: wacore::voip_control::CallSession) -> Self {
-        Self::new_inner(client, session, true).await
     }
 
     async fn new_inner(
@@ -2955,6 +3026,14 @@ impl RegisteredCall {
     }
 
     fn from_existing(client: &Client, call_id: &str, generation: u64) -> Result<Self, CallError> {
+        Self::from_existing_host(client, call_id, generation)
+    }
+
+    fn from_existing_host(
+        client: &dyn DirectCallHost,
+        call_id: &str,
+        generation: u64,
+    ) -> Result<Self, CallError> {
         let registry = client.call_registry();
         let session = registry
             .snapshot_if_current(call_id, generation)
@@ -3011,7 +3090,7 @@ struct AnswerTeardown {
 }
 
 struct GroupOfferTeardown {
-    client: std::sync::Weak<Client>,
+    client: std::sync::Weak<dyn DirectCallHost>,
     registry: Arc<wacore::voip_control::registry::CallRegistry>,
     call_id: String,
     call_creator: Jid,
@@ -3110,9 +3189,9 @@ impl Drop for GroupRekeyTeardown {
 }
 
 impl GroupOfferTeardown {
-    fn new(client: &Client, registration: &mut RegisteredCall) -> Self {
+    fn new(client: &Arc<dyn DirectCallHost>, registration: &mut RegisteredCall) -> Self {
         let teardown = Self {
-            client: client_weak(client),
+            client: Arc::downgrade(client),
             registry: registration.registry.clone(),
             call_id: registration.call_id.clone(),
             call_creator: registration.call_creator.clone(),
@@ -3126,7 +3205,7 @@ impl GroupOfferTeardown {
         teardown
     }
 
-    fn new_call_link(client: &Client, registration: &mut RegisteredCall) -> Self {
+    fn new_call_link(client: &Arc<dyn DirectCallHost>, registration: &mut RegisteredCall) -> Self {
         let mut teardown = Self::new(client, registration);
         teardown.terminate_only_if_admitted = true;
         teardown
@@ -3150,7 +3229,7 @@ impl Drop for GroupOfferTeardown {
         let call_creator = self.call_creator.clone();
         let generation = self.generation;
         let terminate_only_if_admitted = self.terminate_only_if_admitted;
-        let runtime = client.runtime.clone();
+        let runtime = client.runtime();
         runtime
             .spawn(Box::pin(async move {
                 // Claim this exact setup while holding the call-id transition lane through the
@@ -3172,6 +3251,7 @@ impl Drop for GroupOfferTeardown {
 }
 
 impl AnswerTeardown {
+    #[cfg(test)]
     fn new(client: &Client, registration: &RegisteredCall) -> Self {
         Self {
             epoch: client.call_state().epoch(),
@@ -4169,12 +4249,15 @@ impl CallHandle {
         existing_only: bool,
     ) -> Result<(), CallError> {
         self.ensure_current()?;
-        let client = self.upgrade_client()?;
+        let client = self.upgrade_host()?;
+        let group = client.as_group_host().ok_or(CallError::Media(
+            "inviting needs a host implementing GroupCallHost",
+        ))?;
         let requested_target = target.to_non_ad();
         let target = client
-            .resolve_recipient_to_lid(target)
+            .resolve_peer(&requested_target)
             .await
-            .ok_or(CallError::NoDevices)?
+            .map_err(|_| CallError::NoDevices)?
             .to_non_ad();
         let (initial_participants, _) = current_group_invite_offer_context(
             &self.client_registry,
@@ -4187,12 +4270,7 @@ impl CallHandle {
         if initial_participants.is_empty() {
             return Err(CallError::Media("call has no connected invite roster"));
         }
-        let devices = drop_hosted_devices(
-            client
-                .get_user_devices(std::slice::from_ref(&target))
-                .await
-                .map_err(|error| CallError::Setup(error.to_string()))?,
-        );
+        let devices = group.user_devices(std::slice::from_ref(&target)).await?;
         if devices.is_empty() {
             return Err(CallError::NoDevices);
         }
@@ -11184,7 +11262,10 @@ mod tests {
         let _ = session.transition_to(CallPhase::Calling);
         let mut registration = RegisteredCall::new(&client, session).await;
         let terminate_waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("call"));
-        drop(GroupOfferTeardown::new(&client, &mut registration));
+        drop(GroupOfferTeardown::new(
+            &client.direct_host().expect("host"),
+            &mut registration,
+        ));
 
         let terminate = tokio::time::timeout(Duration::from_secs(2), terminate_waiter)
             .await
@@ -11210,7 +11291,10 @@ mod tests {
         install_noise_transport(&client, transport).await;
         let mut registration = RegisteredCall::new(&client, mk_session()).await;
         let stale_generation = registration.generation;
-        drop(GroupOfferTeardown::new(&client, &mut registration));
+        drop(GroupOfferTeardown::new(
+            &client.direct_host().expect("host"),
+            &mut registration,
+        ));
 
         tokio::time::timeout(Duration::from_secs(2), entered_rx.recv())
             .await
