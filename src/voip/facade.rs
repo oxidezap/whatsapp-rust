@@ -1127,11 +1127,12 @@ async fn start_group_call(
     let resolved = futures::future::join_all(candidates.into_iter().map(|target| async move {
         match target.server {
             Server::Lid => Some(target),
-            _ => host_ref
+            _ if is_group_call_user(&target) => host_ref
                 .resolve_peer(&target)
                 .await
                 .ok()
                 .map(|jid| jid.to_non_ad()),
+            _ => None,
         }
     }))
     .await;
@@ -1904,6 +1905,12 @@ async fn fanout_group_epoch_for_generation_host(
         raw_epoch,
         teardown,
     })
+}
+
+/// Group call rosters name users by PN or LID. A resolver keyed by the user part alone would
+/// otherwise map a group or other namespace that happens to share it onto that contact.
+fn is_group_call_user(target: &Jid) -> bool {
+    matches!(target.server, Server::Pn | Server::Lid)
 }
 
 fn same_device_identity(left: &Jid, right: &Jid) -> bool {
@@ -4282,6 +4289,9 @@ impl CallHandle {
             "inviting needs a host implementing GroupCallHost",
         ))?;
         let requested_target = target.to_non_ad();
+        if !is_group_call_user(&requested_target) {
+            return Err(CallError::NoDevices);
+        }
         let target = client
             .resolve_peer(&requested_target)
             .await

@@ -1721,3 +1721,19 @@ async fn a_call_link_join_needs_a_host_with_group_support() {
     assert!(matches!(joined, Err(CallError::Media(_))));
     assert!(host.sent.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn group_call_targets_outside_the_user_namespaces_are_refused() {
+    let host = Host::new();
+    // This host's resolver answers any input with its peer, as a resolver keyed by the bare
+    // user part would for a group sharing a contact's number.
+    let targets = [peer(), Jid::new("120363000000099", Server::Group)];
+    let placed = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        direct::group_call(host.clone(), &targets, None, pcm(), None),
+    )
+    .await
+    .expect("refused without waiting");
+    assert!(matches!(placed, Err(CallError::NoDevices)));
+    assert!(sent_actions(&host).is_empty());
+}
