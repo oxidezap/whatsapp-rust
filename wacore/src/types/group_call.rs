@@ -335,11 +335,36 @@ pub struct CallLink {
     pub media: CallLinkMedia,
 }
 
+impl CallLinkMedia {
+    /// The path segment of a shareable call-link URL. This is not the `media`
+    /// wire value: WA Web writes audio links as `/voice/`
+    /// (`WAWebVoipCallLinkUrl.getCallLinkUrl`), while the stanzas say `audio`.
+    pub fn url_segment(self) -> &'static str {
+        match self {
+            Self::Audio => "voice",
+            Self::Video => "video",
+        }
+    }
+
+    /// Reads a call-link URL path segment. `voice` is what WA Web emits and
+    /// accepts (`WAWebParseCallLinkType`, case-insensitive); `audio` is kept
+    /// for links built by older releases of this crate.
+    pub fn from_url_segment(segment: &str) -> Option<Self> {
+        if segment.eq_ignore_ascii_case("video") {
+            Some(Self::Video)
+        } else if segment.eq_ignore_ascii_case("voice") || segment.eq_ignore_ascii_case("audio") {
+            Some(Self::Audio)
+        } else {
+            None
+        }
+    }
+}
+
 impl CallLink {
     pub fn url(&self) -> String {
         format!(
             "https://call.whatsapp.com/{}/{}",
-            self.media.as_str(),
+            self.media.url_segment(),
             self.token
         )
     }
