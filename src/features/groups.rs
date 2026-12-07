@@ -6903,6 +6903,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_retry_keeps_the_upload_across_bundle_cancellation() {
+        let now = wacore::time::now_secs() as u64;
+        let (client, transport, own_pn, own_lid) =
+            setup_post_join_client(Arc::new(crate::TokioRuntime), true).await;
+        let group: Jid = "120363000000000099@g.us".parse().unwrap();
+        let joiner = Jid::pn("15550000002");
+        let mut metadata = wa::message::MessageHistoryMetadata::default();
+        metadata.history_receivers = vec![joiner.to_string()];
+        metadata.oldest_message_timestamp_in_bundle = Some((now - 120) as i64);
+        metadata.message_count = Some(1);
+        let mut notice = wa::message::MessageHistoryNotice::default();
+        notice.message_history_metadata = waproto::protobuf::MessageField::some(metadata);
+        let mut message = wa::Message::default();
+        message.message_history_notice = waproto::protobuf::MessageField::some(notice);
+        let token = GroupHistoryRetryToken::upload(
+            &group,
+            std::slice::from_ref(&joiner),
+            b"synthetic history".to_vec(),
+            Arc::new(message),
+            "BUNDLE-STABLE".into(),
+            "NOTICE-STABLE".into(),
+            1,
+        )
+        .with_context(
+            GroupHistoryShareKind::PostJoin {
+                newest_timestamp: std::num::NonZeroU64::new(now - 120).unwrap(),
+            },
+            Some(own_pn.clone()),
+            Some(own_lid),
+        );
+
+        let mut uploaded = None;
+        for expect_upload in [true, false] {
+            let base = transport.sent().len();
+            let attempt = tokio::spawn({
+                let client = Arc::clone(&client);
+                let token = token.clone();
+                async move { client.groups().retry_group_history(&token).await }
+            });
+            answer_next_iq(&client, &transport, base, |id| {
+                post_join_group_query_response(
+                    id,
+                    &group,
+                    &own_pn,
+                    true,
+                    Some((&joiner, Some(now - 60), Some(false))),
+                )
+            })
+            .await;
+            answer_next_iq(
+                &client,
+                &transport,
+                base + 1,
+                post_join_group_props_response,
+            )
+            .await;
+            if expect_upload {
+                answer_next_iq(&client, &transport, base + 2, post_join_media_conn_response).await;
+            }
+            crate::test_utils::decode_sent_iq(&transport, base + if expect_upload { 3 } else { 2 })
+                .await;
+            attempt.abort();
+            assert!(attempt.await.unwrap_err().is_cancelled());
+
+            let delivery = token.delivery.lock().await;
+            let bundle = delivery.uploaded_bundle.as_ref().unwrap();
+            assert_eq!(delivery.stage, GroupHistoryDeliveryStage::Bundle);
+            if let Some(first) = &uploaded {
+                assert!(Arc::ptr_eq(first, bundle));
+            } else {
+                uploaded = Some(Arc::clone(bundle));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn prepare_group_history_share_to_members_succeeds_and_rejects_post_prepare_changes() {
         let runtime = Arc::new(crate::TokioRuntime);
         let now = wacore::time::now_secs() as u64;
