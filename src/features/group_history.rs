@@ -77,14 +77,15 @@ pub struct GroupHistoryRetryToken {
     pub(crate) kind: GroupHistoryShareKind,
     pub(crate) owner_pn: Option<wacore_binary::Jid>,
     pub(crate) owner_lid: Option<wacore_binary::Jid>,
-    stage: GroupHistoryRetryStage,
+    pub(crate) delivery: Arc<async_lock::Mutex<GroupHistoryDeliveryStage>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GroupHistoryRetryStage {
-    Upload,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum GroupHistoryDeliveryStage {
+    #[default]
     Bundle,
     Notice,
+    Complete,
 }
 
 impl GroupHistoryRetryToken {
@@ -109,7 +110,7 @@ impl GroupHistoryRetryToken {
             kind: GroupHistoryShareKind::DirectAdd,
             owner_pn: None,
             owner_lid: None,
-            stage: GroupHistoryRetryStage::Bundle,
+            delivery: Default::default(),
         }
     }
 
@@ -134,7 +135,7 @@ impl GroupHistoryRetryToken {
             kind: GroupHistoryShareKind::DirectAdd,
             owner_pn: None,
             owner_lid: None,
-            stage: GroupHistoryRetryStage::Upload,
+            delivery: Default::default(),
         }
     }
 
@@ -155,7 +156,7 @@ impl GroupHistoryRetryToken {
     }
 
     pub(crate) fn fits_current_limits(&self, limits: GroupHistoryLimits, now: u64) -> bool {
-        if self.stage == GroupHistoryRetryStage::Upload {
+        if self.prepared_upload.is_some() {
             return self
                 .notice_message
                 .message_history_notice
@@ -166,18 +167,12 @@ impl GroupHistoryRetryToken {
         group_history_bundle_fits_current_limits(&self.bundle_message, limits, now)
     }
 
-    pub(crate) fn is_upload_stage(&self) -> bool {
-        self.stage == GroupHistoryRetryStage::Upload
-    }
-
-    pub(crate) fn is_notice_stage(&self) -> bool {
-        self.stage == GroupHistoryRetryStage::Notice
-    }
-
-    pub(crate) fn for_notice(&self) -> Self {
-        let mut retry = self.clone();
-        retry.stage = GroupHistoryRetryStage::Notice;
-        retry
+    pub(crate) fn shared_outcome(&self) -> GroupHistoryShareOutcome {
+        GroupHistoryShareOutcome::Shared {
+            bundle_message_id: self.bundle_message_id.clone(),
+            notice_message_id: self.notice_message_id.clone(),
+            message_count: self.message_count,
+        }
     }
 }
 
@@ -222,7 +217,7 @@ impl PartialEq for GroupHistoryRetryToken {
             && self.kind == other.kind
             && self.owner_pn == other.owner_pn
             && self.owner_lid == other.owner_lid
-            && self.stage == other.stage
+            && self.prepared_upload.is_some() == other.prepared_upload.is_some()
     }
 }
 
@@ -231,7 +226,6 @@ impl Eq for GroupHistoryRetryToken {}
 impl fmt::Debug for GroupHistoryRetryToken {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GroupHistoryRetryToken")
-            .field("stage", &self.stage)
             .field("message_count", &self.message_count)
             .field("recipient_count", &self.recipients.len())
             .field("media_keys", &"<redacted>")
@@ -910,11 +904,13 @@ mod tests {
             "SYNTHETIC-NOTICE-ID".into(),
             1,
         );
-        let notice_retry = token.for_notice();
-
-        assert!(!token.is_notice_stage());
-        assert!(notice_retry.is_notice_stage());
-        assert_ne!(token, notice_retry);
+        let clone = token.clone();
+        *token.delivery.try_lock().unwrap() = GroupHistoryDeliveryStage::Notice;
+        assert_eq!(
+            *clone.delivery.try_lock().unwrap(),
+            GroupHistoryDeliveryStage::Notice
+        );
+        assert_eq!(token, clone);
         let debug = format!("{token:?}");
         assert!(!debug.contains("SYNTHETIC-MEDIA-KEY"));
         assert!(!debug.contains("SYNTHETIC-BUNDLE-ID"));
@@ -941,7 +937,6 @@ mod tests {
             "SYNTHETIC-NOTICE-ID".into(),
             1,
         );
-        assert!(upload_token.is_upload_stage());
         assert_eq!(
             upload_token.prepared_upload(),
             Some(b"synthetic-compressed-history".as_slice())

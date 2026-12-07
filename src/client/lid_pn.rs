@@ -1475,6 +1475,23 @@ impl Client {
         self.get_lid_pn_entry_by_user(&jid.user, is_lid).await
     }
 
+    pub(crate) async fn known_history_recipient_alias(&self, jid: &Jid) -> Option<Jid> {
+        if !matches!(
+            jid.server,
+            wacore_binary::Server::Pn | wacore_binary::Server::Lid
+        ) {
+            return None;
+        }
+        let entry = self.get_lid_pn_entry(jid).await.ok()??;
+        if jid.is_lid() && jid.user.as_str() == &*entry.lid {
+            Some(Jid::pn(&*entry.phone_number))
+        } else if jid.is_pn() && jid.user.as_str() == &*entry.phone_number {
+            Some(Jid::lid(&*entry.lid))
+        } else {
+            None
+        }
+    }
+
     pub(crate) async fn get_lid_pn_entry_by_user(
         &self,
         user: &str,
