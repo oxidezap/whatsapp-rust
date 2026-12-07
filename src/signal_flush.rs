@@ -314,7 +314,7 @@ mod tests {
         // the session is still absent from the backend when the gate returns.
         let covered = dirty_session(&client, "15550003001");
         assert_eq!(
-            client.confirm_signal_state_pre_wire().await.unwrap(),
+            client.confirm_signal_state_pre_wire(None).await.unwrap(),
             wacore::session_engine::publication::SignalCommitOutcome::DurableLease
         );
         assert!(
@@ -330,7 +330,7 @@ mod tests {
         record.reserve_sender_chain_counters(0);
         assert!(client.signal_cache.try_put_session(&addr, record).is_ok());
         assert_eq!(
-            client.confirm_signal_state_pre_wire().await.unwrap(),
+            client.confirm_signal_state_pre_wire(None).await.unwrap(),
             wacore::session_engine::publication::SignalCommitOutcome::CommittedWrite
         );
         assert!(
