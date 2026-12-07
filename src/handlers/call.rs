@@ -401,7 +401,10 @@ impl StanzaHandler for CallHandler {
                     // A per-device reject (`reject_is_device_busy`) speaks for one device, and a group
                     // reject speaks for one invited participant. Neither tears down the registered
                     // call; authoritative timeout/terminate or the group roster owns the
-                    // corresponding final state.
+                    // corresponding final state. On an incoming call a reject comes from another
+                    // device of our own account declining for itself; WA Web keeps ringing, and the
+                    // caller's <terminate reason="rejected_elsewhere"> ends the call, so only a
+                    // decline of a call we placed tears it down here.
                     #[cfg(feature = "voip-control")]
                     if let CallAction::Terminate { .. } = &call.action
                         && let Some(generation) = group_transition_generation
@@ -415,7 +418,10 @@ impl StanzaHandler for CallHandler {
                             if !reject_is_device_busy(&call.action)
                                 && !client
                                     .call_registry()
-                                    .is_group_call(call.action.call_id()))
+                                    .is_group_call(call.action.call_id())
+                                && client
+                                    .call_registry()
+                                    .is_outgoing_call(call.action.call_id()))
                     {
                         crate::voip::facade::terminate_call(&client, call.action.call_id());
                     }
@@ -5246,6 +5252,58 @@ mod tests {
                 .generation_of("CALL-ID-0001")
                 .is_none(),
             "an explicit decline must still end the call"
+        );
+    }
+
+    // On an incoming call a <reject> comes from another device of this account declining for
+    // itself: a sibling (`unavailable`) or, on a coexistence number, the hosted Cloud API device,
+    // which rejects every offer with `uncallable` within ~200 ms. WA Web keeps ringing and can
+    // still answer; the caller's <terminate> is what ends the call.
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn sibling_reject_keeps_an_incoming_call_ringing() {
+        let client = make_client().await;
+        let caller = Jid::new("222222222222222", Server::Lid);
+        let own = Jid::new("111111111111111", Server::Lid);
+        client
+            .persistence_manager()
+            .process_command(crate::store::commands::DeviceCommand::SetLid(Some(
+                own.clone(),
+            )))
+            .await;
+        let sibling = own.with_device(5);
+
+        let session = wacore::voip_control::CallSession::new_incoming(
+            "CALL-ID-0001",
+            caller.with_device(1),
+            caller.clone(),
+        );
+        client.call_registry().insert(session);
+
+        let reject = NodeBuilder::new("call")
+            .attr("from", sibling)
+            .attr("id", "STANZA-UNAVAILABLE")
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("reject")
+                .attr("call-creator", caller.clone())
+                .attr("call-id", "CALL-ID-0001")
+                .attr("reason", "unavailable")
+                .build()])
+            .build();
+
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&reject), &mut cancelled)
+                .await
+        );
+
+        assert!(
+            client
+                .call_registry()
+                .generation_of("CALL-ID-0001")
+                .is_some(),
+            "another device's reject must not end an incoming call"
         );
     }
 
