@@ -5279,6 +5279,10 @@ mod tests {
             caller.clone(),
         );
         client.call_registry().insert(session);
+        client
+            .call_registry()
+            .admit_incoming_offer("CALL-ID-0001")
+            .expect("offer rings");
 
         let reject = NodeBuilder::new("call")
             .attr("from", sibling)
@@ -5304,6 +5308,41 @@ mod tests {
                 .generation_of("CALL-ID-0001")
                 .is_some(),
             "another device's reject must not end an incoming call"
+        );
+        assert!(
+            client.call_registry().is_ringing("CALL-ID-0001"),
+            "the call must still be answerable after a sibling reject"
+        );
+
+        let terminate = NodeBuilder::new("call")
+            .attr("from", caller.with_device(1))
+            .attr("id", "STANZA-TERMINATE")
+            .attr("t", "1766847152")
+            .children([NodeBuilder::new("terminate")
+                .attr("call-creator", caller.clone())
+                .attr("call-id", "CALL-ID-0001")
+                .attr("reason", "rejected_elsewhere")
+                .build()])
+            .build();
+        assert!(
+            CallHandler
+                .handle(
+                    client.clone(),
+                    node_to_owned_ref(&terminate),
+                    &mut cancelled
+                )
+                .await
+        );
+        assert!(
+            !client.call_registry().is_ringing("CALL-ID-0001"),
+            "the caller's terminate ends the ringing"
+        );
+        assert!(
+            client
+                .call_registry()
+                .generation_of("CALL-ID-0001")
+                .is_none(),
+            "the caller's terminate ends the call"
         );
     }
 

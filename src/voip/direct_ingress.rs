@@ -827,8 +827,12 @@ pub async fn ingest_direct_call(
     if matches!(&call.action, CallAction::Terminate { .. }) {
         host.call_registry().take_ringing(call.action.call_id());
     }
+    // On an incoming call a <reject> is another device of our account declining for itself; the
+    // caller's <terminate reason="rejected_elsewhere"> ends the call, so only a decline of a call we
+    // placed retires it here (same rule as CallHandler).
     if (matches!(&call.action, CallAction::Terminate { .. })
-        || matches!(&call.action, CallAction::Reject { .. } if !reject_is_device_busy(&call.action)))
+        || matches!(&call.action, CallAction::Reject { .. } if !reject_is_device_busy(&call.action)
+            && host.call_registry().is_outgoing_call(call.action.call_id())))
         && let Some(generation) = terminal_generation
     {
         super::direct::terminate_local_if_current(&*host, call.action.call_id(), generation);
@@ -1519,6 +1523,26 @@ mod tests {
             host.call_registry()
                 .generation_of("DIRECT-INGRESS")
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn sibling_reject_keeps_an_incoming_call_ringing() {
+        let host = Host::new();
+        let generation = host.call_registry().insert(CallSession::new_incoming(
+            "DIRECT-INGRESS",
+            peer().with_device(1),
+            peer(),
+        ));
+        let sibling = Jid::lid("100000000000001").with_device(5);
+        let declined = stanza("reject", sibling, peer(), &[("reason", "unavailable")]);
+        ingest_direct_call(host.clone(), &declined.as_node_ref())
+            .await
+            .expect("sibling reject");
+        assert!(
+            host.call_registry()
+                .is_current("DIRECT-INGRESS", generation),
+            "another device's reject must not end an incoming call"
         );
     }
 
