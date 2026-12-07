@@ -720,6 +720,11 @@ pub(crate) struct PreparedRetransmission {
     pub(crate) pre_encoded: Option<Arc<Vec<u8>>>,
 }
 
+struct HistoryRetryAuthorization {
+    routing: Arc<wacore::client::context::GroupRoutingInfo>,
+    deadline: Option<u64>,
+}
+
 fn validate_retransmission(
     chat: &Jid,
     requester: &Jid,
@@ -1769,10 +1774,7 @@ impl Client {
         message: &'a wa::Message,
         recipients: &'a [Jid; 2],
         prepared_routing: Option<Arc<wacore::client::context::GroupRoutingInfo>>,
-    ) -> wacore::runtime::BoxFuture<
-        'a,
-        Result<(Arc<wacore::client::context::GroupRoutingInfo>, Option<u64>), SendError>,
-    > {
+    ) -> wacore::runtime::BoxFuture<'a, Result<HistoryRetryAuthorization, SendError>> {
         Box::pin(async move {
             let before_wire = prepared_routing.is_some();
             let owner_matches = || {
@@ -1842,7 +1844,7 @@ impl Client {
             if !owner_matches() {
                 return Err(RetryPrepareError::HistoryOwnerMismatch.into());
             }
-            Ok((routing, deadline))
+            Ok(HistoryRetryAuthorization { routing, deadline })
         })
     }
 
@@ -1887,7 +1889,7 @@ impl Client {
             group_info = Some(
                 self.authorize_history_retry_send(&chat, &provenance, &message, recipients, None)
                     .await?
-                    .0,
+                    .routing,
             );
             Some(provenance)
         } else {
@@ -1997,7 +1999,7 @@ impl Client {
             let routing = group_info
                 .take()
                 .ok_or(RetryPrepareError::HistoryProvenanceUnavailable)?;
-            let (_, deadline) = self
+            let authorization = self
                 .authorize_history_retry_send(
                     &chat,
                     &provenance,
@@ -2013,8 +2015,8 @@ impl Client {
             {
                 return Err(RetryPrepareError::HistoryConnectionChanged.into());
             }
-            let observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>> = deadline
-                .map(|deadline| {
+            let observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>> =
+                authorization.deadline.map(|deadline| {
                     Box::new(crate::send::HistoryDeadlineObserver {
                         runtime: self.runtime.clone(),
                         deadline,
