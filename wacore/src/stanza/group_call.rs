@@ -954,7 +954,7 @@ pub fn build_enc_rekey_retry_receipt(
             NodeBuilder::new(CallActionTag::EncRekey.as_str())
                 .attr("call-creator", rekey.call_creator.clone())
                 .attr("call-id", rekey.call_id.as_str())
-                .attr("count", rekey.retry_count.saturating_add(1).to_string())
+                .attr("count", (u64::from(rekey.retry_count) + 1).to_string())
                 .build(),
             NodeBuilder::new("registration")
                 .bytes(registration_id.to_be_bytes().to_vec())
@@ -2568,6 +2568,24 @@ mod tests {
             .get_optional_child("registration")
             .expect("registration");
         assert_eq!(registration.content_bytes(), Some(&[1u8, 2, 3, 4][..]));
+
+        // The count is one past the received one even at the u32 limit.
+        let max = GroupCallEncRekey::builder()
+            .call_id("CID".to_string())
+            .call_creator(creator.clone())
+            .transaction_id(3)
+            .key_generation(2)
+            .encryption_type("msg".to_string())
+            .encryption_version(2)
+            .ciphertext(vec![1])
+            .retry_count(u32::MAX)
+            .build();
+        let retry = build_enc_rekey_retry_receipt(&sender, "STANZA", &max, 1);
+        let count = retry
+            .as_node_ref()
+            .get_optional_child("enc_rekey")
+            .and_then(|child| child.get_attr("count").map(|v| v.as_str().into_owned()));
+        assert_eq!(count.as_deref(), Some("4294967296"));
     }
 
     #[test]

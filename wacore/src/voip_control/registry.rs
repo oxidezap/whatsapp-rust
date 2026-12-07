@@ -607,6 +607,10 @@ pub struct CallRegistry {
     /// Creator-authenticated controls that overtook their initial group offer. A bounded value
     /// queue avoids retaining one task per fabricated call id while preserving the real offer race.
     pending_initial_group_controls: Mutex<VecDeque<PendingInitialGroupControl>>,
+    /// Buffered `<enc_rekey>` controls that expired or were evicted before their offer
+    /// registered. Each still owes its sender a receipt, since an enc_rekey is never acked;
+    /// the stanza handler drains them with [`Self::take_discarded_initial_rekeys`].
+    discarded_initial_rekeys: Mutex<Vec<IncomingCall>>,
     /// Wakes controls that arrived just before the corresponding offer registered its generation.
     registration_event: Arc<event_listener::Event>,
     /// Incoming offers we've rung but not yet answered, keyed by call-id. Mirrors WA Web's
@@ -623,6 +627,7 @@ impl Default for CallRegistry {
             next_gen: AtomicU64::new(0),
             backend: std::sync::OnceLock::new(),
             pending_initial_group_controls: Mutex::new(VecDeque::new()),
+            discarded_initial_rekeys: Mutex::new(Vec::new()),
             registration_event: Arc::new(event_listener::Event::new()),
             ringing: Mutex::new(HashMap::new()),
         }
@@ -697,6 +702,46 @@ impl CallRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Drop expired pre-offer controls, keeping discarded rekeys for their receipt.
+    fn expire_pending_controls(
+        &self,
+        pending: &mut VecDeque<PendingInitialGroupControl>,
+        now: crate::time::Instant,
+    ) {
+        if pending.iter().all(|queued| queued.expires_at > now) {
+            return;
+        }
+        let mut retained = VecDeque::with_capacity(pending.len());
+        for queued in pending.drain(..) {
+            if queued.expires_at > now {
+                retained.push_back(queued);
+            } else {
+                self.discard_pending_control(queued.call);
+            }
+        }
+        *pending = retained;
+    }
+
+    fn discard_pending_control(&self, call: IncomingCall) {
+        if matches!(call.action, CallAction::EncRekey { .. }) {
+            self.discarded_initial_rekeys
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(call);
+        }
+    }
+
+    /// Take buffered `<enc_rekey>` controls that expired or were evicted before their group
+    /// offer registered, so the caller can answer each with a receipt.
+    pub fn take_discarded_initial_rekeys(&self) -> Vec<IncomingCall> {
+        std::mem::take(
+            &mut *self
+                .discarded_initial_rekeys
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
     fn ringing_group_update_fits(
         ringing: &HashMap<String, u64>,
         map: &HashMap<String, CallEntry>,
@@ -762,8 +807,7 @@ impl CallRegistry {
         };
         let (pending_entries, pending_bytes) = {
             let mut pending = self.pending_controls();
-            let now = now();
-            pending.retain(|queued| queued.expires_at > now);
+            self.expire_pending_controls(&mut pending, now());
             let bytes = pending
                 .iter()
                 .map(|queued| pending_initial_group_control_retained_bytes(&queued.call))
@@ -816,7 +860,7 @@ impl CallRegistry {
 
         let mut pending = self.pending_controls();
         let now = now();
-        pending.retain(|queued| queued.expires_at > now);
+        self.expire_pending_controls(&mut pending, now);
         if self.active_calls().contains_key(call.action.call_id()) {
             return false;
         }
@@ -885,6 +929,7 @@ impl CallRegistry {
                 .expect("matching pending control must remain present");
             pending_bytes = pending_bytes
                 .saturating_sub(pending_initial_group_control_retained_bytes(&evicted.call));
+            self.discard_pending_control(evicted.call);
         }
         pending.push_back(PendingInitialGroupControl {
             call,
@@ -910,8 +955,7 @@ impl CallRegistry {
     ) -> Vec<IncomingCall> {
         let creator = call_creator.to_non_ad();
         let mut pending = self.pending_controls();
-        let now = now();
-        pending.retain(|queued| queued.expires_at > now);
+        self.expire_pending_controls(&mut pending, now());
         let mut retained = VecDeque::with_capacity(pending.len());
         let mut matched = Vec::new();
         while let Some(queued) = pending.pop_front() {
@@ -3472,6 +3516,8 @@ impl CallRegistry {
     pub fn abort_all(&self) -> usize {
         self.ringing_calls().clear();
         self.pending_controls().clear();
+        // The connection is gone, so there is no sender left to answer.
+        self.take_discarded_initial_rekeys();
         let drained: Vec<CallEntry> = {
             let mut map = self.active_calls();
             // The relay is gone, so every session ends for the same reason. Set before the entries
@@ -4051,6 +4097,71 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    // An enc_rekey is answered with a receipt, never acked, so a buffered one that expires or is
+    // replaced before its offer registers must be handed back for its receipt.
+    #[test]
+    fn expired_or_replaced_pre_offer_rekeys_are_handed_back_for_a_receipt() {
+        let reg = CallRegistry::new();
+        let creator = Jid::new("111111111111111", Server::Lid);
+        assert!(reg.buffer_initial_group_control(initial_group_rekey(
+            "EXPIRED-GROUP",
+            "EXPIRED-EPOCH",
+            creator.clone().with_device(1),
+            32,
+        )));
+        assert!(reg.buffer_initial_group_control(initial_group_update(
+            "EXPIRED-GROUP",
+            "EXPIRED-UPDATE",
+            creator.clone().with_device(1),
+        )));
+        for queued in reg.pending_controls().iter_mut() {
+            queued.expires_at = crate::time::Instant::ZERO;
+        }
+        assert!(reg.take_discarded_initial_rekeys().is_empty());
+        assert!(
+            reg.take_initial_group_controls("EXPIRED-GROUP", &creator)
+                .is_empty()
+        );
+        let discarded = reg.take_discarded_initial_rekeys();
+        assert_eq!(
+            discarded
+                .iter()
+                .map(|call| call.stanza_id.as_str())
+                .collect::<Vec<_>>(),
+            ["EXPIRED-EPOCH"],
+            "only the expired enc_rekey owes a receipt"
+        );
+        assert!(reg.take_discarded_initial_rekeys().is_empty());
+
+        // A same-identity control that needs the room evicts the older epoch.
+        let big = MAX_PENDING_INITIAL_GROUP_CONTROL_BYTES / 2 + 1;
+        let small = MAX_PENDING_INITIAL_GROUP_CONTROL_BYTES / 4;
+        let fits = |len| {
+            pending_initial_group_control_retained_bytes(&initial_group_rekey(
+                "EVICTED-GROUP",
+                "PROBE",
+                creator.clone().with_device(1),
+                len,
+            )) <= MAX_PENDING_INITIAL_GROUP_CONTROL_BYTES
+        };
+        assert!(fits(big) && fits(small));
+        assert!(reg.buffer_initial_group_control(initial_group_rekey(
+            "EVICTED-GROUP",
+            "OLD-EPOCH",
+            creator.clone().with_device(1),
+            big,
+        )));
+        assert!(reg.buffer_initial_group_control(initial_group_rekey(
+            "EVICTED-GROUP",
+            "NEW-EPOCH",
+            creator.clone().with_device(1),
+            big,
+        )));
+        let evicted = reg.take_discarded_initial_rekeys();
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].stanza_id, "OLD-EPOCH");
     }
 
     fn group_relay(transaction_id: u32) -> GroupCallRelay {

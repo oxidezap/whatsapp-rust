@@ -87,10 +87,28 @@ impl StanzaHandler for CallHandler {
         // (WAWebHandleVoipCall, ack builder fed `payloadTag`).
         let mut typed_control_ack =
             typed_control_type.and_then(|action_type| build_call_control_ack(nr, action_type));
+        #[cfg(feature = "voip-control")]
         let mut typed_control_acked = false;
+        #[cfg(not(feature = "voip-control"))]
+        let typed_control_acked = false;
         if typed_control_type.is_some() {
             // These actions require a typed ACK. Never let the router send its generic ACK,
             // including when parsing fails or the typed send itself fails.
+            *cancelled = true;
+        }
+        // enc_rekey is receipt-bearing: WA Web never acks it, and answers with a receipt (or an
+        // enc_rekey_retry receipt) once it has tried to decrypt the epoch (WAWebHandleVoipCall
+        // ENC_REKEY branch returns NO_ACK). A stanza that fails to parse gets nothing at all
+        // (its parseCallNode failure also returns NO_ACK), so decide this before parsing.
+        #[cfg(feature = "voip-control")]
+        if nr.children().is_some_and(|children| {
+            children.iter().any(|child| {
+                matches!(
+                    CallActionTag::try_from(child.tag.as_ref()),
+                    Ok(CallActionTag::EncRekey)
+                )
+            })
+        }) {
             *cancelled = true;
         }
         match parse_call_stanza(nr) {
@@ -128,22 +146,16 @@ impl StanzaHandler for CallHandler {
                 ) {
                     // This is a transport receipt, independent of whether the authoritative
                     // transition later commits. Send it before Signal fanout can block for every
-                    // participant.
-                    typed_control_acked = true;
-                    if let Some(ack) = typed_control_ack.take()
-                        && let Err(error) = send_node_boxed(&client, ack).await
-                    {
-                        warn!(
-                            "call: failed to acknowledge group update before epoch fanout: {error}"
-                        );
+                    // participant. Without a routable id there is no ACK to send, and the
+                    // typed-ACK guard below leaves the update uncommitted.
+                    if let Some(ack) = typed_control_ack.take() {
+                        typed_control_acked = true;
+                        if let Err(error) = send_node_boxed(&client, ack).await {
+                            warn!(
+                                "call: failed to acknowledge group update before epoch fanout: {error}"
+                            );
+                        }
                     }
-                }
-                // enc_rekey is receipt-bearing: WA Web never acks it, and answers with a receipt
-                // (or an enc_rekey_retry receipt) once it has tried to decrypt the epoch
-                // (WAWebHandleVoipCall ENC_REKEY branch returns NO_ACK).
-                #[cfg(feature = "voip-control")]
-                if matches!(&call.action, CallAction::EncRekey { .. }) {
-                    *cancelled = true;
                 }
                 #[cfg(feature = "voip-control")]
                 let is_terminate = matches!(&call.action, CallAction::Terminate { .. });
@@ -309,6 +321,7 @@ impl StanzaHandler for CallHandler {
                                             call.action.call_creator(),
                                             || client.runtime.monotonic_time(),
                                         );
+                                    answer_discarded_initial_rekeys(&client).await;
                                     false
                                 }
                                 Ok(None) => true,
@@ -497,10 +510,12 @@ impl StanzaHandler for CallHandler {
                             if group_transition_generation.is_none() =>
                         {
                             let registry = client.call_registry();
-                            dispatch_call = if registry
+                            let buffered = registry
                                 .buffer_initial_group_control_with_now(call.clone(), || {
                                     client.runtime.monotonic_time()
-                                }) {
+                                });
+                            answer_discarded_initial_rekeys(&client).await;
+                            dispatch_call = if buffered {
                                 false
                             } else {
                                 apply_current_group_control(&client, &call).await
@@ -1439,6 +1454,15 @@ async fn answer_undecrypted_enc_rekey(client: &Client, call: &IncomingCall) {
     }
 }
 
+/// Confirm buffered `<enc_rekey>` controls the registry dropped before their
+/// offer registered, as for any other rekey dropped before its decrypt.
+#[cfg(feature = "voip-control")]
+async fn answer_discarded_initial_rekeys(client: &Client) {
+    for call in client.call_registry().take_discarded_initial_rekeys() {
+        answer_undecrypted_enc_rekey(client, &call).await;
+    }
+}
+
 #[cfg(feature = "voip-control")]
 async fn decrypt_group_epoch(
     client: &Client,
@@ -2373,6 +2397,76 @@ mod tests {
             Some(call_id)
         );
         assert!(child.attrs().optional_string("count").is_none());
+    }
+
+    // WA Web returns NO_ACK for a call stanza it cannot parse, and never acks an enc_rekey, so a
+    // malformed enc_rekey must get neither the router's generic ACK nor a receipt.
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn malformed_enc_rekey_gets_no_ack() {
+        let client = make_sending_client().await;
+        let call_id = "ENC-REKEY-MALFORMED";
+        let creator = enc_rekey_group(&client, call_id);
+        let stanza = NodeBuilder::new("call")
+            .attr("from", creator.clone().with_device(1))
+            .attr("id", "ENC-REKEY-MALFORMED-STANZA")
+            .children([NodeBuilder::new("enc_rekey")
+                .attr("call-id", call_id)
+                .attr("call-creator", creator)
+                .attr("transaction-id", "2")
+                .build()])
+            .build();
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&stanza), &mut cancelled)
+                .await
+        );
+        assert!(
+            cancelled,
+            "a malformed enc_rekey must not receive the router's generic ACK"
+        );
+    }
+
+    // A rekey-requesting group_update without a routable id cannot be acked, so it must stay
+    // uncommitted like any other typed control without an id.
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn rekey_group_update_without_id_is_left_uncommitted() {
+        let client = make_sending_client().await;
+        let call_id = "GROUP-UPDATE-NO-ID";
+        let creator = enc_rekey_group(&client, call_id);
+        let stanza = NodeBuilder::new("call")
+            .attr("from", creator.clone())
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("group_update")
+                .attr("call-id", call_id)
+                .attr("call-creator", creator)
+                .children([NodeBuilder::new("group_info")
+                    .attr("transaction-id", "2")
+                    .attr("connected-limit", "32")
+                    .attr("media", "audio")
+                    .attr("joinable", "1")
+                    .attr("rekey", "1")
+                    .build()])
+                .build()])
+            .build();
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&stanza), &mut cancelled)
+                .await
+        );
+        assert!(cancelled);
+        let transaction = client
+            .call_registry()
+            .group_state(call_id)
+            .and_then(|state| state.snapshot().map(|update| update.transaction_id));
+        assert_eq!(
+            transaction,
+            Some(1),
+            "an unacknowledgeable group_update must not commit"
+        );
     }
 
     // WA Web acks a non-receipt call action with type=<action tag> (WAWebHandleVoipCall).
