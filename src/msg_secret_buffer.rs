@@ -153,7 +153,6 @@ pub(crate) struct MsgSecretWriteBuffer {
     pending: Mutex<Pending>,
     #[cfg(test)]
     pending_limit: usize,
-    wasa: std::sync::OnceLock<Box<crate::client::wasa::WasaRootManager>>,
     failures: Mutex<SecretFlushReport>,
     /// Registered while holding `pending`, so a removal notification cannot
     /// race between a full-capacity check and the producer starting to wait.
@@ -199,7 +198,6 @@ impl MsgSecretWriteBuffer {
             pending: Mutex::new(HashMap::with_hasher(RandomState::new())),
             #[cfg(test)]
             pending_limit,
-            wasa: std::sync::OnceLock::new(),
             failures: Mutex::new(SecretFlushReport::default()),
             capacity_available: event_listener::Event::new(),
             sealed: AtomicBool::new(false),
@@ -210,14 +208,6 @@ impl MsgSecretWriteBuffer {
             #[cfg(test)]
             flushed_batches: AtomicU64::new(0),
         })
-    }
-
-    pub(crate) fn wasa(&self) -> &crate::client::wasa::WasaRootManager {
-        self.wasa.get_or_init(Box::default)
-    }
-
-    pub(crate) fn wasa_if_initialized(&self) -> Option<&crate::client::wasa::WasaRootManager> {
-        self.wasa.get().map(Box::as_ref)
     }
 
     fn pending_limit(&self) -> usize {

@@ -29,7 +29,7 @@ pub(crate) fn is_muse_bot(jid: &Jid) -> bool {
 
 impl super::Client {
     pub(crate) fn wasa(&self) -> &WasaRootManager {
-        self.msg_secret_buffer.wasa()
+        self.wasa.get_or_init(Box::default)
     }
 }
 
@@ -282,11 +282,11 @@ mod tests {
     #[tokio::test]
     async fn idle_wasa_state_stays_uninitialized_during_memory_reporting() {
         let client = crate::test_utils::create_test_client().await;
-        assert!(client.msg_secret_buffer.wasa_if_initialized().is_none());
+        assert!(client.wasa.get().is_none());
         let report = client.memory_report().await;
         assert_eq!(report.wasa_roots, 0);
         assert_eq!(report.wasa_pending_updates, 0);
-        assert!(client.msg_secret_buffer.wasa_if_initialized().is_none());
+        assert!(client.wasa.get().is_none());
     }
 
     #[tokio::test]

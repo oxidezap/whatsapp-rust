@@ -28,27 +28,24 @@ pub(super) fn msmsg_failure_reason(
 pub(super) const WASA_RECEIVE_COMMIT: &str = "WASA root publication";
 
 #[cfg(not(target_arch = "wasm32"))]
-type WasaSecretBuffer = Arc<crate::msg_secret_buffer::MsgSecretWriteBuffer>;
+type WasaReceiveClient = Arc<Client>;
 #[cfg(target_arch = "wasm32")]
-type WasaSecretBuffer =
-    send_wrapper::SendWrapper<Arc<crate::msg_secret_buffer::MsgSecretWriteBuffer>>;
+type WasaReceiveClient = send_wrapper::SendWrapper<Arc<Client>>;
 
 pub(super) struct WasaReceiveCommit {
-    secrets: WasaSecretBuffer,
-    persistence: Arc<crate::store::persistence_manager::PersistenceManager>,
+    client: WasaReceiveClient,
     info: Arc<MessageInfo>,
     padding_version: u8,
 }
 
 impl WasaReceiveCommit {
-    pub(super) fn new(client: &Client, info: &Arc<MessageInfo>, padding_version: u8) -> Self {
-        let secrets = Arc::clone(&client.msg_secret_buffer);
-        // The WASM executor polls the receive commit on the buffer's owning thread.
+    pub(super) fn new(client: &Arc<Client>, info: &Arc<MessageInfo>, padding_version: u8) -> Self {
+        let client = Arc::clone(client);
+        // The WASM executor polls the receive commit on the client's owning thread.
         #[cfg(target_arch = "wasm32")]
-        let secrets = send_wrapper::SendWrapper::new(secrets);
+        let client = send_wrapper::SendWrapper::new(client);
         Self {
-            secrets,
-            persistence: Arc::clone(&client.persistence_manager),
+            client,
             info: Arc::clone(info),
             padding_version,
         }
@@ -75,8 +72,8 @@ impl wacore::libsignal::protocol::ReceivePlaintextCommit for WasaReceiveCommit {
             return Ok(());
         };
         let info = &self.info;
-        let own_sender = self
-            .persistence
+        let persistence = &self.client.persistence_manager;
+        let own_sender = persistence
             .get_device_snapshot()
             .lid
             .as_ref()
@@ -89,10 +86,10 @@ impl wacore::libsignal::protocol::ReceivePlaintextCommit for WasaReceiveCommit {
             secret,
             live_ts: timestamp,
         };
-        self.secrets
+        self.client
             .wasa()
             .apply_update(
-                self.persistence.backend().as_ref(),
+                persistence.backend().as_ref(),
                 &target.to_string(),
                 update,
                 timestamp,
