@@ -6837,6 +6837,17 @@ mod tests {
                 .is_current(incoming.action.call_id(), generation),
             "conflicting media must fail before accepting or replacing the ringing generation"
         );
+        // The eager answers refuse the same offer instead of announcing a media mode.
+        for result in [
+            client.voip().preaccept_group_invite(&incoming).await,
+            client.voip().accept_group_invite(&incoming).await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(CallError::Response(message))
+                    if message == "group offer signaling and roster media modes differ"
+            ));
+        }
     }
 
     fn register_relayless_group_offer(client: &Client) -> IncomingCall {

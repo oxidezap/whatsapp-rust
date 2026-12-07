@@ -193,8 +193,15 @@ pub(crate) async fn answer_group_invite(
     else {
         return Err(CallError::NotAnOffer);
     };
-    if incoming.group.is_none() {
+    let Some(group) = incoming.group.as_deref() else {
         return Err(CallError::Media("offer is not an active group invitation"));
+    };
+    // The same check the media accept makes: the answer states a media mode, and the offer's
+    // signaling and roster must agree on which one.
+    if (group.media == "video") != *is_video {
+        return Err(CallError::Response(
+            "group offer signaling and roster media modes differ".to_string(),
+        ));
     }
     let registry = host.call_registry();
     let Some(retained_generation) = incoming.ringing_generation() else {
