@@ -11067,17 +11067,33 @@ async fn wasa_root_storage_failure_keeps_the_signal_carrier_retryable() {
     let ciphertext = sender
         .encrypt(&bob_addr, &MessageUtils::encode_and_pad(&msg))
         .await;
-    let receive = || {
+    let (recorder, _leases) = watch_enc_outcomes(&client);
+    let receive = |payloads| {
         client.clone().process_session_enc_batch(
-            vec![enc_payload_from_ciphertext(&ciphertext)],
+            payloads,
             &info,
             &sender.jid,
             DecryptFailMode::Show,
         )
     };
-    let rejected = receive().await;
+    let rejected = receive(vec![
+        enc_payload_from_ciphertext(&ciphertext),
+        enc_payload_at("msg", vec![0; 40], 1),
+    ])
+    .await;
     assert!(rejected.recovery_deferred);
     assert!(!rejected.decrypted);
+    assert_eq!(
+        recorder.failures(),
+        vec![
+            (
+                0,
+                Some("pkmsg".into()),
+                EncDecryptFailureReason::StorageFailure
+            ),
+            (1, Some("msg".into()), EncDecryptFailureReason::NotAttempted),
+        ]
+    );
     assert!(
         !client
             .signal_adapter()
@@ -11090,7 +11106,7 @@ async fn wasa_root_storage_failure_keeps_the_signal_carrier_retryable() {
 
     client.wasa.clear_cache(&bot);
     failed.store(false, Ordering::SeqCst);
-    let replayed = receive().await;
+    let replayed = receive(vec![enc_payload_from_ciphertext(&ciphertext)]).await;
     assert!(replayed.decrypted);
     assert!(!replayed.duplicate);
     let stored = client

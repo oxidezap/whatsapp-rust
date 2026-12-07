@@ -1986,9 +1986,8 @@ impl Client {
         enc_index: usize,
         enc_type: &'static str,
         error: SignalProtocolError,
+        remaining: &[EncPayload],
     ) {
-        outcome.had_failure = true;
-        outcome.recovery_deferred = true;
         self.report_enc_decrypt_failure(
             info,
             enc_index,
@@ -1996,6 +1995,18 @@ impl Client {
             EncDecryptFailureReason::StorageFailure,
         );
         warn!("Deferring receive after failed WASA root persistence: {error}");
+        self.defer_wasa_root_receive_tail(info, outcome, remaining);
+    }
+
+    fn defer_wasa_root_receive_tail(
+        &self,
+        info: &Arc<MessageInfo>,
+        outcome: &mut SessionBatchOutcome,
+        remaining: &[EncPayload],
+    ) {
+        outcome.had_failure = true;
+        outcome.recovery_deferred = true;
+        self.report_stanza_not_attempted(info, remaining, &[], &[]);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2229,7 +2240,14 @@ impl Client {
                     );
                 }
                 Err(e) if wasa_receive_commit_failed(&e) => {
-                    self.defer_wasa_root_receive(info, &mut outcome, enc_index, enc_type, e);
+                    self.defer_wasa_root_receive(
+                        info,
+                        &mut outcome,
+                        enc_index,
+                        enc_type,
+                        e,
+                        payloads_iter.as_slice(),
+                    );
                     break;
                 }
                 Err(e) => {
@@ -2490,6 +2508,7 @@ impl Client {
                                     enc_index,
                                     enc_type,
                                     retry_err,
+                                    payloads_iter.as_slice(),
                                 );
                                 break;
                             }
@@ -2547,8 +2566,11 @@ impl Client {
                                             outcome.duplicate = true;
                                         }
                                         MigrationDecryptResult::Deferred => {
-                                            outcome.recovery_deferred = true;
-                                            outcome.had_failure = true;
+                                            self.defer_wasa_root_receive_tail(
+                                                info,
+                                                &mut outcome,
+                                                payloads_iter.as_slice(),
+                                            );
                                             break;
                                         }
                                         MigrationDecryptResult::NotDecrypted(
@@ -2685,8 +2707,11 @@ impl Client {
                                 continue;
                             }
                             MigrationDecryptResult::Deferred => {
-                                outcome.recovery_deferred = true;
-                                outcome.had_failure = true;
+                                self.defer_wasa_root_receive_tail(
+                                    info,
+                                    &mut outcome,
+                                    payloads_iter.as_slice(),
+                                );
                                 break;
                             }
                             MigrationDecryptResult::NotDecrypted(reason, retry) => (reason, retry),
@@ -2756,8 +2781,11 @@ impl Client {
                                 continue;
                             }
                             MigrationDecryptResult::Deferred => {
-                                outcome.recovery_deferred = true;
-                                outcome.had_failure = true;
+                                self.defer_wasa_root_receive_tail(
+                                    info,
+                                    &mut outcome,
+                                    payloads_iter.as_slice(),
+                                );
                                 break;
                             }
                             MigrationDecryptResult::NotDecrypted(reason, retry) => (reason, retry),
@@ -2845,8 +2873,11 @@ impl Client {
                                 continue;
                             }
                             MigrationDecryptResult::Deferred => {
-                                outcome.recovery_deferred = true;
-                                outcome.had_failure = true;
+                                self.defer_wasa_root_receive_tail(
+                                    info,
+                                    &mut outcome,
+                                    payloads_iter.as_slice(),
+                                );
                                 break;
                             }
                             MigrationDecryptResult::NotDecrypted(reason, retry) => (reason, retry),
