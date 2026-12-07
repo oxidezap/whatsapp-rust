@@ -62,6 +62,49 @@ pub trait DirectCallHost: MaybeSendSync + 'static {
     async fn send_node(&self, node: Node) -> Result<(), CallError>;
     /// Register synchronously, before `send_node`, and unregister when the returned future drops.
     fn watch_ack(&self, id: &str) -> Result<CallAckFuture, CallError>;
+    /// The group-call capabilities of this host, when it has them. A host that returns `None`
+    /// keeps 1:1 calls only: group stanzas are refused by ingress and group builders fail.
+    fn as_group_host(&self) -> Option<&dyn GroupCallHost> {
+        None
+    }
+}
+
+/// How [`GroupCallHost::encrypt_for_devices`] treats a device that would need a pre-key message
+/// carrying a `<device-identity>` this host cannot attach (a companion without an ADV account).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DeviceKeyPolicy {
+    /// Leave such devices out, as a 1:1 or group offer does: they still ring and fetch the key
+    /// another way. Fails only when no device is left.
+    SkipUnverifiablePrekeys,
+    /// Fail the whole request, as an epoch fan-out must: every connected device needs the key.
+    RequireAll,
+}
+
+/// Group-call capabilities on top of [`DirectCallHost`]: device discovery, multi-device Signal
+/// encryption and the typed transport ack some group stanzas need before slow work begins.
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+pub trait GroupCallHost: DirectCallHost {
+    /// Send the generic transport `<ack>` for a received stanza now. Used when the engine must
+    /// acknowledge before a long operation (an epoch fan-out) and so owns that stanza's ack.
+    async fn send_ack(&self, node: &wacore_binary::NodeRef<'_>) -> Result<(), CallError>;
+    /// The sender's identity role, which decides whether a pkmsg must carry `<device-identity>`.
+    fn sender_identity_role(&self) -> wacore::send::SenderIdentityRole {
+        wacore::send::SenderIdentityRole::Companion
+    }
+    /// Every device of each user (usync), without hosted (Cloud API) companions.
+    async fn user_devices(&self, users: &[Jid]) -> Result<Vec<Jid>, CallError>;
+    /// The current members of a WhatsApp group, as user JIDs.
+    async fn group_participants(&self, group: &Jid) -> Result<Vec<Jid>, CallError>;
+    /// Assert Signal sessions and pairwise-encrypt `plaintext` for each device, committing ratchet
+    /// state before returning. `ring_devices` in the result is the input set.
+    async fn encrypt_for_devices(
+        &self,
+        devices: &[Jid],
+        plaintext: &[u8],
+        policy: DeviceKeyPolicy,
+    ) -> Result<DirectCallKeys, CallError>;
 }
 
 pub type CallAckFuture = BoxFuture<'static, Result<Node, CallError>>;
@@ -72,6 +115,12 @@ pub struct DirectCallState {
     pub(crate) call_registry: Arc<CallRegistry>,
     pub(crate) pending_outgoing_calls: Arc<Mutex<HashMap<String, super::facade::PendingOutgoing>>>,
     pub(crate) answer_transition_locks: OnceLock<[Arc<AsyncMutex<()>>; ANSWER_TRANSITION_LANES]>,
+    /// Admission snapshots that can race a call-link join ACK before its call id is registered.
+    /// Kept beside the registry so `wacore` never has to authorize a call it does not know.
+    pub(crate) pending_call_link_joins: Arc<Mutex<super::call_link_pending::PendingCallLinkJoins>>,
+    /// Serializes call-link joins until the ACK reveals which call id owns any admission state
+    /// buffered during the request, so a bounded overflow stays tied to one join.
+    pub(crate) pending_call_link_join_lane: AsyncMutex<()>,
 }
 
 impl DirectCallState {
@@ -81,6 +130,8 @@ impl DirectCallState {
             call_registry: registry,
             pending_outgoing_calls: Arc::new(Mutex::new(HashMap::new())),
             answer_transition_locks: OnceLock::new(),
+            pending_call_link_joins: Arc::new(Mutex::new(Default::default())),
+            pending_call_link_join_lane: AsyncMutex::new(()),
         }
     }
 

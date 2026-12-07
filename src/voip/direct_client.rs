@@ -9,7 +9,9 @@ use wacore::stanza::call::OfferDeviceKey;
 use wacore::stats::UnkeyableDevice;
 use wacore_binary::{Jid, Node, Server};
 
-use super::direct::{CallAckFuture, DirectCallHost, DirectCallKeys, DirectCallState};
+use super::direct::{
+    CallAckFuture, DeviceKeyPolicy, DirectCallHost, DirectCallKeys, DirectCallState, GroupCallHost,
+};
 use super::facade::{drop_hosted_devices, keep_non_pkmsg_devices};
 use crate::client::{CallError, Client};
 
@@ -115,50 +117,18 @@ impl DirectCallHost for Client {
         peer: &Jid,
         plaintext: &[u8],
     ) -> Result<DirectCallKeys, CallError> {
-        let sender_role = self.sending_identity_role();
-        sender_role
+        self.sending_identity_role()
             .validate()
             .map_err(|_| CallError::MissingDeviceIdentity)?;
         let epoch = self.call_state().epoch();
-        let mut devices = drop_hosted_devices(
-            self.signal()
-                .get_user_devices(std::slice::from_ref(peer))
-                .await
-                .map_err(|error| CallError::Setup(error.to_string()))?,
-        );
+        let devices = GroupCallHost::user_devices(self, std::slice::from_ref(peer)).await?;
         self.call_state().ensure_epoch(epoch)?;
-        if devices.is_empty() {
-            return Err(CallError::NoDevices);
-        }
-        let ring_devices = devices.clone();
-        if self
-            .persistence_manager()
-            .get_device_snapshot()
-            .account
-            .is_none()
-            && wacore::send::needs_device_identity_for_role(true, None, sender_role).is_err()
-        {
-            let lock_jids = self.build_session_lock_keys(&devices).await;
-            let guards = self.session_guards_for(&lock_jids).await;
-            self.call_state().ensure_epoch(epoch)?;
-            let mut would_pkmsg = Vec::with_capacity(devices.len());
-            for device in &devices {
-                self.call_state().ensure_epoch(epoch)?;
-                would_pkmsg.push(
-                    self.would_emit_pkmsg(device)
-                        .await
-                        .map_err(|error| CallError::Setup(error.to_string()))?,
-                );
-            }
-            drop(guards);
-            devices = keep_non_pkmsg_devices(devices, &would_pkmsg)?;
-        }
-        self.signal()
-            .assert_sessions(&devices)
-            .await
-            .map_err(|error| CallError::Setup(error.to_string()))?;
-        self.call_state().ensure_epoch(epoch)?;
-        encrypt_known_call_keys(self, &devices, &ring_devices, plaintext).await
+        self.encrypt_for_devices(
+            &devices,
+            plaintext,
+            DeviceKeyPolicy::SkipUnverifiablePrekeys,
+        )
+        .await
     }
 
     async fn decrypt(
@@ -203,6 +173,103 @@ impl DirectCallHost for Client {
                 .map(|node| node.to_owned_node())
                 .map_err(|error| CallError::Response(error.to_string()))
         }))
+    }
+
+    fn as_group_host(&self) -> Option<&dyn GroupCallHost> {
+        Some(self)
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl GroupCallHost for Client {
+    async fn send_ack(&self, node: &wacore_binary::NodeRef<'_>) -> Result<(), CallError> {
+        self.send_ack_for(node, None).await.map_err(Into::into)
+    }
+
+    fn sender_identity_role(&self) -> wacore::send::SenderIdentityRole {
+        self.sending_identity_role()
+    }
+
+    async fn user_devices(&self, users: &[Jid]) -> Result<Vec<Jid>, CallError> {
+        Ok(drop_hosted_devices(
+            self.signal()
+                .get_user_devices(users)
+                .await
+                .map_err(|error| CallError::Setup(error.to_string()))?,
+        ))
+    }
+
+    async fn group_participants(&self, group: &Jid) -> Result<Vec<Jid>, CallError> {
+        self.groups()
+            .routing_info(group)
+            .await
+            .map(|info| info.participants.clone())
+            .map_err(|error| CallError::Setup(error.to_string()))
+    }
+
+    async fn encrypt_for_devices(
+        &self,
+        devices: &[Jid],
+        plaintext: &[u8],
+        policy: DeviceKeyPolicy,
+    ) -> Result<DirectCallKeys, CallError> {
+        let sender_role = self.sending_identity_role();
+        sender_role
+            .validate()
+            .map_err(|_| CallError::MissingDeviceIdentity)?;
+        let epoch = self.call_state().epoch();
+        if devices.is_empty() {
+            return Err(CallError::NoDevices);
+        }
+        let ring_devices = devices.to_vec();
+        let mut devices = ring_devices.clone();
+        let needs_identity_check = self
+            .persistence_manager()
+            .get_device_snapshot()
+            .account
+            .is_none()
+            && wacore::send::needs_device_identity_for_role(true, None, sender_role).is_err();
+        // Skipping probes before sessions exist, so a device with no session counts as a pkmsg
+        // and is left out. Requiring all asserts first: the probe then sees the sessions the
+        // encrypt will use, and any pkmsg among them fails the request.
+        if policy == DeviceKeyPolicy::RequireAll {
+            self.signal()
+                .assert_sessions(&devices)
+                .await
+                .map_err(|error| CallError::Setup(error.to_string()))?;
+            self.call_state().ensure_epoch(epoch)?;
+        }
+        if needs_identity_check {
+            let lock_jids = self.build_session_lock_keys(&devices).await;
+            let guards = self.session_guards_for(&lock_jids).await;
+            self.call_state().ensure_epoch(epoch)?;
+            let mut would_pkmsg = Vec::with_capacity(devices.len());
+            for device in &devices {
+                self.call_state().ensure_epoch(epoch)?;
+                would_pkmsg.push(
+                    self.would_emit_pkmsg(device)
+                        .await
+                        .map_err(|error| CallError::Setup(error.to_string()))?,
+                );
+            }
+            drop(guards);
+            devices = match policy {
+                DeviceKeyPolicy::RequireAll if would_pkmsg.iter().any(|pkmsg| *pkmsg) => {
+                    return Err(CallError::MissingDeviceIdentity);
+                }
+                DeviceKeyPolicy::RequireAll => devices,
+                _ => keep_non_pkmsg_devices(devices, &would_pkmsg)?,
+            };
+        }
+        if policy != DeviceKeyPolicy::RequireAll {
+            self.signal()
+                .assert_sessions(&devices)
+                .await
+                .map_err(|error| CallError::Setup(error.to_string()))?;
+            self.call_state().ensure_epoch(epoch)?;
+        }
+        encrypt_known_call_keys(self, &devices, &ring_devices, plaintext).await
     }
 }
 

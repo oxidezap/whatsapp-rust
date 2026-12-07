@@ -19,14 +19,12 @@ use wacore::stanza::call::{
     CAPABILITY_STANDARD_OPUS_VIDEO_OFFER, CAPABILITY_VIDEO_OFFER, standard_opus_voip_settings,
 };
 use wacore::stanza::call::{
-    OfferDeviceKey, OfferParams, TerminateParams, VideoStateParams, build_offer, build_terminate,
-    build_video_state,
+    OfferParams, TerminateParams, VideoStateParams, build_offer, build_terminate, build_video_state,
 };
 use wacore::stanza::group_call::{
     GroupInviteOfferParams, InitialGroupOfferParams, build_group_invite_offer,
     build_initial_group_offer, parse_initial_group_call_ack,
 };
-use wacore::stats::UnkeyableDevice;
 use wacore::types::call::{CallAction, IncomingCall, VideoState};
 use wacore::types::group_call::{
     CallLinkMedia, GROUP_CALL_MAX_PARTICIPANTS, GROUP_CALL_MAX_REMOTE_PARTICIPANTS,
@@ -51,7 +49,7 @@ use wacore_binary::{Jid, JidExt as _, Server};
 use waproto::whatsapp as wa;
 use zeroize::{Zeroize, Zeroizing};
 
-use super::direct::{CallAckFuture, DirectCallHost, DirectCallKeys};
+use super::direct::{CallAckFuture, DeviceKeyPolicy, DirectCallHost, DirectCallKeys};
 use crate::client::{CallError, Client, ResponseWaiter};
 #[cfg(all(test, feature = "voip-engine-wacore"))]
 use crate::voip::audio::WA_FRAME_SAMPLES;
@@ -1693,12 +1691,20 @@ pub(crate) async fn fanout_group_epoch(
     client: &Client,
     update: &GroupCallUpdate,
 ) -> Result<GroupEpochFanout, CallError> {
-    let generation = client.call_registry().generation_of(&update.call_id);
-    fanout_group_epoch_for_generation(client, update, generation).await
+    fanout_group_epoch_host(client.direct_host()?, update).await
+}
+
+/// Host-generic group epoch fan-out. Needs a host that can encrypt for arbitrary devices.
+pub(crate) async fn fanout_group_epoch_host(
+    host: Arc<dyn DirectCallHost>,
+    update: &GroupCallUpdate,
+) -> Result<GroupEpochFanout, CallError> {
+    let generation = host.call_registry().generation_of(&update.call_id);
+    fanout_group_epoch_for_generation_host(host, update, generation).await
 }
 
 fn ensure_group_rekey_generation(
-    client: &Client,
+    client: &dyn DirectCallHost,
     call_id: &str,
     generation: Option<u64>,
 ) -> Result<(), CallError> {
@@ -1711,22 +1717,35 @@ fn ensure_group_rekey_generation(
     }
 }
 
+#[cfg(test)]
 async fn fanout_group_epoch_for_generation(
     client: &Client,
     update: &GroupCallUpdate,
     generation: Option<u64>,
 ) -> Result<GroupEpochFanout, CallError> {
+    fanout_group_epoch_for_generation_host(client.direct_host()?, update, generation).await
+}
+
+async fn fanout_group_epoch_for_generation_host(
+    host: Arc<dyn DirectCallHost>,
+    update: &GroupCallUpdate,
+    generation: Option<u64>,
+) -> Result<GroupEpochFanout, CallError> {
+    let client = &*host;
     ensure_group_rekey_generation(client, &update.call_id, generation)?;
     // The authoritative roster transaction is already committed before this fan-out starts. Any
     // preparation failure would make an identical redelivery stale, so own teardown from the first
     // fallible step instead of leaving the generation alive without its requested epoch.
-    let teardown = GroupRekeyTeardown::new(client, update, generation, true);
-    let sender_role = client.sending_identity_role();
+    let teardown = GroupRekeyTeardown::new(Arc::downgrade(&host), update, generation, true);
+    let group = client.as_group_host().ok_or(CallError::Media(
+        "group calls need a host implementing GroupCallHost",
+    ))?;
+    let sender_role = group.sender_identity_role();
     sender_role
         .validate()
         .map_err(|_| CallError::MissingDeviceIdentity)?;
-    let own_lid = client.lid().ok_or(CallError::Media("no own LID"))?;
-    let own_pn = client.pn();
+    let own_lid = client.own_lid().ok_or(CallError::Media("no own LID"))?;
+    let own_pn = client.own_pn();
     let mut seen = std::collections::HashSet::new();
     let recipients = update
         .participants
@@ -1743,14 +1762,6 @@ async fn fanout_group_epoch_for_generation(
         })
         .map(|device| device.jid.clone())
         .collect::<Vec<_>>();
-    if !recipients.is_empty() {
-        client
-            .signal()
-            .assert_sessions(&recipients)
-            .await
-            .map_err(|error| CallError::Setup(error.to_string()))?;
-    }
-    ensure_group_rekey_generation(client, &update.call_id, generation)?;
 
     let raw_epoch = Zeroizing::new(rand::random::<[u8; 32]>().to_vec());
     let mut message = {
@@ -1774,55 +1785,11 @@ async fn fanout_group_epoch_for_generation(
             teardown,
         });
     }
-    let device = client.persistence_manager().get_device_snapshot();
-    let encrypted = {
-        let lock_jids = client.build_session_lock_keys(&recipients).await;
-        let session_guards = client.session_guards_for(&lock_jids).await;
-        if device.account.is_none()
-            && wacore::send::needs_device_identity_for_role(true, None, sender_role).is_err()
-        {
-            for recipient in &recipients {
-                if client
-                    .would_emit_pkmsg(recipient)
-                    .await
-                    .map_err(|error| CallError::Setup(error.to_string()))?
-                {
-                    return Err(CallError::MissingDeviceIdentity);
-                }
-            }
-        }
-        let plan = wacore::send::SessionPlan::assume_ready(recipients.len());
-        let mut adapter = client.signal_adapter().with_session_fence(session_guards);
-        let mut stores = adapter.as_signal_stores();
-        wacore::send::encrypt_for_devices_with_sessions_raw(
-            &*client.runtime,
-            &mut stores,
-            &recipients,
-            &padded,
-            plan,
-        )
-        .await
-    };
-    // This path asserts sessions upstream instead of establishing them, so
-    // nothing else has counted a device the fan-out could not encrypt for.
-    // Recorded before the checks below, which can return early.
-    client
-        .stats
-        .record_unkeyable_devices(UnkeyableDevice::Encrypt, encrypted.unkeyed_at_encrypt);
-    ensure_group_rekey_generation(client, &update.call_id, generation)?;
-    let device_identity = wacore::send::needs_device_identity_for_role(
-        encrypted.includes_prekey_message,
-        device.account.as_deref(),
-        sender_role,
-    )
-    .map_err(|_| CallError::MissingDeviceIdentity)?;
-    let encrypted =
-        wacore::session_engine::publication::PreparedSignal::new(encrypted).begin_commit();
-    let confirmation = client
-        .confirm_signal_state_pre_wire(None)
-        .await
-        .map_err(|error| CallError::Setup(error.to_string()))?;
-    let encrypted = encrypted.confirm(confirmation).into_payload();
+    // Every connected device must receive the epoch, so a device that would need a pre-key
+    // message we cannot validate fails the fan-out instead of being dropped from it.
+    let encrypted = group
+        .encrypt_for_devices(&recipients, &padded, DeviceKeyPolicy::RequireAll)
+        .await?;
     ensure_group_rekey_generation(client, &update.call_id, generation)?;
     publish_group_epoch_ciphertexts(
         client,
@@ -1830,7 +1797,6 @@ async fn fanout_group_epoch_for_generation(
         generation,
         &recipients,
         &encrypted,
-        device_identity.as_deref(),
         sender_role,
     )
     .await?;
@@ -1845,25 +1811,24 @@ fn same_device_identity(left: &Jid, right: &Jid) -> bool {
 }
 
 async fn publish_group_epoch_ciphertexts(
-    client: &Client,
+    client: &dyn DirectCallHost,
     update: &GroupCallUpdate,
     generation: Option<u64>,
     recipients: &[Jid],
-    encrypted: &wacore::send::EncryptForDevicesRaw,
-    device_identity: Option<&[u8]>,
+    encrypted: &DirectCallKeys,
     sender_role: wacore::send::SenderIdentityRole,
 ) -> Result<(), CallError> {
-    let complete = encrypted.devices.len() == recipients.len()
+    let complete = encrypted.device_keys.len() == recipients.len()
         && recipients.iter().all(|recipient| {
             encrypted
-                .devices
+                .device_keys
                 .iter()
                 .any(|encrypted| encrypted.device_jid == *recipient)
         });
     let mut nodes = Vec::with_capacity(recipients.len());
     for recipient in recipients {
-        let Some(encrypted) = encrypted
-            .devices
+        let Some(device_key) = encrypted
+            .device_keys
             .iter()
             .find(|encrypted| encrypted.device_jid == *recipient)
         else {
@@ -1877,12 +1842,8 @@ async fn publish_group_epoch_ciphertexts(
                     to: recipient,
                     call_creator: &update.call_creator,
                     transaction_id: update.transaction_id,
-                    device_key: &OfferDeviceKey {
-                        device_jid: encrypted.device_jid.clone(),
-                        ciphertext: encrypted.ciphertext.clone(),
-                        enc_type: encrypted.enc_type.to_string(),
-                    },
-                    device_identity,
+                    device_key,
+                    device_identity: encrypted.device_identity.as_deref(),
                 },
                 sender_role,
             )
@@ -3071,7 +3032,7 @@ struct GroupOfferTeardown {
 }
 
 struct GroupRekeyTeardown {
-    client: std::sync::Weak<Client>,
+    client: std::sync::Weak<dyn DirectCallHost>,
     call_id: String,
     call_creator: Jid,
     generation: Option<u64>,
@@ -3080,13 +3041,13 @@ struct GroupRekeyTeardown {
 
 impl GroupRekeyTeardown {
     fn new(
-        client: &Client,
+        client: std::sync::Weak<dyn DirectCallHost>,
         update: &GroupCallUpdate,
         generation: Option<u64>,
         armed: bool,
     ) -> Self {
         Self {
-            client: client_weak(client),
+            client,
             call_id: update.call_id.clone(),
             call_creator: update.call_creator.clone(),
             generation,
@@ -3099,10 +3060,14 @@ impl GroupRekeyTeardown {
     }
 }
 
-fn claim_group_rekey_generation(client: &Client, call_id: &str, generation: Option<u64>) -> bool {
+fn claim_group_rekey_generation(
+    client: &dyn DirectCallHost,
+    call_id: &str,
+    generation: Option<u64>,
+) -> bool {
     generation.is_none_or(|generation| {
         let pending = take_pending_if_current(
-            &client.voip_state().pending_outgoing_calls,
+            &client.call_state().pending_outgoing_calls,
             call_id,
             generation,
         );
@@ -3127,10 +3092,10 @@ impl Drop for GroupRekeyTeardown {
         let call_id = self.call_id.clone();
         let call_creator = self.call_creator.clone();
         let generation = self.generation;
-        let transition = client.answer_transition_lock(&call_id);
-        let runtime = client.runtime.clone();
+        let transition = client.call_state().transition(&call_id);
+        let runtime = client.runtime();
         if let Some(transition) = transition.try_lock_arc() {
-            if !claim_group_rekey_generation(&client, &call_id, generation) {
+            if !claim_group_rekey_generation(&*client, &call_id, generation) {
                 return;
             }
             runtime
@@ -3145,7 +3110,7 @@ impl Drop for GroupRekeyTeardown {
         runtime
             .spawn(Box::pin(async move {
                 let _transition = transition.lock_arc().await;
-                if !claim_group_rekey_generation(&client, &call_id, generation) {
+                if !claim_group_rekey_generation(&*client, &call_id, generation) {
                     return;
                 }
                 let target = Jid::new(&call_id, Server::Call);
@@ -10198,29 +10163,24 @@ mod tests {
         ];
         let update = rekey_update(&client, &recipients);
         let generation = register_group_update(&client, &update);
-        let encrypted = wacore::send::EncryptForDevicesRaw {
-            devices: vec![wacore::send::EncryptedDevice {
+        // One of the two recipients has no ciphertext, which is the drop this fixture is about.
+        let encrypted = DirectCallKeys {
+            device_keys: vec![wacore::stanza::call::OfferDeviceKey {
                 device_jid: recipients[0].clone(),
-                enc_type: "msg",
-                is_prekey: false,
+                enc_type: "msg".into(),
                 ciphertext: vec![7; 32],
             }],
-            includes_prekey_message: false,
-            had_unregistered_device: false,
-            rejected_devices: Vec::new(),
-            // One of the two recipients has no ciphertext, which is the drop
-            // this fixture is about.
-            unkeyed_at_encrypt: 1,
+            ring_devices: recipients.to_vec(),
+            device_identity: None,
         };
 
         assert!(matches!(
             publish_group_epoch_ciphertexts(
-                &client,
+                &*client,
                 &update,
                 Some(generation),
                 &recipients,
                 &encrypted,
-                None,
                 wacore::send::SenderIdentityRole::Companion,
             )
             .await,
@@ -10331,7 +10291,9 @@ mod tests {
         let (client, _) = make_sending_client().await;
         let update = rekey_update(&client, &[]);
         let generation = register_group_update(&client, &update);
-        let mut teardown = GroupRekeyTeardown::new(&client, &update, Some(generation), true);
+        let host = client.direct_host().expect("host");
+        let mut teardown =
+            GroupRekeyTeardown::new(Arc::downgrade(&host), &update, Some(generation), true);
 
         let transition = tokio::time::timeout(
             Duration::from_millis(50),
@@ -10355,8 +10317,9 @@ mod tests {
         install_noise_transport(&client, transport).await;
         let update = rekey_update(&client, &[]);
         let stale_generation = register_group_update(&client, &update);
+        let host = client.direct_host().expect("host");
         drop(GroupRekeyTeardown::new(
-            &client,
+            Arc::downgrade(&host),
             &update,
             Some(stale_generation),
             true,
