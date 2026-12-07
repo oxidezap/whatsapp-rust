@@ -782,25 +782,75 @@ mod tests {
         );
     }
 
+    /// The media pipeline a remote participant on `device` sends with, under the group epoch.
+    fn participant_audio(device: &str, epoch: &[u8]) -> wacore::voip::session::MediaPipeline {
+        use wacore::voip::ssrc;
+        let id = ssrc::format_e2e_srtp_participant_id(device);
+        wacore::voip::session::MediaPipeline::new(&wacore::voip::session::MediaPipelineParams {
+            call_key: epoch,
+            self_lid: device,
+            peer_lid: "1:0@lid",
+            ssrc: ssrc::derive_wasm_participant_ssrc("SEAM-1", &id, 0),
+            samples_per_packet: MediaAudioFormat::OPUS_16KHZ_60MS.rtp_timestamp_step,
+            warp_mi_tag_len: 4,
+        })
+        .expect("participant audio pipeline")
+    }
+
     #[test]
-    fn a_group_engine_keeps_the_installed_factory_for_its_participants() {
+    fn a_group_engine_mints_each_participant_a_decoder_from_the_installed_factory() {
+        use wacore::types::group_call::{GroupCallDevice, GroupCallParticipant};
+        use wacore::voip::engine::Input;
+
         let codecs = CountingCodecs::default();
         let shared: SharedAudioCodecFactory = Arc::new(codecs.clone());
+        let mut update = group_update();
+        for (user, pid) in [("2", 2), ("3", 3)] {
+            let jid = wacore_binary::Jid::new(user, wacore_binary::Server::Lid);
+            let mut device = GroupCallDevice::new(jid.clone());
+            device.pid = Some(pid);
+            let mut participant = GroupCallParticipant::new(jid, vec![device]);
+            participant.state = Some("connected".to_string());
+            update.participants.push(participant);
+        }
         let mut spec = spec();
         spec.enable_media = true;
-        spec.audio.io = MediaAudioIo::Encoded;
+        spec.audio.format = MediaAudioFormat::OPUS_16KHZ_60MS;
+        spec.audio.io = MediaAudioIo::Pcm;
         spec.group = Some(
             MediaGroupSpec::builder()
                 .call_creator(wacore_binary::Jid::new("1", wacore_binary::Server::Lid))
                 .self_jid(wacore_binary::Jid::new("1", wacore_binary::Server::Lid))
-                .initial_update(group_update())
+                .initial_update(update)
                 .build(),
         );
-        let engine =
+        let mut engine =
             build_engine(spec, tx_ids(), Some(&shared)).expect("a group spec builds an engine");
-        assert!(engine.is_group());
-        // Participant decoders are minted when each is first heard, not at build time.
-        assert_eq!(codecs.created(), 1);
+        let epoch = [0x42u8; 32];
+        engine
+            .apply_group_raw_epoch(1, &epoch)
+            .expect("install the epoch");
+        assert_eq!(codecs.created(), 1, "only the direct path's codec at build");
+
+        let mut speakers = [
+            participant_audio("2:0@lid", &epoch),
+            participant_audio("3:0@lid", &epoch),
+        ];
+        for frame in 0..2u64 {
+            for speaker in &mut speakers {
+                let packet = speaker.protect_audio(&[0xE8, 0x11, 0x22, 0x33]);
+                engine.handle_input(100 + frame * 60, Input::RelayPacket(&packet));
+            }
+        }
+
+        let stats = engine.media_stats();
+        assert_eq!(stats.audio_frames_without_decoder, 0);
+        assert_eq!(stats.foreign_frames_decoded, 4);
+        assert_eq!(
+            codecs.created(),
+            3,
+            "one decoder per participant on first hearing, kept for their later frames"
+        );
     }
 
     #[tokio::test]
