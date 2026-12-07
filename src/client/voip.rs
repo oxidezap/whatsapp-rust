@@ -2170,7 +2170,14 @@ fn call_link_url_path(value: &str) -> Option<&str> {
     let regional = host
         .strip_prefix("call.")
         .and_then(|host| host.strip_suffix(".whatsapp.com"))
-        .is_some_and(|region| !region.is_empty() && !region.contains('/'));
+        // Hostname characters only: `call.us@chat.whatsapp.com` is userinfo
+        // in front of `chat.whatsapp.com`, and a `:` would carry a port.
+        .is_some_and(|region| {
+            !region.is_empty()
+                && region
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        });
     (host == "call.whatsapp.com" || regional).then_some(path)
 }
 
@@ -2396,6 +2403,16 @@ mod tests {
             )
             .is_err()
         );
+        // A userinfo prefix makes the real host chat.whatsapp.com, not a region.
+        for url in [
+            "https://call.us@chat.whatsapp.com/voice/TESTTOKEN",
+            "https://call.us:443.whatsapp.com/voice/TESTTOKEN",
+        ] {
+            assert!(
+                super::normalize_call_link_token(url, CallLinkMedia::Audio).is_err(),
+                "{url}"
+            );
+        }
         let link = wacore::types::group_call::CallLink::builder()
             .token("TESTTOKEN".to_string())
             .media(CallLinkMedia::Audio)
