@@ -122,6 +122,13 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, Cal
         })?;
 
     let is_offer = action_tag == CallActionTag::Offer;
+    // WA Web's offer parser reads `is_call_ended` and its route marks such an offer stale, so it
+    // never rings (`WAWebVoipCallOfferStanzaParser`, `WAWebVoipIncomingOfferRoute`).
+    let call_ended = is_offer
+        && child
+            .attrs()
+            .optional_string("is_call_ended")
+            .is_some_and(|value| value == "1");
     let caller_username = if is_offer {
         child
             .attrs()
@@ -172,6 +179,7 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, Cal
         .maybe_recipient(recipient)
         .maybe_timestamp(timestamp)
         .offline(offline)
+        .call_ended(call_ended)
         .action(action)
         .maybe_relay_latency(relay_latency)
         .maybe_caller_username(caller_username)
@@ -2611,6 +2619,40 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .offline
+        );
+    }
+
+    #[test]
+    fn ended_offer_flag() {
+        // An offer marked `is_call_ended="1"` is the record of a call that already ended. WA Web's
+        // offer parser reads the flag and its route never rings such an offer.
+        let ended_node = NodeBuilder::new("call")
+            .attr("from", fake_caller_lid())
+            .attr("id", "S")
+            .attr("t", "1766847151")
+            .children([offer_builder_base()
+                .attr("is_call_ended", "1")
+                .attr("terminate_reason", "accepted_elsewhere")
+                .build()])
+            .build();
+        assert!(
+            parse_call_stanza(&as_ref(&ended_node))
+                .unwrap()
+                .unwrap()
+                .call_ended
+        );
+
+        let live_node = NodeBuilder::new("call")
+            .attr("from", fake_caller_lid())
+            .attr("id", "S")
+            .attr("t", "1766847151")
+            .children([offer_builder_base().build()])
+            .build();
+        assert!(
+            !parse_call_stanza(&as_ref(&live_node))
+                .unwrap()
+                .unwrap()
+                .call_ended
         );
     }
 

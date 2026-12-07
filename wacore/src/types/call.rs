@@ -317,6 +317,12 @@ pub struct IncomingCall {
     )]
     pub timestamp: Option<Timestamp>,
     pub offline: bool,
+    /// The `<offer>` carried `is_call_ended="1"`: the server's record of a call that has already
+    /// ended, not a live one. WA Web routes it as stale and never rings it
+    /// (`WAWebVoipIncomingOfferRoute`).
+    #[builder(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub call_ended: bool,
     pub action: CallAction,
     /// Peer measurements retained as metadata, never as trusted transport destinations.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -371,8 +377,9 @@ pub struct IncomingCall {
 }
 
 /// A call that must NOT ring: surfaced instead of [`IncomingCall`] so a consumer cannot auto-accept
-/// it. Currently this is an offer the server replayed from the offline queue on reconnect (the
-/// `<call>` carried the `offline` attribute) -- the call is long dead (no relay, not connectable).
+/// it. This is an offer the server replayed from the offline queue on reconnect (the `<call>`
+/// carried the `offline` attribute) -- the call is long dead (no relay, not connectable) -- or an
+/// offer already marked `is_call_ended="1"`.
 /// Mirrors WA Web's `cancel_call` + `missed_call` path for `offerReceivedWhileOffline`.
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
@@ -408,6 +415,8 @@ pub enum MissedReason {
     /// A `<terminate>` arrived for an incoming call we never answered (the peer gave up). Mirrors WA
     /// Web's "missed" call-log outcome for an unanswered call.
     Remote,
+    /// The offer arrived already marked ended (`is_call_ended="1"`), so it was never live here.
+    Ended,
 }
 
 /// An incoming call we were ringing for was resolved on ANOTHER of our devices (multi-device): the
