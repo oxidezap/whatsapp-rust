@@ -115,6 +115,10 @@ mod tests {
 
     #[test]
     fn test_build_handshake_header_without_edge_routing() {
+        let (borrowed, used_routing) = handshake_header(None);
+        assert!(!used_routing);
+        assert!(matches!(borrowed, Cow::Borrowed(bytes) if bytes == WA_CONN_HEADER));
+
         let (header, used) = build_handshake_header(None);
         assert_eq!(header, WA_CONN_HEADER.to_vec());
         assert!(!used);
@@ -122,17 +126,29 @@ mod tests {
 
     #[test]
     fn test_build_handshake_header_with_edge_routing() {
-        let routing = vec![0x01, 0x02, 0x03];
+        let routing = [0x01, 0x02, 0x03];
+        let expected = [
+            b"ED\x00\x01\x00\x00\x03\x01\x02\x03".as_slice(),
+            &WA_CONN_HEADER,
+        ]
+        .concat();
+        let (owned, used_routing) = handshake_header(Some(&routing));
+        assert!(used_routing);
+        assert!(matches!(owned, Cow::Owned(bytes) if bytes == expected));
+
         let (header, used) = build_handshake_header(Some(&routing));
 
         assert!(used);
-        assert!(header.starts_with(b"ED\x00\x01"));
-        assert!(header.ends_with(&WA_CONN_HEADER));
+        assert_eq!(header, expected);
     }
 
     #[test]
     fn test_build_handshake_header_with_oversized_routing() {
         let routing = vec![0x00; MAX_EDGE_ROUTING_LEN + 1];
+        let (borrowed, used_routing) = handshake_header(Some(&routing));
+        assert!(!used_routing);
+        assert!(matches!(borrowed, Cow::Borrowed(bytes) if bytes == WA_CONN_HEADER));
+
         let (header, used) = build_handshake_header(Some(&routing));
 
         assert!(!used);
