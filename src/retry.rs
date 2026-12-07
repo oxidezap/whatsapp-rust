@@ -201,6 +201,17 @@ fn group_history_retry_audience_requires_opt_in() {
     ));
 }
 
+fn same_history_address(left: &Jid, right: &Jid) -> bool {
+    left.server == right.server && left.user == right.user
+}
+
+fn history_requester_is_owner(jid: &Jid, own_pn: Option<&Jid>, own_lid: Option<&Jid>) -> bool {
+    own_pn
+        .into_iter()
+        .chain(own_lid)
+        .any(|own| same_history_address(own, jid))
+}
+
 fn history_retry_recipient_allowed(
     metadata: &wa::message::MessageHistoryMetadata,
     requesters: &[Jid],
@@ -213,20 +224,20 @@ fn history_retry_recipient_allowed(
     // Full metadata verifies the sender's membership; routing may omit it.
     if requesters
         .iter()
-        .any(|jid| is_own_account_jid(jid, own_pn, own_lid))
+        .any(|jid| history_requester_is_owner(jid, own_pn, own_lid))
     {
         return !requesters.iter().any(|requester| {
             own_pn
                 .into_iter()
                 .chain(own_lid)
-                .any(|own| requester.is_same_user_as(own) && requester.device == own.device)
+                .any(|own| same_history_address(requester, own) && requester.device == own.device)
         });
     }
     metadata.history_receivers.iter().any(|receiver| {
         receiver.parse::<Jid>().is_ok_and(|receiver| {
             requesters
                 .iter()
-                .any(|jid| jid.server == receiver.server && jid.user == receiver.user)
+                .any(|jid| same_history_address(jid, &receiver))
         })
     })
 }
@@ -274,7 +285,7 @@ fn validate_history_bundle_audience(
 ) -> Result<Option<u64>, RetryPrepareError> {
     if recipients
         .iter()
-        .any(|jid| is_own_account_jid(jid, own_pn, own_lid))
+        .any(|jid| history_requester_is_owner(jid, own_pn, own_lid))
     {
         return Ok(None);
     }
