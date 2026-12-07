@@ -3069,19 +3069,6 @@ impl Client {
                 "group-direct send requires a group and at least one recipient".into(),
             )));
         }
-        // Record the payload kind before any await: a later retry receipt
-        // on a cache miss must still know bundles are pairwise.
-        self.note_history_payload(
-            to.clone(),
-            message_id.to_owned(),
-            if message.message_history_bundle.is_unset() {
-                crate::retry::HistoryPayloadKind::Notice
-            } else {
-                crate::retry::HistoryPayloadKind::Bundle
-            },
-            mode,
-            message,
-        );
         let sent_at = SendInstant::from_runtime(&self.runtime);
         let request_id = message_id.to_owned();
         let Some((ack_receiver, ack_generation)) = self.try_register_ack_waiter(&request_id) else {
@@ -3097,7 +3084,11 @@ impl Client {
             scheduled: None,
             repair: None,
         };
-        let recipient_fanout = match self
+        let (send_observer, retry_commit) = self
+            .prepare_history_retry_observer(to, message_id, message, mode)
+            .await
+            .map_err(GroupDirectSendError::Send)?;
+        let sent = self
             .send_message_impl(
                 to.clone(),
                 message,
@@ -3110,18 +3101,15 @@ impl Client {
                     group_history_notice: recipients.is_none(),
                     group_history_mode: mode,
                     caller_ack: Some(&mut ack_context),
+                    send_observer: Some(send_observer),
                     group_metadata_freshness: crate::cache::Freshness::Refresh,
                     device_freshness: crate::cache::Freshness::Refresh,
                     ..Default::default()
                 },
             )
-            .await
-        {
-            Ok(fanout) => fanout,
-            Err(error) => {
-                return Err(GroupDirectSendError::Send(error));
-            }
-        };
+            .await;
+        drop(retry_commit.lock().await);
+        let recipient_fanout = sent.map_err(GroupDirectSendError::Send)?;
 
         let ack_result = wacore::runtime::timeout(
             &*self.runtime,
@@ -3414,7 +3402,7 @@ impl Client {
         // frame stays small (prologue + epilogue), and a DM send never
         // allocates the group branch's state machine, which dominated the old
         // single-future layout.
-        let skip_retry_cache = borrowed_message_id || is_scheduled;
+        let skip_retry_cache = borrowed_message_id || is_scheduled || group_history_notice;
         let SendBranchOutput {
             node: stanza_to_send,
             msg_secret: mut outbound_msg_secret,
@@ -4552,8 +4540,6 @@ impl Client {
             .message_context_info
             .is_unset()
             .then(|| std::sync::Arc::new(waproto::codec::message_to_vec(message)));
-        self.add_recent_message(to, request_id, message, shared_content.clone())
-            .await;
         let mut store_adapter = self.signal_adapter().with_session_fence(session_guards);
         let mut stores = store_adapter.as_signal_stores();
         let mut prepared = wacore::send::prepare_dm_stanza(

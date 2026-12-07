@@ -170,6 +170,15 @@ pub struct PreparedGroupHistoryShare {
     pub(crate) kind: GroupHistoryShareKind,
     pub(crate) owner_pn: Option<Jid>,
     pub(crate) owner_lid: Option<Jid>,
+    delivery: Arc<async_lock::Mutex<GroupHistoryDeliveryStage>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+enum GroupHistoryDeliveryStage {
+    #[default]
+    Bundle,
+    Notice,
+    Complete,
 }
 
 impl std::fmt::Debug for PreparedGroupHistoryShare {
@@ -2601,6 +2610,7 @@ impl<'a> Groups<'a> {
             kind: GroupHistoryShareKind::DirectAdd,
             owner_pn,
             owner_lid,
+            delivery: Default::default(),
         }))
     }
 
@@ -2812,6 +2822,7 @@ impl<'a> Groups<'a> {
             kind,
             owner_pn,
             owner_lid,
+            delivery: Default::default(),
         }))
     }
 
@@ -2826,6 +2837,7 @@ impl<'a> Groups<'a> {
         &self,
         prepared: &PreparedGroupHistoryShare,
     ) -> GroupHistoryShareOutcome {
+        let mut delivery = prepared.delivery.lock().await;
         let device_snapshot = self.client.persistence_manager.get_device_snapshot();
         if !account_matches_owner(
             &device_snapshot,
@@ -2833,6 +2845,13 @@ impl<'a> Groups<'a> {
             prepared.owner_lid.as_ref(),
         ) {
             return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SenderNotAuthorized);
+        }
+        if *delivery == GroupHistoryDeliveryStage::Complete {
+            return GroupHistoryShareOutcome::Shared {
+                bundle_message_id: prepared.bundle_message_id.clone(),
+                notice_message_id: prepared.notice_message_id.clone(),
+                message_count: prepared.message_count,
+            };
         }
         if !notice_receivers_match(&prepared.notice_message, &prepared.recipients) {
             return GroupHistoryShareOutcome::Skipped(
@@ -2871,38 +2890,42 @@ impl<'a> Groups<'a> {
             return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SenderNotAuthorized);
         }
 
-        let audience_valid = match post_join_window {
-            None => {
-                !prepared.recipients.is_empty()
-                    && prepared.recipients.iter().all(|recipient| {
-                        current_metadata.participants.iter().any(|member| {
-                            group_participant_matches_jid(member, recipient)
-                                && member
-                                    .details
-                                    .as_ref()
-                                    .is_none_or(|details| details.group_history_sent != Some(true))
+        if *delivery == GroupHistoryDeliveryStage::Bundle {
+            let audience_valid = match post_join_window {
+                None => {
+                    !prepared.recipients.is_empty()
+                        && prepared.recipients.iter().all(|recipient| {
+                            current_metadata.participants.iter().any(|member| {
+                                group_participant_matches_jid(member, recipient)
+                                    && member.details.as_ref().is_none_or(|details| {
+                                        details.group_history_sent != Some(true)
+                                    })
+                            })
                         })
-                    })
+                }
+                Some((threshold, newest_timestamp)) => group_history_post_join_audience_is_current(
+                    &current_metadata.participants,
+                    &prepared.recipients,
+                    device_snapshot.pn.as_ref(),
+                    device_snapshot.lid.as_ref(),
+                    now,
+                    threshold,
+                    newest_timestamp,
+                ),
+            };
+            if !audience_valid {
+                return GroupHistoryShareOutcome::Skipped(
+                    GroupHistorySkipReason::NoOptedInSuccessfulRecipients,
+                );
             }
-            Some((threshold, newest_timestamp)) => group_history_post_join_audience_is_current(
-                &current_metadata.participants,
-                &prepared.recipients,
-                device_snapshot.pn.as_ref(),
-                device_snapshot.lid.as_ref(),
-                now,
-                threshold,
-                newest_timestamp,
-            ),
-        };
-        if !audience_valid {
-            return GroupHistoryShareOutcome::Skipped(
-                GroupHistorySkipReason::NoOptedInSuccessfulRecipients,
-            );
-        }
-        if prepared.message_count > current_limits.max_messages
-            || prepared.oldest_timestamp < now.saturating_sub(current_limits.time_window_seconds)
-        {
-            return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::NoEligibleMessages);
+            if prepared.message_count > current_limits.max_messages
+                || prepared.oldest_timestamp
+                    < now.saturating_sub(current_limits.time_window_seconds)
+            {
+                return GroupHistoryShareOutcome::Skipped(
+                    GroupHistorySkipReason::NoEligibleMessages,
+                );
+            }
         }
         let Some(history_metadata) = prepared
             .notice_message
@@ -2930,7 +2953,7 @@ impl<'a> Groups<'a> {
             prepared.owner_pn.clone(),
             prepared.owner_lid.clone(),
         );
-        self.drive_group_history_delivery(&prepared.group, &retry, current_limits, false)
+        self.drive_group_history_delivery(&prepared.group, &retry, current_limits, &mut delivery)
             .await
     }
 
@@ -2958,10 +2981,10 @@ impl<'a> Groups<'a> {
         group: &Jid,
         retry: &GroupHistoryRetryToken,
         limits: GroupHistoryLimits,
-        start_at_notice: bool,
+        delivery: &mut GroupHistoryDeliveryStage,
     ) -> GroupHistoryShareOutcome {
-        let mut notice_stage = start_at_notice;
         loop {
+            let notice_stage = *delivery == GroupHistoryDeliveryStage::Notice;
             if !notice_stage
                 && !retry.fits_current_limits(limits, self.client.runtime.wall_time_secs_u64())
             {
@@ -3083,6 +3106,7 @@ impl<'a> Groups<'a> {
                 crate::send::GroupDirectAcknowledgement::Accepted => {}
             }
             if notice_stage {
+                *delivery = GroupHistoryDeliveryStage::Complete;
                 return GroupHistoryShareOutcome::Shared {
                     bundle_message_id: retry.bundle_message_id.clone(),
                     notice_message_id: retry.notice_message_id.clone(),
@@ -3103,7 +3127,8 @@ impl<'a> Groups<'a> {
                     retry: active_retry,
                 };
             }
-            notice_stage = true;
+            // Checkpoint the ACK before any await in the notice stage.
+            *delivery = GroupHistoryDeliveryStage::Notice;
         }
     }
 
@@ -3238,7 +3263,12 @@ impl<'a> Groups<'a> {
         } else {
             retry
         };
-        self.drive_group_history_delivery(&retry.group, retry, limits, retry.is_notice_stage())
+        let mut delivery = if retry.is_notice_stage() {
+            GroupHistoryDeliveryStage::Notice
+        } else {
+            GroupHistoryDeliveryStage::Bundle
+        };
+        self.drive_group_history_delivery(&retry.group, retry, limits, &mut delivery)
             .await
     }
     pub async fn remove_participants(
@@ -4201,6 +4231,7 @@ mod tests {
             kind: GroupHistoryShareKind::DirectAdd,
             owner_pn: None,
             owner_lid: None,
+            delivery: Default::default(),
         };
         let debug = format!("{prepared:?}");
         // `[u8; 32]` debugs as decimal bytes: `[90, 90, ...]`.
@@ -6976,6 +7007,44 @@ mod tests {
             GroupHistoryShareOutcome::Skipped(
                 GroupHistorySkipReason::NoOptedInSuccessfulRecipients
             )
+        );
+
+        *prepared.delivery.lock().await = GroupHistoryDeliveryStage::Notice;
+        let base = transport.sent().len();
+        let resume_notice = {
+            let client = client.clone();
+            let prepared = prepared.clone();
+            tokio::spawn(async move {
+                client
+                    .groups()
+                    .deliver_prepared_history_share(&prepared)
+                    .await
+            })
+        };
+        answer_next_iq(&client, &transport, base, |id| {
+            post_join_group_query_response(
+                id,
+                &group,
+                &own_pn,
+                true,
+                Some((&joiner, Some(now - 90_000), Some(true))),
+            )
+        })
+        .await;
+        answer_next_iq(
+            &client,
+            &transport,
+            base + 1,
+            post_join_group_props_response,
+        )
+        .await;
+        // Reaching group routing proves the notice resumed past bundle eligibility.
+        crate::test_utils::decode_sent_iq(&transport, base + 2).await;
+        resume_notice.abort();
+        assert!(resume_notice.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            *prepared.delivery.lock().await,
+            GroupHistoryDeliveryStage::Notice
         );
 
         // Case D: Sender is demoted from admin before delivery -> fail closed.
