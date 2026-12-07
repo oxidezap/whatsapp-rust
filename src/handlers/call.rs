@@ -142,6 +142,7 @@ impl StanzaHandler for CallHandler {
                         | CallAction::WaitingRoomUpdate { .. }
                         | CallAction::RaiseHand { .. }
                         | CallAction::ScreenShare { .. }
+                        | CallAction::MuteV2 { .. }
                 ) || is_terminate;
                 #[cfg(feature = "voip-control")]
                 let group_transition = if is_group_transition {
@@ -560,6 +561,52 @@ impl StanzaHandler for CallHandler {
                             } else {
                                 warn!(
                                     "call: rejected hand state from unauthorized sender for {call_id}"
+                                );
+                                dispatch_call = false;
+                            }
+                        }
+                        CallAction::MuteV2 {
+                            call_id,
+                            call_creator,
+                            muted,
+                        } => {
+                            let sender = routed_call_sender(&call);
+                            let group_participant =
+                                group_transition_generation.and_then(|generation| {
+                                    client
+                                        .call_registry()
+                                        .canonical_group_participant_if_current(
+                                            call_id,
+                                            generation,
+                                            call_creator,
+                                            &sender,
+                                        )
+                                        .map(|participant| (generation, participant))
+                                });
+                            let source = match group_participant {
+                                Some(found) => Some(found),
+                                None => {
+                                    direct_call_peer(
+                                        &client,
+                                        &call,
+                                        call_creator,
+                                        group_transition_generation,
+                                    )
+                                    .await
+                                }
+                            };
+                            if let Some((generation, participant)) = source {
+                                client.call_registry().send_call_event_if_current(
+                                    call_id,
+                                    generation,
+                                    CallEvent::PeerMuteChanged {
+                                        participant: participant.to_non_ad(),
+                                        muted: *muted,
+                                    },
+                                );
+                            } else {
+                                warn!(
+                                    "call: rejected mute state from unauthorized sender for {call_id}"
                                 );
                                 dispatch_call = false;
                             }
@@ -1412,6 +1459,28 @@ async fn direct_screen_share_peer(
     let call_id = call.action.call_id();
     let registry = client.call_registry();
     let generation = transition.or_else(|| registry.generation_of(call_id))?;
+    if state == ScreenShareState::Started
+        && !registry
+            .snapshot_if_current(call_id, generation)
+            .is_some_and(|session| session.is_video)
+    {
+        return None;
+    }
+    direct_call_peer(client, call, call_creator, Some(generation)).await
+}
+
+/// The peer of a current, answered 1:1 call, when it sent this stanza itself about a call it is
+/// in; `None` for a group call, a relayed sender, or anyone else.
+#[cfg(feature = "voip-control")]
+async fn direct_call_peer(
+    client: &Client,
+    call: &IncomingCall,
+    call_creator: &Jid,
+    transition: Option<u64>,
+) -> Option<(u64, Jid)> {
+    let call_id = call.action.call_id();
+    let registry = client.call_registry();
+    let generation = transition.or_else(|| registry.generation_of(call_id))?;
     if registry.is_group_call_if_current(call_id, generation)
         || registry
             .group_state_if_current(call_id, generation)
@@ -1423,14 +1492,11 @@ async fn direct_screen_share_peer(
         return None;
     }
     let session = registry.snapshot_if_current(call_id, generation)?;
-    // The native screen-share guard accepts an answered call before media connects.
+    // An answered call, before or after media connects.
     if !matches!(
         session.phase(),
         wacore::voip_control::CallPhase::Connecting | wacore::voip_control::CallPhase::Active
     ) {
-        return None;
-    }
-    if state == ScreenShareState::Started && !session.is_video {
         return None;
     }
     crate::voip::direct_ingress::canonical_call_identity(
@@ -3984,6 +4050,79 @@ mod tests {
             r.attrs().optional_string("id").as_deref(),
             Some("STANZA-ID-0002")
         );
+    }
+
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    /// The answered direct peer's `<mute_v2>` surfaces as its mute state; nobody else's does.
+    async fn a_one_to_one_peer_mute_state_reaches_the_call_events() {
+        use wacore::voip_control::CallEvent;
+
+        let client = make_sending_client().await;
+        let registry = client.call_registry();
+        let session = wacore::voip_control::CallSession::new_incoming(
+            "CALL-ID-0001",
+            fake_caller_lid(),
+            fake_caller_lid(),
+        );
+        let generation = registry.insert(session);
+        let (event_tx, event_rx) = async_channel::unbounded::<CallEvent>();
+        let (control_tx, _control_rx) = video_control_channel();
+        registry.set_video_channels(
+            "CALL-ID-0001",
+            generation,
+            event_tx,
+            control_tx,
+            Box::new(|| {}),
+        );
+        let mute = |from: Jid, id: &str, state: &str| {
+            NodeBuilder::new("call")
+                .attr("from", from)
+                .attr("id", id.to_string())
+                .attr("t", "1766847151")
+                .children([NodeBuilder::new("mute_v2")
+                    .attr("call-id", "CALL-ID-0001")
+                    .attr("call-creator", fake_caller_lid())
+                    .attr("mute-state", state)
+                    .build()])
+                .build()
+        };
+        assert!(registry.transition_if_current(
+            "CALL-ID-0001",
+            generation,
+            wacore::voip_control::CallPhase::Active,
+        ));
+        let outsider = Jid::new("333333333333333", Server::Lid);
+        for (from, id, state) in [
+            (outsider, "STANZA-ID-0003", "1"),
+            (fake_caller_lid(), "STANZA-ID-0004", "1"),
+            (fake_caller_lid(), "STANZA-ID-0005", "0"),
+        ] {
+            let mut cancelled = false;
+            assert!(
+                CallHandler
+                    .handle(
+                        client.clone(),
+                        node_to_owned_ref(&mute(from, id, state)),
+                        &mut cancelled,
+                    )
+                    .await
+            );
+        }
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(CallEvent::PeerMuteChanged { participant, muted: true })
+                if participant == fake_caller_lid()
+        ));
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(CallEvent::PeerMuteChanged { muted: false, .. })
+        ));
+        assert!(
+            event_rx.try_recv().is_err(),
+            "the outsider's state is dropped"
+        );
+        registry.remove_if_current("CALL-ID-0001", generation);
     }
 
     #[cfg(feature = "voip-control")]

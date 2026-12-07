@@ -92,6 +92,9 @@ pub enum CallEvent {
         participant: Jid,
         screen_share: ScreenShare,
     },
+    /// The peer of a direct call, or one participant of a group call, announced its
+    /// microphone state with `<mute_v2>`. Only authenticated senders raise it.
+    PeerMuteChanged { participant: Jid, muted: bool },
     /// One authenticated, participant-attributed RTC reaction.
     Reaction {
         participant: Jid,
@@ -167,9 +170,9 @@ impl CallEvent {
             }
             Self::GroupUpdated(update) => size_of::<GroupCallUpdate>() + update.heap_bytes(),
             Self::WaitingRoomUpdated(room) => size_of::<WaitingRoom>() + room.heap_bytes(),
-            Self::HandRaised { participant, .. } | Self::ScreenShareChanged { participant, .. } => {
-                participant.heap_bytes()
-            }
+            Self::HandRaised { participant, .. }
+            | Self::ScreenShareChanged { participant, .. }
+            | Self::PeerMuteChanged { participant, .. } => participant.heap_bytes(),
             Self::Reaction {
                 participant,
                 device,

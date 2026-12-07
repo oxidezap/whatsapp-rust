@@ -47,6 +47,8 @@ pub enum CallParseError {
     MissingCallCreator { node: String },
     #[error("<video> missing or non-numeric 'state'")]
     InvalidVideoState,
+    #[error("<mute_v2> missing or invalid 'mute-state'")]
+    InvalidMuteState,
     #[error("{0}")]
     Group(#[source] crate::error::BoxedErrorSource<super::group_call::GroupCallParseError>),
 }
@@ -476,6 +478,19 @@ fn parse_action(
                 call_creator,
                 p2p_cand_round,
                 transport_message_type,
+            }
+        }
+        CallActionTag::MuteV2 => {
+            let muted = match attrs.optional_string("mute-state").as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => return Err(CallParseError::InvalidMuteState),
+            };
+            finish_call_attrs(&mut attrs, "mute_v2")?;
+            CallAction::MuteV2 {
+                call_id,
+                call_creator,
+                muted,
             }
         }
         CallActionTag::RelayLatency => {
@@ -2654,6 +2669,32 @@ mod tests {
                 .unwrap()
                 .call_ended
         );
+    }
+
+    #[test]
+    fn mute_v2_round_trips_through_the_parser() {
+        for muted in [true, false] {
+            let node = build_mute_v2("CID", &fake_caller_lid(), &fake_caller_lid(), "W", muted);
+            let mut node = node;
+            node.attrs.insert("from", fake_caller_lid());
+            node.attrs.insert("t", "1766847151");
+            let call = parse_call_stanza(&as_ref(&node)).unwrap().unwrap();
+            assert!(matches!(
+                call.action,
+                CallAction::MuteV2 { muted: parsed, .. } if parsed == muted
+            ));
+        }
+        let bad = NodeBuilder::new("call")
+            .attr("from", fake_caller_lid())
+            .attr("id", "S")
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("mute_v2")
+                .attr("call-id", "CID")
+                .attr("call-creator", fake_caller_lid())
+                .attr("mute-state", "2")
+                .build()])
+            .build();
+        assert!(parse_call_stanza(&as_ref(&bad)).is_err());
     }
 
     #[test]

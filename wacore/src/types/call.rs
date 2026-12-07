@@ -249,6 +249,14 @@ pub enum CallAction {
         call_creator: Jid,
         screen_share: ScreenShare,
     },
+    /// The sender's microphone state, `mute-state="1"` muted and `"0"` open. The same shape this
+    /// crate sends from `set_muted`.
+    #[wire = "mute_v2"]
+    MuteV2 {
+        call_id: String,
+        call_creator: Jid,
+        muted: bool,
+    },
 }
 
 impl CallAction {
@@ -264,7 +272,8 @@ impl CallAction {
             | Self::RelayLatency { call_id, .. }
             | Self::VideoState { call_id, .. }
             | Self::RaiseHand { call_id, .. }
-            | Self::ScreenShare { call_id, .. } => call_id,
+            | Self::ScreenShare { call_id, .. }
+            | Self::MuteV2 { call_id, .. } => call_id,
             Self::GroupUpdate { update } => &update.call_id,
             Self::EncRekey { rekey } => &rekey.call_id,
             Self::WaitingRoomUpdate { room } => &room.call_id,
@@ -283,7 +292,8 @@ impl CallAction {
             | Self::RelayLatency { call_creator, .. }
             | Self::VideoState { call_creator, .. }
             | Self::RaiseHand { call_creator, .. }
-            | Self::ScreenShare { call_creator, .. } => call_creator,
+            | Self::ScreenShare { call_creator, .. }
+            | Self::MuteV2 { call_creator, .. } => call_creator,
             Self::GroupUpdate { update } => &update.call_creator,
             Self::EncRekey { rekey } => &rekey.call_creator,
             Self::WaitingRoomUpdate { room } => &room.call_creator,
