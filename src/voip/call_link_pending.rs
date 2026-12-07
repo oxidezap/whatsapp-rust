@@ -337,8 +337,16 @@ impl DirectCallState {
             .flatten()
             .rev()
             .find_map(|transition| match transition {
-                PendingCallLinkTransition::Group(update) => Some(update.transaction_id),
-                PendingCallLinkTransition::WaitingRoom(_)
+                // Registration replays only rosters from the link's creator in the joined media,
+                // so a newer roster of another stream must not stand in for this one.
+                PendingCallLinkTransition::Group(retained)
+                    if retained.call_creator == update.call_creator
+                        && retained.media == update.media =>
+                {
+                    Some(retained.transaction_id)
+                }
+                PendingCallLinkTransition::Group(_)
+                | PendingCallLinkTransition::WaitingRoom(_)
                 | PendingCallLinkTransition::RawEpoch { .. }
                 | PendingCallLinkTransition::Terminated { .. }
                 | PendingCallLinkTransition::Saturated => None,

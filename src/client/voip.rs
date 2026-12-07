@@ -2357,6 +2357,62 @@ mod tests {
 
     #[cfg(feature = "voip-control")]
     #[tokio::test]
+    async fn a_newer_roster_for_other_media_does_not_hide_the_admission_roster() {
+        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        let creator = Jid::new("333333333333333", Server::Lid);
+        let call_id = "MEDIA-SPLIT-ADMISSION";
+        let local_device = Jid::new("111111111111111", Server::Lid).with_device(1);
+        let mut participant = GroupCallParticipant::new(
+            local_device.to_non_ad(),
+            vec![GroupCallDevice::new(local_device.clone())],
+        );
+        participant.state = Some("connected".to_string());
+        let roster = |transaction_id: u32, media: &str| {
+            GroupCallUpdate::builder()
+                .call_id(call_id.to_string())
+                .call_creator(creator.clone())
+                .transaction_id(transaction_id)
+                .media(media.to_string())
+                .connected_limit(32)
+                .joinable(true)
+                .av_upgradable(true)
+                .rekey_requested(false)
+                .participants(vec![participant.clone()])
+                .build()
+        };
+        let creator_sender = creator.clone().with_device(1);
+        let pending = client.begin_call_link_join();
+        // A video roster that this audio join will never accept overtakes the audio admission.
+        for update in [roster(9, "video"), roster(8, "audio")] {
+            assert_eq!(
+                client.buffer_pending_call_link_update(&update, &creator_sender),
+                PendingCallLinkBuffer::Buffered
+            );
+        }
+        let mut session =
+            CallSession::new_outgoing(call_id, Jid::new(call_id, Server::Call), creator.clone());
+        let _ = session.transition_to(CallPhase::Calling);
+        let _ = session.transition_to(CallPhase::WaitingRoom);
+        let generation = client
+            .register_call_link_session(session, None, CallLinkMedia::Audio, "TEST-CALL-LINK")
+            .await
+            .expect("valid buffered admission");
+        assert_eq!(
+            client
+                .call_registry()
+                .group_state_if_current(call_id, generation)
+                .and_then(|state| state.snapshot().map(|snapshot| snapshot.transaction_id)),
+            Some(8),
+            "the audio admission roster must survive the newer video one"
+        );
+        drop(pending);
+        client
+            .call_registry()
+            .remove_if_current(call_id, generation);
+    }
+
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
     async fn call_link_termination_before_registration_rejects_the_join() {
         let (client, _transport) = crate::test_utils::create_iq_test_client().await;
         let creator = Jid::new("333333333333333", Server::Lid);
