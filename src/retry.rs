@@ -508,6 +508,7 @@ fn history_payload_digest(message: &wa::Message) -> Option<[u8; 32]> {
 
 impl HistoryPayloadProvenance {
     pub(crate) fn encode(&self, message: &wa::Message) -> Option<Vec<u8>> {
+        use sha2::Digest as _;
         let mut bytes = Vec::new();
         let kind = match self.kind {
             HistoryPayloadKind::Bundle => 1,
@@ -519,6 +520,8 @@ impl HistoryPayloadProvenance {
                 newest_timestamp.get()
             }
         };
+        // A zero wire tag cannot start a Message. The second zero reserves the
+        // history envelope outside the existing nonzero scheduled kind range.
         bytes.extend_from_slice(&[0, 0, kind]);
         bytes.extend_from_slice(&timestamp.to_be_bytes());
         for jid in [&self.owner_pn, &self.owner_lid] {
@@ -526,7 +529,12 @@ impl HistoryPayloadProvenance {
             bytes.push(u8::try_from(jid.len()).ok()?);
             bytes.extend_from_slice(jid.as_bytes());
         }
+        let digest_at = bytes.len();
+        bytes.extend_from_slice(&[0; 32]);
+        let payload_at = bytes.len();
         encode_history_payload(message, &mut bytes)?;
+        let digest = sha2::Sha256::digest(&bytes[payload_at..]);
+        bytes[digest_at..payload_at].copy_from_slice(&digest);
         Some(bytes)
     }
 
@@ -557,15 +565,15 @@ impl HistoryPayloadProvenance {
             None => crate::features::GroupHistoryShareKind::DirectAdd,
         };
         let (owner_pn, rest) = split_jid(rest)?;
-        let (owner_lid, payload) = split_jid(rest)?;
-        use sha2::Digest as _;
+        let (owner_lid, rest) = split_jid(rest)?;
+        let (digest, payload) = rest.split_first_chunk::<32>()?;
         Some((
             Self {
                 kind,
                 mode,
                 owner_pn,
                 owner_lid,
-                payload_digest: Some(sha2::Sha256::digest(payload).into()),
+                payload_digest: Some(*digest),
             },
             payload,
         ))
