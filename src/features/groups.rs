@@ -1,6 +1,6 @@
 use crate::client::Client;
 use crate::features::group_history::{
-    GroupHistoryDeliveryStage, GroupHistoryLimits, GroupHistoryPolicyError,
+    GroupHistoryDelivery, GroupHistoryDeliveryStage, GroupHistoryLimits, GroupHistoryPolicyError,
     GroupHistoryPostJoinLimits, GroupHistoryRetryToken, GroupHistoryShareKind,
     GroupHistoryShareOutcome, GroupHistorySkipReason, can_current_user_share_history,
     can_current_user_share_post_join_history, resolve_group_history_limits,
@@ -175,7 +175,7 @@ pub struct PreparedGroupHistoryShare {
     pub(crate) kind: GroupHistoryShareKind,
     pub(crate) owner_pn: Option<Jid>,
     pub(crate) owner_lid: Option<Jid>,
-    delivery: Arc<async_lock::Mutex<GroupHistoryDeliveryStage>>,
+    delivery: Arc<async_lock::Mutex<GroupHistoryDelivery>>,
 }
 
 impl std::fmt::Debug for PreparedGroupHistoryShare {
@@ -301,16 +301,17 @@ fn is_post_join_recipient_eligible(
 }
 
 // A receipt retry recovers an already authorized bundle, including after its notice.
-pub(crate) fn post_join_history_fits_join_time(
+pub(crate) fn post_join_history_join_deadline(
     member: &GroupParticipant,
     own_pn: Option<&Jid>,
     own_lid: Option<&Jid>,
     now: u64,
     new_user_threshold_seconds: u64,
     newest_timestamp: std::num::NonZeroU64,
-) -> bool {
+) -> Option<u64> {
     post_join_recipient_join_time(member, own_pn, own_lid, now, new_user_threshold_seconds)
-        .is_some_and(|joined| newest_timestamp.get() <= joined)
+        .filter(|joined| newest_timestamp.get() <= *joined)
+        .map(|joined| joined.saturating_add(new_user_threshold_seconds))
 }
 
 pub(crate) fn group_history_post_join_audience_is_current(
@@ -347,7 +348,7 @@ pub(crate) fn group_history_post_join_deadline(
         return None;
     }
     recipients.iter().try_fold(u64::MAX, |deadline, recipient| {
-        let joined = participants.iter().find_map(|member| {
+        let member_deadline = participants.iter().find_map(|member| {
             if !group_participant_matches_jid(member, recipient)
                 || !member
                     .details
@@ -356,10 +357,9 @@ pub(crate) fn group_history_post_join_deadline(
             {
                 return None;
             }
-            post_join_recipient_join_time(member, own_pn, own_lid, now, threshold)
-                .filter(|joined| newest.get() <= *joined)
+            post_join_history_join_deadline(member, own_pn, own_lid, now, threshold, newest)
         })?;
-        Some(deadline.min(joined.saturating_add(threshold)))
+        Some(deadline.min(member_deadline))
     })
 }
 
@@ -2970,10 +2970,10 @@ impl<'a> Groups<'a> {
         group: &Jid,
         retry: &GroupHistoryRetryToken,
         limits: GroupHistoryLimits,
-        delivery: &mut GroupHistoryDeliveryStage,
+        delivery: &mut GroupHistoryDelivery,
     ) -> GroupHistoryShareOutcome {
         loop {
-            let notice_stage = *delivery == GroupHistoryDeliveryStage::Notice;
+            let notice_stage = delivery.stage == GroupHistoryDeliveryStage::Notice;
             if !notice_stage
                 && !retry.fits_current_limits(limits, self.client.runtime.wall_time_secs_u64())
             {
@@ -3090,8 +3090,9 @@ impl<'a> Groups<'a> {
                 crate::send::GroupDirectAcknowledgement::Accepted => {}
             }
             if notice_stage {
-                *delivery = GroupHistoryDeliveryStage::Complete;
-                return retry.shared_outcome();
+                delivery.notice_publication = send.retry_publication;
+                delivery.stage = GroupHistoryDeliveryStage::Complete;
+                return self.confirm_history_publication(retry, delivery).await;
             }
             let Some(fanout) = send.recipient_fanout else {
                 return GroupHistoryShareOutcome::BundleIndeterminate {
@@ -3108,8 +3109,31 @@ impl<'a> Groups<'a> {
                 };
             }
             // Checkpoint the ACK before any await in the notice stage.
-            *delivery = GroupHistoryDeliveryStage::Notice;
+            delivery.bundle_publication = send.retry_publication;
+            delivery.stage = GroupHistoryDeliveryStage::Notice;
         }
+    }
+
+    async fn confirm_history_publication(
+        &self,
+        retry: &GroupHistoryRetryToken,
+        delivery: &mut GroupHistoryDelivery,
+    ) -> GroupHistoryShareOutcome {
+        for record in [
+            &mut delivery.bundle_publication,
+            &mut delivery.notice_publication,
+        ] {
+            if let Some(publication) = record {
+                if let Err(error) = publication.confirm(self.client).await {
+                    return GroupHistoryShareOutcome::RetryRecordsNotStored {
+                        error,
+                        retry: retry.retained_for_retry(),
+                    };
+                }
+                *record = None;
+            }
+        }
+        retry.shared_outcome()
     }
 
     pub async fn retry_group_history(
@@ -3125,8 +3149,8 @@ impl<'a> Groups<'a> {
         ) {
             return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SenderNotAuthorized);
         }
-        if *delivery == GroupHistoryDeliveryStage::Complete {
-            return retry.shared_outcome();
+        if delivery.stage == GroupHistoryDeliveryStage::Complete {
+            return self.confirm_history_publication(retry, &mut delivery).await;
         }
 
         if !notice_receivers_match(&retry.notice_message, &retry.recipients) {
@@ -3154,7 +3178,7 @@ impl<'a> Groups<'a> {
         ) {
             return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SenderNotAuthorized);
         }
-        if *delivery == GroupHistoryDeliveryStage::Bundle {
+        if delivery.stage == GroupHistoryDeliveryStage::Bundle {
             let audience_valid = match post_join_window {
                 None => {
                     !retry.recipients.is_empty()
@@ -3190,45 +3214,47 @@ impl<'a> Groups<'a> {
         }
 
         let mut prepared_retry;
-        let retry = if *delivery == GroupHistoryDeliveryStage::Bundle
+        let retry = if delivery.stage == GroupHistoryDeliveryStage::Bundle
             && let Some(compressed) = retry.prepared_upload()
         {
-            let upload = match self
-                .client
-                .upload(
-                    compressed.to_vec(),
-                    MediaType::GroupHistory,
-                    crate::upload::UploadOptions::default(),
-                )
-                .await
-            {
-                Ok(upload) => upload,
-                Err(error) => {
-                    return GroupHistoryShareOutcome::UploadFailed {
-                        error: error.to_string(),
-                        retry: retry.clone(),
-                    };
-                }
-            };
-            if !retry.fits_current_limits(limits, self.client.runtime.wall_time_secs_u64()) {
-                return GroupHistoryShareOutcome::Skipped(
-                    GroupHistorySkipReason::NoEligibleMessages,
-                );
-            }
-            let Some(metadata) = retry
-                .notice_message
-                .message_history_notice
-                .as_option()
-                .and_then(|notice| notice.message_history_metadata.as_option())
-            else {
-                return GroupHistoryShareOutcome::Skipped(
-                    GroupHistorySkipReason::NoEligibleMessages,
-                );
+            let bundle = if let Some(bundle) = &delivery.uploaded_bundle {
+                Arc::clone(bundle)
+            } else {
+                let upload = match self
+                    .client
+                    .upload(
+                        compressed.to_vec(),
+                        MediaType::GroupHistory,
+                        crate::upload::UploadOptions::default(),
+                    )
+                    .await
+                {
+                    Ok(upload) => upload,
+                    Err(error) => {
+                        return GroupHistoryShareOutcome::UploadFailed {
+                            error: error.to_string(),
+                            retry: retry.clone(),
+                        };
+                    }
+                };
+                let Some(metadata) = retry
+                    .notice_message
+                    .message_history_notice
+                    .as_option()
+                    .and_then(|notice| notice.message_history_metadata.as_option())
+                else {
+                    return GroupHistoryShareOutcome::Skipped(
+                        GroupHistorySkipReason::NoEligibleMessages,
+                    );
+                };
+                let bundle = Arc::new(group_history_bundle_message(&upload, metadata));
+                delivery.uploaded_bundle = Some(Arc::clone(&bundle));
+                bundle
             };
             prepared_retry = GroupHistoryRetryToken::bundle(
                 &retry.group,
                 &retry.recipients,
-                Arc::new(group_history_bundle_message(&upload, metadata)),
+                bundle,
                 Arc::clone(&retry.notice_message),
                 retry.bundle_message_id.clone(),
                 retry.notice_message_id.clone(),
@@ -6810,6 +6836,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn completed_history_retry_repairs_db_only_records_without_resending() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let fails = Arc::new(AtomicBool::new(true));
+        let (mut backend, _) = ProbeBackend::new();
+        backend.fail_before_method = Some(("store_sent_message", Arc::clone(&fails)));
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_http(
+            Arc::new(backend),
+            Arc::new(crate::TokioRuntime),
+            crate::cache_config::CacheConfig::default(),
+            Arc::new(crate::test_utils::MockHttpClient),
+        )
+        .await;
+        let owner = Jid::pn("15550000001");
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetId(Some(
+                owner.clone(),
+            )))
+            .await;
+        let group: Jid = "120363000000000099@g.us".parse().unwrap();
+        let notice = Arc::new(wa::Message::default());
+        let retry = GroupHistoryRetryToken::bundle(
+            &group,
+            &[],
+            Arc::new(wa::Message::default()),
+            Arc::clone(&notice),
+            "BUNDLE".into(),
+            "NOTICE".into(),
+            1,
+        )
+        .with_context(GroupHistoryShareKind::DirectAdd, Some(owner), None);
+        let (observer, _, publication) = client
+            .prepare_history_retry_observer(&group, "NOTICE", &notice, retry.kind)
+            .await
+            .unwrap();
+        observer.sending();
+        {
+            let mut delivery = retry.delivery.lock().await;
+            delivery.stage = GroupHistoryDeliveryStage::Complete;
+            delivery.notice_publication = publication;
+        }
+
+        let GroupHistoryShareOutcome::RetryRecordsNotStored { retry, .. } =
+            client.groups().retry_group_history(&retry).await
+        else {
+            panic!("storage failure must leave an accepted share retryable");
+        };
+        fails.store(false, Ordering::SeqCst);
+        assert_eq!(
+            client.groups().retry_group_history(&retry).await,
+            retry.shared_outcome()
+        );
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_sent_message(&group.to_string(), "NOTICE")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(transport.sent().is_empty());
+    }
+
+    #[tokio::test]
     async fn prepare_group_history_share_to_members_succeeds_and_rejects_post_prepare_changes() {
         let runtime = Arc::new(crate::TokioRuntime);
         let now = wacore::time::now_secs() as u64;
@@ -7010,7 +7103,7 @@ mod tests {
             prepared.owner_lid.clone(),
         );
         upload_token.delivery = Arc::clone(&prepared.delivery);
-        *prepared.delivery.lock().await = GroupHistoryDeliveryStage::Notice;
+        prepared.delivery.lock().await.stage = GroupHistoryDeliveryStage::Notice;
         let base = transport.sent().len();
         let resume_notice = {
             let client = client.clone();
@@ -7039,7 +7132,7 @@ mod tests {
         resume_notice.abort();
         assert!(resume_notice.await.unwrap_err().is_cancelled());
         assert_eq!(
-            *upload_token.delivery.lock().await,
+            upload_token.delivery.lock().await.stage,
             GroupHistoryDeliveryStage::Notice
         );
 

@@ -749,12 +749,13 @@ pub(crate) enum GroupDirectSendError {
     Send(SendError),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct GroupDirectSendOutcome {
     /// For group-direct sends, counts both opted-in receivers and the sender's
     /// relevant companion devices (the sender's active device is excluded).
     pub recipient_fanout: Option<RecipientFanout>,
     pub acknowledgement: GroupDirectAcknowledgement,
+    pub retry_publication: Option<crate::retry::HistoryRetryPublication>,
 }
 
 fn parse_group_direct_ack(
@@ -3109,7 +3110,7 @@ impl Client {
             scheduled: None,
             repair: None,
         };
-        let (send_observer, _retry_commit) = self
+        let (send_observer, _, retry_publication) = self
             .prepare_history_retry_observer(to, message_id, message, mode)
             .await
             .map_err(GroupDirectSendError::Send)?;
@@ -3150,6 +3151,7 @@ impl Client {
         Ok(GroupDirectSendOutcome {
             recipient_fanout,
             acknowledgement,
+            retry_publication,
         })
     }
 

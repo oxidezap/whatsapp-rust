@@ -77,7 +77,15 @@ pub struct GroupHistoryRetryToken {
     pub(crate) kind: GroupHistoryShareKind,
     pub(crate) owner_pn: Option<wacore_binary::Jid>,
     pub(crate) owner_lid: Option<wacore_binary::Jid>,
-    pub(crate) delivery: Arc<async_lock::Mutex<GroupHistoryDeliveryStage>>,
+    pub(crate) delivery: Arc<async_lock::Mutex<GroupHistoryDelivery>>,
+}
+
+#[derive(Default)]
+pub(crate) struct GroupHistoryDelivery {
+    pub stage: GroupHistoryDeliveryStage,
+    pub uploaded_bundle: Option<Arc<waproto::whatsapp::Message>>,
+    pub bundle_publication: Option<crate::retry::HistoryRetryPublication>,
+    pub notice_publication: Option<crate::retry::HistoryRetryPublication>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -314,6 +322,12 @@ pub enum GroupHistoryShareOutcome {
     NoticeIndeterminate {
         bundle_message_id: String,
         notice_message_id: String,
+        retry: GroupHistoryRetryToken,
+    },
+    /// Both messages were accepted, but a DB-only retry record was not stored.
+    /// Retry with this token to persist records without resending either message.
+    RetryRecordsNotStored {
+        error: String,
         retry: GroupHistoryRetryToken,
     },
     /// Bundle and notice ACKs were correlated, with complete pairwise bundle
@@ -910,9 +924,9 @@ mod tests {
             1,
         );
         let clone = token.clone();
-        *token.delivery.try_lock().unwrap() = GroupHistoryDeliveryStage::Notice;
+        token.delivery.try_lock().unwrap().stage = GroupHistoryDeliveryStage::Notice;
         assert_eq!(
-            *clone.delivery.try_lock().unwrap(),
+            clone.delivery.try_lock().unwrap().stage,
             GroupHistoryDeliveryStage::Notice
         );
         assert_eq!(token, clone);
