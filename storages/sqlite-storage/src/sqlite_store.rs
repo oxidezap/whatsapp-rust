@@ -51,21 +51,10 @@ impl diesel::deserialize::FromSql<diesel::sql_types::Binary, diesel::sqlite::Sql
     }
 }
 
-/// Internal error type that preserves the Diesel error for structured matching
-/// before converting to `StoreError`. Used in retry loops where we need to
-/// distinguish retriable SQLite lock errors from other failures.
-enum DieselOrStore {
-    Diesel(DieselError),
-    Store(StoreError),
-}
-
-impl From<DieselOrStore> for StoreError {
-    fn from(e: DieselOrStore) -> Self {
-        match e {
-            DieselOrStore::Diesel(e) => database_error(e),
-            DieselOrStore::Store(e) => e,
-        }
-    }
+// The boxes keep the worker's result small and become the StoreError sources.
+enum RetryQueryError {
+    Diesel(Box<DieselError>),
+    Checkout(Box<crate::pool::PoolError>),
 }
 
 fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
@@ -101,20 +90,21 @@ fn is_retriable_sqlite_error(error: &DieselError) -> bool {
 
 #[cold]
 #[inline(never)]
-fn retry_delay(op: &str, error: DieselOrStore, attempt: u32) -> Result<u64> {
+fn retry_delay(op: &str, error: RetryQueryError, attempt: u32) -> Result<u64> {
     const MAX_RETRIES: u32 = 5;
 
-    let DieselOrStore::Diesel(error) = error else {
-        return Err(error.into());
+    let error = match error {
+        RetryQueryError::Diesel(error) => error,
+        RetryQueryError::Checkout(error) => return Err(StoreError::Connection(error)),
     };
     if !is_retriable_sqlite_error(&error) {
-        return Err(DieselOrStore::Diesel(error).into());
+        return Err(StoreError::Database(error));
     }
     if attempt == MAX_RETRIES {
         return Err(StoreError::RetriesExhausted {
             op: op.to_owned(),
             attempts: attempt + 1,
-            source: Box::new(error),
+            source: error,
         });
     }
     let delay = 10u64 << attempt.min(4);
@@ -2150,20 +2140,20 @@ impl SqliteStore {
     /// Execute a database operation with semaphore serialization and retry on
     /// transient SQLite lock/busy errors. Mirrors WhatsApp Web's PromiseQueue
     /// pattern that serializes database commits to avoid concurrent write contention.
-    async fn with_retry<F, T>(&self, op_name: &str, make_op: F) -> Result<T>
+    fn with_retry<F, T>(&self, op_name: &str, make_op: F) -> impl Future<Output = Result<T>>
     where
         F: Fn() -> RetryQuery<T> + wacore::sync_marker::MaybeSend,
         T: wacore::sync_marker::MaybeSend + 'static,
     {
-        self.with_retry_inner(op_name, make_op, true).await
+        self.with_retry_inner(op_name, make_op, true)
     }
 
-    async fn with_read_retry<F, T>(&self, op_name: &str, make_op: F) -> Result<T>
+    fn with_read_retry<F, T>(&self, op_name: &str, make_op: F) -> impl Future<Output = Result<T>>
     where
         F: Fn() -> RetryQuery<T> + wacore::sync_marker::MaybeSend,
         T: wacore::sync_marker::MaybeSend + 'static,
     {
-        self.with_retry_inner(op_name, make_op, false).await
+        self.with_retry_inner(op_name, make_op, false)
     }
 
     async fn with_retry_inner<F, T>(
@@ -2207,8 +2197,8 @@ impl SqliteStore {
                 let result = (|| {
                     let mut conn = pool
                         .get()
-                        .map_err(|e| DieselOrStore::Store(StoreError::Connection(Box::new(e))))?;
-                    op(&mut conn).map_err(DieselOrStore::Diesel)
+                        .map_err(|error| RetryQueryError::Checkout(Box::new(error)))?;
+                    op(&mut conn).map_err(|error| RetryQueryError::Diesel(Box::new(error)))
                 })();
                 (result, permit)
             })
@@ -2227,7 +2217,8 @@ impl SqliteStore {
                 }
                 Ok((Err(error), permit)) => {
                     drop(permit);
-                    retry_backoff(retry_delay(op_name, error, attempt)?).await;
+                    // Keep the backoff timer out of the normal operation's future.
+                    Box::pin(retry_backoff(retry_delay(op_name, error, attempt)?)).await;
                     attempt += 1;
                 }
                 Err(e) => return Err(StoreError::Database(Box::new(e))),
