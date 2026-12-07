@@ -60,6 +60,7 @@ impl wacore::libsignal::protocol::ReceivePlaintextCommit for WasaReceiveCommit {
         let Ok(message) = waproto::codec::message_decode(unpadded) else {
             return Ok(());
         };
+        let message = wacore::messages::unwrap_device_sent(message);
         let Some((target, secret)) = live_wasa_root(&message, &self.info) else {
             return Ok(());
         };
@@ -101,29 +102,18 @@ fn live_wasa_root(
     if !info.source.is_from_me || info.id.is_empty() || message.is_forwarded() {
         return None;
     }
-    let inner = message
-        .device_sent_message
-        .as_option()
-        .and_then(|device| device.message.as_option());
     let target = message
         .root_secret_distribute_message
-        .as_option()
-        .and_then(|dist| dist.chat_jid.as_deref())
-        .or_else(|| {
-            inner?
-                .root_secret_distribute_message
-                .as_option()?
-                .chat_jid
-                .as_deref()
-        })?;
+        .as_option()?
+        .chat_jid
+        .as_deref()?;
     let target: Jid = target.parse().ok()?;
     if target.server != wacore_binary::Server::Bot || target.user.is_empty() {
         return None;
     }
     let bytes = message
         .message_context_info
-        .as_option()
-        .or_else(|| inner?.message_context_info.as_option())?
+        .as_option()?
         .message_secret
         .as_deref()?;
     let secret = wacore::store::traits::MessageSecret::try_from(bytes).ok()?;
@@ -1299,6 +1289,8 @@ mod wasa_live_root_tests {
             dsm.destination_jid = Some(bot_jid.to_owned());
             dsm.message = waproto::protobuf::MessageField::some(inner);
             let mut wrapper = wa::Message::default();
+            wrapper.message_context_info =
+                waproto::protobuf::MessageField::some(wa::MessageContextInfo::default());
             wrapper.device_sent_message = waproto::protobuf::MessageField::some(dsm);
             wrapper
         } else {
