@@ -1924,3 +1924,53 @@ async fn a_stalled_cleanup_terminate_releases_the_call_id_lane() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_stalled_first_heartbeat_does_not_hold_the_join() {
+    use wacore::types::group_call::CallLinkMedia;
+    use wacore::voip_control::MediaAudioFormat;
+    tokio::time::pause();
+    let host = Host::new();
+    let dyn_host: Arc<dyn DirectCallHost> = host.clone();
+    let mut joining = tokio::spawn(async move {
+        super::call_link::join_registration(
+            &dyn_host,
+            "TEST-CALL-LINK",
+            CallLinkMedia::Audio,
+            MediaAudioFormat::MLOW_16KHZ_60MS,
+        )
+        .await
+    });
+    answer_next_call_request(&host, "link_join", |id| {
+        NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "link_join")
+            .attr("id", id)
+            .children([NodeBuilder::new("waiting_room")
+                .attr("call-id", "TEST-CALL-ID")
+                .attr("call-creator", peer())
+                .attr("link-token", "TEST-CALL-LINK")
+                .attr("media", "audio")
+                .attr("enabled", "1")
+                .attr("is_admin", "0")
+                .attr("transaction-id", "7")
+                .build()])
+            .build()
+    })
+    .await;
+    // Everything from here on stalls in the transport, the first heartbeat included.
+    host.gate_sends.store(true, Ordering::Relaxed);
+    wait_for_sent(&host, &mut joining, "the first heartbeat", |node| {
+        node.as_node_ref().get_optional_child("heartbeat").is_some()
+    })
+    .await;
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    wait_for("the join to give up on its heartbeat", || {
+        joining.is_finished().then_some(())
+    })
+    .await;
+    assert!(matches!(
+        joining.await.expect("task"),
+        Err(CallError::ResponseTimeout)
+    ));
+}

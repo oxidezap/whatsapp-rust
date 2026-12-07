@@ -300,10 +300,16 @@ pub(crate) async fn join_registration(
     let mut still_waiting =
         synchronize_call_link_admission(client, &mut join, generation, rekey_required).await?;
     if still_waiting {
-        let heartbeat = GroupControl::new(client)
-            .waiting_room_heartbeat(&join.call_id, &join.call_creator)
-            .await;
-        // The heartbeat crosses an unbounded transport await. Admission may have committed
+        // Bounded like a call-service request: a stalled write must not keep the join from
+        // rechecking admission.
+        let heartbeat = wacore::runtime::timeout(
+            &*client.runtime(),
+            super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
+            GroupControl::new(client).waiting_room_heartbeat(&join.call_id, &join.call_creator),
+        )
+        .await
+        .unwrap_or(Err(CallError::ResponseTimeout));
+        // The heartbeat crosses a transport await. Admission may have committed
         // while it was in flight, so re-read the generation before publishing the result or
         // starting a task that now belongs to an admitted call.
         still_waiting =
