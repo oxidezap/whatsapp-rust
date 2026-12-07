@@ -61,35 +61,25 @@ async fn handle_with_voip(
     nr: &wacore_binary::NodeRef<'_>,
     cancelled: &mut bool,
 ) -> bool {
-    use crate::voip::call_ingress::{CallNotice, ingest_stanza};
+    use crate::voip::call_ingress::{CallNotice, ingest_stanza_observed};
     use crate::voip::direct_ingress::AckOwnership;
-    use wacore::types::call::CallActionTag;
+    use wacore::types::call::CallAction;
 
     // Keep an offer's liveness visible to `memory_report` and to a racing terminate while the
-    // shared ingress awaits its receipt and identity learning. A forward-compatible action the
-    // parser does not know is never registered.
-    let action = nr.children().and_then(|children| {
-        children
-            .iter()
-            .find(|child| CallActionTag::try_from(child.tag.as_ref()).is_ok())
-    });
-    let action_call_id = |tag: CallActionTag| {
-        action
-            .filter(|action| CallActionTag::try_from(action.tag.as_ref()) == Ok(tag))
-            .and_then(|action| action.get_attr("call-id"))
-            .map(|call_id| call_id.as_str().into_owned())
-            .filter(|call_id| !call_id.is_empty())
-    };
-    let offline = nr.get_attr("offline").is_some();
-    let pending_offer = action_call_id(CallActionTag::Offer)
-        .filter(|_| !offline)
-        .map(|call_id| client.pending_call_offers.register(&call_id));
-    if let Some(call_id) = action_call_id(CallActionTag::Terminate) {
-        client.pending_call_offers.terminate(&call_id);
-    }
-
+    // shared ingress awaits its receipt and identity learning. Only a stanza that parsed and
+    // passed authorization reaches this: a malformed redelivery or a forged terminate with the
+    // same call id must not hide a valid offer that is still in flight.
+    let mut pending_offer = None;
+    let pending_offers = &client.pending_call_offers;
     let host: Arc<dyn crate::voip::direct::DirectCallHost> = client.clone();
-    let ingested = ingest_stanza(host, nr, false).await;
+    let ingested = ingest_stanza_observed(host, nr, false, &mut |call| match &call.action {
+        CallAction::Offer { .. } => {
+            pending_offer = Some(pending_offers.register(call.action.call_id()));
+        }
+        CallAction::Terminate { .. } => pending_offers.terminate(call.action.call_id()),
+        _ => {}
+    })
+    .await;
     if ingested.ack == AckOwnership::Engine {
         *cancelled = true;
     }

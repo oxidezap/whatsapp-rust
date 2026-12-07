@@ -126,6 +126,18 @@ pub(crate) async fn ingest_stanza(
     nr: &NodeRef<'_>,
     check_connection: bool,
 ) -> Ingested {
+    ingest_stanza_observed(host, nr, check_connection, &mut |_| {}).await
+}
+
+/// [`ingest_stanza`], telling `on_accepted` about a live stanza once it parsed and passed sender
+/// authorization, before the first receipt or identity-learning await. A host's own offer
+/// bookkeeping belongs there: a malformed or forged stanza with the same call id must not touch it.
+pub(crate) async fn ingest_stanza_observed(
+    host: Arc<dyn DirectCallHost>,
+    nr: &NodeRef<'_>,
+    check_connection: bool,
+    on_accepted: &mut (dyn FnMut(&IncomingCall) + Send),
+) -> Ingested {
     let epoch = host.call_state().epoch();
     let live = || {
         host.call_state().ensure_epoch(epoch).is_ok() && (!check_connection || host.is_connected())
@@ -286,6 +298,7 @@ pub(crate) async fn ingest_stanza(
         }
         return out;
     }
+    on_accepted(&call);
     // Track an incoming offer as ringing so only an UNANSWERED <terminate> later
     // surfaces a missed call; an answered, outgoing, or duplicate terminate must not.
     // Mirrors WA Web's _ringingCalls. The offline branch above already surfaced its
