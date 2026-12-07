@@ -4311,9 +4311,8 @@ impl CallHandle {
     /// Publish the local persistent raise/lower-hand state.
     pub async fn set_hand_raised(&self, raised: bool) -> Result<(), CallError> {
         self.ensure_current()?;
-        let client = self.upgrade_client()?;
-        client
-            .voip()
+        let client = self.upgrade_host()?;
+        super::group_control::GroupControl::new(&client)
             .set_hand_raised_for_generation(
                 &self.call_id,
                 &self.call_creator,
@@ -4340,9 +4339,8 @@ impl CallHandle {
     /// Switch the local video source role to screen sharing.
     pub async fn start_screen_share(&self, screen_share_id: Option<u32>) -> Result<(), CallError> {
         self.ensure_current()?;
-        let client = self.upgrade_client()?;
-        client
-            .voip()
+        let client = self.upgrade_host()?;
+        super::group_control::GroupControl::new(&client)
             .set_screen_share_for_generation(
                 &self.call_id,
                 &self.call_creator,
@@ -4356,9 +4354,8 @@ impl CallHandle {
     /// Return the local video source role to the camera.
     pub async fn stop_screen_share(&self) -> Result<(), CallError> {
         self.ensure_current()?;
-        let client = self.upgrade_client()?;
-        client
-            .voip()
+        let client = self.upgrade_host()?;
+        super::group_control::GroupControl::new(&client)
             .set_screen_share_for_generation(
                 &self.call_id,
                 &self.call_creator,
@@ -4372,9 +4369,8 @@ impl CallHandle {
     /// Enable or disable approval for this call-link call.
     pub async fn set_approval_required(&self, enabled: bool) -> Result<(), CallError> {
         self.ensure_current()?;
-        let client = self.upgrade_client()?;
-        client
-            .voip()
+        let client = self.upgrade_host()?;
+        super::group_control::GroupControl::new(&client)
             .set_approval_required_for_generation(
                 &self.call_id,
                 &self.call_creator,
@@ -4387,9 +4383,8 @@ impl CallHandle {
     /// Admit one waiting-room user.
     pub async fn admit_waiting_user(&self, user: &Jid) -> Result<(), CallError> {
         self.ensure_current()?;
-        let client = self.upgrade_client()?;
-        client
-            .voip()
+        let client = self.upgrade_host()?;
+        super::group_control::GroupControl::new(&client)
             .admit_waiting_user_for_generation(
                 &self.call_id,
                 &self.call_creator,
@@ -4402,9 +4397,8 @@ impl CallHandle {
     /// Deny one waiting-room user.
     pub async fn deny_waiting_user(&self, user: &Jid) -> Result<(), CallError> {
         self.ensure_current()?;
-        let client = self.upgrade_client()?;
-        client
-            .voip()
+        let client = self.upgrade_host()?;
+        super::group_control::GroupControl::new(&client)
             .deny_waiting_user_for_generation(
                 &self.call_id,
                 &self.call_creator,

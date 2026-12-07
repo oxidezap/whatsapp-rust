@@ -43,6 +43,7 @@ mod direct_tests;
 pub mod driver;
 mod events;
 pub mod facade;
+pub(crate) mod group_control;
 pub mod registry;
 pub mod session;
 mod state;

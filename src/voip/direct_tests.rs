@@ -1318,3 +1318,59 @@ async fn host_epoch_fanout_requires_every_device_and_sends_one_rekey_each() {
     }
     assert_eq!(sent_actions(&host), ["enc_rekey", "enc_rekey"]);
 }
+
+#[tokio::test]
+async fn host_group_controls_send_through_the_host_and_commit_locally() {
+    use wacore::types::group_call::{GroupCallDevice, GroupCallParticipant, GroupCallUpdate};
+    let host = Host::new();
+    let mut device = GroupCallDevice::new(own());
+    device.pid = Some(1);
+    let mut participant = GroupCallParticipant::new(own().to_non_ad(), vec![device]);
+    participant.state = Some("connected".to_string());
+    let update = GroupCallUpdate::builder()
+        .call_id("00abcdef0123456789abcdef01234567".to_string())
+        .call_creator(own())
+        .transaction_id(7)
+        .media("audio".to_string())
+        .connected_limit(32)
+        .joinable(true)
+        .av_upgradable(true)
+        .rekey_requested(false)
+        .participants(vec![participant])
+        .build();
+    let mut session =
+        wacore::voip_control::CallSession::new_outgoing(&update.call_id, own(), own());
+    session.group = Some(update.clone());
+    let generation = host.call_registry().insert_group(session);
+    let dyn_host: Arc<dyn DirectCallHost> = host.clone();
+    super::group_control::GroupControl::new(&dyn_host)
+        .set_hand_raised_for_generation(&update.call_id, &own(), generation, true)
+        .await
+        .expect("raise hand through the host");
+    assert_eq!(sent_actions(&host), ["user_action"]);
+    let state = host
+        .call_registry()
+        .group_state_if_current(&update.call_id, generation)
+        .expect("group state");
+    assert!(format!("{state:?}").contains("raised"));
+    // Screen sharing needs a running local video plane, which this audio call lacks.
+    assert!(matches!(
+        super::group_control::GroupControl::new(&dyn_host)
+            .set_screen_share_for_generation(
+                &update.call_id,
+                &own(),
+                generation,
+                wacore::types::group_call::ScreenShareState::Started,
+                None,
+            )
+            .await,
+        Err(CallError::Media(_))
+    ));
+    // Waiting-room administration needs call-link waiting-room state.
+    assert!(matches!(
+        super::group_control::GroupControl::new(&dyn_host)
+            .set_approval_required_for_generation(&update.call_id, &own(), generation, true)
+            .await,
+        Err(CallError::Media(_))
+    ));
+}

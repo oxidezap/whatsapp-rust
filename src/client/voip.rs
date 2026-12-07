@@ -6,8 +6,6 @@ use std::sync::Arc;
 #[cfg(feature = "voip-control")]
 use std::time::Duration;
 
-#[cfg(feature = "voip-control")]
-use log::warn;
 #[cfg(not(feature = "voip-control"))]
 use wacore::stanza::call::build_reject;
 #[cfg(not(feature = "voip-control"))]
@@ -15,35 +13,22 @@ use wacore::stanza::call::{TerminateParams, build_terminate};
 #[cfg(feature = "voip-control")]
 use wacore::stanza::group_call::{
     build_call_link_create, build_call_link_join_with_capability, build_call_link_query,
-    build_raise_hand, build_screen_share, build_waiting_room_admit, build_waiting_room_deny,
-    build_waiting_room_heartbeat, build_waiting_room_toggle, parse_call_link_create_ack,
-    parse_call_link_join_ack, parse_call_link_query_ack, parse_waiting_room_admit_ack,
-    parse_waiting_room_deny_ack, parse_waiting_room_toggle_ack,
+    build_waiting_room_heartbeat, parse_call_link_create_ack, parse_call_link_join_ack,
+    parse_call_link_query_ack,
 };
 use wacore::types::call::IncomingCall;
 #[cfg(feature = "voip-control")]
-use wacore::types::call::VideoState;
-#[cfg(feature = "voip-control")]
 use wacore::types::group_call::{
-    CallLink, CallLinkJoin, CallLinkMedia, CallLinkPreview, ScreenShare, ScreenShareState,
-    WaitingRoom,
+    CallLink, CallLinkJoin, CallLinkMedia, CallLinkPreview, ScreenShareState, WaitingRoom,
 };
 #[cfg(feature = "voip-control")]
-use wacore::voip_control::control::VideoControl;
-#[cfg(feature = "voip-control")]
-use wacore::voip_control::{CallEvent, CallPhase, CallSession, MediaAudioFormat as AudioFormat};
+use wacore::voip_control::{CallPhase, CallSession, MediaAudioFormat as AudioFormat};
 use wacore_binary::Jid;
-#[cfg(feature = "voip-control")]
-use wacore_binary::Node;
 #[cfg(feature = "voip-control")]
 use wacore_binary::Server;
 
-#[cfg(feature = "voip-control")]
-use super::ResponseWaiter;
 use super::{Client, ClientError};
 
-#[cfg(feature = "voip-control")]
-const CALL_SERVICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long an installed [`RelayTransportProvider`](wacore::voip_control::transport::RelayTransportProvider) has to
 /// hand back a factory before the call gives up on it.
 ///
@@ -55,10 +40,6 @@ const CALL_SERVICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// engine does.
 #[cfg(feature = "voip-engine-wacore")]
 const RELAY_PROVIDER_TIMEOUT: Duration = Duration::from_secs(15);
-#[cfg(feature = "voip-control")]
-const WAITING_ROOM_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
-#[cfg(feature = "voip-control")]
-const WAITING_ROOM_HEARTBEAT_MAX_CONSECUTIVE_FAILURES: u8 = 3;
 #[cfg(all(test, feature = "voip-control"))]
 use crate::voip::call_link_pending::PendingCallLinkBuffer;
 #[cfg(all(test, feature = "voip-control"))]
@@ -66,6 +47,8 @@ use crate::voip::call_link_pending::{
     MAX_PENDING_CALL_LINK_SATURATION_FINGERPRINTS, MAX_PENDING_CALL_LINK_TRANSITION_BYTES,
     MAX_PENDING_CALL_LINK_TRANSITIONS,
 };
+#[cfg(feature = "voip-control")]
+use crate::voip::group_control::{GroupControl, execute_call_service_request};
 #[cfg(all(test, feature = "voip-control"))]
 use wacore::types::group_call::GroupCallUpdate;
 
@@ -89,13 +72,6 @@ struct CallLinkRegistrationGuard {
 pub(crate) struct CallLinkJoinRegistration {
     pub(crate) join: CallLinkJoin,
     pub(crate) generation: u64,
-}
-
-#[cfg(feature = "voip-control")]
-#[derive(Clone, Copy)]
-enum WaitingRoomUserAction {
-    Admit,
-    Deny,
 }
 
 #[cfg(feature = "voip-control")]
@@ -823,7 +799,7 @@ impl Voip<'_> {
             }
         }
         if still_waiting {
-            self.start_waiting_room_heartbeat(
+            GroupControl::new(&self.client.direct_host()?).start_waiting_room_heartbeat(
                 join.call_id.clone(),
                 join.call_creator.clone(),
                 generation,
@@ -906,40 +882,9 @@ impl Voip<'_> {
             .call_registry()
             .generation_of(call_id)
             .ok_or(CallError::Media("call is no longer active"))?;
-        self.set_approval_required_for_generation(call_id, call_creator, generation, enabled)
+        GroupControl::new(&self.client.direct_host()?)
+            .set_approval_required_for_generation(call_id, call_creator, generation, enabled)
             .await
-    }
-
-    #[cfg(feature = "voip-control")]
-    pub(crate) async fn set_approval_required_for_generation(
-        &self,
-        call_id: &str,
-        call_creator: &Jid,
-        generation: u64,
-        enabled: bool,
-    ) -> Result<(), CallError> {
-        let registry = self.client.call_registry();
-        let transition_lock = registry
-            .group_transition_lock(call_id, generation)
-            .ok_or(CallError::Media("call is no longer active"))?;
-        let _transition_guard = transition_lock.lock().await;
-        self.ensure_waiting_room_admin_if_current(call_id, generation)?;
-        let request_id = self.client.generate_request_id();
-        execute_call_service_request(
-            self.client,
-            &request_id,
-            build_waiting_room_toggle(call_id, call_creator, enabled, &request_id)
-                .map_err(|error| CallError::Response(error.to_string()))?,
-            parse_waiting_room_toggle_ack,
-        )
-        .await?;
-        if registry.set_waiting_room_enabled_if_current(call_id, generation, enabled) {
-            Ok(())
-        } else {
-            Err(CallError::Media(
-                "call was replaced while applying group control",
-            ))
-        }
     }
 
     /// Keep a pending call-link admission alive.
@@ -949,12 +894,17 @@ impl Voip<'_> {
         call_id: &str,
         call_creator: &Jid,
     ) -> Result<(), CallError> {
-        self.send_group_control(
-            call_id,
-            build_waiting_room_heartbeat(call_id, call_creator, &self.client.generate_request_id())
+        GroupControl::new(&self.client.direct_host()?)
+            .send_group_control(
+                call_id,
+                build_waiting_room_heartbeat(
+                    call_id,
+                    call_creator,
+                    &self.client.generate_request_id(),
+                )
                 .map_err(|error| CallError::Response(error.to_string()))?,
-        )
-        .await
+            )
+            .await
     }
 
     /// Admit one user from a call-link waiting room.
@@ -970,26 +920,9 @@ impl Voip<'_> {
             .call_registry()
             .generation_of(call_id)
             .ok_or(CallError::Media("call is no longer active"))?;
-        self.admit_waiting_user_for_generation(call_id, call_creator, generation, user)
+        GroupControl::new(&self.client.direct_host()?)
+            .admit_waiting_user_for_generation(call_id, call_creator, generation, user)
             .await
-    }
-
-    #[cfg(feature = "voip-control")]
-    pub(crate) async fn admit_waiting_user_for_generation(
-        &self,
-        call_id: &str,
-        call_creator: &Jid,
-        generation: u64,
-        user: &Jid,
-    ) -> Result<(), CallError> {
-        self.waiting_room_user_action_for_generation(
-            call_id,
-            call_creator,
-            generation,
-            user,
-            WaitingRoomUserAction::Admit,
-        )
-        .await
     }
 
     /// Deny one user from a call-link waiting room.
@@ -1005,71 +938,9 @@ impl Voip<'_> {
             .call_registry()
             .generation_of(call_id)
             .ok_or(CallError::Media("call is no longer active"))?;
-        self.deny_waiting_user_for_generation(call_id, call_creator, generation, user)
+        GroupControl::new(&self.client.direct_host()?)
+            .deny_waiting_user_for_generation(call_id, call_creator, generation, user)
             .await
-    }
-
-    #[cfg(feature = "voip-control")]
-    pub(crate) async fn deny_waiting_user_for_generation(
-        &self,
-        call_id: &str,
-        call_creator: &Jid,
-        generation: u64,
-        user: &Jid,
-    ) -> Result<(), CallError> {
-        self.waiting_room_user_action_for_generation(
-            call_id,
-            call_creator,
-            generation,
-            user,
-            WaitingRoomUserAction::Deny,
-        )
-        .await
-    }
-
-    #[cfg(feature = "voip-control")]
-    async fn waiting_room_user_action_for_generation(
-        &self,
-        call_id: &str,
-        call_creator: &Jid,
-        generation: u64,
-        user: &Jid,
-        action: WaitingRoomUserAction,
-    ) -> Result<(), CallError> {
-        self.ensure_waiting_room_admin_if_current(call_id, generation)?;
-        let request_id = self.client.generate_request_id();
-        let (request, parse) = match action {
-            WaitingRoomUserAction::Admit => (
-                build_waiting_room_admit(call_id, call_creator, user, &request_id),
-                parse_waiting_room_admit_ack
-                    as fn(
-                        &wacore_binary::NodeRef<'_>,
-                    )
-                        -> Result<(), wacore::stanza::group_call::GroupCallParseError>,
-            ),
-            WaitingRoomUserAction::Deny => (
-                build_waiting_room_deny(call_id, call_creator, user, &request_id),
-                parse_waiting_room_deny_ack
-                    as fn(
-                        &wacore_binary::NodeRef<'_>,
-                    )
-                        -> Result<(), wacore::stanza::group_call::GroupCallParseError>,
-            ),
-        };
-        execute_call_service_request(
-            self.client,
-            &request_id,
-            request.map_err(|error| CallError::Response(error.to_string()))?,
-            parse,
-        )
-        .await?;
-        if self.client.call_registry().is_current(call_id, generation) {
-            Ok(())
-        } else {
-            Err(CallError::Media(
-                "call was replaced while applying group control",
-            ))
-        }
     }
 
     /// Announce this side's microphone state, as `<mute_v2 mute-state>`.
@@ -1133,61 +1004,9 @@ impl Voip<'_> {
             .call_registry()
             .generation_of(call_id)
             .ok_or(CallError::Media("call is no longer active"))?;
-        self.set_hand_raised_for_generation(call_id, call_creator, generation, raised)
+        GroupControl::new(&self.client.direct_host()?)
+            .set_hand_raised_for_generation(call_id, call_creator, generation, raised)
             .await
-    }
-
-    #[cfg(feature = "voip-control")]
-    pub(crate) async fn set_hand_raised_for_generation(
-        &self,
-        call_id: &str,
-        call_creator: &Jid,
-        generation: u64,
-        raised: bool,
-    ) -> Result<(), CallError> {
-        let registry = self.client.call_registry();
-        let transition_lock = registry
-            .group_transition_lock(call_id, generation)
-            .ok_or(CallError::Media("call is no longer active"))?;
-        let _transition_guard = transition_lock.lock().await;
-        if !registry.group_creator_matches_if_current(call_id, generation, call_creator) {
-            return Err(CallError::Media(
-                "call creator does not match the active group call",
-            ));
-        }
-        let participant = self
-            .client
-            .lid()
-            .ok_or(CallError::Media("no own LID"))?
-            .to_non_ad();
-        let target = Jid::new(call_id, Server::Call);
-        self.send_group_control(
-            call_id,
-            build_raise_hand(
-                call_id,
-                &target,
-                call_creator,
-                &self.client.generate_request_id(),
-                raised,
-            )
-            .map_err(|error| CallError::Response(error.to_string()))?,
-        )
-        .await?;
-        if registry.set_raised_hand_if_current(call_id, generation, &participant, raised) {
-            registry.send_call_event_if_current(
-                call_id,
-                generation,
-                CallEvent::HandRaised {
-                    participant,
-                    raised,
-                },
-            );
-            Ok(())
-        } else {
-            Err(CallError::Media(
-                "call was replaced while applying group control",
-            ))
-        }
     }
 
     /// Publish a screen-share start/stop transition.
@@ -1204,18 +1023,71 @@ impl Voip<'_> {
             .call_registry()
             .generation_of(call_id)
             .ok_or(CallError::Media("call is no longer active"))?;
-        self.set_screen_share_for_generation(
-            call_id,
-            call_creator,
-            generation,
-            state,
-            screen_share_id,
-        )
-        .await
+        GroupControl::new(&self.client.direct_host()?)
+            .set_screen_share_for_generation(
+                call_id,
+                call_creator,
+                generation,
+                state,
+                screen_share_id,
+            )
+            .await
     }
 
-    #[cfg(feature = "voip-control")]
-    pub(crate) async fn set_screen_share_for_generation(
+    #[cfg(all(test, feature = "voip-control"))]
+    async fn set_approval_required_for_generation(
+        &self,
+        call_id: &str,
+        call_creator: &Jid,
+        generation: u64,
+        enabled: bool,
+    ) -> Result<(), CallError> {
+        GroupControl::new(&self.client.direct_host()?)
+            .set_approval_required_for_generation(call_id, call_creator, generation, enabled)
+            .await
+    }
+
+    #[cfg(all(test, feature = "voip-control"))]
+    async fn admit_waiting_user_for_generation(
+        &self,
+        call_id: &str,
+        call_creator: &Jid,
+        generation: u64,
+        user: &Jid,
+    ) -> Result<(), CallError> {
+        GroupControl::new(&self.client.direct_host()?)
+            .admit_waiting_user_for_generation(call_id, call_creator, generation, user)
+            .await
+    }
+
+    #[cfg(all(test, feature = "voip-control"))]
+    async fn deny_waiting_user_for_generation(
+        &self,
+        call_id: &str,
+        call_creator: &Jid,
+        generation: u64,
+        user: &Jid,
+    ) -> Result<(), CallError> {
+        GroupControl::new(&self.client.direct_host()?)
+            .deny_waiting_user_for_generation(call_id, call_creator, generation, user)
+            .await
+    }
+
+    #[cfg(all(test, feature = "voip-control"))]
+    async fn set_hand_raised_for_generation(
+        &self,
+        call_id: &str,
+        call_creator: &Jid,
+        generation: u64,
+        raised: bool,
+    ) -> Result<(), CallError> {
+        GroupControl::new(&self.client.direct_host()?)
+            .set_hand_raised_for_generation(call_id, call_creator, generation, raised)
+            .await
+    }
+
+    #[cfg(all(test, feature = "voip-control"))]
+    async fn set_screen_share_for_generation(
         &self,
         call_id: &str,
         call_creator: &Jid,
@@ -1223,169 +1095,15 @@ impl Voip<'_> {
         state: ScreenShareState,
         screen_share_id: Option<u32>,
     ) -> Result<(), CallError> {
-        let registry = self.client.call_registry();
-        let transition_lock = registry
-            .group_transition_lock(call_id, generation)
-            .ok_or(CallError::Media("call is no longer active"))?;
-        let _transition_guard = transition_lock.lock().await;
-        if !registry.group_creator_matches_if_current(call_id, generation, call_creator) {
-            return Err(CallError::Media(
-                "call creator does not match the active group call",
-            ));
-        }
-        let group = registry
-            .group_state_if_current(call_id, generation)
-            .ok_or(CallError::Media("call is not an active group call"))?;
-        if state == ScreenShareState::Started
-            && (group
-                .snapshot()
-                .is_none_or(|snapshot| snapshot.media != "video")
-                || !matches!(
-                    registry.video_states(call_id, generation),
-                    Some((VideoState::Enabled, _))
-                ))
-        {
-            return Err(CallError::Media(
-                "screen sharing requires an active local video plane",
-            ));
-        }
-        let participant = self
-            .client
-            .lid()
-            .ok_or(CallError::Media("no own LID"))?
-            .to_non_ad();
-        let target = Jid::new(call_id, Server::Call);
-        self.send_group_control(
-            call_id,
-            build_screen_share(
+        GroupControl::new(&self.client.direct_host()?)
+            .set_screen_share_for_generation(
                 call_id,
-                &target,
                 call_creator,
-                &self.client.generate_request_id(),
+                generation,
                 state,
                 screen_share_id,
             )
-            .map_err(|error| CallError::Response(error.to_string()))?,
-        )
-        .await?;
-        let screen_share = ScreenShare::new(state, screen_share_id);
-        if registry.set_screen_share_if_current(
-            call_id,
-            generation,
-            &participant,
-            screen_share.clone(),
-        ) {
-            registry.send_call_event_if_current(
-                call_id,
-                generation,
-                CallEvent::ScreenShareChanged {
-                    participant,
-                    screen_share,
-                },
-            );
-        } else {
-            return Err(CallError::Media(
-                "call was replaced while applying group control",
-            ));
-        }
-        // Both directions swap the encoder source, so the peer needs an IDR before either stream
-        // can safely resume.
-        registry.send_video_ctl(call_id, generation, VideoControl::RequireKeyframe);
-        Ok(())
-    }
-
-    #[cfg(feature = "voip-control")]
-    async fn send_group_control(&self, call_id: &str, node: Node) -> Result<(), CallError> {
-        if call_id.is_empty() {
-            return Err(CallError::EmptyCallId);
-        }
-        self.client.send_node(node).await?;
-        Ok(())
-    }
-
-    #[cfg(feature = "voip-control")]
-    fn ensure_waiting_room_admin_if_current(
-        &self,
-        call_id: &str,
-        generation: u64,
-    ) -> Result<(), CallError> {
-        let room = self
-            .client
-            .call_registry()
-            .group_state_if_current(call_id, generation)
-            .and_then(|state| state.waiting_room().cloned())
-            .ok_or(CallError::Media("call has no waiting-room state"))?;
-        if !room.is_admin {
-            return Err(CallError::Media(
-                "waiting-room control requires an administrator",
-            ));
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "voip-control")]
-    fn start_waiting_room_heartbeat(&self, call_id: String, call_creator: Jid, generation: u64) {
-        let weak_client = self.client.self_weak.get().cloned().unwrap_or_default();
-        let runtime = self.client.runtime.clone();
-        let sleeper = runtime.clone();
-        let heartbeat_call_id = call_id.clone();
-        let task = runtime.spawn(Box::pin(async move {
-            let mut consecutive_failures = 0;
-            loop {
-                sleeper.sleep(WAITING_ROOM_HEARTBEAT_INTERVAL).await;
-                let Some(client) = weak_client.upgrade() else {
-                    break;
-                };
-                if client
-                    .call_registry()
-                    .phase_if_current(&heartbeat_call_id, generation)
-                    != Some(CallPhase::WaitingRoom)
-                {
-                    break;
-                }
-                let request_id = client.generate_request_id();
-                let heartbeat = match build_waiting_room_heartbeat(
-                    &heartbeat_call_id,
-                    &call_creator,
-                    &request_id,
-                ) {
-                    Ok(heartbeat) => heartbeat,
-                    Err(error) => {
-                        warn!(
-                            "voip: invalid waiting-room heartbeat for call {}: {error}",
-                            heartbeat_call_id
-                        );
-                        break;
-                    }
-                };
-                if let Err(error) = client
-                    .send_node(heartbeat)
-                    .await
-                {
-                    consecutive_failures += 1;
-                    warn!(
-                        "voip: waiting-room heartbeat failed for call {} ({consecutive_failures}/{WAITING_ROOM_HEARTBEAT_MAX_CONSECUTIVE_FAILURES}): {error}",
-                        heartbeat_call_id,
-                    );
-                    if consecutive_failures >= WAITING_ROOM_HEARTBEAT_MAX_CONSECUTIVE_FAILURES {
-                        client.call_registry().send_call_event_if_current(
-                            &heartbeat_call_id,
-                            generation,
-                            CallEvent::WaitingRoomHeartbeatFailed,
-                        );
-                        client
-                            .call_registry()
-                            .remove_if_current(&heartbeat_call_id, generation);
-                        break;
-                    }
-                    continue;
-                }
-                consecutive_failures = 0;
-            }
-        }));
-        self.client
-            .call_registry()
-            .set_waiting_room_task(&call_id, generation, task);
+            .await
     }
 
     /// Terminate an active call: `<terminate>` to `peer`, then the local teardown.
@@ -1507,37 +1225,6 @@ async fn execute_call_link_join_request(
     .await
 }
 
-#[cfg(feature = "voip-control")]
-async fn execute_call_service_request<T>(
-    client: &Client,
-    request_id: &str,
-    request: Node,
-    parse: impl FnOnce(
-        &wacore_binary::NodeRef<'_>,
-    ) -> Result<T, wacore::stanza::group_call::GroupCallParseError>,
-) -> Result<T, CallError> {
-    let (tx, response) = futures::channel::oneshot::channel();
-    let cleanup_generation = client
-        .response_waiters_guard()
-        .try_insert_guarded(request_id.to_string(), ResponseWaiter::Iq(tx))
-        .ok_or_else(|| CallError::Response("duplicate call-service request id".to_string()))?;
-    let _waiter_guard = crate::request::ResponseWaiterGuard::new(
-        client.response_waiters.clone(),
-        request_id.to_string(),
-        cleanup_generation,
-    );
-    client.send_node(request).await?;
-    let response =
-        match wacore::runtime::timeout(&*client.runtime, CALL_SERVICE_REQUEST_TIMEOUT, response)
-            .await
-        {
-            Ok(Ok(response)) => response,
-            Ok(Err(_)) => return Err(CallError::Response("response channel closed".to_string())),
-            Err(_) => return Err(CallError::ResponseTimeout),
-        };
-    parse(response.get()).map_err(|error| CallError::Response(error.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     #[cfg(feature = "voip-control")]
@@ -1620,11 +1307,13 @@ mod tests {
     #[cfg(feature = "voip-control")]
     use super::{
         MAX_PENDING_CALL_LINK_SATURATION_FINGERPRINTS, MAX_PENDING_CALL_LINK_TRANSITION_BYTES,
-        MAX_PENDING_CALL_LINK_TRANSITIONS, WaitingRoomUserAction,
+        MAX_PENDING_CALL_LINK_TRANSITIONS,
     };
     use crate::client::Client;
     #[cfg(feature = "voip-control")]
     use crate::client::{CallError, ResponseWaiter};
+    #[cfg(feature = "voip-control")]
+    use crate::voip::group_control::WaitingRoomUserAction;
 
     #[cfg(feature = "voip-control")]
     #[test]
