@@ -469,6 +469,27 @@ struct GroupDirectBranchRequest<'a> {
     recipients: &'a [Jid],
 }
 
+type PrepareHistoryBundle =
+    for<'a> fn(
+        &'a Client,
+        GroupDirectBranchRequest<'a>,
+    ) -> wacore::runtime::BoxFuture<'a, Result<SendBranchOutput, SendError>>;
+
+type AuthorizeHistoryPublication =
+    for<'a> fn(
+        &'a Client,
+        &'a Jid,
+        &'a wa::Message,
+        &'a GroupHistorySend<'_>,
+    ) -> wacore::runtime::BoxFuture<'a, Result<Option<u64>, SendError>>;
+
+pub(crate) struct GroupHistorySend<'a> {
+    recipients: Option<&'a [Jid]>,
+    mode: crate::features::GroupHistoryShareKind,
+    prepare_bundle: PrepareHistoryBundle,
+    authorize_publication: AuthorizeHistoryPublication,
+}
+
 enum GroupDeviceSnapshot {
     Owned(wacore::send::ResolvedGroupDevices),
     Shared(std::sync::Arc<wacore::send::ResolvedGroupDevices>),
@@ -1149,13 +1170,8 @@ pub(crate) struct SendPipelineOptions<'a> {
     /// Without this, the borrowed id clobbers the original message's retry
     /// content and outbound secret.
     pub(crate) borrowed_message_id: bool,
-    /// Internal pairwise audience for group-history bundles. Ordinary sends
-    /// continue through sender-key fanout.
-    pub(crate) group_direct_recipients: Option<&'a [Jid]>,
-    /// An ACK-gated, group-wide notice sent after its bundle was accepted.
-    pub(crate) group_history_notice: bool,
-    /// Policy mode for group-history bundle/notice publication validation.
-    pub(crate) group_history_mode: crate::features::GroupHistoryShareKind,
+    /// Prepared publication context supplied only by the group-history APIs.
+    pub(crate) group_history: Option<&'a GroupHistorySend<'a>>,
     /// Capture the fanout phash when the caller owns the ACK waiter.
     pub(crate) caller_ack: Option<&'a mut SendAckContext>,
     /// Capture the identity actually selected by the encryption branch, not a
@@ -3114,6 +3130,12 @@ impl Client {
             .prepare_history_retry_observer(to, message_id, message, mode)
             .await
             .map_err(GroupDirectSendError::Send)?;
+        let history = GroupHistorySend {
+            recipients,
+            mode,
+            prepare_bundle: Self::prepare_history_bundle,
+            authorize_publication: Self::authorize_history_publication,
+        };
         let sent = self
             .send_message_impl(
                 to.clone(),
@@ -3121,11 +3143,7 @@ impl Client {
                 SendPipelineOptions {
                     sent_at: Some(sent_at),
                     request_id: Some(&request_id),
-                    group_direct_recipients: recipients,
-                    // The normal group branch also computes a phash; the
-                    // ACK-capture path below must not replace our waiter.
-                    group_history_notice: recipients.is_none(),
-                    group_history_mode: mode,
+                    group_history: Some(&history),
                     caller_ack: Some(&mut ack_context),
                     send_observer: Some(send_observer),
                     group_metadata_freshness: crate::cache::Freshness::Refresh,
@@ -3213,8 +3231,27 @@ impl Client {
         })
     }
 
-    // Keep the policy IQ and metadata future out of the ordinary DM/group
-    // send frame: all normal sends share send_message_impl's boxed future.
+    fn prepare_history_bundle<'a>(
+        &'a self,
+        request: GroupDirectBranchRequest<'a>,
+    ) -> wacore::runtime::BoxFuture<'a, Result<SendBranchOutput, SendError>> {
+        box_send_branch(self.send_group_direct_branch(request))
+    }
+
+    fn authorize_history_publication<'a>(
+        &'a self,
+        group: &'a Jid,
+        message: &'a wa::Message,
+        history: &'a GroupHistorySend<'_>,
+    ) -> wacore::runtime::BoxFuture<'a, Result<Option<u64>, SendError>> {
+        Box::pin(self.validate_history_publication(
+            group,
+            message,
+            history.recipients,
+            history.mode,
+        ))
+    }
+
     async fn validate_history_publication(
         &self,
         group: &Jid,
@@ -3306,9 +3343,7 @@ impl Client {
             group_metadata_freshness,
             device_freshness,
             borrowed_message_id,
-            group_direct_recipients,
-            group_history_notice,
-            group_history_mode,
+            group_history,
             caller_ack,
             mut creation_sender,
         } = options;
@@ -3337,10 +3372,15 @@ impl Client {
                 "message ID must not be empty".into(),
             ));
         }
+        let group_history_notice =
+            group_history.is_some_and(|history| history.recipients.is_none());
         if (wacore::send::contains_group_history_payload(message)
             && message.message_history_bundle.is_unset()
             && message.message_history_notice.is_unset())
-            || (!message.message_history_bundle.is_unset() && group_direct_recipients.is_none())
+            || (!message.message_history_bundle.is_unset()
+                && group_history
+                    .and_then(|history| history.recipients)
+                    .is_none())
             || (!message.message_history_notice.is_unset() && !group_history_notice)
         {
             return Err(SendError::InvalidRequest(
@@ -3427,18 +3467,23 @@ impl Client {
         } = if peer && !to.is_group() {
             box_send_branch(self.send_peer_branch(&to, message, request_id, expected_peer_identity))
                 .await?
-        } else if let Some(recipients) = group_direct_recipients {
+        } else if let Some(history) = group_history
+            && let Some(recipients) = history.recipients
+        {
             if !to.is_group() {
                 return Err(SendError::InvalidRequest(
                     "group-direct fanout requires a group JID".into(),
                 ));
             }
-            box_send_branch(self.send_group_direct_branch(GroupDirectBranchRequest {
-                to: &to,
-                message,
-                request_id,
-                recipients,
-            }))
+            (history.prepare_bundle)(
+                self,
+                GroupDirectBranchRequest {
+                    to: &to,
+                    message,
+                    request_id,
+                    recipients,
+                },
+            )
             .await?
         } else if to.is_group() {
             box_send_branch(self.send_group_branch(GroupBranchRequest {
@@ -3504,13 +3549,9 @@ impl Client {
         );
         if (!message.message_history_bundle.is_unset()
             || !message.message_history_notice.is_unset())
-            && let Some(deadline) = Box::pin(self.validate_history_publication(
-                &to,
-                message,
-                group_direct_recipients,
-                group_history_mode,
-            ))
-            .await?
+            && let Some(history) = group_history
+            && let Some(deadline) =
+                (history.authorize_publication)(self, &to, message, history).await?
         {
             send_observer = Some(Box::new(HistoryDeadlineObserver {
                 runtime: self.runtime.clone(),
