@@ -1250,6 +1250,11 @@ mod tests {
         let sent = host.sent.lock().expect("sent");
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].tag.as_ref(), "receipt");
+        // It can be answered, so its identity takes the full path, not the cache-only one.
+        assert_eq!(
+            *host.learned.lock().expect("learned"),
+            vec![(peer(), Jid::pn("15550000002"), false, false)]
+        );
     }
 
     #[tokio::test]
