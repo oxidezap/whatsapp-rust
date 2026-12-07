@@ -2,7 +2,7 @@
 
 use smallvec::SmallVec;
 use wacore::types::message::ChatMessageId;
-use wacore_binary::Jid;
+use wacore_binary::{Jid, JidExt as _};
 use waproto::whatsapp as wa;
 
 use super::Client;
@@ -415,10 +415,17 @@ impl Client {
         consume: bool,
     ) -> Option<(RetryRecord, Option<Jid>)> {
         let primary_key = self.make_chat_message_id(to, id).await;
-        if !consume && let Some(record) = self.peek_by_key(&primary_key).await {
+        if to.is_group()
+            && !consume
+            && let Some(record) = self.peek_by_key(&primary_key).await
+        {
             return Some((record, None));
         }
-        self.wait_for_history_retry_commit(to, id).await;
+        if let Some(bytes) = self.pending_history_retry_bytes(to, id, consume).await
+            && let Ok(record) = RetryRecord::decode(&bytes)
+        {
+            return Some((record, None));
+        }
         if let Some(msg) = self.retry_by_key(&primary_key, consume).await {
             return Some((msg, None));
         }
@@ -631,12 +638,15 @@ impl Client {
         id: &str,
     ) -> Option<std::sync::Arc<Vec<u8>>> {
         let primary_key = self.make_chat_message_id(to, id).await;
-        if self.cache_config.recent_messages_enabled
+        if to.is_group()
+            && self.cache_config.recent_messages_enabled
             && let Some(bytes) = self.recent_messages.get(&primary_key).await
         {
             return Some(bytes);
         }
-        self.wait_for_history_retry_commit(to, id).await;
+        if let Some(bytes) = self.pending_history_retry_bytes(to, id, false).await {
+            return Some(bytes);
+        }
         if let Some(bytes) = self.recent_message_bytes_by_key(&primary_key).await {
             return Some(bytes);
         }

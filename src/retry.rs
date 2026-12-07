@@ -616,11 +616,17 @@ impl HistoryPayloadProvenance {
 
 /// Keeps pairwise bundle IDs recognizable after their retry rows expire.
 /// Publication also uses it to synchronize a receipt with an in-flight DB write.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct HistoryPayloadRegistry {
     entries: std::collections::HashMap<HistoryPayloadKey, HistoryPayloadProvenance>,
     order: std::collections::VecDeque<HistoryPayloadKey>,
-    committing: std::collections::HashMap<HistoryPayloadKey, Arc<async_lock::Mutex<()>>>,
+    committing: std::collections::HashMap<HistoryPayloadKey, HistoryRetryCommit>,
+}
+
+#[derive(Clone)]
+struct HistoryRetryCommit {
+    gate: Arc<async_lock::Mutex<()>>,
+    cached: Option<Arc<Vec<u8>>>,
 }
 
 impl HistoryPayloadRegistry {
@@ -702,7 +708,10 @@ impl wacore::socket::noise_socket::SendObserver for HistoryRetryObserver {
             live.insert(key.clone(), provenance);
             live.committing.insert(
                 key.clone(),
-                Arc::clone(async_lock::MutexGuardArc::source(&gate)),
+                HistoryRetryCommit {
+                    gate: Arc::clone(async_lock::MutexGuardArc::source(&gate)),
+                    cached: self.cache.as_ref().map(|_| Arc::clone(&bytes)),
+                },
             );
         }
         let cache = self.cache.clone();
@@ -726,7 +735,7 @@ impl wacore::socket::noise_socket::SendObserver for HistoryRetryObserver {
             }
             if let Ok(mut live) = registry.lock()
                 && live.committing.get(&key).is_some_and(|pending| {
-                    Arc::ptr_eq(pending, async_lock::MutexGuardArc::source(&gate))
+                    Arc::ptr_eq(&pending.gate, async_lock::MutexGuardArc::source(&gate))
                 })
             {
                 live.committing.remove(&key);
@@ -1037,22 +1046,31 @@ impl Client {
         ))
     }
 
-    pub(crate) async fn wait_for_history_retry_commit(&self, group: &Jid, message_id: &str) {
+    /// A handoff is immediately readable with L1 enabled, including the time
+    /// before the detached writer can insert its bytes into the cache.
+    pub(crate) async fn pending_history_retry_bytes(
+        &self,
+        group: &Jid,
+        message_id: &str,
+        consume: bool,
+    ) -> Option<Arc<Vec<u8>>> {
         if !group.is_group() {
-            return;
+            return None;
         }
         let key = HistoryPayloadKey {
             group: group.clone(),
             message_id: message_id.to_owned(),
         };
-        let gate = self
+        let pending = self
             .history_payload_ids
             .lock()
             .ok()
-            .and_then(|registry| registry.committing.get(&key).cloned());
-        if let Some(gate) = gate {
-            drop(gate.lock().await);
+            .and_then(|registry| registry.committing.get(&key).cloned())?;
+        if !consume && pending.cached.is_some() {
+            return pending.cached;
         }
+        drop(pending.gate.lock().await);
+        None
     }
 
     pub(crate) fn history_payload_kind(
@@ -4690,9 +4708,13 @@ mod tests {
             message_id: "bundle-1".into(),
         };
         let live_gate = Arc::new(async_lock::Mutex::new(()));
-        registry
-            .committing
-            .insert(live_key.clone(), Arc::clone(&live_gate));
+        registry.committing.insert(
+            live_key.clone(),
+            HistoryRetryCommit {
+                gate: Arc::clone(&live_gate),
+                cached: None,
+            },
+        );
         assert_eq!(registry.kind_of(&group, "unknown"), None);
         registry.insert(
             HistoryPayloadKey {
@@ -4741,14 +4763,27 @@ mod tests {
         assert_eq!(registry.kind_of(&group, "bundle-1"), None);
         assert_eq!(registry.kind_of(&group, "notice-1"), None);
         assert!(Arc::ptr_eq(
-            registry.committing.get(&live_key).unwrap(),
+            &registry.committing.get(&live_key).unwrap().gate,
             &live_gate
         ));
     }
 
     #[tokio::test]
-    async fn history_handoff_publishes_authorized_envelope_to_l1() {
-        let client = retry_repair_client("history_handoff_l1").await;
+    async fn history_handoff_keeps_authorized_envelope_when_database_write_fails() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::AtomicBool;
+
+        let (mut backend, _) = ProbeBackend::new();
+        backend.fail_before_method = Some(("store_sent_message", Arc::new(AtomicBool::new(true))));
+        let mut config = crate::cache_config::CacheConfig::default();
+        config.recent_messages.capacity = 1_000;
+        let (client, _) = crate::test_utils::create_iq_test_client_with_http(
+            Arc::new(backend),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            config,
+            Arc::new(MockHttpClient),
+        )
+        .await;
         let owner = Jid::pn("15550000001");
         client
             .persistence_manager
@@ -4758,7 +4793,7 @@ mod tests {
             .await;
         let group: Jid = "120363021033254950@g.us".parse().unwrap();
         let message = synthetic_history_notice_message(&Jid::pn("15550000002"));
-        let (observer, _) = client
+        let (observer, gate) = client
             .prepare_history_retry_observer(
                 &group,
                 "HANDOFF",
@@ -4769,17 +4804,18 @@ mod tests {
             .unwrap();
         assert!(!observer.should_discard());
         observer.sending();
+        drop(gate.lock().await);
         let key = client.make_chat_message_id(&group, "HANDOFF").await;
-        let bytes = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                if let Some(bytes) = client.recent_messages.get(&key).await {
-                    break bytes;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_sent_message(&group.to_string(), "HANDOFF")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let bytes = client.recent_messages.get(&key).await.unwrap();
         let (provenance, payload) = HistoryPayloadProvenance::split(&bytes).unwrap();
         assert_eq!(provenance.owner_pn, Some(owner));
         assert_eq!(provenance.kind, HistoryPayloadKind::Notice);
@@ -4803,7 +4839,7 @@ mod tests {
                     group: group.clone(),
                     message_id: id.into(),
                 },
-                gate,
+                HistoryRetryCommit { gate, cached: None },
             );
         let key = client.make_chat_message_id(&group, id).await;
         let message = hello();
@@ -4833,6 +4869,34 @@ mod tests {
             .await
             .is_err()
         );
+        let key = HistoryPayloadKey {
+            group: group.clone(),
+            message_id: id.into(),
+        };
+        client
+            .history_payload_ids
+            .lock()
+            .unwrap()
+            .committing
+            .get_mut(&key)
+            .unwrap()
+            .cached = Some(Arc::new(waproto::codec::message_to_vec(&message)));
+        let (record, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.lookup_retry_record(&group, id, false),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(record.message, message);
+        client
+            .history_payload_ids
+            .lock()
+            .unwrap()
+            .committing
+            .get_mut(&key)
+            .unwrap()
+            .cached = None;
         drop(guard);
         assert!(
             tokio::time::timeout(
