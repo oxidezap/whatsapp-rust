@@ -50,7 +50,7 @@ jobs:
       - name: Run cargo-deny
         run: cargo deny --locked --all-features check
       - name: Audit host tooling dependencies
-        run: cargo deny --locked --manifest-path tools/oracle-task/Cargo.toml --all-features check
+        run: cargo deny --locked --manifest-path tools/oracle-task/Cargo.toml --all-features --config tools/oracle-task/deny.toml check
 
   compatibility:
     name: ${{ matrix.validation == 'contracts' && 'Compatibility contracts' || 'Packaged consumers' }} (${{ matrix.lane }})
