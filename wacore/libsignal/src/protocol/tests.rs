@@ -2204,6 +2204,35 @@ fn sending_repairs_missing_and_stale_identity_rows() {
     })
 }
 #[test]
+fn rejected_send_guard_leaves_the_sender_chain_unchanged() {
+    run(async {
+        let mut f = established_signal_fixture(1203).await;
+        let before = f.a_sessions.0[&f.ba].serialize().unwrap();
+        let saves = f.a.save_calls;
+        let expired = || {
+            Err(SignalProtocolError::InvalidState(
+                "test guard",
+                "expired".into(),
+            ))
+        };
+        let result = message_encrypt_serialized_guarded(
+            b"expired payload",
+            &f.ba,
+            &mut f.a_sessions,
+            &mut f.a,
+            Some(&expired),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(SignalProtocolError::InvalidState("test guard", _))
+        ));
+        assert_eq!(f.a.save_calls, saves + 1);
+        assert_eq!(f.a_sessions.0[&f.ba].serialize().unwrap(), before);
+    });
+}
+
+#[test]
 fn sending_identity_save_failure_and_cancellation_restore_owned_checkout() {
     run(async {
         for (cancel, serialized) in [(false, false), (true, false), (false, true), (true, true)] {
