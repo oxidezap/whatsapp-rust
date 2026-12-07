@@ -1131,7 +1131,7 @@ impl Client {
         &self,
         stanza: wacore::session_engine::publication::CommittingSignal<Node>,
     ) -> Result<(), SendError> {
-        let confirmation = self.confirm_signal_state_pre_wire().await?;
+        let confirmation = self.confirm_signal_state_pre_wire(None).await?;
         self.send_node(stanza.confirm(confirmation).into_payload())
             .await?;
         Ok(())
@@ -1333,7 +1333,7 @@ impl Client {
         drop(session_guard);
         drop(account_guard);
         if history {
-            let confirmation = self.confirm_signal_state_pre_wire().await?;
+            let confirmation = self.confirm_signal_state_pre_wire(None).await?;
             let groups = self.groups();
             let (metadata, current_limits) = groups
                 .group_history_context(&chat)

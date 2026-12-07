@@ -80,6 +80,14 @@ impl Sink for CountSink {
 
 struct VecSink<'a>(&'a mut Vec<u8>);
 
+impl VecSink<'_> {
+    fn message_with_len<M: Encodable + ?Sized>(&mut self, field: u32, message: &M, length: usize) {
+        self.varint((u64::from(field) << 3) | 2);
+        self.varint(length as u64);
+        message.encode(self);
+    }
+}
+
 impl Sink for VecSink<'_> {
     fn raw(&mut self, bytes: &[u8]) {
         self.0.extend_from_slice(bytes);
@@ -107,10 +115,7 @@ impl Sink for VecSink<'_> {
     }
 
     fn message<M: Encodable + ?Sized>(&mut self, field: u32, message: &M) {
-        let length = encoded_len(message);
-        self.varint((u64::from(field) << 3) | 2);
-        self.varint(length as u64);
-        message.encode(self);
+        self.message_with_len(field, message, encoded_len(message));
     }
 }
 
@@ -240,6 +245,8 @@ impl Encodable for ReservationFields<'_> {
     }
 }
 
+const SESSION_CURRENT_FIELD: u32 = 1;
+
 struct SessionParts<'a> {
     current: Option<&'a SessionState>,
     previous: &'a [ArchivedSession],
@@ -249,7 +256,7 @@ struct SessionParts<'a> {
 impl Encodable for SessionParts<'_> {
     fn encode<S: Sink>(&self, sink: &mut S) {
         if let Some(current) = self.current {
-            sink.message(1, current);
+            sink.message(SESSION_CURRENT_FIELD, current);
         }
         for previous in self.previous {
             sink.bytes(2, previous.encoded());
@@ -336,9 +343,23 @@ pub(crate) fn append_session_parts(
     // buffers keep the direct path unless their archived bytes cannot fit.
     let history_bytes: usize = previous.iter().map(|state| state.encoded().len()).sum();
     if out.capacity() == 0 || history_bytes > out.capacity() - out.len() {
-        out.reserve(encoded_len(&message));
+        let current_len = current.map(encoded_len);
+        let rest = SessionParts {
+            current: None,
+            ..message
+        };
+        let current_field_len = current_len.map_or(0, |len| {
+            varint_len((u64::from(SESSION_CURRENT_FIELD) << 3) | 2) + varint_len(len as u64) + len
+        });
+        out.reserve(current_field_len + encoded_len(&rest));
+        let mut sink = VecSink(out);
+        if let (Some(current), Some(len)) = (current, current_len) {
+            sink.message_with_len(SESSION_CURRENT_FIELD, current, len);
+        }
+        rest.encode(&mut sink);
+    } else {
+        message.encode(&mut VecSink(out));
     }
-    message.encode(&mut VecSink(out));
 }
 
 pub(crate) fn append_sender_record(
@@ -692,6 +713,58 @@ mod tests {
         assert_eq!(decoded.previous.len(), previous.len());
         assert_eq!(decoded.reservation.ceiling, Some(129));
         assert_eq!(decoded.reservation.incarnation, Some([8; 16]));
+    }
+
+    #[test]
+    fn session_parts_fresh_and_reused_buffers_match_direct_encoding() {
+        let current = state();
+        let mut archived = Vec::new();
+        append_session_state(&current, &mut archived);
+        let previous = [ArchivedSession {
+            bytes: archived.into(),
+        }];
+        for current in [None, Some(&current)] {
+            for previous in [&previous[..0], &previous[..]] {
+                for ceiling in [None, Some(1), Some(128)] {
+                    let reservation = Reservation {
+                        ceiling,
+                        incarnation: Some([7; 16]),
+                        ..Reservation::default()
+                    };
+                    let parts = SessionParts {
+                        current,
+                        previous,
+                        metadata: ReservationFields {
+                            reservation: &reservation,
+                            incarnation: Some(&[8; 16]),
+                        },
+                    };
+                    let mut expected = vec![0xaa];
+                    parts.encode(&mut VecSink(&mut expected));
+                    for capacity in [0, 1, expected.len() * 2] {
+                        let mut actual = Vec::with_capacity(capacity);
+                        actual.push(0xaa);
+                        append_session_parts(
+                            current,
+                            previous,
+                            &reservation,
+                            Some(&[8; 16]),
+                            &mut actual,
+                        );
+                        assert_eq!(actual, expected);
+                    }
+                    let mut actual = Vec::new();
+                    append_session_parts(
+                        current,
+                        previous,
+                        &reservation,
+                        Some(&[8; 16]),
+                        &mut actual,
+                    );
+                    assert_eq!(actual, expected[1..]);
+                }
+            }
+        }
     }
 
     #[test]

@@ -579,21 +579,24 @@ pub(crate) mod tests {
                 name: WAPatchName::Regular,
                 has_more_patches: false,
                 patches: Vec::new(),
-                snapshot: Some({
-                    let mut proto = wa::SyncdSnapshot::default();
-                    proto.version = waproto::protobuf::MessageField::some({
-                        let mut proto = wa::SyncdVersion::default();
-                        proto.version = Some(version);
+                snapshot: Some(
+                    {
+                        let mut proto = wa::SyncdSnapshot::default();
+                        proto.version = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::SyncdVersion::default();
+                            proto.version = Some(version);
+                            proto
+                        });
+                        proto.records = vec![mutation.record.expect("status record")];
+                        proto.key_id = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::KeyId::default();
+                            proto.id = Some(key_id);
+                            proto
+                        });
                         proto
-                    });
-                    proto.records = vec![mutation.record.expect("status record")];
-                    proto.key_id = waproto::protobuf::MessageField::some({
-                        let mut proto = wa::KeyId::default();
-                        proto.id = Some(key_id);
-                        proto
-                    });
-                    proto
-                }),
+                    }
+                    .into(),
+                ),
                 snapshot_ref: None,
                 error: None,
             }
@@ -690,21 +693,24 @@ pub(crate) mod tests {
                 name: WAPatchName::Regular,
                 has_more_patches: false,
                 patches: Vec::new(),
-                snapshot: Some({
-                    let mut proto = wa::SyncdSnapshot::default();
-                    proto.version = waproto::protobuf::MessageField::some({
-                        let mut proto = wa::SyncdVersion::default();
-                        proto.version = Some(version);
+                snapshot: Some(
+                    {
+                        let mut proto = wa::SyncdSnapshot::default();
+                        proto.version = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::SyncdVersion::default();
+                            proto.version = Some(version);
+                            proto
+                        });
+                        proto.records = vec![mutation.record.expect("status record")];
+                        proto.key_id = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::KeyId::default();
+                            proto.id = Some(key_id);
+                            proto
+                        });
                         proto
-                    });
-                    proto.records = vec![mutation.record.expect("status record")];
-                    proto.key_id = waproto::protobuf::MessageField::some({
-                        let mut proto = wa::KeyId::default();
-                        proto.id = Some(key_id);
-                        proto
-                    });
-                    proto
-                }),
+                    }
+                    .into(),
+                ),
                 snapshot_ref: None,
                 error: None,
             }
@@ -915,21 +921,24 @@ pub(crate) mod tests {
                 name: WAPatchName::RegularHigh,
                 has_more_patches: false,
                 patches: vec![status_patch],
-                snapshot: Some({
-                    let mut proto = wa::SyncdSnapshot::default();
-                    proto.version = waproto::protobuf::MessageField::some({
-                        let mut proto = wa::SyncdVersion::default();
-                        proto.version = Some(1);
+                snapshot: Some(
+                    {
+                        let mut proto = wa::SyncdSnapshot::default();
+                        proto.version = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::SyncdVersion::default();
+                            proto.version = Some(1);
+                            proto
+                        });
+                        proto.records = vec![nct.record.expect("nct snapshot record")];
+                        proto.key_id = waproto::protobuf::MessageField::some({
+                            let mut proto = wa::KeyId::default();
+                            proto.id = Some(key_id);
+                            proto
+                        });
                         proto
-                    });
-                    proto.records = vec![nct.record.expect("nct snapshot record")];
-                    proto.key_id = waproto::protobuf::MessageField::some({
-                        let mut proto = wa::KeyId::default();
-                        proto.id = Some(key_id);
-                        proto
-                    });
-                    proto
-                }),
+                    }
+                    .into(),
+                ),
                 snapshot_ref: None,
                 error: None,
             }
@@ -2258,21 +2267,24 @@ pub(crate) mod tests {
             name: collection_name,
             has_more_patches: false,
             patches: vec![],
-            snapshot: Some({
-                let mut proto = wa::SyncdSnapshot::default();
-                proto.version = waproto::protobuf::MessageField::some({
-                    let mut proto = wa::SyncdVersion::default();
-                    proto.version = Some(2);
+            snapshot: Some(
+                {
+                    let mut proto = wa::SyncdSnapshot::default();
+                    proto.version = waproto::protobuf::MessageField::some({
+                        let mut proto = wa::SyncdVersion::default();
+                        proto.version = Some(2);
+                        proto
+                    });
+                    proto.records = vec![record];
+                    proto.key_id = waproto::protobuf::MessageField::some({
+                        let mut proto = wa::KeyId::default();
+                        proto.id = Some(key_id_bytes);
+                        proto
+                    });
                     proto
-                });
-                proto.records = vec![record];
-                proto.key_id = waproto::protobuf::MessageField::some({
-                    let mut proto = wa::KeyId::default();
-                    proto.id = Some(key_id_bytes);
-                    proto
-                });
-                proto
-            }),
+                }
+                .into(),
+            ),
             snapshot_ref: None,
             error: None,
         };
@@ -2355,11 +2367,11 @@ pub(crate) mod tests {
 
         let snapshot = pl.snapshot.as_ref().expect("snapshot handed back");
         assert_eq!(
-            snapshot.version.as_option().and_then(|v| v.version),
+            snapshot.version(),
             Some(2),
             "the same snapshot must come back, not a substitute"
         );
-        assert_eq!(snapshot.records.len(), 1, "snapshot records preserved");
+        assert_eq!(snapshot.record_count(), 1, "snapshot records preserved");
 
         let patch_versions: Vec<_> = pl
             .patches
@@ -3034,7 +3046,7 @@ pub(crate) mod tests {
             name,
             has_more_patches: false,
             patches: vec![trailing],
-            snapshot: Some(snapshot),
+            snapshot: Some(snapshot.into()),
             snapshot_ref: None,
             error: None,
         };
@@ -3115,7 +3127,7 @@ pub(crate) mod tests {
                 .process_patch_list(
                     PatchList {
                         has_more_patches,
-                        snapshot: Some(stale),
+                        snapshot: Some(stale.into()),
                         ..tip_answer(name)
                     },
                     true,

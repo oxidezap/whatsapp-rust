@@ -29,10 +29,44 @@ pub struct PatchList {
     pub name: WAPatchName,
     pub has_more_patches: bool,
     pub patches: Vec<wa::SyncdPatch>,
-    pub snapshot: Option<wa::SyncdSnapshot>, // filled only if already present inline (currently never)
+    pub snapshot: Option<PatchSnapshot>,
     pub snapshot_ref: Option<wa::ExternalBlobReference>, // external reference to fetch
     /// Per-collection error from server (None = success).
     pub error: Option<CollectionSyncError>,
+}
+
+impl PatchList {
+    pub fn key_id_refs(&self) -> Vec<&[u8]> {
+        crate::decode::collect_key_id_refs(self.snapshot.as_ref(), &self.patches)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PatchSnapshot {
+    Owned(wa::SyncdSnapshot),
+    Downloaded(wa::SyncdSnapshotOwnedView),
+}
+
+impl PatchSnapshot {
+    pub fn version(&self) -> Option<u64> {
+        match self {
+            Self::Owned(snapshot) => snapshot.version.version,
+            Self::Downloaded(snapshot) => snapshot.version().version,
+        }
+    }
+
+    pub fn record_count(&self) -> usize {
+        match self {
+            Self::Owned(snapshot) => snapshot.records.len(),
+            Self::Downloaded(snapshot) => snapshot.records().len(),
+        }
+    }
+}
+
+impl From<wa::SyncdSnapshot> for PatchSnapshot {
+    fn from(snapshot: wa::SyncdSnapshot) -> Self {
+        Self::Owned(snapshot)
+    }
 }
 
 /// Per-collection error returned by the server inside a `<collection type="error">` node.

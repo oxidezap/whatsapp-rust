@@ -19,7 +19,8 @@ use crate::store::Device;
 use crate::store::error::Result;
 use crate::store::traits::*;
 use crate::types::labels::{
-    ChatLabel, ChatLabelsView, LabelCommit, LabelMutationOp, build_chat_labels_view,
+    ChatLabel, ChatLabelsView, LabelCommit, LabelMutationOp, build_all_chat_labels_view,
+    build_chat_labels_view,
 };
 use async_lock::Mutex;
 use async_trait::async_trait;
@@ -1324,6 +1325,16 @@ impl AppSyncStore for InMemoryBackend {
     }
 
     async fn read_chat_labels(&self) -> Result<ChatLabelsView> {
+        self.read_chat_labels_filtered(true).await
+    }
+
+    async fn read_all_chat_labels(&self) -> Result<ChatLabelsView> {
+        self.read_chat_labels_filtered(false).await
+    }
+}
+
+impl InMemoryBackend {
+    async fn read_chat_labels_filtered(&self, custom_only: bool) -> Result<ChatLabelsView> {
         let s = self.state.lock().await;
         let Some(proj) = s.labels.as_deref() else {
             return Ok(ChatLabelsView::uninitialized());
@@ -1337,12 +1348,21 @@ impl AppSyncStore for InMemoryBackend {
             .iter()
             .map(|((label_id, chat_jid), ts)| (label_id.clone(), chat_jid.clone(), *ts))
             .collect();
-        Ok(build_chat_labels_view(
-            hash_state,
-            proj.sync_state,
-            raw_labels,
-            raw_memberships,
-        ))
+        if custom_only {
+            Ok(build_chat_labels_view(
+                hash_state,
+                proj.sync_state,
+                raw_labels,
+                raw_memberships,
+            ))
+        } else {
+            Ok(build_all_chat_labels_view(
+                hash_state,
+                proj.sync_state,
+                raw_labels,
+                raw_memberships,
+            ))
+        }
     }
 }
 
@@ -4986,5 +5006,98 @@ mod tests {
             state.msg_secrets.clear();
         }
         backend.initialize_mobile_device(&device).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_all_chat_labels_returns_predefined_and_favorites_while_read_chat_labels_stays_custom_only()
+     {
+        use waproto::whatsapp::sync_action_value::label_edit_action::ListType;
+
+        let backend = InMemoryBackend::new();
+        let chat_a: wacore_binary::Jid = "12025550111@s.whatsapp.net".parse().unwrap();
+        let chat_b: wacore_binary::Jid = "12025550112@s.whatsapp.net".parse().unwrap();
+
+        let custom = ChatLabel::custom("10", "Customers");
+        let mut predefined = ChatLabel::new("1", "New Customer");
+        predefined.predefined_id = Some(1);
+        predefined.list_type = Some(ListType::PREDEFINED as i32);
+        let mut favorites = ChatLabel::new("3", "Favorites");
+        favorites.list_type = Some(ListType::FAVORITES as i32);
+
+        let ops = [
+            LabelMutationOp::UpsertLabel(custom),
+            LabelMutationOp::UpsertLabel(predefined),
+            LabelMutationOp::UpsertLabel(favorites),
+            LabelMutationOp::UpsertMembership(crate::types::labels::ChatLabelMembership::new(
+                "10",
+                chat_a.clone(),
+            )),
+            LabelMutationOp::UpsertMembership(crate::types::labels::ChatLabelMembership::new(
+                "1",
+                chat_a.clone(),
+            )),
+            LabelMutationOp::UpsertMembership(crate::types::labels::ChatLabelMembership::new(
+                "3",
+                chat_b.clone(),
+            )),
+        ];
+        backend
+            .commit_snapshot_with_labels(
+                "regular",
+                HashState {
+                    version: 1,
+                    hash: [1; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                &[],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &ops,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let custom_view = backend.read_chat_labels().await.unwrap();
+        assert_eq!(custom_view.verified_version(), Some(1));
+        assert_eq!(
+            custom_view
+                .labels
+                .iter()
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["10"]
+        );
+        assert_eq!(custom_view.memberships.len(), 1);
+        assert_eq!(custom_view.memberships[0].label_id, "10");
+
+        let all_view = backend.read_all_chat_labels().await.unwrap();
+        assert_eq!(all_view.verified_version(), Some(1));
+        assert_eq!(
+            all_view
+                .labels
+                .iter()
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1", "3", "10"]
+        );
+        assert_eq!(
+            all_view.labels[0].list_type_enum(),
+            Some(ListType::PREDEFINED)
+        );
+        assert_eq!(
+            all_view.labels[1].list_type_enum(),
+            Some(ListType::FAVORITES)
+        );
+        assert_eq!(all_view.memberships.len(), 3);
+        assert_eq!(
+            all_view.chats_for_label("1").collect::<Vec<_>>(),
+            vec![&chat_a]
+        );
+        assert_eq!(
+            all_view.chats_for_label("3").collect::<Vec<_>>(),
+            vec![&chat_b]
+        );
     }
 }

@@ -1083,6 +1083,13 @@ pub trait AppSyncStore: Send + Sync {
     async fn read_chat_labels(&self) -> Result<ChatLabelsView> {
         Ok(ChatLabelsView::uninitialized())
     }
+
+    /// Read all persisted chat labels (including predefined, favorites, and
+    /// system lists) and all persisted memberships anchored at this device's
+    /// verified `regular` collection position.
+    async fn read_all_chat_labels(&self) -> Result<ChatLabelsView> {
+        Ok(ChatLabelsView::uninitialized())
+    }
 }
 
 /// Error returned by the default pending-inbound methods so a backend that does
