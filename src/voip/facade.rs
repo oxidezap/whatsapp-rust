@@ -2652,18 +2652,20 @@ fn socket_addr_from_config(config: &CallConfig) -> Result<SocketAddr, CallError>
 /// dialer ignores both; a browser cannot build an `RTCPeerConnection` without them, and looking
 /// them up from the transport would mean handing every transport the call's whole `RelayData`.
 ///
-/// `auth_token` and **not** `relay_token`, which is the neighbouring field and the wrong one: they
-/// are two indexed sets, selected by `auth_token_id` and `token_id` respectively, and where those
-/// differ a ufrag built from the allocate token is one the relay refuses the browser's very first
-/// connectivity check over. `token_to_ice_ufrag`'s own doc has always named its input the auth
-/// token.
+/// `auth_token` and **not** `relay_token` whenever an auth token exists: they are two indexed
+/// sets, selected by `auth_token_id` and `token_id` respectively, and where those differ a ufrag
+/// built from the allocate token is one the relay refuses the browser's very first connectivity
+/// check over. Only a relay with no auth token falls back to the allocate token, as WA Web does.
 #[cfg(all(test, feature = "voip-engine-wacore"))]
 fn relay_endpoint_from_config(
     config: &CallConfig,
 ) -> Result<wacore::voip_control::transport::RelayEndpointParams, CallError> {
     Ok(wacore::voip_control::transport::RelayEndpointParams {
         addr: socket_addr_from_config(config)?,
-        ice_ufrag: wacore::voip_control::relay_parse::token_to_ice_ufrag(&config.auth_token),
+        ice_ufrag: wacore::voip_control::relay_parse::endpoint_ice_ufrag(
+            &config.auth_token,
+            &config.relay_token,
+        ),
         // Lossy rather than fallible: the relay key is base64 text in every offer that has one, and
         // a call is not worth failing over a byte that is not. A relay that then refuses the
         // credential says so in the ICE check, which is a far more legible failure than "the
