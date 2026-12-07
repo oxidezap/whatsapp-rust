@@ -589,7 +589,6 @@ pub(crate) struct HistoryPayloadRegistry {
     committing: std::collections::HashMap<HistoryPayloadKey, HistoryRetryCommit>,
 }
 
-#[derive(Clone)]
 struct HistoryRetryCommit {
     gate: Arc<async_lock::Mutex<()>>,
     cached: Option<Arc<Vec<u8>>>,
@@ -1027,15 +1026,15 @@ impl Client {
             group: group.clone(),
             message_id: message_id.to_owned(),
         };
-        let pending = self
-            .history_payload_ids
-            .lock()
-            .ok()
-            .and_then(|registry| registry.committing.get(&key).cloned())?;
-        if !consume && pending.cached.is_some() {
-            return pending.cached;
-        }
-        drop(pending.gate.lock().await);
+        let gate = {
+            let registry = self.history_payload_ids.lock().ok()?;
+            let pending = registry.committing.get(&key)?;
+            if !consume && let Some(bytes) = &pending.cached {
+                return Some(Arc::clone(bytes));
+            }
+            Arc::clone(&pending.gate)
+        };
+        drop(gate.lock().await);
         None
     }
 
@@ -4788,33 +4787,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_cache_hits_bypass_live_commit_and_misses_wait() {
+    async fn history_handoff_reads_l1_bytes_while_db_only_lookups_wait() {
         let client = retry_repair_client("history_live_commit").await;
         let group: Jid = "120363021033254950@g.us".parse().unwrap();
         let id = "LIVE-COMMIT";
         let gate = Arc::new(async_lock::Mutex::new(()));
         let guard = gate.lock_arc().await;
+        let message = hello();
+        let key = HistoryPayloadKey {
+            group: group.clone(),
+            message_id: id.into(),
+        };
         client
             .history_payload_ids
             .lock()
             .unwrap()
             .committing
             .insert(
-                HistoryPayloadKey {
-                    group: group.clone(),
-                    message_id: id.into(),
-                },
-                HistoryRetryCommit { gate, cached: None },
-            );
-        let key = client.make_chat_message_id(&group, id).await;
-        let message = hello();
-        client
-            .recent_messages
-            .insert(
                 key.clone(),
-                Arc::new(waproto::codec::message_to_vec(&message)),
-            )
-            .await;
+                HistoryRetryCommit {
+                    gate,
+                    cached: Some(Arc::new(waproto::codec::message_to_vec(&message))),
+                },
+            );
         let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(1), async {
             tokio::join!(
                 client.lookup_retry_record(&group, id, false),
@@ -4825,35 +4820,6 @@ mod tests {
         .unwrap();
         assert_eq!(a.unwrap().0.message, message);
         assert!(b.is_some());
-        client.recent_messages.remove(&key).await;
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(30),
-                client.lookup_retry_record(&group, id, false)
-            )
-            .await
-            .is_err()
-        );
-        let key = HistoryPayloadKey {
-            group: group.clone(),
-            message_id: id.into(),
-        };
-        client
-            .history_payload_ids
-            .lock()
-            .unwrap()
-            .committing
-            .get_mut(&key)
-            .unwrap()
-            .cached = Some(Arc::new(waproto::codec::message_to_vec(&message)));
-        let (record, _) = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            client.lookup_retry_record(&group, id, false),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(record.message, message);
         client
             .history_payload_ids
             .lock()
@@ -4862,6 +4828,14 @@ mod tests {
             .get_mut(&key)
             .unwrap()
             .cached = None;
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(30),
+                client.lookup_retry_record(&group, id, false)
+            )
+            .await
+            .is_err()
+        );
         drop(guard);
         assert!(
             tokio::time::timeout(
