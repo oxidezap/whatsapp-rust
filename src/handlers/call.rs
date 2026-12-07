@@ -221,10 +221,11 @@ impl StanzaHandler for CallHandler {
                 );
                 let is_offer = matches!(call.action, CallAction::Offer { .. });
                 let is_offer_notice = matches!(call.action, CallAction::OfferNotice { .. });
-                if (is_offer || is_offer_notice) && call.offline {
+                if (is_offer || is_offer_notice) && (call.offline || call.call_ended) {
                     learn_offer_identity(&client, &call).await;
-                    // Offline-queue replay (an offer or a group-call offer_notice): the call is long
-                    // dead (no relay, not connectable). Don't ack or ring it -- surface a non-ringing
+                    // Offline-queue replay (an offer or a group-call offer_notice), or an offer the
+                    // server already marked `is_call_ended`: the call is dead (no relay, not
+                    // connectable). Don't ack or ring it -- surface a non-ringing
                     // missed-call so a consumer can't auto-accept it (WA Web drops the stale notice
                     // rather than ringing; its cancel_call + missed_call for offerReceivedWhileOffline).
                     if let Some(timestamp) = call.timestamp {
@@ -235,7 +236,11 @@ impl StanzaHandler for CallHandler {
                                 call.from.clone(),
                                 call.action.call_id().to_string(),
                                 timestamp,
-                                MissedReason::Offline,
+                                if call.offline {
+                                    MissedReason::Offline
+                                } else {
+                                    MissedReason::Ended
+                                },
                             )));
                     }
                 } else {
@@ -5643,6 +5648,61 @@ mod tests {
             count_missed(&rx, "CALL-ID-0001"),
             1,
             "an unanswered incoming <terminate> must surface exactly one MissedCall(Remote)"
+        );
+    }
+
+    // An offer that arrives already marked `is_call_ended="1"` (e.g. `terminate_reason=
+    // "accepted_elsewhere"`) never rings: it surfaces as MissedCall(Ended) and is not registered, so
+    // a consumer cannot answer a call that is over (an accept to it is refused).
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn ended_offer_is_not_rung() {
+        let client = make_client().await;
+        let (handler, rx) = ChannelEventHandler::new();
+        client.subscribe_handler(handler).detach();
+
+        let ended = NodeBuilder::new("call")
+            .attr("from", fake_caller_lid())
+            .attr("id", "STANZA-ID-0001")
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("offer")
+                .attr("call-creator", fake_caller_lid())
+                .attr("call-id", "CALL-ID-0001")
+                .attr("is_call_ended", "1")
+                .attr("terminate_reason", "accepted_elsewhere")
+                .children([NodeBuilder::new("audio")
+                    .attr("enc", "opus")
+                    .attr("rate", "16000")
+                    .build()])
+                .build()])
+            .build();
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&ended), &mut cancelled)
+                .await
+        );
+
+        let mut ended_missed = 0;
+        while let Ok(ev) = rx.try_recv() {
+            match &*ev {
+                Event::MissedCall(m) if m.call_id == "CALL-ID-0001" => {
+                    assert!(matches!(m.reason, MissedReason::Ended));
+                    ended_missed += 1;
+                }
+                Event::IncomingCall(call) if call.action.call_id() == "CALL-ID-0001" => {
+                    panic!("an ended offer must not be dispatched as a ringing call")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(ended_missed, 1);
+        assert!(
+            client
+                .call_registry()
+                .generation_of("CALL-ID-0001")
+                .is_none(),
+            "an ended offer must not register a call"
         );
     }
 
