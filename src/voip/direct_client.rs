@@ -253,14 +253,25 @@ impl GroupCallHost for Client {
                         .map_err(|error| CallError::Setup(error.to_string()))?,
                 );
             }
-            drop(guards);
-            devices = match policy {
-                DeviceKeyPolicy::RequireAll if would_pkmsg.iter().any(|pkmsg| *pkmsg) => {
+            if policy == DeviceKeyPolicy::RequireAll {
+                if would_pkmsg.iter().any(|pkmsg| *pkmsg) {
                     return Err(CallError::MissingDeviceIdentity);
                 }
-                DeviceKeyPolicy::RequireAll => devices,
-                _ => keep_non_pkmsg_devices(devices, &would_pkmsg)?,
-            };
+                // Encrypt under the guards the preflight read the sessions with: released in
+                // between, a session deletion could leave one recipient unkeyed after the others'
+                // ratchets had already advanced.
+                return encrypt_call_keys_under(
+                    self,
+                    guards,
+                    &devices,
+                    &ring_devices,
+                    plaintext,
+                    epoch,
+                )
+                .await;
+            }
+            drop(guards);
+            devices = keep_non_pkmsg_devices(devices, &would_pkmsg)?;
         }
         if policy != DeviceKeyPolicy::RequireAll {
             self.signal()
@@ -285,9 +296,22 @@ pub(crate) async fn encrypt_known_call_keys(
         .validate()
         .map_err(|_| CallError::MissingDeviceIdentity)?;
     let epoch = client.voip_state().direct.epoch();
+    let lock_jids = client.build_session_lock_keys(devices).await;
+    let guards = client.session_guards_for(&lock_jids).await;
+    encrypt_call_keys_under(client, guards, devices, ring_devices, plaintext, epoch).await
+}
+
+/// Encrypt with the session guards the caller already holds for `devices`.
+async fn encrypt_call_keys_under(
+    client: &Client,
+    guards: Vec<async_lock::MutexGuardArc<()>>,
+    devices: &[Jid],
+    ring_devices: &[Jid],
+    plaintext: &[u8],
+    epoch: u64,
+) -> Result<DirectCallKeys, CallError> {
+    let sender_role = client.sending_identity_role();
     let raw = {
-        let lock_jids = client.build_session_lock_keys(devices).await;
-        let guards = client.session_guards_for(&lock_jids).await;
         client.voip_state().direct.ensure_epoch(epoch)?;
         let plan = wacore::send::SessionPlan::assume_ready(devices.len());
         let mut adapter = client.signal_adapter().with_session_fence(guards);
