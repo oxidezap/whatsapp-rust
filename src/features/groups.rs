@@ -166,7 +166,6 @@ pub struct PreparedGroupHistoryShare {
     pub(crate) bundle_message_id: String,
     pub(crate) notice_message_id: String,
     pub(crate) message_count: usize,
-    pub(crate) oldest_timestamp: u64,
     pub(crate) kind: GroupHistoryShareKind,
     pub(crate) owner_pn: Option<Jid>,
     pub(crate) owner_lid: Option<Jid>,
@@ -2598,7 +2597,6 @@ impl<'a> Groups<'a> {
             bundle_message_id,
             notice_message_id,
             message_count,
-            oldest_timestamp: selected.oldest_timestamp,
             kind: GroupHistoryShareKind::DirectAdd,
             owner_pn,
             owner_lid,
@@ -2829,7 +2827,6 @@ impl<'a> Groups<'a> {
             bundle_message_id,
             notice_message_id,
             message_count,
-            oldest_timestamp: selected.oldest_timestamp,
             kind,
             owner_pn,
             owner_lid,
@@ -2848,96 +2845,6 @@ impl<'a> Groups<'a> {
         &self,
         prepared: &PreparedGroupHistoryShare,
     ) -> GroupHistoryShareOutcome {
-        let mut delivery = prepared.delivery.lock().await;
-        let device_snapshot = self.client.persistence_manager.get_device_snapshot();
-        if !account_matches_owner(
-            &device_snapshot,
-            prepared.owner_pn.as_ref(),
-            prepared.owner_lid.as_ref(),
-        ) {
-            return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SenderNotAuthorized);
-        }
-        if *delivery == GroupHistoryDeliveryStage::Complete {
-            return GroupHistoryShareOutcome::Shared {
-                bundle_message_id: prepared.bundle_message_id.clone(),
-                notice_message_id: prepared.notice_message_id.clone(),
-                message_count: prepared.message_count,
-            };
-        }
-        if !notice_receivers_match(&prepared.notice_message, &prepared.recipients) {
-            return GroupHistoryShareOutcome::Skipped(
-                GroupHistorySkipReason::NoOptedInSuccessfulRecipients,
-            );
-        }
-
-        let (current_metadata, current_limits, post_join_window) = match prepared.kind {
-            GroupHistoryShareKind::DirectAdd => {
-                match self.group_history_context(&prepared.group).await {
-                    Ok((metadata, limits)) => (metadata, limits, None),
-                    Err(reason) => return GroupHistoryShareOutcome::Skipped(reason),
-                }
-            }
-            GroupHistoryShareKind::PostJoin { newest_timestamp } => {
-                match self.group_history_post_join_context(&prepared.group).await {
-                    Ok((metadata, post_join_limits)) => (
-                        metadata,
-                        post_join_limits.limits,
-                        Some((
-                            post_join_limits.new_user_threshold_seconds,
-                            newest_timestamp,
-                        )),
-                    ),
-                    Err(reason) => return GroupHistoryShareOutcome::Skipped(reason),
-                }
-            }
-        };
-        let now = self.client.runtime.wall_time_secs_u64();
-        let device_snapshot = self.client.persistence_manager.get_device_snapshot();
-        if !account_matches_owner(
-            &device_snapshot,
-            prepared.owner_pn.as_ref(),
-            prepared.owner_lid.as_ref(),
-        ) {
-            return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SenderNotAuthorized);
-        }
-
-        if *delivery == GroupHistoryDeliveryStage::Bundle {
-            let audience_valid = match post_join_window {
-                None => {
-                    !prepared.recipients.is_empty()
-                        && prepared.recipients.iter().all(|recipient| {
-                            current_metadata.participants.iter().any(|member| {
-                                group_participant_matches_jid(member, recipient)
-                                    && member.details.as_ref().is_none_or(|details| {
-                                        details.group_history_sent != Some(true)
-                                    })
-                            })
-                        })
-                }
-                Some((threshold, newest_timestamp)) => group_history_post_join_audience_is_current(
-                    &current_metadata.participants,
-                    &prepared.recipients,
-                    device_snapshot.pn.as_ref(),
-                    device_snapshot.lid.as_ref(),
-                    now,
-                    threshold,
-                    newest_timestamp,
-                ),
-            };
-            if !audience_valid {
-                return GroupHistoryShareOutcome::Skipped(
-                    GroupHistorySkipReason::NoOptedInSuccessfulRecipients,
-                );
-            }
-            if prepared.message_count > current_limits.max_messages
-                || prepared.oldest_timestamp
-                    < now.saturating_sub(current_limits.time_window_seconds)
-            {
-                return GroupHistoryShareOutcome::Skipped(
-                    GroupHistorySkipReason::NoEligibleMessages,
-                );
-            }
-        }
         let Some(history_metadata) = prepared
             .notice_message
             .message_history_notice
@@ -2965,8 +2872,7 @@ impl<'a> Groups<'a> {
             prepared.owner_lid.clone(),
         );
         retry.delivery = Arc::clone(&prepared.delivery);
-        self.drive_group_history_delivery(&prepared.group, &retry, current_limits, &mut delivery)
-            .await
+        self.retry_group_history(&retry).await
     }
 
     /// Resume a failed upload or an indeterminate or partially delivered share
@@ -3153,6 +3059,11 @@ impl<'a> Groups<'a> {
             return retry.shared_outcome();
         }
 
+        if !notice_receivers_match(&retry.notice_message, &retry.recipients) {
+            return GroupHistoryShareOutcome::Skipped(
+                GroupHistorySkipReason::NoOptedInSuccessfulRecipients,
+            );
+        }
         let (current_metadata, limits, post_join_window) = match retry.kind {
             GroupHistoryShareKind::DirectAdd => {
                 match self.group_history_context(&retry.group).await {
@@ -4228,7 +4139,6 @@ mod tests {
             bundle_message_id: "SYNTHETIC-BUNDLE-ID".into(),
             notice_message_id: "SYNTHETIC-NOTICE-ID".into(),
             message_count: 1,
-            oldest_timestamp: 1_700_000_000,
             kind: GroupHistoryShareKind::DirectAdd,
             owner_pn: None,
             owner_lid: None,
@@ -6913,7 +6823,14 @@ mod tests {
             prepared.message_count, 1,
             "only pre-join message is eligible"
         );
-        assert_eq!(prepared.oldest_timestamp, now - 120);
+        let history = &prepared
+            .notice_message
+            .message_history_notice
+            .message_history_metadata;
+        assert_eq!(
+            history.oldest_message_timestamp_in_bundle,
+            Some((now - 120) as i64)
+        );
         assert_eq!(prepared.recipients, vec![joiner.clone()]);
 
         // Case A: Recipient leaves the group before delivery -> fail closed.
