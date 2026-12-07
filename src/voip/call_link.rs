@@ -93,6 +93,70 @@ impl Drop for CallLinkRegistrationGuard {
     }
 }
 
+/// Leaves an admitted call-link join that never reached registration. Once the ACK admits us, the
+/// call service counts this device as joined whatever happens locally, so a join that fails or is
+/// cancelled before its generation exists still owes the server a terminate. Registration hands
+/// cleanup over to [`CallLinkRegistrationGuard`].
+struct AdmittedJoinCleanup {
+    client: std::sync::Weak<dyn DirectCallHost>,
+    call_id: String,
+    call_creator: Jid,
+    admitted: bool,
+}
+
+impl AdmittedJoinCleanup {
+    fn new(client: &Arc<dyn DirectCallHost>, join: &CallLinkJoin) -> Self {
+        Self {
+            client: Arc::downgrade(client),
+            call_id: join.call_id.clone(),
+            call_creator: join.call_creator.clone(),
+            admitted: !join.in_waiting_room,
+        }
+    }
+
+    fn track(&mut self, join: &CallLinkJoin) {
+        self.call_id.clone_from(&join.call_id);
+        self.call_creator.clone_from(&join.call_creator);
+        self.admitted = !join.in_waiting_room;
+    }
+
+    fn disarm(&mut self) {
+        self.admitted = false;
+    }
+}
+
+impl Drop for AdmittedJoinCleanup {
+    fn drop(&mut self) {
+        if !self.admitted {
+            return;
+        }
+        let Some(client) = self.client.upgrade() else {
+            return;
+        };
+        let call_id = std::mem::take(&mut self.call_id);
+        let call_creator = self.call_creator.clone();
+        client
+            .runtime()
+            .spawn(Box::pin(async move {
+                // Under the call-id lane, a generation that now exists belongs to a later join
+                // or offer for the same call; leaving would end that one too.
+                let _transition = client.lock_answer_transition(&call_id).await;
+                if client.call_registry().generation_of(&call_id).is_some() {
+                    return;
+                }
+                let target = Jid::new(&call_id, Server::Call);
+                crate::voip::facade::send_answer_terminate(
+                    &*client,
+                    &call_id,
+                    &target,
+                    &call_creator,
+                )
+                .await;
+            }))
+            .detach();
+    }
+}
+
 /// Create a reusable audio or video call link.
 pub(crate) async fn create(
     client: &dyn DirectCallHost,
@@ -150,13 +214,14 @@ pub(crate) async fn join_registration(
         crate::voip::facade::offer_capability(media == CallLinkMedia::Video, audio_format);
     let pending_join = client.call_state().begin_call_link_join();
     let mut join = execute_call_link_join_request(&**client, &token, media, capability).await?;
+    if join.call_id.is_empty() {
+        return Err(CallError::EmptyCallId);
+    }
+    let mut admitted_cleanup = AdmittedJoinCleanup::new(client, &join);
     if join.media != media {
         return Err(CallError::Response(
             "call-link response changed the requested media mode".to_string(),
         ));
-    }
-    if join.call_id.is_empty() {
-        return Err(CallError::EmptyCallId);
     }
     if client
         .call_state()
@@ -175,6 +240,7 @@ pub(crate) async fn join_registration(
             ));
         }
         join = refreshed;
+        admitted_cleanup.track(&join);
     }
 
     let mut session = CallSession::new_outgoing(
@@ -210,6 +276,7 @@ pub(crate) async fn join_registration(
         join.call_creator.clone(),
         generation,
     );
+    admitted_cleanup.disarm();
 
     if join.in_waiting_room && join.waiting_room.is_none() {
         return Err(CallError::Response(

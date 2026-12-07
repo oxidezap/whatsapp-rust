@@ -1577,3 +1577,57 @@ async fn host_call_link_join_waits_in_the_room_and_heartbeats_through_the_host()
     host.call_registry()
         .remove_if_current("TEST-CALL-ID", registration.generation);
 }
+
+#[tokio::test]
+async fn an_admitted_call_link_join_cancelled_before_registration_leaves_the_call() {
+    use wacore::types::group_call::CallLinkMedia;
+    use wacore::voip_control::MediaAudioFormat;
+    let host = Host::new();
+    // Hold the call-id lane so registration cannot run once the ACK admits the join.
+    let lane = host.lock_answer_transition("TEST-CALL-ID").await;
+    let dyn_host: Arc<dyn DirectCallHost> = host.clone();
+    let joining = tokio::spawn(async move {
+        super::call_link::join_registration(
+            &dyn_host,
+            "TEST-CALL-LINK",
+            CallLinkMedia::Audio,
+            MediaAudioFormat::MLOW_16KHZ_60MS,
+        )
+        .await
+    });
+    answer_next_call_request(&host, "link_join", |id| {
+        NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "link_join")
+            .attr("id", id)
+            .children([NodeBuilder::new("group_info")
+                .attr("call-id", "TEST-CALL-ID")
+                .attr("call-creator", peer())
+                .attr("transaction-id", "5")
+                .attr("media", "audio")
+                .attr("connected-limit", "8")
+                .build()])
+            .build()
+    })
+    .await;
+    // The current-thread test runtime runs the join only when this task yields; a few turns
+    // take it from the ACK to the held lane, where nothing else can wake it.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!joining.is_finished());
+    joining.abort();
+    assert!(joining.await.is_err_and(|error| error.is_cancelled()));
+    assert!(host.call_registry().generation_of("TEST-CALL-ID").is_none());
+    drop(lane);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !sent_actions(&host)
+            .iter()
+            .any(|action| action == "terminate")
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the admitted join must leave the call it never registered");
+}
