@@ -1099,15 +1099,19 @@ async fn host_video_upgrade_is_typed_acked_and_answered_through_the_host() {
         assert_eq!(ack.get_attr("type").unwrap().as_str(), "video");
         assert_eq!(ack.get_attr("id").unwrap().as_str(), "VIDEO-REQUEST");
     }
-    let token = loop {
-        match events.recv().await.expect("event") {
-            wacore::voip_control::CallEvent::PeerVideoStateChanged {
-                upgrade_token: Some(token),
-                ..
-            } => break token,
-            _ => continue,
+    let token = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.expect("event") {
+                wacore::voip_control::CallEvent::PeerVideoStateChanged {
+                    upgrade_token: Some(token),
+                    ..
+                } => break token,
+                _ => continue,
+            }
         }
-    };
+    })
+    .await
+    .expect("the upgrade request surfaces its token");
     let (source, sink) = video_channels();
     handle
         .accept_video(token, source, sink)
@@ -1251,6 +1255,45 @@ fn group_offer_node() -> Node {
         .build()
 }
 
+/// Yield until `probe` finds something, failing the test instead of hanging when it never does.
+/// Counts scheduler turns rather than time so it also bounds tests on a paused clock.
+async fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
+    for _ in 0..100_000 {
+        if let Some(found) = probe() {
+            return found;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// [`wait_for`] a node `task` should send, surfacing the task's own outcome if it ends first.
+async fn wait_for_sent<T>(
+    host: &Host,
+    task: &mut tokio::task::JoinHandle<Result<T, CallError>>,
+    what: &str,
+    mut find: impl FnMut(&Node) -> bool,
+) -> Node {
+    let found = wait_for(what, || {
+        host.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|node| find(node))
+            .cloned()
+            .map(Some)
+            .or_else(|| task.is_finished().then_some(None))
+    })
+    .await;
+    match found {
+        Some(node) => node,
+        None => panic!(
+            "{what} was never sent: {:?}",
+            task.await.map(|outcome| outcome.err())
+        ),
+    }
+}
+
 fn sent_actions(host: &Host) -> Vec<String> {
     host.sent
         .lock()
@@ -1297,29 +1340,30 @@ async fn host_group_invitation_rings_preaccepts_and_rejects() {
 async fn host_group_offer_uses_host_device_discovery() {
     let host = Host::new();
     let targets = [peer(), group_peer()];
-    let placing = {
+    let mut placing = {
         let host = host.clone();
         tokio::spawn(async move { direct::group_call(host, &targets, None, pcm(), None).await })
     };
-    let offer = loop {
-        if let Some(offer) = host
-            .sent
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|node| node.as_node_ref().get_optional_child("offer").is_some())
-            .cloned()
-        {
-            break offer;
-        }
-        tokio::task::yield_now().await;
-    };
+    let offer = wait_for_sent(&host, &mut placing, "the group offer", |node| {
+        node.as_node_ref().get_optional_child("offer").is_some()
+    })
+    .await;
     placing.abort();
-    let offer = offer.as_node_ref();
-    let rendered = format!("{offer:?}");
+    fn device_jids(node: &wacore_binary::NodeRef<'_>, out: &mut Vec<Jid>) {
+        if node.tag == "device"
+            && let Some(jid) = node.attrs().optional_jid("jid")
+        {
+            out.push(jid);
+        }
+        for child in node.children().into_iter().flatten() {
+            device_jids(child, out);
+        }
+    }
+    let mut devices = Vec::new();
+    device_jids(&offer.as_node_ref(), &mut devices);
     // Our own device plus the two devices the host's discovery reported for each target.
-    assert_eq!(rendered.matches("tag: \"device\"").count(), 5);
-    assert!(rendered.contains(r#"user: "333333333333333", server: Lid, agent: 0, device: 3"#));
+    assert_eq!(devices.len(), 5, "{devices:?}");
+    assert!(devices.contains(&Jid::new("333333333333333", Server::Lid).with_device(3)));
 }
 
 #[tokio::test]
@@ -1404,7 +1448,7 @@ async fn host_group_controls_send_through_the_host_and_commit_locally() {
         .call_registry()
         .group_state_if_current(&update.call_id, generation)
         .expect("group state");
-    assert!(format!("{state:?}").contains("raised"));
+    assert!(state.raised_hands().contains(&own().to_non_ad()));
     // Screen sharing needs a running local video plane, which this audio call lacks.
     assert!(matches!(
         super::group_control::GroupControl::new(&dyn_host)
@@ -1428,17 +1472,14 @@ async fn host_group_controls_send_through_the_host_and_commit_locally() {
 }
 
 async fn answer_next_call_request(host: &Host, tag: &str, ack: impl FnOnce(&str) -> Node) {
-    let id = loop {
-        let found = host.sent.lock().unwrap().iter().find_map(|node| {
+    let id = wait_for(tag, || {
+        host.sent.lock().unwrap().iter().find_map(|node| {
             node.as_node_ref()
                 .get_optional_child(tag)
                 .and_then(|_| node.attrs.get("id").map(|id| id.as_str().into_owned()))
-        });
-        if let Some(id) = found {
-            break id;
-        }
-        tokio::task::yield_now().await;
-    };
+        })
+    })
+    .await;
     let response = ack(&id);
     direct::observe_response(host, &response.as_node_ref());
     let (_, sender) = host
@@ -1511,13 +1552,11 @@ async fn host_call_link_request_times_out_and_releases_its_waiter() {
     use wacore::types::group_call::CallLinkMedia;
     tokio::time::pause();
     let host = Host::new();
-    let creating = {
+    let mut creating = {
         let host = host.clone();
         tokio::spawn(async move { direct::create_call_link(&*host, CallLinkMedia::Audio).await })
     };
-    while host.sent.lock().unwrap().is_empty() {
-        tokio::task::yield_now().await;
-    }
+    wait_for_sent(&host, &mut creating, "the link_create request", |_| true).await;
     tokio::time::advance(std::time::Duration::from_secs(11)).await;
     assert!(matches!(
         creating.await.expect("task"),
@@ -1532,17 +1571,11 @@ async fn a_stalled_call_service_write_counts_against_the_request_deadline() {
     tokio::time::pause();
     let host = Host::new();
     host.gate_sends.store(true, Ordering::Relaxed);
-    let creating = {
+    let mut creating = {
         let host = host.clone();
         tokio::spawn(async move { direct::create_call_link(&*host, CallLinkMedia::Audio).await })
     };
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while host.sent.lock().unwrap().is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the request reaches the transport");
+    wait_for_sent(&host, &mut creating, "the link_create request", |_| true).await;
     tokio::time::advance(std::time::Duration::from_secs(11)).await;
     let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), creating)
         .await
