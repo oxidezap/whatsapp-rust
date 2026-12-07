@@ -5866,48 +5866,17 @@ impl MsgSecretStore for SqliteStore {
                         // transient cost before processing these same chunks.
                         let records: Vec<_> = chunk
                             .iter()
-                            .map(|entry| {
-                                (
-                                    msg_secrets::chat.eq(entry.chat.as_ref()),
-                                    msg_secrets::sender.eq(entry.sender.as_ref()),
-                                    msg_secrets::msg_id.eq(entry.msg_id.as_ref()),
-                                    msg_secrets::secret.eq(entry.secret.as_ref()),
-                                    msg_secrets::device_id.eq(device_id),
-                                    msg_secrets::expires_at.eq(entry.expires_at),
-                                    msg_secrets::message_ts.eq(entry.message_ts),
-                                )
+                            .map(|entry| MsgSecretBatchRow {
+                                chat: entry.chat.as_ref(),
+                                sender: entry.sender.as_ref(),
+                                msg_id: entry.msg_id.as_ref(),
+                                secret: entry.secret.as_ref(),
+                                device_id,
+                                expires_at: entry.expires_at,
+                                message_ts: entry.message_ts,
                             })
                             .collect();
-                        stored += diesel::insert_into(msg_secrets::table)
-                            .values(&records)
-                            .on_conflict((
-                                msg_secrets::chat,
-                                msg_secrets::sender,
-                                msg_secrets::msg_id,
-                                msg_secrets::device_id,
-                            ))
-                            .do_update()
-                            .set((
-                                msg_secrets::secret.eq(excluded(msg_secrets::secret)),
-                                // Keep the later deadline; 0 (never) wins. Mirrors
-                                // merge_msg_secret_expiry so a redelivery or edit
-                                // re-persist never shortens an existing window.
-                                msg_secrets::expires_at.eq(diesel::dsl::sql::<
-                                    diesel::sql_types::BigInt,
-                                >(
-                                    "CASE WHEN msg_secrets.expires_at = 0 \
-                                     OR excluded.expires_at = 0 THEN 0 \
-                                     ELSE MAX(msg_secrets.expires_at, excluded.expires_at) END",
-                                )),
-                                // Parent event time is immutable; keep the known
-                                // (non-zero / later) value across redeliveries.
-                                msg_secrets::message_ts.eq(diesel::dsl::sql::<
-                                    diesel::sql_types::BigInt,
-                                >(
-                                    "MAX(msg_secrets.message_ts, excluded.message_ts)",
-                                )),
-                            ))
-                            .execute(conn)?;
+                        stored += upsert_msg_secret_rows(conn, &records)?;
                     }
                     Ok(stored)
                 })
@@ -5979,19 +5948,7 @@ impl MsgSecretStore for SqliteStore {
         let device_id = self.device_id;
         let bot_jid = bot_jid.to_string();
         self.read_query(move |conn| -> Result<Option<WasaHydratedRoot>> {
-            let row: Option<WasaRootRow> = wasa_active_roots::table
-                .select((
-                    wasa_active_roots::root_id,
-                    wasa_active_roots::sender_jid,
-                    wasa_active_roots::epoch,
-                    wasa_active_roots::live_ts,
-                    wasa_active_roots::root_history,
-                ))
-                .filter(wasa_active_roots::device_id.eq(device_id))
-                .filter(wasa_active_roots::bot_jid.eq(&bot_jid))
-                .first(conn)
-                .optional()
-                .map_err(database_error)?;
+            let row = load_wasa_root_row(conn, device_id, &bot_jid).map_err(database_error)?;
             let Some(row) = row else {
                 return Ok(None);
             };
@@ -6020,18 +5977,7 @@ impl MsgSecretStore for SqliteStore {
             Box::new(move |conn: &mut SqliteConnection| {
                 conn.immediate_transaction(
                     |conn| -> std::result::Result<WasaApplyResult, DieselError> {
-                        let existing_row: Option<WasaRootRow> = wasa_active_roots::table
-                            .select((
-                                wasa_active_roots::root_id,
-                                wasa_active_roots::sender_jid,
-                                wasa_active_roots::epoch,
-                                wasa_active_roots::live_ts,
-                                wasa_active_roots::root_history,
-                            ))
-                            .filter(wasa_active_roots::device_id.eq(device_id))
-                            .filter(wasa_active_roots::bot_jid.eq(&bot_jid))
-                            .first(conn)
-                            .optional()?;
+                        let existing_row = load_wasa_root_row(conn, device_id, &bot_jid)?;
                         let existing = existing_row
                             .map(decode_wasa_root_row)
                             .transpose()
@@ -6063,42 +6009,20 @@ impl MsgSecretStore for SqliteStore {
                             .execute(conn)?;
                         }
 
-                        if !outcome.upsert_secrets.is_empty() {
-                            for chunk in outcome.upsert_secrets.chunks(120) {
-                                let records: Vec<_> = chunk
-                                    .iter()
-                                    .map(|(sender, root_id, secret)| {
-                                        (
-                                            msg_secrets::chat.eq(bot_jid.as_str()),
-                                            msg_secrets::sender.eq(sender.as_str()),
-                                            msg_secrets::msg_id.eq(root_id.as_str()),
-                                            msg_secrets::secret.eq(secret.as_bytes().as_slice()),
-                                            msg_secrets::device_id.eq(device_id),
-                                            msg_secrets::expires_at.eq(0i64),
-                                            msg_secrets::message_ts.eq(now),
-                                        )
-                                    })
-                                    .collect();
-                                diesel::insert_into(msg_secrets::table)
-                                    .values(&records)
-                                    .on_conflict((
-                                        msg_secrets::chat,
-                                        msg_secrets::sender,
-                                        msg_secrets::msg_id,
-                                        msg_secrets::device_id,
-                                    ))
-                                    .do_update()
-                                    .set((
-                                        msg_secrets::secret.eq(excluded(msg_secrets::secret)),
-                                        msg_secrets::expires_at.eq(0i64),
-                                        msg_secrets::message_ts.eq(diesel::dsl::sql::<
-                                            diesel::sql_types::BigInt,
-                                        >(
-                                            "MAX(msg_secrets.message_ts, excluded.message_ts)",
-                                        )),
-                                    ))
-                                    .execute(conn)?;
-                            }
+                        for chunk in outcome.upsert_secrets.chunks(120) {
+                            let records: Vec<_> = chunk
+                                .iter()
+                                .map(|(sender, root_id, secret)| MsgSecretBatchRow {
+                                    chat: &bot_jid,
+                                    sender,
+                                    msg_id: root_id,
+                                    secret: secret.as_bytes(),
+                                    device_id,
+                                    expires_at: 0,
+                                    message_ts: now,
+                                })
+                                .collect();
+                            upsert_msg_secret_rows(conn, &records)?;
                         }
 
                         let history_json = serde_json::to_string(&new_state.history)
@@ -6149,6 +6073,51 @@ impl MsgSecretStore for SqliteStore {
     }
 }
 
+#[derive(diesel::Insertable)]
+#[diesel(table_name = msg_secrets, treat_none_as_default_value = false)]
+struct MsgSecretBatchRow<'a> {
+    chat: &'a str,
+    sender: &'a str,
+    msg_id: &'a str,
+    secret: &'a [u8],
+    device_id: i32,
+    expires_at: i64,
+    message_ts: i64,
+}
+
+#[inline(never)]
+fn upsert_msg_secret_rows(
+    conn: &mut SqliteConnection,
+    records: &[MsgSecretBatchRow<'_>],
+) -> QueryResult<usize> {
+    diesel::insert_into(msg_secrets::table)
+        .values(records)
+        .on_conflict((
+            msg_secrets::chat,
+            msg_secrets::sender,
+            msg_secrets::msg_id,
+            msg_secrets::device_id,
+        ))
+        .do_update()
+        .set((
+            msg_secrets::secret.eq(excluded(msg_secrets::secret)),
+            // Keep the later deadline; 0 (never) wins. Mirrors
+            // merge_msg_secret_expiry so a redelivery or edit
+            // re-persist never shortens an existing window.
+            msg_secrets::expires_at.eq(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                "CASE WHEN msg_secrets.expires_at = 0 \
+                                     OR excluded.expires_at = 0 THEN 0 \
+                                     ELSE MAX(msg_secrets.expires_at, excluded.expires_at) END",
+            )),
+            // Parent event time is immutable; keep the known
+            // (non-zero / later) value across redeliveries.
+            msg_secrets::message_ts.eq(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                "MAX(msg_secrets.message_ts, excluded.message_ts)",
+            )),
+        ))
+        .execute(conn)
+}
+
 type WasaRootRow = (
     Option<String>,
     Option<String>,
@@ -6156,6 +6125,26 @@ type WasaRootRow = (
     Option<i64>,
     String,
 );
+
+#[inline(never)]
+fn load_wasa_root_row(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    bot_jid: &str,
+) -> QueryResult<Option<WasaRootRow>> {
+    wasa_active_roots::table
+        .select((
+            wasa_active_roots::root_id,
+            wasa_active_roots::sender_jid,
+            wasa_active_roots::epoch,
+            wasa_active_roots::live_ts,
+            wasa_active_roots::root_history,
+        ))
+        .filter(wasa_active_roots::device_id.eq(device_id))
+        .filter(wasa_active_roots::bot_jid.eq(bot_jid))
+        .first(conn)
+        .optional()
+}
 
 fn decode_wasa_root_row(row: WasaRootRow) -> Result<WasaRootState> {
     let (root_id, sender_jid, epoch, live_ts, history_json) = row;
@@ -6186,6 +6175,23 @@ fn decode_wasa_root_row(row: WasaRootRow) -> Result<WasaRootState> {
     })
 }
 
+#[inline(never)]
+fn load_wasa_secret_bytes(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    bot_jid: &str,
+    active: &WasaSelectedRoot,
+) -> QueryResult<Option<Vec<u8>>> {
+    msg_secrets::table
+        .select(msg_secrets::secret)
+        .filter(msg_secrets::chat.eq(bot_jid))
+        .filter(msg_secrets::sender.eq(&active.sender_jid))
+        .filter(msg_secrets::msg_id.eq(&active.root_id))
+        .filter(msg_secrets::device_id.eq(device_id))
+        .first(conn)
+        .optional()
+}
+
 fn load_wasa_active_secret(
     conn: &mut SqliteConnection,
     device_id: i32,
@@ -6195,15 +6201,8 @@ fn load_wasa_active_secret(
     let Some(active) = state.active.as_ref() else {
         return Ok(None);
     };
-    let secret_bytes: Option<Vec<u8>> = msg_secrets::table
-        .select(msg_secrets::secret)
-        .filter(msg_secrets::chat.eq(bot_jid))
-        .filter(msg_secrets::sender.eq(&active.sender_jid))
-        .filter(msg_secrets::msg_id.eq(&active.root_id))
-        .filter(msg_secrets::device_id.eq(device_id))
-        .first(conn)
-        .optional()
-        .map_err(database_error)?;
+    let secret_bytes =
+        load_wasa_secret_bytes(conn, device_id, bot_jid, active).map_err(database_error)?;
     secret_bytes
         .map(|bytes| {
             MessageSecret::try_from(bytes.as_slice()).map_err(|e| {
@@ -6222,14 +6221,7 @@ fn load_wasa_active_secret_diesel(
     let Some(active) = state.active.as_ref() else {
         return Ok(None);
     };
-    let secret_bytes: Option<Vec<u8>> = msg_secrets::table
-        .select(msg_secrets::secret)
-        .filter(msg_secrets::chat.eq(bot_jid))
-        .filter(msg_secrets::sender.eq(&active.sender_jid))
-        .filter(msg_secrets::msg_id.eq(&active.root_id))
-        .filter(msg_secrets::device_id.eq(device_id))
-        .first(conn)
-        .optional()?;
+    let secret_bytes = load_wasa_secret_bytes(conn, device_id, bot_jid, active)?;
     secret_bytes
         .map(|bytes| {
             MessageSecret::try_from(bytes.as_slice())
