@@ -14,7 +14,9 @@ mod events;
 pub(crate) mod favorites;
 mod group_history;
 mod groups;
-pub(crate) use groups::{GroupMetadataRegistry, group_history_audience_is_current};
+pub(crate) use groups::{
+    GroupMetadataRegistry, group_history_audience_is_current, notice_receivers_are_current,
+};
 pub(crate) mod labels;
 mod media_reupload;
 pub mod message_edit;

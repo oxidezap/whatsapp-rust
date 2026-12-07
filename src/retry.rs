@@ -291,28 +291,121 @@ async fn resolve_history_retry_policy(
 fn validate_history_bundle_audience(
     policy: &HistoryRetryPolicyContext,
     recipients: &[Jid],
+    routing: &wacore::client::context::GroupRoutingInfo,
     own_pn: Option<&Jid>,
     own_lid: Option<&Jid>,
     now: u64,
 ) -> Result<(), RetryPrepareError> {
-    let valid = match policy.post_join_threshold {
-        Some(threshold) => crate::features::group_history_post_join_audience_is_current(
-            &policy.metadata.participants,
-            recipients,
-            own_pn,
-            own_lid,
-            now,
-            threshold,
-        ),
-        None => crate::features::group_history_audience_is_current(
-            &policy.metadata.participants,
-            recipients,
-        ),
-    };
+    let same_account = recipients.first().is_some_and(|first| {
+        recipients.iter().all(|jid| {
+            crate::send::same_group_user(first, jid, routing)
+                || (is_own_account_jid(first, own_pn, own_lid)
+                    && is_own_account_jid(jid, own_pn, own_lid))
+        })
+    });
+    let own_companion = same_account
+        && recipients
+            .iter()
+            .all(|jid| is_own_account_jid(jid, own_pn, own_lid));
+    let valid = same_account
+        && (own_companion
+            || policy.metadata.participants.iter().any(|member| {
+                let member_matches = recipients.iter().any(|recipient| {
+                    std::iter::once(&member.jid)
+                        .chain(member.phone_number.as_ref())
+                        .chain(member.lid.as_ref())
+                        .any(|jid| crate::send::same_group_user(jid, recipient, routing))
+                });
+                member_matches
+                    && match policy.post_join_threshold {
+                        Some(threshold) => {
+                            crate::features::group_history_post_join_audience_is_current(
+                                std::slice::from_ref(member),
+                                std::slice::from_ref(&member.jid),
+                                own_pn,
+                                own_lid,
+                                now,
+                                threshold,
+                            )
+                        }
+                        None => true,
+                    }
+            }));
     if !valid {
         return Err(RetryPrepareError::HistoryRecipientLeftGroup);
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn post_join_retry_accepts_companions_and_verified_aliases() {
+    use crate::features::{GroupHistoryLimits, GroupMetadata, GroupParticipant};
+    use wacore::iq::groups::GroupParticipantDetails;
+    let own: Jid = "15550000001:1@s.whatsapp.net".parse().unwrap();
+    let companion: Jid = "15550000001:2@s.whatsapp.net".parse().unwrap();
+    let pn = Jid::pn("15550000002");
+    let lid = Jid::lid("100000000000002");
+    let mut member = GroupParticipant::new(pn.clone());
+    let mut details = GroupParticipantDetails::default();
+    details.join_time = Some(950);
+    member.details = Some(Box::new(details));
+    let mut metadata = GroupMetadata::new("123@g.us".parse().unwrap());
+    metadata.participants.push(member);
+    let policy = HistoryRetryPolicyContext {
+        metadata,
+        limits: GroupHistoryLimits {
+            max_messages: 10,
+            time_window_seconds: 1000,
+        },
+        post_join_threshold: Some(100),
+    };
+    let routing = wacore::client::context::GroupRoutingInfo::with_lid_to_pn_map(
+        vec![pn.clone()],
+        wacore::types::message::AddressingMode::Pn,
+        [(lid.user.clone(), pn.clone())].into_iter().collect(),
+    );
+    assert!(
+        validate_history_bundle_audience(
+            &policy,
+            &[companion.clone(), companion],
+            &routing,
+            Some(&own),
+            None,
+            1000
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_history_bundle_audience(
+            &policy,
+            &[pn.clone(), lid.clone()],
+            &routing,
+            Some(&own),
+            None,
+            1000
+        )
+        .is_ok()
+    );
+    assert!(
+        validate_history_bundle_audience(
+            &policy,
+            &[lid.clone(), lid.clone()],
+            &routing,
+            Some(&own),
+            None,
+            1000,
+        )
+        .is_ok()
+    );
+    let unmapped = wacore::client::context::GroupRoutingInfo::new(
+        vec![pn.clone()],
+        wacore::types::message::AddressingMode::Pn,
+    );
+    assert!(
+        validate_history_bundle_audience(&policy, &[pn, lid], &unmapped, Some(&own), None, 1000)
+            .is_err()
+    );
 }
 
 /// Group- and message-ID-scoped key for locally sent history payloads.
@@ -342,6 +435,15 @@ pub(crate) struct HistoryPayloadProvenance {
     pub(crate) mode: crate::features::GroupHistoryShareKind,
     pub(crate) owner_pn: Option<Jid>,
     pub(crate) owner_lid: Option<Jid>,
+    pub(crate) payload_digest: Option<[u8; 32]>,
+}
+
+fn history_payload_digest(message: &wa::Message) -> Option<[u8; 32]> {
+    use sha2::Digest as _;
+    use waproto::protobuf::Message as _;
+    let mut bytes = Vec::new();
+    message.try_encode(&mut bytes).ok()?;
+    Some(sha2::Sha256::digest(bytes).into())
 }
 
 /// Bounded registry of sent history message provenance. Entries are small
@@ -660,6 +762,7 @@ impl Client {
         message_id: String,
         kind: HistoryPayloadKind,
         mode: crate::features::GroupHistoryShareKind,
+        message: &wa::Message,
     ) {
         let own = self.persistence_manager.get_device_snapshot();
         if own.pn.is_none() && own.lid.is_none() {
@@ -670,6 +773,7 @@ impl Client {
             mode,
             owner_pn: own.pn.clone(),
             owner_lid: own.lid.clone(),
+            payload_digest: history_payload_digest(message),
         };
         if let Ok(mut registry) = self.history_payload_ids.lock() {
             registry.insert(HistoryPayloadKey { group, message_id }, provenance);
@@ -704,6 +808,11 @@ impl Client {
             return Err(RetryPrepareError::HistoryOwnerMismatch);
         }
         if provenance.kind != expected_kind {
+            return Err(RetryPrepareError::HistoryPayloadKindMismatch);
+        }
+        if provenance.payload_digest.is_none()
+            || provenance.payload_digest != history_payload_digest(message)
+        {
             return Err(RetryPrepareError::HistoryPayloadKindMismatch);
         }
         Ok(provenance)
@@ -1353,6 +1462,7 @@ impl Client {
                     validate_history_bundle_audience(
                         &policy,
                         &recipients,
+                        &current_group,
                         own.pn.as_ref(),
                         own.lid.as_ref(),
                         now,
@@ -1394,6 +1504,10 @@ impl Client {
                         .and_then(|notice| notice.message_history_metadata.as_option())
                         .is_some();
                     if !has_metadata
+                        || !crate::features::notice_receivers_are_current(
+                            &message,
+                            &policy.metadata.participants,
+                        )
                         || !crate::features::group_history_audience_is_current(
                             &policy.metadata.participants,
                             &recipients,
@@ -1540,6 +1654,9 @@ impl Client {
                     validate_history_bundle_audience(
                         &policy,
                         &recipients,
+                        group_info
+                            .as_deref()
+                            .ok_or(RetryPrepareError::HistoryProvenanceUnavailable)?,
                         own.pn.as_ref(),
                         own.lid.as_ref(),
                         now,
@@ -1553,7 +1670,10 @@ impl Client {
                     }
                 }
                 HistoryPayloadKind::Notice => {
-                    if !crate::features::group_history_audience_is_current(
+                    if !crate::features::notice_receivers_are_current(
+                        &message,
+                        &policy.metadata.participants,
+                    ) || !crate::features::group_history_audience_is_current(
                         &policy.metadata.participants,
                         &recipients,
                     ) {
@@ -4206,6 +4326,7 @@ mod tests {
             mode,
             owner_pn: Some(owner_pn.clone()),
             owner_lid: None,
+            payload_digest: None,
         };
         assert_eq!(registry.kind_of(&group, "unknown"), None);
         registry.insert(
@@ -4284,6 +4405,7 @@ mod tests {
                     msg_id.into(),
                     kind,
                     crate::features::GroupHistoryShareKind::DirectAdd,
+                    &wa::Message::default(),
                 );
             }
 
@@ -4530,6 +4652,7 @@ mod tests {
             "HIST-SCOPED-1".into(),
             HistoryPayloadKind::Bundle,
             crate::features::GroupHistoryShareKind::DirectAdd,
+            &bundle,
         );
         let err = client
             .retransmit_message_prepared(prepared_history_retry(
@@ -4545,12 +4668,33 @@ mod tests {
             &RetryPrepareError::HistoryProvenanceUnavailable.to_string(),
         );
 
+        client.note_history_payload(
+            group.clone(),
+            "HIST-CONTENT-1".into(),
+            HistoryPayloadKind::Bundle,
+            crate::features::GroupHistoryShareKind::DirectAdd,
+            &bundle,
+        );
+        assert!(
+            client
+                .resolve_history_retry_provenance(&group, "HIST-CONTENT-1", &bundle)
+                .is_ok()
+        );
+        let mut changed = bundle.clone();
+        changed.conversation = Some("different payload".into());
+        assert!(
+            client
+                .resolve_history_retry_provenance(&group, "HIST-CONTENT-1", &changed)
+                .is_err()
+        );
+
         // 3. Kind mismatch (recorded as Notice, retried as Bundle) -> fail closed.
         client.note_history_payload(
             group.clone(),
             "HIST-KIND-1".into(),
             HistoryPayloadKind::Notice,
             crate::features::GroupHistoryShareKind::DirectAdd,
+            &bundle,
         );
         let err = client
             .retransmit_message_prepared(prepared_history_retry(
@@ -4593,6 +4737,7 @@ mod tests {
             "HIST-OWNER-1".into(),
             HistoryPayloadKind::Bundle,
             crate::features::GroupHistoryShareKind::DirectAdd,
+            &bundle,
         );
         client
             .persistence_manager
@@ -4627,6 +4772,7 @@ mod tests {
                 "HIST-DIRECT-1".into(),
                 HistoryPayloadKind::Bundle,
                 crate::features::GroupHistoryShareKind::DirectAdd,
+                &bundle,
             );
 
             let base = transport.sent().len();
@@ -4672,6 +4818,7 @@ mod tests {
                 "HIST-POSTJOIN-1".into(),
                 HistoryPayloadKind::Bundle,
                 crate::features::GroupHistoryShareKind::PostJoin,
+                &bundle,
             );
 
             let base = transport.sent().len();
@@ -4700,6 +4847,13 @@ mod tests {
                 )
             })
             .await;
+            answer_history_iq(
+                &client,
+                &transport,
+                base + 1,
+                synthetic_history_group_props_response,
+            )
+            .await;
             let err = task
                 .await
                 .expect("retry task")
@@ -4717,6 +4871,7 @@ mod tests {
                 "HIST-POSTJOIN-2".into(),
                 HistoryPayloadKind::Bundle,
                 crate::features::GroupHistoryShareKind::PostJoin,
+                &bundle,
             );
 
             let base = transport.sent().len();
@@ -4788,6 +4943,7 @@ mod tests {
             "HIST-NOTICE-1".into(),
             HistoryPayloadKind::Notice,
             crate::features::GroupHistoryShareKind::PostJoin,
+            &notice,
         );
 
         let base = transport.sent().len();

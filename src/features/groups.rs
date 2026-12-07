@@ -339,6 +339,25 @@ fn select_post_join_history_recipients<'a>(
     Some((eligible, min_join_time))
 }
 
+pub(crate) fn notice_receivers_are_current(
+    message: &wa::Message,
+    participants: &[GroupParticipant],
+) -> bool {
+    let Some(metadata) = message
+        .message_history_notice
+        .as_option()
+        .and_then(|notice| notice.message_history_metadata.as_option())
+    else {
+        return false;
+    };
+    let recipients = metadata
+        .history_receivers
+        .iter()
+        .map(|receiver| receiver.parse::<Jid>())
+        .collect::<Result<Vec<_>, _>>();
+    recipients.is_ok_and(|recipients| group_history_audience_is_current(participants, &recipients))
+}
+
 fn notice_receivers_match(notice_message: &wa::Message, recipients: &[Jid]) -> bool {
     let Some(metadata) = notice_message
         .message_history_notice
@@ -6437,6 +6456,30 @@ mod tests {
             1,
             "a caller that joined a successful flight must not query again"
         );
+    }
+
+    #[test]
+    fn notice_receivers_must_still_be_members() {
+        let receiver = Jid::pn("15550000002");
+        let members = vec![GroupParticipant::new(receiver.clone())];
+        let mut message = wa::Message::default();
+        let mut notice = wa::message::MessageHistoryNotice::default();
+        let mut metadata = wa::message::MessageHistoryMetadata::default();
+        metadata.history_receivers.push(receiver.to_string());
+        notice.message_history_metadata = waproto::protobuf::MessageField::some(metadata);
+        message.message_history_notice = waproto::protobuf::MessageField::some(notice);
+        assert!(notice_receivers_are_current(&message, &members));
+        assert!(!notice_receivers_are_current(&message, &[]));
+        message
+            .message_history_notice
+            .as_option_mut()
+            .unwrap()
+            .message_history_metadata
+            .as_option_mut()
+            .unwrap()
+            .history_receivers
+            .push("invalid".into());
+        assert!(!notice_receivers_are_current(&message, &members));
     }
 
     #[test]

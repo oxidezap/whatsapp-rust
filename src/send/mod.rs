@@ -3080,6 +3080,7 @@ impl Client {
                 crate::retry::HistoryPayloadKind::Bundle
             },
             mode,
+            message,
         );
         let sent_at = SendInstant::from_runtime(&self.runtime);
         let request_id = message_id.to_owned();
@@ -3267,6 +3268,10 @@ impl Client {
                     "group history expired before publication".into(),
                 ));
             }
+        } else if !crate::features::notice_receivers_are_current(message, &metadata.participants) {
+            return Err(SendError::InvalidRequest(
+                "group history notice recipient is no longer a group member".into(),
+            ));
         }
         Ok(())
     }
