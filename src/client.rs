@@ -2117,8 +2117,6 @@ pub struct Client {
     /// Write-behind buffer for inbound messageSecret captures; readers check
     /// it before the backend so the durable write can leave the receive lane.
     pub(crate) msg_secret_buffer: Arc<crate::msg_secret_buffer::MsgSecretWriteBuffer>,
-    /// Focused WASA (Muse AI) root-secret state, lock, and cache manager.
-    pub(crate) wasa: Arc<wasa::WasaRootManager>,
     /// Accumulates decrypted messages during the offline drain for per-batch
     /// commit (WA Web MessageProcessorCache parity).
     pub(crate) inbound_commit_batch: crate::message::commit_batch::InboundCommitBatcher,

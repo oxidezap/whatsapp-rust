@@ -373,7 +373,7 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
                 entries,
             };
             client
-                .wasa
+                .wasa()
                 .apply_update(backend.as_ref(), &bot.to_string(), update, now)
                 .await?;
         }
@@ -10337,7 +10337,7 @@ mod critical_bootstrap_tests {
         // Live distribution should be persisted and cleanly superseded by AppState epoch=1.
         let backend = client.persistence_manager.backend();
         client
-            .wasa
+            .wasa()
             .apply_update(
                 backend.as_ref(),
                 &bot_jid,
@@ -10372,7 +10372,7 @@ mod critical_bootstrap_tests {
         .await
         .unwrap();
 
-        let active_after = client.wasa.cached(&bot_jid).expect("active root cached");
+        let active_after = client.wasa().cached(&bot_jid).expect("active root cached");
         assert_eq!(
             active_after
                 .state
@@ -10385,7 +10385,7 @@ mod critical_bootstrap_tests {
         assert_eq!(active_after.state.live_ts, Some(10));
 
         // Older AppState epoch must be rejected in BOTH backend and memory (even if cache was empty).
-        client.wasa.clear_cache(&bot_jid);
+        client.wasa().clear_cache(&bot_jid);
         let older_mut = mk_mutation(vec![mk_entry("r-stale", 0x44, 0, Some(Status::ACTIVE))]);
         let (stale_bot, stale_act) =
             wacore::appstate_sync::wasa_root_secret_action(&older_mut).unwrap();
@@ -10402,7 +10402,7 @@ mod critical_bootstrap_tests {
         .unwrap();
         assert_eq!(
             client
-                .wasa
+                .wasa()
                 .cached(&bot_jid)
                 .and_then(|h| h.state.active.map(|a| a.root_id)),
             Some("r-active".into())
@@ -10418,8 +10418,8 @@ mod critical_bootstrap_tests {
 
         // Per-bot async lock serializes revocation vs cache-miss hydration: while revocation holds
         // the bot lock, hydration cannot read and reinstall a stale pre-revocation pointer.
-        client.wasa.clear_cache(&bot_jid);
-        let lock_for_task = client.wasa.bot_lock(&bot_jid);
+        client.wasa().clear_cache(&bot_jid);
+        let lock_for_task = client.wasa().bot_lock(&bot_jid);
         let revoking_guard = lock_for_task.lock().await;
         let client_clone = Arc::clone(&client);
         let bot_jid_clone = bot_jid.clone();
@@ -10443,7 +10443,7 @@ mod critical_bootstrap_tests {
             )
             .await
             .unwrap();
-        client.wasa.clear_cache(&bot_jid);
+        client.wasa().clear_cache(&bot_jid);
         drop(revoking_guard);
         assert!(
             matches!(
@@ -10453,7 +10453,7 @@ mod critical_bootstrap_tests {
             "hydration unblocked after revocation must see revoked backend state instead of reviving stale root"
         );
         assert_eq!(
-            client.wasa.cached(&bot_jid).and_then(|h| h.state.active),
+            client.wasa().cached(&bot_jid).and_then(|h| h.state.active),
             None
         );
 
@@ -10473,7 +10473,7 @@ mod critical_bootstrap_tests {
         .unwrap();
 
         // Simulate restart by clearing volatile map: send path hydrates from backend.
-        client.wasa.clear_cache(&bot_jid);
+        client.wasa().clear_cache(&bot_jid);
         let mut msg = wa::Message::default();
         msg.conversation = Some("hello muse".into());
         let wrapped = client
@@ -10508,7 +10508,7 @@ mod critical_bootstrap_tests {
         .await
         .unwrap();
         assert_eq!(
-            client.wasa.cached(&bot_jid).and_then(|h| h.state.active),
+            client.wasa().cached(&bot_jid).and_then(|h| h.state.active),
             None
         );
         let stored_after_revoke = backend
@@ -10636,7 +10636,7 @@ mod critical_bootstrap_tests {
             .await
             .unwrap();
         client
-            .wasa
+            .wasa()
             .apply_update(
                 client.persistence_manager.backend().as_ref(),
                 &bot.to_string(),
@@ -10651,7 +10651,7 @@ mod critical_bootstrap_tests {
             .await
             .unwrap();
 
-        client.wasa.clear_cache(&bot.to_string());
+        client.wasa().clear_cache(&bot.to_string());
         persistence
             .persist_wasa_root_secrets(vec![app_update()])
             .await
@@ -10720,7 +10720,7 @@ mod critical_bootstrap_tests {
         .expect("unsupported WASA backend must not block AppState sync");
         assert_eq!(
             client
-                .wasa
+                .wasa()
                 .cached(&bot_jid)
                 .and_then(|h| h.state.active.map(|a| a.root_id)),
             Some("r-unsupported".into())

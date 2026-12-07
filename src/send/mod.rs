@@ -4679,7 +4679,7 @@ impl Client {
         let own_lid = self.lid().ok_or(ClientError::NotLoggedIn)?.to_non_ad();
         let own_lid_str = own_lid.to_string();
         let (_root_guard, active, secret) = self
-            .wasa
+            .wasa()
             .resolve_active_for_send(
                 self.persistence_manager.backend().as_ref(),
                 &bot_non_ad,

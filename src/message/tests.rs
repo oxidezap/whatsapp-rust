@@ -11102,9 +11102,9 @@ async fn wasa_root_storage_failure_keeps_the_signal_carrier_retryable() {
             .await
             .unwrap()
     );
-    assert!(client.wasa.cached(&bot).is_none());
+    assert!(client.wasa().cached(&bot).is_none());
 
-    client.wasa.clear_cache(&bot);
+    client.wasa().clear_cache(&bot);
     failed.store(false, Ordering::SeqCst);
     let replayed = receive(vec![enc_payload_from_ciphertext(&ciphertext)]).await;
     assert!(replayed.decrypted);

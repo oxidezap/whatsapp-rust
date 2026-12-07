@@ -27,8 +27,14 @@ pub(super) fn msmsg_failure_reason(
 
 pub(super) const WASA_RECEIVE_COMMIT: &str = "WASA root publication";
 
+#[cfg(not(target_arch = "wasm32"))]
+type WasaSecretBuffer = Arc<crate::msg_secret_buffer::MsgSecretWriteBuffer>;
+#[cfg(target_arch = "wasm32")]
+type WasaSecretBuffer =
+    send_wrapper::SendWrapper<Arc<crate::msg_secret_buffer::MsgSecretWriteBuffer>>;
+
 pub(super) struct WasaReceiveCommit {
-    roots: Arc<crate::client::wasa::WasaRootManager>,
+    secrets: WasaSecretBuffer,
     persistence: Arc<crate::store::persistence_manager::PersistenceManager>,
     info: Arc<MessageInfo>,
     padding_version: u8,
@@ -36,8 +42,12 @@ pub(super) struct WasaReceiveCommit {
 
 impl WasaReceiveCommit {
     pub(super) fn new(client: &Client, info: &Arc<MessageInfo>, padding_version: u8) -> Self {
+        let secrets = Arc::clone(&client.msg_secret_buffer);
+        // The WASM executor polls the receive commit on the buffer's owning thread.
+        #[cfg(target_arch = "wasm32")]
+        let secrets = send_wrapper::SendWrapper::new(secrets);
         Self {
-            roots: Arc::clone(&client.wasa),
+            secrets,
             persistence: Arc::clone(&client.persistence_manager),
             info: Arc::clone(info),
             padding_version,
@@ -79,7 +89,8 @@ impl wacore::libsignal::protocol::ReceivePlaintextCommit for WasaReceiveCommit {
             secret,
             live_ts: timestamp,
         };
-        self.roots
+        self.secrets
+            .wasa()
             .apply_update(
                 self.persistence.backend().as_ref(),
                 &target.to_string(),
@@ -1343,7 +1354,7 @@ mod wasa_live_root_tests {
             .unwrap();
         assert_eq!(
             client
-                .wasa
+                .wasa()
                 .cached(&bot_jid)
                 .and_then(|h| h.state.active.map(|a| a.root_id)),
             Some("LIVE-NEW".into())
@@ -1355,7 +1366,7 @@ mod wasa_live_root_tests {
             .unwrap();
         assert_eq!(
             client
-                .wasa
+                .wasa()
                 .cached(&bot_jid)
                 .and_then(|h| h.state.active.map(|a| a.root_id)),
             Some("LIVE-NEW".into())
@@ -1388,7 +1399,7 @@ mod wasa_live_root_tests {
         commit_test_wasa_distribution(&secret_fail_client, &msg_prev, &info_prev)
             .await
             .unwrap();
-        assert_eq!(secret_fail_client.wasa.db_failure_count(), 0);
+        assert_eq!(secret_fail_client.wasa().db_failure_count(), 0);
 
         fail_update.store(true, Ordering::SeqCst);
         let (msg_fail, info_fail) = make_distribute_msg(&bot_jid, "ROOT-FAIL", 300, 0x33, false);
@@ -1397,7 +1408,7 @@ mod wasa_live_root_tests {
                 .await
                 .is_err()
         );
-        assert_eq!(secret_fail_client.wasa.db_failure_count(), 1);
+        assert_eq!(secret_fail_client.wasa().db_failure_count(), 1);
         let (msg_newest, info_newest) =
             make_distribute_msg(&bot_jid, "ROOT-NEWEST", 400, 0x44, false);
         assert!(
@@ -1405,7 +1416,7 @@ mod wasa_live_root_tests {
                 .await
                 .is_err()
         );
-        assert_eq!(secret_fail_client.wasa.db_failure_count(), 2);
+        assert_eq!(secret_fail_client.wasa().db_failure_count(), 2);
         assert_eq!(
             secret_fail_client
                 .persistence_manager
@@ -1455,7 +1466,7 @@ mod wasa_live_root_tests {
                 d.lid = Some("100000010@lid".parse().unwrap());
             })
             .await;
-        pn_client.wasa.clear_cache(&bot_jid);
+        pn_client.wasa().clear_cache(&bot_jid);
         let mut out_msg = wa::Message::default();
         out_msg.conversation = Some("after lid".into());
         let wrapped = pn_client
@@ -1513,7 +1524,7 @@ mod wasa_live_root_tests {
                     }],
                 };
                 c_app
-                    .wasa
+                    .wasa()
                     .apply_update(
                         c_app.persistence_manager.backend().as_ref(),
                         &bot2,
@@ -1534,7 +1545,7 @@ mod wasa_live_root_tests {
             .get_wasa_active_root_with_secret(&bot_jid)
             .await
             .unwrap();
-        let cached = client.wasa.cached(&bot_jid);
+        let cached = client.wasa().cached(&bot_jid);
         assert_eq!(cached, stored);
     }
 
