@@ -97,11 +97,55 @@ fn build_engine(
 /// platform ports, wires the session's own mailboxes, and starts the drive loop on this backend's
 /// runtime, owning that task internally. The control plane never names an engine type and never
 /// holds the drive task.
+/// What [`WacoreVoipMediaBackend`] needs from the side that owns the chat connection.
+///
+/// [`Client`](crate::client::Client) implements it. A host that owns its own socket and Signal
+/// sessions (see [`crate::voip::direct::DirectCallHost`]) implements it too and builds the backend
+/// with [`WacoreVoipMediaBackend::with_host`].
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+pub trait MediaBackendHost: wacore::sync_marker::MaybeSendSync + 'static {
+    /// Whether the chat connection is up; media does not start over a dropped one.
+    fn is_connected(&self) -> bool;
+    /// The registry the backend's sessions are reaped from.
+    fn call_registry(&self) -> Arc<wacore::voip_control::registry::CallRegistry>;
+    /// The factory that dials `relay`.
+    async fn relay_transport_factory(
+        &self,
+        relay: &RelayEndpointParams,
+    ) -> Result<
+        Arc<dyn wacore::voip_control::transport::RelayTransportFactory>,
+        crate::client::CallError,
+    >;
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl MediaBackendHost for crate::client::Client {
+    fn is_connected(&self) -> bool {
+        self.is_socket_connected()
+    }
+
+    fn call_registry(&self) -> Arc<wacore::voip_control::registry::CallRegistry> {
+        crate::client::Client::call_registry(self)
+    }
+
+    async fn relay_transport_factory(
+        &self,
+        relay: &RelayEndpointParams,
+    ) -> Result<
+        Arc<dyn wacore::voip_control::transport::RelayTransportFactory>,
+        crate::client::CallError,
+    > {
+        crate::client::Client::relay_transport_factory(self, relay).await
+    }
+}
+
 pub struct WacoreVoipMediaBackend {
     runtime: Arc<dyn wacore::runtime::Runtime>,
-    /// Weak so the backend does not keep the client alive; upgraded for `is_connected` and the
-    /// relay-transport factory on the live path.
-    client: std::sync::Weak<crate::client::Client>,
+    /// Weak so the backend does not keep its host alive; upgraded for `is_connected`, the call
+    /// registry and the relay-transport factory on the live path.
+    host: std::sync::Weak<dyn MediaBackendHost>,
     /// Weak so a closed or dropped call's session frees once its last handle does: the registry
     /// entry owns the session, never this map. Dead entries are pruned on lookup.
     sessions: std::sync::Mutex<
@@ -118,9 +162,20 @@ impl WacoreVoipMediaBackend {
         runtime: Arc<dyn wacore::runtime::Runtime>,
         client: std::sync::Weak<crate::client::Client>,
     ) -> Self {
+        Self::with_host(runtime, client)
+    }
+
+    /// A backend driven by a host other than [`Client`](crate::client::Client), such as an
+    /// application that owns the chat socket and Signal itself and places calls through
+    /// [`crate::voip::direct`].
+    #[must_use]
+    pub fn with_host(
+        runtime: Arc<dyn wacore::runtime::Runtime>,
+        host: std::sync::Weak<dyn MediaBackendHost>,
+    ) -> Self {
         Self {
             runtime,
-            client,
+            host,
             sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -179,10 +234,10 @@ impl VoipMediaBackend for WacoreVoipMediaBackend {
         spec: MediaSessionSpec,
         mut ctx: wacore::voip_control::MediaOpenContext,
     ) -> Result<(), MediaSetupError> {
-        let client = self.client.upgrade().ok_or(MediaSetupError::NoBackend)?;
+        let client = self.host.upgrade().ok_or(MediaSetupError::NoBackend)?;
         // A call cannot start media over a dropped session. The facade checked this before the
         // dial; `open` is the sole startup path now, so the check lives here.
-        if !client.is_socket_connected() {
+        if !client.is_connected() {
             // Transport failure, not a setup bug: the socket dropped mid-setup, so the facade
             // maps this to `CallError::Connect`, as the old pre-connect recheck did.
             return Err(MediaSetupError::Connect(
@@ -280,7 +335,7 @@ impl VoipMediaBackend for WacoreVoipMediaBackend {
         // The drive loop publishes into the session's own stream, which the handle subscribed at
         // registration: installing the context sender here would swap the stream out from under it.
         let events = resident.event_sender();
-        let channels = build_channels(&client, ctx, stats, group_ctl, rekey, events)?;
+        let channels = build_channels(&self.runtime, ctx, stats, group_ctl, rekey, events)?;
 
         let runtime = Arc::clone(&self.runtime);
         let registry_for_task = Arc::clone(&registry);
@@ -330,7 +385,7 @@ fn adopt_video_state(
 /// Only the selected audio I/O pair stays open; the inactive pair is a bounded(1) channel with the
 /// far half dropped, so its select arm retires immediately without per-frame branching.
 fn build_channels(
-    client: &crate::client::Client,
+    runtime: &Arc<dyn wacore::runtime::Runtime>,
     ctx: wacore::voip_control::MediaOpenContext,
     media_stats: Arc<wacore::voip_control::media_stats::MediaStatsCell>,
     group_ctl: Option<async_channel::Receiver<wacore::voip::GroupControl>>,
@@ -345,7 +400,7 @@ fn build_channels(
     let (mic, speaker, encoded_audio_in, encoded_audio_out) = match ctx.audio {
         wacore::voip_control::MediaAudioPorts::Pcm { source, sink } => {
             let (mic_tx, mic_rx) = async_channel::bounded::<Vec<i16>>(MIC_CHANNEL_CAPACITY);
-            client.runtime.spawn_detached(Box::pin(
+            runtime.spawn_detached(Box::pin(
                 MuteFeed {
                     src: source.frames(),
                     out: mic_tx,
@@ -497,6 +552,102 @@ mod tests {
             Arc::new(IdleRuntime) as Arc<dyn wacore::runtime::Runtime>,
             std::sync::Weak::new(),
         )
+    }
+
+    /// A host that is not a `Client`: what an application that owns its own socket and Signal
+    /// sessions hands the backend through `with_host`.
+    struct ForeignHost {
+        connected: bool,
+        registry: Arc<wacore::voip_control::registry::CallRegistry>,
+        dialed: std::sync::Mutex<Vec<RelayEndpointParams>>,
+    }
+
+    #[async_trait::async_trait]
+    impl MediaBackendHost for ForeignHost {
+        fn is_connected(&self) -> bool {
+            self.connected
+        }
+
+        fn call_registry(&self) -> Arc<wacore::voip_control::registry::CallRegistry> {
+            self.registry.clone()
+        }
+
+        async fn relay_transport_factory(
+            &self,
+            relay: &RelayEndpointParams,
+        ) -> Result<
+            Arc<dyn wacore::voip_control::transport::RelayTransportFactory>,
+            crate::client::CallError,
+        > {
+            self.dialed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(relay.clone());
+            Err(crate::client::CallError::Setup(
+                "no relay in this test".into(),
+            ))
+        }
+    }
+
+    fn foreign(connected: bool) -> (Arc<ForeignHost>, WacoreVoipMediaBackend) {
+        let host = Arc::new(ForeignHost {
+            connected,
+            registry: Arc::new(wacore::voip_control::registry::CallRegistry::new()),
+            dialed: std::sync::Mutex::new(Vec::new()),
+        });
+        let weak: std::sync::Weak<dyn MediaBackendHost> = Arc::downgrade(&host) as _;
+        let backend = WacoreVoipMediaBackend::with_host(
+            Arc::new(IdleRuntime) as Arc<dyn wacore::runtime::Runtime>,
+            weak,
+        );
+        (host, backend)
+    }
+
+    #[tokio::test]
+    async fn a_foreign_host_dials_the_relay_through_its_own_factory() {
+        let (host, backend) = foreign(true);
+        let spec = spec();
+        // The registry entry owns the session in production; hold it the same way here.
+        let _session = backend.reserve(&spec.key, CallDirection::Incoming);
+        let opened = backend
+            .open(spec, wacore::voip_control::MediaOpenContext::for_test())
+            .await;
+        assert_eq!(
+            opened,
+            Err(MediaSetupError::Backend("no relay in this test".into()))
+        );
+        let dialed = host.dialed.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(dialed.len(), 1);
+        assert_eq!(dialed[0].addr, "127.0.0.1:3478".parse().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_foreign_host_starts_no_media() {
+        let (host, backend) = foreign(false);
+        let spec = spec();
+        backend.reserve(&spec.key, CallDirection::Incoming);
+        let opened = backend
+            .open(spec, wacore::voip_control::MediaOpenContext::for_test())
+            .await;
+        assert!(matches!(opened, Err(MediaSetupError::Connect(_))));
+        assert!(
+            host.dialed
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_foreign_host_is_no_backend() {
+        let (host, backend) = foreign(true);
+        drop(host);
+        let spec = spec();
+        backend.reserve(&spec.key, CallDirection::Incoming);
+        let opened = backend
+            .open(spec, wacore::voip_control::MediaOpenContext::for_test())
+            .await;
+        assert_eq!(opened, Err(MediaSetupError::NoBackend));
     }
 
     #[test]
