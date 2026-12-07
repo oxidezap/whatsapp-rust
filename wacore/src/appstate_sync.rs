@@ -13,7 +13,7 @@ use crate::appstate::hash::generate_index_mac;
 use crate::appstate::keys::ExpandedAppStateKeys;
 use crate::appstate::patch_decode::{CollectionSyncError, PatchList, PatchSnapshot, WAPatchName};
 use crate::appstate::processor::AppStateMutationMAC;
-use crate::store::traits::Backend;
+use crate::store::traits::{Backend, WasaAppStateRevision};
 use crate::types::labels::{ChatLabel, ChatLabelMembership, LabelCommit, LabelMutationOp};
 use waproto::whatsapp as wa;
 
@@ -140,13 +140,16 @@ pub trait AppStateMutationPersistence: crate::sync_marker::MaybeSendSync {
     /// The default preserves compatibility with adapters that ignore WASA root secrets.
     async fn persist_wasa_root_secrets(
         &self,
-        _updates: Vec<(
-            wacore_binary::Jid,
-            wa::sync_action_value::WASARootSecretAction,
-        )>,
+        _updates: Vec<WasaRootMutation>,
     ) -> crate::store::error::Result<()> {
         Ok(())
     }
+}
+
+pub struct WasaRootMutation {
+    pub bot: wacore_binary::Jid,
+    pub revision: WasaAppStateRevision,
+    pub action: wa::sync_action_value::WASARootSecretAction,
 }
 
 /// Return a complete `status_privacy` SET action with a mode.
@@ -227,6 +230,33 @@ pub fn wasa_root_secret_action(
         .wasa_root_secret_action
         .as_option()?;
     Some((bot_jid.to_non_ad(), action))
+}
+
+fn ordered_wasa_root_mutations(mutations: &[Mutation], version: u64) -> Vec<WasaRootMutation> {
+    let mut bots = HashSet::new();
+    let mut updates: Vec<_> = mutations
+        .iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(index, mutation)| {
+            let (bot, action) = wasa_root_secret_action(mutation)?;
+            // A snapshot at this version describes the same final root state as
+            // the last patch mutation for this bot. Earlier aliases of the same
+            // bot still need their own position when a write fails mid-patch.
+            let revision = if bots.insert(bot.clone()) {
+                WasaAppStateRevision::complete(version)
+            } else {
+                WasaAppStateRevision::mutation(version, index as u64)
+            };
+            Some(WasaRootMutation {
+                bot,
+                revision,
+                action: action.clone(),
+            })
+        })
+        .collect();
+    updates.reverse();
+    updates
 }
 
 /// Extract ordered chat label definitions and membership operations from
@@ -991,6 +1021,8 @@ impl AppStateProcessor {
 
     async fn persist_mutation_effects(
         &self,
+        collection: &str,
+        version: u64,
         mutations: &[Mutation],
     ) -> Result<(), crate::store::error::StoreError> {
         let Some(persistence) = self.mutation_persistence.as_ref() else {
@@ -1007,12 +1039,11 @@ impl AppStateProcessor {
         if !mappings.is_empty() {
             persistence.persist_lid_pn_mappings(mappings).await?;
         }
-        let wasa_updates: Vec<_> = mutations
-            .iter()
-            .filter_map(|m| wasa_root_secret_action(m).map(|(bot, action)| (bot, action.clone())))
-            .collect();
-        if !wasa_updates.is_empty() {
-            persistence.persist_wasa_root_secrets(wasa_updates).await?;
+        if collection == WAPatchName::RegularHigh.as_str() {
+            let updates = ordered_wasa_root_mutations(mutations, version);
+            if !updates.is_empty() {
+                persistence.persist_wasa_root_secrets(updates).await?;
+            }
         }
         Ok(())
     }
@@ -1579,7 +1610,8 @@ impl AppStateProcessor {
         } else {
             Vec::new()
         };
-        self.persist_mutation_effects(&mutations).await?;
+        self.persist_mutation_effects(name, version, &mutations)
+            .await?;
         self.backend
             .commit_snapshot_with_labels(
                 name,
@@ -2246,8 +2278,12 @@ impl AppStateProcessor {
         // Only mark bootstrapped on the snapshot itself when no patches remain in this response;
         // otherwise the last trailing patch commits completeness after all patches land.
         progress.state.bootstrapped |= !pl.has_more_patches && pl.patches.is_empty();
-        self.persist_mutation_effects(&snapshot_result.mutations)
-            .await?;
+        self.persist_mutation_effects(
+            collection_name,
+            progress.state.version,
+            &snapshot_result.mutations,
+        )
+        .await?;
         self.backend
             .commit_snapshot_with_labels(
                 collection_name,
@@ -2319,8 +2355,12 @@ impl AppStateProcessor {
         } else {
             Vec::new()
         };
-        self.persist_mutation_effects(&prepared.result().mutations)
-            .await?;
+        self.persist_mutation_effects(
+            collection_name,
+            prepared.result().state.version,
+            &prepared.result().mutations,
+        )
+        .await?;
         self.backend
             .commit_patch_with_labels(
                 collection_name,
@@ -3212,5 +3252,20 @@ mod prepared_validation_tests {
         let (bot, _) = wasa_root_secret_action(&valid).expect("valid @bot JID should parse");
         assert_eq!(bot.server, wacore_binary::Server::Bot);
         assert_eq!(bot.user, "1807055946647697");
+
+        let mut other = valid.clone();
+        other.index[1] = "1807055946647698@bot".into();
+        let ordered = ordered_wasa_root_mutations(&[valid.clone(), other, valid], 12);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|update| update.revision)
+                .collect::<Vec<_>>(),
+            vec![
+                WasaAppStateRevision::mutation(12, 0),
+                WasaAppStateRevision::complete(12),
+                WasaAppStateRevision::complete(12),
+            ]
+        );
     }
 }

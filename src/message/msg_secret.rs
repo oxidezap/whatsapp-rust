@@ -1499,6 +1499,7 @@ mod wasa_live_root_tests {
             let bot2 = bot_jid.clone();
             tasks.push(tokio::spawn(async move {
                 let update = wacore::store::traits::WasaRootUpdate::AppState {
+                    revision: wacore::store::traits::WasaAppStateRevision::complete(i as u64),
                     sender_jid: "100000010@lid".into(),
                     entries: vec![wacore::store::traits::WasaAppStateRootEntry {
                         id: format!("APP-{i}"),

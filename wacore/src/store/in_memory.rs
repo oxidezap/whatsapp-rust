@@ -4828,6 +4828,7 @@ mod tests {
         // AppState selects only explicit ACTIVE, chooses first on equal epoch (>),
         // preserves inactive roots still listed, and retains live_ts.
         let app_5 = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(5),
             sender_jid: sender.into(),
             entries: vec![
                 WasaAppStateRootEntry {
@@ -4887,6 +4888,7 @@ mod tests {
 
         // Older AppState epoch=3 must be rejected.
         let app_3 = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(6),
             sender_jid: sender.into(),
             entries: vec![WasaAppStateRootEntry {
                 id: "app-3".into(),
@@ -4903,6 +4905,7 @@ mod tests {
 
         // Active -> Revoked (all inactive) retains ordering state and retires omitted IDs.
         let revoke = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(7),
             sender_jid: sender.into(),
             entries: vec![WasaAppStateRootEntry {
                 id: "app-5-first".into(),

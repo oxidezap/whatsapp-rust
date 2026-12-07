@@ -1928,6 +1928,37 @@ pub struct WasaRootHistory {
     pub known: BTreeMap<String, String>,
     /// Omitted root IDs remain revoked even after the secret is pruned.
     pub retired: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_app_state: Option<WasaAppStateRevision>,
+}
+
+/// The verified AppState collection version and the progress for one bot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WasaAppStateRevision {
+    version: u64,
+    progress: WasaAppStateProgress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+enum WasaAppStateProgress {
+    Mutation(u64),
+    Complete,
+}
+
+impl WasaAppStateRevision {
+    pub fn mutation(version: u64, index: u64) -> Self {
+        Self {
+            version,
+            progress: WasaAppStateProgress::Mutation(index),
+        }
+    }
+
+    pub fn complete(version: u64) -> Self {
+        Self {
+            version,
+            progress: WasaAppStateProgress::Complete,
+        }
+    }
 }
 
 /// One validated entry from an AppState `WASARootSecretAction`.
@@ -1943,6 +1974,7 @@ pub struct WasaAppStateRootEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WasaRootUpdate {
     AppState {
+        revision: WasaAppStateRevision,
         sender_jid: String,
         entries: Vec<WasaAppStateRootEntry>,
     },
@@ -1993,6 +2025,7 @@ impl WasaRootState {
     ) -> WasaTransitionOutcome {
         match update {
             WasaRootUpdate::AppState {
+                revision,
                 sender_jid,
                 entries,
             } => {
@@ -2001,10 +2034,14 @@ impl WasaRootState {
                     .filter(|e| !e.id.is_empty())
                     .map(|e| e.epoch)
                     .max();
-                if let (Some(cur_epoch), Some(new_epoch)) =
-                    (existing.and_then(|s| s.epoch), action_max_epoch)
-                    && new_epoch < cur_epoch
-                {
+                let replayed = existing
+                    .and_then(|state| state.history.last_app_state)
+                    .is_some_and(|applied| *revision <= applied);
+                let stale_epoch = existing
+                    .and_then(|s| s.epoch)
+                    .zip(action_max_epoch)
+                    .is_some_and(|(current, incoming)| incoming < current);
+                if replayed || stale_epoch {
                     return WasaTransitionOutcome {
                         accepted: false,
                         new_state: None,
@@ -2019,6 +2056,7 @@ impl WasaRootState {
                 let mut history = WasaRootHistory {
                     known: BTreeMap::new(),
                     retired: existing.map_or_else(BTreeSet::new, |cur| cur.history.retired.clone()),
+                    last_app_state: Some(*revision),
                 };
 
                 for entry in entries {
@@ -2229,6 +2267,74 @@ mod wasa_replay_regression {
     use super::*;
 
     #[test]
+    fn replayed_app_state_does_not_replace_newer_live_root() {
+        let app = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(1),
+            sender_jid: "100000010@lid".into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "root-a".into(),
+                secret: MessageSecret::from_bytes([1; 32]),
+                epoch: 1,
+                is_active: true,
+            }],
+        };
+        let state = WasaRootState::apply_transition(None, &app)
+            .new_state
+            .unwrap();
+        let live = WasaRootUpdate::Live {
+            root_id: "root-b".into(),
+            sender_jid: "100000010@lid".into(),
+            secret: MessageSecret::from_bytes([2; 32]),
+            live_ts: 100,
+        };
+        let state = WasaRootState::apply_transition(Some(&state), &live)
+            .new_state
+            .unwrap();
+        let replay = WasaRootState::apply_transition(Some(&state), &app);
+        assert!(!replay.accepted);
+    }
+
+    #[test]
+    fn completed_app_state_version_rejects_patch_and_snapshot_replays() {
+        let update = |revision, id: &str| WasaRootUpdate::AppState {
+            revision,
+            sender_jid: "100000010@lid".into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: id.into(),
+                secret: MessageSecret::from_bytes([1; 32]),
+                epoch: 1,
+                is_active: true,
+            }],
+        };
+        let apply = |state: Option<&WasaRootState>, update| {
+            WasaRootState::apply_transition(state, &update)
+                .new_state
+                .unwrap()
+        };
+        let first = update(WasaAppStateRevision::mutation(5, 0), "first");
+        let complete = update(WasaAppStateRevision::complete(5), "final");
+        let state = apply(None, first.clone());
+        assert!(!WasaRootState::apply_transition(Some(&state), &first).accepted);
+        let state = apply(Some(&state), complete.clone());
+        let state = apply(
+            Some(&state),
+            WasaRootUpdate::Live {
+                root_id: "live".into(),
+                sender_jid: "100000010@lid".into(),
+                secret: MessageSecret::from_bytes([2; 32]),
+                live_ts: 100,
+            },
+        );
+        assert!(!WasaRootState::apply_transition(Some(&state), &first).accepted);
+        assert!(!WasaRootState::apply_transition(Some(&state), &complete).accepted);
+        let later = apply(
+            Some(&state),
+            update(WasaAppStateRevision::complete(6), "later"),
+        );
+        assert_eq!(later.active.unwrap().root_id, "later");
+    }
+
+    #[test]
     fn revoked_live_root_cannot_be_reactivated_by_later_delivery() {
         let live = |ts| WasaRootUpdate::Live {
             root_id: "old-live".into(),
@@ -2242,6 +2348,7 @@ mod wasa_replay_regression {
         let revoked = WasaRootState::apply_transition(
             Some(&state),
             &WasaRootUpdate::AppState {
+                revision: WasaAppStateRevision::complete(1),
                 sender_jid: "100000010@lid".into(),
                 entries: vec![],
             },

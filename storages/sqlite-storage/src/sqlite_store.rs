@@ -10960,6 +10960,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wasa_app_state_replay_preserves_live_root_after_sqlite_reopen() {
+        use wacore::store::traits::WasaAppStateRevision;
+
+        let db = read_routing_tests::TempDb::new("wasa-replay");
+        let url = db.url();
+        let store = SqliteStore::open(&url).await.unwrap();
+        store.create_new_device().await.unwrap();
+        let bot = "1807055946647697@bot";
+        let sender = "100000010@lid";
+        let app_state = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(12),
+            sender_jid: sender.into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "root-a".into(),
+                secret: MessageSecret::from_bytes([1; 32]),
+                epoch: 1,
+                is_active: true,
+            }],
+        };
+        assert!(
+            store
+                .apply_wasa_root_update(bot, &app_state, 100)
+                .await
+                .unwrap()
+                .accepted
+        );
+        let live = WasaRootUpdate::Live {
+            root_id: "root-b".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([2; 32]),
+            live_ts: 200,
+        };
+        assert!(
+            store
+                .apply_wasa_root_update(bot, &live, 200)
+                .await
+                .unwrap()
+                .accepted
+        );
+        drop(store);
+
+        let store = SqliteStore::open(&url).await.unwrap();
+        let replay = store
+            .apply_wasa_root_update(bot, &app_state, 300)
+            .await
+            .unwrap();
+        assert!(!replay.accepted);
+        assert_eq!(replay.hydrated.state.active.unwrap().root_id, "root-b");
+        assert_eq!(
+            replay
+                .hydrated
+                .active_secret
+                .as_ref()
+                .map(MessageSecret::as_bytes),
+            Some(&[2; 32])
+        );
+        assert!(
+            store
+                .get_msg_secret(bot, sender, "root-b")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
     async fn wasa_active_root_round_trip_sqlite() {
         let store = create_test_store().await;
         assert!(store.supports_wasa_active_root());
@@ -11032,6 +11098,7 @@ mod tests {
 
         // AppState epoch=42 supersedes live and preserves live_ts=100.
         let app_42 = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(42),
             sender_jid: lid.into(),
             entries: vec![
                 WasaAppStateRootEntry {
@@ -11066,6 +11133,7 @@ mod tests {
         // Revocation (all inactive) clears active selection while retaining epoch & live_ts,
         // retires omitted WASA IDs, and leaves unrelated prompt secrets untouched.
         let revoke = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(43),
             sender_jid: lid.into(),
             entries: vec![WasaAppStateRootEntry {
                 id: "root-app-42".into(),
