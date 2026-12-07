@@ -6986,7 +6986,7 @@ mod local_identity_change_on_send {
                 &own_jid,
                 Some(&own_jid),
             );
-            let prepared = prepare_dm_stanza_with_recipient_message(
+            let prepared = prepare_dm_stanza_with_recipient_plaintext(
                 &TokioTestRuntime,
                 &mut stores,
                 &resolver,
@@ -7003,7 +7003,7 @@ mod local_identity_change_on_send {
                     devices: &devices,
                     pre_encoded: Some(&pre_encoded_bytes),
                 },
-                &override_msg,
+                Some(override_encoded.clone()),
             )
             .await
             .expect("override with companion");
@@ -7068,7 +7068,7 @@ mod local_identity_change_on_send {
             let mut stores2 = raw_fanout_stores(&mut sk2, &mut s2, &mut i2, &mut pk2, &spk2);
             let solo_devices =
                 ResolvedDmDevices::new(vec![bot_dev.clone(), own_jid.clone()], &own_jid, None);
-            let prepared_solo = prepare_dm_stanza_with_recipient_message(
+            let prepared_solo = prepare_dm_stanza_with_recipient_plaintext(
                 &TokioTestRuntime,
                 &mut stores2,
                 &resolver,
@@ -7085,7 +7085,7 @@ mod local_identity_change_on_send {
                     devices: &solo_devices,
                     pre_encoded: None,
                 },
-                &override_msg,
+                Some(override_encoded.clone()),
             )
             .await
             .expect("override without companion");
@@ -7120,7 +7120,7 @@ mod local_identity_change_on_send {
             let spk3 = UnusedSignedPreKeyStore;
             let mut sk3 = MemSenderKeyStore::default();
             let mut stores3 = raw_fanout_stores(&mut sk3, &mut s3, &mut i3, &mut pk3, &spk3);
-            let prepared_3 = prepare_dm_stanza_with_recipient_message(
+            let prepared_3 = prepare_dm_stanza_with_recipient_plaintext(
                 &TokioTestRuntime,
                 &mut stores3,
                 &resolver,
@@ -7137,7 +7137,7 @@ mod local_identity_change_on_send {
                     devices: &devices,
                     pre_encoded: None,
                 },
-                &override_msg,
+                Some(override_encoded.clone()),
             )
             .await
             .expect("override with companion and pre_encoded=None");
@@ -7189,7 +7189,7 @@ mod local_identity_change_on_send {
             let spk4 = UnusedSignedPreKeyStore;
             let mut sk4 = MemSenderKeyStore::default();
             let mut stores4 = raw_fanout_stores(&mut sk4, &mut s4, &mut i4, &mut pk4, &spk4);
-            let prepared_4 = prepare_dm_stanza_with_recipient_message(
+            let prepared_4 = prepare_dm_stanza_with_recipient_plaintext(
                 &TokioTestRuntime,
                 &mut stores4,
                 &resolver,
@@ -7206,7 +7206,7 @@ mod local_identity_change_on_send {
                     devices: &solo_devices,
                     pre_encoded: Some(&pre_encoded_bytes),
                 },
-                &override_msg,
+                Some(override_encoded.clone()),
             )
             .await
             .expect("override without companion and with pre_encoded");

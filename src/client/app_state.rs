@@ -10480,6 +10480,7 @@ mod critical_bootstrap_tests {
             .encrypt_wasa_message(&bot_jid.parse().unwrap(), "M1", &msg, None)
             .await
             .expect("restart hydration should succeed");
+        let wrapped = waproto::codec::message_decode(&wrapped).unwrap();
         let sem = wrapped.secret_encrypted_message.as_option().unwrap();
         assert_eq!(
             sem.target_message_key
@@ -10661,6 +10662,7 @@ mod critical_bootstrap_tests {
             .encrypt_wasa_message(&bot, "REPLAY", &prompt, None)
             .await
             .unwrap();
+        let envelope = waproto::codec::message_decode(&envelope).unwrap();
         assert_eq!(
             envelope
                 .secret_encrypted_message

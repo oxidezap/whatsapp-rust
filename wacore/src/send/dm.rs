@@ -242,19 +242,19 @@ pub fn prepare_dm_stanza(
 /// Prepare a DM stanza whose recipient copy uses a dedicated wrapped message
 /// (e.g. `SecretEncryptedMessage` for WASA bot sends), while own companion
 /// devices still receive the standard `DeviceSentMessage`.
-pub fn prepare_dm_stanza_with_recipient_message(
+pub fn prepare_dm_stanza_with_recipient_plaintext(
     runtime: &dyn Runtime,
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
-    recipient_message: &wa::Message,
+    recipient_plaintext: Option<Vec<u8>>,
 ) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
     prepare_dm_stanza_inner(
         runtime,
         stores,
         resolver,
         request,
-        Some(recipient_message),
+        recipient_plaintext,
         false,
     )
 }
@@ -280,7 +280,7 @@ async fn prepare_dm_stanza_inner(
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
-    recipient_message_override: Option<&wa::Message>,
+    recipient_plaintext_override: Option<Vec<u8>>,
     allow_own_only: bool,
 ) -> Result<PreparedDmStanza, DmStanzaError> {
     let sender_role = resolver.sender_identity_role();
@@ -360,12 +360,12 @@ async fn prepare_dm_stanza_inner(
     // account with nothing else linked), the DSM plaintext would be built only to
     // go unused, so encode just the recipient. The mci-hoist path re-encodes via
     // `encode_dm_plaintexts` (see `shared_content`).
-    let used_override = recipient_message_override.is_some();
+    let used_override = recipient_plaintext_override.is_some();
     let crate::messages::DmPlaintexts {
         recipient: recipient_plaintext,
         own_devices: own_devices_plaintext,
-    } = match (recipient_message_override, &shared_content) {
-        (Some(wrapped_msg), _) => {
+    } = match (recipient_plaintext_override, &shared_content) {
+        (Some(plaintext), _) => {
             let own_devices = if own_other_devices.is_empty() {
                 Vec::new()
             } else if let Some(content) = &shared_content {
@@ -378,9 +378,7 @@ async fn prepare_dm_stanza_inner(
                 MessageUtils::encode_own_device_plaintext(message, extra_context.as_ref(), to_jid)
             };
             crate::messages::DmPlaintexts {
-                recipient: MessageUtils::pad_message_v2(waproto::codec::message_to_vec(
-                    wrapped_msg,
-                )),
+                recipient: MessageUtils::pad_message_v2(plaintext),
                 own_devices,
             }
         }

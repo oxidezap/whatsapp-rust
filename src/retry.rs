@@ -1267,7 +1267,7 @@ impl Client {
             let wrapped = self
                 .encrypt_wasa_message(&wire_requester.to_non_ad(), &message_id, &message, None)
                 .await?;
-            Some(Arc::new(waproto::codec::message_to_vec(&wrapped)))
+            Some(Arc::new(wrapped))
         } else {
             pre_encoded
         };

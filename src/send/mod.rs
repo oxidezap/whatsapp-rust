@@ -4205,36 +4205,34 @@ impl Client {
             // Per-device locking to match decrypt path (message.rs:684),
             // preventing ratchet desync on concurrent send/receive.
 
-            let effective_message: std::borrow::Cow<'_, wa::Message> =
-                if crate::client::is_muse_bot(to) {
-                    let mut owned = message.clone();
-                    let mci = owned.message_context_info.get_or_insert_default();
-                    if mci
-                        .message_secret
-                        .as_deref()
-                        .is_none_or(|s| s.len() != wacore::reporting_token::MESSAGE_SECRET_SIZE)
-                    {
-                        mci.message_secret =
-                            Some(wacore::reporting_token::generate_message_secret().to_vec());
-                    }
-                    if mci.bot_metadata.is_unset() {
-                        let mut meta = wa::BotMetadata::default();
-                        meta.persona_id = Some("1807055946647697$1".to_owned());
-                        meta.capability_metadata = waproto::protobuf::MessageField::some(
-                            wa::BotCapabilityMetadata::default(),
-                        );
-                        mci.bot_metadata = waproto::protobuf::MessageField::some(meta);
-                    }
-                    std::borrow::Cow::Owned(owned)
-                } else {
-                    std::borrow::Cow::Borrowed(message)
-                };
+            let is_muse = crate::client::is_muse_bot(to);
+            let muse_message = is_muse.then(|| {
+                let mut owned = Box::new(message.clone());
+                let mci = owned.message_context_info.get_or_insert_default();
+                if mci
+                    .message_secret
+                    .as_deref()
+                    .is_none_or(|s| s.len() != wacore::reporting_token::MESSAGE_SECRET_SIZE)
+                {
+                    mci.message_secret =
+                        Some(wacore::reporting_token::generate_message_secret().to_vec());
+                }
+                if mci.bot_metadata.is_unset() {
+                    let mut meta = wa::BotMetadata::default();
+                    meta.persona_id = Some("1807055946647697$1".to_owned());
+                    meta.capability_metadata =
+                        waproto::protobuf::MessageField::some(wa::BotCapabilityMetadata::default());
+                    mci.bot_metadata = waproto::protobuf::MessageField::some(meta);
+                }
+                owned
+            });
+            let effective_message = muse_message.as_deref().unwrap_or(message);
 
             // One encode feeds retry cache and wire; mci-hoist re-encodes (folded context).
             let shared_content = effective_message
                 .message_context_info
                 .is_unset()
-                .then(|| std::sync::Arc::new(waproto::codec::message_to_vec(&effective_message)));
+                .then(|| std::sync::Arc::new(waproto::codec::message_to_vec(effective_message)));
             // Status reaction retries arrive with `from=status@broadcast`;
             // cache under the broadcast chat so take_recent_message hits. Skip
             // for a borrowed id: it would replace the original message's
@@ -4244,7 +4242,7 @@ impl Client {
                     self.add_recent_message(
                         &Jid::status_broadcast(),
                         request_id,
-                        effective_message.as_ref(),
+                        effective_message,
                         shared_content.clone(),
                     )
                     .await;
@@ -4252,7 +4250,7 @@ impl Client {
                     self.add_recent_message(
                         to,
                         request_id,
-                        effective_message.as_ref(),
+                        effective_message,
                         shared_content.clone(),
                     )
                     .await;
@@ -4365,21 +4363,20 @@ impl Client {
                 debug!(target: "Client/TcToken", "Scheduled tc token issuance after send for {}", to.observe());
             }
 
-            let wasa_recipient_message = if crate::client::is_muse_bot(to)
-                && !wacore::send::is_bot_request_welcome_message(effective_message.as_ref())
-            {
-                Some(
-                    self.encrypt_wasa_message(
-                        to,
-                        request_id,
-                        effective_message.as_ref(),
-                        shared_content.as_deref().map(Vec::as_slice),
+            let wasa_recipient_plaintext =
+                if is_muse && !wacore::send::is_bot_request_welcome_message(effective_message) {
+                    Some(
+                        self.encrypt_wasa_message(
+                            to,
+                            request_id,
+                            effective_message,
+                            shared_content.as_deref().map(Vec::as_slice),
+                        )
+                        .await?,
                     )
-                    .await?,
-                )
-            } else {
-                None
-            };
+                } else {
+                    None
+                };
 
             let session_guards = self.session_guards_for(addressing.lock_keys()).await;
 
@@ -4393,32 +4390,22 @@ impl Client {
                 account: device_snapshot.account.as_deref(),
                 to: &stanza_to,
                 peer_recipient_pn: peer_recipient_pn.as_ref(),
-                message: effective_message.as_ref(),
+                message: effective_message,
                 message_id: request_id,
                 edit: edit.as_ref(),
                 extra_nodes: &extra_stanza_nodes,
                 devices: &dm_devices,
                 pre_encoded: shared_content.as_deref().map(Vec::as_slice),
             };
-            let prepared = match wasa_recipient_message.as_ref() {
-                Some(wrapped) => Box::pin(wacore::send::prepare_dm_stanza_with_recipient_message(
-                    &*self.runtime,
-                    &mut stores,
-                    self,
-                    dm_request,
-                    wrapped,
-                ))
-                .await
-                .map_err(SendError::from)?,
-                None => Box::pin(wacore::send::prepare_dm_stanza(
-                    &*self.runtime,
-                    &mut stores,
-                    self,
-                    dm_request,
-                ))
-                .await
-                .map_err(SendError::from)?,
-            };
+            let prepared = Box::pin(wacore::send::prepare_dm_stanza_with_recipient_plaintext(
+                &*self.runtime,
+                &mut stores,
+                self,
+                dm_request,
+                wasa_recipient_plaintext,
+            ))
+            .await
+            .map_err(SendError::from)?;
             (prepared, dm_devices)
         };
         Ok(SendBranchOutput {
@@ -4686,7 +4673,7 @@ impl Client {
         msg_id: &str,
         message: &wa::Message,
         pre_encoded: Option<&[u8]>,
-    ) -> Result<wa::Message, SendError> {
+    ) -> Result<Vec<u8>, SendError> {
         let bot_non_ad = bot.to_non_ad();
         let bot_str = bot_non_ad.to_string();
         let own_lid = self.lid().ok_or(ClientError::NotLoggedIn)?.to_non_ad();
@@ -4727,7 +4714,7 @@ impl Client {
 
         let mut out = wa::Message::default();
         out.secret_encrypted_message = waproto::protobuf::MessageField::some(secret_msg);
-        Ok(out)
+        Ok(waproto::codec::message_to_vec(&out))
     }
 
     /// Build sorted, deduplicated per-device session lock keys.
@@ -13044,6 +13031,33 @@ mod jid_into_convention {
 
 #[cfg(test)]
 mod future_size_tests {
+    #[cfg(target_pointer_width = "64")]
+    #[tokio::test]
+    async fn dm_send_branch_keeps_muse_payloads_out_of_the_future_frame() {
+        use super::*;
+
+        let client = crate::test_utils::create_test_client().await;
+        let to = "5511999990000@s.whatsapp.net".parse().unwrap();
+        let message = wa::Message::default();
+        let future = client.send_dm_branch(DmBranchRequest {
+            to: &to,
+            message: &message,
+            request_id: "layout",
+            sent_at: SendInstant::from_runtime(&client.runtime),
+            edit: None,
+            extra_stanza_nodes: Vec::new(),
+            is_status_addon: false,
+            device_freshness: crate::cache::Freshness::CachePreferred,
+            borrowed_message_id: false,
+            creation_sender: None,
+        });
+        assert!(
+            size_of_val(&future) <= 2304,
+            "DM send branch future grew to {} B (budget 2304)",
+            size_of_val(&future)
+        );
+    }
+
     /// The public send futures embed in every event-handler and spawned-task
     /// frame, so their size is a per-event heap cost. Keep them pointer-scale
     /// (measured 64-128 B; the bound leaves slack only for layout drift).
