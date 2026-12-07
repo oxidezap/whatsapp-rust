@@ -5902,14 +5902,7 @@ impl MsgSecretStore for SqliteStore {
         let msg_id = msg_id.to_string();
         self.with_semaphore(move || -> Result<Option<StoredMessageSecret>> {
             let mut conn = pool.get().map_err(connection_error)?;
-            let row: Option<(Vec<u8>, i64)> = msg_secrets::table
-                .select((msg_secrets::secret, msg_secrets::message_ts))
-                .filter(msg_secrets::chat.eq(&chat))
-                .filter(msg_secrets::sender.eq(&sender))
-                .filter(msg_secrets::msg_id.eq(&msg_id))
-                .filter(msg_secrets::device_id.eq(device_id))
-                .first(&mut *conn)
-                .optional()
+            let row = load_msg_secret_row(&mut conn, device_id, &chat, &sender, &msg_id)
                 .map_err(database_error)?;
             row.map(|(secret, message_ts)| {
                 StoredMessageSecret::from_stored_bytes(&secret, message_ts)
@@ -5999,13 +5992,12 @@ impl MsgSecretStore for SqliteStore {
 
                         let new_state = outcome.new_state.unwrap_or_default();
                         for (sender, root_id) in &outcome.retire_secrets {
-                            diesel::delete(
-                                msg_secrets::table
-                                    .filter(msg_secrets::device_id.eq(device_id))
-                                    .filter(msg_secrets::chat.eq(&bot_jid))
-                                    .filter(msg_secrets::sender.eq(sender))
-                                    .filter(msg_secrets::msg_id.eq(root_id)),
-                            )
+                            crate::upsert_queries::DeleteMsgSecret {
+                                device_id,
+                                chat: &bot_jid,
+                                sender,
+                                msg_id: root_id,
+                            }
                             .execute(conn)?;
                         }
 
@@ -6035,28 +6027,16 @@ impl MsgSecretStore for SqliteStore {
                                 )
                             });
 
-                        diesel::insert_into(wasa_active_roots::table)
-                            .values((
-                                wasa_active_roots::device_id.eq(device_id),
-                                wasa_active_roots::bot_jid.eq(&bot_jid),
-                                wasa_active_roots::root_id.eq(root_id),
-                                wasa_active_roots::sender_jid.eq(sender_jid),
-                                wasa_active_roots::epoch.eq(new_state.epoch),
-                                wasa_active_roots::live_ts.eq(new_state.live_ts),
-                                wasa_active_roots::root_history.eq(&history_json),
-                            ))
-                            .on_conflict((wasa_active_roots::device_id, wasa_active_roots::bot_jid))
-                            .do_update()
-                            .set((
-                                wasa_active_roots::root_id.eq(excluded(wasa_active_roots::root_id)),
-                                wasa_active_roots::sender_jid
-                                    .eq(excluded(wasa_active_roots::sender_jid)),
-                                wasa_active_roots::epoch.eq(excluded(wasa_active_roots::epoch)),
-                                wasa_active_roots::live_ts.eq(excluded(wasa_active_roots::live_ts)),
-                                wasa_active_roots::root_history
-                                    .eq(excluded(wasa_active_roots::root_history)),
-                            ))
-                            .execute(conn)?;
+                        crate::upsert_queries::UpsertWasaRoot {
+                            device_id,
+                            bot_jid: &bot_jid,
+                            root_id,
+                            sender_jid,
+                            epoch: new_state.epoch,
+                            live_ts: new_state.live_ts,
+                            history: &history_json,
+                        }
+                        .execute(conn)?;
 
                         Ok(WasaApplyResult {
                             accepted: true,
@@ -6132,17 +6112,8 @@ fn load_wasa_root_row(
     device_id: i32,
     bot_jid: &str,
 ) -> QueryResult<Option<WasaRootRow>> {
-    wasa_active_roots::table
-        .select((
-            wasa_active_roots::root_id,
-            wasa_active_roots::sender_jid,
-            wasa_active_roots::epoch,
-            wasa_active_roots::live_ts,
-            wasa_active_roots::root_history,
-        ))
-        .filter(wasa_active_roots::device_id.eq(device_id))
-        .filter(wasa_active_roots::bot_jid.eq(bot_jid))
-        .first(conn)
+    crate::upsert_queries::LoadWasaRoot { device_id, bot_jid }
+        .get_result(conn)
         .optional()
 }
 
@@ -6176,19 +6147,20 @@ fn decode_wasa_root_row(row: WasaRootRow) -> Result<WasaRootState> {
 }
 
 #[inline(never)]
-fn load_wasa_secret_bytes(
+fn load_msg_secret_row(
     conn: &mut SqliteConnection,
     device_id: i32,
-    bot_jid: &str,
-    active: &WasaSelectedRoot,
-) -> QueryResult<Option<Vec<u8>>> {
+    chat: &str,
+    sender: &str,
+    msg_id: &str,
+) -> QueryResult<Option<(Vec<u8>, i64)>> {
     msg_secrets::table
-        .select(msg_secrets::secret)
-        .filter(msg_secrets::chat.eq(bot_jid))
-        .filter(msg_secrets::sender.eq(&active.sender_jid))
-        .filter(msg_secrets::msg_id.eq(&active.root_id))
+        .select((msg_secrets::secret, msg_secrets::message_ts))
+        .filter(msg_secrets::chat.eq(chat))
+        .filter(msg_secrets::sender.eq(sender))
+        .filter(msg_secrets::msg_id.eq(msg_id))
         .filter(msg_secrets::device_id.eq(device_id))
-        .first(conn)
+        .get_result(conn)
         .optional()
 }
 
@@ -6201,15 +6173,20 @@ fn load_wasa_active_secret(
     let Some(active) = state.active.as_ref() else {
         return Ok(None);
     };
-    let secret_bytes =
-        load_wasa_secret_bytes(conn, device_id, bot_jid, active).map_err(database_error)?;
-    secret_bytes
-        .map(|bytes| {
-            MessageSecret::try_from(bytes.as_slice()).map_err(|e| {
-                StoreError::Serialization(format!("invalid stored WASA messageSecret: {e}").into())
-            })
+    let row = load_msg_secret_row(
+        conn,
+        device_id,
+        bot_jid,
+        &active.sender_jid,
+        &active.root_id,
+    )
+    .map_err(database_error)?;
+    row.map(|(bytes, _)| {
+        MessageSecret::try_from(bytes.as_slice()).map_err(|e| {
+            StoreError::Serialization(format!("invalid stored WASA messageSecret: {e}").into())
         })
-        .transpose()
+    })
+    .transpose()
 }
 
 fn load_wasa_active_secret_diesel(
@@ -6221,13 +6198,18 @@ fn load_wasa_active_secret_diesel(
     let Some(active) = state.active.as_ref() else {
         return Ok(None);
     };
-    let secret_bytes = load_wasa_secret_bytes(conn, device_id, bot_jid, active)?;
-    secret_bytes
-        .map(|bytes| {
-            MessageSecret::try_from(bytes.as_slice())
-                .map_err(|e| DieselError::DeserializationError(Box::new(e)))
-        })
-        .transpose()
+    let row = load_msg_secret_row(
+        conn,
+        device_id,
+        bot_jid,
+        &active.sender_jid,
+        &active.root_id,
+    )?;
+    row.map(|(bytes, _)| {
+        MessageSecret::try_from(bytes.as_slice())
+            .map_err(|e| DieselError::DeserializationError(Box::new(e)))
+    })
+    .transpose()
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
