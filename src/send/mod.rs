@@ -3084,7 +3084,7 @@ impl Client {
             scheduled: None,
             repair: None,
         };
-        let (send_observer, retry_commit) = self
+        let (send_observer, _retry_commit) = self
             .prepare_history_retry_observer(to, message_id, message, mode)
             .await
             .map_err(GroupDirectSendError::Send)?;
@@ -3108,7 +3108,6 @@ impl Client {
                 },
             )
             .await;
-        drop(retry_commit.lock().await);
         let recipient_fanout = sent.map_err(GroupDirectSendError::Send)?;
 
         let ack_result = wacore::runtime::timeout(

@@ -414,8 +414,11 @@ impl Client {
         id: &str,
         consume: bool,
     ) -> Option<(RetryRecord, Option<Jid>)> {
-        self.wait_for_history_retry_commit(to, id).await;
         let primary_key = self.make_chat_message_id(to, id).await;
+        if !consume && let Some(record) = self.peek_by_key(&primary_key).await {
+            return Some((record, None));
+        }
+        self.wait_for_history_retry_commit(to, id).await;
         if let Some(msg) = self.retry_by_key(&primary_key, consume).await {
             return Some((msg, None));
         }
@@ -627,8 +630,13 @@ impl Client {
         to: &Jid,
         id: &str,
     ) -> Option<std::sync::Arc<Vec<u8>>> {
-        self.wait_for_history_retry_commit(to, id).await;
         let primary_key = self.make_chat_message_id(to, id).await;
+        if self.cache_config.recent_messages_enabled
+            && let Some(bytes) = self.recent_messages.get(&primary_key).await
+        {
+            return Some(bytes);
+        }
+        self.wait_for_history_retry_commit(to, id).await;
         if let Some(bytes) = self.recent_message_bytes_by_key(&primary_key).await {
             return Some(bytes);
         }
