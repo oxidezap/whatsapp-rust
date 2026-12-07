@@ -1128,6 +1128,8 @@ pub(crate) struct SendPipelineOptions<'a> {
     pub(crate) group_direct_recipients: Option<&'a [Jid]>,
     /// An ACK-gated, group-wide notice sent after its bundle was accepted.
     pub(crate) group_history_notice: bool,
+    /// Policy mode for group-history bundle/notice publication validation.
+    pub(crate) group_history_mode: crate::features::GroupHistoryShareKind,
     /// Capture the fanout phash when the caller owns the ACK waiter.
     pub(crate) caller_ack: Option<&'a mut SendAckContext>,
     /// Capture the identity actually selected by the encryption branch, not a
@@ -2934,8 +2936,9 @@ impl Client {
         recipients: &[Jid],
         message: &wa::Message,
         message_id: &str,
+        mode: crate::features::GroupHistoryShareKind,
     ) -> Result<GroupDirectSendOutcome, GroupDirectSendError> {
-        self.send_group_history_message(to, Some(recipients), message, message_id)
+        self.send_group_history_message(to, Some(recipients), message, message_id, mode)
             .await
     }
 
@@ -2946,8 +2949,9 @@ impl Client {
         to: &Jid,
         message: &wa::Message,
         message_id: &str,
+        mode: crate::features::GroupHistoryShareKind,
     ) -> Result<GroupDirectSendOutcome, GroupDirectSendError> {
-        self.send_group_history_message(to, None, message, message_id)
+        self.send_group_history_message(to, None, message, message_id, mode)
             .await
     }
 
@@ -3058,6 +3062,7 @@ impl Client {
         recipients: Option<&[Jid]>,
         message: &wa::Message,
         message_id: &str,
+        mode: crate::features::GroupHistoryShareKind,
     ) -> Result<GroupDirectSendOutcome, GroupDirectSendError> {
         if !to.is_group() || recipients.is_some_and(|recipients| recipients.is_empty()) {
             return Err(GroupDirectSendError::Send(SendError::InvalidRequest(
@@ -3100,6 +3105,7 @@ impl Client {
                     // The normal group branch also computes a phash; the
                     // ACK-capture path below must not replace our waiter.
                     group_history_notice: recipients.is_none(),
+                    group_history_mode: mode,
                     caller_ack: Some(&mut ack_context),
                     group_metadata_freshness: crate::cache::Freshness::Refresh,
                     device_freshness: crate::cache::Freshness::Refresh,
@@ -3197,31 +3203,64 @@ impl Client {
         group: &Jid,
         message: &wa::Message,
         recipients: Option<&[Jid]>,
+        mode: crate::features::GroupHistoryShareKind,
     ) -> Result<(), SendError> {
-        let (metadata, limits) = crate::features::Groups::new(self)
-            .group_history_context(group)
-            .await
-            .map_err(|_| {
-                SendError::InvalidRequest(
-                    "group history authorization changed before publication".into(),
+        let groups = crate::features::Groups::new(self);
+        let now = self.runtime.wall_time_secs_u64();
+        let (metadata, limits, post_join_threshold) = match mode {
+            crate::features::GroupHistoryShareKind::DirectAdd => {
+                let (metadata, limits) =
+                    groups.group_history_context(group).await.map_err(|_| {
+                        SendError::InvalidRequest(
+                            "group history authorization changed before publication".into(),
+                        )
+                    })?;
+                (metadata, limits, None)
+            }
+            crate::features::GroupHistoryShareKind::PostJoin => {
+                let (metadata, post_join_limits) = groups
+                    .group_history_post_join_context(group)
+                    .await
+                    .map_err(|_| {
+                        SendError::InvalidRequest(
+                            "group history authorization changed before publication".into(),
+                        )
+                    })?;
+                (
+                    metadata,
+                    post_join_limits.limits,
+                    Some(post_join_limits.new_user_threshold_seconds),
                 )
-            })?;
+            }
+        };
         if !message.message_history_bundle.is_unset() {
-            if !recipients.is_some_and(|recipients| {
-                crate::features::group_history_audience_is_current(
-                    &metadata.participants,
-                    recipients,
-                )
-            }) {
+            let audience_valid = match post_join_threshold {
+                None => recipients.is_some_and(|recipients| {
+                    crate::features::group_history_audience_is_current(
+                        &metadata.participants,
+                        recipients,
+                    )
+                }),
+                Some(threshold) => {
+                    let own = self.persistence_manager.get_device_snapshot();
+                    recipients.is_some_and(|recipients| {
+                        crate::features::group_history_post_join_audience_is_current(
+                            &metadata.participants,
+                            recipients,
+                            own.pn.as_ref(),
+                            own.lid.as_ref(),
+                            now,
+                            threshold,
+                        )
+                    })
+                }
+            };
+            if !audience_valid {
                 return Err(SendError::InvalidRequest(
                     "group history recipient is no longer a group member".into(),
                 ));
             }
-            if !crate::features::group_history_bundle_fits_current_limits(
-                message,
-                limits,
-                self.runtime.wall_time_secs_u64(),
-            ) {
+            if !crate::features::group_history_bundle_fits_current_limits(message, limits, now) {
                 return Err(SendError::InvalidRequest(
                     "group history expired before publication".into(),
                 ));
@@ -3262,6 +3301,7 @@ impl Client {
             borrowed_message_id,
             group_direct_recipients,
             group_history_notice,
+            group_history_mode,
             caller_ack,
             mut creation_sender,
         } = options;
@@ -3455,8 +3495,13 @@ impl Client {
         );
         if !message.message_history_bundle.is_unset() || !message.message_history_notice.is_unset()
         {
-            Box::pin(self.validate_history_publication(&to, message, group_direct_recipients))
-                .await?;
+            Box::pin(self.validate_history_publication(
+                &to,
+                message,
+                group_direct_recipients,
+                group_history_mode,
+            ))
+            .await?;
         }
         if (group_devices.is_some() || requires_connection_generation_check)
             && self

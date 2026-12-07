@@ -1166,15 +1166,37 @@ impl Client {
                 return Err(RetryPrepareError::HistoryRequiresGroupRoute.into());
             }
             let groups = self.groups();
-            let (_, current_limits) = groups
-                .group_history_context(&chat)
-                .await
-                .map_err(RetryPrepareError::HistoryUnauthorized)?;
+            let now = self.runtime.wall_time_secs_u64();
+            let current_limits = match groups.group_history_context(&chat).await {
+                Ok((_, limits)) => limits,
+                Err(direct_err) => {
+                    if let Ok((metadata, post_join_limits)) =
+                        groups.group_history_post_join_context(&chat).await
+                    {
+                        let own = self.persistence_manager.get_device_snapshot();
+                        if !message.message_history_bundle.is_unset()
+                            && !crate::features::group_history_post_join_audience_is_current(
+                                &metadata.participants,
+                                &[wire_requester.clone(), encryption_jid.clone()],
+                                own.pn.as_ref(),
+                                own.lid.as_ref(),
+                                now,
+                                post_join_limits.new_user_threshold_seconds,
+                            )
+                        {
+                            return Err(RetryPrepareError::HistoryRecipientLeftGroup.into());
+                        }
+                        post_join_limits.limits
+                    } else {
+                        return Err(RetryPrepareError::HistoryUnauthorized(direct_err).into());
+                    }
+                }
+            };
             if !message.message_history_bundle.is_unset()
                 && !crate::features::group_history_bundle_fits_current_limits(
                     &message,
                     current_limits,
-                    self.runtime.wall_time_secs_u64(),
+                    now,
                 )
             {
                 return Err(RetryPrepareError::HistoryBundleOutsideLimits.into());
@@ -1324,26 +1346,54 @@ impl Client {
         if history {
             let confirmation = self.confirm_signal_state_pre_wire().await?;
             let groups = self.groups();
-            let (metadata, current_limits) = groups
-                .group_history_context(&chat)
-                .await
-                .map_err(RetryPrepareError::HistoryPolicyChanged)?;
-            if !history_recipients
-                .as_ref()
-                .is_some_and(|(wire, encryption)| {
-                    crate::features::group_history_audience_is_current(
-                        &metadata.participants,
-                        &[wire.clone(), encryption.clone()],
-                    )
-                })
-            {
+            let now = self.runtime.wall_time_secs_u64();
+            let (metadata, current_limits, post_join_threshold) =
+                match groups.group_history_context(&chat).await {
+                    Ok((metadata, limits)) => (metadata, limits, None),
+                    Err(direct_err) => match groups.group_history_post_join_context(&chat).await {
+                        Ok((metadata, post_join_limits)) => (
+                            metadata,
+                            post_join_limits.limits,
+                            Some(post_join_limits.new_user_threshold_seconds),
+                        ),
+                        Err(_) => {
+                            return Err(RetryPrepareError::HistoryPolicyChanged(direct_err).into());
+                        }
+                    },
+                };
+            let audience_valid = match post_join_threshold {
+                Some(threshold) if !message.message_history_bundle.is_unset() => {
+                    let own = self.persistence_manager.get_device_snapshot();
+                    history_recipients
+                        .as_ref()
+                        .is_some_and(|(wire, encryption)| {
+                            crate::features::group_history_post_join_audience_is_current(
+                                &metadata.participants,
+                                &[wire.clone(), encryption.clone()],
+                                own.pn.as_ref(),
+                                own.lid.as_ref(),
+                                now,
+                                threshold,
+                            )
+                        })
+                }
+                None | Some(_) => history_recipients
+                    .as_ref()
+                    .is_some_and(|(wire, encryption)| {
+                        crate::features::group_history_audience_is_current(
+                            &metadata.participants,
+                            &[wire.clone(), encryption.clone()],
+                        )
+                    }),
+            };
+            if !audience_valid {
                 return Err(RetryPrepareError::HistoryRecipientLeftGroup.into());
             }
             if !message.message_history_bundle.is_unset()
                 && !crate::features::group_history_bundle_fits_current_limits(
                     &message,
                     current_limits,
-                    self.runtime.wall_time_secs_u64(),
+                    now,
                 )
             {
                 return Err(RetryPrepareError::HistoryBundleExpired.into());
