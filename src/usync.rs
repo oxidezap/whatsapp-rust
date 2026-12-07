@@ -783,10 +783,11 @@ impl Client {
             );
             let requested = jids_to_fetch.len();
             let fetched = if group {
-                self.fetch_group_user_devices(
+                // Keep the group-only sync out of the future carried by DM device lookups.
+                Box::pin(self.fetch_group_user_devices(
                     jids_to_fetch,
                     crate::cache::Freshness::CachePreferred,
-                )
+                ))
                 .await?
             } else {
                 self.fetch_user_devices(jids_to_fetch).await?
