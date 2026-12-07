@@ -190,6 +190,24 @@ pub(crate) async fn ingest_stanza_observed(
     if !live() {
         return out;
     }
+    // Name the generation this stanza was received for before any await: a call that ends
+    // while the early ack below is on the wire can be replaced under the same id, and the
+    // stale check further down must compare against the call the sender meant.
+    let is_terminate = matches!(&call.action, CallAction::Terminate { .. });
+    let is_group_transition = matches!(
+        &call.action,
+        CallAction::GroupUpdate { .. }
+            | CallAction::EncRekey { .. }
+            | CallAction::WaitingRoomUpdate { .. }
+            | CallAction::RaiseHand { .. }
+            | CallAction::ScreenShare { .. }
+    ) || is_terminate;
+    let group_transition = if is_group_transition {
+        host.call_registry()
+            .current_group_transition(call.action.call_id())
+    } else {
+        None
+    };
     if matches!(
         &call.action,
         CallAction::GroupUpdate { update } if update.rekey_requested
@@ -207,21 +225,6 @@ pub(crate) async fn ingest_stanza_observed(
             None => warn!("call: rekey request reached a host without group call support"),
         }
     }
-    let is_terminate = matches!(&call.action, CallAction::Terminate { .. });
-    let is_group_transition = matches!(
-        &call.action,
-        CallAction::GroupUpdate { .. }
-            | CallAction::EncRekey { .. }
-            | CallAction::WaitingRoomUpdate { .. }
-            | CallAction::RaiseHand { .. }
-            | CallAction::ScreenShare { .. }
-    ) || is_terminate;
-    let group_transition = if is_group_transition {
-        host.call_registry()
-            .current_group_transition(call.action.call_id())
-    } else {
-        None
-    };
     let group_transition_generation = group_transition.as_ref().map(|(generation, _)| *generation);
     let _group_transition_guard = if let Some((_, lock)) = group_transition.as_ref() {
         Some(lock.lock().await)

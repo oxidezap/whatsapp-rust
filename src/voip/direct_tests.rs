@@ -89,6 +89,9 @@ impl Drop for AckLease {
     }
 }
 
+/// Runs once inside a host call, standing in for whatever else happens during that await.
+type OnceHook = Mutex<Option<Box<dyn FnOnce() + Send>>>;
+
 struct Host {
     state: DirectCallState,
     backend: Arc<Backend>,
@@ -107,6 +110,7 @@ struct Host {
     gate_offer: AtomicBool,
     gate_sends: AtomicBool,
     without_group_support: AtomicBool,
+    during_group_ack: OnceHook,
     disconnect_during_keys: AtomicBool,
     disconnect_during_token: AtomicBool,
     disconnect_during_watch: AtomicBool,
@@ -141,6 +145,7 @@ impl Host {
             gate_offer: AtomicBool::new(false),
             gate_sends: AtomicBool::new(false),
             without_group_support: AtomicBool::new(false),
+            during_group_ack: Mutex::new(None),
             disconnect_during_keys: AtomicBool::new(false),
             disconnect_during_token: AtomicBool::new(false),
             disconnect_during_watch: AtomicBool::new(false),
@@ -319,6 +324,10 @@ impl GroupCallHost for Host {
             .map(|id| id.as_str().into_owned())
             .unwrap_or_default();
         self.acks.lock().unwrap().push(id);
+        let hook = self.during_group_ack.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
         Ok(())
     }
     async fn user_devices(&self, users: &[Jid]) -> Result<Vec<Jid>, CallError> {
@@ -1789,4 +1798,80 @@ async fn a_typed_child_after_the_dispatched_action_does_not_take_the_ack() {
     // host's generic ack is the right one and no typed screen_share ack goes out.
     assert_eq!(ingested.ack, direct::AckOwnership::Host);
     assert!(host.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_rekey_update_acked_across_a_replacement_does_not_touch_the_new_call() {
+    use wacore::types::group_call::{GroupCallDevice, GroupCallParticipant, GroupCallUpdate};
+    const CALL_ID: &str = "00abcdef0123456789abcdef01234567";
+    let host = Host::new();
+    let session = || {
+        let mut device = GroupCallDevice::new(peer().with_device(1));
+        device.pid = Some(2);
+        let mut participant = GroupCallParticipant::new(peer().to_non_ad(), vec![device]);
+        participant.state = Some("connected".to_string());
+        let update = GroupCallUpdate::builder()
+            .call_id(CALL_ID.to_string())
+            .call_creator(peer())
+            .transaction_id(7)
+            .media("audio".to_string())
+            .connected_limit(32)
+            .joinable(true)
+            .av_upgradable(true)
+            .rekey_requested(false)
+            .participants(vec![participant])
+            .build();
+        let mut session = wacore::voip_control::CallSession::new_incoming(CALL_ID, peer(), peer());
+        session.group = Some(update);
+        session
+    };
+    let first = host.call_registry().insert_group(session());
+    // The call this update was sent for ends while its early ack is on the wire, and a new one
+    // takes the same id.
+    let replacement = Arc::new(AtomicU64::new(0));
+    {
+        let registry = host.call_registry().clone();
+        let replacement = replacement.clone();
+        *host.during_group_ack.lock().unwrap() = Some(Box::new(move || {
+            registry.remove_if_current(CALL_ID, first);
+            replacement.store(registry.insert_group(session()), Ordering::SeqCst);
+        }));
+    }
+    let update = NodeBuilder::new("call")
+        .attr("from", peer())
+        .attr("id", "REKEY-ACROSS-REPLACEMENT")
+        .attr("t", "1700000001")
+        .children([NodeBuilder::new("group_update")
+            .attr("call-id", CALL_ID)
+            .attr("call-creator", peer())
+            .children([NodeBuilder::new("group_info")
+                .attr("transaction-id", "8")
+                .attr("connected-limit", "32")
+                .attr("media", "audio")
+                .attr("joinable", "1")
+                .attr("rekey", "1")
+                .children([NodeBuilder::new("user")
+                    .attr("jid", peer())
+                    .attr("state", "connected")
+                    .children([NodeBuilder::new("device")
+                        .attr("jid", peer().with_device(1))
+                        .attr("pid", "2")
+                        .build()])
+                    .build()])
+                .build()])
+            .build()])
+        .build();
+    let ingested = direct::ingest_call(host.clone(), &update.as_node_ref())
+        .await
+        .expect("ingest");
+    assert!(ingested.call.is_none());
+    let replacement = replacement.load(Ordering::SeqCst);
+    assert_ne!(replacement, first);
+    assert_eq!(
+        host.call_registry()
+            .group_state_if_current(CALL_ID, replacement)
+            .and_then(|state| state.snapshot().map(|snapshot| snapshot.transaction_id)),
+        Some(7),
+        "an update for the ended call must not move the replacement's roster"
+    );
 }
