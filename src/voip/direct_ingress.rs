@@ -797,7 +797,7 @@ pub async fn ingest_direct_call(
         return Ok(None);
     }
     let mut offer = if matches!(&call.action, CallAction::Offer { .. }) {
-        if call.offline {
+        if call.queued_too_long() || call.call_ended {
             return Ok(None);
         }
         let Some(token) = host
@@ -1181,19 +1181,24 @@ mod tests {
         assert!(sent[0].as_node_ref().get_optional_child("offer").is_some());
     }
 
-    #[tokio::test]
-    async fn offline_offer_never_rings_or_sends_a_receipt() {
-        let host = Host::new();
-        let node = NodeBuilder::new("call")
+    fn offline_offer(queued_secs: &str) -> Node {
+        NodeBuilder::new("call")
             .attr("id", "OFFLINE")
             .attr("from", peer())
             .attr("offline", "1")
             .attr("t", "1766847151")
+            .attr("e", queued_secs)
             .children([NodeBuilder::new("offer")
                 .attr("call-id", "DIRECT-INGRESS")
                 .attr("call-creator", peer())
                 .build()])
-            .build();
+            .build()
+    }
+
+    #[tokio::test]
+    async fn stale_offline_offer_never_rings_or_sends_a_receipt() {
+        let host = Host::new();
+        let node = offline_offer("45");
         assert!(
             ingest_direct_call(host.clone(), &node.as_node_ref())
                 .await
@@ -1202,6 +1207,24 @@ mod tests {
         );
         assert!(!host.call_registry().is_ringing("DIRECT-INGRESS"));
         assert!(host.sent.lock().expect("sent").is_empty());
+    }
+
+    // WA Web rings an offline-flagged offer that waited under 30 s in the queue
+    // (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer reads `e`, not `offline`).
+    #[tokio::test]
+    async fn fresh_offline_offer_rings_and_sends_its_receipt() {
+        let host = Host::new();
+        let node = offline_offer("3");
+        assert!(
+            ingest_direct_call(host.clone(), &node.as_node_ref())
+                .await
+                .expect("offline")
+                .is_some()
+        );
+        assert!(host.call_registry().is_ringing("DIRECT-INGRESS"));
+        let sent = host.sent.lock().expect("sent");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].tag.as_ref(), "receipt");
     }
 
     #[tokio::test]
