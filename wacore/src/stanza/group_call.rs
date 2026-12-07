@@ -743,7 +743,8 @@ fn parse_group_relay_endpoint(
     let mut attrs = node.attrs();
     let relay_id = required_u32(&mut attrs, "relay_id")?;
     // A cross-region relay names its token with `xtoken_id` instead; rejecting it would drop
-    // the whole update, relay included. Same fallback as the direct path (#1912).
+    // the whole update, relay included. Falls back like the direct path (#1912); a malformed
+    // token_id is still rejected, as every integer here is.
     let token_id = match optional_u32(&mut attrs, "token_id")? {
         Some(token_id) => token_id,
         None => required_u32(&mut attrs, "xtoken_id")?,
