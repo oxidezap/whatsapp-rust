@@ -4691,9 +4691,13 @@ impl Client {
         let bot_str = bot_non_ad.to_string();
         let own_lid = self.lid().ok_or(ClientError::NotLoggedIn)?.to_non_ad();
         let own_lid_str = own_lid.to_string();
-        let (active, secret) = self
+        let (_root_guard, active, secret) = self
             .wasa
-            .resolve_active_for_send(self.persistence_manager.backend().as_ref(), &bot_non_ad)
+            .resolve_active_for_send(
+                self.persistence_manager.backend().as_ref(),
+                &bot_non_ad,
+                &bot_str,
+            )
             .await?;
         let owned_plaintext;
         let plaintext = match pre_encoded {

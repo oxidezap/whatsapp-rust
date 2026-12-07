@@ -3,10 +3,9 @@ CREATE TABLE wasa_active_roots (
     bot_jid TEXT NOT NULL,
     root_id TEXT,
     sender_jid TEXT,
-    source TEXT,
     epoch BIGINT,
     live_ts BIGINT,
-    known_root_ids TEXT NOT NULL DEFAULT '[]',
+    root_history TEXT NOT NULL DEFAULT '{"known":{},"retired":[]}',
     PRIMARY KEY (device_id, bot_jid),
     FOREIGN KEY(device_id) REFERENCES device(id) ON DELETE CASCADE
 );

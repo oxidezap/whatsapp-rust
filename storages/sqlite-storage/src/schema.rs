@@ -182,10 +182,9 @@ diesel::table! {
         bot_jid -> Text,
         root_id -> Nullable<Text>,
         sender_jid -> Nullable<Text>,
-        source -> Nullable<Text>,
         epoch -> Nullable<BigInt>,
         live_ts -> Nullable<BigInt>,
-        known_root_ids -> Text,
+        root_history -> Text,
     }
 }
 

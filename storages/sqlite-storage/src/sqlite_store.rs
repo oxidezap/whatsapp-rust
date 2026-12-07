@@ -5986,10 +5986,9 @@ impl MsgSecretStore for SqliteStore {
                 .select((
                     wasa_active_roots::root_id,
                     wasa_active_roots::sender_jid,
-                    wasa_active_roots::source,
                     wasa_active_roots::epoch,
                     wasa_active_roots::live_ts,
-                    wasa_active_roots::known_root_ids,
+                    wasa_active_roots::root_history,
                 ))
                 .filter(wasa_active_roots::device_id.eq(device_id))
                 .filter(wasa_active_roots::bot_jid.eq(&bot_jid))
@@ -6028,10 +6027,9 @@ impl MsgSecretStore for SqliteStore {
                             .select((
                                 wasa_active_roots::root_id,
                                 wasa_active_roots::sender_jid,
-                                wasa_active_roots::source,
                                 wasa_active_roots::epoch,
                                 wasa_active_roots::live_ts,
-                                wasa_active_roots::known_root_ids,
+                                wasa_active_roots::root_history,
                             ))
                             .filter(wasa_active_roots::device_id.eq(device_id))
                             .filter(wasa_active_roots::bot_jid.eq(&bot_jid))
@@ -6057,12 +6055,13 @@ impl MsgSecretStore for SqliteStore {
                         }
 
                         let new_state = outcome.new_state.unwrap_or_default();
-                        if !outcome.retire_ids.is_empty() {
+                        for (sender, root_id) in &outcome.retire_secrets {
                             diesel::delete(
                                 msg_secrets::table
                                     .filter(msg_secrets::device_id.eq(device_id))
                                     .filter(msg_secrets::chat.eq(&bot_jid))
-                                    .filter(msg_secrets::msg_id.eq_any(&outcome.retire_ids)),
+                                    .filter(msg_secrets::sender.eq(sender))
+                                    .filter(msg_secrets::msg_id.eq(root_id)),
                             )
                             .execute(conn)?;
                         }
@@ -6105,16 +6104,15 @@ impl MsgSecretStore for SqliteStore {
                             }
                         }
 
-                        let known_json = serde_json::to_string(&new_state.known_root_ids)
+                        let history_json = serde_json::to_string(&new_state.history)
                             .map_err(|e| DieselError::SerializationError(Box::new(e)))?;
-                        let (root_id, sender_jid, source) = match &new_state.active {
-                            Some(active) => (
-                                Some(active.root_id.as_str()),
-                                Some(active.sender_jid.as_str()),
-                                Some(active.source.as_str()),
-                            ),
-                            None => (None, None, None),
-                        };
+                        let (root_id, sender_jid) =
+                            new_state.active.as_ref().map_or((None, None), |active| {
+                                (
+                                    Some(active.root_id.as_str()),
+                                    Some(active.sender_jid.as_str()),
+                                )
+                            });
 
                         diesel::insert_into(wasa_active_roots::table)
                             .values((
@@ -6122,10 +6120,9 @@ impl MsgSecretStore for SqliteStore {
                                 wasa_active_roots::bot_jid.eq(&bot_jid),
                                 wasa_active_roots::root_id.eq(root_id),
                                 wasa_active_roots::sender_jid.eq(sender_jid),
-                                wasa_active_roots::source.eq(source),
                                 wasa_active_roots::epoch.eq(new_state.epoch),
                                 wasa_active_roots::live_ts.eq(new_state.live_ts),
-                                wasa_active_roots::known_root_ids.eq(&known_json),
+                                wasa_active_roots::root_history.eq(&history_json),
                             ))
                             .on_conflict((wasa_active_roots::device_id, wasa_active_roots::bot_jid))
                             .do_update()
@@ -6133,11 +6130,10 @@ impl MsgSecretStore for SqliteStore {
                                 wasa_active_roots::root_id.eq(excluded(wasa_active_roots::root_id)),
                                 wasa_active_roots::sender_jid
                                     .eq(excluded(wasa_active_roots::sender_jid)),
-                                wasa_active_roots::source.eq(excluded(wasa_active_roots::source)),
                                 wasa_active_roots::epoch.eq(excluded(wasa_active_roots::epoch)),
                                 wasa_active_roots::live_ts.eq(excluded(wasa_active_roots::live_ts)),
-                                wasa_active_roots::known_root_ids
-                                    .eq(excluded(wasa_active_roots::known_root_ids)),
+                                wasa_active_roots::root_history
+                                    .eq(excluded(wasa_active_roots::root_history)),
                             ))
                             .execute(conn)?;
 
@@ -6159,33 +6155,24 @@ impl MsgSecretStore for SqliteStore {
 type WasaRootRow = (
     Option<String>,
     Option<String>,
-    Option<String>,
     Option<i64>,
     Option<i64>,
     String,
 );
 
 fn decode_wasa_root_row(row: WasaRootRow) -> Result<WasaRootState> {
-    let (root_id, sender_jid, source, epoch, live_ts, known_json) = row;
-    let known_root_ids: Vec<String> = serde_json::from_str(&known_json).map_err(|e| {
+    let (root_id, sender_jid, epoch, live_ts, history_json) = row;
+    let history = serde_json::from_str(&history_json).map_err(|e| {
         StoreError::Serialization(
-            format!("invalid wasa_active_roots.known_root_ids JSON: {e}").into(),
+            format!("invalid wasa_active_roots.root_history JSON: {e}").into(),
         )
     })?;
-    let active = match (root_id, sender_jid, source) {
-        (Some(root_id), Some(sender_jid), Some(source_str)) => {
-            let source = WasaUpdateSource::from_stored(&source_str).ok_or_else(|| {
-                StoreError::Serialization(
-                    format!("invalid wasa_active_roots.source: {source_str}").into(),
-                )
-            })?;
-            Some(WasaSelectedRoot {
-                root_id,
-                sender_jid,
-                source,
-            })
-        }
-        (None, None, None) => None,
+    let active = match (root_id, sender_jid) {
+        (Some(root_id), Some(sender_jid)) => Some(WasaSelectedRoot {
+            root_id,
+            sender_jid,
+        }),
+        (None, None) => None,
         _ => {
             return Err(StoreError::Serialization(
                 "inconsistent partial active root columns in wasa_active_roots"
@@ -6198,7 +6185,7 @@ fn decode_wasa_root_row(row: WasaRootRow) -> Result<WasaRootState> {
         active,
         epoch,
         live_ts,
-        known_root_ids,
+        history,
     })
 }
 
@@ -11079,6 +11066,13 @@ mod tests {
         assert!(res.accepted);
         assert_eq!(res.hydrated.state.epoch, Some(42));
         assert_eq!(res.hydrated.state.live_ts, Some(100));
+        assert!(
+            store
+                .get_msg_secret(bot, fallback_pn, "root-live-100")
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // Revocation (all inactive) clears active selection while retaining epoch & live_ts,
         // retires omitted WASA IDs, and leaves unrelated prompt secrets untouched.
@@ -11125,6 +11119,13 @@ mod tests {
         assert_eq!(hydrated_after_revoke.state.active, None);
         assert_eq!(hydrated_after_revoke.state.epoch, Some(43));
         assert_eq!(hydrated_after_revoke.state.live_ts, Some(100));
+        assert!(
+            hydrated_after_revoke
+                .state
+                .history
+                .retired
+                .contains("root-live-100")
+        );
         assert!(
             !store
                 .apply_wasa_root_update(bot, &live_old, 301)

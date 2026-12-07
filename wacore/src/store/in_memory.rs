@@ -2132,13 +2132,11 @@ impl MsgSecretStore for InMemoryBackend {
             });
         }
 
-        if !outcome.retire_ids.is_empty() {
-            state.msg_secrets.retain(|k, _| {
-                !(k.chat.as_ref() == bot_jid
-                    && outcome
-                        .retire_ids
-                        .iter()
-                        .any(|id| id.as_str() == k.msg_id.as_str()))
+        for (sender, root_id) in &outcome.retire_secrets {
+            state.msg_secrets.remove(&MsgSecretKey {
+                chat: Arc::from(bot_jid),
+                sender: Arc::from(sender.as_str()),
+                msg_id: root_id.as_str().into(),
             });
         }
         for (sender, root_id, secret) in &outcome.upsert_secrets {
@@ -2384,7 +2382,16 @@ impl DeviceStore for InMemoryBackend {
             .capacity()
             + v.active.as_ref().map_or(0, |a| a.root_id.capacity()
                 + a.sender_jid.capacity())
-            + v.known_root_ids.iter().map(|s| s.capacity()).sum::<usize>());
+            + v.history
+                .known
+                .iter()
+                .map(|(id, sender)| id.capacity() + sender.capacity())
+                .sum::<usize>()
+            + v.history
+                .retired
+                .iter()
+                .map(|id| id.capacity())
+                .sum::<usize>());
 
         if state.device.is_some() {
             bytes += size_of::<Device>();

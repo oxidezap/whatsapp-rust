@@ -1342,6 +1342,28 @@ mod wasa_live_root_tests {
                 .and_then(|h| h.state.active.map(|a| a.root_id)),
             Some("ROOT-PREV".into())
         );
+        let bot = bot_jid.parse().unwrap();
+        let mut prompt = wa::Message::default();
+        prompt.conversation = Some("prompt".into());
+        assert!(
+            secret_fail_client
+                .encrypt_wasa_message(&bot, "M-PENDING", &prompt, None)
+                .await
+                .is_err()
+        );
+        fail_update.store(false, Ordering::SeqCst);
+        let wrapped = secret_fail_client
+            .encrypt_wasa_message(&bot, "M-RECOVERED", &prompt, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            wrapped
+                .secret_encrypted_message
+                .as_option()
+                .and_then(|s| s.target_message_key.as_option())
+                .and_then(|key| key.id.as_deref()),
+            Some("ROOT-FAIL")
+        );
 
         // Part 3: Fallback PN write when LID is initially unset must still hydrate on later LID read.
         let pn_client = crate::test_utils::create_test_client().await;

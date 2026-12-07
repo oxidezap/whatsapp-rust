@@ -2,7 +2,7 @@
 
 use crate::send::{SendError, SendInternalError};
 use crate::store::traits::Backend;
-use async_lock::Mutex as AsyncMutex;
+use async_lock::{Mutex as AsyncMutex, MutexGuardArc};
 use portable_atomic::{AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
@@ -11,6 +11,11 @@ use wacore::store::traits::{
     WasaSelectedRoot,
 };
 use wacore_binary::{Jid, Server};
+
+enum CachedWasaRoot {
+    Ready(WasaHydratedRoot),
+    Pending(Arc<WasaRootUpdate>, i64),
+}
 
 pub(crate) const MUSE_BOT_USER: &str = "1807055946647697";
 
@@ -21,7 +26,7 @@ pub(crate) fn is_muse_bot(jid: &Jid) -> bool {
 /// Owns the per-bot in-memory WASA root cache, per-bot serialization lock, and
 /// DB failure counter.
 pub(crate) struct WasaRootManager {
-    roots: RwLock<HashMap<String, WasaHydratedRoot>>,
+    roots: RwLock<HashMap<String, CachedWasaRoot>>,
     locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     db_failures: AtomicU64,
 }
@@ -55,11 +60,15 @@ impl WasaRootManager {
     }
 
     pub(crate) fn cached(&self, bot_jid: &str) -> Option<WasaHydratedRoot> {
-        self.roots
+        match self
+            .roots
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(bot_jid)
-            .cloned()
+        {
+            Some(CachedWasaRoot::Ready(root)) => Some(root.clone()),
+            _ => None,
+        }
     }
 
     #[cfg(test)]
@@ -79,11 +88,50 @@ impl WasaRootManager {
         self.db_failures.load(Ordering::Relaxed)
     }
 
-    fn set_cached(&self, bot_jid: &str, hydrated: WasaHydratedRoot) {
+    fn set_cached(&self, bot_jid: &str, value: CachedWasaRoot) {
         self.roots
             .write()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(bot_jid.to_owned(), hydrated);
+            .insert(bot_jid.to_owned(), value);
+    }
+
+    async fn commit_pending(
+        &self,
+        backend: &dyn Backend,
+        bot_jid: &str,
+    ) -> wacore::store::error::Result<()> {
+        let pending = match self
+            .roots
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(bot_jid)
+        {
+            Some(CachedWasaRoot::Pending(update, now)) => Some((Arc::clone(update), *now)),
+            _ => None,
+        };
+        if let Some((update, now)) = pending {
+            self.commit_update(backend, bot_jid, &update, now).await?;
+        }
+        Ok(())
+    }
+
+    async fn commit_update(
+        &self,
+        backend: &dyn Backend,
+        bot_jid: &str,
+        update: &WasaRootUpdate,
+        now: i64,
+    ) -> wacore::store::error::Result<WasaApplyResult> {
+        match backend.apply_wasa_root_update(bot_jid, update, now).await {
+            Ok(result) => {
+                self.set_cached(bot_jid, CachedWasaRoot::Ready(result.hydrated.clone()));
+                Ok(result)
+            }
+            Err(err) => {
+                self.db_failures.fetch_add(1, Ordering::Relaxed);
+                Err(err)
+            }
+        }
     }
 
     /// Atomically apply a WASA root update through the backend (or cache-only
@@ -119,23 +167,18 @@ impl WasaRootManager {
                     active_secret: None,
                 })
             };
-            self.set_cached(bot_jid, hydrated.clone());
+            self.set_cached(bot_jid, CachedWasaRoot::Ready(hydrated.clone()));
             return Ok(WasaApplyResult {
                 accepted: outcome.accepted,
                 hydrated,
             });
         }
 
-        match backend.apply_wasa_root_update(bot_jid, &update, now).await {
-            Ok(result) => {
-                self.set_cached(bot_jid, result.hydrated.clone());
-                Ok(result)
-            }
-            Err(err) => {
-                self.db_failures.fetch_add(1, Ordering::Relaxed);
-                Err(err)
-            }
-        }
+        self.commit_pending(backend, bot_jid).await?;
+        // Keep the update staged if the write fails or its waiter is cancelled.
+        let update = Arc::new(update);
+        self.set_cached(bot_jid, CachedWasaRoot::Pending(Arc::clone(&update), now));
+        self.commit_update(backend, bot_jid, &update, now).await
     }
 
     /// Resolve the active WASA root and validated `MessageSecret` for outbound
@@ -145,56 +188,30 @@ impl WasaRootManager {
         &self,
         backend: &dyn Backend,
         bot: &Jid,
-    ) -> Result<(WasaSelectedRoot, MessageSecret), SendError> {
-        let bot_non_ad = bot.to_non_ad();
-        let bot_str = bot_non_ad.to_string();
-
-        if let Some(hydrated) = self.cached(&bot_str) {
-            return match (hydrated.state.active, hydrated.active_secret) {
-                (Some(active), Some(secret)) => Ok((active, secret)),
-                (Some(active), None) => Err(SendInternalError::WasaRootSecretNotFound {
-                    root_id: active.root_id,
-                    bot: bot_non_ad.observe().to_string(),
-                }
-                .into()),
-                (None, _) => Err(SendInternalError::MissingWasaRootSecret(
-                    bot_non_ad.observe().to_string(),
-                )
-                .into()),
-            };
-        }
-
-        let lock = self.bot_lock(&bot_str);
-        let _guard = lock.lock().await;
-
-        if let Some(hydrated) = self.cached(&bot_str) {
-            return match (hydrated.state.active, hydrated.active_secret) {
-                (Some(active), Some(secret)) => Ok((active, secret)),
-                (Some(active), None) => Err(SendInternalError::WasaRootSecretNotFound {
-                    root_id: active.root_id,
-                    bot: bot_non_ad.observe().to_string(),
-                }
-                .into()),
-                (None, _) => Err(SendInternalError::MissingWasaRootSecret(
-                    bot_non_ad.observe().to_string(),
-                )
-                .into()),
-            };
+        bot_str: &str,
+    ) -> Result<(MutexGuardArc<()>, WasaSelectedRoot, MessageSecret), SendError> {
+        let guard = self.bot_lock(bot_str).lock_arc().await;
+        self.commit_pending(backend, bot_str).await?;
+        if let Some(CachedWasaRoot::Ready(hydrated)) = self
+            .roots
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(bot_str)
+        {
+            let (active, secret) = selected_root(bot, hydrated)?;
+            return Ok((guard, active, secret));
         }
 
         if !backend.supports_wasa_active_root() {
-            return Err(
-                SendInternalError::MissingWasaRootSecret(bot_non_ad.observe().to_string()).into(),
-            );
+            return Err(SendInternalError::MissingWasaRootSecret(bot.observe().to_string()).into());
         }
 
-        let hydrated = match backend.get_wasa_active_root_with_secret(&bot_str).await {
+        let hydrated = match backend.get_wasa_active_root_with_secret(bot_str).await {
             Ok(Some(hydrated)) => hydrated,
             Ok(None) => {
-                return Err(SendInternalError::MissingWasaRootSecret(
-                    bot_non_ad.observe().to_string(),
-                )
-                .into());
+                return Err(
+                    SendInternalError::MissingWasaRootSecret(bot.observe().to_string()).into(),
+                );
             }
             Err(err) => {
                 self.db_failures.fetch_add(1, Ordering::Relaxed);
@@ -202,18 +219,26 @@ impl WasaRootManager {
             }
         };
 
-        self.set_cached(&bot_str, hydrated.clone());
-        match (hydrated.state.active, hydrated.active_secret) {
-            (Some(active), Some(secret)) => Ok((active, secret)),
-            (Some(active), None) => Err(SendInternalError::WasaRootSecretNotFound {
-                root_id: active.root_id,
-                bot: bot_non_ad.observe().to_string(),
-            }
-            .into()),
-            (None, _) => Err(SendInternalError::MissingWasaRootSecret(
-                bot_non_ad.observe().to_string(),
-            )
-            .into()),
+        let selected = selected_root(bot, &hydrated);
+        self.set_cached(bot_str, CachedWasaRoot::Ready(hydrated));
+        let (active, secret) = selected?;
+        Ok((guard, active, secret))
+    }
+}
+
+fn selected_root(
+    bot: &Jid,
+    hydrated: &WasaHydratedRoot,
+) -> Result<(WasaSelectedRoot, MessageSecret), SendError> {
+    match (&hydrated.state.active, &hydrated.active_secret) {
+        (Some(active), Some(secret)) => Ok((active.clone(), secret.clone())),
+        (Some(active), None) => Err(SendInternalError::WasaRootSecretNotFound {
+            root_id: active.root_id.clone(),
+            bot: bot.observe().to_string(),
+        }
+        .into()),
+        (None, _) => {
+            Err(SendInternalError::MissingWasaRootSecret(bot.observe().to_string()).into())
         }
     }
 }
@@ -221,7 +246,6 @@ impl WasaRootManager {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wacore::store::traits::WasaUpdateSource;
 
     #[test]
     fn is_muse_bot_targets_only_muse_bot_jid() {
@@ -245,11 +269,10 @@ mod tests {
                 active: Some(WasaSelectedRoot {
                     root_id: "R1".to_string(),
                     sender_jid: "123@lid".to_string(),
-                    source: WasaUpdateSource::Live,
                 }),
                 epoch: None,
                 live_ts: Some(100),
-                known_root_ids: Vec::new(),
+                history: Default::default(),
             },
             active_secret: Some(MessageSecret::from_bytes([0xAB; 32])),
         };
