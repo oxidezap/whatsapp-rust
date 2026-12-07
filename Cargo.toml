@@ -126,7 +126,7 @@ hkdf = { version = "0.13.0", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
 itoa = "1"
 log = "0.4"
-metrics = "0.24"
+metrics = "0.25"
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
 rand = "0.10"
 serde = { version = "1.0", features = ["derive", "rc"] }
@@ -134,8 +134,8 @@ serde-big-array = "0.5"
 serde_json = { version = "1.0", default-features = false }
 sha1 = { version = "0.11.0", default-features = false }
 sha2 = { version = "0.11.0", default-features = false }
-wasm-encoder = "0.263"
-wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features"] }
+wasm-encoder = "0.264"
+wasmparser = { version = "0.264", default-features = false, features = ["std", "validate", "features"] }
 wasmtime = { version = "48.0.11", default-features = false, features = [
     "runtime",
     "anyhow",
