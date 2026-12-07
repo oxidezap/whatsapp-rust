@@ -91,7 +91,7 @@ pub use events::{CreatedEvent, EventCreationParams, EventRef, EventResponseType,
 #[cfg(test)]
 pub(crate) use group_history::GroupHistoryLimits;
 pub use group_history::{GroupHistoryRetryToken, GroupHistoryShareOutcome, GroupHistorySkipReason};
-pub(crate) use group_history::{GroupHistoryShareKind, group_history_bundle_fits_current_limits};
+pub(crate) use group_history::{GroupHistoryShareKind, group_history_bundle_deadline};
 pub(crate) use groups::{
     account_matches_owner, group_history_post_join_deadline, group_participant_matches_jid,
     post_join_history_join_deadline,

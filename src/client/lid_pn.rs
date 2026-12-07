@@ -1094,6 +1094,18 @@ impl Client {
         &self,
         pn: &str,
         lid: &str,
+        guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
+    ) -> wacore::store::error::Result<bool> {
+        self.mapping_pair_is_current_guarded(pn, lid, false, guard)
+            .await
+    }
+
+    #[inline(never)]
+    async fn mapping_pair_is_current_guarded(
+        &self,
+        pn: &str,
+        lid: &str,
+        check_durable_pn_for_warm_pair: bool,
         _guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> wacore::store::error::Result<bool> {
         let forward = self.lid_pn_cache.get_current_lid(pn).await;
@@ -1111,18 +1123,27 @@ impl Client {
         {
             return Ok(false);
         }
-        if forward.as_deref() == Some(lid) && reverse.as_deref() == Some(pn) {
+        let live_pair = forward.as_deref() == Some(lid) && reverse.as_deref() == Some(pn);
+        if live_pair && !check_durable_pn_for_warm_pair {
             // Historical LIDs may share the same PN timestamp. The live
             // reciprocal edge selects its current LID; the PN query alone
             // does not resolve that tie. A warm-only offline relation is valid
             // here, but never overrides a conflicting durable LID owner.
             return Ok(true);
         }
-        if by_lid.is_none() {
+        if !live_pair && by_lid.is_none() {
             return Ok(false);
         }
         let by_phone = backend.get_pn_mapping(pn).await?;
-        Ok(by_phone.is_some_and(|by_phone| by_phone.lid == lid && by_phone.phone_number == pn))
+        Ok(match by_phone {
+            None => live_pair,
+            Some(owner) => {
+                owner.phone_number == pn
+                    && (owner.lid == lid
+                        || (live_pair
+                            && by_lid.is_some_and(|row| row.updated_at == owner.updated_at)))
+            }
+        })
     }
 
     /// Migrate Signal sessions and identity keys from PN to LID address.
@@ -1501,15 +1522,10 @@ impl Client {
                 None if is_lid => mapping_to_entry(backend.get_lid_mapping(&jid.user).await.ok()??),
                 None => mapping_to_entry(backend.get_pn_mapping(&jid.user).await.ok()??),
             };
-            if backend
-                .get_pn_mapping(&entry.phone_number)
+            if !self
+                .mapping_pair_is_current_guarded(&entry.phone_number, &entry.lid, true, &guard)
                 .await
                 .ok()?
-                .is_some_and(|current| current.lid != entry.lid.as_ref())
-                || !self
-                    .discovery_pair_is_current_guarded(&entry.phone_number, &entry.lid, &guard)
-                    .await
-                    .ok()?
             {
                 return None;
             }
@@ -3133,6 +3149,59 @@ mod tests {
                 .known_history_recipient_alias(&Jid::lid(current))
                 .await,
             Some(Jid::pn(pn))
+        );
+    }
+
+    #[tokio::test]
+    async fn history_recipient_alias_prefers_the_reciprocal_live_pair_on_a_durable_tie() {
+        let client = create_test_client().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !client.lid_pn_cache.startup_finished_for_tests() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let backend = client.persistence_manager.backend();
+        let pn = "15555550125";
+        let candidates = ["100000000000125", "100000000000126"];
+        for lid in candidates {
+            backend
+                .put_lid_mapping(&LidPnMappingEntry {
+                    lid: lid.into(),
+                    phone_number: pn.into(),
+                    created_at: 1,
+                    updated_at: 1,
+                    learning_source: "usync".into(),
+                })
+                .await
+                .unwrap();
+        }
+        let mut durable = backend.get_pn_mapping(pn).await.unwrap().unwrap();
+        let live = candidates
+            .into_iter()
+            .find(|lid| *lid != durable.lid)
+            .unwrap();
+        client
+            .learn_lid_pn_mapping_fast(live, pn, LearningSource::PeerLidMessage, true)
+            .await;
+        assert_eq!(
+            client.known_history_recipient_alias(&Jid::lid(live)).await,
+            Some(Jid::pn(pn))
+        );
+        assert!(
+            client
+                .known_history_recipient_alias(&Jid::lid(&durable.lid))
+                .await
+                .is_none()
+        );
+        durable.updated_at = 2;
+        backend.put_lid_mapping(&durable).await.unwrap();
+        assert!(
+            client
+                .known_history_recipient_alias(&Jid::lid(live))
+                .await
+                .is_none()
         );
     }
 

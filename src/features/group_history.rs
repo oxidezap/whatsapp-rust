@@ -189,18 +189,25 @@ impl GroupHistoryRetryToken {
     }
 }
 
-pub(crate) fn group_history_bundle_fits_current_limits(
+fn group_history_bundle_fits_current_limits(
     message: &waproto::whatsapp::Message,
     limits: GroupHistoryLimits,
     now: u64,
 ) -> bool {
-    let Some(bundle) = message.message_history_bundle.as_option() else {
-        return false;
-    };
-    let Some(metadata) = bundle.message_history_metadata.as_option() else {
-        return false;
-    };
-    retained_history_fits_limits(metadata, limits, now)
+    group_history_bundle_deadline(message, limits, now).is_some()
+}
+
+pub(crate) fn group_history_bundle_deadline(
+    message: &waproto::whatsapp::Message,
+    limits: GroupHistoryLimits,
+    now: u64,
+) -> Option<u64> {
+    let metadata = message
+        .message_history_bundle
+        .as_option()?
+        .message_history_metadata
+        .as_option()?;
+    retained_history_deadline(metadata, limits, now)
 }
 
 fn retained_history_fits_limits(
@@ -208,16 +215,23 @@ fn retained_history_fits_limits(
     limits: GroupHistoryLimits,
     now: u64,
 ) -> bool {
+    retained_history_deadline(metadata, limits, now).is_some()
+}
+
+fn retained_history_deadline(
+    metadata: &waproto::whatsapp::message::MessageHistoryMetadata,
+    limits: GroupHistoryLimits,
+    now: u64,
+) -> Option<u64> {
     let count = metadata
         .message_count
-        .and_then(|value| usize::try_from(value).ok());
+        .and_then(|value| usize::try_from(value).ok())?;
     let oldest = metadata
         .oldest_message_timestamp_in_bundle
-        .and_then(|value| u64::try_from(value).ok());
-    count.is_some_and(|count| count > 0 && count <= limits.max_messages)
-        && oldest.is_some_and(|oldest| {
-            oldest >= now.saturating_sub(limits.time_window_seconds) && oldest <= now
-        })
+        .and_then(|value| u64::try_from(value).ok())?;
+    let deadline = oldest.saturating_add(limits.time_window_seconds);
+    (count > 0 && count <= limits.max_messages && oldest <= now && now <= deadline)
+        .then_some(deadline)
 }
 
 impl PartialEq for GroupHistoryRetryToken {
@@ -851,6 +865,14 @@ mod tests {
             time_window_seconds: 200,
         };
         assert!(retained_history_fits_limits(&metadata, limits, 1000));
+        assert_eq!(
+            retained_history_deadline(&metadata, limits, 950),
+            Some(1000)
+        );
+        assert_eq!(
+            retained_history_deadline(&metadata, limits, 1000),
+            Some(1000)
+        );
         assert!(!retained_history_fits_limits(
             &metadata,
             GroupHistoryLimits {

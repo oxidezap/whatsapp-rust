@@ -3263,12 +3263,11 @@ impl Client {
                 }
                 None => return Err(SendInternalError::GroupDirectRecipientNotMember.into()),
             };
-            if !crate::features::group_history_bundle_fits_current_limits(message, limits, now) {
-                return Err(SendError::InvalidRequest(
-                    "group history expired before publication".into(),
-                ));
-            }
-            return Ok(deadline);
+            let history_deadline =
+                crate::features::group_history_bundle_deadline(message, limits, now).ok_or_else(
+                    || SendError::InvalidRequest("group history expired before publication".into()),
+                )?;
+            return Ok(Some(history_deadline.min(deadline.unwrap_or(u64::MAX))));
         } else if !crate::features::notice_receivers_are_current(message, &metadata.participants) {
             return Err(SendError::InvalidRequest(
                 "group history notice recipient is no longer a group member".into(),
@@ -4505,7 +4504,9 @@ impl Client {
             if recipient.is_lid()
                 && let Some(phone) = self.known_history_recipient_alias(&recipient).await
             {
-                current_lids.insert(phone.user.clone(), recipient);
+                if current_lids.insert(phone.user.clone(), recipient).is_some() {
+                    return Err(SendInternalError::GroupDirectRecipientNotMember.into());
+                }
                 device_queries.push(phone);
             } else {
                 device_queries.push(recipient);

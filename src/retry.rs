@@ -1829,19 +1829,17 @@ impl Client {
                 HistoryPayloadKind::Bundle => {
                     let deadline =
                         validate_history_bundle_retry(self, &policy, message, recipients).await?;
-                    if !crate::features::group_history_bundle_fits_current_limits(
+                    let history_deadline = crate::features::group_history_bundle_deadline(
                         message,
                         policy.limits,
                         self.runtime.wall_time_secs_u64(),
-                    ) {
-                        return Err(if before_wire {
-                            RetryPrepareError::HistoryBundleExpired
-                        } else {
-                            RetryPrepareError::HistoryBundleOutsideLimits
-                        }
-                        .into());
-                    }
-                    deadline
+                    )
+                    .ok_or(if before_wire {
+                        RetryPrepareError::HistoryBundleExpired
+                    } else {
+                        RetryPrepareError::HistoryBundleOutsideLimits
+                    })?;
+                    Some(history_deadline.min(deadline.unwrap_or(u64::MAX)))
                 }
                 HistoryPayloadKind::Notice => {
                     if !crate::features::notice_receivers_are_current(
@@ -1894,7 +1892,7 @@ impl Client {
             .connection_generation
             .load(std::sync::atomic::Ordering::Acquire);
 
-        let history_provenance = if history {
+        let (history_provenance, history_deadline) = if history {
             if !matches!(route, RetransmissionRoute::Group) || !chat.is_group() {
                 return Err(RetryPrepareError::HistoryRequiresGroupRoute.into());
             }
@@ -1904,14 +1902,13 @@ impl Client {
             let recipients = history_recipients
                 .as_ref()
                 .ok_or(RetryPrepareError::HistoryProvenanceUnavailable)?;
-            group_info = Some(
-                self.authorize_history_retry_send(&chat, &provenance, &message, recipients, None)
-                    .await?
-                    .routing,
-            );
-            Some(provenance)
+            let authorization = self
+                .authorize_history_retry_send(&chat, &provenance, &message, recipients, None)
+                .await?;
+            group_info = Some(authorization.routing);
+            (Some(provenance), authorization.deadline)
         } else {
-            None
+            (None, None)
         };
 
         if matches!(route, RetransmissionRoute::Status) {
@@ -1955,6 +1952,14 @@ impl Client {
         let mut store_adapter = self.signal_adapter();
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let edit = wacore::types::message::EditAttribute::infer_from_message(&message);
+        let check_history_deadline = || {
+            if history_deadline.is_some_and(|deadline| self.runtime.wall_time_secs_u64() > deadline)
+            {
+                return Err(RetryPrepareError::HistoryBundleExpired);
+            }
+            Ok(())
+        };
+        check_history_deadline()?;
 
         let destination = match route {
             RetransmissionRoute::Direct => wacore::send::PairwiseRetryDestination::Direct {
@@ -1981,7 +1986,18 @@ impl Client {
             }
             RetransmissionRoute::Status => unreachable!("status handled above"),
         };
-        let mut node = wacore::send::prepare_pairwise_retry_stanza_for_role(
+        let before_encrypt = || {
+            check_history_deadline().map_err(|error| {
+                wacore::libsignal::protocol::SignalProtocolError::InvalidState(
+                    "pairwise retry",
+                    error.to_string(),
+                )
+            })
+        };
+        let guard = history_deadline
+            .is_some()
+            .then_some(&before_encrypt as wacore::libsignal::protocol::PairwiseEncryptGuard<'_>);
+        let mut node = wacore::send::prepare_pairwise_retry_stanza_guarded(
             &mut store_adapter.session_store,
             &mut store_adapter.identity_store,
             wacore::send::PairwiseRetryRequest {
@@ -1995,6 +2011,7 @@ impl Client {
                 pre_encoded: pre_encoded.as_deref().map(Vec::as_slice),
             },
             self.sending_identity_role(),
+            guard,
         )
         .await?;
         if let Some(phone) = peer_recipient_pn {
@@ -2037,7 +2054,7 @@ impl Client {
                 authorization.deadline.map(|deadline| {
                     Box::new(crate::send::HistoryDeadlineObserver {
                         runtime: self.runtime.clone(),
-                        deadline,
+                        deadline: deadline.min(history_deadline.unwrap_or(u64::MAX)),
                         inner: None,
                     }) as Box<dyn wacore::socket::noise_socket::SendObserver>
                 });
