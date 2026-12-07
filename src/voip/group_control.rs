@@ -39,6 +39,20 @@ impl<'a> GroupControl<'a> {
         Self { client }
     }
 
+    /// Keep a pending call-link admission alive.
+    pub(crate) async fn waiting_room_heartbeat(
+        &self,
+        call_id: &str,
+        call_creator: &Jid,
+    ) -> Result<(), CallError> {
+        self.send_group_control(
+            call_id,
+            build_waiting_room_heartbeat(call_id, call_creator, &self.client.generate_request_id())
+                .map_err(|error| CallError::Response(error.to_string()))?,
+        )
+        .await
+    }
+
     pub(crate) async fn set_approval_required_for_generation(
         &self,
         call_id: &str,

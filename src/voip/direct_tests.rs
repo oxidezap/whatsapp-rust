@@ -1374,3 +1374,160 @@ async fn host_group_controls_send_through_the_host_and_commit_locally() {
         Err(CallError::Media(_))
     ));
 }
+
+async fn answer_next_call_request(host: &Host, tag: &str, ack: impl FnOnce(&str) -> Node) {
+    let id = loop {
+        let found = host.sent.lock().unwrap().iter().find_map(|node| {
+            node.as_node_ref()
+                .get_optional_child(tag)
+                .and_then(|_| node.attrs.get("id").map(|id| id.as_str().into_owned()))
+        });
+        if let Some(id) = found {
+            break id;
+        }
+        tokio::task::yield_now().await;
+    };
+    let response = ack(&id);
+    direct::observe_response(host, &response.as_node_ref());
+    let (_, sender) = host
+        .ack
+        .lock()
+        .unwrap()
+        .remove(&id)
+        .expect("request registered its waiter before sending");
+    sender.send(response).expect("waiter alive");
+}
+
+#[tokio::test]
+async fn host_call_links_round_trip_through_host_ack_correlation() {
+    use wacore::types::group_call::CallLinkMedia;
+    let host = Host::new();
+    let creating = {
+        let host = host.clone();
+        tokio::spawn(async move { direct::create_call_link(&*host, CallLinkMedia::Video).await })
+    };
+    answer_next_call_request(&host, "link_create", |id| {
+        NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "link_create")
+            .attr("id", id)
+            .children([NodeBuilder::new("link_create")
+                .attr("token", "TEST-CALL-LINK")
+                .attr("media", "video")
+                .build()])
+            .build()
+    })
+    .await;
+    let link = creating.await.expect("task").expect("link");
+    assert_eq!(link.token, "TEST-CALL-LINK");
+
+    let previewing = {
+        let host = host.clone();
+        tokio::spawn(async move {
+            direct::preview_call_link(
+                &*host,
+                "https://call.whatsapp.com/video/TEST-CALL-LINK",
+                CallLinkMedia::Video,
+            )
+            .await
+        })
+    };
+    answer_next_call_request(&host, "link_query", |id| {
+        NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "link_query")
+            .attr("id", id)
+            .children([NodeBuilder::new("link_query")
+                .attr("token", "TEST-CALL-LINK")
+                .attr("media", "video")
+                .attr("link_creator", peer())
+                .children([NodeBuilder::new("waiting_room")
+                    .attr("enabled", "1")
+                    .attr("is_admin", "0")
+                    .build()])
+                .build()])
+            .build()
+    })
+    .await;
+    let preview = previewing.await.expect("task").expect("preview");
+    assert_eq!(preview.token, "TEST-CALL-LINK");
+    assert!(host.ack.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn host_call_link_request_times_out_and_releases_its_waiter() {
+    use wacore::types::group_call::CallLinkMedia;
+    tokio::time::pause();
+    let host = Host::new();
+    let creating = {
+        let host = host.clone();
+        tokio::spawn(async move { direct::create_call_link(&*host, CallLinkMedia::Audio).await })
+    };
+    while host.sent.lock().unwrap().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    assert!(matches!(
+        creating.await.expect("task"),
+        Err(CallError::ResponseTimeout)
+    ));
+    assert!(host.ack.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn host_call_link_join_waits_in_the_room_and_heartbeats_through_the_host() {
+    use wacore::types::group_call::CallLinkMedia;
+    use wacore::voip_control::{CallPhase, MediaAudioFormat};
+    let host = Host::new();
+    let dyn_host: Arc<dyn DirectCallHost> = host.clone();
+    let joining = tokio::spawn(async move {
+        super::call_link::join_registration(
+            &dyn_host,
+            "TEST-CALL-LINK",
+            CallLinkMedia::Video,
+            MediaAudioFormat::MLOW_16KHZ_60MS,
+        )
+        .await
+    });
+    answer_next_call_request(&host, "link_join", |id| {
+        NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "link_join")
+            .attr("id", id)
+            .children([NodeBuilder::new("waiting_room")
+                .attr("call-id", "TEST-CALL-ID")
+                .attr("call-creator", peer())
+                .attr("link-token", "TEST-CALL-LINK")
+                .attr("media", "video")
+                .attr("enabled", "1")
+                .attr("is_admin", "0")
+                .attr("transaction-id", "7")
+                .build()])
+            .build()
+    })
+    .await;
+    let registration = joining.await.expect("task").expect("join");
+    assert!(registration.join.in_waiting_room);
+    assert_eq!(
+        host.call_registry()
+            .phase_if_current("TEST-CALL-ID", registration.generation),
+        Some(CallPhase::WaitingRoom)
+    );
+    // The first heartbeat goes out with the join; the call-id binding was released with it.
+    let actions = sent_actions(&host);
+    assert!(
+        actions.iter().any(|action| action == "heartbeat"),
+        "{actions:?}"
+    );
+    assert!(
+        host.call_state()
+            .pending_call_link_joins
+            .lock()
+            .unwrap()
+            .memory_stats()
+            .entries
+            == 0
+    );
+    host.call_registry()
+        .remove_if_current("TEST-CALL-ID", registration.generation);
+}

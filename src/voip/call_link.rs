@@ -1,0 +1,367 @@
+//! Call links over any call host: create, preview and join, including admission state that can
+//! race the join request's ACK.
+
+use std::sync::Arc;
+
+use wacore::stanza::group_call::{
+    build_call_link_create, build_call_link_join_with_capability, build_call_link_query,
+    parse_call_link_create_ack, parse_call_link_join_ack, parse_call_link_query_ack,
+};
+use wacore::types::group_call::{CallLink, CallLinkJoin, CallLinkMedia, CallLinkPreview};
+use wacore::voip_control::{CallPhase, CallSession, MediaAudioFormat as AudioFormat};
+use wacore_binary::{Jid, Server};
+
+use super::direct::DirectCallHost;
+use super::group_control::{GroupControl, execute_call_service_request};
+use crate::client::CallError;
+
+pub(crate) struct CallLinkRegistrationGuard {
+    client: std::sync::Weak<dyn DirectCallHost>,
+    registry: Arc<wacore::voip_control::registry::CallRegistry>,
+    call_id: String,
+    call_creator: Jid,
+    generation: u64,
+    armed: bool,
+}
+
+pub(crate) struct CallLinkJoinRegistration {
+    pub(crate) join: CallLinkJoin,
+    pub(crate) generation: u64,
+}
+
+impl CallLinkRegistrationGuard {
+    pub(crate) fn new(
+        client: &Arc<dyn DirectCallHost>,
+        registry: Arc<wacore::voip_control::registry::CallRegistry>,
+        call_id: &str,
+        call_creator: Jid,
+        generation: u64,
+    ) -> Self {
+        Self {
+            client: Arc::downgrade(client),
+            registry,
+            call_id: call_id.to_string(),
+            call_creator,
+            generation,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CallLinkRegistrationGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(client) = self.client.upgrade() else {
+            self.registry
+                .remove_if_current(&self.call_id, self.generation);
+            return;
+        };
+        let registry = self.registry.clone();
+        let call_id = self.call_id.clone();
+        let call_creator = self.call_creator.clone();
+        let generation = self.generation;
+        let runtime = client.runtime();
+        runtime
+            .spawn(Box::pin(async move {
+                // A cancelled admitted join is still live on the call service. Claim this exact
+                // generation under the replacement lane before deciding whether a wire terminate
+                // is required; waiting-room cancellation remains local-only.
+                let _transition = client.lock_answer_transition(&call_id).await;
+                let Some(phase) = registry.remove_if_current_with_phase(&call_id, generation)
+                else {
+                    return;
+                };
+                if phase == CallPhase::WaitingRoom {
+                    return;
+                }
+                let target = Jid::new(&call_id, Server::Call);
+                crate::voip::facade::send_answer_terminate(
+                    &*client,
+                    &call_id,
+                    &target,
+                    &call_creator,
+                )
+                .await;
+            }))
+            .detach();
+    }
+}
+
+/// Create a reusable audio or video call link.
+pub(crate) async fn create(
+    client: &dyn DirectCallHost,
+    media: CallLinkMedia,
+) -> Result<CallLink, CallError> {
+    let request_id = client.generate_request_id();
+    let request = build_call_link_create(media, &request_id)
+        .map_err(|error| CallError::Response(error.to_string()))?;
+    let link =
+        execute_call_service_request(client, &request_id, request, parse_call_link_create_ack)
+            .await?;
+    if link.media != media {
+        return Err(CallError::Response(
+            "call-link creation changed the requested media mode".to_string(),
+        ));
+    }
+    Ok(link)
+}
+
+/// Inspect a call link without joining it.
+pub(crate) async fn preview(
+    client: &dyn DirectCallHost,
+    token_or_url: &str,
+    media: CallLinkMedia,
+) -> Result<CallLinkPreview, CallError> {
+    let token = normalize_call_link_token(token_or_url, media)?;
+    let request_id = client.generate_request_id();
+    let request = build_call_link_query(&token, media, &request_id)
+        .map_err(|error| CallError::Response(error.to_string()))?;
+    let preview =
+        execute_call_service_request(client, &request_id, request, parse_call_link_query_ack)
+            .await?;
+    if preview.token != token || preview.media != media {
+        return Err(CallError::Response(
+            "call-link preview changed the requested link identity".to_string(),
+        ));
+    }
+    Ok(preview)
+}
+
+pub(crate) async fn join_registration(
+    client: &Arc<dyn DirectCallHost>,
+    token_or_url: &str,
+    media: CallLinkMedia,
+    audio_format: AudioFormat,
+) -> Result<CallLinkJoinRegistration, CallError> {
+    // Before the ACK arrives, creator-authenticated admission traffic has no trusted call id
+    // to associate with this request. Keep one such request active at a time so bounded-buffer
+    // saturation can fail only its owning join; other joins wait here and start with clean
+    // staging state.
+    let pending_join_lane = client.call_state().pending_call_link_join_lane.lock().await;
+    let own_lid = client.own_lid().ok_or(CallError::Media("no own LID"))?;
+    let token = normalize_call_link_token(token_or_url, media)?;
+    let capability =
+        crate::voip::facade::offer_capability(media == CallLinkMedia::Video, audio_format);
+    let pending_join = client.call_state().begin_call_link_join();
+    let mut join = execute_call_link_join_request(&**client, &token, media, capability).await?;
+    if join.media != media {
+        return Err(CallError::Response(
+            "call-link response changed the requested media mode".to_string(),
+        ));
+    }
+    if join.call_id.is_empty() {
+        return Err(CallError::EmptyCallId);
+    }
+    if client
+        .call_state()
+        .prepare_pending_call_link_join_retry(&join.call_id)
+    {
+        let first_call_id = join.call_id.clone();
+        let first_call_creator = join.call_creator.clone();
+        let refreshed =
+            execute_call_link_join_request(&**client, &token, media, capability).await?;
+        if refreshed.media != media
+            || refreshed.call_id != first_call_id
+            || refreshed.call_creator != first_call_creator
+        {
+            return Err(CallError::Response(
+                "call-link identity changed while refreshing admission state".to_string(),
+            ));
+        }
+        join = refreshed;
+    }
+
+    let mut session = CallSession::new_outgoing(
+        &join.call_id,
+        Jid::new(&join.call_id, Server::Call),
+        join.call_creator.clone(),
+    );
+    session.audio_format = Some(audio_format);
+    session.is_video = media == CallLinkMedia::Video;
+    session.group = join.group.clone();
+    let _ = session.transition_to(CallPhase::Calling);
+    let _ = session.transition_to(if join.in_waiting_room {
+        CallPhase::WaitingRoom
+    } else {
+        CallPhase::Connecting
+    });
+    let registry = client.call_registry();
+    let generation = client
+        .call_state()
+        .register_call_link_session(session, join.waiting_room.clone(), media, &token)
+        .await
+        .map_err(|_| {
+            CallError::Response("call-link admission snapshot was rejected".to_string())
+        })?;
+    // Publication transfers admission controls to the generation-scoped registry. Clear the
+    // provisional binding before another serialized unknown-id join starts with a clean buffer.
+    drop(pending_join);
+    drop(pending_join_lane);
+    let mut registration = CallLinkRegistrationGuard::new(
+        client,
+        registry.clone(),
+        &join.call_id,
+        join.call_creator.clone(),
+        generation,
+    );
+
+    if join.in_waiting_room && join.waiting_room.is_none() {
+        return Err(CallError::Response(
+            "call-link join omitted its waiting-room state".to_string(),
+        ));
+    }
+
+    registry.set_group_invite_self_device(
+        &join.call_id,
+        generation,
+        wacore::types::group_call::GroupCallDevice::new(own_lid).with_capability(1, capability),
+    );
+    let rekey_required = join
+        .group
+        .as_ref()
+        .is_some_and(|update| update.rekey_requested);
+    let mut still_waiting =
+        synchronize_call_link_admission(client, &mut join, generation, rekey_required).await?;
+    if still_waiting {
+        let heartbeat = GroupControl::new(client)
+            .waiting_room_heartbeat(&join.call_id, &join.call_creator)
+            .await;
+        // The heartbeat crosses an unbounded transport await. Admission may have committed
+        // while it was in flight, so re-read the generation before publishing the result or
+        // starting a task that now belongs to an admitted call.
+        still_waiting =
+            synchronize_call_link_admission(client, &mut join, generation, rekey_required).await?;
+        if still_waiting {
+            heartbeat?;
+        }
+    }
+    if still_waiting {
+        GroupControl::new(client).start_waiting_room_heartbeat(
+            join.call_id.clone(),
+            join.call_creator.clone(),
+            generation,
+        );
+    }
+
+    registration.disarm();
+    Ok(CallLinkJoinRegistration { join, generation })
+}
+
+pub(crate) async fn synchronize_call_link_admission(
+    client: &Arc<dyn DirectCallHost>,
+    join: &mut CallLinkJoin,
+    generation: u64,
+    rekey_required: bool,
+) -> Result<bool, CallError> {
+    let registry = client.call_registry();
+    let transition_lock = registry
+        .group_transition_lock(&join.call_id, generation)
+        .ok_or(CallError::CallEndedDuringSetup)?;
+    let _transition_guard = transition_lock.lock().await;
+    let state = registry
+        .group_state_if_current(&join.call_id, generation)
+        .ok_or(CallError::CallEndedDuringSetup)?;
+    if let Some(room) = state.waiting_room().cloned() {
+        join.waiting_room_enabled = room.enabled;
+        join.is_admin = room.is_admin;
+        join.waiting_room = Some(room);
+    }
+    let phase = registry
+        .phase_if_current(&join.call_id, generation)
+        .ok_or(CallError::CallEndedDuringSetup)?;
+    if phase == CallPhase::WaitingRoom {
+        join.in_waiting_room = true;
+        return Ok(true);
+    }
+
+    let update = state.snapshot().cloned().ok_or(CallError::Media(
+        "admitted call link has no authoritative group snapshot",
+    ))?;
+    join.in_waiting_room = false;
+    join.group = Some(update.clone());
+    let retained_epoch =
+        registry.pending_group_epoch_transaction_if_current(&join.call_id, generation);
+    if (rekey_required || update.rekey_requested)
+        && retained_epoch.is_none_or(|transaction| transaction < update.transaction_id)
+    {
+        // The shared transition lane keeps roster selection, fan-out, and publication on the
+        // same transaction even if a post-registration update tries to overtake the ACK.
+        super::facade::fanout_group_epoch_host(client.clone(), &update)
+            .await?
+            .commit(|epoch| {
+                registry
+                    .send_group_epoch_if_current(
+                        &join.call_id,
+                        generation,
+                        update.transaction_id,
+                        epoch.to_vec(),
+                    )
+                    .then_some(())
+                    .ok_or(CallError::Media(
+                        "call-link group epoch could not be retained",
+                    ))
+            })?;
+    }
+    Ok(false)
+}
+
+pub(crate) fn normalize_call_link_token(
+    token_or_url: &str,
+    expected_media: CallLinkMedia,
+) -> Result<String, CallError> {
+    let value = token_or_url.trim();
+    if value.is_empty() {
+        return Err(CallError::Response(
+            "call-link token is required".to_string(),
+        ));
+    }
+    const PREFIX: &str = "https://call.whatsapp.com/";
+    if let Some(path) = value.strip_prefix(PREFIX) {
+        let path = path.split_once(['?', '#']).map_or(path, |(path, _)| path);
+        let mut parts = path.split('/');
+        let media = parts.next();
+        let Some(token) = parts.next().filter(|token| !token.is_empty()) else {
+            return Err(CallError::Response(
+                "invalid call-link URL or media mode".to_string(),
+            ));
+        };
+        if parts.next().is_some() || media != Some(expected_media.as_str()) {
+            return Err(CallError::Response(
+                "invalid call-link URL or media mode".to_string(),
+            ));
+        }
+        return Ok(token.to_string());
+    }
+    if value.contains("://") || value.contains('/') {
+        return Err(CallError::Response("invalid call-link token".to_string()));
+    }
+    Ok(value.to_string())
+}
+
+#[inline(never)]
+async fn execute_call_link_join_request(
+    client: &dyn DirectCallHost,
+    token: &str,
+    media: CallLinkMedia,
+    capability: &[u8],
+) -> Result<CallLinkJoin, CallError> {
+    let request_id = client.generate_request_id();
+    let request = build_call_link_join_with_capability(token, media, &request_id, capability)
+        .map_err(|error| CallError::Response(error.to_string()))?;
+    execute_call_service_request(client, &request_id, request, |response| {
+        // The native read loop (and a host following `direct::observe_response`) has bound this
+        // already, before the waiter woke. Binding again is idempotent, and for a host that does
+        // not observe responses it is the earliest point this task can reach.
+        client
+            .call_state()
+            .bind_pending_call_link_join_ack(response);
+        parse_call_link_join_ack(response, token)
+    })
+    .await
+}

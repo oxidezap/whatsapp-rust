@@ -1382,118 +1382,143 @@ impl<'a> CallLinkCall<'a> {
     /// Join, wait for admission when required, and attach the shared relay media engine.
     pub async fn start(mut self) -> Result<CallHandle, CallError> {
         let audio = self.audio.take().ok_or(CallError::MissingAudio)?;
-        if audio.signaling_rate() != 16_000 {
-            return Err(CallError::AudioFormatNotOffered(audio.signaling_rate()));
-        }
-        let video = self.video.take();
-        if video
-            .as_ref()
-            .is_some_and(|video| !video.has_valid_timing())
-        {
-            return Err(CallError::Media(
-                "video RTP timestamp stride must be non-zero",
-            ));
-        }
-        match (self.media, video.is_some()) {
-            (CallLinkMedia::Video, false) => {
-                return Err(CallError::Media(
-                    "video call link requires video source and sink",
-                ));
-            }
-            (CallLinkMedia::Audio, true) => {
-                return Err(CallError::Media(
-                    "audio call link cannot attach video endpoints",
-                ));
-            }
-            _ => {}
-        }
-
-        let join_registration = self
-            .client
-            .voip()
-            .join_call_link_registration_with_audio(
-                self.token_or_url,
-                self.media,
-                audio.config().format,
-            )
-            .await?;
-        let join = join_registration.join;
-        let generation = join_registration.generation;
-        let registry = self.client.call_registry();
-        let mut registration =
-            RegisteredCall::from_existing(self.client, &join.call_id, generation)?;
-        // Transfer cleanup ownership before admission can race with cancellation. The teardown
-        // atomically inspects the claimed generation's phase: a waiting-room cancellation is local,
-        // while an already admitted endpoint must also receive a terminal stanza.
-        let mut teardown =
-            GroupOfferTeardown::new_call_link(&self.client.direct_host()?, &mut registration);
-
-        let update = loop {
-            let listener = registry
-                .listen_group_update(&join.call_id, generation)
-                .ok_or(CallError::Media("call-link ended before admission"))?;
-            if let Some(update) = registry
-                .group_state_if_current(&join.call_id, generation)
-                .and_then(|state| state.snapshot().cloned())
-            {
-                ensure_call_link_admitted_snapshot(&update, &join.call_creator, self.media)?;
-                if update.relay.is_some() {
-                    break update;
-                }
-                if registry.phase_if_current(&join.call_id, generation)
-                    == Some(CallPhase::Connecting)
-                {
-                    let update = match wacore::runtime::timeout(
-                        &*self.client.runtime,
-                        OFFER_ACK_RELAY_TIMEOUT,
-                        wait_for_group_relay(&registry, &join.call_id, generation),
-                    )
-                    .await
-                    {
-                        Ok(result) => result?,
-                        Err(_) => return Err(CallError::ResponseTimeout),
-                    };
-                    ensure_call_link_admitted_snapshot(&update, &join.call_creator, self.media)?;
-                    break update;
-                }
-            }
-            listener.await;
-        };
-        let relay = update
-            .relay
-            .as_ref()
-            .ok_or(CallError::Media("call-link group snapshot has no relay"))?;
-        let own_lid = self.client.lid().ok_or(CallError::Media("no own LID"))?;
-        let key = wacore::voip_control::MediaSessionKey::builder()
-            .call_id(join.call_id.clone())
-            .generation(generation)
-            .build();
-        let mut spec = wacore::voip_control::MediaSessionSpec::for_group(
-            CallDirection::Outgoing,
-            key,
-            &own_lid.to_string(),
-            &join.call_creator.to_string(),
-            relay,
+        let mut handle = start_call_link(
+            self.client.direct_host()?,
+            self.token_or_url,
+            self.media,
+            audio,
+            self.video.take(),
         )
-        .map_err(|error| CallError::Setup(error.to_string()))?;
-        spec.group = Some(
-            crate::voip_control::MediaGroupSpec::builder()
-                .call_creator(join.call_creator.clone())
-                .self_jid(own_lid)
-                .initial_update(update.clone())
-                .build(),
-        );
-
-        if !self.client.is_socket_connected() {
-            return Err(CallError::Connect(ERR_DISCONNECTED_DURING_SETUP.into()));
-        }
-        let handle =
-            open_registered_media(self.client, &registration, spec, audio, video, None, None)
-                .await?;
-        registration.disarm();
-        teardown.disarm();
+        .await?;
+        handle.client = client_weak(self.client);
         Ok(handle)
     }
+}
+
+pub(super) async fn call_link_direct(
+    host: Arc<dyn DirectCallHost>,
+    token_or_url: &str,
+    media: CallLinkMedia,
+    audio: super::direct::DirectAudio,
+    video: Option<super::direct::DirectVideo>,
+) -> Result<CallHandle, CallError> {
+    start_call_link(
+        host,
+        token_or_url,
+        media,
+        audio.into(),
+        video.map(Into::into),
+    )
+    .await
+}
+
+async fn start_call_link(
+    host: Arc<dyn DirectCallHost>,
+    token_or_url: &str,
+    media: CallLinkMedia,
+    audio: AudioEndpoints,
+    video: Option<VideoEndpoints>,
+) -> Result<CallHandle, CallError> {
+    if audio.signaling_rate() != 16_000 {
+        return Err(CallError::AudioFormatNotOffered(audio.signaling_rate()));
+    }
+    if video
+        .as_ref()
+        .is_some_and(|video| !video.has_valid_timing())
+    {
+        return Err(CallError::Media(
+            "video RTP timestamp stride must be non-zero",
+        ));
+    }
+    match (media, video.is_some()) {
+        (CallLinkMedia::Video, false) => {
+            return Err(CallError::Media(
+                "video call link requires video source and sink",
+            ));
+        }
+        (CallLinkMedia::Audio, true) => {
+            return Err(CallError::Media(
+                "audio call link cannot attach video endpoints",
+            ));
+        }
+        _ => {}
+    }
+
+    let join_registration =
+        super::call_link::join_registration(&host, token_or_url, media, audio.config().format)
+            .await?;
+    let join = join_registration.join;
+    let generation = join_registration.generation;
+    let registry = host.call_registry();
+    let mut registration = RegisteredCall::from_existing_host(&*host, &join.call_id, generation)?;
+    // Transfer cleanup ownership before admission can race with cancellation. The teardown
+    // atomically inspects the claimed generation's phase: a waiting-room cancellation is local,
+    // while an already admitted endpoint must also receive a terminal stanza.
+    let mut teardown = GroupOfferTeardown::new_call_link(&host, &mut registration);
+
+    let update = loop {
+        let listener = registry
+            .listen_group_update(&join.call_id, generation)
+            .ok_or(CallError::Media("call-link ended before admission"))?;
+        if let Some(update) = registry
+            .group_state_if_current(&join.call_id, generation)
+            .and_then(|state| state.snapshot().cloned())
+        {
+            ensure_call_link_admitted_snapshot(&update, &join.call_creator, media)?;
+            if update.relay.is_some() {
+                break update;
+            }
+            if registry.phase_if_current(&join.call_id, generation) == Some(CallPhase::Connecting) {
+                let update = match wacore::runtime::timeout(
+                    &*host.runtime(),
+                    OFFER_ACK_RELAY_TIMEOUT,
+                    wait_for_group_relay(&registry, &join.call_id, generation),
+                )
+                .await
+                {
+                    Ok(result) => result?,
+                    Err(_) => return Err(CallError::ResponseTimeout),
+                };
+                ensure_call_link_admitted_snapshot(&update, &join.call_creator, media)?;
+                break update;
+            }
+        }
+        listener.await;
+    };
+    let relay = update
+        .relay
+        .as_ref()
+        .ok_or(CallError::Media("call-link group snapshot has no relay"))?;
+    let own_lid = host.own_lid().ok_or(CallError::Media("no own LID"))?;
+    let key = wacore::voip_control::MediaSessionKey::builder()
+        .call_id(join.call_id.clone())
+        .generation(generation)
+        .build();
+    let mut spec = wacore::voip_control::MediaSessionSpec::for_group(
+        CallDirection::Outgoing,
+        key,
+        &own_lid.to_string(),
+        &join.call_creator.to_string(),
+        relay,
+    )
+    .map_err(|error| CallError::Setup(error.to_string()))?;
+    spec.group = Some(
+        crate::voip_control::MediaGroupSpec::builder()
+            .call_creator(join.call_creator.clone())
+            .self_jid(own_lid)
+            .initial_update(update.clone())
+            .build(),
+    );
+
+    if !host.is_connected() {
+        return Err(CallError::Connect(ERR_DISCONNECTED_DURING_SETUP.into()));
+    }
+    let handle =
+        open_registered_media_host(host.clone(), &registration, spec, audio, video, None, None)
+            .await?;
+    registration.disarm();
+    teardown.disarm();
+    Ok(handle)
 }
 
 /// The video source/sink pair a builder's `.video()` provided.
@@ -1761,6 +1786,7 @@ impl GroupEpochFanout {
     }
 }
 
+#[cfg(test)]
 pub(crate) async fn fanout_group_epoch(
     client: &Client,
     update: &GroupCallUpdate,
@@ -3025,6 +3051,7 @@ impl RegisteredCall {
         }
     }
 
+    #[cfg(test)]
     fn from_existing(client: &Client, call_id: &str, generation: u64) -> Result<Self, CallError> {
         Self::from_existing_host(client, call_id, generation)
     }
@@ -3421,6 +3448,7 @@ fn map_setup_error(error: wacore::voip_control::MediaSetupError) -> CallError {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 async fn open_registered_media(
     client: &Client,
     registration: &RegisteredCall,
@@ -5193,18 +5221,11 @@ impl CallHandle {
         if let Some(host) = self.host.as_ref() {
             return host.upgrade().ok_or(CallError::Media("call host dropped"));
         }
-        let client = self.upgrade_client()?;
-        Ok(client)
-    }
-
-    fn upgrade_client(&self) -> Result<Arc<Client>, CallError> {
-        self.client
+        let client = self
+            .client
             .upgrade()
-            .ok_or(CallError::Media(if self.host.is_some() {
-                "operation requires native group call control"
-            } else {
-                "client dropped"
-            }))
+            .ok_or(CallError::Media("client dropped"))?;
+        Ok(client)
     }
 
     /// Reject a video op from a handle that no longer owns its call-id (superseded by a same-call-id

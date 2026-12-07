@@ -356,3 +356,46 @@ pub async fn accept_group_invite(
 ) -> Result<(), CallError> {
     super::direct_control::answer_group_invite(host, incoming, true).await
 }
+
+/// Join a call link and attach group media once admitted, as `Voip::call_link` does natively.
+/// Waiting-room heartbeats run on the host's runtime until admission or teardown.
+pub async fn call_link(
+    host: Arc<dyn DirectCallHost>,
+    token_or_url: &str,
+    media: wacore::types::group_call::CallLinkMedia,
+    audio: DirectAudio,
+    video: Option<DirectVideo>,
+) -> Result<super::CallHandle, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::call_link_direct(host, token_or_url, media, audio, video).await
+}
+
+/// Create a reusable call link.
+pub async fn create_call_link(
+    host: &dyn DirectCallHost,
+    media: wacore::types::group_call::CallLinkMedia,
+) -> Result<wacore::types::group_call::CallLink, CallError> {
+    super::call_link::create(host, media).await
+}
+
+/// Inspect a call link without joining it.
+pub async fn preview_call_link(
+    host: &dyn DirectCallHost,
+    token_or_url: &str,
+    media: wacore::types::group_call::CallLinkMedia,
+) -> Result<wacore::types::group_call::CallLinkPreview, CallError> {
+    super::call_link::preview(host, token_or_url, media).await
+}
+
+/// Call for every `<ack>`/`<iq>` response the host correlates to a [`DirectCallHost::watch_ack`]
+/// waiter, before resolving that waiter.
+///
+/// A call-link join's ACK names the call id that admission controls arriving next belong to.
+/// Binding it before the join task wakes keeps controls for unrelated unknown calls from using up
+/// the join's bounded buffer in between. A host that skips this still works: the join binds when
+/// its waiter resolves, just with that window open.
+pub fn observe_response(host: &dyn DirectCallHost, node: &wacore_binary::NodeRef<'_>) {
+    host.call_state().bind_pending_call_link_join_ack(node);
+}
