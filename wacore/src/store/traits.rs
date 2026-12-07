@@ -2225,3 +2225,31 @@ mod pending_group_metadata_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod wasa_replay_regression {
+    use super::*;
+
+    #[test]
+    fn revoked_live_root_cannot_be_reactivated_by_later_delivery() {
+        let live = |ts| WasaRootUpdate::Live {
+            root_id: "old-live".into(),
+            sender_jid: "100000010@lid".into(),
+            secret: MessageSecret::from_bytes([1; 32]),
+            live_ts: ts,
+        };
+        let state = WasaRootState::apply_transition(None, &live(100))
+            .new_state
+            .unwrap();
+        let revoked = WasaRootState::apply_transition(
+            Some(&state),
+            &WasaRootUpdate::AppState {
+                sender_jid: "100000010@lid".into(),
+                entries: vec![],
+            },
+        )
+        .new_state
+        .unwrap();
+        assert!(!WasaRootState::apply_transition(Some(&revoked), &live(200)).accepted);
+    }
+}
