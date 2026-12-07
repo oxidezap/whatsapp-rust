@@ -2306,7 +2306,7 @@ pub struct Client {
     /// payload kind (see [`crate::retry::HistoryPayloadRegistry`}). Lets
     /// retry handling skip sender-key repair for pairwise bundles even on
     /// a recent-message cache miss, without loading message contents.
-    pub(crate) history_payload_ids: Arc<std::sync::Mutex<crate::retry::HistoryPayloadRegistry>>,
+    pub(crate) history_payload_ids: crate::retry::HistoryPayloadRegistryCell,
 
     /// Identities with a `refresh_lid` re-resolve in flight, keyed by
     /// `(connection_generation, PN-side JID)`. A burst of sends to one stale

@@ -534,6 +534,9 @@ impl HistoryPayloadProvenance {
     }
 }
 
+type HistoryPayloadRegistryHandle = Arc<std::sync::Mutex<HistoryPayloadRegistry>>;
+pub(crate) type HistoryPayloadRegistryCell = std::sync::OnceLock<HistoryPayloadRegistryHandle>;
+
 /// Keeps pairwise bundle IDs recognizable after their retry rows expire.
 /// Publication also uses it to synchronize a receipt with an in-flight DB write.
 #[derive(Default)]
@@ -960,6 +963,11 @@ fn build_retry_processing_key(chat: &Jid, message_id: &str, participant_jid: &Ji
 }
 
 impl Client {
+    fn history_payload_registry(&self) -> &HistoryPayloadRegistryHandle {
+        self.history_payload_ids
+            .get_or_init(HistoryPayloadRegistryHandle::default)
+    }
+
     pub(crate) async fn prepare_history_retry_observer(
         &self,
         group: &Jid,
@@ -1018,7 +1026,7 @@ impl Client {
         };
         Ok((
             Box::new(HistoryRetryObserver {
-                registry: Arc::clone(&self.history_payload_ids),
+                registry: Arc::clone(self.history_payload_registry()),
                 persistence: Arc::clone(&self.persistence_manager),
                 runtime: Arc::clone(&self.runtime),
                 cache: self
@@ -1048,7 +1056,7 @@ impl Client {
             message_id: message_id.to_owned(),
         };
         let gate = {
-            let registry = self.history_payload_ids.lock().ok()?;
+            let registry = self.history_payload_ids.get()?.lock().ok()?;
             let pending = registry.committing.get(&key)?;
             if !consume && let Some(bytes) = &pending.cached {
                 return Some(Arc::clone(bytes));
@@ -1066,6 +1074,7 @@ impl Client {
     ) -> Option<HistoryPayloadKind> {
         let provenance = self
             .history_payload_ids
+            .get()?
             .lock()
             .ok()
             .and_then(|registry| registry.provenance_of(group, message_id).cloned())?;
@@ -1098,7 +1107,7 @@ impl Client {
             owner_lid: own.lid.clone(),
             payload_digest: history_payload_digest(message),
         };
-        if let Ok(mut registry) = self.history_payload_ids.lock() {
+        if let Ok(mut registry) = self.history_payload_registry().lock() {
             registry.insert(HistoryPayloadKey { group, message_id }, provenance);
         }
     }
@@ -1116,11 +1125,13 @@ impl Client {
             (false, true) => HistoryPayloadKind::Notice,
             _ => return Err(RetryPrepareError::HistoryNestedPayloadNotAllowed),
         };
-        let recorded = self
-            .history_payload_ids
-            .lock()
-            .ok()
-            .and_then(|registry| registry.provenance_of(group, message_id).cloned());
+        let recorded = self.history_payload_ids.get().and_then(|registry| {
+            registry
+                .lock()
+                .ok()?
+                .provenance_of(group, message_id)
+                .cloned()
+        });
         let provenance =
             if let Some(provenance) = recorded.filter(|entry| entry.payload_digest.is_some()) {
                 provenance
@@ -1511,7 +1522,7 @@ impl Client {
             return Ok(());
         };
         if let Some(history) = record.history.as_ref()
-            && let Ok(mut registry) = self.history_payload_ids.lock()
+            && let Ok(mut registry) = self.history_payload_registry().lock()
         {
             registry.insert(
                 HistoryPayloadKey {
@@ -4762,6 +4773,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn idle_history_retry_tracking_stays_uninitialized() {
+        let client = retry_repair_client("idle_history_tracking").await;
+        let group: Jid = "120363021033254950@g.us".parse().unwrap();
+        assert_eq!(client.memory_report().await.history_payload_ids, 0);
+        assert!(client.history_payload_kind(&group, "missing").is_none());
+        assert!(
+            client
+                .pending_history_retry_bytes(&group, "missing", false)
+                .await
+                .is_none()
+        );
+        assert!(client.history_payload_ids.get().is_none());
+    }
+
+    #[tokio::test]
     async fn history_handoff_keeps_authorized_envelope_when_database_write_fails() {
         use crate::store::release::tests::ProbeBackend;
         use std::sync::atomic::AtomicBool;
@@ -4828,7 +4854,7 @@ mod tests {
             message_id: id.into(),
         };
         client
-            .history_payload_ids
+            .history_payload_registry()
             .lock()
             .unwrap()
             .committing
@@ -4850,7 +4876,7 @@ mod tests {
         assert_eq!(a.unwrap().0.message, message);
         assert!(b.is_some());
         client
-            .history_payload_ids
+            .history_payload_registry()
             .lock()
             .unwrap()
             .committing
@@ -5294,7 +5320,7 @@ mod tests {
         assert_eq!(record.history.unwrap().mode, mode);
         assert_eq!(transport.sent().len(), 1);
 
-        *client.history_payload_ids.lock().unwrap() = HistoryPayloadRegistry::default();
+        *client.history_payload_registry().lock().unwrap() = HistoryPayloadRegistry::default();
         assert_eq!(
             client
                 .resolve_history_retry_provenance(&group, message_id, &bundle)

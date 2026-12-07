@@ -3801,7 +3801,7 @@ fn client_size_pins_runtime_cache_config_saving() {
     let mut expected = (base - 1032)
         + size_of::<subsystem::Subsystems>()
         + size_of::<crate::handlers::call::pending_offers::PendingOffers>()
-        + size_of::<Arc<std::sync::Mutex<crate::retry::HistoryPayloadRegistry>>>()
+        + size_of::<crate::retry::HistoryPayloadRegistryCell>()
         + size_of::<Option<Arc<dyn crate::ConnectAdmission>>>();
     // Coalesced reuploads add a 56 B map on x86_64. Moving the two waiter
     // mutex/Vec registries behind Arcs removes 48 inline bytes; their counters
