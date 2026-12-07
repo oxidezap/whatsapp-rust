@@ -1,5 +1,5 @@
 use crate::client::Client;
-use crate::features::{MessageRetransmission, RetryRequestError};
+use crate::features::{GroupHistorySendContext, MessageRetransmission, RetryRequestError};
 use crate::message::RetryReason;
 use crate::send::SendError;
 use crate::types::events::Receipt;
@@ -259,40 +259,6 @@ fn history_retry_recipient_allowed(
         })
 }
 
-struct HistoryRetryPolicyContext {
-    metadata: crate::features::GroupMetadata,
-    limits: crate::features::GroupHistoryLimits,
-    post_join_window: Option<(u64, std::num::NonZeroU64)>,
-}
-
-async fn resolve_history_retry_policy(
-    groups: &crate::features::Groups<'_>,
-    chat: &Jid,
-    mode: crate::features::GroupHistoryShareKind,
-) -> Result<HistoryRetryPolicyContext, crate::GroupHistorySkipReason> {
-    match mode {
-        crate::features::GroupHistoryShareKind::DirectAdd => {
-            let (metadata, limits) = groups.group_history_context(chat).await?;
-            Ok(HistoryRetryPolicyContext {
-                metadata,
-                limits,
-                post_join_window: None,
-            })
-        }
-        crate::features::GroupHistoryShareKind::PostJoin { newest_timestamp } => {
-            let (metadata, post_join_limits) = groups.group_history_post_join_context(chat).await?;
-            Ok(HistoryRetryPolicyContext {
-                metadata,
-                limits: post_join_limits.limits,
-                post_join_window: Some((
-                    post_join_limits.new_user_threshold_seconds,
-                    newest_timestamp,
-                )),
-            })
-        }
-    }
-}
-
 fn history_member_matches(
     member: &crate::features::GroupParticipant,
     requester: &Jid,
@@ -317,7 +283,7 @@ async fn history_notice_requester_is_member(
 }
 
 fn validate_history_bundle_audience(
-    policy: &HistoryRetryPolicyContext,
+    policy: &GroupHistorySendContext,
     recipients: &[Jid],
     routing: &wacore::client::context::GroupRoutingInfo,
     own_pn: Option<&Jid>,
@@ -355,7 +321,7 @@ fn validate_history_bundle_audience(
 
 async fn validate_history_bundle_retry(
     client: &Client,
-    policy: &HistoryRetryPolicyContext,
+    policy: &GroupHistorySendContext,
     message: &wa::Message,
     [wire, encryption]: &[Jid; 2],
     group: &wacore::client::context::GroupRoutingInfo,
@@ -409,7 +375,7 @@ fn post_join_retry_accepts_companions_and_verified_aliases() {
     member.details = Some(Box::new(details));
     let mut metadata = GroupMetadata::new("123@g.us".parse().unwrap());
     metadata.participants.push(member);
-    let mut policy = HistoryRetryPolicyContext {
+    let mut policy = GroupHistorySendContext {
         metadata,
         limits: GroupHistoryLimits {
             max_messages: 10,
@@ -1813,7 +1779,8 @@ impl Client {
             }
 
             let groups = self.groups();
-            let policy = resolve_history_retry_policy(&groups, chat, provenance.mode)
+            let policy = groups
+                .group_history_send_context(chat, provenance.mode)
                 .await
                 .map_err(|reason| {
                     if before_wire {
@@ -5168,7 +5135,7 @@ mod tests {
         let recipients = [pn.clone(), lid.clone()];
         let mut metadata = GroupMetadata::new("120363021033254960@g.us".parse().unwrap());
         metadata.participants.push(member.clone());
-        let policy = HistoryRetryPolicyContext {
+        let policy = GroupHistorySendContext {
             metadata,
             limits: GroupHistoryLimits {
                 max_messages: 5,

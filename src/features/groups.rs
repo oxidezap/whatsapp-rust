@@ -142,6 +142,12 @@ pub struct GroupHistoryAddResult {
     pub history_share: GroupHistoryShareOutcome,
 }
 
+pub(crate) struct GroupHistorySendContext {
+    pub(crate) metadata: GroupMetadata,
+    pub(crate) limits: GroupHistoryLimits,
+    pub(crate) post_join_window: Option<(u64, std::num::NonZeroU64)>,
+}
+
 /// A history share prepared up to (and including) upload, independent of
 /// the future that drove it. Hold this value across cancellation: unlike
 /// the combined [`Groups::add_participants_with_history`] future, dropping
@@ -2322,6 +2328,38 @@ impl<'a> Groups<'a> {
         Ok((metadata, limits))
     }
 
+    #[inline(never)]
+    pub(crate) fn group_history_send_context<'s>(
+        &'s self,
+        jid: &'s Jid,
+        kind: GroupHistoryShareKind,
+    ) -> wacore::runtime::BoxFuture<'s, Result<GroupHistorySendContext, GroupHistorySkipReason>>
+    {
+        Box::pin(async move {
+            match kind {
+                GroupHistoryShareKind::DirectAdd => {
+                    let (metadata, limits) = self.group_history_context(jid).await?;
+                    Ok(GroupHistorySendContext {
+                        metadata,
+                        limits,
+                        post_join_window: None,
+                    })
+                }
+                GroupHistoryShareKind::PostJoin { newest_timestamp } => {
+                    let (metadata, post_join) = self.group_history_post_join_context(jid).await?;
+                    Ok(GroupHistorySendContext {
+                        metadata,
+                        limits: post_join.limits,
+                        post_join_window: Some((
+                            post_join.new_user_threshold_seconds,
+                            newest_timestamp,
+                        )),
+                    })
+                }
+            }
+        })
+    }
+
     /// Add group members and optionally share consumer-supplied recent
     /// history with the opted-in receivers: prepare, then deliver. The
     /// combined future keeps the established [`GroupHistoryAddResult`]
@@ -3064,26 +3102,16 @@ impl<'a> Groups<'a> {
                 GroupHistorySkipReason::NoOptedInSuccessfulRecipients,
             );
         }
-        let (current_metadata, limits, post_join_window) = match retry.kind {
-            GroupHistoryShareKind::DirectAdd => {
-                match self.group_history_context(&retry.group).await {
-                    Ok((metadata, limits)) => (metadata, limits, None),
-                    Err(reason) => return GroupHistoryShareOutcome::Skipped(reason),
-                }
-            }
-            GroupHistoryShareKind::PostJoin { newest_timestamp } => {
-                match self.group_history_post_join_context(&retry.group).await {
-                    Ok((metadata, post_join_limits)) => (
-                        metadata,
-                        post_join_limits.limits,
-                        Some((
-                            post_join_limits.new_user_threshold_seconds,
-                            newest_timestamp,
-                        )),
-                    ),
-                    Err(reason) => return GroupHistoryShareOutcome::Skipped(reason),
-                }
-            }
+        let GroupHistorySendContext {
+            metadata: current_metadata,
+            limits,
+            post_join_window,
+        } = match self
+            .group_history_send_context(&retry.group, retry.kind)
+            .await
+        {
+            Ok(context) => context,
+            Err(reason) => return GroupHistoryShareOutcome::Skipped(reason),
         };
         let now = self.client.runtime.wall_time_secs_u64();
         let device_snapshot = self.client.persistence_manager.get_device_snapshot();

@@ -3196,35 +3196,18 @@ impl Client {
         mode: crate::features::GroupHistoryShareKind,
     ) -> Result<(), SendError> {
         let groups = crate::features::Groups::new(self);
-        let (metadata, limits, post_join_window) = match mode {
-            crate::features::GroupHistoryShareKind::DirectAdd => {
-                let (metadata, limits) =
-                    groups.group_history_context(group).await.map_err(|_| {
-                        SendError::InvalidRequest(
-                            "group history authorization changed before publication".into(),
-                        )
-                    })?;
-                (metadata, limits, None)
-            }
-            crate::features::GroupHistoryShareKind::PostJoin { newest_timestamp } => {
-                let (metadata, post_join_limits) = groups
-                    .group_history_post_join_context(group)
-                    .await
-                    .map_err(|_| {
-                        SendError::InvalidRequest(
-                            "group history authorization changed before publication".into(),
-                        )
-                    })?;
-                (
-                    metadata,
-                    post_join_limits.limits,
-                    Some((
-                        post_join_limits.new_user_threshold_seconds,
-                        newest_timestamp,
-                    )),
+        let crate::features::GroupHistorySendContext {
+            metadata,
+            limits,
+            post_join_window,
+        } = groups
+            .group_history_send_context(group, mode)
+            .await
+            .map_err(|_| {
+                SendError::InvalidRequest(
+                    "group history authorization changed before publication".into(),
                 )
-            }
-        };
+            })?;
         let now = self.runtime.wall_time_secs_u64();
         if !message.message_history_bundle.is_unset() {
             let audience_valid = match post_join_window {
