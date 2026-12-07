@@ -105,6 +105,7 @@ struct Host {
     fail_decrypt: AtomicBool,
     fail_send: AtomicBool,
     gate_offer: AtomicBool,
+    gate_sends: AtomicBool,
     disconnect_during_keys: AtomicBool,
     disconnect_during_token: AtomicBool,
     disconnect_during_watch: AtomicBool,
@@ -137,6 +138,7 @@ impl Host {
             fail_decrypt: AtomicBool::new(false),
             fail_send: AtomicBool::new(false),
             gate_offer: AtomicBool::new(false),
+            gate_sends: AtomicBool::new(false),
             disconnect_during_keys: AtomicBool::new(false),
             disconnect_during_token: AtomicBool::new(false),
             disconnect_during_watch: AtomicBool::new(false),
@@ -269,7 +271,9 @@ impl DirectCallHost for Host {
         if self.fail_send.load(Ordering::Relaxed) {
             return Err(CallError::Setup("synthetic transport failure".into()));
         }
-        if is_outgoing_offer && self.gate_offer.load(Ordering::Relaxed) {
+        if (is_outgoing_offer && self.gate_offer.load(Ordering::Relaxed))
+            || self.gate_sends.load(Ordering::Relaxed)
+        {
             futures::future::pending::<()>().await;
         }
         Ok(())
@@ -1515,6 +1519,34 @@ async fn host_call_link_request_times_out_and_releases_its_waiter() {
     tokio::time::advance(std::time::Duration::from_secs(11)).await;
     assert!(matches!(
         creating.await.expect("task"),
+        Err(CallError::ResponseTimeout)
+    ));
+    assert!(host.ack.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_stalled_call_service_write_counts_against_the_request_deadline() {
+    use wacore::types::group_call::CallLinkMedia;
+    tokio::time::pause();
+    let host = Host::new();
+    host.gate_sends.store(true, Ordering::Relaxed);
+    let creating = {
+        let host = host.clone();
+        tokio::spawn(async move { direct::create_call_link(&*host, CallLinkMedia::Audio).await })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while host.sent.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the request reaches the transport");
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), creating)
+        .await
+        .expect("the deadline ends a request whose write never completes");
+    assert!(matches!(
+        outcome.expect("task"),
         Err(CallError::ResponseTimeout)
     ));
     assert!(host.ack.lock().unwrap().is_empty());

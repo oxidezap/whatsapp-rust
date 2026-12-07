@@ -402,10 +402,15 @@ pub(crate) async fn execute_call_service_request<T>(
         &wacore_binary::NodeRef<'_>,
     ) -> Result<T, wacore::stanza::group_call::GroupCallParseError>,
 ) -> Result<T, CallError> {
+    // Watch before writing so a fast ACK is never missed. The deadline covers the write too: a
+    // stalled transport must not hold the waiter (or a link join's lane) open indefinitely.
     let response = client.watch_ack(request_id)?;
-    client.send_node(request).await?;
+    let exchange = async {
+        client.send_node(request).await?;
+        response.await
+    };
     let response =
-        match wacore::runtime::timeout(&*client.runtime(), CALL_SERVICE_REQUEST_TIMEOUT, response)
+        match wacore::runtime::timeout(&*client.runtime(), CALL_SERVICE_REQUEST_TIMEOUT, exchange)
             .await
         {
             Ok(response) => response?,
