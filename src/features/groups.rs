@@ -5,6 +5,7 @@ use crate::features::group_history::{
     GroupHistorySkipReason, can_current_user_share_history,
     can_current_user_share_post_join_history, resolve_group_history_limits,
     resolve_group_history_post_join_limits, select_group_history_messages,
+    select_group_history_messages_before,
 };
 use crate::features::mex::{MexError, mex_request};
 use crate::request::{IqError, RejectionStanza};
@@ -2238,7 +2239,6 @@ impl<'a> Groups<'a> {
             return Err(GroupHistorySkipReason::SenderNotAuthorized);
         }
 
-        let account_props = self.client.ab_props().snapshot().await;
         let group_props = self
             .client
             .execute(GroupPropsSpec::new(jid))
@@ -2247,6 +2247,7 @@ impl<'a> Groups<'a> {
                 log::warn!("Could not verify group history AB properties: {error}");
                 GroupHistorySkipReason::GroupPropsUnavailable
             })?;
+        let account_props = self.client.ab_props().snapshot().await;
         Ok((metadata, account_props, group_props))
     }
 
@@ -2628,9 +2629,10 @@ impl<'a> Groups<'a> {
             ));
         };
 
-        let Some(selected) = select_group_history_messages(
+        let Some(selected) = select_group_history_messages_before(
             &jid,
             history_messages,
+            now,
             target_join_time,
             post_join_limits.limits,
         ) else {
@@ -2647,9 +2649,8 @@ impl<'a> Groups<'a> {
         let history_metadata = {
             let mut proto = wa::message::MessageHistoryMetadata::default();
             proto.history_receivers = history_receivers.iter().map(ToString::to_string).collect();
-            proto.oldest_message_timestamp_in_window = Some(
-                target_join_time.saturating_sub(post_join_limits.limits.time_window_seconds) as i64,
-            );
+            proto.oldest_message_timestamp_in_window =
+                Some(now.saturating_sub(post_join_limits.limits.time_window_seconds) as i64);
             proto.message_count = Some(selected.messages.len() as i64);
             proto.oldest_message_timestamp_in_bundle = Some(selected.oldest_timestamp as i64);
             proto
@@ -2792,7 +2793,6 @@ impl<'a> Groups<'a> {
             );
         }
 
-        let now = self.client.runtime.wall_time_secs_u64();
         let (current_metadata, current_limits, post_join_threshold) = match prepared.kind {
             GroupHistoryShareKind::DirectAdd => {
                 match self.group_history_context(&prepared.group).await {
@@ -2811,6 +2811,15 @@ impl<'a> Groups<'a> {
                 }
             }
         };
+        let now = self.client.runtime.wall_time_secs_u64();
+        let device_snapshot = self.client.persistence_manager.get_device_snapshot();
+        if !account_matches_owner(
+            &device_snapshot,
+            prepared.owner_pn.as_ref(),
+            prepared.owner_lid.as_ref(),
+        ) {
+            return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SenderNotAuthorized);
+        }
 
         let audience_valid = match post_join_threshold {
             None => {
@@ -3060,7 +3069,6 @@ impl<'a> Groups<'a> {
             return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SenderNotAuthorized);
         }
 
-        let now = self.client.runtime.wall_time_secs_u64();
         let (current_metadata, limits, post_join_threshold) = match retry.kind {
             GroupHistoryShareKind::DirectAdd => {
                 match self.group_history_context(&retry.group).await {
@@ -3079,6 +3087,15 @@ impl<'a> Groups<'a> {
                 }
             }
         };
+        let now = self.client.runtime.wall_time_secs_u64();
+        let device_snapshot = self.client.persistence_manager.get_device_snapshot();
+        if !account_matches_owner(
+            &device_snapshot,
+            retry.owner_pn.as_ref(),
+            retry.owner_lid.as_ref(),
+        ) {
+            return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SenderNotAuthorized);
+        }
         if !retry.is_notice_stage() {
             let audience_valid = match post_join_threshold {
                 None => {

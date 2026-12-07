@@ -551,6 +551,16 @@ pub(crate) fn select_group_history_messages(
     now: u64,
     limits: GroupHistoryLimits,
 ) -> Option<SelectedGroupHistory> {
+    select_group_history_messages_before(group, messages, now, now, limits)
+}
+
+pub(crate) fn select_group_history_messages_before(
+    group: &wacore_binary::Jid,
+    messages: &[waproto::whatsapp::WebMessageInfo],
+    now: u64,
+    upper_bound: u64,
+    limits: GroupHistoryLimits,
+) -> Option<SelectedGroupHistory> {
     let window_start = now.saturating_sub(limits.time_window_seconds);
     let group = group.to_string();
     if limits.max_messages == 0 {
@@ -598,7 +608,7 @@ pub(crate) fn select_group_history_messages(
             || message.ephemeral_duration.is_some()
             || message.ephemeral_start_timestamp.is_some()
             || timestamp < window_start
-            || timestamp > now
+            || timestamp > upper_bound.min(now)
         {
             continue;
         }
@@ -1058,6 +1068,22 @@ mod tests {
             make_message("future", &group, 1001),
             make_message("other-group", &other_group, 999),
         ];
+
+        let post_join = select_group_history_messages_before(
+            &group,
+            &[
+                make_message("expired", &group, 850),
+                make_message("eligible", &group, 920),
+            ],
+            1000,
+            940,
+            GroupHistoryLimits {
+                max_messages: 10,
+                time_window_seconds: 100,
+            },
+        )
+        .unwrap();
+        assert_eq!(post_join.messages.len(), 1);
 
         let selected = select_group_history_messages(
             &group,

@@ -1337,7 +1337,6 @@ impl Client {
             }
             let provenance = self.resolve_history_retry_provenance(&chat, &message_id, &message)?;
             let groups = self.groups();
-            let now = self.runtime.wall_time_secs_u64();
             let policy = resolve_history_retry_policy(&groups, &chat, provenance.mode)
                 .await
                 .map_err(RetryPrepareError::HistoryUnauthorized)?;
@@ -1346,6 +1345,7 @@ impl Client {
             let current_group = groups
                 .routing_info_with_freshness(&chat, crate::cache::Freshness::Refresh)
                 .await?;
+            let now = self.runtime.wall_time_secs_u64();
             group_info = Some(Arc::clone(&current_group));
 
             match provenance.kind {
@@ -1519,10 +1519,18 @@ impl Client {
                 return Err(RetryPrepareError::HistoryOwnerMismatch.into());
             }
             let groups = self.groups();
-            let now = self.runtime.wall_time_secs_u64();
             let policy = resolve_history_retry_policy(&groups, &chat, provenance.mode)
                 .await
                 .map_err(RetryPrepareError::HistoryPolicyChanged)?;
+            let now = self.runtime.wall_time_secs_u64();
+            let own = self.persistence_manager.get_device_snapshot();
+            if !crate::features::account_matches_owner(
+                &own,
+                provenance.owner_pn.as_ref(),
+                provenance.owner_lid.as_ref(),
+            ) {
+                return Err(RetryPrepareError::HistoryOwnerMismatch.into());
+            }
             let Some((wire, encryption)) = history_recipients else {
                 return Err(RetryPrepareError::HistoryProvenanceUnavailable.into());
             };

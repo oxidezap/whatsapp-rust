@@ -3208,7 +3208,6 @@ impl Client {
         mode: crate::features::GroupHistoryShareKind,
     ) -> Result<(), SendError> {
         let groups = crate::features::Groups::new(self);
-        let now = self.runtime.wall_time_secs_u64();
         let (metadata, limits, post_join_threshold) = match mode {
             crate::features::GroupHistoryShareKind::DirectAdd => {
                 let (metadata, limits) =
@@ -3235,6 +3234,7 @@ impl Client {
                 )
             }
         };
+        let now = self.runtime.wall_time_secs_u64();
         if !message.message_history_bundle.is_unset() {
             let audience_valid = match post_join_threshold {
                 None => recipients.is_some_and(|recipients| {
