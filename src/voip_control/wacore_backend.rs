@@ -640,7 +640,10 @@ mod tests {
         );
         let dialed = host.dialed.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(dialed.len(), 1);
-        assert_eq!(dialed[0].addr, "127.0.0.1:3478".parse().unwrap());
+        assert_eq!(
+            dialed[0].addr,
+            "127.0.0.1:3478".parse::<std::net::SocketAddr>().unwrap()
+        );
     }
 
     #[tokio::test]
