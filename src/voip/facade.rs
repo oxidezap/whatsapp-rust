@@ -1827,7 +1827,7 @@ async fn fanout_group_epoch_for_generation(
     fanout_group_epoch_for_generation_host(client.direct_host()?, update, generation).await
 }
 
-async fn fanout_group_epoch_for_generation_host(
+pub(crate) async fn fanout_group_epoch_for_generation_host(
     host: Arc<dyn DirectCallHost>,
     update: &GroupCallUpdate,
     generation: Option<u64>,

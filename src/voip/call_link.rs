@@ -369,21 +369,27 @@ pub(crate) async fn synchronize_call_link_admission(
     {
         // The shared transition lane keeps roster selection, fan-out, and publication on the
         // same transaction even if a post-registration update tries to overtake the ACK.
-        super::facade::fanout_group_epoch_host(client.clone(), &update)
-            .await?
-            .commit(|epoch| {
-                registry
-                    .send_group_epoch_if_current(
-                        &join.call_id,
-                        generation,
-                        update.transaction_id,
-                        epoch.to_vec(),
-                    )
-                    .then_some(())
-                    .ok_or(CallError::Media(
-                        "call-link group epoch could not be retained",
-                    ))
-            })?;
+        // Scoped to this join's generation, not whichever one owns the id when fan-out starts:
+        // a replacement must neither receive this epoch nor be torn down by its failure.
+        super::facade::fanout_group_epoch_for_generation_host(
+            client.clone(),
+            &update,
+            Some(generation),
+        )
+        .await?
+        .commit(|epoch| {
+            registry
+                .send_group_epoch_if_current(
+                    &join.call_id,
+                    generation,
+                    update.transaction_id,
+                    epoch.to_vec(),
+                )
+                .then_some(())
+                .ok_or(CallError::Media(
+                    "call-link group epoch could not be retained",
+                ))
+        })?;
     }
     Ok(false)
 }
