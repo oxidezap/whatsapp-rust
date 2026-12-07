@@ -19,6 +19,7 @@ use bytes::Bytes;
 use wacore::voip::engine::{CallEngine, CodecDecisionSource};
 use wacore::voip::media_session::ResidentMediaSession;
 use wacore::voip::transport::RelayEndpointParams;
+use wacore::voip::{ForeignAudioCodec, ForeignAudioCodecFactory};
 use wacore::voip_control::{
     CallDirection, MediaCommand, MediaEvent, MediaSessionSpec, MediaSetupError, VideoTeardownHook,
     VoipMediaBackend, VoipMediaSession,
@@ -65,16 +66,52 @@ fn with_platform_audio_codec(engine: CallEngine) -> CallEngine {
     engine
 }
 
+/// A standard-Opus codec factory shared by every engine one backend builds. `Send + Sync` where the
+/// backend is shared across threads; wasm32 is single-threaded and its codecs may hold JS handles.
+#[cfg(not(target_arch = "wasm32"))]
+type SharedAudioCodecFactory = Arc<dyn ForeignAudioCodecFactory + Send + Sync>;
+#[cfg(target_arch = "wasm32")]
+type SharedAudioCodecFactory = Arc<dyn ForeignAudioCodecFactory>;
+
+/// One engine's handle on the backend's shared factory: the engine owns its factory as a box.
+struct EngineCodecFactory(SharedAudioCodecFactory);
+
+impl ForeignAudioCodecFactory for EngineCodecFactory {
+    fn create(&self) -> Option<Box<dyn ForeignAudioCodec>> {
+        self.0.create()
+    }
+}
+
+/// Give the engine standard-Opus codecs: the factory the host installed, else the platform's.
+///
+/// An installed factory serves both halves the platform codec does: one instance for the direct
+/// path (decode and encode) and fresh decoders for each group participant.
+fn with_audio_codec(engine: CallEngine, installed: Option<&SharedAudioCodecFactory>) -> CallEngine {
+    let Some(factory) = installed else {
+        return with_platform_audio_codec(engine);
+    };
+    let engine =
+        engine.with_foreign_audio_codec_factory(Box::new(EngineCodecFactory(factory.clone())));
+    match factory.create() {
+        Some(codec) => engine.with_foreign_audio_codec(codec),
+        None => {
+            log::warn!("voip: the installed audio codec factory gave no codec for this call");
+            engine
+        }
+    }
+}
+
 /// Build the engine from the neutral spec, applying the group media the spec carries.
 fn build_engine(
     spec: MediaSessionSpec,
     tx_ids: Box<dyn wacore::voip::engine::TxIdSource>,
+    codecs: Option<&SharedAudioCodecFactory>,
 ) -> Result<CallEngine, MediaSetupError> {
     // The non-lossy split: the group and the key come back beside the config, because `CallConfig`
     // cannot hold them.
     let parts = wacore::voip_control::engine_bridge::into_engine_parts(spec)?;
     let engine = CallEngine::new(parts.config, tx_ids)
-        .map(with_platform_audio_codec)
+        .map(|engine| with_audio_codec(engine, codecs))
         .map_err(|error| MediaSetupError::Backend(error.to_string()))?;
     let Some(group) = parts.group else {
         return Ok(engine);
@@ -161,6 +198,8 @@ pub struct WacoreVoipMediaBackend {
             std::sync::Weak<ResidentMediaSession>,
         >,
     >,
+    /// Standard-Opus codecs the host supplied, used instead of the built-in libopus.
+    audio_codecs: Option<SharedAudioCodecFactory>,
 }
 
 impl WacoreVoipMediaBackend {
@@ -184,7 +223,25 @@ impl WacoreVoipMediaBackend {
             runtime,
             host,
             sessions: std::sync::Mutex::new(std::collections::HashMap::new()),
+            audio_codecs: None,
         }
+    }
+
+    /// Decode and encode standard Opus with `factory` in every call this backend runs, in place
+    /// of the built-in libopus (`voip-libopus`).
+    ///
+    /// For platforms where libopus does not build, such as wasm32: without a codec, a group
+    /// participant or 1:1 peer that sends standard Opus is silent and the engine reports
+    /// `AudioSilent` with `NoDecoderForNegotiatedCodec`. Each call takes one codec from the factory
+    /// for the direct path, which must also encode, and one more per group participant as they are
+    /// first heard, since these codecs carry per-stream state.
+    #[must_use]
+    pub fn with_audio_codec_factory<F>(mut self, factory: F) -> Self
+    where
+        F: ForeignAudioCodecFactory + wacore::sync_marker::MaybeSendSync + 'static,
+    {
+        self.audio_codecs = Some(Arc::new(factory));
+        self
     }
 
     /// The concrete resident session reserved under `key`, for this backend's own wiring.
@@ -258,7 +315,11 @@ impl VoipMediaBackend for WacoreVoipMediaBackend {
         let registry = client.call_registry();
 
         let endpoint = RelayEndpointParams::from_spec(&spec).ok_or(MediaSetupError::BadEndpoint)?;
-        let mut engine = build_engine(spec, Box::new(crate::voip::driver::RandTxIds))?;
+        let mut engine = build_engine(
+            spec,
+            Box::new(crate::voip::driver::RandTxIds),
+            self.audio_codecs.as_ref(),
+        )?;
         // An epoch the caller already authenticated and fanned out is installed before media
         // starts, so the first packet the engine emits is keyed under it.
         if let Some((transaction_id, epoch)) = ctx.group_epoch.as_ref() {
@@ -646,6 +707,152 @@ mod tests {
         );
     }
 
+    /// Counts the codecs it hands out; the codecs decode to silence and encode to one byte.
+    #[derive(Clone, Default)]
+    struct CountingCodecs(Arc<std::sync::atomic::AtomicUsize>);
+
+    struct SilentCodec;
+
+    impl ForeignAudioCodec for SilentCodec {
+        fn decode(
+            &mut self,
+            _payload: &[u8],
+            out: &mut Vec<i16>,
+        ) -> Result<(), wacore::voip::ForeignCodecError> {
+            out.resize(WA_FRAME_SAMPLES, 0);
+            Ok(())
+        }
+
+        fn conceal(&mut self, samples: usize, out: &mut Vec<i16>) {
+            out.resize(samples, 0);
+        }
+
+        fn encode(
+            &mut self,
+            _pcm: &[i16],
+            out: &mut Vec<u8>,
+        ) -> Result<(), wacore::voip::ForeignCodecError> {
+            out.push(0);
+            Ok(())
+        }
+    }
+
+    impl ForeignAudioCodecFactory for CountingCodecs {
+        fn create(&self) -> Option<Box<dyn ForeignAudioCodec>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(Box::new(SilentCodec))
+        }
+    }
+
+    impl CountingCodecs {
+        fn created(&self) -> usize {
+            self.0.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_foreign_host_codec_factory_supplies_every_engine_the_backend_opens() {
+        let (_host, backend) = foreign(true);
+        let codecs = CountingCodecs::default();
+        let backend = backend.with_audio_codec_factory(codecs.clone());
+        let spec = spec();
+        let _session = backend.reserve(&spec.key, CallDirection::Incoming);
+        let opened = backend
+            .open(spec, wacore::voip_control::MediaOpenContext::for_test())
+            .await;
+        // The engine is built before the relay is dialed, so the dial failure comes after it.
+        assert_eq!(
+            opened,
+            Err(MediaSetupError::Backend("no relay in this test".into()))
+        );
+        assert_eq!(codecs.created(), 1, "one codec for the direct path");
+    }
+
+    #[test]
+    fn an_installed_codec_factory_replaces_the_platform_codec() {
+        let codecs = CountingCodecs::default();
+        let shared: SharedAudioCodecFactory = Arc::new(codecs.clone());
+        build_engine(spec(), tx_ids(), Some(&shared)).expect("the spec builds an engine");
+        assert_eq!(codecs.created(), 1);
+        build_engine(spec(), tx_ids(), None).expect("the spec builds an engine");
+        assert_eq!(
+            codecs.created(),
+            1,
+            "without one the factory is never asked"
+        );
+    }
+
+    /// The media pipeline a remote participant on `device` sends with, under the group epoch.
+    fn participant_audio(device: &str, epoch: &[u8]) -> wacore::voip::session::MediaPipeline {
+        use wacore::voip::ssrc;
+        let id = ssrc::format_e2e_srtp_participant_id(device);
+        wacore::voip::session::MediaPipeline::new(&wacore::voip::session::MediaPipelineParams {
+            call_key: epoch,
+            self_lid: device,
+            peer_lid: "1:0@lid",
+            ssrc: ssrc::derive_wasm_participant_ssrc("SEAM-1", &id, 0),
+            samples_per_packet: MediaAudioFormat::OPUS_16KHZ_60MS.rtp_timestamp_step,
+            warp_mi_tag_len: 4,
+        })
+        .expect("participant audio pipeline")
+    }
+
+    #[test]
+    fn a_group_engine_mints_each_participant_a_decoder_from_the_installed_factory() {
+        use wacore::types::group_call::{GroupCallDevice, GroupCallParticipant};
+        use wacore::voip::engine::Input;
+
+        let codecs = CountingCodecs::default();
+        let shared: SharedAudioCodecFactory = Arc::new(codecs.clone());
+        let mut update = group_update();
+        for (user, pid) in [("2", 2), ("3", 3)] {
+            let jid = wacore_binary::Jid::new(user, wacore_binary::Server::Lid);
+            let mut device = GroupCallDevice::new(jid.clone());
+            device.pid = Some(pid);
+            let mut participant = GroupCallParticipant::new(jid, vec![device]);
+            participant.state = Some("connected".to_string());
+            update.participants.push(participant);
+        }
+        let mut spec = spec();
+        spec.enable_media = true;
+        spec.audio.format = MediaAudioFormat::OPUS_16KHZ_60MS;
+        spec.audio.io = MediaAudioIo::Pcm;
+        spec.group = Some(
+            MediaGroupSpec::builder()
+                .call_creator(wacore_binary::Jid::new("1", wacore_binary::Server::Lid))
+                .self_jid(wacore_binary::Jid::new("1", wacore_binary::Server::Lid))
+                .initial_update(update)
+                .build(),
+        );
+        let mut engine =
+            build_engine(spec, tx_ids(), Some(&shared)).expect("a group spec builds an engine");
+        let epoch = [0x42u8; 32];
+        engine
+            .apply_group_raw_epoch(1, &epoch)
+            .expect("install the epoch");
+        assert_eq!(codecs.created(), 1, "only the direct path's codec at build");
+
+        let mut speakers = [
+            participant_audio("2:0@lid", &epoch),
+            participant_audio("3:0@lid", &epoch),
+        ];
+        for frame in 0..2u64 {
+            for speaker in &mut speakers {
+                let packet = speaker.protect_audio(&[0xE8, 0x11, 0x22, 0x33]);
+                engine.handle_input(100 + frame * 60, Input::RelayPacket(&packet));
+            }
+        }
+
+        let stats = engine.media_stats();
+        assert_eq!(stats.audio_frames_without_decoder, 0);
+        assert_eq!(stats.foreign_frames_decoded, 4);
+        assert_eq!(
+            codecs.created(),
+            3,
+            "one decoder per participant on first hearing, kept for their later frames"
+        );
+    }
+
     #[tokio::test]
     async fn a_disconnected_foreign_host_starts_no_media() {
         let (host, backend) = foreign(false);
@@ -959,7 +1166,8 @@ mod tests {
 
     #[test]
     fn the_engine_builds_from_the_neutral_spec() {
-        let engine = build_engine(spec(), tx_ids()).expect("the neutral spec builds an engine");
+        let engine =
+            build_engine(spec(), tx_ids(), None).expect("the neutral spec builds an engine");
         assert_eq!(engine.call_id(), "SEAM-1");
     }
 
@@ -996,7 +1204,8 @@ mod tests {
             spec.enable_media = true;
             spec.audio.io = io;
             spec.group = Some(group);
-            let engine = build_engine(spec, tx_ids()).expect("a group spec builds a group engine");
+            let engine =
+                build_engine(spec, tx_ids(), None).expect("a group spec builds a group engine");
             assert!(engine.is_group());
         }
     }
@@ -1051,7 +1260,7 @@ mod tests {
         let mut bad = spec();
         bad.call_key = vec![0u8; 8];
         assert_eq!(
-            build_engine(bad, tx_ids()).err(),
+            build_engine(bad, tx_ids(), None).err(),
             Some(MediaSetupError::BadCallKey)
         );
     }
@@ -1061,7 +1270,7 @@ mod tests {
         let mut bad = spec();
         bad.audio.format.sample_rate = 0;
         assert_eq!(
-            build_engine(bad, tx_ids()).err(),
+            build_engine(bad, tx_ids(), None).err(),
             Some(MediaSetupError::BadAudioFormat)
         );
     }
