@@ -300,9 +300,24 @@ impl Client {
     ) -> Result<wacore::session_engine::publication::SignalCommitOutcome, SignalMaintenanceError>
     {
         use wacore::session_engine::publication::SignalCommitOutcome;
-        let needs_flush = match dm_devices {
-            Some(devices) => self.signal_cache.needs_pre_wire_flush_for_dm(devices).await,
-            None => self.signal_cache.needs_pre_wire_flush().await,
+        let immediate = match dm_devices {
+            Some(devices) => self.signal_cache.try_needs_pre_wire_flush_for_dm(devices),
+            None => self.signal_cache.try_needs_pre_wire_flush(),
+        };
+        let needs_flush = match immediate {
+            Some(needs_flush) => needs_flush,
+            // A rare deferred check must not grow every send's future.
+            None => {
+                Box::pin(async {
+                    match dm_devices {
+                        Some(devices) => {
+                            self.signal_cache.needs_pre_wire_flush_for_dm(devices).await
+                        }
+                        None => self.signal_cache.needs_pre_wire_flush().await,
+                    }
+                })
+                .await
+            }
         };
         if needs_flush {
             Box::pin(self.flush_signal_cache_batch_safe()).await?;
