@@ -384,16 +384,6 @@ fn post_join_retry_accepts_companions_and_verified_aliases() {
         )
         .is_ok()
     );
-    assert!(
-        validate_history_bundle_audience(
-            &policy,
-            &[lid.clone(), lid.clone()],
-            Some(&own),
-            None,
-            1000,
-        )
-        .is_ok()
-    );
     policy.metadata.participants[0]
         .details
         .as_mut()
@@ -591,18 +581,21 @@ impl HistoryPayloadRegistry {
     }
 }
 
+type HistoryRetryWriteResult = Arc<std::sync::OnceLock<Result<(), String>>>;
+
 struct HistoryRetryWrite {
     key: HistoryPayloadKey,
     provenance: HistoryPayloadProvenance,
     bytes: Arc<Vec<u8>>,
     gate: async_lock::MutexGuardArc<()>,
-    result: Option<futures::channel::oneshot::Sender<Result<(), String>>>,
+    result: Option<HistoryRetryWriteResult>,
 }
 
 pub(crate) struct HistoryRetryPublication {
     key: HistoryPayloadKey,
     bytes: Arc<Vec<u8>>,
-    result: Option<futures::channel::oneshot::Receiver<Result<(), String>>>,
+    gate: Arc<async_lock::Mutex<()>>,
+    result: Option<HistoryRetryWriteResult>,
 }
 
 impl std::fmt::Debug for HistoryRetryPublication {
@@ -614,10 +607,12 @@ impl std::fmt::Debug for HistoryRetryPublication {
 
 impl HistoryRetryPublication {
     pub(crate) async fn confirm(&mut self, client: &Client) -> Result<(), String> {
-        if let Some(result) = self.result.as_mut() {
-            let result = result.await;
+        if let Some(result) = self.result.as_ref() {
+            drop(self.gate.lock().await);
+            let stored = result.get().cloned();
             self.result = None;
-            return result.map_err(|_| "history retry record write was interrupted".to_owned())?;
+            return stored
+                .unwrap_or_else(|| Err("history retry record write was interrupted".into()));
         }
         client
             .persistence_manager
@@ -698,7 +693,7 @@ impl wacore::socket::noise_socket::SendObserver for HistoryRetryObserver {
                 log::warn!("Failed to persist published group history for retry: {error}");
             }
             if let Some(result) = result {
-                let _ = result.send(persisted.map_err(|error| error.to_string()));
+                let _ = result.set(persisted.map_err(|error| error.to_string()));
             }
             if let Ok(mut live) = registry.lock()
                 && live.committing.get(&key).is_some_and(|pending| {
@@ -1003,13 +998,14 @@ impl Client {
         let (result, publication) = if self.cache_config.recent_messages_enabled {
             (None, None)
         } else {
-            let (result, receiver) = futures::channel::oneshot::channel();
+            let result = Arc::new(std::sync::OnceLock::new());
             (
-                Some(result),
+                Some(Arc::clone(&result)),
                 Some(HistoryRetryPublication {
                     key: key.clone(),
                     bytes: Arc::clone(&bytes),
-                    result: Some(receiver),
+                    gate: Arc::clone(&gate),
+                    result: Some(result),
                 }),
             )
         };

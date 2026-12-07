@@ -3114,26 +3114,29 @@ impl<'a> Groups<'a> {
         }
     }
 
-    async fn confirm_history_publication(
-        &self,
-        retry: &GroupHistoryRetryToken,
-        delivery: &mut GroupHistoryDelivery,
-    ) -> GroupHistoryShareOutcome {
-        for record in [
-            &mut delivery.bundle_publication,
-            &mut delivery.notice_publication,
-        ] {
-            if let Some(publication) = record {
-                if let Err(error) = publication.confirm(self.client).await {
-                    return GroupHistoryShareOutcome::RetryRecordsNotStored {
-                        error,
-                        retry: retry.retained_for_retry(),
-                    };
+    #[inline(never)]
+    fn confirm_history_publication<'s>(
+        &'s self,
+        retry: &'s GroupHistoryRetryToken,
+        delivery: &'s mut GroupHistoryDelivery,
+    ) -> wacore::runtime::BoxFuture<'s, GroupHistoryShareOutcome> {
+        Box::pin(async move {
+            for record in [
+                &mut delivery.bundle_publication,
+                &mut delivery.notice_publication,
+            ] {
+                if let Some(publication) = record {
+                    if let Err(error) = publication.confirm(self.client).await {
+                        return GroupHistoryShareOutcome::RetryRecordsNotStored {
+                            error,
+                            retry: retry.retained_for_retry(),
+                        };
+                    }
+                    *record = None;
                 }
-                *record = None;
             }
-        }
-        retry.shared_outcome()
+            retry.shared_outcome()
+        })
     }
 
     pub async fn retry_group_history(
