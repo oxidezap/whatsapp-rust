@@ -535,6 +535,29 @@ impl DirectCallState {
         if state.is_saturated(&room.call_id) {
             return PendingCallLinkBuffer::Saturated;
         }
+        // Replay drops a snapshot no newer than one already applied, so retaining a duplicate or
+        // an older one only spends the bounded buffer that a real admission may still need.
+        if let Some(transaction_id) = room.transaction_id
+            && state
+                .transitions
+                .get(&room.call_id)
+                .into_iter()
+                .flatten()
+                .rev()
+                .find_map(|transition| match transition {
+                    PendingCallLinkTransition::WaitingRoom(retained)
+                        if retained.call_creator == room.call_creator
+                            && retained.media == room.media
+                            && retained.link_token == room.link_token =>
+                    {
+                        retained.transaction_id
+                    }
+                    _ => None,
+                })
+                .is_some_and(|retained| retained >= transaction_id)
+        {
+            return PendingCallLinkBuffer::Buffered;
+        }
         if !state.can_buffer_transition(
             &room.call_id,
             PendingCallLinkTransition::waiting_room_heap_bytes(room),

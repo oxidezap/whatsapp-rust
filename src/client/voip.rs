@@ -2413,6 +2413,44 @@ mod tests {
 
     #[cfg(feature = "voip-control")]
     #[tokio::test]
+    async fn repeated_waiting_room_snapshots_do_not_saturate_a_join() {
+        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        let creator = Jid::new("333333333333333", Server::Lid);
+        let call_id = "REPEATED-WAITING-ROOM";
+        let room = WaitingRoom::builder()
+            .call_id(call_id.to_string())
+            .call_creator(creator.clone())
+            .link_token("TEST-CALL-LINK".to_string())
+            .media(CallLinkMedia::Audio)
+            .enabled(true)
+            .is_admin(false)
+            .transaction_id(1)
+            .users(Vec::new())
+            .build();
+        let sender = creator.clone().with_device(1);
+        let pending = client.begin_call_link_join();
+        for _ in 0..MAX_PENDING_CALL_LINK_TRANSITIONS + 8 {
+            assert_eq!(
+                client.buffer_pending_call_link_waiting_room(&room, &sender),
+                PendingCallLinkBuffer::Buffered
+            );
+        }
+        let mut session =
+            CallSession::new_outgoing(call_id, Jid::new(call_id, Server::Call), creator.clone());
+        let _ = session.transition_to(CallPhase::Calling);
+        let _ = session.transition_to(CallPhase::WaitingRoom);
+        let generation = client
+            .register_call_link_session(session, None, CallLinkMedia::Audio, "TEST-CALL-LINK")
+            .await
+            .expect("duplicates of one snapshot must not saturate the join");
+        drop(pending);
+        client
+            .call_registry()
+            .remove_if_current(call_id, generation);
+    }
+
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
     async fn call_link_termination_before_registration_rejects_the_join() {
         let (client, _transport) = crate::test_utils::create_iq_test_client().await;
         let creator = Jid::new("333333333333333", Server::Lid);
