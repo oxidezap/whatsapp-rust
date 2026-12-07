@@ -419,7 +419,7 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
                         live_ts: None,
                     };
                     if let Some(merged) = backend.put_wasa_active_root(&bot_str, &incoming).await? {
-                        client.set_wasa_active_root_exact(bot_str, merged, None);
+                        client.publish_durable_wasa_active_root(bot_str, merged);
                     }
                 }
                 None => {

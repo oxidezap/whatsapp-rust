@@ -109,18 +109,15 @@ impl Client {
                     "Failed to persist live WASA root secret for {}: {err}; retaining in volatile session cache without advancing durable pointer",
                     target_non_ad.observe()
                 );
-                let baseline = self
-                    .cached_wasa_active_root(&target_str)
-                    .map(|c| c.root)
-                    .or(if backend.supports_wasa_active_root() {
-                        backend
-                            .get_wasa_active_root(&target_str)
-                            .await
-                            .ok()
-                            .flatten()
-                    } else {
-                        None
-                    });
+                let baseline = match self.cached_wasa_active_root(&target_str) {
+                    Some(c) => Some(c.root),
+                    None if backend.supports_wasa_active_root() => backend
+                        .get_wasa_active_root(&target_str)
+                        .await
+                        .ok()
+                        .flatten(),
+                    None => None,
+                };
                 if let Some(merged) =
                     wacore::store::traits::WasaActiveRoot::merge(baseline.as_ref(), &incoming)
                 {
@@ -139,7 +136,7 @@ impl Client {
             }
             match backend.put_wasa_active_root(&target_str, &incoming).await {
                 Ok(Some(merged)) => {
-                    self.set_wasa_active_root_exact(target_str, merged, None);
+                    self.publish_durable_wasa_active_root(target_str, merged);
                 }
                 Ok(None) => {
                     // Existing stored pointer is already newer (e.g. resent older
@@ -1420,21 +1417,65 @@ mod wasa_live_root_tests {
             Some("ROOT-PREV".into())
         );
 
-        // Simulate restart with storage intact: client hydrates ROOT-PREV cleanly instead of
-        // hitting WasaRootSecretNotFound on a dangling pointer.
+        // Storage recovers, then an older resend (ts=200) arrives. Backend advances
+        // 150 -> 200, while memory must retain newer volatile ROOT-UNPERSISTED (ts=300)
+        // and its secret until ROOT-UNPERSISTED itself is redelivered.
         fail_secret.store(false, Ordering::SeqCst);
+        let (msg_mid, info_mid) = make_distribute_msg(&bot_jid, "ROOT-MID", 200, 0x25, false);
+        secret_fail_client
+            .maybe_capture_inbound_msg_secret(&msg_mid, &info_mid)
+            .await;
+        assert_eq!(
+            secret_fail_client
+                .persistence_manager
+                .backend()
+                .get_wasa_active_root(&bot_jid)
+                .await
+                .unwrap()
+                .map(|r| r.root_id),
+            Some("ROOT-MID".into())
+        );
+        let wrapped_still_unpersisted = secret_fail_client
+            .encrypt_wasa_message(&bot_jid.parse().unwrap(), "M-STILL-300", &out_msg)
+            .await
+            .expect("newer volatile root must stay active over older durable resend");
+        assert_eq!(
+            wrapped_still_unpersisted
+                .secret_encrypted_message
+                .as_option()
+                .and_then(|s| s.target_message_key.as_option())
+                .and_then(|k| k.id.as_deref()),
+            Some("ROOT-UNPERSISTED")
+        );
+
+        // Redelivery of ROOT-UNPERSISTED (ts=300) persists its secret + pointer and
+        // promotes the cache entry from volatile to durable across restarts.
+        secret_fail_client
+            .maybe_capture_inbound_msg_secret(&msg_unpersisted, &info_unpersisted)
+            .await;
+        assert_eq!(
+            secret_fail_client
+                .persistence_manager
+                .backend()
+                .get_wasa_active_root(&bot_jid)
+                .await
+                .unwrap()
+                .map(|r| r.root_id),
+            Some("ROOT-UNPERSISTED".into())
+        );
+
         secret_fail_client.clear_wasa_active_root(&bot_jid);
         let wrapped_after_restart = secret_fail_client
             .encrypt_wasa_message(&bot_jid.parse().unwrap(), "M-AFTER-RESTART", &out_msg)
             .await
-            .expect("restart must recover durable ROOT-PREV");
+            .expect("restart must recover promoted ROOT-UNPERSISTED");
         assert_eq!(
             wrapped_after_restart
                 .secret_encrypted_message
                 .as_option()
                 .and_then(|s| s.target_message_key.as_option())
                 .and_then(|k| k.id.as_deref()),
-            Some("ROOT-PREV")
+            Some("ROOT-UNPERSISTED")
         );
 
         // Part 3: Pointer write failure after durable `put_msg_secrets` keeps live cache usable.
@@ -1516,7 +1557,7 @@ mod wasa_live_root_tests {
                     .await
                     .unwrap()
                 {
-                    c_app.set_wasa_active_root_exact(bot2, merged, None);
+                    c_app.publish_durable_wasa_active_root(bot2, merged);
                 }
             }));
         }

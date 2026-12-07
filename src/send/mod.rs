@@ -4635,27 +4635,25 @@ impl Client {
         let bot_str = bot_non_ad.to_string();
         let own_lid = self.lid().ok_or(ClientError::NotLoggedIn)?.to_non_ad();
         let own_lid_str = own_lid.to_string();
+        // Serialize root selection, secret lookup, and encryption against concurrent
+        // rotations or revocations for the same bot.
+        let bot_lock = self.wasa_bot_lock(&bot_str);
+        let _bot_guard = bot_lock.lock().await;
         let cached = if let Some(cached) = self.cached_wasa_active_root(&bot_str) {
             cached
         } else {
-            let bot_lock = self.wasa_bot_lock(&bot_str);
-            let _bot_guard = bot_lock.lock().await;
-            if let Some(cached) = self.cached_wasa_active_root(&bot_str) {
-                cached
-            } else {
-                let stored_root = self
-                    .persistence_manager
-                    .backend()
-                    .get_wasa_active_root(&bot_str)
-                    .await?
-                    .ok_or_else(|| {
-                        SendInternalError::MissingWasaRootSecret(bot_non_ad.observe().to_string())
-                    })?;
-                self.set_wasa_active_root_exact(bot_str.clone(), stored_root.clone(), None);
-                crate::client::CachedWasaActiveRoot {
-                    root: stored_root,
-                    volatile_secret: None,
-                }
+            let stored_root = self
+                .persistence_manager
+                .backend()
+                .get_wasa_active_root(&bot_str)
+                .await?
+                .ok_or_else(|| {
+                    SendInternalError::MissingWasaRootSecret(bot_non_ad.observe().to_string())
+                })?;
+            self.set_wasa_active_root_exact(bot_str.clone(), stored_root.clone(), None);
+            crate::client::CachedWasaActiveRoot {
+                root: stored_root,
+                volatile_secret: None,
             }
         };
         let root_id = cached.root.root_id;

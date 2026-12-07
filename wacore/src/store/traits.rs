@@ -1912,14 +1912,14 @@ impl WasaActiveRoot {
     pub fn merge(existing: Option<&Self>, incoming: &Self) -> Option<Self> {
         match (existing, incoming.epoch, incoming.live_ts) {
             (None, _, _) => Some(incoming.clone()),
-            // AppState update: compares strictly against previous AppState epoch
-            // and preserves any recorded live_ts watermark.
+            // AppState update: accepts equal or newer epochs (>=) against the previous
+            // AppState epoch and preserves the newer live_ts watermark.
             (Some(cur), Some(new_epoch), _) => {
                 if cur.epoch.is_none_or(|cur_epoch| new_epoch >= cur_epoch) {
                     Some(Self {
                         root_id: incoming.root_id.clone(),
                         epoch: Some(new_epoch),
-                        live_ts: cur.live_ts,
+                        live_ts: cur.live_ts.max(incoming.live_ts),
                     })
                 } else {
                     None

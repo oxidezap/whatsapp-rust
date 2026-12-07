@@ -4764,6 +4764,24 @@ mod tests {
             None
         );
 
+        // Accepted AppState update carrying a newer live_ts preserves the higher live_ts.
+        let app_5_newer_ts = WasaActiveRoot {
+            root_id: "app-5b".into(),
+            epoch: Some(5),
+            live_ts: Some(250),
+        };
+        assert_eq!(
+            backend
+                .put_wasa_active_root(bot, &app_5_newer_ts)
+                .await
+                .unwrap(),
+            Some(app_5_newer_ts.clone())
+        );
+        assert_eq!(
+            backend.get_wasa_active_root(bot).await.unwrap(),
+            Some(app_5_newer_ts)
+        );
+
         // Mobile init must reject non-empty wasa_active_roots.
         use crate::store::commands::{DeviceCommand, apply_command_to_device};
         use crate::store::{MobileSessionBinding, StoredMobilePlatform};

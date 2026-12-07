@@ -2102,8 +2102,8 @@ pub struct Client {
     pub(crate) msg_secret_buffer: Arc<crate::msg_secret_buffer::MsgSecretWriteBuffer>,
     /// Active WASA root secret pointer cache per bot JID (e.g. Muse AI).
     pub(crate) wasa_active_roots: Arc<std::sync::RwLock<HashMap<String, CachedWasaActiveRoot>>>,
-    /// Per-bot async lock serializing durable WASA root writes and cache updates.
-    pub(crate) wasa_root_locks: Arc<std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Per-bot weak async lock serializing durable WASA root writes, reads, and cache updates.
+    pub(crate) wasa_root_locks: Arc<std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>>,
     /// Accumulates decrypted messages during the offline drain for per-batch
     /// commit (WA Web MessageProcessorCache parity).
     pub(crate) inbound_commit_batch: crate::message::commit_batch::InboundCommitBatcher,
@@ -3094,13 +3094,25 @@ pub(crate) fn release_after_burst<T: Eq + std::hash::Hash>(set: &mut HashSet<T>)
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct CachedWasaActiveRoot {
     pub(crate) root: wacore::store::traits::WasaActiveRoot,
     /// Volatile secret retained only when durable `put_msg_secrets` failed
     /// for a live distribution, so the current session can still encrypt
     /// without persisting a dangling durable pointer.
     pub(crate) volatile_secret: Option<[u8; 32]>,
+}
+
+impl std::fmt::Debug for CachedWasaActiveRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedWasaActiveRoot")
+            .field("root", &self.root)
+            .field(
+                "volatile_secret",
+                &self.volatile_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 pub(crate) const MUSE_BOT_USER: &str = "1807055946647697";
@@ -3112,16 +3124,19 @@ pub(crate) fn is_muse_bot(jid: &Jid) -> bool {
 impl Client {
     /// Return the per-bot async mutex serializing backend WASA root operations
     /// with cache updates so storage and cache converge on the same root.
+    /// Reclaims idle lock entries so the map stays bounded.
     pub(crate) fn wasa_bot_lock(&self, bot_jid: &str) -> Arc<Mutex<()>> {
         let mut guard = self
             .wasa_root_locks
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        Arc::clone(
-            guard
-                .entry(bot_jid.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        )
+        if let Some(existing) = guard.get(bot_jid).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        guard.retain(|_, weak| weak.strong_count() > 0);
+        let arc = Arc::new(Mutex::new(()));
+        guard.insert(bot_jid.to_owned(), Arc::downgrade(&arc));
+        arc
     }
 
     pub(crate) fn cached_wasa_active_root(&self, bot_jid: &str) -> Option<CachedWasaActiveRoot> {
@@ -3158,6 +3173,61 @@ impl Client {
                     volatile_secret,
                 },
             );
+    }
+
+    /// Publish a durable root committed to storage while preserving any newer
+    /// volatile-only root in memory (e.g. if an earlier secret write failed) and
+    /// promoting the volatile root to durable once redelivered.
+    /// Callers must hold [`Self::wasa_bot_lock`] for `bot_jid`.
+    pub(crate) fn publish_durable_wasa_active_root(
+        &self,
+        bot_jid: impl Into<String>,
+        durable: wacore::store::traits::WasaActiveRoot,
+    ) {
+        let bot_jid = bot_jid.into();
+        let mut guard = self
+            .wasa_active_roots
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(cur) = guard.get(&bot_jid)
+            && cur.volatile_secret.is_some()
+        {
+            if durable.root_id == cur.root.root_id {
+                let promoted = wacore::store::traits::WasaActiveRoot {
+                    root_id: durable.root_id,
+                    epoch: cur.root.epoch.max(durable.epoch),
+                    live_ts: cur.root.live_ts.max(durable.live_ts),
+                };
+                guard.insert(
+                    bot_jid,
+                    CachedWasaActiveRoot {
+                        root: promoted,
+                        volatile_secret: None,
+                    },
+                );
+                return;
+            }
+            let Some(merged) =
+                wacore::store::traits::WasaActiveRoot::merge(Some(&cur.root), &durable)
+            else {
+                return;
+            };
+            guard.insert(
+                bot_jid,
+                CachedWasaActiveRoot {
+                    root: merged,
+                    volatile_secret: None,
+                },
+            );
+            return;
+        }
+        guard.insert(
+            bot_jid,
+            CachedWasaActiveRoot {
+                root: durable,
+                volatile_secret: None,
+            },
+        );
     }
 
     /// Merge into the in-memory cache when durable pointer persistence is
@@ -3200,6 +3270,10 @@ impl Client {
             .write()
             .unwrap_or_else(|p| p.into_inner())
             .remove(bot_jid);
+        self.wasa_root_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, weak| weak.strong_count() > 0);
     }
 }
 
@@ -3220,5 +3294,41 @@ mod wasa_bot_filter_tests {
         assert!(!is_muse_bot(&meta_ai));
         assert!(!is_muse_bot(&regular_pn));
         assert!(!is_muse_bot(&regular_lid));
+    }
+
+    #[test]
+    fn cached_wasa_active_root_debug_redacts_volatile_secret() {
+        let entry = CachedWasaActiveRoot {
+            root: wacore::store::traits::WasaActiveRoot {
+                root_id: "r1".into(),
+                epoch: Some(1),
+                live_ts: None,
+            },
+            volatile_secret: Some([0xAB; 32]),
+        };
+        let formatted = format!("{entry:?}");
+        assert!(formatted.contains("[REDACTED]"));
+        assert!(!formatted.contains("171"));
+    }
+
+    #[tokio::test]
+    async fn wasa_bot_lock_reclaims_idle_entries_while_preserving_inflight_identity() {
+        let client = crate::test_utils::create_test_client().await;
+        let lock_a1 = client.wasa_bot_lock("1@bot");
+        let lock_a2 = client.wasa_bot_lock("1@bot");
+        assert!(Arc::ptr_eq(&lock_a1, &lock_a2));
+        drop(lock_a1);
+        drop(lock_a2);
+
+        // Acquiring another bot's lock prunes idle weak entries.
+        let lock_b = client.wasa_bot_lock("2@bot");
+        {
+            let guard = client.wasa_root_locks.lock().unwrap();
+            assert!(!guard.contains_key("1@bot"));
+            assert!(guard.contains_key("2@bot"));
+        }
+        drop(lock_b);
+        client.clear_wasa_active_root("2@bot");
+        assert!(client.wasa_root_locks.lock().unwrap().is_empty());
     }
 }
