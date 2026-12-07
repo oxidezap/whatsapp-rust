@@ -4761,11 +4761,17 @@ impl CallHandle {
             .group_transition_lock(&self.call_id, self.generation)
             .ok_or(CallError::Media("call no longer active"))?;
         let _group_transition_guard = group_transition_lock.lock().await;
-        self.resume_video_under_group_lock(&client, Arc::new(source), Arc::new(sink))
+        let transition_lock = self
+            .client_registry
+            .video_transition_lock(&self.call_id, self.generation)
+            .ok_or(CallError::Media("call no longer active"))?;
+        let _transition_guard = transition_lock.lock().await;
+        self.ensure_current()?;
+        self.resume_video_under_transition_locks(&client, Arc::new(source), Arc::new(sink))
             .await
     }
 
-    async fn resume_video_under_group_lock(
+    async fn resume_video_under_transition_locks(
         &self,
         client: &Client,
         source: Arc<dyn VideoSource>,
@@ -4781,12 +4787,6 @@ impl CallHandle {
                 "group media mode does not allow a video upgrade",
             ));
         }
-        let transition_lock = self
-            .client_registry
-            .video_transition_lock(&self.call_id, self.generation)
-            .ok_or(CallError::Media("call no longer active"))?;
-        let _transition_guard = transition_lock.lock().await;
-        self.ensure_current()?;
         let previous = match self
             .client_registry
             .resume_local_video(&self.call_id, self.generation)
@@ -4904,6 +4904,12 @@ impl CallHandle {
             .ok_or(CallError::Media("call no longer active"))?;
         let _group_transition_guard = group_transition_lock.lock().await;
         self.ensure_current()?;
+        let transition_lock = self
+            .client_registry
+            .video_transition_lock(&self.call_id, self.generation)
+            .ok_or(CallError::Media("call no longer active"))?;
+        let transition_guard = transition_lock.lock().await;
+        self.ensure_current()?;
         if self
             .client_registry
             .group_state_if_current(&self.call_id, self.generation)
@@ -4911,18 +4917,12 @@ impl CallHandle {
         {
             return match role {
                 VideoUpgradeRole::Initiate => {
-                    self.resume_video_under_group_lock(&client, source, sink)
+                    self.resume_video_under_transition_locks(&client, source, sink)
                         .await
                 }
                 VideoUpgradeRole::Accept(_) => Err(CallError::VideoUpgradeExpired),
             };
         }
-        let transition_lock = self
-            .client_registry
-            .video_transition_lock(&self.call_id, self.generation)
-            .ok_or(CallError::Media("call no longer active"))?;
-        let transition_guard = transition_lock.lock().await;
-        self.ensure_current()?;
         let request_epoch = match role {
             VideoUpgradeRole::Initiate => Some(
                 self.client_registry
@@ -13242,7 +13242,7 @@ mod tests {
         let (client, _sends, handle, _relay_keepalive) = sending_handle().await;
         let lane = client
             .call_registry()
-            .group_transition_lock("CID-FACADE", handle.generation)
+            .video_transition_lock("CID-FACADE", handle.generation)
             .unwrap();
         let guard = lane.lock().await;
         let started = {
