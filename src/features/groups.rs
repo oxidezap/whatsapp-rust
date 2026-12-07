@@ -220,7 +220,7 @@ pub(crate) fn group_history_audience_is_current(
         })
 }
 
-fn account_matches_owner(
+pub(crate) fn account_matches_owner(
     device: &wacore::store::Device,
     owner_pn: Option<&Jid>,
     owner_lid: Option<&Jid>,

@@ -51,6 +51,14 @@ use wacore::session_engine::retry::RetryKeyOrder;
 pub(crate) enum RetryPrepareError {
     #[error("history retransmission requires its group route")]
     HistoryRequiresGroupRoute,
+    #[error("nested group history payloads cannot be retransmitted")]
+    HistoryNestedPayloadNotAllowed,
+    #[error("group history retransmission provenance is unavailable")]
+    HistoryProvenanceUnavailable,
+    #[error("group history retransmission account does not match original sender")]
+    HistoryOwnerMismatch,
+    #[error("group history retransmission payload does not match recorded kind")]
+    HistoryPayloadKindMismatch,
     #[error("group history retransmission is no longer authorized: {0:?}")]
     HistoryUnauthorized(crate::GroupHistorySkipReason),
     #[error("group history bundle no longer fits current count and time-window limits")]
@@ -249,6 +257,71 @@ fn history_retry_recipient_allowed(
     })
 }
 
+struct HistoryRetryPolicyContext {
+    metadata: crate::features::GroupMetadata,
+    limits: crate::features::GroupHistoryLimits,
+    post_join_threshold: Option<u64>,
+}
+
+async fn resolve_history_retry_policy(
+    groups: &crate::features::Groups<'_>,
+    chat: &Jid,
+    mode: crate::features::GroupHistoryShareKind,
+) -> Result<HistoryRetryPolicyContext, crate::GroupHistorySkipReason> {
+    match mode {
+        crate::features::GroupHistoryShareKind::DirectAdd => {
+            let (metadata, limits) = groups.group_history_context(chat).await?;
+            Ok(HistoryRetryPolicyContext {
+                metadata,
+                limits,
+                post_join_threshold: None,
+            })
+        }
+        crate::features::GroupHistoryShareKind::PostJoin => {
+            let (metadata, post_join_limits) = groups.group_history_post_join_context(chat).await?;
+            Ok(HistoryRetryPolicyContext {
+                metadata,
+                limits: post_join_limits.limits,
+                post_join_threshold: Some(post_join_limits.new_user_threshold_seconds),
+            })
+        }
+    }
+}
+
+fn validate_history_bundle_audience(
+    policy: &HistoryRetryPolicyContext,
+    recipients: &[Jid],
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+    now: u64,
+) -> Result<(), RetryPrepareError> {
+    let valid = match policy.post_join_threshold {
+        Some(threshold) => crate::features::group_history_post_join_audience_is_current(
+            &policy.metadata.participants,
+            recipients,
+            own_pn,
+            own_lid,
+            now,
+            threshold,
+        ),
+        None => crate::features::group_history_audience_is_current(
+            &policy.metadata.participants,
+            recipients,
+        ),
+    };
+    if !valid {
+        return Err(RetryPrepareError::HistoryRecipientLeftGroup);
+    }
+    Ok(())
+}
+
+/// Group- and message-ID-scoped key for locally sent history payloads.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct HistoryPayloadKey {
+    pub(crate) group: Jid,
+    pub(crate) message_id: String,
+}
+
 /// Minimal classification of a sent history payload by its stanza message
 /// ID, so retry handling can tell pairwise bundles from sender-key traffic
 /// without the cached message bytes. A history bundle is pairwise
@@ -260,38 +333,59 @@ pub(crate) enum HistoryPayloadKind {
     Notice,
 }
 
-/// Bounded registry of sent history message IDs. Entries are small
-/// (one ID plus a tag each) and history shares are rare, so a fixed cap
-/// with oldest-first eviction bounds memory without new cache plumbing.
-/// A missing entry fails closed toward the ordinary path: the retry is
-/// treated as a normal sender-key message, which is the safe direction
-/// for an unknown payload.
+/// Authenticated local provenance captured when a history bundle or notice
+/// is published, binding any later automatic retry to the exact share mode
+/// and local account that authorized the original send.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HistoryPayloadProvenance {
+    pub(crate) kind: HistoryPayloadKind,
+    pub(crate) mode: crate::features::GroupHistoryShareKind,
+    pub(crate) owner_pn: Option<Jid>,
+    pub(crate) owner_lid: Option<Jid>,
+}
+
+/// Bounded registry of sent history message provenance. Entries are small
+/// and history shares are rare, so a fixed cap with oldest-first eviction
+/// bounds memory without new cache plumbing. A missing entry fails closed:
+/// cache-miss sender-key repair treats unknown IDs as ordinary sender-key
+/// traffic, while automatic history retransmission refuses to proceed
+/// without authenticated provenance.
 #[derive(Debug, Default)]
 pub(crate) struct HistoryPayloadRegistry {
-    kinds: std::collections::HashMap<String, HistoryPayloadKind>,
-    order: std::collections::VecDeque<String>,
+    entries: std::collections::HashMap<HistoryPayloadKey, HistoryPayloadProvenance>,
+    order: std::collections::VecDeque<HistoryPayloadKey>,
 }
 
 impl HistoryPayloadRegistry {
     pub(crate) const CAPACITY: usize = 1024;
 
-    pub(crate) fn insert(&mut self, id: String, kind: HistoryPayloadKind) {
-        if self.kinds.insert(id.clone(), kind).is_none() {
-            self.order.push_back(id);
+    pub(crate) fn insert(&mut self, key: HistoryPayloadKey, provenance: HistoryPayloadProvenance) {
+        if self.entries.insert(key.clone(), provenance).is_none() {
+            self.order.push_back(key);
             while self.order.len() > Self::CAPACITY {
                 if let Some(oldest) = self.order.pop_front() {
-                    self.kinds.remove(&oldest);
+                    self.entries.remove(&oldest);
                 }
             }
         }
     }
 
-    pub(crate) fn kind_of(&self, id: &str) -> Option<HistoryPayloadKind> {
-        self.kinds.get(id).copied()
+    pub(crate) fn provenance_of(&self, group: &Jid, id: &str) -> Option<&HistoryPayloadProvenance> {
+        let key = HistoryPayloadKey {
+            group: group.clone(),
+            message_id: id.to_owned(),
+        };
+        self.entries.get(&key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kind_of(&self, group: &Jid, id: &str) -> Option<HistoryPayloadKind> {
+        self.provenance_of(group, id)
+            .map(|provenance| provenance.kind)
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.kinds.len()
+        self.entries.len()
     }
 }
 
@@ -541,17 +635,78 @@ fn build_retry_processing_key(chat: &Jid, message_id: &str, participant_jid: &Ji
 }
 
 impl Client {
-    pub(crate) fn history_payload_kind(&self, message_id: &str) -> Option<HistoryPayloadKind> {
-        self.history_payload_ids
+    pub(crate) fn history_payload_kind(
+        &self,
+        group: &Jid,
+        message_id: &str,
+    ) -> Option<HistoryPayloadKind> {
+        let provenance = self
+            .history_payload_ids
             .lock()
             .ok()
-            .and_then(|registry| registry.kind_of(message_id))
+            .and_then(|registry| registry.provenance_of(group, message_id).cloned())?;
+        let own = self.persistence_manager.get_device_snapshot();
+        crate::features::account_matches_owner(
+            &own,
+            provenance.owner_pn.as_ref(),
+            provenance.owner_lid.as_ref(),
+        )
+        .then_some(provenance.kind)
     }
 
-    pub(crate) fn note_history_payload(&self, message_id: String, kind: HistoryPayloadKind) {
-        if let Ok(mut registry) = self.history_payload_ids.lock() {
-            registry.insert(message_id, kind);
+    pub(crate) fn note_history_payload(
+        &self,
+        group: Jid,
+        message_id: String,
+        kind: HistoryPayloadKind,
+        mode: crate::features::GroupHistoryShareKind,
+    ) {
+        let own = self.persistence_manager.get_device_snapshot();
+        if own.pn.is_none() && own.lid.is_none() {
+            return;
         }
+        let provenance = HistoryPayloadProvenance {
+            kind,
+            mode,
+            owner_pn: own.pn.clone(),
+            owner_lid: own.lid.clone(),
+        };
+        if let Ok(mut registry) = self.history_payload_ids.lock() {
+            registry.insert(HistoryPayloadKey { group, message_id }, provenance);
+        }
+    }
+
+    fn resolve_history_retry_provenance(
+        &self,
+        group: &Jid,
+        message_id: &str,
+        message: &wa::Message,
+    ) -> Result<HistoryPayloadProvenance, RetryPrepareError> {
+        let has_bundle = !message.message_history_bundle.is_unset();
+        let has_notice = !message.message_history_notice.is_unset();
+        let expected_kind = match (has_bundle, has_notice) {
+            (true, false) => HistoryPayloadKind::Bundle,
+            (false, true) => HistoryPayloadKind::Notice,
+            _ => return Err(RetryPrepareError::HistoryNestedPayloadNotAllowed),
+        };
+        let provenance = self
+            .history_payload_ids
+            .lock()
+            .ok()
+            .and_then(|registry| registry.provenance_of(group, message_id).cloned())
+            .ok_or(RetryPrepareError::HistoryProvenanceUnavailable)?;
+        let own = self.persistence_manager.get_device_snapshot();
+        if !crate::features::account_matches_owner(
+            &own,
+            provenance.owner_pn.as_ref(),
+            provenance.owner_lid.as_ref(),
+        ) {
+            return Err(RetryPrepareError::HistoryOwnerMismatch);
+        }
+        if provenance.kind != expected_kind {
+            return Err(RetryPrepareError::HistoryPayloadKindMismatch);
+        }
+        Ok(provenance)
     }
 
     async fn resolve_retransmission_encryption_jid(
@@ -650,6 +805,17 @@ impl Client {
                 _ => None,
             }
         };
+        if wacore::send::contains_group_history_payload(&request.message) {
+            if !matches!(route, RetransmissionRoute::Group) || !request.chat.is_group() {
+                return Err(RetryPrepareError::HistoryRequiresGroupRoute.into());
+            }
+            self.resolve_history_retry_provenance(
+                &request.chat,
+                request.message_id.as_str(),
+                &request.message,
+            )?;
+        }
+
         let group_info = if matches!(route, RetransmissionRoute::Group) {
             Some(
                 self.groups()
@@ -887,8 +1053,8 @@ impl Client {
             // history bundle, so consult the ID registry: bundles
             // must never trigger sender-key repair, while unknown
             // IDs fail closed toward the ordinary repair path.
-            let is_history_bundle =
-                self.history_payload_kind(&message_id) == Some(HistoryPayloadKind::Bundle);
+            let is_history_bundle = self.history_payload_kind(&info.chat, &message_id)
+                == Some(HistoryPayloadKind::Bundle);
             if lookup.repair_missing_sender_key(is_history_bundle)
                 && let Some(jid) = settled_jid.as_ref()
             {
@@ -1154,99 +1320,98 @@ impl Client {
             mut group_info,
             pre_encoded,
         } = request;
+        let has_any_history_payload = wacore::send::contains_group_history_payload(&message);
         let history = !message.message_history_bundle.is_unset()
             || !message.message_history_notice.is_unset();
+        if has_any_history_payload && !history {
+            return Err(RetryPrepareError::HistoryNestedPayloadNotAllowed.into());
+        }
         let history_recipients = history.then(|| (wire_requester.clone(), encryption_jid.clone()));
         let history_generation = self
             .connection_generation
             .load(std::sync::atomic::Ordering::Acquire);
 
-        if history {
+        let history_provenance = if history {
             if !matches!(route, RetransmissionRoute::Group) || !chat.is_group() {
                 return Err(RetryPrepareError::HistoryRequiresGroupRoute.into());
             }
+            let provenance = self.resolve_history_retry_provenance(&chat, &message_id, &message)?;
             let groups = self.groups();
             let now = self.runtime.wall_time_secs_u64();
-            let current_limits = match groups.group_history_context(&chat).await {
-                Ok((_, limits)) => limits,
-                Err(direct_err) => {
-                    if let Ok((metadata, post_join_limits)) =
-                        groups.group_history_post_join_context(&chat).await
-                    {
-                        let own = self.persistence_manager.get_device_snapshot();
-                        if !message.message_history_bundle.is_unset()
-                            && !crate::features::group_history_post_join_audience_is_current(
-                                &metadata.participants,
-                                &[wire_requester.clone(), encryption_jid.clone()],
-                                own.pn.as_ref(),
-                                own.lid.as_ref(),
-                                now,
-                                post_join_limits.new_user_threshold_seconds,
-                            )
-                        {
-                            return Err(RetryPrepareError::HistoryRecipientLeftGroup.into());
-                        }
-                        post_join_limits.limits
-                    } else {
-                        return Err(RetryPrepareError::HistoryUnauthorized(direct_err).into());
-                    }
-                }
-            };
-            if !message.message_history_bundle.is_unset()
-                && !crate::features::group_history_bundle_fits_current_limits(
-                    &message,
-                    current_limits,
-                    now,
-                )
-            {
-                return Err(RetryPrepareError::HistoryBundleOutsideLimits.into());
-            }
+            let policy = resolve_history_retry_policy(&groups, &chat, provenance.mode)
+                .await
+                .map_err(RetryPrepareError::HistoryUnauthorized)?;
+            let own = self.persistence_manager.get_device_snapshot();
+            let recipients = [wire_requester.clone(), encryption_jid.clone()];
             let current_group = groups
                 .routing_info_with_freshness(&chat, crate::cache::Freshness::Refresh)
                 .await?;
             group_info = Some(Arc::clone(&current_group));
-            let own = self.persistence_manager.get_device_snapshot();
-            let bundle = message
-                .message_history_bundle
-                .as_option()
-                .map(|bundle| bundle.message_history_metadata.as_option());
-            let notice = message
-                .message_history_notice
-                .as_option()
-                .map(|notice| notice.message_history_metadata.as_option());
-            if let Some(metadata) = bundle {
-                let Some(metadata) = metadata else {
-                    return Err(RetryPrepareError::HistoryLacksAudienceMetadata.into());
-                };
-                if !history_retry_recipient_allowed(
-                    metadata,
-                    &wire_requester,
-                    &current_group,
-                    own.pn.as_ref(),
-                    own.lid.as_ref(),
-                ) || !history_retry_recipient_allowed(
-                    metadata,
-                    &encryption_jid,
-                    &current_group,
-                    own.pn.as_ref(),
-                    own.lid.as_ref(),
-                ) {
-                    return Err(RetryPrepareError::HistoryRequesterUnauthorized.into());
+
+            match provenance.kind {
+                HistoryPayloadKind::Bundle => {
+                    validate_history_bundle_audience(
+                        &policy,
+                        &recipients,
+                        own.pn.as_ref(),
+                        own.lid.as_ref(),
+                        now,
+                    )?;
+                    if !crate::features::group_history_bundle_fits_current_limits(
+                        &message,
+                        policy.limits,
+                        now,
+                    ) {
+                        return Err(RetryPrepareError::HistoryBundleOutsideLimits.into());
+                    }
+                    let Some(metadata) = message
+                        .message_history_bundle
+                        .as_option()
+                        .and_then(|bundle| bundle.message_history_metadata.as_option())
+                    else {
+                        return Err(RetryPrepareError::HistoryLacksAudienceMetadata.into());
+                    };
+                    if !history_retry_recipient_allowed(
+                        metadata,
+                        &wire_requester,
+                        &current_group,
+                        own.pn.as_ref(),
+                        own.lid.as_ref(),
+                    ) || !history_retry_recipient_allowed(
+                        metadata,
+                        &encryption_jid,
+                        &current_group,
+                        own.pn.as_ref(),
+                        own.lid.as_ref(),
+                    ) {
+                        return Err(RetryPrepareError::HistoryRequesterUnauthorized.into());
+                    }
                 }
-            }
-            if let Some(metadata) = notice
-                && (metadata.is_none()
-                    || ![&wire_requester, &encryption_jid]
-                        .into_iter()
-                        .all(|requester| {
+                HistoryPayloadKind::Notice => {
+                    let has_metadata = message
+                        .message_history_notice
+                        .as_option()
+                        .and_then(|notice| notice.message_history_metadata.as_option())
+                        .is_some();
+                    if !has_metadata
+                        || !crate::features::group_history_audience_is_current(
+                            &policy.metadata.participants,
+                            &recipients,
+                        )
+                        || !recipients.iter().all(|requester| {
                             current_group.participants.iter().any(|member| {
                                 crate::send::same_group_user(member, requester, &current_group)
                             })
-                        }))
-            {
-                return Err(RetryPrepareError::HistoryNoticeRequiresGroupMembers.into());
+                        })
+                    {
+                        return Err(RetryPrepareError::HistoryNoticeRequiresGroupMembers.into());
+                    }
+                }
             }
-        }
+            Some(provenance)
+        } else {
+            None
+        };
 
         if matches!(route, RetransmissionRoute::Status) {
             return self
@@ -1343,60 +1508,50 @@ impl Client {
         // need this session lock. Release it before the durability gate.
         drop(session_guard);
         drop(account_guard);
-        if history {
+        if let Some(provenance) = history_provenance {
             let confirmation = self.confirm_signal_state_pre_wire().await?;
+            let own = self.persistence_manager.get_device_snapshot();
+            if !crate::features::account_matches_owner(
+                &own,
+                provenance.owner_pn.as_ref(),
+                provenance.owner_lid.as_ref(),
+            ) {
+                return Err(RetryPrepareError::HistoryOwnerMismatch.into());
+            }
             let groups = self.groups();
             let now = self.runtime.wall_time_secs_u64();
-            let (metadata, current_limits, post_join_threshold) =
-                match groups.group_history_context(&chat).await {
-                    Ok((metadata, limits)) => (metadata, limits, None),
-                    Err(direct_err) => match groups.group_history_post_join_context(&chat).await {
-                        Ok((metadata, post_join_limits)) => (
-                            metadata,
-                            post_join_limits.limits,
-                            Some(post_join_limits.new_user_threshold_seconds),
-                        ),
-                        Err(_) => {
-                            return Err(RetryPrepareError::HistoryPolicyChanged(direct_err).into());
-                        }
-                    },
-                };
-            let audience_valid = match post_join_threshold {
-                Some(threshold) if !message.message_history_bundle.is_unset() => {
-                    let own = self.persistence_manager.get_device_snapshot();
-                    history_recipients
-                        .as_ref()
-                        .is_some_and(|(wire, encryption)| {
-                            crate::features::group_history_post_join_audience_is_current(
-                                &metadata.participants,
-                                &[wire.clone(), encryption.clone()],
-                                own.pn.as_ref(),
-                                own.lid.as_ref(),
-                                now,
-                                threshold,
-                            )
-                        })
-                }
-                None | Some(_) => history_recipients
-                    .as_ref()
-                    .is_some_and(|(wire, encryption)| {
-                        crate::features::group_history_audience_is_current(
-                            &metadata.participants,
-                            &[wire.clone(), encryption.clone()],
-                        )
-                    }),
+            let policy = resolve_history_retry_policy(&groups, &chat, provenance.mode)
+                .await
+                .map_err(RetryPrepareError::HistoryPolicyChanged)?;
+            let Some((wire, encryption)) = history_recipients else {
+                return Err(RetryPrepareError::HistoryProvenanceUnavailable.into());
             };
-            if !audience_valid {
-                return Err(RetryPrepareError::HistoryRecipientLeftGroup.into());
-            }
-            if !message.message_history_bundle.is_unset()
-                && !crate::features::group_history_bundle_fits_current_limits(
-                    &message,
-                    current_limits,
-                    now,
-                )
-            {
-                return Err(RetryPrepareError::HistoryBundleExpired.into());
+            let recipients = [wire, encryption];
+            match provenance.kind {
+                HistoryPayloadKind::Bundle => {
+                    validate_history_bundle_audience(
+                        &policy,
+                        &recipients,
+                        own.pn.as_ref(),
+                        own.lid.as_ref(),
+                        now,
+                    )?;
+                    if !crate::features::group_history_bundle_fits_current_limits(
+                        &message,
+                        policy.limits,
+                        now,
+                    ) {
+                        return Err(RetryPrepareError::HistoryBundleExpired.into());
+                    }
+                }
+                HistoryPayloadKind::Notice => {
+                    if !crate::features::group_history_audience_is_current(
+                        &policy.metadata.participants,
+                        &recipients,
+                    ) {
+                        return Err(RetryPrepareError::HistoryNoticeRequiresGroupMembers.into());
+                    }
+                }
             }
             if self
                 .connection_generation
@@ -4035,23 +4190,60 @@ mod tests {
     #[test]
     fn history_payload_registry_borrows_nothing_and_evicts_oldest_first() {
         let mut registry = HistoryPayloadRegistry::default();
-        assert_eq!(registry.kind_of("unknown"), None);
-        registry.insert("bundle-1".into(), HistoryPayloadKind::Bundle);
-        registry.insert("notice-1".into(), HistoryPayloadKind::Notice);
-        assert_eq!(
-            registry.kind_of("bundle-1"),
-            Some(HistoryPayloadKind::Bundle)
+        let group: Jid = "120363021033254950@g.us".parse().unwrap();
+        let other_group: Jid = "120363021033254959@g.us".parse().unwrap();
+        let owner_pn: Jid = "555000001@s.whatsapp.net".parse().unwrap();
+        let make_provenance = |kind, mode| HistoryPayloadProvenance {
+            kind,
+            mode,
+            owner_pn: Some(owner_pn.clone()),
+            owner_lid: None,
+        };
+        assert_eq!(registry.kind_of(&group, "unknown"), None);
+        registry.insert(
+            HistoryPayloadKey {
+                group: group.clone(),
+                message_id: "bundle-1".into(),
+            },
+            make_provenance(
+                HistoryPayloadKind::Bundle,
+                crate::features::GroupHistoryShareKind::DirectAdd,
+            ),
+        );
+        registry.insert(
+            HistoryPayloadKey {
+                group: group.clone(),
+                message_id: "notice-1".into(),
+            },
+            make_provenance(
+                HistoryPayloadKind::Notice,
+                crate::features::GroupHistoryShareKind::PostJoin,
+            ),
         );
         assert_eq!(
-            registry.kind_of("notice-1"),
+            registry.kind_of(&group, "bundle-1"),
+            Some(HistoryPayloadKind::Bundle)
+        );
+        assert_eq!(registry.kind_of(&other_group, "bundle-1"), None);
+        assert_eq!(
+            registry.kind_of(&group, "notice-1"),
             Some(HistoryPayloadKind::Notice)
         );
         for index in 0..HistoryPayloadRegistry::CAPACITY {
-            registry.insert(format!("filler-{index}"), HistoryPayloadKind::Notice);
+            registry.insert(
+                HistoryPayloadKey {
+                    group: group.clone(),
+                    message_id: format!("filler-{index}"),
+                },
+                make_provenance(
+                    HistoryPayloadKind::Notice,
+                    crate::features::GroupHistoryShareKind::DirectAdd,
+                ),
+            );
         }
         assert_eq!(registry.len(), HistoryPayloadRegistry::CAPACITY);
-        assert_eq!(registry.kind_of("bundle-1"), None);
-        assert_eq!(registry.kind_of("notice-1"), None);
+        assert_eq!(registry.kind_of(&group, "bundle-1"), None);
+        assert_eq!(registry.kind_of(&group, "notice-1"), None);
     }
 
     #[tokio::test]
@@ -4062,6 +4254,12 @@ mod tests {
             (None, false),
         ] {
             let client = retry_repair_client("retry_repair_history_miss").await;
+            client
+                .persistence_manager
+                .process_command(crate::store::commands::DeviceCommand::SetId(Some(
+                    "555000001@s.whatsapp.net".parse().unwrap(),
+                )))
+                .await;
             let group: Jid = "120363021033254952@g.us".parse().unwrap();
             let group_key = group.to_string();
             let participant = "555000222@lid";
@@ -4073,7 +4271,12 @@ mod tests {
                 .await
                 .unwrap();
             if let Some(kind) = kind {
-                client.note_history_payload(msg_id.into(), kind);
+                client.note_history_payload(
+                    group.clone(),
+                    msg_id.into(),
+                    kind,
+                    crate::features::GroupHistoryShareKind::DirectAdd,
+                );
             }
 
             drive_group_retry(&client, &group, participant, msg_id, false).await;
@@ -4088,6 +4291,556 @@ mod tests {
                 "cache miss with {kind:?} must skip sender-key repair only for bundles"
             );
         }
+    }
+
+    fn synthetic_history_bundle_message(
+        receiver: &Jid,
+        message_count: i64,
+        oldest_timestamp: i64,
+    ) -> wa::Message {
+        let mut msg = wa::Message::default();
+        msg.message_history_bundle = waproto::protobuf::MessageField::some({
+            let mut bundle = wa::message::MessageHistoryBundle::default();
+            bundle.message_history_metadata = waproto::protobuf::MessageField::some({
+                let mut meta = wa::message::MessageHistoryMetadata::default();
+                meta.history_receivers = vec![receiver.to_string()];
+                meta.message_count = Some(message_count);
+                meta.oldest_message_timestamp_in_bundle = Some(oldest_timestamp);
+                meta
+            });
+            bundle
+        });
+        msg
+    }
+
+    fn synthetic_history_notice_message(receiver: &Jid) -> wa::Message {
+        let mut msg = wa::Message::default();
+        msg.message_history_notice = waproto::protobuf::MessageField::some({
+            let mut notice = wa::message::MessageHistoryNotice::default();
+            notice.message_history_metadata = waproto::protobuf::MessageField::some({
+                let mut meta = wa::message::MessageHistoryMetadata::default();
+                meta.history_receivers = vec![receiver.to_string()];
+                meta
+            });
+            notice
+        });
+        msg
+    }
+
+    fn assert_retry_prepare_error(err: &SendError, expected_substr: &str) {
+        match err {
+            SendError::Internal(inner) => {
+                let msg = inner.to_string();
+                assert!(
+                    msg.contains(expected_substr),
+                    "expected RetryPrepareError containing {expected_substr:?}, got {msg:?}"
+                );
+            }
+            other => panic!("expected SendError::Internal(RetryPrepareError), got {other:?}"),
+        }
+    }
+
+    async fn setup_history_retry_contract_client(
+        after_join_enabled: bool,
+    ) -> (
+        Arc<Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+        Jid,
+    ) {
+        use wacore::iq::abprops;
+
+        let backend = crate::test_utils::create_test_backend().await;
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_http(
+            backend,
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            crate::cache_config::CacheConfig::default(),
+            Arc::new(MockHttpClient),
+        )
+        .await;
+        let own_pn = Jid::pn("15550000001");
+        let own_lid = Jid::lid("100000000000001");
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetId(Some(
+                own_pn.clone(),
+            )))
+            .await;
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetLid(Some(own_lid)))
+            .await;
+        let ab_cache = client.ab_props();
+        ab_cache.begin_generation(1).await;
+        ab_cache
+            .apply_props(
+                false,
+                [
+                    (
+                        abprops::web::GROUP_HISTORY_SEND_DEFAULT_ON.code,
+                        wacore_binary::CompactString::from("1"),
+                    ),
+                    (
+                        abprops::web::GROUP_HISTORY_SEND_AFTER_JOIN.code,
+                        wacore_binary::CompactString::from(if after_join_enabled {
+                            "1"
+                        } else {
+                            "0"
+                        }),
+                    ),
+                    (
+                        abprops::web::GROUP_HISTORY_NEW_USER_THRESHOLD_SECS.code,
+                        wacore_binary::CompactString::from("86400"),
+                    ),
+                    (
+                        abprops::web::GROUP_HISTORY_MESSAGES_TIME_LIMIT_SECS.code,
+                        wacore_binary::CompactString::from("86400"),
+                    ),
+                    (
+                        abprops::web::GROUP_HISTORY_MESSAGE_COUNT_LIMIT.code,
+                        wacore_binary::CompactString::from("50"),
+                    ),
+                ]
+                .into_iter(),
+            )
+            .await;
+        (client, transport, own_pn)
+    }
+
+    async fn answer_history_iq(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        index: usize,
+        build: impl FnOnce(&str) -> Node,
+    ) {
+        let sent = crate::test_utils::decode_sent_iq(transport, index).await;
+        let id = sent
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("an IQ carries an id")
+            .to_string();
+        let node = build(&id);
+        crate::test_utils::answer_iq(client, &id, &node).await;
+    }
+
+    fn synthetic_history_group_query_response(
+        id: &str,
+        group: &Jid,
+        own_pn: &Jid,
+        direct_add_enabled: bool,
+        participant: (&Jid, Option<u64>),
+    ) -> Node {
+        use wacore_binary::builder::NodeBuilder;
+
+        let mut children = vec![
+            NodeBuilder::new("participant")
+                .attr("jid", own_pn)
+                .attr("type", "admin")
+                .build(),
+        ];
+        let mut p = NodeBuilder::new("participant").attr("jid", participant.0);
+        if let Some(join_time) = participant.1 {
+            p = p.attr("join_time", join_time.to_string());
+        }
+        children.push(p.build());
+        if direct_add_enabled {
+            children.push(NodeBuilder::new("group_history").build());
+        }
+        NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", id)
+            .attr("from", group)
+            .children([NodeBuilder::new("group")
+                .attr("id", group.to_string())
+                .attr("subject", "Synthetic History Group")
+                .attr("addressing_mode", "pn")
+                .children(children)
+                .build()])
+            .build()
+    }
+
+    fn synthetic_history_group_props_response(id: &str) -> Node {
+        use wacore_binary::builder::NodeBuilder;
+
+        NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", id)
+            .children([NodeBuilder::new("props")
+                .attr("hash", "synthetic-group-props-hash")
+                .build()])
+            .build()
+    }
+
+    fn prepared_history_retry(
+        group: &Jid,
+        requester: &Jid,
+        message: wa::Message,
+        message_id: &str,
+    ) -> PreparedRetransmission {
+        PreparedRetransmission {
+            scheduled: None,
+            route: RetransmissionRoute::Group,
+            chat: group.clone(),
+            wire_requester: requester.clone(),
+            encryption_jid: requester.clone(),
+            message,
+            message_id: message_id.to_owned(),
+            retry_count: 1,
+            recipient: None,
+            group_info: None,
+            pre_encoded: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn history_retry_fails_closed_without_provenance_or_with_mismatched_scope_or_owner() {
+        let (client, _transport, _own_pn) = setup_history_retry_contract_client(true).await;
+        let group: Jid = "120363021033254960@g.us".parse().unwrap();
+        let other_group: Jid = "120363021033254961@g.us".parse().unwrap();
+        let requester = Jid::pn("15550000002");
+        let now = client.runtime.wall_time_secs_u64();
+        let bundle = synthetic_history_bundle_message(&requester, 1, (now - 60) as i64);
+
+        // 1. Missing provenance (simulates restart or cache eviction) -> fail closed.
+        let err = client
+            .retransmit_message_prepared(prepared_history_retry(
+                &group,
+                &requester,
+                bundle.clone(),
+                "HIST-MISSING-1",
+            ))
+            .await
+            .expect_err("missing provenance must fail closed");
+        assert_retry_prepare_error(
+            &err,
+            &RetryPrepareError::HistoryProvenanceUnavailable.to_string(),
+        );
+
+        // 2. Provenance scoped to a different group does not satisfy this group.
+        client.note_history_payload(
+            other_group,
+            "HIST-SCOPED-1".into(),
+            HistoryPayloadKind::Bundle,
+            crate::features::GroupHistoryShareKind::DirectAdd,
+        );
+        let err = client
+            .retransmit_message_prepared(prepared_history_retry(
+                &group,
+                &requester,
+                bundle.clone(),
+                "HIST-SCOPED-1",
+            ))
+            .await
+            .expect_err("provenance from another group must fail closed");
+        assert_retry_prepare_error(
+            &err,
+            &RetryPrepareError::HistoryProvenanceUnavailable.to_string(),
+        );
+
+        // 3. Kind mismatch (recorded as Notice, retried as Bundle) -> fail closed.
+        client.note_history_payload(
+            group.clone(),
+            "HIST-KIND-1".into(),
+            HistoryPayloadKind::Notice,
+            crate::features::GroupHistoryShareKind::DirectAdd,
+        );
+        let err = client
+            .retransmit_message_prepared(prepared_history_retry(
+                &group,
+                &requester,
+                bundle.clone(),
+                "HIST-KIND-1",
+            ))
+            .await
+            .expect_err("kind mismatch must fail closed");
+        assert_retry_prepare_error(
+            &err,
+            &RetryPrepareError::HistoryPayloadKindMismatch.to_string(),
+        );
+
+        // 4. Nested history payload -> fail closed.
+        let mut nested = wa::Message::default();
+        nested.ephemeral_message = waproto::protobuf::MessageField::some({
+            let mut ext = wa::message::FutureProofMessage::default();
+            ext.message = waproto::protobuf::MessageField::some(bundle.clone());
+            ext
+        });
+        let err = client
+            .retransmit_message_prepared(prepared_history_retry(
+                &group,
+                &requester,
+                nested,
+                "HIST-NESTED-1",
+            ))
+            .await
+            .expect_err("nested history payload must fail closed");
+        assert_retry_prepare_error(
+            &err,
+            &RetryPrepareError::HistoryNestedPayloadNotAllowed.to_string(),
+        );
+
+        // 5. Owner mismatch -> fail closed.
+        client.note_history_payload(
+            group.clone(),
+            "HIST-OWNER-1".into(),
+            HistoryPayloadKind::Bundle,
+            crate::features::GroupHistoryShareKind::DirectAdd,
+        );
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetId(Some(Jid::pn(
+                "15550000099",
+            ))))
+            .await;
+        let err = client
+            .retransmit_message_prepared(prepared_history_retry(
+                &group,
+                &requester,
+                bundle,
+                "HIST-OWNER-1",
+            ))
+            .await
+            .expect_err("owner mismatch must fail closed");
+        assert_retry_prepare_error(&err, &RetryPrepareError::HistoryOwnerMismatch.to_string());
+    }
+
+    #[tokio::test]
+    async fn history_retry_never_switches_modes_when_policy_flags_change() {
+        let group: Jid = "120363021033254962@g.us".parse().unwrap();
+        let requester = Jid::pn("15550000002");
+
+        // Case A: DirectAdd provenance cannot fall back to PostJoin when DirectAdd is disabled.
+        {
+            let (client, transport, own_pn) = setup_history_retry_contract_client(true).await;
+            let now = client.runtime.wall_time_secs_u64();
+            let bundle = synthetic_history_bundle_message(&requester, 1, (now - 60) as i64);
+            client.note_history_payload(
+                group.clone(),
+                "HIST-DIRECT-1".into(),
+                HistoryPayloadKind::Bundle,
+                crate::features::GroupHistoryShareKind::DirectAdd,
+            );
+
+            let base = transport.sent().len();
+            let task = tokio::spawn({
+                let client = client.clone();
+                let group = group.clone();
+                let requester = requester.clone();
+                async move {
+                    client
+                        .retransmit_message_prepared(prepared_history_retry(
+                            &group,
+                            &requester,
+                            bundle,
+                            "HIST-DIRECT-1",
+                        ))
+                        .await
+                }
+            });
+            answer_history_iq(&client, &transport, base, |id| {
+                synthetic_history_group_query_response(
+                    id,
+                    &group,
+                    &own_pn,
+                    false,
+                    (&requester, Some(now - 30)),
+                )
+            })
+            .await;
+            let err = task
+                .await
+                .expect("retry task")
+                .expect_err("DirectAdd must not fall back to PostJoin");
+            assert_retry_prepare_error(&err, "no longer authorized");
+        }
+
+        // Case B: PostJoin provenance cannot switch to DirectAdd when PostJoin is disabled.
+        {
+            let (client, transport, own_pn) = setup_history_retry_contract_client(false).await;
+            let now = client.runtime.wall_time_secs_u64();
+            let bundle = synthetic_history_bundle_message(&requester, 1, (now - 60) as i64);
+            client.note_history_payload(
+                group.clone(),
+                "HIST-POSTJOIN-1".into(),
+                HistoryPayloadKind::Bundle,
+                crate::features::GroupHistoryShareKind::PostJoin,
+            );
+
+            let base = transport.sent().len();
+            let task = tokio::spawn({
+                let client = client.clone();
+                let group = group.clone();
+                let requester = requester.clone();
+                async move {
+                    client
+                        .retransmit_message_prepared(prepared_history_retry(
+                            &group,
+                            &requester,
+                            bundle,
+                            "HIST-POSTJOIN-1",
+                        ))
+                        .await
+                }
+            });
+            answer_history_iq(&client, &transport, base, |id| {
+                synthetic_history_group_query_response(
+                    id,
+                    &group,
+                    &own_pn,
+                    true,
+                    (&requester, Some(now - 30)),
+                )
+            })
+            .await;
+            let err = task
+                .await
+                .expect("retry task")
+                .expect_err("PostJoin must not switch to DirectAdd");
+            assert_retry_prepare_error(&err, "no longer authorized");
+        }
+
+        // Case C: PostJoin provenance still enforces PostJoin join_time threshold even if DirectAdd is enabled.
+        {
+            let (client, transport, own_pn) = setup_history_retry_contract_client(true).await;
+            let now = client.runtime.wall_time_secs_u64();
+            let bundle = synthetic_history_bundle_message(&requester, 1, (now - 60) as i64);
+            client.note_history_payload(
+                group.clone(),
+                "HIST-POSTJOIN-2".into(),
+                HistoryPayloadKind::Bundle,
+                crate::features::GroupHistoryShareKind::PostJoin,
+            );
+
+            let base = transport.sent().len();
+            let task = tokio::spawn({
+                let client = client.clone();
+                let group = group.clone();
+                let requester = requester.clone();
+                async move {
+                    client
+                        .retransmit_message_prepared(prepared_history_retry(
+                            &group,
+                            &requester,
+                            bundle,
+                            "HIST-POSTJOIN-2",
+                        ))
+                        .await
+                }
+            });
+            answer_history_iq(&client, &transport, base, |id| {
+                synthetic_history_group_query_response(
+                    id,
+                    &group,
+                    &own_pn,
+                    true,
+                    (&requester, Some(now.saturating_sub(200_000))),
+                )
+            })
+            .await;
+            answer_history_iq(
+                &client,
+                &transport,
+                base + 1,
+                synthetic_history_group_props_response,
+            )
+            .await;
+            // routing_info_with_freshness(Refresh) also queries the group before audience check
+            answer_history_iq(&client, &transport, base + 2, |id| {
+                synthetic_history_group_query_response(
+                    id,
+                    &group,
+                    &own_pn,
+                    true,
+                    (&requester, Some(now.saturating_sub(200_000))),
+                )
+            })
+            .await;
+            let err = task
+                .await
+                .expect("retry task")
+                .expect_err("PostJoin must enforce new_user_threshold_seconds");
+            assert_retry_prepare_error(
+                &err,
+                &RetryPrepareError::HistoryRecipientLeftGroup.to_string(),
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn history_retry_distinct_notice_and_bundle_validation_bound_to_mode() {
+        let group: Jid = "120363021033254963@g.us".parse().unwrap();
+        let existing_member = Jid::pn("15550000003");
+
+        // PostJoin Notice to an existing group member (no join_time) passes Notice policy
+        // validation and proceeds to Signal session resolution (unlike a Bundle).
+        let (client, transport, own_pn) = setup_history_retry_contract_client(true).await;
+        let notice = synthetic_history_notice_message(&existing_member);
+        client.note_history_payload(
+            group.clone(),
+            "HIST-NOTICE-1".into(),
+            HistoryPayloadKind::Notice,
+            crate::features::GroupHistoryShareKind::PostJoin,
+        );
+
+        let base = transport.sent().len();
+        let task = tokio::spawn({
+            let client = client.clone();
+            let group = group.clone();
+            let existing_member = existing_member.clone();
+            async move {
+                client
+                    .retransmit_message_prepared(prepared_history_retry(
+                        &group,
+                        &existing_member,
+                        notice,
+                        "HIST-NOTICE-1",
+                    ))
+                    .await
+            }
+        });
+        answer_history_iq(&client, &transport, base, |id| {
+            synthetic_history_group_query_response(
+                id,
+                &group,
+                &own_pn,
+                false,
+                (&existing_member, None),
+            )
+        })
+        .await;
+        answer_history_iq(
+            &client,
+            &transport,
+            base + 1,
+            synthetic_history_group_props_response,
+        )
+        .await;
+        answer_history_iq(&client, &transport, base + 2, |id| {
+            synthetic_history_group_query_response(
+                id,
+                &group,
+                &own_pn,
+                false,
+                (&existing_member, None),
+            )
+        })
+        .await;
+        // Fail the subsequent prekey IQ immediately so the test does not wait for IQ timeout.
+        answer_history_iq(&client, &transport, base + 3, |id| {
+            NodeBuilder::new("iq")
+                .attr("type", "error")
+                .attr("id", id)
+                .build()
+        })
+        .await;
+        let err = task
+            .await
+            .expect("retry task")
+            .expect_err("no Signal session is installed in this synthetic client");
+        assert!(
+            !matches!(err, SendError::Internal(ref inner) if inner.is::<RetryPrepareError>()),
+            "PostJoin Notice for a current group member must pass history policy checks, got {err:?}"
+        );
     }
 
     #[tokio::test]
