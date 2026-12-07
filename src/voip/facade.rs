@@ -2122,6 +2122,7 @@ async fn place_call_prepared(
                 video_shared: video_shared.clone(),
                 video_teardown,
                 muted: muted.clone(),
+                host: Arc::downgrade(&client),
                 ended: ended.clone(),
                 media: media.clone(),
             },
@@ -2596,6 +2597,9 @@ pub(crate) struct PendingOutgoing {
     /// Releases the local video endpoints on a terminal teardown or refused upgrade.
     video_teardown: VideoTeardownHook,
     muted: Arc<AtomicBool>,
+    /// The host that placed the call, so the media-connected hook can announce the initial mute
+    /// state from a task of its own.
+    host: std::sync::Weak<dyn DirectCallHost>,
     ended: Arc<EndedFlag>,
     /// The reserved media session. Setup failures publish through it (it owns the public stream
     /// the dormant handle reads), so the reason survives even when the registry entry is already
@@ -2669,6 +2673,30 @@ fn relay_endpoint_from_config(
         // credential says so in the ICE check, which is a far more legible failure than "the
         // integrity key was not UTF-8".
         ice_pwd: String::from_utf8_lossy(&config.integrity_key).into_owned(),
+    })
+}
+
+/// The media-connected hook of an outgoing direct call: the registry's readiness transition, then,
+/// once the answered call's media is up, the announcement of our mute state to the device that
+/// answered (see `direct_control::announce_initial_mute`). The callee does not wait for it before
+/// accepting; it only learns our microphone state from it.
+fn outgoing_media_connected_hook(
+    connected: wacore::voip_control::MediaConnectedHook,
+    host: std::sync::Weak<dyn DirectCallHost>,
+    call_id: &str,
+    generation: u64,
+    muted: Arc<AtomicBool>,
+) -> wacore::voip_control::MediaConnectedHook {
+    let call_id = call_id.to_owned();
+    Box::new(move || {
+        let up = connected();
+        if up && let Some(host) = host.upgrade() {
+            let runtime = host.runtime();
+            runtime.spawn_detached(Box::pin(super::direct_control::announce_initial_mute(
+                host, call_id, generation, muted,
+            )));
+        }
+        up
     })
 }
 
@@ -2759,11 +2787,15 @@ async fn attach_outgoing_relay_host(
         );
         let ctx = wacore::voip_control::MediaOpenContext::builder()
             .audio(pending.audio.clone().into_ports())
-            .on_media_connected(
+            .on_media_connected(outgoing_media_connected_hook(
                 client
                     .call_registry()
                     .direct_media_connected_hook(spec.key.clone()),
-            )
+                pending.host.clone(),
+                call_id,
+                pending.generation,
+                pending.muted.clone(),
+            ))
             .video_channels(video_channels)
             .video_teardown(pending.video_teardown)
             // Re-read at open time, not parked at registration: a rotation the peer announced
@@ -4367,8 +4399,8 @@ impl CallHandle {
     /// future resolves the same way: the microphone is never left live while the peer shows it muted.
     ///
     /// An outgoing call nobody has answered yet is muted locally only: the state belongs to a call
-    /// that does not exist on any of the devices still ringing, and answering does not replay it. Call
-    /// this again once the call is up to announce a state chosen while it rang.
+    /// that does not exist on any of the devices still ringing. Once a device answers and the
+    /// call's media is up, the current state is announced to that device on its own.
     pub async fn set_muted(&self, muted: bool) -> Result<(), CallError> {
         self.ensure_current()?;
         let client = self.upgrade_host()?;
@@ -4380,8 +4412,7 @@ impl CallHandle {
         self.ensure_current()?;
         let Some(target) = self.mute_target() else {
             // Nobody to mislead: a call still ringing has no answered call anywhere to carry the
-            // state. The answer path does not replay it either, so a caller that mutes before the
-            // callee picks up has to set it again once the call is up.
+            // state. The media-connected hook announces it once a device has answered.
             self.muted.store(muted, Ordering::Relaxed);
             return Ok(());
         };
@@ -8784,6 +8815,119 @@ mod tests {
         );
         assert!(handle.is_muted());
         assert_eq!(sends.load(Ordering::SeqCst), 1);
+    }
+
+    fn answered_outgoing_call(client: &Arc<Client>) -> (u64, Jid) {
+        let registry = client.call_registry();
+        let generation = registry.insert(wacore::voip_control::CallSession::new_outgoing(
+            "CID-FACADE",
+            caller(),
+            caller(),
+        ));
+        let device = caller().with_device(3);
+        registry.set_answering_device("CID-FACADE", device.clone());
+        (generation, device)
+    }
+
+    fn initial_mute_hook(
+        client: &Arc<Client>,
+        generation: u64,
+        muted: Arc<AtomicBool>,
+    ) -> wacore::voip_control::MediaConnectedHook {
+        let host: Arc<dyn DirectCallHost> = client.clone();
+        outgoing_media_connected_hook(
+            Box::new(|| true),
+            Arc::downgrade(&host),
+            "CID-FACADE",
+            generation,
+            muted,
+        )
+    }
+
+    async fn sent_mute_state(
+        waiter: crate::client::NodeWaiter<wacore_binary::Node>,
+    ) -> (Jid, String) {
+        let node = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("the initial mute state must be announced")
+            .expect("waiter");
+        let wrapper = node.as_node_ref();
+        let action = &wrapper.children().expect("call action")[0];
+        assert_eq!(action.tag.as_ref(), "mute_v2");
+        (
+            wrapper.attrs().optional_jid("to").expect("to"),
+            action
+                .attrs()
+                .optional_string("mute-state")
+                .expect("mute-state")
+                .into_owned(),
+        )
+    }
+
+    // The caller tells the answering device its microphone state once the call's media is up,
+    // including a mute chosen while the call rang. The callee never waits for it to accept.
+    #[tokio::test]
+    async fn an_answered_outgoing_call_announces_its_initial_mute_state() {
+        for (muted, expected) in [(false, "0"), (true, "1")] {
+            let (client, sends) = make_sending_client().await;
+            let (generation, device) = answered_outgoing_call(&client);
+            let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("call"));
+            assert!(initial_mute_hook(
+                &client,
+                generation,
+                Arc::new(AtomicBool::new(muted))
+            )());
+            let (to, state) = sent_mute_state(waiter).await;
+            assert_eq!(to, device, "addressed to the device that answered");
+            assert_eq!(state, expected);
+            assert_eq!(sends.load(Ordering::SeqCst), 1, "announced once");
+        }
+    }
+
+    // The announcement reads the mute flag only once it holds the call's transition lane, the one
+    // set_muted commits under, so a mute committed while it waited is what goes out. An announcement
+    // that captured the state when media connected would put "0" on the wire after "1".
+    #[tokio::test]
+    async fn the_initial_mute_announcement_cannot_overtake_a_newer_set_muted() {
+        let (client, _sends) = make_sending_client().await;
+        let (generation, _) = answered_outgoing_call(&client);
+        let muted = Arc::new(AtomicBool::new(false));
+        let lane = client.lock_answer_transition("CID-FACADE").await;
+        let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("call"));
+        assert!(initial_mute_hook(&client, generation, muted.clone())());
+        tokio::task::yield_now().await;
+        // What a set_muted(true) commits while it holds the lane.
+        muted.store(true, Ordering::Relaxed);
+        drop(lane);
+        let (_, state) = sent_mute_state(waiter).await;
+        assert_eq!(state, "1");
+    }
+
+    // Only the caller announces: an incoming call's peer already chose to call us, and the callee
+    // states its own mute with set_muted.
+    #[tokio::test]
+    async fn an_incoming_call_does_not_announce_an_initial_mute_state() {
+        let (client, sends) = make_sending_client().await;
+        let generation =
+            client
+                .call_registry()
+                .insert(wacore::voip_control::CallSession::new_incoming(
+                    "CID-FACADE",
+                    caller(),
+                    caller(),
+                ));
+        let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("call"));
+        assert!(initial_mute_hook(
+            &client,
+            generation,
+            Arc::new(AtomicBool::new(false))
+        )());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), waiter)
+                .await
+                .is_err()
+        );
+        assert_eq!(sends.load(Ordering::SeqCst), 0);
     }
 
     // An unmute is only local once the peer has been told, so a caller that drops it mid-send leaves
@@ -14960,6 +15104,10 @@ mod control_only_tests {
             video_shared: video_shared.clone(),
             video_teardown: video_teardown_hook(&video_shared),
             muted: Arc::new(AtomicBool::new(false)),
+            host: {
+                let host: Arc<dyn DirectCallHost> = client.clone();
+                Arc::downgrade(&host)
+            },
             ended: Arc::new(EndedFlag::default()),
             media,
         };
