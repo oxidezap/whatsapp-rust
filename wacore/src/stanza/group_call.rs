@@ -742,7 +742,12 @@ fn parse_group_relay_endpoint(
 ) -> Result<GroupCallRelayEndpoint, GroupCallParseError> {
     let mut attrs = node.attrs();
     let relay_id = required_u32(&mut attrs, "relay_id")?;
-    let token_id = required_u32(&mut attrs, "token_id")?;
+    // A cross-region relay names its token with `xtoken_id` instead; rejecting it would drop
+    // the whole update, relay included. Same fallback as the direct path (#1912).
+    let token_id = match optional_u32(&mut attrs, "token_id")? {
+        Some(token_id) => token_id,
+        None => required_u32(&mut attrs, "xtoken_id")?,
+    };
     let auth_token_id = required_u32(&mut attrs, "auth_token_id")?;
     let relay_name = required_string(&mut attrs, "relay_name")?;
     let domain_name = attrs
@@ -2670,6 +2675,22 @@ mod tests {
             parse_indexed_tokens(&refs, "token"),
             [b"zero".to_vec(), Vec::new(), b"two".to_vec()]
         );
+    }
+
+    #[test]
+    fn cross_region_relay_endpoint_takes_its_xtoken_id() {
+        // As a `group_update` delivered it: one `<te2>` names its token with `xtoken_id` and
+        // carries no `token_id`.
+        let endpoint = NodeBuilder::new("te2")
+            .attr("relay_id", "0")
+            .attr("relay_name", "bsb1c01")
+            .attr("auth_token_id", "0")
+            .attr("c2r_rtt", "7")
+            .attr("xtoken_id", "2")
+            .bytes(vec![1, 2, 3, 4, 0x1f, 0x90])
+            .build();
+        let parsed = parse_group_relay_endpoint(&endpoint.as_node_ref()).expect("endpoint");
+        assert_eq!((parsed.token_id, parsed.auth_token_id), (2, 0));
     }
 
     #[test]
