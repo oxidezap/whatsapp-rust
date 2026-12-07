@@ -4532,11 +4532,24 @@ impl CallHandle {
     /// `UpgradeAccept`/`Enabled` (surfaced as [`CallEvent::PeerVideoStateChanged`]); media flows as
     /// soon as both planes are up. Also the way to start media on a `.video()` call whose builder
     /// endpoints you skipped.
+    ///
+    /// In a group call there is no upgrade to request: the roster owns the media mode, and a
+    /// participant's `<video>` never drives this side's negotiation, so no accept could answer a
+    /// handshake. This does what [`resume_video`](Self::resume_video) does instead: media starts
+    /// ungated, `<video state=1>` is announced and no timeout is armed. The roster must already
+    /// say video.
     pub async fn start_video<S, K>(&self, source: S, sink: K) -> Result<(), CallError>
     where
         S: VideoSource,
         K: VideoSink,
     {
+        if self
+            .client_registry
+            .group_state_if_current(&self.call_id, self.generation)
+            .is_some()
+        {
+            return self.resume_video(source, sink).await;
+        }
         self.begin_video(Arc::new(source), Arc::new(sink), VideoUpgradeRole::Initiate)
             .await
     }
@@ -4733,6 +4746,8 @@ impl CallHandle {
     /// peer's is) with no upgrade outstanding in either direction: a fresh
     /// upgrade belongs on `start_video`, and a pending peer request belongs
     /// on [`accept_video`](Self::accept_video), which answers it explicitly.
+    /// A group call has no peer direction to require, so any inactive
+    /// direction of ours is enough once the roster says video.
     pub async fn resume_video<S, K>(&self, source: S, sink: K) -> Result<(), CallError>
     where
         S: VideoSource,
@@ -13094,6 +13109,155 @@ mod tests {
             handle.video.sink_slot.lock().unwrap().is_none(),
             "the overtaken upgrade must not attach video endpoints"
         );
+        handle.hangup_local().await;
+    }
+
+    /// A group call whose roster already says video, as after another participant
+    /// turned a camera on.
+    fn apply_group_media(client: &Client, transaction_id: u32, media: &str) {
+        let update = GroupCallUpdate::builder()
+            .call_id("CID-FACADE".to_string())
+            .call_creator(caller())
+            .transaction_id(transaction_id)
+            .media(media.to_string())
+            .connected_limit(32)
+            .joinable(true)
+            .av_upgradable(true)
+            .rekey_requested(false)
+            .participants(Vec::new())
+            .build();
+        assert_eq!(
+            client.call_registry().apply_group_update(update),
+            wacore::voip_control::group::GroupStateApply::Applied
+        );
+    }
+
+    /// Start video from a source that counts its drops, and return the `<call>` node sent.
+    async fn start_tracked_video(
+        client: &Client,
+        handle: &CallHandle,
+        drops: &Arc<AtomicUsize>,
+    ) -> wacore_binary::Node {
+        let (frames_tx, frames) = async_channel::unbounded();
+        std::mem::forget(frames_tx);
+        let source = DropTrackedVideoSource {
+            frames,
+            drops: drops.clone(),
+        };
+        let (_, sink) = video_endpoints();
+        let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("call"));
+        handle.start_video(source, sink).await.expect("start_video");
+        let node = waiter.await.expect("video stanza");
+        Arc::unwrap_or_clone(node)
+    }
+
+    /// Run the clock past the 1:1 upgrade timeout and let whatever it woke finish.
+    async fn pass_video_upgrade_timeout() {
+        tokio::time::pause();
+        tokio::task::yield_now().await;
+        tokio::time::advance(VIDEO_UPGRADE_TIMEOUT + Duration::from_secs(1)).await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::resume();
+    }
+
+    fn assert_bare_group_enabled(node: &wacore_binary::Node) {
+        assert_eq!(
+            node.as_node_ref().attrs().optional_string("to").as_deref(),
+            Some("CID-FACADE@call")
+        );
+        let action = call_action_of(node);
+        let ar = action.as_node_ref();
+        assert_eq!(ar.tag, "video");
+        assert_eq!(ar.attrs().optional_string("state").as_deref(), Some("1"));
+        assert_eq!(ar.attrs().optional_string("dec").as_deref(), Some("H264"));
+        assert_eq!(ar.attrs().optional_string("voip_settings"), None);
+    }
+
+    // A participant's `<video>` never reaches the negotiation, so no accept can
+    // answer a handshake here: opening one only arms a timeout that always fires.
+    #[tokio::test]
+    async fn start_video_in_a_video_group_opens_no_upgrade_handshake() {
+        let (client, sends, handle, _relay_keepalive) = sending_handle().await;
+        apply_group_media(&client, 1, "video");
+        let drops = Arc::new(AtomicUsize::new(0));
+
+        let node = start_tracked_video(&client, &handle, &drops).await;
+        let sent = sends.load(Ordering::SeqCst);
+        pass_video_upgrade_timeout().await;
+
+        assert_eq!(drops.load(Ordering::SeqCst), 0, "the source must survive");
+        assert!(handle.video.sink_slot.lock().unwrap().is_some());
+        assert_eq!(sends.load(Ordering::SeqCst), sent, "no cancel may follow");
+        assert_eq!(
+            handle.video_states(),
+            Some((VideoState::Enabled, VideoState::Disabled))
+        );
+        assert_bare_group_enabled(&node);
+        handle.hangup_local().await;
+    }
+
+    #[tokio::test]
+    async fn start_video_in_a_group_re_adds_a_stopped_direction() {
+        let (client, _sends, handle, _relay_keepalive) = sending_handle().await;
+        apply_group_media(&client, 1, "video");
+        let drops = Arc::new(AtomicUsize::new(0));
+        start_tracked_video(&client, &handle, &drops).await;
+        handle.stop_video().await.expect("stop_video");
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let node = start_tracked_video(&client, &handle, &drops).await;
+        pass_video_upgrade_timeout().await;
+
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_bare_group_enabled(&node);
+        handle.hangup_local().await;
+    }
+
+    #[tokio::test]
+    async fn start_video_in_a_group_refuses_to_replace_a_sending_source() {
+        let (client, sends, handle, _relay_keepalive) = sending_handle().await;
+        apply_group_media(&client, 1, "video");
+        let drops = Arc::new(AtomicUsize::new(0));
+        start_tracked_video(&client, &handle, &drops).await;
+        let sent = sends.load(Ordering::SeqCst);
+
+        let (source, sink) = video_endpoints();
+        assert!(matches!(
+            handle.start_video(source, sink).await,
+            Err(CallError::Media("own video direction is already sending"))
+        ));
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert_eq!(sends.load(Ordering::SeqCst), sent);
+        handle.hangup_local().await;
+    }
+
+    #[tokio::test]
+    async fn group_audio_downgrade_releases_video_started_mid_call() {
+        let (client, _sends, handle, _relay_keepalive) = sending_handle().await;
+        apply_group_media(&client, 1, "video");
+        let drops = Arc::new(AtomicUsize::new(0));
+        start_tracked_video(&client, &handle, &drops).await;
+
+        apply_group_media(&client, 2, "audio");
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(handle.video.sink_slot.lock().unwrap().is_none());
+        assert_eq!(
+            handle.video_states(),
+            Some((VideoState::Disabled, VideoState::Disabled))
+        );
+        let (source, sink) = video_endpoints();
+        assert!(matches!(
+            handle.start_video(source, sink).await,
+            Err(CallError::Media(
+                "group media mode does not allow a video upgrade"
+            ))
+        ));
         handle.hangup_local().await;
     }
 

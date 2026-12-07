@@ -2916,6 +2916,10 @@ impl CallRegistry {
     /// on, so one predicate owns both paths and no negotiation refuses both.
     /// A fresh upgrade belongs on begin, and a pending peer request belongs
     /// on [`Self::complete_peer_video_request`], which answers it explicitly.
+    ///
+    /// A group entry needs no active peer: participant `<video>` states never
+    /// feed this negotiation, so `peer_state` says nothing about the call.
+    /// Whether the roster allows video is the caller's check.
     pub fn resume_local_video(&self, call_id: &str, generation: u64) -> Option<VideoState> {
         let mut map = self.active_calls();
         let entry = map
@@ -2927,7 +2931,7 @@ impl CallRegistry {
         }
         let resumable = entry.video.self_state == VideoState::Stopped
             || (entry.video.self_state.is_inactive_for_call_mode()
-                && !entry.video.peer_state.is_inactive_for_call_mode());
+                && (entry.group.is_some() || !entry.video.peer_state.is_inactive_for_call_mode()));
         if !resumable {
             return None;
         }
@@ -6497,6 +6501,30 @@ mod tests {
                 Some((VideoState::Enabled, peer))
             );
         }
+    }
+
+    // No participant state feeds a group's negotiation, so its peer direction
+    // reads disabled in a video group and cannot be what the re-add requires.
+    #[test]
+    fn resume_enables_a_group_direction_without_an_active_peer() {
+        let reg = CallRegistry::new();
+        let generation = reg.insert_group(session("GROUP-CALL"));
+        let mut video = group_update(1);
+        video.media = "video".to_string();
+        assert_eq!(
+            reg.apply_group_update_if_current(video, generation),
+            GroupStateApply::Applied
+        );
+
+        assert_eq!(
+            reg.resume_local_video("GROUP-CALL", generation),
+            Some(VideoState::Disabled)
+        );
+        assert_eq!(
+            reg.video_states("GROUP-CALL", generation),
+            Some((VideoState::Enabled, VideoState::Disabled))
+        );
+        assert_eq!(reg.resume_local_video("GROUP-CALL", generation), None);
     }
 
     // Resume is only the re-add: a fresh upgrade belongs on the begin path,
