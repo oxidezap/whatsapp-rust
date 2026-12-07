@@ -195,6 +195,122 @@ impl IqSpec for PreKeyFetchSpec {
     }
 }
 
+/// Identity Keys Wire Format
+/// ```xml
+/// <!-- Request -->
+/// <iq xmlns="encrypt" type="get" to="s.whatsapp.net" id="...">
+///   <identity>
+///     <user jid="100000000000001@lid"/>
+///   </identity>
+/// </iq>
+///
+/// <!-- Response -->
+/// <iq from="s.whatsapp.net" id="..." type="result">
+///   <list>
+///     <user jid="100000000000001@lid">
+///       <type>[1 byte]</type>
+///       <identity>[32-byte identity public key]</identity>
+///     </user>
+///     <user jid="..."><error code="..." text="..."/></user>
+///   </list>
+/// </iq>
+/// ```
+///
+/// What WhatsApp Web sends for a contact whose identity it does not store
+/// yet, before trusting the contact's signed device list
+/// (`WAWebGetIdentityKeysJob.getAndStoreIdentityKeys`, called from
+/// `WAWebAdvSyncDeviceListApi`). It carries no pre-key and consumes none.
+#[derive(Debug, Clone)]
+pub struct IdentityKeysSpec {
+    pub jids: Vec<Jid>,
+}
+
+impl IdentityKeysSpec {
+    pub fn new(jids: Vec<Jid>) -> Self {
+        Self { jids }
+    }
+}
+
+/// One `<user>` of an identity-keys answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityKeyEntry {
+    pub jid: Jid,
+    pub identity: Result<[u8; 32], IdentityKeyUserError>,
+}
+
+/// A per-user `<error>` inside an otherwise successful identity-keys answer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("identity key refused for user: code={code}, text={text}")]
+pub struct IdentityKeyUserError {
+    pub code: u16,
+    pub text: String,
+}
+
+impl IqSpec for IdentityKeysSpec {
+    type Response = Vec<IdentityKeyEntry>;
+    type Error = PreKeyParseError;
+
+    fn build_iq(&self) -> InfoQuery<'static> {
+        let users = self
+            .jids
+            .iter()
+            .map(|jid| NodeBuilder::new("user").attr("jid", jid).build());
+        InfoQuery::get(
+            "encrypt",
+            Jid::new("", Server::Pn),
+            Some(NodeContent::Nodes(vec![
+                NodeBuilder::new("identity").children(users).build(),
+            ])),
+        )
+    }
+
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        let list = required_child(response, "list")?;
+        let mut entries = Vec::new();
+        for user in list.get_children_by_tag("user") {
+            let jid = user
+                .attrs()
+                .optional_jid("jid")
+                .ok_or(PreKeyParseError::MissingJid)?;
+            if let Some(error) = user.get_optional_child("error") {
+                let mut attrs = error.attrs();
+                entries.push(IdentityKeyEntry {
+                    jid,
+                    identity: Err(IdentityKeyUserError {
+                        code: attrs
+                            .optional_string("code")
+                            .and_then(|code| code.parse().ok())
+                            .unwrap_or(0),
+                        text: attrs
+                            .optional_string("text")
+                            .map(|text| text.into_owned())
+                            .unwrap_or_default(),
+                    }),
+                });
+                continue;
+            }
+            let identity = required_child(user, "identity")?;
+            let identity: [u8; 32] = match identity.content.as_ref() {
+                Some(NodeContentRef::Bytes(bytes)) => {
+                    bytes
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| PreKeyParseError::InvalidLength {
+                            name: "identity",
+                            length: 32,
+                        })?
+                }
+                _ => return Err(PreKeyParseError::MissingBytes("identity")),
+            };
+            entries.push(IdentityKeyEntry {
+                jid,
+                identity: Ok(identity),
+            });
+        }
+        Ok(entries)
+    }
+}
+
 /// Digest Key Bundle Wire Format
 /// ```xml
 /// <!-- Request -->
@@ -967,6 +1083,87 @@ impl ProtocolNode for PreKeyBundleUserNode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_keys_spec_asks_identity_without_key_or_reason() {
+        let jid: Jid = "100000000000001@lid".parse().unwrap();
+        let iq = IdentityKeysSpec::new(vec![jid.clone()]).build_iq();
+        assert_eq!(iq.namespace, "encrypt");
+        assert_eq!(iq.query_type, crate::request::InfoQueryType::Get);
+        let Some(NodeContent::Nodes(nodes)) = &iq.content else {
+            panic!("Expected NodeContent::Nodes");
+        };
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].tag, "identity");
+        let users: Vec<_> = nodes[0].get_children_by_tag("user").collect();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].attrs().optional_jid("jid"), Some(jid));
+        assert!(users[0].attrs().optional_string("reason").is_none());
+    }
+
+    #[test]
+    fn identity_keys_spec_reads_keys_and_per_user_errors() {
+        let ok: Jid = "100000000000001@lid".parse().unwrap();
+        let refused: Jid = "100000000000002@lid".parse().unwrap();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("list")
+                .children([
+                    NodeBuilder::new("user")
+                        .attr("jid", &ok)
+                        .children([
+                            NodeBuilder::new("type").bytes(vec![5]).build(),
+                            NodeBuilder::new("identity").bytes(vec![7; 32]).build(),
+                        ])
+                        .build(),
+                    NodeBuilder::new("user")
+                        .attr("jid", &refused)
+                        .children([NodeBuilder::new("error")
+                            .attr("code", "404")
+                            .attr("text", "item-not-found")
+                            .build()])
+                        .build(),
+                ])
+                .build()])
+            .build();
+        let entries = IdentityKeysSpec::new(vec![ok.clone(), refused.clone()])
+            .parse_response(&response.as_node_ref())
+            .unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                IdentityKeyEntry {
+                    jid: ok,
+                    identity: Ok([7; 32]),
+                },
+                IdentityKeyEntry {
+                    jid: refused,
+                    identity: Err(IdentityKeyUserError {
+                        code: 404,
+                        text: "item-not-found".into(),
+                    }),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn identity_keys_spec_rejects_a_short_identity() {
+        let jid: Jid = "100000000000001@lid".parse().unwrap();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("list")
+                .children([NodeBuilder::new("user")
+                    .attr("jid", &jid)
+                    .children([NodeBuilder::new("identity").bytes(vec![7; 31]).build()])
+                    .build()])
+                .build()])
+            .build();
+        assert!(matches!(
+            IdentityKeysSpec::new(vec![jid]).parse_response(&response.as_node_ref()),
+            Err(PreKeyParseError::InvalidLength { .. })
+        ));
+    }
 
     #[test]
     fn test_prekey_count_spec_build_iq() {

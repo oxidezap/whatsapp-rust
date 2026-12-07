@@ -11,7 +11,8 @@ use log;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use wacore::iq::prekeys::{
-    DigestKeyBundleSpec, PreKeyCountSpec, PreKeyFetchReason, PreKeyFetchSpec, PreKeyUploadSpec,
+    DigestKeyBundleSpec, IdentityKeysSpec, PreKeyCountSpec, PreKeyFetchReason, PreKeyFetchSpec,
+    PreKeyUploadSpec,
 };
 use wacore::libsignal::protocol::{IdentityKey, KeyPair, PreKeyBundle, PublicKey};
 use wacore::libsignal::store::record_helpers::encode_pre_key_record_to;
@@ -605,6 +606,23 @@ impl Client {
             .await
     }
 
+    /// Cold bootstrap asks for the identity alone, as WhatsApp Web does before
+    /// trusting an unknown contact's signed device list. Since 2026-12-07 the
+    /// server answers the old single-primary pre-key fetch for this with 400.
+    async fn query_account_identity_key(
+        &self,
+        primary: &Jid,
+    ) -> Result<[u8; 32], AdvIdentityQueryError> {
+        let entries = self
+            .execute(IdentityKeysSpec::new(vec![primary.clone()]))
+            .await?;
+        entries
+            .into_iter()
+            .find(|entry| entry.jid.to_non_ad() == primary.to_non_ad())
+            .and_then(|entry| entry.identity.ok())
+            .ok_or_else(|| AdvPrimaryBundleError::Missing.into())
+    }
+
     /// Fetch and authenticate a primary without installing it. Cold bootstrap
     /// and rotation recovery decide separately whether it may become trusted.
     #[inline(never)]
@@ -868,7 +886,7 @@ impl Client {
             return Ok(identity);
         }
         let epoch = self.signal_cache.identity_continuity.primary_snapshot();
-        let key = self.query_adv_account_identity(primary, None).await?;
+        let key = self.query_account_identity_key(primary).await?;
         drop(query);
         let address = primary.to_protocol_address();
         let lock = self.session_lock_for(address.as_str()).await;
@@ -1866,7 +1884,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adv_bootstrap_authenticates_primary_prekeys_before_persisting_trust() {
+    async fn adv_bootstrap_fetches_primary_identity_before_persisting_trust() {
         use wacore::iq::prekeys::PreKeyBundleUserNode;
         use wacore::libsignal::protocol::{IdentityKey, KeyPair, PreKeyBundle};
         use wacore::protocol::ProtocolNode;
@@ -1932,7 +1950,7 @@ mod tests {
             assert_eq!(
                 request
                     .get()
-                    .get_optional_child("key")
+                    .get_optional_child("identity")
                     .unwrap()
                     .get_optional_child("user")
                     .unwrap()
@@ -1961,9 +1979,20 @@ mod tests {
                 IdentityKey::new(account.public_key),
             )
             .unwrap();
-            let user = PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
-                .unwrap()
-                .into_node();
+            // The identity query carries no signature; a refused user is the failure.
+            let user = if valid {
+                PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
+                    .unwrap()
+                    .into_node()
+            } else {
+                NodeBuilder::new("user")
+                    .attr("jid", &primary)
+                    .children([NodeBuilder::new("error")
+                        .attr("code", "404")
+                        .attr("text", "item-not-found")
+                        .build()])
+                    .build()
+            };
             let response = NodeBuilder::new("iq")
                 .attr("id", id.as_str())
                 .attr("type", "result")

@@ -104,7 +104,7 @@ async fn hosted_and_ordinary_companions_share_one_canonical_cold_bootstrap() {
         let iq = decode_sent_iq(&transport, 0).await;
         let node = iq.get();
         let requested = node
-            .get_optional_child("key")
+            .get_optional_child("identity")
             .unwrap()
             .get_optional_child("user")
             .unwrap()
@@ -370,9 +370,20 @@ async fn answer(client: &Arc<Client>, id: &str, primary: &Jid, account: &KeyPair
         IdentityKey::new(account.public_key),
     )
     .unwrap();
-    let user = PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
-        .unwrap()
-        .into_node();
+    // The identity query carries no signature; a refused user is the failure.
+    let user = if valid {
+        PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
+            .unwrap()
+            .into_node()
+    } else {
+        NodeBuilder::new("user")
+            .attr("jid", primary)
+            .children([NodeBuilder::new("error")
+                .attr("code", "404")
+                .attr("text", "item-not-found")
+                .build()])
+            .build()
+    };
     // Exercise the actual IQ correlator, not direct waiter completion.
     client
         .process_node(node_to_owned_ref(
@@ -385,9 +396,9 @@ async fn answer(client: &Arc<Client>, id: &str, primary: &Jid, account: &KeyPair
         .await;
 }
 
-/// Concurrent callers share both authenticated success and signature failure without a second IQ.
+/// Concurrent callers share both success and a per-user refusal without a second IQ.
 #[tokio::test]
-async fn adv_bootstrap_shares_success_and_invalid_signature_without_refetching() {
+async fn adv_bootstrap_shares_success_and_refusal_without_refetching() {
     for valid in [true, false] {
         let (client, transport) = create_iq_test_client().await;
         let primary = Jid::pn("12025550170");

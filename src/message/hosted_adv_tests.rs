@@ -263,7 +263,7 @@ async fn hosted_adv_does_not_borrow_paired_trust_from_the_other_addressing_famil
         let iq = crate::test_utils::decode_sent_iq(&transport, 0).await;
         let node = iq.get();
         let requested = node
-            .get_optional_child("key")
+            .get_optional_child("identity")
             .unwrap()
             .get_optional_child("user")
             .unwrap()
