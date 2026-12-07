@@ -1039,6 +1039,21 @@ pub fn decode_plaintext_view(
     wa::MessageView::decode_view(plaintext_slice).map_err(PlaintextDecodeError::Decode)
 }
 
+/// Check a self-sent message for a WASA distribution without materializing its protobuf.
+pub fn contains_wasa_root_distribution(message: &[u8]) -> bool {
+    use waproto::tags::message::ROOT_SECRET_DISTRIBUTE_MESSAGE;
+    contains_nested_message_field(message, &[ROOT_SECRET_DISTRIBUTE_MESSAGE]).unwrap_or(false)
+        || contains_nested_message_field(
+            message,
+            &[
+                TAG_DEVICE_SENT_MESSAGE,
+                TAG_DSM_MESSAGE,
+                ROOT_SECRET_DISTRIBUTE_MESSAGE,
+            ],
+        )
+        .unwrap_or(false)
+}
+
 /// Decode a plaintext buffer into a self-contained protobuf view.
 pub fn decode_plaintext_owned_view(
     padded_plaintext: Vec<u8>,

@@ -3918,7 +3918,7 @@ fn client_size_pins_runtime_cache_config_saving() {
     // a word to Client compared with the original single-permit design.
     expected += size_of::<usize>();
     // Focused WASA root manager lives behind a Box to keep Client's inline layout compact.
-    expected += size_of::<Box<wasa::WasaRootManager>>();
+    expected += size_of::<Arc<wasa::WasaRootManager>>();
     // This checkpoint exists only in test builds and must not raise the production base.
     expected += size_of::<std::sync::Mutex<Option<oneshot::Sender<()>>>>();
     eprintln!(

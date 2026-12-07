@@ -201,6 +201,7 @@ enum MigrationDecryptResult {
     Decrypted,
     /// Server redelivered an already-processed message.
     Duplicate,
+    Deferred,
     /// Migration didn't apply, or applied and the retry still failed; the
     /// caller sends a retry receipt either way.
     ///

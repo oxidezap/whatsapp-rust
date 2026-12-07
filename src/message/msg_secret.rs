@@ -25,6 +25,111 @@ pub(super) fn msmsg_failure_reason(
     }
 }
 
+pub(super) const WASA_RECEIVE_COMMIT: &str = "WASA root publication";
+
+pub(super) struct WasaReceiveCommit {
+    roots: Arc<crate::client::wasa::WasaRootManager>,
+    persistence: Arc<crate::store::persistence_manager::PersistenceManager>,
+    info: Arc<MessageInfo>,
+    padding_version: u8,
+}
+
+impl WasaReceiveCommit {
+    pub(super) fn new(client: &Client, info: &Arc<MessageInfo>, padding_version: u8) -> Self {
+        Self {
+            roots: Arc::clone(&client.wasa),
+            persistence: Arc::clone(&client.persistence_manager),
+            info: Arc::clone(info),
+            padding_version,
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl wacore::libsignal::protocol::ReceivePlaintextCommit for WasaReceiveCommit {
+    async fn commit_plaintext(&self, plaintext: &[u8]) -> Result<(), SignalProtocolError> {
+        let Ok(unpadded) =
+            wacore::messages::MessageUtils::unpad_message_ref(plaintext, self.padding_version)
+        else {
+            return Ok(());
+        };
+        if !wacore::messages::contains_wasa_root_distribution(unpadded) {
+            return Ok(());
+        }
+        let Ok(message) = waproto::codec::message_decode(unpadded) else {
+            return Ok(());
+        };
+        let Some((target, secret)) = live_wasa_root(&message, &self.info) else {
+            return Ok(());
+        };
+        let info = &self.info;
+        let own_sender = self
+            .persistence
+            .get_device_snapshot()
+            .lid
+            .as_ref()
+            .map(|jid| jid.to_non_ad())
+            .unwrap_or_else(|| info.source.sender.to_non_ad());
+        let timestamp = info.timestamp.as_secs();
+        let update = wacore::store::traits::WasaRootUpdate::Live {
+            root_id: info.id.to_string(),
+            sender_jid: own_sender.to_string(),
+            secret,
+            live_ts: timestamp,
+        };
+        self.roots
+            .apply_update(
+                self.persistence.backend().as_ref(),
+                &target.to_string(),
+                update,
+                timestamp,
+            )
+            .await
+            .map_err(|error| {
+                SignalProtocolError::ApplicationCallbackError(WASA_RECEIVE_COMMIT, Box::new(error))
+            })
+    }
+}
+
+fn live_wasa_root(
+    message: &wa::Message,
+    info: &MessageInfo,
+) -> Option<(Jid, wacore::store::traits::MessageSecret)> {
+    use wacore::proto_helpers::MessageExt;
+
+    if !info.source.is_from_me || info.id.is_empty() || message.is_forwarded() {
+        return None;
+    }
+    let inner = message
+        .device_sent_message
+        .as_option()
+        .and_then(|device| device.message.as_option());
+    let target = message
+        .root_secret_distribute_message
+        .as_option()
+        .and_then(|dist| dist.chat_jid.as_deref())
+        .or_else(|| {
+            inner?
+                .root_secret_distribute_message
+                .as_option()?
+                .chat_jid
+                .as_deref()
+        })?;
+    let target: Jid = target.parse().ok()?;
+    if target.server != wacore_binary::Server::Bot || target.user.is_empty() {
+        return None;
+    }
+    let bytes = message
+        .message_context_info
+        .as_option()
+        .or_else(|| inner?.message_context_info.as_option())?
+        .message_secret
+        .as_deref()?;
+    let secret = wacore::store::traits::MessageSecret::try_from(bytes).ok()?;
+    Some((target.to_non_ad(), secret))
+}
+
 impl Client {
     /// Capture embedded `MessageContextInfo.message_secret` for add-on
     /// decrypts. Bot DMs keep the legacy LID key as a second entry.
@@ -54,53 +159,8 @@ impl Client {
             return;
         }
 
-        // WASA root secret distributed live via RootSecretDistributeMessage (from me).
-        let distribute_chat = if info.source.is_from_me {
-            msg.root_secret_distribute_message
-                .as_option()
-                .and_then(|r| r.chat_jid.as_deref())
-                .or_else(|| {
-                    msg.device_sent_message
-                        .as_option()
-                        .and_then(|d| d.message.as_option())
-                        .and_then(|inner| inner.root_secret_distribute_message.as_option())
-                        .and_then(|r| r.chat_jid.as_deref())
-                })
-        } else {
-            None
-        };
-        if let Some(target_chat_str) = distribute_chat
-            && let Ok(target_chat) = target_chat_str.parse::<Jid>()
-            && target_chat.server == wacore_binary::Server::Bot
-            && !target_chat.user.is_empty()
-            && !info.id.is_empty()
-            && let Ok(secret) = wacore::store::traits::MessageSecret::try_from(secret_bytes)
-        {
-            let target_non_ad = target_chat.to_non_ad();
-            let own_sender = self
-                .lid()
-                .map(|j| j.to_non_ad())
-                .unwrap_or_else(|| info.source.sender.to_non_ad());
-            let now = info.timestamp.as_secs();
-            let target_str = target_non_ad.to_string();
-            let backend = self.persistence_manager.backend();
-            let update = wacore::store::traits::WasaRootUpdate::Live {
-                root_id: info.id.to_string(),
-                sender_jid: own_sender.to_string(),
-                secret,
-                live_ts: now,
-            };
-            if let Err(err) = self
-                .wasa
-                .apply_update(backend.as_ref(), &target_str, update, now)
-                .await
-            {
-                warn!(
-                    target: "Client/MsgSecret",
-                    "Failed to persist live WASA root secret for {}: {err}",
-                    target_non_ad.observe()
-                );
-            }
+        // The Signal receive commit owns live WASA distributions.
+        if live_wasa_root(msg, info).is_some() {
             return;
         }
         let chat_is_bot = info.source.chat.is_bot();
@@ -1259,6 +1319,18 @@ mod wasa_live_root_tests {
         (msg, info)
     }
 
+    async fn commit_test_wasa_distribution(
+        client: &Arc<Client>,
+        msg: &wa::Message,
+        info: &Arc<MessageInfo>,
+    ) -> Result<(), SignalProtocolError> {
+        use wacore::libsignal::protocol::ReceivePlaintextCommit as _;
+        let padded = wacore::messages::MessageUtils::encode_and_pad(msg);
+        WasaReceiveCommit::new(client, info, 2)
+            .commit_plaintext(&padded)
+            .await
+    }
+
     #[tokio::test]
     async fn live_wasa_root_rejects_older_resend_and_survives_write_failures() {
         let bot_jid = format!("{}@bot", crate::client::MUSE_BOT_USER);
@@ -1274,9 +1346,9 @@ mod wasa_live_root_tests {
             .await;
 
         let (msg_new, info_new) = make_distribute_msg(&bot_jid, "LIVE-NEW", 200, 0x22, true);
-        client
-            .maybe_capture_inbound_msg_secret(&msg_new, &info_new)
-            .await;
+        commit_test_wasa_distribution(&client, &msg_new, &info_new)
+            .await
+            .unwrap();
         assert_eq!(
             client
                 .wasa
@@ -1286,9 +1358,9 @@ mod wasa_live_root_tests {
         );
 
         let (msg_old, info_old) = make_distribute_msg(&bot_jid, "LIVE-OLD", 100, 0x11, false);
-        client
-            .maybe_capture_inbound_msg_secret(&msg_old, &info_old)
-            .await;
+        commit_test_wasa_distribution(&client, &msg_old, &info_old)
+            .await
+            .unwrap();
         assert_eq!(
             client
                 .wasa
@@ -1321,22 +1393,26 @@ mod wasa_live_root_tests {
             .await;
 
         let (msg_prev, info_prev) = make_distribute_msg(&bot_jid, "ROOT-PREV", 150, 0x21, false);
-        secret_fail_client
-            .maybe_capture_inbound_msg_secret(&msg_prev, &info_prev)
-            .await;
+        commit_test_wasa_distribution(&secret_fail_client, &msg_prev, &info_prev)
+            .await
+            .unwrap();
         assert_eq!(secret_fail_client.wasa.db_failure_count(), 0);
 
         fail_update.store(true, Ordering::SeqCst);
         let (msg_fail, info_fail) = make_distribute_msg(&bot_jid, "ROOT-FAIL", 300, 0x33, false);
-        secret_fail_client
-            .maybe_capture_inbound_msg_secret(&msg_fail, &info_fail)
-            .await;
+        assert!(
+            commit_test_wasa_distribution(&secret_fail_client, &msg_fail, &info_fail)
+                .await
+                .is_err()
+        );
         assert_eq!(secret_fail_client.wasa.db_failure_count(), 1);
         let (msg_newest, info_newest) =
             make_distribute_msg(&bot_jid, "ROOT-NEWEST", 400, 0x44, false);
-        secret_fail_client
-            .maybe_capture_inbound_msg_secret(&msg_newest, &info_newest)
-            .await;
+        assert!(
+            commit_test_wasa_distribution(&secret_fail_client, &msg_newest, &info_newest)
+                .await
+                .is_err()
+        );
         assert_eq!(secret_fail_client.wasa.db_failure_count(), 2);
         assert_eq!(
             secret_fail_client
@@ -1358,6 +1434,9 @@ mod wasa_live_root_tests {
                 .is_err()
         );
         fail_update.store(false, Ordering::SeqCst);
+        commit_test_wasa_distribution(&secret_fail_client, &msg_newest, &info_newest)
+            .await
+            .unwrap();
         let wrapped = secret_fail_client
             .encrypt_wasa_message(&bot, "M-RECOVERED", &prompt, None)
             .await
@@ -1374,9 +1453,9 @@ mod wasa_live_root_tests {
         // Part 3: Fallback PN write when LID is initially unset must still hydrate on later LID read.
         let pn_client = crate::test_utils::create_test_client().await;
         let (msg_pn, info_pn) = make_distribute_msg(&bot_jid, "ROOT-PN", 250, 0x55, false);
-        pn_client
-            .maybe_capture_inbound_msg_secret(&msg_pn, &info_pn)
-            .await;
+        commit_test_wasa_distribution(&pn_client, &msg_pn, &info_pn)
+            .await
+            .unwrap();
         pn_client
             .persistence_manager
             .modify_device(|d| {
@@ -1419,7 +1498,9 @@ mod wasa_live_root_tests {
             tasks.push(tokio::spawn(async move {
                 let (msg, info) =
                     make_distribute_msg(&bot, &format!("LIVE-{i}"), 100 + i, i as u8, false);
-                c_live.maybe_capture_inbound_msg_secret(&msg, &info).await;
+                commit_test_wasa_distribution(&c_live, &msg, &info)
+                    .await
+                    .unwrap();
             }));
 
             let c_app = Arc::clone(&client);

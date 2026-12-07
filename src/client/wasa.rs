@@ -4,18 +4,16 @@ use crate::send::{SendError, SendInternalError};
 use crate::store::traits::Backend;
 use async_lock::{Mutex as AsyncMutex, MutexGuardArc};
 use portable_atomic::{AtomicU64, Ordering};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use wacore::store::traits::{
     MessageSecret, WasaHydratedRoot, WasaRootState, WasaRootUpdate, WasaSelectedRoot,
 };
 use wacore_binary::{Jid, Server};
 
-const MAX_PENDING_ROOT_UPDATES: usize = 32;
-
 enum CachedWasaRoot {
     Ready(WasaHydratedRoot),
-    Pending(VecDeque<Arc<PendingRootUpdate>>),
+    Pending(Arc<PendingRootUpdate>),
 }
 
 struct PendingRootUpdate {
@@ -61,7 +59,7 @@ impl WasaRootManager {
                 CachedWasaRoot::Ready(root) => {
                     history += root.state.history.known.len() + root.state.history.retired.len();
                 }
-                CachedWasaRoot::Pending(queue) => pending += queue.len(),
+                CachedWasaRoot::Pending(_) => pending += 1,
             }
         }
         let root_count = roots.len();
@@ -119,39 +117,14 @@ impl WasaRootManager {
             .insert(bot_jid.to_owned(), value);
     }
 
-    fn queue_update(
-        &self,
-        bot_jid: &str,
-        update: WasaRootUpdate,
-        received_at: i64,
-    ) -> Result<(), Arc<PendingRootUpdate>> {
-        let mut roots = self.roots.write().unwrap_or_else(|p| p.into_inner());
-        let cached = roots
-            .entry(bot_jid.to_owned())
-            .or_insert_with(|| CachedWasaRoot::Pending(VecDeque::new()));
-        let pending = Arc::new(PendingRootUpdate {
-            update,
-            received_at,
-        });
-        if let CachedWasaRoot::Pending(queue) = cached {
-            if queue.len() >= MAX_PENDING_ROOT_UPDATES {
-                return Err(pending);
-            }
-            queue.push_back(pending);
-        } else {
-            *cached = CachedWasaRoot::Pending(VecDeque::from([pending]));
-        }
-        Ok(())
-    }
-
-    fn next_pending(&self, bot_jid: &str) -> Option<Arc<PendingRootUpdate>> {
+    fn pending(&self, bot_jid: &str) -> Option<Arc<PendingRootUpdate>> {
         match self
             .roots
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(bot_jid)
         {
-            Some(CachedWasaRoot::Pending(queue)) => queue.front().cloned(),
+            Some(CachedWasaRoot::Pending(pending)) => Some(Arc::clone(pending)),
             _ => None,
         }
     }
@@ -161,7 +134,7 @@ impl WasaRootManager {
         backend: &dyn Backend,
         bot_jid: &str,
     ) -> wacore::store::error::Result<()> {
-        while let Some(pending) = self.next_pending(bot_jid) {
+        if let Some(pending) = self.pending(bot_jid) {
             let result = match backend
                 .apply_wasa_root_update(bot_jid, &pending.update, pending.received_at)
                 .await
@@ -172,15 +145,7 @@ impl WasaRootManager {
                     return Err(err);
                 }
             };
-            let mut roots = self.roots.write().unwrap_or_else(|p| p.into_inner());
-            if let Some(cached) = roots.get_mut(bot_jid)
-                && let CachedWasaRoot::Pending(queue) = cached
-            {
-                queue.pop_front();
-                if queue.is_empty() {
-                    *cached = CachedWasaRoot::Ready(result.hydrated);
-                }
-            }
+            self.set_cached(bot_jid, CachedWasaRoot::Ready(result.hydrated));
         }
         Ok(())
     }
@@ -222,12 +187,23 @@ impl WasaRootManager {
             return Ok(());
         }
 
-        // Live delivery has no retry cursor, so queue it before awaiting storage.
-        if let Err(pending) = self.queue_update(bot_jid, update, now) {
-            // AppState retries from its uncommitted cursor if this drain fails.
-            self.commit_pending(backend, bot_jid).await?;
-            self.set_cached(bot_jid, CachedWasaRoot::Pending(VecDeque::from([pending])));
+        // The pending write may have committed just before cancellation. Its
+        // replay must precede any newer update or send. A new update's caller
+        // keeps ownership until this method succeeds.
+        let replaying = self
+            .pending(bot_jid)
+            .is_some_and(|pending| pending.update == update);
+        self.commit_pending(backend, bot_jid).await?;
+        if replaying {
+            return Ok(());
         }
+        self.set_cached(
+            bot_jid,
+            CachedWasaRoot::Pending(Arc::new(PendingRootUpdate {
+                update,
+                received_at: now,
+            })),
+        );
         self.commit_pending(backend, bot_jid).await
     }
 
@@ -297,102 +273,46 @@ fn selected_root(
 mod tests {
     use super::*;
 
-    #[test]
-    fn pressure_does_not_replace_valid_live_with_inactive_root() {
-        use wacore::store::traits::WasaAppStateRootEntry;
+    #[tokio::test]
+    async fn a_failed_write_keeps_one_pending_root_until_replayed() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::AtomicBool;
 
         let manager = WasaRootManager::new();
         let bot = "1@bot";
-        let app = WasaRootUpdate::AppState {
-            sender_jid: "123@lid".into(),
-            entries: vec![WasaAppStateRootEntry {
-                id: "inactive".into(),
-                secret: MessageSecret::from_bytes([1; 32]),
-                epoch: 1,
-                is_active: false,
-            }],
-        };
-        let live = |root_id: &str, live_ts| WasaRootUpdate::Live {
-            root_id: root_id.into(),
+        let failing = Arc::new(AtomicBool::new(true));
+        let (mut backend, _) = ProbeBackend::new();
+        backend.fail_before_method = Some(("apply_wasa_root_update", Arc::clone(&failing)));
+        let live = |id: &str, timestamp| WasaRootUpdate::Live {
+            root_id: id.into(),
             sender_jid: "123@lid".into(),
             secret: MessageSecret::from_bytes([2; 32]),
-            live_ts,
+            live_ts: timestamp,
         };
-        let state = WasaRootState::apply_transition(None, &app)
-            .new_state
-            .unwrap();
-        assert!(manager.queue_update(bot, app, 0).is_ok());
-        for ts in 1..MAX_PENDING_ROOT_UPDATES as i64 - 1 {
-            assert!(
-                manager
-                    .queue_update(bot, live(&format!("valid-{ts}"), ts), ts)
-                    .is_ok()
-            );
-        }
-        let valid = live("valid-last", 100);
-        assert!(WasaRootState::apply_transition(Some(&state), &valid).accepted);
-        assert!(!WasaRootState::apply_transition(Some(&state), &live("inactive", 101)).accepted);
-        assert!(manager.queue_update(bot, valid.clone(), 100).is_ok());
-        let _ = manager.queue_update(bot, live("inactive", 101), 101);
-        let roots = manager.roots.read().unwrap();
-        let CachedWasaRoot::Pending(queue) = &roots[bot] else {
-            panic!("expected pending")
-        };
-        assert!(queue.iter().any(|item| item.update == valid));
-    }
-
-    #[test]
-    fn memory_counts_track_pending_roots_and_locks() {
-        let manager = WasaRootManager::new();
-        let lock = manager.bot_lock("1@bot");
-        let update = WasaRootUpdate::Live {
-            root_id: "root".into(),
-            sender_jid: "123@lid".into(),
-            secret: MessageSecret::from_bytes([2; 32]),
-            live_ts: 1,
-        };
-        assert!(manager.queue_update("1@bot", update, 1).is_ok());
+        let first = live("first", 1);
+        let next = live("next", 2);
+        assert!(
+            manager
+                .apply_update(&backend, bot, first.clone(), 1)
+                .await
+                .is_err()
+        );
+        assert!(
+            manager
+                .apply_update(&backend, bot, next.clone(), 2)
+                .await
+                .is_err()
+        );
         assert_eq!(manager.memory_counts(), (1, 1, 0, 1));
-        drop(lock);
-        manager.clear_cache("1@bot");
-        assert_eq!(manager.memory_counts(), (0, 0, 0, 0));
-    }
+        assert_eq!(manager.pending(bot).unwrap().update, first);
+        assert!(manager.cached(bot).is_none());
 
-    #[test]
-    fn wasa_pending_queue_preserves_order_and_caps_updates() {
-        use wacore::store::traits::WasaAppStateRootEntry;
-
-        let manager = WasaRootManager::new();
-        let bot = "1@bot";
-        let authoritative = |epoch| WasaRootUpdate::AppState {
-            sender_jid: "123@lid".into(),
-            entries: vec![WasaAppStateRootEntry {
-                id: format!("root-{epoch}"),
-                secret: MessageSecret::from_bytes([1; 32]),
-                epoch,
-                is_active: true,
-            }],
-        };
-        let live = |live_ts| WasaRootUpdate::Live {
-            root_id: format!("live-{live_ts}"),
-            sender_jid: "123@lid".into(),
-            secret: MessageSecret::from_bytes([2; 32]),
-            live_ts,
-        };
-
-        assert!(manager.queue_update(bot, authoritative(1), 1).is_ok());
-        for ts in 1..MAX_PENDING_ROOT_UPDATES as i64 {
-            assert!(manager.queue_update(bot, live(ts), ts).is_ok());
-        }
-        assert!(manager.queue_update(bot, authoritative(2), 100).is_err());
-
-        let roots = manager.roots.read().unwrap();
-        let CachedWasaRoot::Pending(queue) = &roots[bot] else {
-            panic!("expected staged updates");
-        };
-        assert_eq!(queue.len(), MAX_PENDING_ROOT_UPDATES);
-        assert_eq!(queue.front().unwrap().update, authoritative(1));
-        assert_eq!(queue.back().unwrap().update, live(31));
+        failing.store(false, Ordering::SeqCst);
+        manager.apply_update(&backend, bot, next, 2).await.unwrap();
+        let stored = manager.cached(bot).unwrap();
+        assert_eq!(stored.state.active.unwrap().root_id, "next");
+        assert_eq!(stored.state.history.known.len(), 2);
+        assert_eq!(manager.memory_counts(), (1, 0, 2, 1));
     }
 
     #[test]
