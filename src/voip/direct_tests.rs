@@ -1762,3 +1762,31 @@ async fn a_group_offer_notice_needs_group_support() {
         Err(CallError::Media(_))
     ));
 }
+
+#[tokio::test]
+async fn a_typed_child_after_the_dispatched_action_does_not_take_the_ack() {
+    let host = Host::new();
+    let node = NodeBuilder::new("call")
+        .attr("from", peer())
+        .attr("id", "MIXED-ACTIONS")
+        .attr("t", "1700000001")
+        .children([
+            NodeBuilder::new("terminate")
+                .attr("call-id", "MIXED-CALL")
+                .attr("call-creator", peer())
+                .build(),
+            NodeBuilder::new("screen_share")
+                .attr("call-id", "MIXED-CALL")
+                .attr("call-creator", peer())
+                .attr("state", "1")
+                .build(),
+        ])
+        .build();
+    let ingested = direct::ingest_call(host.clone(), &node.as_node_ref())
+        .await
+        .expect("ingest");
+    // The parser dispatches the terminate; the trailing screen_share is never applied, so the
+    // host's generic ack is the right one and no typed screen_share ack goes out.
+    assert_eq!(ingested.ack, direct::AckOwnership::Host);
+    assert!(host.sent.lock().unwrap().is_empty());
+}

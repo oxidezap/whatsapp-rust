@@ -91,30 +91,35 @@ pub(crate) fn needs_group_host(host: &dyn DirectCallHost, call: &IncomingCall) -
         || host.call_registry().is_group_call(call.action.call_id())
 }
 
-/// The action child whose ack must be typed, if this stanza carries one.
+/// The action the parser dispatches: the first child with a recognized action tag, skipping
+/// unknown children before it.
+fn dispatched_action<'a>(nr: &'a NodeRef<'_>) -> Option<(&'a str, CallActionTag)> {
+    nr.children()?.iter().find_map(|child| {
+        CallActionTag::try_from(child.tag.as_ref())
+            .ok()
+            .map(|tag| (child.tag.as_ref(), tag))
+    })
+}
+
+/// The action child whose ack must be typed, if the dispatched action is one. A typed child
+/// trailing some other action is never applied, so it must not decide the ack either.
 fn typed_control_type<'a>(nr: &'a NodeRef<'_>) -> Option<&'a str> {
-    nr.children()
-        .and_then(|children| {
-            children.iter().find(|child| {
-                matches!(
-                    CallActionTag::try_from(child.tag.as_ref()),
-                    Ok(CallActionTag::WaitingRoomUpdate)
-                        | Ok(CallActionTag::RaiseHand)
-                        | Ok(CallActionTag::ScreenShare)
-                )
-            })
+    dispatched_action(nr)
+        .filter(|(_, tag)| {
+            matches!(
+                tag,
+                CallActionTag::WaitingRoomUpdate
+                    | CallActionTag::RaiseHand
+                    | CallActionTag::ScreenShare
+            )
         })
-        .map(|child| child.tag.as_ref())
+        .map(|(name, _)| name)
 }
 
 /// Whether the engine, not the host, acknowledges this stanza whatever it turns out to contain.
 pub(crate) fn engine_owns_ack(nr: &NodeRef<'_>) -> bool {
     typed_control_type(nr).is_some()
-        || nr.children().is_some_and(|children| {
-            children.iter().any(|child| {
-                CallActionTag::try_from(child.tag.as_ref()) == Ok(CallActionTag::VideoState)
-            })
-        })
+        || dispatched_action(nr).is_some_and(|(_, tag)| tag == CallActionTag::VideoState)
 }
 
 /// Apply one received `<call>` stanza.

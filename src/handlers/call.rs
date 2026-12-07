@@ -115,17 +115,22 @@ async fn handle_signal_only(
     nr: &wacore_binary::NodeRef<'_>,
     cancelled: &mut bool,
 ) -> bool {
+    // Typed only when the action the parser dispatches is typed; a trailing typed child after
+    // another action is never applied.
     let typed_control_type = nr
         .children()
         .and_then(|children| {
-            children.iter().find(|child| {
-                matches!(
-                    CallActionTag::try_from(child.tag.as_ref()),
-                    Ok(CallActionTag::WaitingRoomUpdate)
-                        | Ok(CallActionTag::RaiseHand)
-                        | Ok(CallActionTag::ScreenShare)
-                )
-            })
+            children
+                .iter()
+                .find(|child| CallActionTag::try_from(child.tag.as_ref()).is_ok())
+        })
+        .filter(|child| {
+            matches!(
+                CallActionTag::try_from(child.tag.as_ref()),
+                Ok(CallActionTag::WaitingRoomUpdate)
+                    | Ok(CallActionTag::RaiseHand)
+                    | Ok(CallActionTag::ScreenShare)
+            )
         })
         .map(|child| child.tag.as_ref());
     let typed_control_ack =
