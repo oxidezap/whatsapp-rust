@@ -2369,27 +2369,31 @@ impl<'a> Groups<'a> {
     ) -> wacore::runtime::BoxFuture<'s, Result<GroupHistorySendContext, GroupHistorySkipReason>>
     {
         Box::pin(async move {
-            match kind {
-                GroupHistoryShareKind::DirectAdd => {
-                    let (metadata, limits) = self.group_history_context(jid).await?;
-                    Ok(GroupHistorySendContext {
-                        metadata,
-                        limits,
-                        post_join_window: None,
-                    })
-                }
+            let direct = matches!(kind, GroupHistoryShareKind::DirectAdd);
+            let (metadata, account_props, group_props) = self
+                .group_history_metadata_and_props(jid, direct, direct)
+                .await?;
+            let (limits, post_join_window) = match kind {
+                GroupHistoryShareKind::DirectAdd => (
+                    resolve_group_history_limits(&account_props, &group_props)
+                        .map_err(group_history_policy_skip_reason)?,
+                    None,
+                ),
                 GroupHistoryShareKind::PostJoin { newest_timestamp } => {
-                    let (metadata, post_join) = self.group_history_post_join_context(jid).await?;
-                    Ok(GroupHistorySendContext {
-                        metadata,
-                        limits: post_join.limits,
-                        post_join_window: Some((
-                            post_join.new_user_threshold_seconds,
-                            newest_timestamp,
-                        )),
-                    })
+                    let post_join =
+                        resolve_group_history_post_join_limits(&account_props, &group_props)
+                            .map_err(group_history_policy_skip_reason)?;
+                    (
+                        post_join.limits,
+                        Some((post_join.new_user_threshold_seconds, newest_timestamp)),
+                    )
                 }
-            }
+            };
+            Ok(GroupHistorySendContext {
+                metadata,
+                limits,
+                post_join_window,
+            })
         })
     }
 
