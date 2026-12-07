@@ -2177,7 +2177,7 @@ mod tests {
                     name: wacore::appstate::patch_decode::WAPatchName::Regular,
                     has_more_patches: false,
                     patches: Vec::new(),
-                    snapshot: Some(snapshot_v1),
+                    snapshot: Some(snapshot_v1.into()),
                     snapshot_ref: None,
                     error: None,
                 },
