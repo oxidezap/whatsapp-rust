@@ -3717,11 +3717,11 @@ impl SignalStore for SqliteStore {
         }
 
         let device_id = self.device_id;
-        let batch = Arc::new(sessions.to_vec());
+        let batch = Arc::<[_]>::from(sessions);
         self.with_retry("put_sessions_batch", || {
             let batch = batch.clone();
             Box::new(move |conn: &mut SqliteConnection| {
-                conn.transaction(|conn| {
+                let write = |conn: &mut SqliteConnection| {
                     for (address, record) in batch.iter() {
                         crate::upsert_queries::UpsertSession {
                             address: address.as_ref(),
@@ -3731,7 +3731,13 @@ impl SignalStore for SqliteStore {
                         .execute(conn)?;
                     }
                     Ok(())
-                })
+                };
+                // SQLite commits a standalone statement atomically.
+                if batch.len() == 1 {
+                    write(conn)
+                } else {
+                    conn.transaction(write)
+                }
             })
         })
         .await
