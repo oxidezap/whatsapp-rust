@@ -776,6 +776,32 @@ pub(crate) struct VideoStateIngress {
     pub(crate) ack: AckOwnership,
 }
 
+/// Whether a 1:1 `<video>` stanza comes from the peer of the current direct generation about the
+/// call that peer is in. Participant metadata counts only inside this call's service envelope.
+async fn direct_video_sender_authorized(
+    host: &dyn DirectCallHost,
+    call: &IncomingCall,
+    generation: u64,
+) -> bool {
+    let call_id = call.action.call_id();
+    let registry = host.call_registry();
+    if registry.is_group_call_if_current(call_id, generation)
+        || (call.participant.is_some() && !is_call_service_sender(&call.from, call_id))
+    {
+        return false;
+    }
+    let Some(session) = registry.snapshot_if_current(call_id, generation) else {
+        return false;
+    };
+    canonical_call_identity(host, call.action.call_creator(), &session.call_creator)
+        .await
+        .is_some()
+        && canonical_call_identity(host, &routed_call_sender(call), &session.peer_jid)
+            .await
+            .is_some()
+        && registry.is_current(call_id, generation)
+}
+
 /// Apply in-call `<video state>` signaling: send the TYPED ack (`type="video"`) — an untyped ack
 /// makes the upgrade requester assume failure and revert after ~5s — then expose the state only
 /// after that ack commits it. Event publication is serialized on the call's video transition lane.
@@ -826,6 +852,15 @@ pub(crate) async fn apply_video_state(
     } else {
         None
     };
+    if group_sender.is_none() && !direct_video_sender_authorized(host, call, generation).await {
+        // A forged stanza must not draw the typed ack or move the call's video state. The
+        // generic ack stays with the host, as for any other stanza nobody applied.
+        warn!("call: rejected video state from a sender outside the direct call {call_id}");
+        return outcome;
+    }
+    // From here the call is live and the sender is its peer: any ack this stanza gets must be
+    // the typed one, so a missing event slot withholds it rather than handing it to the host.
+    outcome.ack = AckOwnership::Engine;
     let event_permit = group_sender
         .is_none()
         .then(|| {
@@ -844,9 +879,8 @@ pub(crate) async fn apply_video_state(
     let acked = if group_sender.is_some() || event_permit.is_some() {
         match build_call_video_ack(call, nr) {
             Some(ack) => {
-                // Owned from here on even if the write fails: a generic ack would be read as a
-                // refusal, which is worse than the sender's own retry on silence.
-                outcome.ack = AckOwnership::Engine;
+                // A failed write stays engine-owned: a generic ack would be read as a refusal,
+                // which is worse than the sender's own retry on silence.
                 match host.send_node(ack).await {
                     Ok(()) => true,
                     Err(e) => {

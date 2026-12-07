@@ -1151,6 +1151,52 @@ async fn host_initiated_video_upgrade_and_orientation_use_the_host() {
 }
 
 #[tokio::test]
+async fn video_state_from_a_non_peer_is_neither_acked_nor_applied() {
+    let host = Host::new();
+    let (source, sink) = ports();
+    let handle = direct::accept_pcm(host.clone(), &incoming(), source, sink)
+        .await
+        .expect("accept");
+    let sent_before = host.sent.lock().unwrap().len();
+    let forged = |from: Jid, creator: Jid| {
+        NodeBuilder::new("call")
+            .attr("from", from)
+            .attr("id", "VIDEO-FORGED")
+            .attr("t", "1700000001")
+            .children([NodeBuilder::new("video")
+                .attr("call-id", "DIRECT-INCOMING")
+                .attr("call-creator", creator)
+                .attr("state", "11")
+                .attr("dec", "H264")
+                .build()])
+            .build()
+    };
+    for node in [
+        forged(group_peer(), peer()),
+        forged(group_peer(), group_peer()),
+        forged(peer(), group_peer()),
+    ] {
+        let ingested = direct::ingest_call(host.clone(), &node.as_node_ref())
+            .await
+            .expect("ingest");
+        assert_eq!(ingested.ack, direct::AckOwnership::Host);
+        assert!(ingested.call.is_none());
+    }
+    assert_eq!(host.sent.lock().unwrap().len(), sent_before, "no typed ack");
+    let generation = host
+        .call_registry()
+        .generation_of("DIRECT-INCOMING")
+        .expect("call still registered");
+    assert_eq!(
+        host.call_registry()
+            .video_states("DIRECT-INCOMING", generation)
+            .map(|(_, peer)| peer),
+        Some(wacore::types::call::VideoState::Disabled)
+    );
+    handle.terminate().await;
+}
+
+#[tokio::test]
 async fn video_state_for_an_unknown_call_leaves_the_ack_with_the_host() {
     let host = Host::new();
     let ingested = direct::ingest_call(
