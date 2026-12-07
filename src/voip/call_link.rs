@@ -113,15 +113,18 @@ struct AdmittedJoinCleanup {
     call_id: String,
     call_creator: Jid,
     admitted: bool,
+    /// The connection the join was admitted on; a later one never heard of this call.
+    epoch: u64,
 }
 
 impl AdmittedJoinCleanup {
-    fn new(client: &Arc<dyn DirectCallHost>, join: &CallLinkJoin) -> Self {
+    fn new(client: &Arc<dyn DirectCallHost>, join: &CallLinkJoin, epoch: u64) -> Self {
         Self {
             client: Arc::downgrade(client),
             call_id: join.call_id.clone(),
             call_creator: join.call_creator.clone(),
             admitted: !join.in_waiting_room,
+            epoch,
         }
     }
 
@@ -146,13 +149,16 @@ impl Drop for AdmittedJoinCleanup {
         };
         let call_id = std::mem::take(&mut self.call_id);
         let call_creator = self.call_creator.clone();
+        let epoch = self.epoch;
         client
             .runtime()
             .spawn(Box::pin(async move {
                 // Under the call-id lane, a generation that now exists belongs to a later join
                 // or offer for the same call; leaving would end that one too.
                 let _transition = client.lock_answer_transition(&call_id).await;
-                if client.call_registry().generation_of(&call_id).is_some() {
+                if client.call_state().ensure_epoch(epoch).is_err()
+                    || client.call_registry().generation_of(&call_id).is_some()
+                {
                     return;
                 }
                 leave_admitted_call(&*client, &call_id, &call_creator).await;
@@ -212,6 +218,9 @@ pub(crate) async fn join_registration(
     // saturation can fail only its owning join; other joins wait here and start with clean
     // staging state.
     let pending_join_lane = client.call_state().pending_call_link_join_lane.lock().await;
+    // A disconnect clears the registry but cannot recall an ACK already delivered to this task.
+    // Registration is fenced on the connection the join started on.
+    let epoch = client.call_state().epoch();
     let own_lid = client.own_lid().ok_or(CallError::Media("no own LID"))?;
     let token = normalize_call_link_token(token_or_url, media)?;
     let capability =
@@ -221,7 +230,7 @@ pub(crate) async fn join_registration(
     if join.call_id.is_empty() {
         return Err(CallError::EmptyCallId);
     }
-    let mut admitted_cleanup = AdmittedJoinCleanup::new(client, &join);
+    let mut admitted_cleanup = AdmittedJoinCleanup::new(client, &join, epoch);
     if join.media != media {
         return Err(CallError::Response(
             "call-link response changed the requested media mode".to_string(),
@@ -269,6 +278,11 @@ pub(crate) async fn join_registration(
         .map_err(|_| {
             CallError::Response("call-link admission snapshot was rejected".to_string())
         })?;
+    if let Err(error) = client.call_state().ensure_epoch(epoch) {
+        // Only this join's generation, which the new connection knows nothing about.
+        registry.remove_if_current(&join.call_id, generation);
+        return Err(error);
+    }
     // Publication transfers admission controls to the generation-scoped registry. Clear the
     // provisional binding before another serialized unknown-id join starts with a clean buffer.
     drop(pending_join);

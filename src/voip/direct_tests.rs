@@ -1974,3 +1974,51 @@ async fn a_stalled_first_heartbeat_does_not_hold_the_join() {
         Err(CallError::ResponseTimeout)
     ));
 }
+
+#[tokio::test]
+async fn a_join_acked_before_a_disconnect_does_not_register_afterwards() {
+    use wacore::types::group_call::CallLinkMedia;
+    use wacore::voip_control::MediaAudioFormat;
+    let host = Host::new();
+    let dyn_host: Arc<dyn DirectCallHost> = host.clone();
+    let joining = tokio::spawn(async move {
+        super::call_link::join_registration(
+            &dyn_host,
+            "TEST-CALL-LINK",
+            CallLinkMedia::Audio,
+            MediaAudioFormat::MLOW_16KHZ_60MS,
+        )
+        .await
+    });
+    answer_next_call_request(&host, "link_join", |id| {
+        NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "link_join")
+            .attr("id", id)
+            .children([NodeBuilder::new("waiting_room")
+                .attr("call-id", "TEST-CALL-ID")
+                .attr("call-creator", peer())
+                .attr("link-token", "TEST-CALL-LINK")
+                .attr("media", "audio")
+                .attr("enabled", "1")
+                .attr("is_admin", "0")
+                .attr("transaction-id", "7")
+                .build()])
+            .build()
+    })
+    .await;
+    // The ACK is already with the join task; the connection drops before it runs.
+    direct::disconnect(&*host);
+    let joined = tokio::time::timeout(std::time::Duration::from_secs(5), joining)
+        .await
+        .expect("the join settles")
+        .expect("task");
+    assert!(matches!(joined, Err(CallError::Connect(_))));
+    assert!(host.call_registry().generation_of("TEST-CALL-ID").is_none());
+    assert!(
+        !sent_actions(&host)
+            .iter()
+            .any(|action| action == "heartbeat"),
+        "nothing goes out on the new connection for the old join"
+    );
+}
