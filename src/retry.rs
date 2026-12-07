@@ -1787,6 +1787,89 @@ impl Client {
         Ok(())
     }
 
+    #[inline(never)]
+    fn authorize_history_retry_send<'a>(
+        &'a self,
+        chat: &'a Jid,
+        provenance: &'a HistoryPayloadProvenance,
+        message: &'a wa::Message,
+        recipients: &'a [Jid; 2],
+        prepared_routing: Option<Arc<wacore::client::context::GroupRoutingInfo>>,
+    ) -> wacore::runtime::BoxFuture<
+        'a,
+        Result<Arc<wacore::client::context::GroupRoutingInfo>, SendError>,
+    > {
+        Box::pin(async move {
+            let before_wire = prepared_routing.is_some();
+            let owner_matches = || {
+                crate::features::account_matches_owner(
+                    &self.persistence_manager.get_device_snapshot(),
+                    provenance.owner_pn.as_ref(),
+                    provenance.owner_lid.as_ref(),
+                )
+            };
+            if !owner_matches() {
+                return Err(RetryPrepareError::HistoryOwnerMismatch.into());
+            }
+
+            let groups = self.groups();
+            let policy = resolve_history_retry_policy(&groups, chat, provenance.mode)
+                .await
+                .map_err(|reason| {
+                    if before_wire {
+                        RetryPrepareError::HistoryPolicyChanged(reason)
+                    } else {
+                        RetryPrepareError::HistoryUnauthorized(reason)
+                    }
+                })?;
+            let routing = match prepared_routing {
+                Some(routing) => routing,
+                None => {
+                    groups
+                        .routing_info_with_freshness(chat, crate::cache::Freshness::Refresh)
+                        .await?
+                }
+            };
+            match provenance.kind {
+                HistoryPayloadKind::Bundle => {
+                    validate_history_bundle_retry(self, &policy, message, recipients, &routing)
+                        .await?;
+                    if !crate::features::group_history_bundle_fits_current_limits(
+                        message,
+                        policy.limits,
+                        self.runtime.wall_time_secs_u64(),
+                    ) {
+                        return Err(if before_wire {
+                            RetryPrepareError::HistoryBundleExpired
+                        } else {
+                            RetryPrepareError::HistoryBundleOutsideLimits
+                        }
+                        .into());
+                    }
+                }
+                HistoryPayloadKind::Notice => {
+                    if !crate::features::notice_receivers_are_current(
+                        message,
+                        &policy.metadata.participants,
+                    ) || !history_notice_requester_is_member(
+                        self,
+                        &policy.metadata.participants,
+                        recipients,
+                        &routing,
+                    )
+                    .await
+                    {
+                        return Err(RetryPrepareError::HistoryNoticeRequiresGroupMembers.into());
+                    }
+                }
+            }
+            if !owner_matches() {
+                return Err(RetryPrepareError::HistoryOwnerMismatch.into());
+            }
+            Ok(routing)
+        })
+    }
+
     pub(crate) async fn retransmit_message_prepared(
         &self,
         request: PreparedRetransmission,
@@ -1810,7 +1893,7 @@ impl Client {
         if has_any_history_payload && !history {
             return Err(RetryPrepareError::HistoryNestedPayloadNotAllowed.into());
         }
-        let history_recipients = history.then(|| (wire_requester.clone(), encryption_jid.clone()));
+        let history_recipients = history.then(|| [wire_requester.clone(), encryption_jid.clone()]);
         let history_generation = self
             .connection_generation
             .load(std::sync::atomic::Ordering::Acquire);
@@ -1822,50 +1905,13 @@ impl Client {
             let provenance = self
                 .resolve_history_retry_provenance(&chat, &message_id, &message)
                 .await?;
-            let groups = self.groups();
-            let policy = resolve_history_retry_policy(&groups, &chat, provenance.mode)
-                .await
-                .map_err(RetryPrepareError::HistoryUnauthorized)?;
-            let recipients = [wire_requester.clone(), encryption_jid.clone()];
-            let current_group = groups
-                .routing_info_with_freshness(&chat, crate::cache::Freshness::Refresh)
-                .await?;
-            group_info = Some(Arc::clone(&current_group));
-
-            match provenance.kind {
-                HistoryPayloadKind::Bundle => {
-                    validate_history_bundle_retry(
-                        self,
-                        &policy,
-                        &message,
-                        &recipients,
-                        &current_group,
-                    )
-                    .await?;
-                    if !crate::features::group_history_bundle_fits_current_limits(
-                        &message,
-                        policy.limits,
-                        self.runtime.wall_time_secs_u64(),
-                    ) {
-                        return Err(RetryPrepareError::HistoryBundleOutsideLimits.into());
-                    }
-                }
-                HistoryPayloadKind::Notice => {
-                    if !crate::features::notice_receivers_are_current(
-                        &message,
-                        &policy.metadata.participants,
-                    ) || !history_notice_requester_is_member(
-                        self,
-                        &policy.metadata.participants,
-                        &recipients,
-                        &current_group,
-                    )
-                    .await
-                    {
-                        return Err(RetryPrepareError::HistoryNoticeRequiresGroupMembers.into());
-                    }
-                }
-            }
+            let recipients = history_recipients
+                .as_ref()
+                .ok_or(RetryPrepareError::HistoryProvenanceUnavailable)?;
+            group_info = Some(
+                self.authorize_history_retry_send(&chat, &provenance, &message, recipients, None)
+                    .await?,
+            );
             Some(provenance)
         } else {
             None
@@ -1968,68 +2014,20 @@ impl Client {
         drop(account_guard);
         if let Some(provenance) = history_provenance {
             let confirmation = self.confirm_signal_state_pre_wire(None).await?;
-            let own = self.persistence_manager.get_device_snapshot();
-            if !crate::features::account_matches_owner(
-                &own,
-                provenance.owner_pn.as_ref(),
-                provenance.owner_lid.as_ref(),
-            ) {
-                return Err(RetryPrepareError::HistoryOwnerMismatch.into());
-            }
-            let groups = self.groups();
-            let policy = resolve_history_retry_policy(&groups, &chat, provenance.mode)
-                .await
-                .map_err(RetryPrepareError::HistoryPolicyChanged)?;
-            let own = self.persistence_manager.get_device_snapshot();
-            if !crate::features::account_matches_owner(
-                &own,
-                provenance.owner_pn.as_ref(),
-                provenance.owner_lid.as_ref(),
-            ) {
-                return Err(RetryPrepareError::HistoryOwnerMismatch.into());
-            }
-            let Some((wire, encryption)) = history_recipients else {
-                return Err(RetryPrepareError::HistoryProvenanceUnavailable.into());
-            };
-            let recipients = [wire, encryption];
-            match provenance.kind {
-                HistoryPayloadKind::Bundle => {
-                    validate_history_bundle_retry(
-                        self,
-                        &policy,
-                        &message,
-                        &recipients,
-                        group_info
-                            .as_deref()
-                            .ok_or(RetryPrepareError::HistoryProvenanceUnavailable)?,
-                    )
-                    .await?;
-                    if !crate::features::group_history_bundle_fits_current_limits(
-                        &message,
-                        policy.limits,
-                        self.runtime.wall_time_secs_u64(),
-                    ) {
-                        return Err(RetryPrepareError::HistoryBundleExpired.into());
-                    }
-                }
-                HistoryPayloadKind::Notice => {
-                    if !crate::features::notice_receivers_are_current(
-                        &message,
-                        &policy.metadata.participants,
-                    ) || !history_notice_requester_is_member(
-                        self,
-                        &policy.metadata.participants,
-                        &recipients,
-                        group_info
-                            .as_deref()
-                            .ok_or(RetryPrepareError::HistoryProvenanceUnavailable)?,
-                    )
-                    .await
-                    {
-                        return Err(RetryPrepareError::HistoryNoticeRequiresGroupMembers.into());
-                    }
-                }
-            }
+            let recipients = history_recipients
+                .as_ref()
+                .ok_or(RetryPrepareError::HistoryProvenanceUnavailable)?;
+            let routing = group_info
+                .take()
+                .ok_or(RetryPrepareError::HistoryProvenanceUnavailable)?;
+            self.authorize_history_retry_send(
+                &chat,
+                &provenance,
+                &message,
+                recipients,
+                Some(routing),
+            )
+            .await?;
             if self
                 .connection_generation
                 .load(std::sync::atomic::Ordering::Acquire)
