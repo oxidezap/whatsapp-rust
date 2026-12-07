@@ -10308,9 +10308,7 @@ mod critical_bootstrap_tests {
         let client = crate::test_utils::create_test_client().await;
         client
             .persistence_manager
-            .modify_device(|d| {
-                d.lid = Some("100000010@lid".parse().unwrap());
-            })
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000010"))))
             .await;
 
         let bot_jid = format!("{}@bot", MUSE_BOT_USER);
@@ -10549,9 +10547,7 @@ mod critical_bootstrap_tests {
         .await;
         client
             .persistence_manager
-            .modify_device(|d| {
-                d.lid = Some("100000010@lid".parse().unwrap());
-            })
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000010"))))
             .await;
         let bot_jid = format!("{}@bot", MUSE_BOT_USER);
         let mut act = wa::sync_action_value::WASARootSecretAction::default();
@@ -10684,9 +10680,7 @@ mod critical_bootstrap_tests {
         let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
         client
             .persistence_manager
-            .modify_device(|d| {
-                d.lid = Some("100000010@lid".parse().unwrap());
-            })
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000010"))))
             .await;
 
         let bot_jid = format!("{}@bot", MUSE_BOT_USER);

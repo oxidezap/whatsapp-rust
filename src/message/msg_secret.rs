@@ -1272,6 +1272,7 @@ impl Client {
 #[cfg(test)]
 mod wasa_live_root_tests {
     use super::*;
+    use crate::store::commands::DeviceCommand;
     use crate::store::release::tests::ProbeBackend;
     use std::sync::atomic::{AtomicBool, Ordering};
     use wacore::time::Timestamp;
@@ -1340,9 +1341,7 @@ mod wasa_live_root_tests {
         let client = crate::test_utils::create_test_client().await;
         client
             .persistence_manager
-            .modify_device(|d| {
-                d.lid = Some("100000010@lid".parse().unwrap());
-            })
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000010"))))
             .await;
 
         let (msg_new, info_new) = make_distribute_msg(&bot_jid, "LIVE-NEW", 200, 0x22, true);
@@ -1387,9 +1386,7 @@ mod wasa_live_root_tests {
             crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
         secret_fail_client
             .persistence_manager
-            .modify_device(|d| {
-                d.lid = Some("100000010@lid".parse().unwrap());
-            })
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000010"))))
             .await;
 
         let (msg_prev, info_prev) = make_distribute_msg(&bot_jid, "ROOT-PREV", 150, 0x21, false);
@@ -1459,9 +1456,7 @@ mod wasa_live_root_tests {
             .unwrap();
         pn_client
             .persistence_manager
-            .modify_device(|d| {
-                d.lid = Some("100000010@lid".parse().unwrap());
-            })
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000010"))))
             .await;
         pn_client.wasa().clear_cache(&bot_jid);
         let mut out_msg = wa::Message::default();
@@ -1486,9 +1481,7 @@ mod wasa_live_root_tests {
         let client = crate::test_utils::create_test_client().await;
         client
             .persistence_manager
-            .modify_device(|d| {
-                d.lid = Some("100000010@lid".parse().unwrap());
-            })
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000010"))))
             .await;
         let bot_jid = format!("{}@bot", crate::client::MUSE_BOT_USER);
 
@@ -1551,9 +1544,7 @@ mod wasa_live_root_tests {
         let client = crate::test_utils::create_test_client().await;
         client
             .persistence_manager
-            .modify_device(|d| {
-                d.lid = Some("100000010@lid".parse().unwrap());
-            })
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000010"))))
             .await;
         let muse_bot: Jid = format!("{}@bot", crate::client::MUSE_BOT_USER)
             .parse()
