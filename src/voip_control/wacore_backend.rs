@@ -37,6 +37,13 @@ const WA_FRAME_SAMPLES: usize = 960;
 /// gave it and, in a browser whose ICE never settles, may carry none.
 pub(crate) const RELAY_DIAL_CEILING: Duration = Duration::from_secs(20);
 
+/// How long any host has to hand back a relay transport factory.
+///
+/// Above [`Client`](crate::client::Client)'s own `RELAY_PROVIDER_TIMEOUT` (15 s) deliberately,
+/// so `Client` surfaces its endpoint-specific error first; this is the backstop for a foreign
+/// [`MediaBackendHost`] whose factory creation never resolves.
+const RELAY_FACTORY_CEILING: Duration = Duration::from_secs(20);
+
 /// Give the engine the platform's standard-Opus codec, when this build has one.
 ///
 /// A no-op without `voip-libopus`, and that is the honest outcome: the call still runs, and if the
@@ -90,13 +97,6 @@ fn build_engine(
     Ok(engine)
 }
 
-/// The resident backend.
-///
-/// It owns the executor and, through a weak client, the relay-transport path, and reserves one
-/// [`ResidentMediaSession`] per call. Its `open` builds the engine from the neutral spec and the
-/// platform ports, wires the session's own mailboxes, and starts the drive loop on this backend's
-/// runtime, owning that task internally. The control plane never names an engine type and never
-/// holds the drive task.
 /// What [`WacoreVoipMediaBackend`] needs from the side that owns the chat connection.
 ///
 /// [`Client`](crate::client::Client) implements it. A host that owns its own socket and Signal
@@ -141,6 +141,13 @@ impl MediaBackendHost for crate::client::Client {
     }
 }
 
+/// The resident backend.
+///
+/// It owns the executor and, through a weak host, the relay-transport path, and reserves one
+/// [`ResidentMediaSession`] per call. Its `open` builds the engine from the neutral spec and the
+/// platform ports, wires the session's own mailboxes, and starts the drive loop on this backend's
+/// runtime, owning that task internally. The control plane never names an engine type and never
+/// holds the drive task.
 pub struct WacoreVoipMediaBackend {
     runtime: Arc<dyn wacore::runtime::Runtime>,
     /// Weak so the backend does not keep its host alive; upgraded for `is_connected`, the call
@@ -268,18 +275,33 @@ impl VoipMediaBackend for WacoreVoipMediaBackend {
         }
         let warp_mi_tag_len = engine.media_warp_mi_tag_len();
 
-        let factory =
-            client
-                .relay_transport_factory(&endpoint)
-                .await
-                .map_err(|error| match error {
+        // Bounded so a foreign `MediaBackendHost` whose factory creation stalls fails call setup
+        // within `RELAY_FACTORY_CEILING` instead of parking before `connect()`'s own ceiling runs.
+        let factory = match wacore::runtime::timeout(
+            &*self.runtime,
+            RELAY_FACTORY_CEILING,
+            client.relay_transport_factory(&endpoint),
+        )
+        .await
+        {
+            Ok(Ok(factory)) => factory,
+            Ok(Err(error)) => {
+                return Err(match error {
                     // Preserve the variant across the seam: the facade maps it back on return, so a
                     // provider refusal arrives as the same `Setup` it left as instead of a doubly
                     // wrapped "call setup failed: media session setup failed: ...".
                     crate::client::CallError::Connect(reason) => MediaSetupError::Connect(reason),
                     crate::client::CallError::Setup(reason) => MediaSetupError::Backend(reason),
                     other => MediaSetupError::Backend(other.to_string()),
-                })?;
+                });
+            }
+            Err(_) => {
+                return Err(MediaSetupError::Backend(format!(
+                    "the host did not provide a relay transport factory within \
+                     {RELAY_FACTORY_CEILING:?}"
+                )));
+            }
+        };
         // The dial runs under a ceiling: a provider factory that never resolves must fail the
         // call, not park it. Dropping this future (the control plane's ended race) drops the
         // in-flight connect with it.
@@ -648,6 +670,183 @@ mod tests {
             .open(spec, wacore::voip_control::MediaOpenContext::for_test())
             .await;
         assert_eq!(opened, Err(MediaSetupError::NoBackend));
+    }
+
+    struct RecordingRuntime {
+        spawns: std::sync::atomic::AtomicUsize,
+        detached_spawns: std::sync::atomic::AtomicUsize,
+        expire_sleeps: bool,
+    }
+
+    impl RecordingRuntime {
+        fn new(expire_sleeps: bool) -> Self {
+            Self {
+                spawns: std::sync::atomic::AtomicUsize::new(0),
+                detached_spawns: std::sync::atomic::AtomicUsize::new(0),
+                expire_sleeps,
+            }
+        }
+    }
+
+    impl wacore::runtime::Runtime for RecordingRuntime {
+        fn spawn(
+            &self,
+            _future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        ) -> wacore::runtime::AbortHandle {
+            self.spawns
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            wacore::runtime::AbortHandle::noop()
+        }
+
+        fn spawn_detached(
+            &self,
+            _future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        ) {
+            self.detached_spawns
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn sleep(&self, _duration: Duration) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+            if self.expire_sleeps {
+                Box::pin(std::future::ready(()))
+            } else {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        fn spawn_blocking(
+            &self,
+            _f: Box<dyn FnOnce() + Send + 'static>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+            Box::pin(std::future::pending())
+        }
+
+        fn yield_now(
+            &self,
+        ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>> {
+            None
+        }
+    }
+
+    struct FakeTransport;
+
+    #[async_trait::async_trait]
+    impl wacore::voip_control::transport::RelayTransport for FakeTransport {
+        async fn send(&self, _data: Bytes) -> wacore::voip_control::transport::RelayResult<()> {
+            Ok(())
+        }
+
+        async fn disconnect(&self) {}
+    }
+
+    struct FakeFactory {
+        connects: std::sync::atomic::AtomicUsize,
+        relay_rx: std::sync::Mutex<
+            Option<async_channel::Receiver<wacore::voip_control::transport::RelayTransportEvent>>,
+        >,
+    }
+
+    #[async_trait::async_trait]
+    impl wacore::voip_control::transport::RelayTransportFactory for FakeFactory {
+        async fn connect(
+            &self,
+        ) -> wacore::voip_control::transport::RelayResult<(
+            Arc<dyn wacore::voip_control::transport::RelayTransport>,
+            async_channel::Receiver<wacore::voip_control::transport::RelayTransportEvent>,
+        )> {
+            self.connects
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let rx = self
+                .relay_rx
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .expect("connect once");
+            Ok((Arc::new(FakeTransport), rx))
+        }
+    }
+
+    struct ConfigurableForeignHost {
+        registry: Arc<wacore::voip_control::registry::CallRegistry>,
+        factory: Option<Arc<FakeFactory>>,
+    }
+
+    #[async_trait::async_trait]
+    impl MediaBackendHost for ConfigurableForeignHost {
+        fn is_connected(&self) -> bool {
+            true
+        }
+
+        fn call_registry(&self) -> Arc<wacore::voip_control::registry::CallRegistry> {
+            self.registry.clone()
+        }
+
+        async fn relay_transport_factory(
+            &self,
+            _relay: &RelayEndpointParams,
+        ) -> Result<
+            Arc<dyn wacore::voip_control::transport::RelayTransportFactory>,
+            crate::client::CallError,
+        > {
+            match &self.factory {
+                Some(factory) => Ok(factory.clone()),
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_foreign_host_starts_media_on_the_supplied_runtime() {
+        let (_tx, rx) = async_channel::unbounded();
+        let factory = Arc::new(FakeFactory {
+            connects: std::sync::atomic::AtomicUsize::new(0),
+            relay_rx: std::sync::Mutex::new(Some(rx)),
+        });
+        let host = Arc::new(ConfigurableForeignHost {
+            registry: Arc::new(wacore::voip_control::registry::CallRegistry::new()),
+            factory: Some(Arc::clone(&factory)),
+        });
+        let runtime = Arc::new(RecordingRuntime::new(false));
+        let backend = WacoreVoipMediaBackend::with_host(
+            runtime.clone() as Arc<dyn wacore::runtime::Runtime>,
+            Arc::downgrade(&host) as std::sync::Weak<dyn MediaBackendHost>,
+        );
+        let spec = spec();
+        let _session = backend.reserve(&spec.key, CallDirection::Incoming);
+        let opened = backend
+            .open(spec, wacore::voip_control::MediaOpenContext::for_test())
+            .await;
+        assert_eq!(opened, Ok(()));
+        assert_eq!(
+            factory.connects.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(runtime.spawns.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            runtime
+                .detached_spawns
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stalled_foreign_host_factory_times_out() {
+        let host = Arc::new(ConfigurableForeignHost {
+            registry: Arc::new(wacore::voip_control::registry::CallRegistry::new()),
+            factory: None,
+        });
+        let runtime = Arc::new(RecordingRuntime::new(true));
+        let backend = WacoreVoipMediaBackend::with_host(
+            runtime as Arc<dyn wacore::runtime::Runtime>,
+            Arc::downgrade(&host) as std::sync::Weak<dyn MediaBackendHost>,
+        );
+        let spec = spec();
+        let _session = backend.reserve(&spec.key, CallDirection::Incoming);
+        let opened = backend
+            .open(spec, wacore::voip_control::MediaOpenContext::for_test())
+            .await;
+        assert!(matches!(opened, Err(MediaSetupError::Backend(_))));
     }
 
     #[test]
