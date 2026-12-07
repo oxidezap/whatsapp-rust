@@ -321,13 +321,18 @@ where
     )
 }
 
-trait SnapshotRecord {
+trait SnapshotRecord: Sized {
     fn parts(&self) -> RecordParts<'_>;
+    fn sort_keys(records: &[Self]) -> SnapshotSortKeys<'_>;
 }
 
 impl SnapshotRecord for wa::SyncdRecord {
     fn parts(&self) -> RecordParts<'_> {
         self.into()
+    }
+
+    fn sort_keys(records: &[Self]) -> SnapshotSortKeys<'_> {
+        SnapshotSortKeys::Owned(records)
     }
 }
 
@@ -335,6 +340,70 @@ impl SnapshotRecord for wa::SyncdRecordView<'_> {
     fn parts(&self) -> RecordParts<'_> {
         self.into()
     }
+
+    fn sort_keys<'a>(records: &'a [Self]) -> SnapshotSortKeys<'a> {
+        SnapshotSortKeys::Borrowed(records)
+    }
+}
+
+enum SnapshotSortKeys<'a> {
+    Owned(&'a [wa::SyncdRecord]),
+    Borrowed(&'a [wa::SyncdRecordView<'a>]),
+}
+
+impl SnapshotSortKeys<'_> {
+    fn compare(&self, a: usize, b: usize) -> std::cmp::Ordering {
+        match self {
+            Self::Owned(records) => records[a]
+                .index
+                .blob
+                .as_deref()
+                .unwrap_or_default()
+                .cmp(records[b].index.blob.as_deref().unwrap_or_default()),
+            Self::Borrowed(records) => records[a]
+                .index
+                .blob
+                .unwrap_or_default()
+                .cmp(records[b].index.blob.unwrap_or_default()),
+        }
+    }
+}
+
+#[inline(never)]
+fn sort_snapshot_positions(
+    positions: &mut Vec<usize>,
+    keys: SnapshotSortKeys<'_>,
+    record_count: usize,
+) {
+    // Within an index, put the last record first for deduplication.
+    positions.sort_unstable_by(|&a, &b| keys.compare(a, b).then_with(|| b.cmp(&a)));
+    positions.dedup_by(|a, b| keys.compare(*a, *b).is_eq());
+    restore_snapshot_order(positions, record_count);
+}
+
+fn restore_snapshot_order(positions: &mut Vec<usize>, record_count: usize) {
+    let winners = positions.len();
+    if winners < record_count.div_ceil(4) {
+        positions.sort_unstable();
+        return;
+    }
+
+    // The buffer already has a slot per input record. The high bit can mark a
+    // winner without overwriting the index we still need to read from that slot.
+    const WINNER: usize = 1 << (usize::BITS - 1);
+    debug_assert!(record_count < WINNER && positions.capacity() >= record_count);
+    positions.resize(record_count, 0);
+    for offset in 0..winners {
+        let index = positions[offset] & !WINNER;
+        positions[index] |= WINNER;
+    }
+    let mut index = 0;
+    positions.retain_mut(|position| {
+        let keep = *position & WINNER != 0;
+        *position = index;
+        index += 1;
+        keep
+    });
 }
 
 struct SnapshotHeader<'a> {
@@ -342,6 +411,16 @@ struct SnapshotHeader<'a> {
     mac: Option<&'a [u8]>,
     key_id: Option<&'a [u8]>,
 }
+
+struct FoldedSnapshot<'a, 'iter> {
+    report: FoldReport,
+    count: usize,
+    record_for_key: &'iter dyn Fn(&[u8]) -> Option<RecordParts<'a>>,
+    winners: &'iter mut dyn ExactSizeIterator<Item = RecordParts<'a>>,
+}
+
+type SnapshotKeyLookup<'a> =
+    dyn FnMut(&[u8]) -> Result<Arc<ExpandedAppStateKeys>, AppStateError> + 'a;
 
 fn process_snapshot_parts<F>(
     header: SnapshotHeader<'_>,
@@ -354,15 +433,49 @@ fn process_snapshot_parts<F>(
 where
     F: FnMut(&[u8]) -> Result<Arc<ExpandedAppStateKeys>, AppStateError>,
 {
+    initial_state.version = header.version;
+    let winners = last_record_per_index(records);
+    let report = fold_snapshot_winners(initial_state, records, &winners);
+    process_folded_snapshot(
+        header,
+        FoldedSnapshot {
+            report,
+            count: records.len(),
+            record_for_key: &|key_id| {
+                records
+                    .iter()
+                    .map(SnapshotRecord::parts)
+                    .find(|record| record.key_id == Some(key_id))
+            },
+            winners: &mut winners.into_iter().map(SnapshotRecord::parts),
+        },
+        initial_state,
+        &mut get_keys,
+        validate_macs,
+        collection_name,
+    )
+}
+
+#[inline(never)]
+fn process_folded_snapshot(
+    header: SnapshotHeader<'_>,
+    snapshot: FoldedSnapshot<'_, '_>,
+    initial_state: &mut HashState,
+    get_keys: &mut SnapshotKeyLookup<'_>,
+    validate_macs: bool,
+    collection_name: &str,
+) -> Result<ProcessedSnapshot, AppStateError> {
     let SnapshotHeader {
         version,
         mac,
         key_id: snapshot_key_id,
     } = header;
-    initial_state.version = version;
-
-    let winners = last_record_per_index(records);
-    let fold = fold_snapshot_winners(initial_state, records, &winners);
+    let FoldedSnapshot {
+        report: fold,
+        count,
+        record_for_key,
+        winners,
+    } = snapshot;
 
     // A record with no value blob is one nobody can agree about: WA Web reads
     // `.byteLength` off the absent buffer and the whole fold throws. Refused
@@ -387,7 +500,7 @@ where
         "Snapshot {} v{}: {} records, ltHash ends with ...{}",
         collection_name,
         version,
-        records.len(),
+        count,
         hex::encode(&initial_state.hash[120..])
     );
 
@@ -421,9 +534,6 @@ where
             // Only when someone is reading: decoding a record costs an AES pass, a
             // MAC and a protobuf parse, and this arm is reached on every page of
             // a collection that is failing.
-            // Only when someone is reading: decoding a record costs an AES pass, a
-            // MAC and a protobuf parse, and this arm is reached on every page of
-            // a collection that is failing.
             let key_probe = if log_enabled!(target: "AppState", Level::Debug) {
                 // The question is whether *this* key is right, and `computed` was
                 // made with the snapshot's. A record keyed with some other id
@@ -431,11 +541,7 @@ where
                 // and failing to decode it accuses a key the snapshot never
                 // claimed. Across an app-state key rotation a snapshot may carry
                 // both, so the record has to be chosen, not taken.
-                match records
-                    .iter()
-                    .map(SnapshotRecord::parts)
-                    .find(|record| record.key_id == Some(key_id))
-                {
+                match record_for_key(key_id) {
                     None => "inconclusive: no record is keyed with the snapshot's own key id"
                         .to_string(),
                     Some(rec) => match BatchRecordDecoder::default().decode_parts(
@@ -473,7 +579,7 @@ where
                 "Snapshot {} v{} MAC mismatch over {} records",
                 collection_name,
                 version,
-                records.len()
+                count
             );
             debug!(
                 target: "AppState",
@@ -486,7 +592,7 @@ where
                 hex::encode(mac_expected),
                 hex::encode(&initial_state.hash[120..]),
                 fold.folded,
-                records.len(),
+                count,
                 fold.unkeyed,
                 key_probe
             );
@@ -511,8 +617,7 @@ where
     let mut mutation_macs = Vec::with_capacity(winners.len());
     let mut decoder = BatchRecordDecoder::default();
 
-    for rec in winners {
-        let parts = rec.parts();
+    for parts in winners {
         let key_id = parts.key_id.ok_or(AppStateError::MissingKeyId)?;
         let keys = get_keys(key_id)?;
 
@@ -962,15 +1067,7 @@ fn last_record_per_index<R: SnapshotRecord>(records: &[R]) -> Vec<&R> {
         positions.extend(records.iter().enumerate().filter_map(|(position, record)| {
             record.parts().value_blob.is_some().then_some(position)
         }));
-        // Within an index, put the last record first for deduplication.
-        positions.sort_unstable_by(|&a, &b| {
-            snapshot_index_mac(&records[a])
-                .cmp(snapshot_index_mac(&records[b]))
-                .then_with(|| b.cmp(&a))
-        });
-        positions
-            .dedup_by(|a, b| snapshot_index_mac(&records[*a]) == snapshot_index_mac(&records[*b]));
-        positions.sort_unstable();
+        sort_snapshot_positions(&mut positions, R::sort_keys(records), records.len());
         return positions
             .into_iter()
             .map(|position| &records[position])
@@ -1058,6 +1155,25 @@ mod tests {
     use crate::lthash::WAPATCH_INTEGRITY;
     use wacore_libsignal::crypto::aes_256_cbc_encrypt_into;
     use waproto::protobuf::Message;
+
+    #[test]
+    fn snapshot_winners_recover_input_order_in_the_existing_buffer() {
+        for (record_count, indices) in [
+            (8, &[][..]),
+            (12, &[10, 2][..]),
+            (8, &[7, 1, 5, 3, 0, 4][..]),
+            (4, &[3, 2, 1, 0][..]),
+        ] {
+            let mut positions = Vec::with_capacity(record_count);
+            positions.extend_from_slice(indices);
+            let pointer = positions.as_ptr();
+            restore_snapshot_order(&mut positions, record_count);
+            let mut expected = indices.to_vec();
+            expected.sort_unstable();
+            assert_eq!(positions, expected);
+            assert_eq!(positions.as_ptr(), pointer);
+        }
+    }
 
     /// Sign a genesis (v1) patch's aggregate MACs the way a legitimate server does,
     /// so it passes the validation `validate_patch_macs` now enforces for genesis.
@@ -1190,6 +1306,23 @@ mod tests {
                 .map(|record| record.value.blob.as_ref().unwrap()[16])
                 .collect();
             assert_eq!(winner_macs, [0x33, 0x55]);
+
+            let mut snapshot = wa::SyncdSnapshot::default();
+            snapshot.records = records;
+            let view = wa::SyncdSnapshotOwnedView::from_owned(&snapshot).unwrap();
+            let records = view.records();
+            let winners = last_record_per_index(records);
+            let mut viewed_state = HashState::default();
+            assert_eq!(
+                fold_snapshot_winners(&mut viewed_state, records, &winners),
+                fold
+            );
+            assert_eq!(viewed_state.hash, state.hash);
+            let viewed_macs: Vec<_> = winners
+                .iter()
+                .map(|record| record.value.blob.unwrap()[16])
+                .collect();
+            assert_eq!(viewed_macs, winner_macs);
         }
     }
 
