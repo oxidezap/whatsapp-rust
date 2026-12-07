@@ -6,8 +6,8 @@
 //! neutral, engine-free, with every payload naming a neutral type. `crate::voip::CallEvent` is a
 //! re-export, so the historical path still resolves, but the type belongs to the control plane.
 //!
-//! Signaling-born events (`PeerVideoStateChanged`, `GroupUpdated`, `WaitingRoomUpdated`, `HandRaised`,
-//! `ScreenShareChanged`, `Reaction`) are produced by the signaling handler, not the media engine;
+//! Signaling-born events (`PeerVideoStateChanged`, `PeerMuteChanged`, `GroupUpdated`,
+//! `WaitingRoomUpdated`, `HandRaised`, `ScreenShareChanged`, `Reaction`) are produced by the signaling handler, not the media engine;
 //! they share this one stream so a consumer has a single ordered view of the call.
 
 use bytes::Bytes;
