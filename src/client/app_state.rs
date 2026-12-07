@@ -10474,13 +10474,11 @@ mod critical_bootstrap_tests {
             Some("r-active")
         );
 
-        // An all-inactive revocation must clear active root while retaining epoch & live_ts.
-        let revoked_mut = mk_mutation(vec![mk_entry(
-            "r-revoked",
-            0x33,
-            100,
-            Some(Status::INACTIVE),
-        )]);
+        // Only an explicit ACTIVE entry selects the outgoing root.
+        let revoked_mut = mk_mutation(vec![
+            mk_entry("r-revoked", 0x33, 100, Some(Status::INACTIVE)),
+            mk_entry("r-unspecified", 0x34, 100, None),
+        ]);
         let (parsed_bot, parsed_act) =
             wacore::appstate_sync::wasa_root_secret_action(&revoked_mut).unwrap();
         AppStateClientPersistence {

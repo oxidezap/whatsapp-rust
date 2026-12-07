@@ -1332,6 +1332,12 @@ mod wasa_live_root_tests {
             .maybe_capture_inbound_msg_secret(&msg_fail, &info_fail)
             .await;
         assert_eq!(secret_fail_client.wasa.db_failure_count(), 1);
+        let (msg_newest, info_newest) =
+            make_distribute_msg(&bot_jid, "ROOT-NEWEST", 400, 0x44, false);
+        secret_fail_client
+            .maybe_capture_inbound_msg_secret(&msg_newest, &info_newest)
+            .await;
+        assert_eq!(secret_fail_client.wasa.db_failure_count(), 2);
         assert_eq!(
             secret_fail_client
                 .persistence_manager
@@ -1362,7 +1368,7 @@ mod wasa_live_root_tests {
                 .as_option()
                 .and_then(|s| s.target_message_key.as_option())
                 .and_then(|key| key.id.as_deref()),
-            Some("ROOT-FAIL")
+            Some("ROOT-NEWEST")
         );
 
         // Part 3: Fallback PN write when LID is initially unset must still hydrate on later LID read.
