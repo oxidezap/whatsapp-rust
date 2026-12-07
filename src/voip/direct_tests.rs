@@ -1875,3 +1875,52 @@ async fn a_rekey_update_acked_across_a_replacement_does_not_touch_the_new_call()
         "an update for the ended call must not move the replacement's roster"
     );
 }
+
+#[tokio::test]
+async fn a_stalled_cleanup_terminate_releases_the_call_id_lane() {
+    use wacore::voip_control::CallPhase;
+    tokio::time::pause();
+    let host = Host::new();
+    let dyn_host: Arc<dyn DirectCallHost> = host.clone();
+    let mut session = wacore::voip_control::CallSession::new_outgoing(
+        "TEST-CALL-ID",
+        Jid::new("TEST-CALL-ID", Server::Call),
+        peer(),
+    );
+    let _ = session.transition_to(CallPhase::Calling);
+    let _ = session.transition_to(CallPhase::Connecting);
+    let generation = host
+        .call_registry()
+        .insert_call_link_checked(session)
+        .expect("admitted call-link generation");
+    host.gate_sends.store(true, Ordering::Relaxed);
+    drop(super::call_link::CallLinkRegistrationGuard::new(
+        &dyn_host,
+        host.call_registry().clone(),
+        "TEST-CALL-ID",
+        peer(),
+        generation,
+    ));
+    wait_for("the cleanup terminate", || {
+        sent_actions(&host)
+            .iter()
+            .any(|action| action == "terminate")
+            .then_some(())
+    })
+    .await;
+    assert!(
+        host.call_state()
+            .transition("TEST-CALL-ID")
+            .try_lock()
+            .is_none(),
+        "the cleanup holds the lane while its terminate is on the wire"
+    );
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    wait_for("the lane to be released", || {
+        host.call_state()
+            .transition("TEST-CALL-ID")
+            .try_lock()
+            .map(drop)
+    })
+    .await;
+}

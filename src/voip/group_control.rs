@@ -19,7 +19,7 @@ use wacore_binary::{Jid, Node, Server};
 use super::direct::DirectCallHost;
 use crate::client::CallError;
 
-const CALL_SERVICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const CALL_SERVICE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const WAITING_ROOM_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const WAITING_ROOM_HEARTBEAT_MAX_CONSECUTIVE_FAILURES: u8 = 3;
 

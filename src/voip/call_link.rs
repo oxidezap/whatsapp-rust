@@ -80,16 +80,27 @@ impl Drop for CallLinkRegistrationGuard {
                 if phase == CallPhase::WaitingRoom {
                     return;
                 }
-                let target = Jid::new(&call_id, Server::Call);
-                crate::voip::facade::send_answer_terminate(
-                    &*client,
-                    &call_id,
-                    &target,
-                    &call_creator,
-                )
-                .await;
+                leave_admitted_call(&*client, &call_id, &call_creator).await;
             }))
             .detach();
+    }
+}
+
+/// Send the terminate that leaves an admitted call-link call. Callers hold the call-id lane so a
+/// replacement cannot register in between; the deadline keeps a stalled write from holding it.
+async fn leave_admitted_call(client: &dyn DirectCallHost, call_id: &str, call_creator: &Jid) {
+    let target = Jid::new(call_id, Server::Call);
+    let leaving =
+        crate::voip::facade::send_answer_terminate(client, call_id, &target, call_creator);
+    if wacore::runtime::timeout(
+        &*client.runtime(),
+        super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
+        leaving,
+    )
+    .await
+    .is_err()
+    {
+        log::warn!("voip: terminate for abandoned call-link join {call_id} did not complete");
     }
 }
 
@@ -144,14 +155,7 @@ impl Drop for AdmittedJoinCleanup {
                 if client.call_registry().generation_of(&call_id).is_some() {
                     return;
                 }
-                let target = Jid::new(&call_id, Server::Call);
-                crate::voip::facade::send_answer_terminate(
-                    &*client,
-                    &call_id,
-                    &target,
-                    &call_creator,
-                )
-                .await;
+                leave_admitted_call(&*client, &call_id, &call_creator).await;
             }))
             .detach();
     }
