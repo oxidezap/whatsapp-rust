@@ -8903,6 +8903,40 @@ mod tests {
         assert_eq!(state, "1");
     }
 
+    // The registry's direct answer commit submits the answer's keys, which can bring media up and
+    // fire the hook, before it records the answering device, all under the call's group-transition
+    // lock. The announcement must wait for that commit instead of finding no device and giving up.
+    #[tokio::test]
+    async fn the_initial_mute_announcement_waits_for_an_in_flight_answer_commit() {
+        let (client, sends) = make_sending_client().await;
+        let registry = client.call_registry();
+        let generation = registry.insert(wacore::voip_control::CallSession::new_outgoing(
+            "CID-FACADE",
+            caller(),
+            caller(),
+        ));
+        let lock = registry
+            .group_transition_lock("CID-FACADE", generation)
+            .expect("current call");
+        let committing = lock.lock().await;
+        let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("call"));
+        assert!(initial_mute_hook(
+            &client,
+            generation,
+            Arc::new(AtomicBool::new(true))
+        )());
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        let device = caller().with_device(3);
+        registry.set_answering_device("CID-FACADE", device.clone());
+        drop(committing);
+        let (to, state) = sent_mute_state(waiter).await;
+        assert_eq!(to, device);
+        assert_eq!(state, "1");
+        assert_eq!(sends.load(Ordering::SeqCst), 1);
+    }
+
     // Only the caller announces: an incoming call's peer already chose to call us, and the callee
     // states its own mute with set_muted.
     #[tokio::test]

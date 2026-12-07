@@ -48,8 +48,15 @@ pub(crate) async fn announce_initial_mute(
     generation: u64,
     muted: Arc<AtomicBool>,
 ) {
-    let _transition = host.lock_answer_transition(&call_id).await;
     let registry = host.call_state().registry();
+    // `CallRegistry::accept_direct_if_current` hands the answer's keys to media, which can bring
+    // media up and fire this hook, before it records `answering_device`, and it holds the call's
+    // group-transition lock across both. Passing through that lock once waits out an in-flight
+    // answer commit. It is released before the answer lane is taken, so the two never nest.
+    if let Some(lock) = registry.group_transition_lock(&call_id, generation) {
+        drop(lock.lock().await);
+    }
+    let _transition = host.lock_answer_transition(&call_id).await;
     if registry
         .group_state_if_current(&call_id, generation)
         .is_some()
