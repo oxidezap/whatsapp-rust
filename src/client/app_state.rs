@@ -7036,7 +7036,7 @@ mod send_patch_response_tests {
                 name: WAPatchName::Regular,
                 has_more_patches: false,
                 patches: vec![],
-                snapshot: Some(wa::SyncdSnapshot::default()),
+                snapshot: Some(wa::SyncdSnapshot::default().into()),
                 snapshot_ref: Some(wa::ExternalBlobReference::default()),
                 error: None,
             };

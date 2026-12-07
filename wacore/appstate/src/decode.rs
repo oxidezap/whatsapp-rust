@@ -35,6 +35,33 @@ pub struct RecordMacs {
     pub value_mac: [u8; 32],
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct RecordParts<'a> {
+    pub(crate) index_mac: Option<&'a [u8]>,
+    pub(crate) value_blob: Option<&'a [u8]>,
+    pub(crate) key_id: Option<&'a [u8]>,
+}
+
+impl<'a> From<&'a wa::SyncdRecord> for RecordParts<'a> {
+    fn from(record: &'a wa::SyncdRecord) -> Self {
+        Self {
+            index_mac: record.index.blob.as_deref(),
+            value_blob: record.value.blob.as_deref(),
+            key_id: record.key_id.id.as_deref(),
+        }
+    }
+}
+
+impl<'a> From<&wa::SyncdRecordView<'a>> for RecordParts<'a> {
+    fn from(record: &wa::SyncdRecordView<'a>) -> Self {
+        Self {
+            index_mac: record.index.blob,
+            value_blob: record.value.blob,
+            key_id: record.key_id.id,
+        }
+    }
+}
+
 /// Decode a single encrypted record into a mutation.
 ///
 /// This is a pure, synchronous function that takes the expanded keys directly,
@@ -59,7 +86,7 @@ pub fn decode_record(
 ) -> Result<(Mutation, RecordMacs), AppStateError> {
     decode_record_into(
         operation,
-        record,
+        record.into(),
         keys,
         key_id,
         validate_macs,
@@ -94,6 +121,17 @@ impl BatchRecordDecoder {
         key_id: &[u8],
         validate_macs: bool,
     ) -> Result<(Mutation, RecordMacs), AppStateError> {
+        self.decode_parts(operation, record.into(), keys, key_id, validate_macs)
+    }
+
+    pub(crate) fn decode_parts(
+        &mut self,
+        operation: wa::syncd_mutation::SyncdOperation,
+        record: RecordParts<'_>,
+        keys: &Arc<ExpandedAppStateKeys>,
+        key_id: &[u8],
+        validate_macs: bool,
+    ) -> Result<(Mutation, RecordMacs), AppStateError> {
         if self.prepared.as_ref().is_none_or(|prepared| {
             !Arc::ptr_eq(&prepared.keys, keys) || (validate_macs && prepared.macs.is_none())
         }) {
@@ -120,18 +158,14 @@ impl BatchRecordDecoder {
 
 fn decode_record_into(
     operation: wa::syncd_mutation::SyncdOperation,
-    record: &wa::SyncdRecord,
+    record: RecordParts<'_>,
     keys: &ExpandedAppStateKeys,
     key_id: &[u8],
     validate_macs: bool,
     plaintext: &mut Vec<u8>,
     prepared: Option<&PreparedRecordCrypto>,
 ) -> Result<(Mutation, RecordMacs), AppStateError> {
-    let value_blob = record
-        .value
-        .blob
-        .as_ref()
-        .ok_or(AppStateError::MissingValueBlob)?;
+    let value_blob = record.value_blob.ok_or(AppStateError::MissingValueBlob)?;
 
     if value_blob.len() < 16 + 32 {
         return Err(AppStateError::ValueBlobTooShort);
@@ -170,11 +204,7 @@ fn decode_record_into(
     // decoded index (empty buffer when the field is absent) and rejects on mismatch,
     // so an absent index must still match the stored MAC rather than bypass the check.
     if validate_macs {
-        let stored = record
-            .index
-            .as_option()
-            .and_then(|i| i.blob.as_ref())
-            .ok_or(AppStateError::MissingIndexMAC)?;
+        let stored = record.index_mac.ok_or(AppStateError::MissingIndexMAC)?;
         let index = action.index.as_deref().unwrap_or(&[]);
         match prepared.and_then(|prepared| prepared.macs.as_ref()) {
             Some(macs) => validate_index_mac_with(index, stored, macs.index.clone())?,
@@ -192,10 +222,9 @@ fn decode_record_into(
     // A record without an index MAC is malformed; never persist an empty MAC
     // (previously unwrap_or_default() let this through when validate_macs=false).
     let index_mac = record
-        .index
-        .blob
-        .clone()
-        .ok_or(AppStateError::MissingIndexMAC)?;
+        .index_mac
+        .ok_or(AppStateError::MissingIndexMAC)?
+        .to_vec();
     Ok((
         Mutation {
             action_value: action.value.into_option(),
@@ -230,34 +259,57 @@ pub fn collect_key_id_refs_from_patch_list<'a>(
     snapshot: Option<&'a wa::SyncdSnapshot>,
     patches: &'a [wa::SyncdPatch],
 ) -> Vec<&'a [u8]> {
-    fn push_unique<'a>(key_ids: &mut Vec<&'a [u8]>, key_id: Option<&'a Vec<u8>>) {
-        if let Some(k) = key_id {
-            let k = k.as_slice();
-            if !key_ids.contains(&k) {
-                key_ids.push(k);
-            }
-        }
-    }
-
     let mut key_ids = Vec::new();
 
     if let Some(snapshot) = snapshot {
-        push_unique(&mut key_ids, snapshot.key_id.id.as_ref());
+        push_unique(&mut key_ids, snapshot.key_id.id.as_deref());
         for rec in &snapshot.records {
-            push_unique(&mut key_ids, rec.key_id.id.as_ref());
+            push_unique(&mut key_ids, rec.key_id.id.as_deref());
         }
     }
+    append_patch_key_ids(&mut key_ids, patches);
+    key_ids
+}
 
+pub(crate) fn collect_key_id_refs<'a>(
+    snapshot: Option<&'a crate::patch_decode::PatchSnapshot>,
+    patches: &'a [wa::SyncdPatch],
+) -> Vec<&'a [u8]> {
+    use crate::patch_decode::PatchSnapshot;
+    match snapshot {
+        Some(PatchSnapshot::Owned(snapshot)) => {
+            collect_key_id_refs_from_patch_list(Some(snapshot), patches)
+        }
+        Some(PatchSnapshot::Downloaded(snapshot)) => {
+            let mut key_ids = Vec::new();
+            push_unique(&mut key_ids, snapshot.key_id().id);
+            for record in snapshot.records() {
+                push_unique(&mut key_ids, record.key_id.id);
+            }
+            append_patch_key_ids(&mut key_ids, patches);
+            key_ids
+        }
+        None => collect_key_id_refs_from_patch_list(None, patches),
+    }
+}
+
+fn append_patch_key_ids<'a>(key_ids: &mut Vec<&'a [u8]>, patches: &'a [wa::SyncdPatch]) {
     for patch in patches {
-        push_unique(&mut key_ids, patch.key_id.id.as_ref());
+        push_unique(key_ids, patch.key_id.id.as_deref());
         for mutation in &patch.mutations {
             if mutation.record.is_set() {
-                push_unique(&mut key_ids, mutation.record.key_id.id.as_ref());
+                push_unique(key_ids, mutation.record.key_id.id.as_deref());
             }
         }
     }
+}
 
-    key_ids
+fn push_unique<'a>(key_ids: &mut Vec<&'a [u8]>, key_id: Option<&'a [u8]>) {
+    if let Some(key) = key_id
+        && !key_ids.contains(&key)
+    {
+        key_ids.push(key);
+    }
 }
 
 #[cfg(test)]
@@ -385,8 +437,16 @@ mod tests {
             let mut action = wa::SyncActionData::default();
             action.index = Some(serde_json::to_vec(&[&component]).unwrap());
             let record = create_test_record(op, &keys, key_id, &action);
-            let (mutation, _) =
-                decode_record_into(op, &record, &keys, key_id, true, &mut plaintext, None).unwrap();
+            let (mutation, _) = decode_record_into(
+                op,
+                (&record).into(),
+                &keys,
+                key_id,
+                true,
+                &mut plaintext,
+                None,
+            )
+            .unwrap();
             assert_eq!(mutation.index, [component]);
             assert_eq!(plaintext, action.encode_to_vec());
         }
