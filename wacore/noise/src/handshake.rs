@@ -440,6 +440,23 @@ pub struct XxHandshakeOutcome {
     pub server_cert_chain: Option<VerifiedServerCertChain>,
 }
 
+/// A processed XX or XX-fallback transcript with a ClientFinish ready to send.
+pub struct XxClientFinish {
+    message: Vec<u8>,
+    noise: NoiseHandshake,
+    cert_chain: ChainAcceptance,
+}
+
+impl XxClientFinish {
+    pub fn message(&self) -> &[u8] {
+        &self.message
+    }
+
+    pub fn finish(self) -> Result<XxHandshakeOutcome> {
+        finish_xx_outcome(self.noise, self.cert_chain)
+    }
+}
+
 /// Outcome of a successful IK handshake — only the cipher keys, since the
 /// cached cert chain on disk stays valid (the server demonstrably still
 /// owns the static private key by virtue of completing the handshake).
@@ -532,46 +549,41 @@ impl XxHandshakeState {
         &mut self,
         response_bytes: &[u8],
     ) -> Result<Vec<u8>> {
-        let (server_ephemeral_raw, server_static_ciphertext, certificate_ciphertext) =
-            HandshakeUtils::parse_server_hello(response_bytes).map_err(|e| {
-                HandshakeError::CertVerification(format!("Error parsing server hello: {e}"))
-            })?;
-
-        let server_ephemeral: [u8; 32] = server_ephemeral_raw
-            .try_into()
-            .map_err(|_| HandshakeError::InvalidKeyLength)?;
-
         process_xx_server_hello_into(
             &mut self.noise,
             &self.ephemeral_kp,
             &self.static_kp,
             &self.payload,
-            server_ephemeral,
-            &server_static_ciphertext,
-            &certificate_ciphertext,
+            response_bytes,
             self.cert_policy,
             &mut self.cert_chain,
         )
     }
 
+    pub fn into_client_finish(mut self, response_bytes: &[u8]) -> Result<XxClientFinish> {
+        let message = self.read_server_hello_and_build_client_finish(response_bytes)?;
+        Ok(XxClientFinish {
+            message,
+            noise: self.noise,
+            cert_chain: self.cert_chain.ok_or(HandshakeError::IncompleteResponse)?,
+        })
+    }
+
     pub fn finish(self) -> Result<XxHandshakeOutcome> {
-        finish_xx_outcome(self.noise, self.cert_chain)
+        finish_xx_outcome(
+            self.noise,
+            self.cert_chain.ok_or(HandshakeError::IncompleteResponse)?,
+        )
     }
 }
 
-/// Shared completion for the XX and XX-fallback states. Completion and
-/// trust stay separate: `None` means no ServerHello was ever processed and
-/// fails, `Some(Untrusted)` succeeds with nothing to persist, and
-/// `Some(Trusted)` succeeds with a chain the orchestrator may cache. One
-/// function so the two states cannot diverge on this.
 fn finish_xx_outcome(
     noise: NoiseHandshake,
-    cert_chain: Option<ChainAcceptance>,
+    cert_chain: ChainAcceptance,
 ) -> Result<XxHandshakeOutcome> {
     let server_cert_chain = match cert_chain {
-        Some(ChainAcceptance::Trusted(chain)) => Some(chain),
-        Some(ChainAcceptance::Untrusted) => None,
-        None => return Err(HandshakeError::IncompleteResponse),
+        ChainAcceptance::Trusted(chain) => Some(chain),
+        ChainAcceptance::Untrusted => None,
     };
     let (write_cipher, read_cipher) = noise.finish()?;
     Ok(XxHandshakeOutcome {
@@ -584,29 +596,35 @@ fn finish_xx_outcome(
 /// Shared XX serverHello -> clientFinish core. Used by both the cold-start
 /// `XxHandshakeState` and the post-IK-rejection `XxFallbackHandshakeState`,
 /// since once the ephemeral is in the transcript both flows look identical.
-#[allow(clippy::too_many_arguments)]
 fn process_xx_server_hello_into(
     noise: &mut NoiseHandshake,
     ephemeral_kp: &KeyPair,
     static_kp: &KeyPair,
     payload: &[u8],
-    server_ephemeral: [u8; 32],
-    server_static_ciphertext: &[u8],
-    certificate_ciphertext: &[u8],
+    response_bytes: &[u8],
     cert_policy: NoiseCertPolicy,
     cert_chain_out: &mut Option<ChainAcceptance>,
 ) -> Result<Vec<u8>> {
+    let (server_ephemeral_raw, server_static_ciphertext, certificate_ciphertext) =
+        HandshakeUtils::parse_server_hello(response_bytes).map_err(|e| {
+            HandshakeError::CertVerification(format!("Error parsing server hello: {e}"))
+        })?;
+
+    let server_ephemeral: [u8; 32] = server_ephemeral_raw
+        .try_into()
+        .map_err(|_| HandshakeError::InvalidKeyLength)?;
+
     noise.authenticate(&server_ephemeral);
     noise.mix_shared_secret(ephemeral_kp.private_key.serialize(), &server_ephemeral)?;
 
-    let static_decrypted = noise.decrypt(server_static_ciphertext)?;
+    let static_decrypted = noise.decrypt(&server_static_ciphertext)?;
     let static_decrypted_arr: [u8; 32] = static_decrypted
         .try_into()
         .map_err(|_| HandshakeError::InvalidKeyLength)?;
 
     noise.mix_shared_secret(ephemeral_kp.private_key.serialize(), &static_decrypted_arr)?;
 
-    let cert_decrypted = noise.decrypt(certificate_ciphertext)?;
+    let cert_decrypted = noise.decrypt(&certificate_ciphertext)?;
 
     let chain = HandshakeUtils::verify_chain(&cert_decrypted, &static_decrypted_arr, cert_policy)
         .map_err(|e| {
@@ -654,6 +672,15 @@ pub struct IkHandshakeState {
     payload: Vec<u8>,
 }
 
+/// An IK transcript after ClientHello construction.
+pub struct IkAwaitingServerHello(IkHandshakeState);
+
+impl IkAwaitingServerHello {
+    pub fn read_server_hello(self, response_bytes: &[u8]) -> Result<IkServerHelloOutcome> {
+        self.0.read_server_hello(response_bytes)
+    }
+}
+
 impl IkHandshakeState {
     pub fn new(
         static_kp: KeyPair,
@@ -673,6 +700,11 @@ impl IkHandshakeState {
         })
     }
 
+    pub fn into_client_hello(mut self) -> Result<(Vec<u8>, IkAwaitingServerHello)> {
+        let message = self.build_client_hello()?;
+        Ok((message, IkAwaitingServerHello(self)))
+    }
+
     /// Builds and serializes the IK ClientHello carrying the encrypted
     /// client static and 0-RTT payload alongside the ephemeral.
     pub fn build_client_hello(&mut self) -> Result<Vec<u8>> {
@@ -680,8 +712,8 @@ impl IkHandshakeState {
         self.noise.authenticate(&self.server_static_pub);
 
         // -> e
-        let ephemeral_pub_bytes = self.ephemeral_kp.public_key.public_key_bytes().to_vec();
-        self.noise.authenticate(&ephemeral_pub_bytes);
+        let ephemeral_pub_bytes = self.ephemeral_kp.public_key.public_key_bytes();
+        self.noise.authenticate(ephemeral_pub_bytes);
 
         // es: DH(e_priv, server_static_pub)
         self.noise.mix_shared_secret(
@@ -704,7 +736,7 @@ impl IkHandshakeState {
         let encrypted_payload = self.noise.encrypt(&self.payload)?;
 
         let msg = HandshakeUtils::build_ik_client_hello(
-            &ephemeral_pub_bytes,
+            ephemeral_pub_bytes,
             encrypted_static,
             encrypted_payload,
         );
@@ -807,30 +839,31 @@ impl XxFallbackHandshakeState {
     }
 
     pub fn build_client_finish(&mut self) -> Result<Vec<u8>> {
-        let (server_ephemeral_raw, server_static_ciphertext, certificate_ciphertext) =
-            HandshakeUtils::parse_server_hello(&self.server_hello_bytes).map_err(|e| {
-                HandshakeError::CertVerification(format!("Error parsing server hello: {e}"))
-            })?;
-
-        let server_ephemeral: [u8; 32] = server_ephemeral_raw
-            .try_into()
-            .map_err(|_| HandshakeError::InvalidKeyLength)?;
-
         process_xx_server_hello_into(
             &mut self.noise,
             &self.ephemeral_kp,
             &self.static_kp,
             &self.payload,
-            server_ephemeral,
-            &server_static_ciphertext,
-            &certificate_ciphertext,
+            &self.server_hello_bytes,
             self.cert_policy,
             &mut self.cert_chain,
         )
     }
 
+    pub fn into_client_finish(mut self) -> Result<XxClientFinish> {
+        let message = self.build_client_finish()?;
+        Ok(XxClientFinish {
+            message,
+            noise: self.noise,
+            cert_chain: self.cert_chain.ok_or(HandshakeError::IncompleteResponse)?,
+        })
+    }
+
     pub fn finish(self) -> Result<XxHandshakeOutcome> {
-        finish_xx_outcome(self.noise, self.cert_chain)
+        finish_xx_outcome(
+            self.noise,
+            self.cert_chain.ok_or(HandshakeError::IncompleteResponse)?,
+        )
     }
 }
 
@@ -1077,7 +1110,7 @@ mod tests {
         let client_static = KeyPair::generate(&mut rand::rng());
         let payload = b"login-payload".to_vec();
 
-        let mut state = XxHandshakeState::new_with_cert_policy(
+        let state = XxHandshakeState::new_with_cert_policy(
             client_static.clone(),
             payload.clone(),
             &prologue,
@@ -1096,11 +1129,12 @@ mod tests {
         );
 
         let client_finish = state
-            .read_server_hello_and_build_client_finish(&server_hello)
+            .into_client_finish(&server_hello)
             .expect("server hello must be processable");
 
-        let outcome = state.finish().expect("finish");
-        let (server_write, server_read) = xx_finish_ext(server_noise, server_eph, &client_finish);
+        let (server_write, server_read) =
+            xx_finish_ext(server_noise, server_eph, client_finish.message());
+        let outcome = client_finish.finish().expect("finish");
 
         // Cipher pair must be symmetric (initiator's write == responder's read).
         let plaintext = b"hello after xx";
@@ -1228,17 +1262,17 @@ mod tests {
         let client_static = KeyPair::generate(&mut rand::rng());
         let payload = b"ik-zero-rtt".to_vec();
 
-        let mut state = IkHandshakeState::new(
+        let state = IkHandshakeState::new(
             client_static.clone(),
             server_static_pub,
             payload.clone(),
             &prologue,
         )
         .unwrap();
-        let client_hello = state.build_client_hello().unwrap();
+        let (client_hello, awaiting) = state.into_client_hello().unwrap();
 
         let server_hello = ik_serve_accept(&responder, &client_hello, &prologue);
-        let outcome = state
+        let outcome = awaiting
             .read_server_hello(&server_hello)
             .expect("ik must succeed");
         match outcome {
@@ -1255,19 +1289,19 @@ mod tests {
         let client_static = KeyPair::generate(&mut rand::rng());
         let payload = b"login-after-fallback".to_vec();
 
-        let mut ik = IkHandshakeState::new(
+        let ik = IkHandshakeState::new(
             client_static.clone(),
             server_static_pub,
             payload.clone(),
             &prologue,
         )
         .unwrap();
-        let ik_hello = ik.build_client_hello().unwrap();
+        let (ik_hello, awaiting) = ik.into_client_hello().unwrap();
 
         let (server_hello, server_noise, server_eph) =
             ik_serve_force_fallback(&responder, &ik_hello, &prologue);
 
-        let outcome = ik
+        let outcome = awaiting
             .read_server_hello(&server_hello)
             .expect("ik must report fallback, not error");
         let inputs = match outcome {
@@ -1275,7 +1309,7 @@ mod tests {
             IkServerHelloOutcome::Continue(_) => panic!("expected Fallback"),
         };
 
-        let mut fb = XxFallbackHandshakeState::from_ik_failure_with_cert_policy(
+        let fb = XxFallbackHandshakeState::from_ik_failure_with_cert_policy(
             inputs,
             &prologue,
             // Zero-signed responder fixture: the bypass under test here is
@@ -1283,10 +1317,10 @@ mod tests {
             NoiseCertPolicy::DangerSkipCertChainVerify,
         )
         .unwrap();
-        let client_finish = fb.build_client_finish().expect("fallback must succeed");
-        let result = fb.finish().expect("finish");
-
-        let (server_write, server_read) = xx_finish_ext(server_noise, server_eph, &client_finish);
+        let client_finish = fb.into_client_finish().expect("fallback must succeed");
+        let (server_write, server_read) =
+            xx_finish_ext(server_noise, server_eph, client_finish.message());
+        let result = client_finish.finish().expect("finish");
 
         let plaintext = b"hi over fallback";
         let ct = result
