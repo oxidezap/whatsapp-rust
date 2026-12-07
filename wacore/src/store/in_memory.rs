@@ -4652,6 +4652,8 @@ mod tests {
     #[tokio::test]
     async fn read_all_chat_labels_returns_predefined_and_favorites_while_read_chat_labels_stays_custom_only()
      {
+        use waproto::whatsapp::sync_action_value::label_edit_action::ListType;
+
         let backend = InMemoryBackend::new();
         let chat_a: wacore_binary::Jid = "12025550111@s.whatsapp.net".parse().unwrap();
         let chat_b: wacore_binary::Jid = "12025550112@s.whatsapp.net".parse().unwrap();
@@ -4659,9 +4661,9 @@ mod tests {
         let custom = ChatLabel::custom("10", "Customers");
         let mut predefined = ChatLabel::new("1", "New Customer");
         predefined.predefined_id = Some(1);
-        predefined.list_type = Some(2); // ListType::PREDEFINED
+        predefined.list_type = Some(ListType::PREDEFINED as i32);
         let mut favorites = ChatLabel::new("3", "Favorites");
-        favorites.list_type = Some(4); // ListType::FAVORITES
+        favorites.list_type = Some(ListType::FAVORITES as i32);
 
         let ops = [
             LabelMutationOp::UpsertLabel(custom),
@@ -4720,6 +4722,14 @@ mod tests {
                 .map(|l| l.id.as_str())
                 .collect::<Vec<_>>(),
             vec!["1", "3", "10"]
+        );
+        assert_eq!(
+            all_view.labels[0].list_type_enum(),
+            Some(ListType::PREDEFINED)
+        );
+        assert_eq!(
+            all_view.labels[1].list_type_enum(),
+            Some(ListType::FAVORITES)
         );
         assert_eq!(all_view.memberships.len(), 3);
         assert_eq!(
