@@ -82,7 +82,8 @@ pub(crate) fn needs_group_host(host: &dyn DirectCallHost, call: &IncomingCall) -
             CallAction::Offer {
                 group_jid: Some(_),
                 ..
-            } | CallAction::GroupUpdate { .. }
+            } | CallAction::OfferNotice { is_group: true, .. }
+                | CallAction::GroupUpdate { .. }
                 | CallAction::EncRekey { .. }
                 | CallAction::WaitingRoomUpdate { .. }
                 | CallAction::RaiseHand { .. }

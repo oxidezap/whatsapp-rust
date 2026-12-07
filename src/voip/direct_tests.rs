@@ -1737,3 +1737,28 @@ async fn group_call_targets_outside_the_user_namespaces_are_refused() {
     assert!(matches!(placed, Err(CallError::NoDevices)));
     assert!(sent_actions(&host).is_empty());
 }
+
+#[tokio::test]
+async fn a_group_offer_notice_needs_group_support() {
+    let host = Host::new();
+    host.without_group_support.store(true, Ordering::Relaxed);
+    let notice = NodeBuilder::new("call")
+        .attr("from", peer())
+        .attr("id", "GROUP-NOTICE")
+        .attr("t", "1700000001")
+        .children([NodeBuilder::new("offer_notice")
+            .attr("call-id", "GROUP-NOTICE-CALL")
+            .attr("call-creator", peer())
+            .attr("media", "audio")
+            .attr("type", "group")
+            .build()])
+        .build();
+    assert!(matches!(
+        direct::ingest(host.clone(), &notice.as_node_ref()).await,
+        Err(CallError::Media(_))
+    ));
+    assert!(matches!(
+        direct::ingest_call(host.clone(), &notice.as_node_ref()).await,
+        Err(CallError::Media(_))
+    ));
+}
