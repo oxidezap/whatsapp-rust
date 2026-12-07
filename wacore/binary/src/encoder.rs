@@ -581,7 +581,7 @@ fn parsed_jid_encoded_size_with_cache(
 
 /// Byte count for one encoded JID.
 ///
-/// Must mirror `write_jid_ref`/`write_jid_owned` branch for branch: the exact
+/// Must mirror `write_jid` branch for branch: the exact
 /// marshal sizes its output slice from this and then writes into it, so a plan
 /// that disagrees with the writer is not a bad estimate — it is an
 /// `UnexpectedEof` on a send. Both JID flavours route through here so the two
@@ -832,55 +832,41 @@ impl<'a, W: ByteWriter> Encoder<'a, W> {
     }
 
     pub fn write_jid_ref(&mut self, jid: &JidRef<'_>) -> Result<()> {
-        if needs_interop_jid(jid.server, jid.integrator) {
-            return self.write_interop_jid(&jid.user, jid.device, jid.integrator);
-        }
-        if jid.device > 0 && server_supports_ad_jid(jid.server) {
-            // AD_JID format: domain_type, device, user
-            let device = u8::try_from(jid.device).map_err(|_| {
-                BinaryError::AttrParse(format!("AD_JID device id out of range: {}", jid.device))
-            })?;
-            self.write_u8(token::AD_JID)?;
-            self.write_u8(server_to_domain_type(jid.server))?;
-            self.write_u8(device)?;
-            self.write_string(&jid.user)?;
-        } else {
-            // JID_PAIR format: user, server
-            self.write_u8(token::JID_PAIR)?;
-            if jid.user.is_empty() {
-                self.write_u8(token::LIST_EMPTY)?;
-            } else {
-                self.write_string(&jid.user)?;
-            }
-            self.write_string(jid.server.as_str())?;
-        }
-        Ok(())
+        self.write_jid(&jid.user, jid.server, jid.device, jid.integrator)
     }
 
     /// Write an owned Jid directly without converting to string first.
-    /// This avoids the allocation that would occur with `jid.to_string()`.
     pub fn write_jid_owned(&mut self, jid: &Jid) -> Result<()> {
-        if needs_interop_jid(jid.server, jid.integrator) {
-            return self.write_interop_jid(&jid.user, jid.device, jid.integrator);
+        self.write_jid(&jid.user, jid.server, jid.device, jid.integrator)
+    }
+
+    #[inline(always)]
+    fn write_jid(
+        &mut self,
+        user: &str,
+        server: jid::Server,
+        device: u16,
+        integrator: u16,
+    ) -> Result<()> {
+        if needs_interop_jid(server, integrator) {
+            return self.write_interop_jid(user, device, integrator);
         }
-        if jid.device > 0 && server_supports_ad_jid(jid.server) {
-            // AD_JID format: domain_type, device, user
-            let device = u8::try_from(jid.device).map_err(|_| {
-                BinaryError::AttrParse(format!("AD_JID device id out of range: {}", jid.device))
+        if device > 0 && server_supports_ad_jid(server) {
+            let wire_device = u8::try_from(device).map_err(|_| {
+                BinaryError::AttrParse(format!("AD_JID device id out of range: {device}"))
             })?;
             self.write_u8(token::AD_JID)?;
-            self.write_u8(server_to_domain_type(jid.server))?;
-            self.write_u8(device)?;
-            self.write_string(&jid.user)?;
+            self.write_u8(server_to_domain_type(server))?;
+            self.write_u8(wire_device)?;
+            self.write_string(user)?;
         } else {
-            // JID_PAIR format: user, server
             self.write_u8(token::JID_PAIR)?;
-            if jid.user.is_empty() {
+            if user.is_empty() {
                 self.write_u8(token::LIST_EMPTY)?;
             } else {
-                self.write_string(&jid.user)?;
+                self.write_string(user)?;
             }
-            self.write_string(jid.server.as_str())?;
+            self.write_string(server.as_str())?;
         }
         Ok(())
     }

@@ -392,11 +392,9 @@ impl Client {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .len();
-        let history_payload_ids = self
-            .history_payload_ids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .len() as u64;
+        let history_payload_ids = self.history_payload_ids.get().map_or(0, |registry| {
+            registry.lock().unwrap_or_else(|p| p.into_inner()).len() as u64
+        });
 
         // `get()`, not `get_group_cache()`: a report must not be what builds the
         // cache, so an un-warmed client still reports zero entries.

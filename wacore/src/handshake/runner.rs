@@ -9,8 +9,8 @@ use crate::store::Device;
 use wacore_binary::consts::WA_CONN_HEADER;
 use wacore_noise::{
     HandshakeError as CoreHandshakeError, IkHandshakeState, IkServerHelloOutcome, NoiseCertPolicy,
-    NoiseCipher, NoiseError, VerifiedServerCertChain, XxFallbackHandshakeState, XxHandshakeState,
-    build_handshake_header,
+    NoiseCipher, NoiseError, VerifiedServerCertChain, XxClientFinish, XxFallbackHandshakeState,
+    XxHandshakeState, handshake_header,
 };
 
 pub const NOISE_HANDSHAKE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -166,7 +166,7 @@ pub async fn run_xx_handshake(
         return Err(HandshakeError::MobileDeviceRequiresProfile);
     }
     let client_payload = waproto::codec::client_payload_to_vec(&device.get_client_payload());
-    let mut handshake_state = XxHandshakeState::new_with_cert_policy(
+    let handshake_state = XxHandshakeState::new_with_cert_policy(
         device.noise_key.clone(),
         client_payload,
         &WA_CONN_HEADER,
@@ -180,21 +180,12 @@ pub async fn run_xx_handshake(
     let resp_frame = recv_frame(runtime, transport_events, &mut frame_decoder).await?;
     debug!("[socket] openChatSocket rcv hello");
 
-    let client_finish_bytes =
-        handshake_state.read_server_hello_and_build_client_finish(&resp_frame)?;
+    let client_finish = handshake_state.into_client_finish(&resp_frame)?;
 
     debug!("[socket] continueFullHandshakeCore client finish and deriving secrets");
-    let framed = crate::framing::encode_frame(&client_finish_bytes, None)?;
-    transport.send(bytes::Bytes::from(framed)).await?;
-
-    let outcome = handshake_state.finish()?;
+    let success = send_xx_client_finish(&transport, client_finish).await?;
     info!("Handshake complete (XX), switching to encrypted communication");
-
-    Ok(HandshakeSuccess {
-        write_cipher: outcome.write_cipher,
-        read_cipher: outcome.read_cipher,
-        server_cert_chain: outcome.server_cert_chain,
-    })
+    Ok(success)
 }
 
 #[cfg_attr(
@@ -214,7 +205,7 @@ pub async fn run_ik_handshake(
         return Err(HandshakeError::MobileDeviceRequiresProfile);
     }
     let client_payload = waproto::codec::client_payload_to_vec(&device.get_client_payload());
-    let mut ik = IkHandshakeState::new(
+    let ik = IkHandshakeState::new(
         device.noise_key.clone(),
         server_static_pub,
         client_payload,
@@ -223,13 +214,16 @@ pub async fn run_ik_handshake(
     let mut frame_decoder = crate::framing::FrameDecoder::new();
 
     debug!("[socket] resumeNoiseHandshake send hello");
-    let client_hello_bytes = ik.build_client_hello()?;
-    send_first_handshake_message(&transport, device, &client_hello_bytes).await?;
+    let awaiting = {
+        let (client_hello, awaiting) = ik.into_client_hello()?;
+        send_first_handshake_message(&transport, device, &client_hello).await?;
+        awaiting
+    };
 
     let resp_frame = recv_frame(runtime, transport_events, &mut frame_decoder).await?;
     debug!("[socket] resumeNoiseHandshake rcv hello");
 
-    match ik.read_server_hello(&resp_frame)? {
+    match awaiting.read_server_hello(&resp_frame)? {
         IkServerHelloOutcome::Continue(out) => {
             debug!("[socket] resumeNoiseHandshake deriving secrets");
             info!("Handshake complete (IK), switching to encrypted communication");
@@ -245,26 +239,35 @@ pub async fn run_ik_handshake(
                 "[socket] resumeNoiseHandshake failed: serverStaticCiphertext not null: \
                  doFallbackHandshake continuing handshake with given server hello"
             );
-            let mut fb = XxFallbackHandshakeState::from_ik_failure_with_cert_policy(
+            let fb = XxFallbackHandshakeState::from_ik_failure_with_cert_policy(
                 *inputs,
                 &WA_CONN_HEADER,
                 cert_policy,
             )?;
-            let client_finish_bytes = fb.build_client_finish()?;
+            let client_finish = fb.into_client_finish()?;
             debug!(
                 "[socket] continueFullHandshakeCore client finish and deriving secrets (XXfallback)"
             );
-            let framed = crate::framing::encode_frame(&client_finish_bytes, None)?;
-            transport.send(bytes::Bytes::from(framed)).await?;
-            let outcome = fb.finish()?;
+            let success = send_xx_client_finish(&transport, client_finish).await?;
             info!("Handshake complete (XXfallback), switching to encrypted communication");
-            Ok(HandshakeSuccess {
-                write_cipher: outcome.write_cipher,
-                read_cipher: outcome.read_cipher,
-                server_cert_chain: outcome.server_cert_chain,
-            })
+            Ok(success)
         }
     }
+}
+
+async fn send_xx_client_finish(
+    transport: &Arc<dyn Transport>,
+    client_finish: XxClientFinish,
+) -> Result<HandshakeSuccess> {
+    let framed = crate::framing::encode_frame(client_finish.message(), None)?;
+    transport.send(bytes::Bytes::from(framed)).await?;
+
+    let outcome = client_finish.finish()?;
+    Ok(HandshakeSuccess {
+        write_cipher: outcome.write_cipher,
+        read_cipher: outcome.read_cipher,
+        server_cert_chain: outcome.server_cert_chain,
+    })
 }
 
 pub async fn send_first_handshake_message(
@@ -272,7 +275,7 @@ pub async fn send_first_handshake_message(
     device: &Device,
     payload_bytes: &[u8],
 ) -> Result<()> {
-    let (header, used_edge_routing) = build_handshake_header(device.edge_routing_info.as_deref());
+    let (header, used_edge_routing) = handshake_header(device.edge_routing_info.as_deref());
     if used_edge_routing {
         debug!("Sending edge routing pre-intro for optimized reconnection");
     } else if device.edge_routing_info.is_some() {
