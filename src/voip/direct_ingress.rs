@@ -710,7 +710,11 @@ pub(crate) async fn learn_offer_identity(
         .caller_username
         .as_deref()
         .is_some_and(|username| !username.is_empty());
-    host.learn_identity(peer, pn, call.offline, has_username)
+    // Only a stale offline replay, which never rings, stays cache-only. A fresh
+    // offline offer can be answered, and answering decrypts through the LID, so
+    // it needs the same PN-keyed session migration as a live offer.
+    let cache_only = call.offline && call.is_stale_offer();
+    host.learn_identity(peer, pn, cache_only, has_username)
         .await
 }
 
@@ -797,7 +801,7 @@ pub async fn ingest_direct_call(
         return Ok(None);
     }
     let mut offer = if matches!(&call.action, CallAction::Offer { .. }) {
-        if call.queued_too_long() || call.call_ended {
+        if call.is_stale_offer() {
             return Ok(None);
         }
         let Some(token) = host
@@ -1191,8 +1195,29 @@ mod tests {
             .children([NodeBuilder::new("offer")
                 .attr("call-id", "DIRECT-INGRESS")
                 .attr("call-creator", peer())
+                .attr("caller_pn", "15550000002@s.whatsapp.net")
                 .build()])
             .build()
+    }
+
+    // A fresh offline offer can ring and be answered, and answering decrypts through the LID,
+    // so its identity takes the full migration path. Only a stale replay stays cache-only.
+    #[tokio::test]
+    async fn only_a_stale_offline_offer_learns_identity_cache_only() {
+        let phone = Jid::pn("15550000002");
+        for (queued, cache_only) in [("3", false), ("45", true)] {
+            let host = Host::new();
+            let node = offline_offer(queued);
+            let call = parse_call_stanza(&node.as_node_ref())
+                .expect("parse")
+                .expect("call");
+            learn_offer_identity(&*host, &call).await.expect("learn");
+            assert_eq!(
+                *host.learned.lock().expect("learned"),
+                vec![(peer(), phone.clone(), cache_only, false)],
+                "e={queued}"
+            );
+        }
     }
 
     #[tokio::test]

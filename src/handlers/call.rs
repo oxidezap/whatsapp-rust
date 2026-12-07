@@ -226,8 +226,8 @@ impl StanzaHandler for CallHandler {
                 // decide it, so a fresh replay still rings
                 // (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer). offer_notice keeps the
                 // offline-flag rule.
-                let stale = (is_offer && (call.queued_too_long() || call.call_ended))
-                    || (is_offer_notice && call.offline);
+                let stale =
+                    (is_offer && call.is_stale_offer()) || (is_offer_notice && call.offline);
                 if stale {
                     learn_offer_identity(&client, &call).await;
                     // Stale offer or offline-replayed offer_notice: the call is dead (no relay,
@@ -1532,10 +1532,11 @@ async fn learn_offer_identity(client: &Arc<Client>, call: &IncomingCall) {
     // WA Web's "voip-lid" takes createLidPnMappings' default policy: seed
     // unknown LIDs, and reconcile known conflicts via usync instead of replacing
     // them. Other supplies that policy without extending the public source enum.
-    // Offline replay retains cache-only semantics. For a live offer, wait until
+    // A stale offline replay, which never rings, retains cache-only semantics.
+    // For an offer that can ring, including a fresh offline replay, wait until
     // the shared path persists the pair and completes PN-keyed Signal/session
     // migrations before dispatch can trigger decryption through the new LID.
-    let result = if call.offline {
+    let result = if call.offline && call.is_stale_offer() {
         client
             .learn_lid_pn_mapping_fast(&peer.user, &pn.user, LearningSource::Other, true)
             .await;

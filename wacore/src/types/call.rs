@@ -384,8 +384,8 @@ pub struct IncomingCall {
 
 /// A call that must NOT ring: surfaced instead of [`IncomingCall`] so a consumer cannot auto-accept
 /// it. This is an offer that sat in the server's offline queue for 30 s or more (the `<call>` `e`
-/// attribute) -- the call is long dead (no relay, not connectable) -- or an offer already marked
-/// `is_call_ended="1"`.
+/// attribute) -- the call is long dead (no relay, not connectable) --, an offer already marked
+/// `is_call_ended="1"`, or a group `offer_notice` replayed from the offline queue.
 /// Mirrors WA Web's `cancel_call` + `missed_call` path for `offerReceivedWhileOffline`.
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
@@ -471,10 +471,10 @@ pub enum ElsewhereOutcome {
     Rejected,
 }
 
-/// An offer that waited this long in the offline queue no longer rings.
+/// The first queued time at which an offer no longer rings.
 /// `WAWebVoipIncomingOfferRoute.isFreshIncomingOffer` compares the queued time
 /// against 30 000 ms.
-pub const FRESH_OFFER_MAX_QUEUED_SECS: u64 = 30;
+const STALE_OFFER_QUEUED_SECS: u64 = 30;
 
 impl IncomingCall {
     /// Whether this offer sat in the offline queue too long to ring. This is
@@ -483,7 +483,14 @@ impl IncomingCall {
     /// seconds after reconnect still rings there.
     pub fn queued_too_long(&self) -> bool {
         self.queued_secs
-            .is_some_and(|secs| secs >= FRESH_OFFER_MAX_QUEUED_SECS)
+            .is_some_and(|secs| secs >= STALE_OFFER_QUEUED_SECS)
+    }
+
+    /// Whether this offer must not ring: the server marked it
+    /// `is_call_ended`, or it waited too long in the offline queue
+    /// ([`Self::queued_too_long`]).
+    pub fn is_stale_offer(&self) -> bool {
+        self.call_ended || self.queued_too_long()
     }
 
     /// Attach the exact ringing generation to a dispatched offer.

@@ -115,9 +115,11 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, Cal
     // on it.
     let offline = attrs.optional_string("offline").is_some();
     // Seconds spent in the offline queue (WA Web `maybeAttrTime("e")`, kept as `queuedMs`).
+    // Read leniently: it only decides whether a replayed offer still rings, so a malformed value
+    // is treated as absent (WA Web's default of 0) instead of failing the whole stanza.
     let queued_secs = attrs
-        .optional_unix_time("e")
-        .and_then(|secs| u64::try_from(secs).ok());
+        .optional_string("e")
+        .and_then(|secs| secs.parse::<u64>().ok());
 
     attrs
         .finish()
@@ -2649,6 +2651,11 @@ mod tests {
         assert!(!offer(false, Some("29")).queued_too_long());
         assert!(offer(true, Some("30")).queued_too_long());
         assert!(offer(false, Some("600")).queued_too_long());
+        // A malformed `e` reads as absent instead of failing the stanza.
+        let malformed = offer(true, Some("soon"));
+        assert_eq!(malformed.queued_secs, None);
+        assert!(!malformed.queued_too_long());
+        assert_eq!(offer(false, Some("-5")).queued_secs, None);
     }
 
     #[test]

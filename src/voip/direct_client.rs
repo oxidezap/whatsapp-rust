@@ -50,7 +50,7 @@ impl DirectCallHost for Client {
         &self,
         lid: &Jid,
         pn: &Jid,
-        offline: bool,
+        cache_only: bool,
         has_username: bool,
     ) -> Result<(), CallError> {
         use crate::lid_pn_cache::LearningSource;
@@ -65,7 +65,7 @@ impl DirectCallHost for Client {
                 return Ok(());
             }
         }
-        if offline {
+        if cache_only {
             let client = self
                 .self_weak
                 .get()
