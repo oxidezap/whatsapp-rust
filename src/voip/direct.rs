@@ -62,6 +62,60 @@ pub trait DirectCallHost: MaybeSendSync + 'static {
     async fn send_node(&self, node: Node) -> Result<(), CallError>;
     /// Register synchronously, before `send_node`, and unregister when the returned future drops.
     fn watch_ack(&self, id: &str) -> Result<CallAckFuture, CallError>;
+    /// The group-call capabilities of this host, when it has them. A host that returns `None`
+    /// keeps 1:1 calls only: group stanzas are refused by ingress and group builders fail.
+    fn as_group_host(&self) -> Option<&dyn GroupCallHost> {
+        None
+    }
+}
+
+/// How [`GroupCallHost::encrypt_for_devices`] treats a device that would need a pre-key message
+/// carrying a `<device-identity>` this host cannot attach (a companion without an ADV account).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DeviceKeyPolicy {
+    /// Leave such devices out, as a 1:1 or group offer does: they still ring and fetch the key
+    /// another way. Fails only when no device is left.
+    SkipUnverifiablePrekeys,
+    /// Fail the whole request, as an epoch fan-out must: every connected device needs the key.
+    RequireAll,
+}
+
+/// Group-call capabilities on top of [`DirectCallHost`]: device discovery and multi-device Signal
+/// encryption. The typed ack a group update needs before its fan-out goes through
+/// [`DirectCallHost::send_node`] like every other stanza.
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+pub trait GroupCallHost: DirectCallHost {
+    /// The sender's identity role, which decides whether a pkmsg must carry `<device-identity>`.
+    fn sender_identity_role(&self) -> wacore::send::SenderIdentityRole {
+        wacore::send::SenderIdentityRole::Companion
+    }
+    /// This device's Signal registration id. An `<enc_rekey>` whose decrypt failed with
+    /// [`CallError::SignalProtocol`] is answered with an `enc_rekey_retry` receipt carrying it;
+    /// `None` (the default) answers such a failure with nothing, as for a malformed payload.
+    fn registration_id(&self) -> Option<u32> {
+        None
+    }
+    /// Every device of each user (usync), without hosted (Cloud API) companions.
+    async fn user_devices(&self, users: &[Jid]) -> Result<Vec<Jid>, CallError>;
+    /// The current members of a WhatsApp group, as user JIDs.
+    async fn group_participants(&self, group: &Jid) -> Result<Vec<Jid>, CallError>;
+    /// Assert Signal sessions for `devices` ahead of
+    /// [`encrypt_for_devices`](Self::encrypt_for_devices), so a caller can recheck its own state
+    /// between the two before any ratchet advances. Idempotent; the default leaves assertion to `encrypt_for_devices`.
+    async fn prepare_device_sessions(&self, devices: &[Jid]) -> Result<(), CallError> {
+        let _ = devices;
+        Ok(())
+    }
+    /// Assert Signal sessions and pairwise-encrypt `plaintext` for each device, committing ratchet
+    /// state before returning. `ring_devices` in the result is the input set.
+    async fn encrypt_for_devices(
+        &self,
+        devices: &[Jid],
+        plaintext: &[u8],
+        policy: DeviceKeyPolicy,
+    ) -> Result<DirectCallKeys, CallError>;
 }
 
 pub type CallAckFuture = BoxFuture<'static, Result<Node, CallError>>;
@@ -72,6 +126,12 @@ pub struct DirectCallState {
     pub(crate) call_registry: Arc<CallRegistry>,
     pub(crate) pending_outgoing_calls: Arc<Mutex<HashMap<String, super::facade::PendingOutgoing>>>,
     pub(crate) answer_transition_locks: OnceLock<[Arc<AsyncMutex<()>>; ANSWER_TRANSITION_LANES]>,
+    /// Admission snapshots that can race a call-link join ACK before its call id is registered.
+    /// Kept beside the registry so `wacore` never has to authorize a call it does not know.
+    pub(crate) pending_call_link_joins: Arc<Mutex<super::call_link_pending::PendingCallLinkJoins>>,
+    /// Serializes call-link joins until the ACK reveals which call id owns any admission state
+    /// buffered during the request, so a bounded overflow stays tied to one join.
+    pub(crate) pending_call_link_join_lane: AsyncMutex<()>,
 }
 
 impl DirectCallState {
@@ -81,6 +141,8 @@ impl DirectCallState {
             call_registry: registry,
             pending_outgoing_calls: Arc::new(Mutex::new(HashMap::new())),
             answer_transition_locks: OnceLock::new(),
+            pending_call_link_joins: Arc::new(Mutex::new(Default::default())),
+            pending_call_link_join_lane: AsyncMutex::new(()),
         }
     }
 
@@ -123,6 +185,96 @@ pub(crate) fn terminate_local_if_current(
     super::facade::terminate_direct_local(host, call_id, generation);
 }
 
+/// Audio endpoints for a host-driven call, mirroring the native builders' `audio`,
+/// `audio_opus` and `encoded_audio` choices.
+#[derive(Clone)]
+pub enum DirectAudio {
+    /// PCM I/O negotiated as MLow.
+    Pcm {
+        source: Arc<dyn wacore::voip_control::AudioSource>,
+        sink: Arc<dyn wacore::voip_control::AudioSink>,
+    },
+    /// PCM I/O negotiated as standard Opus.
+    PcmOpus {
+        source: Arc<dyn wacore::voip_control::AudioSource>,
+        sink: Arc<dyn wacore::voip_control::AudioSink>,
+    },
+    /// Complete codec payloads in `format`.
+    Encoded {
+        format: wacore::voip_control::MediaAudioFormat,
+        source: Arc<dyn wacore::voip_control::EncodedAudioSource>,
+        sink: Arc<dyn wacore::voip_control::EncodedAudioSink>,
+    },
+}
+
+/// Encoded H.264 video endpoints for a host-driven call.
+#[derive(Clone)]
+pub struct DirectVideo {
+    pub source: Arc<dyn super::VideoSource>,
+    pub sink: Arc<dyn super::VideoSink>,
+}
+
+/// Place a direct call over the host's connection and Signal sessions. `video` makes it a
+/// video-from-start offer; an audio call can still upgrade later through the handle.
+pub async fn call(
+    host: Arc<dyn DirectCallHost>,
+    peer: &Jid,
+    audio: DirectAudio,
+    video: Option<DirectVideo>,
+) -> Result<super::CallHandle, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::call_direct(host, peer, audio, video).await
+}
+
+/// Accept a retained offer: a direct one, or a group invitation (which needs
+/// [`DirectCallHost::as_group_host`] only for later rekeys). `video` answers a video offer with
+/// video; supplying it for an audio-only offer fails with [`CallError::VideoNotOffered`].
+///
+/// `local_only_on_cancel` has the meaning of
+/// [`AcceptCall::local_only_on_cancel`](super::AcceptCall::local_only_on_cancel).
+pub async fn accept(
+    host: Arc<dyn DirectCallHost>,
+    incoming: &wacore::types::call::IncomingCall,
+    audio: DirectAudio,
+    video: Option<DirectVideo>,
+    local_only_on_cancel: bool,
+) -> Result<super::CallHandle, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::accept_direct(host, incoming, audio, video, local_only_on_cancel).await
+}
+
+/// Place an ad-hoc group call to `targets` (two or more remote users), or, with `group_jid`, a
+/// call bound to that WhatsApp group (one or more). Needs [`DirectCallHost::as_group_host`].
+pub async fn group_call(
+    host: Arc<dyn DirectCallHost>,
+    targets: &[Jid],
+    group_jid: Option<Jid>,
+    audio: DirectAudio,
+    video: Option<DirectVideo>,
+) -> Result<super::CallHandle, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::call_group_direct(host, targets, group_jid, audio, video).await
+}
+
+/// Ring every current member of a WhatsApp group, as `Voip::group_call_by_id` does natively.
+pub async fn group_call_by_id(
+    host: Arc<dyn DirectCallHost>,
+    group_jid: &Jid,
+    audio: DirectAudio,
+    video: Option<DirectVideo>,
+) -> Result<super::CallHandle, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    super::facade::call_group_by_id_direct(host, group_jid, audio, video).await
+}
+
 /// Start a direct PCM call using the host's existing connection and Signal sessions.
 pub async fn call_pcm(
     host: Arc<dyn DirectCallHost>,
@@ -130,10 +282,7 @@ pub async fn call_pcm(
     source: Arc<dyn wacore::voip_control::AudioSource>,
     sink: Arc<dyn wacore::voip_control::AudioSink>,
 ) -> Result<super::CallHandle, CallError> {
-    if !host.is_connected() {
-        return Err(CallError::Connect("host is disconnected".into()));
-    }
-    super::facade::call_direct_pcm(host, peer, source, sink).await
+    call(host, peer, DirectAudio::Pcm { source, sink }, None).await
 }
 
 /// Accept a retained direct offer. Media I/O stays on the same bounded backend.
@@ -143,22 +292,36 @@ pub async fn accept_pcm(
     source: Arc<dyn wacore::voip_control::AudioSource>,
     sink: Arc<dyn wacore::voip_control::AudioSink>,
 ) -> Result<super::CallHandle, CallError> {
-    if !host.is_connected() {
-        return Err(CallError::Connect("host is disconnected".into()));
-    }
-    super::facade::accept_direct_pcm(host, incoming, source, sink).await
+    accept(
+        host,
+        incoming,
+        DirectAudio::Pcm { source, sink },
+        None,
+        false,
+    )
+    .await
 }
 
 /// Synchronous local cleanup; disconnect never sends stale signaling on another connection.
 pub fn disconnect(host: &dyn DirectCallHost) {
-    host.call_state()
-        .epoch
-        .fetch_add(1, portable_atomic::Ordering::AcqRel);
+    {
+        // Under the call-link staging lock, so staging that checked the old epoch finishes first.
+        let _staging = host
+            .call_state()
+            .pending_call_link_joins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        host.call_state()
+            .epoch
+            .fetch_add(1, portable_atomic::Ordering::AcqRel);
+    }
     host.call_state().call_registry.abort_all();
     super::facade::drain_direct_pending(host);
 }
 
+pub use super::call_ingress::{CallNotice, Ingested};
 pub use super::direct_ingress::ingest_direct_call as ingest;
+pub use super::direct_ingress::{AckOwnership, ingest_call};
 
 /// Send termination through the same generation-fenced path as native call control.
 pub async fn terminate(
@@ -168,4 +331,97 @@ pub async fn terminate(
     creator: &Jid,
 ) -> Result<(), CallError> {
     super::direct_control::terminate(host, call_id, peer, creator).await
+}
+
+/// Decline a retained incoming offer (direct or group), as `Voip::reject` does natively.
+pub async fn reject(
+    host: &dyn DirectCallHost,
+    incoming: &wacore::types::call::IncomingCall,
+) -> Result<(), CallError> {
+    super::direct_control::reject(
+        host,
+        incoming.action.call_id(),
+        &incoming.from,
+        incoming.action.call_creator(),
+        incoming.ringing_generation(),
+        incoming.group.is_none(),
+    )
+    .await
+}
+
+/// Decline by signaling identifiers alone, as `Voip::reject_call` does natively.
+pub async fn reject_call(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    peer: &Jid,
+    call_creator: &Jid,
+) -> Result<(), CallError> {
+    super::direct_control::reject(host, call_id, peer, call_creator, None, false).await
+}
+
+/// Send the eager `<preaccept>` for a retained active group invitation.
+pub async fn preaccept_group_invite(
+    host: &dyn DirectCallHost,
+    incoming: &wacore::types::call::IncomingCall,
+) -> Result<(), CallError> {
+    super::direct_control::answer_group_invite(host, incoming, false).await
+}
+
+/// Send the early call-scoped `<accept>` for a retained active group invitation; a later
+/// [`accept`] attaches media to the same generation.
+pub async fn accept_group_invite(
+    host: &dyn DirectCallHost,
+    incoming: &wacore::types::call::IncomingCall,
+) -> Result<(), CallError> {
+    super::direct_control::answer_group_invite(host, incoming, true).await
+}
+
+/// Join a call link and attach group media once admitted, as `Voip::call_link` does natively.
+/// Waiting-room heartbeats run on the host's runtime until admission or teardown.
+pub async fn call_link(
+    host: Arc<dyn DirectCallHost>,
+    token_or_url: &str,
+    media: wacore::types::group_call::CallLinkMedia,
+    audio: DirectAudio,
+    video: Option<DirectVideo>,
+) -> Result<super::CallHandle, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
+    }
+    // Waiting-room admission arrives as a group update, which ingress refuses on a host without
+    // group support; such a join would wait in the room forever.
+    if host.as_group_host().is_none() {
+        return Err(CallError::Media(
+            "call links need a host implementing GroupCallHost",
+        ));
+    }
+    super::facade::call_link_direct(host, token_or_url, media, audio, video).await
+}
+
+/// Create a reusable call link.
+pub async fn create_call_link(
+    host: &dyn DirectCallHost,
+    media: wacore::types::group_call::CallLinkMedia,
+) -> Result<wacore::types::group_call::CallLink, CallError> {
+    super::call_link::create(host, media).await
+}
+
+/// Inspect a call link without joining it.
+pub async fn preview_call_link(
+    host: &dyn DirectCallHost,
+    token_or_url: &str,
+    media: wacore::types::group_call::CallLinkMedia,
+) -> Result<wacore::types::group_call::CallLinkPreview, CallError> {
+    super::call_link::preview(host, token_or_url, media).await
+}
+
+/// Call for every `<ack>`/`<iq>` response the host correlates to a [`DirectCallHost::watch_ack`]
+/// waiter, before resolving that waiter.
+///
+/// A call-link join's ACK names the call id that admission controls arriving next belong to.
+/// Binding it before the join task wakes keeps controls for unrelated unknown calls from using up
+/// the join's bounded buffer in between. A host that skips this still works: the join binds when
+/// its waiter resolves, just with that window open.
+pub fn observe_response(host: &dyn DirectCallHost, node: &wacore_binary::NodeRef<'_>) {
+    host.call_state().bind_pending_call_link_join_ack(node);
 }

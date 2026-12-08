@@ -8,7 +8,6 @@
 
 use std::sync::Arc;
 
-use async_lock::Mutex;
 use wacore::stats::CollectionStats;
 use wacore_binary::NodeRef;
 
@@ -59,6 +58,7 @@ impl Subsystem for Voip {
         now: impl FnOnce() -> wacore::time::Instant,
     ) -> Vec<(&'static str, CollectionStats)> {
         let pending_link_updates = state
+            .direct
             .pending_call_link_joins
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -90,15 +90,6 @@ impl Subsystem for Voip {
 /// Everything one client retains for VoIP.
 pub(crate) struct VoipState {
     pub(crate) direct: super::direct::DirectCallState,
-    /// Admission snapshots that can race a call-link join ACK before its call id is registered.
-    /// Kept client-side so `wacore` never has to authorize a call it does not know.
-    pub(crate) pending_call_link_joins:
-        Arc<std::sync::Mutex<crate::client::voip::PendingCallLinkJoins>>,
-    /// Serializes call-link joins until the ACK reveals which call id owns any admission state
-    /// buffered during the request, so a bounded overflow stays tied to one join. Not shared: the
-    /// one caller locks it through `&Client`, unlike the striped answer lanes, which hand out an
-    /// owned guard via `lock_arc` and so have to be `Arc`.
-    pub(crate) pending_call_link_join_lane: Mutex<()>,
     /// How a relay endpoint becomes a media transport, when the platform supplies its own.
     ///
     /// `None` means "use whatever this build has": the UDP/DTLS/SCTP dialer on a `voip-relay-native`
@@ -124,8 +115,6 @@ impl Default for VoipState {
             direct: super::direct::DirectCallState::new(Arc::new(
                 wacore::voip_control::registry::CallRegistry::new(),
             )),
-            pending_call_link_joins: Arc::new(std::sync::Mutex::new(Default::default())),
-            pending_call_link_join_lane: Mutex::new(()),
             relay_transport_provider: std::sync::Mutex::new(None),
             #[cfg(feature = "voip-relay-native")]
             relay_datagram_dialer: std::sync::Mutex::new(None),

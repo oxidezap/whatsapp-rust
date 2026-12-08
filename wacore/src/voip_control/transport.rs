@@ -121,6 +121,17 @@ pub trait RelayTransport: crate::sync_marker::MaybeSendSync {
     /// Send one packet to the relay.
     async fn send(&self, data: Bytes) -> RelayResult<()>;
 
+    /// Bytes this channel has accepted but not yet put on the wire, when it can tell.
+    ///
+    /// A transport without retransmission or backpressure (a data channel with `maxRetransmits:
+    /// 0`) queues everything it is handed, so a send rate above the link's shows up here first.
+    /// Past a small backlog the driver drops queued video whole and waits for a keyframe, rather
+    /// than leaving the transport to drop single packets and break every frame until the next
+    /// one. The default, 0, means the transport does not know and nothing is shed on its account.
+    fn send_backlog(&self) -> usize {
+        0
+    }
+
     /// Close the channel.
     async fn disconnect(&self);
 

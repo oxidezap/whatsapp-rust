@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use wacore_binary::Jid;
 
 use wacore::voip::engine::{CallEngine, CodecDecisionSource};
 use wacore::voip::media_session::ResidentMediaSession;
@@ -154,6 +155,11 @@ pub trait MediaBackendHost: wacore::sync_marker::MaybeSendSync + 'static {
         Arc<dyn wacore::voip_control::transport::RelayTransportFactory>,
         crate::client::CallError,
     >;
+
+    /// Tell the other side a call is over because its media died (the relay dropped, a send
+    /// failed), not because anyone hung up. Without it the peer waits on a call that is gone.
+    /// The default sends nothing.
+    async fn terminate_after_media_loss(&self, _call_id: &str, _peer: &Jid, _call_creator: &Jid) {}
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
@@ -176,7 +182,15 @@ impl MediaBackendHost for crate::client::Client {
     > {
         crate::client::Client::relay_transport_factory(self, relay).await
     }
+
+    async fn terminate_after_media_loss(&self, call_id: &str, peer: &Jid, call_creator: &Jid) {
+        crate::voip::facade::send_answer_terminate(self, call_id, peer, call_creator).await;
+    }
 }
+
+/// How long the media task waits for the media-loss `<terminate>` write before it removes the
+/// call anyway.
+const MEDIA_LOSS_TERMINATE_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The resident backend.
 ///
@@ -421,12 +435,40 @@ impl VoipMediaBackend for WacoreVoipMediaBackend {
         let channels = build_channels(&self.runtime, ctx, stats, group_ctl, rekey, events)?;
 
         let runtime = Arc::clone(&self.runtime);
+        let cleanup_runtime = Arc::clone(&self.runtime);
         let registry_for_task = Arc::clone(&registry);
         let cid = key.call_id.clone();
         let generation = key.generation;
+        let host = self.host.clone();
         let task = self.runtime.spawn(Box::pin(async move {
             let reason =
                 wacore::voip::run_call(runtime, transport, relay_events, channels, engine).await;
+            // A local end (hangup, peer terminate) has already been signalled. Anything else is the
+            // media dying under a live call: say so to the peer while the entry still names it.
+            // Best effort and bounded: a stalled chat write must not keep the dead call registered.
+            if reason != wacore::voip_control::MediaCloseReason::Local {
+                log::warn!("voip: media for {cid} ended: {reason:?}");
+                // One deadline covers every target, written concurrently so one stalled write
+                // cannot keep the rest from going out.
+                if let Some(host) = host.upgrade()
+                    && host.is_connected()
+                    && let Some((targets, creator)) =
+                        registry_for_task.terminate_targets_if_current(&cid, generation)
+                    && wacore::runtime::timeout(
+                        &*cleanup_runtime,
+                        MEDIA_LOSS_TERMINATE_DEADLINE,
+                        futures::future::join_all(
+                            targets
+                                .iter()
+                                .map(|peer| host.terminate_after_media_loss(&cid, peer, &creator)),
+                        ),
+                    )
+                    .await
+                    .is_err()
+                {
+                    log::warn!("voip: terminate after media loss for {cid} timed out");
+                }
+            }
             // Record why the drive ended before the entry drops, so the session's `close` receives
             // the real reason rather than the `Local` default.
             registry_for_task.set_close_reason(&cid, generation, reason);
@@ -450,7 +492,7 @@ fn adopt_video_state(
     key: &wacore::voip_control::MediaSessionKey,
     session: &ResidentMediaSession,
     teardown: Option<VideoTeardownHook>,
-    orientations: Vec<(Option<wacore_binary::Jid>, u8)>,
+    orientations: Vec<(Option<Jid>, u8)>,
 ) {
     for (participant, orientation) in orientations {
         session.submit(MediaCommand::SetVideoOrientation {
@@ -806,7 +848,7 @@ mod tests {
         let shared: SharedAudioCodecFactory = Arc::new(codecs.clone());
         let mut update = group_update();
         for (user, pid) in [("2", 2), ("3", 3)] {
-            let jid = wacore_binary::Jid::new(user, wacore_binary::Server::Lid);
+            let jid = Jid::new(user, wacore_binary::Server::Lid);
             let mut device = GroupCallDevice::new(jid.clone());
             device.pid = Some(pid);
             let mut participant = GroupCallParticipant::new(jid, vec![device]);
@@ -819,8 +861,8 @@ mod tests {
         spec.audio.io = MediaAudioIo::Pcm;
         spec.group = Some(
             MediaGroupSpec::builder()
-                .call_creator(wacore_binary::Jid::new("1", wacore_binary::Server::Lid))
-                .self_jid(wacore_binary::Jid::new("1", wacore_binary::Server::Lid))
+                .call_creator(Jid::new("1", wacore_binary::Server::Lid))
+                .self_jid(Jid::new("1", wacore_binary::Server::Lid))
                 .initial_update(update)
                 .build(),
         );
@@ -1083,8 +1125,8 @@ mod tests {
         let registry = CallRegistry::with_backend(Arc::new(NoMediaBackend));
         let generation = registry.insert(wacore::voip_control::CallSession::new_outgoing(
             "SEAM-VIDEO",
-            wacore_binary::Jid::new("2", wacore_binary::Server::Lid),
-            wacore_binary::Jid::new("1", wacore_binary::Server::Lid),
+            Jid::new("2", wacore_binary::Server::Lid),
+            Jid::new("1", wacore_binary::Server::Lid),
         ));
         let key = MediaSessionKey::builder()
             .call_id("SEAM-VIDEO".into())
@@ -1103,10 +1145,7 @@ mod tests {
             })),
             vec![
                 (None, 1),
-                (
-                    Some(wacore_binary::Jid::new("2", wacore_binary::Server::Lid)),
-                    2,
-                ),
+                (Some(Jid::new("2", wacore_binary::Server::Lid)), 2),
             ],
         );
         // Self and participant rotations travel separate sub-channels, so their relative
@@ -1196,8 +1235,8 @@ mod tests {
             .chain(cfg!(feature = "voip-mlow").then_some(MediaAudioIo::Pcm))
         {
             let group = MediaGroupSpec::builder()
-                .call_creator(wacore_binary::Jid::new("1", wacore_binary::Server::Lid))
-                .self_jid(wacore_binary::Jid::new("1", wacore_binary::Server::Lid))
+                .call_creator(Jid::new("1", wacore_binary::Server::Lid))
+                .self_jid(Jid::new("1", wacore_binary::Server::Lid))
                 .initial_update(group_update())
                 .build();
             let mut spec = spec();
@@ -1215,7 +1254,7 @@ mod tests {
             GroupCallDevice, GroupCallParticipant, GroupCallRelay, GroupCallRelayEndpoint,
             GroupCallUpdate,
         };
-        let jid = wacore_binary::Jid::new("1", wacore_binary::Server::Lid);
+        let jid = Jid::new("1", wacore_binary::Server::Lid);
         let mut local =
             GroupCallParticipant::new(jid.clone(), vec![GroupCallDevice::new(jid.clone())]);
         local.state = Some("connected".to_string());
