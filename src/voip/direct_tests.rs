@@ -1415,6 +1415,61 @@ async fn a_reconnect_during_group_startup_sends_nothing_on_the_new_connection() 
     assert_eq!(host.call_registry().memory_stats().entries, 0);
 }
 
+// A roster that overtook its offer is drained by the offer's delivery before the receipt write.
+// If that delivery is cancelled, the roster goes back to the buffer for the next delivery instead
+// of being lost with it.
+#[tokio::test]
+async fn a_cancelled_group_offer_hands_its_buffered_controls_back() {
+    let host = Host::new();
+    let update = NodeBuilder::new("call")
+        .attr("from", peer())
+        .attr("id", "STANZA-GROUP-UPDATE")
+        .attr("t", "1766847151")
+        .children([NodeBuilder::new("group_update")
+            .attr("call-id", "GROUP-CALL")
+            .attr("call-creator", peer())
+            .children([NodeBuilder::new("group_info")
+                .attr("transaction-id", "8")
+                .attr("connected-limit", "32")
+                .attr("media", "audio")
+                .attr("joinable", "1")
+                .attr("rekey", "0")
+                .children([NodeBuilder::new("user")
+                    .attr("jid", peer())
+                    .attr("state", "connected")
+                    .children([NodeBuilder::new("device")
+                        .attr("jid", peer().with_device(1))
+                        .attr("pid", "4")
+                        .build()])
+                    .build()])
+                .build()])
+            .build()])
+        .build();
+    let buffered = direct::ingest_call(host.clone(), &update.as_node_ref())
+        .await
+        .expect("an overtaking roster");
+    assert!(buffered.call.is_none(), "the roster waits for its offer");
+    host.gate_sends.store(true, Ordering::Relaxed);
+    let mut ingesting = {
+        let host = host.clone();
+        tokio::spawn(async move {
+            direct::ingest_call(host, &group_offer_node().as_node_ref())
+                .await
+                .map(|_| ())
+        })
+    };
+    wait_for_sent(&host, &mut ingesting, "the offer receipt", |node| {
+        node.tag == "receipt"
+    })
+    .await;
+    ingesting.abort();
+    let _ = ingesting.await;
+    let restored = host
+        .call_registry()
+        .take_initial_group_controls("GROUP-CALL", &peer());
+    assert_eq!(restored.len(), 1, "the drained roster is buffered again");
+}
+
 #[tokio::test]
 async fn host_group_offer_uses_host_device_discovery() {
     let host = Host::new();
@@ -1492,6 +1547,20 @@ async fn host_epoch_fanout_requires_every_device_and_sends_one_rekey_each() {
         );
     }
     assert_eq!(sent_actions(&host), ["enc_rekey", "enc_rekey"]);
+    let destinations: Vec<Jid> = host
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|node| node.tag == "call")
+        .map(|node| {
+            node.as_node_ref()
+                .attrs()
+                .optional_jid("to")
+                .expect("rekey destination")
+        })
+        .collect();
+    assert_eq!(destinations, [peer().with_device(1), group_peer()]);
 }
 
 // A call that ends while the fan-out asserts sessions must not reach encryption: the ratchets
@@ -1852,6 +1921,64 @@ async fn an_admitted_call_link_join_cancelled_before_registration_leaves_the_cal
     })
     .await
     .expect("the admitted join must leave the call it never registered");
+}
+
+// A link_join whose deadline expires can still be admitted by an ACK that arrives later. The
+// join already failed, so nothing registers it: the late admission must still be left.
+#[tokio::test]
+async fn a_late_admission_after_the_join_deadline_is_left() {
+    use wacore::types::group_call::CallLinkMedia;
+    use wacore::voip_control::MediaAudioFormat;
+    tokio::time::pause();
+    let host = Host::new();
+    host.gate_sends.store(true, Ordering::Relaxed);
+    let dyn_host: Arc<dyn DirectCallHost> = host.clone();
+    let mut joining = tokio::spawn(async move {
+        super::call_link::join_registration(
+            &dyn_host,
+            "TEST-CALL-LINK",
+            CallLinkMedia::Audio,
+            MediaAudioFormat::MLOW_16KHZ_60MS,
+        )
+        .await
+        .map(|_| ())
+    });
+    wait_for_sent(&host, &mut joining, "the link_join request", |node| {
+        node.as_node_ref().get_optional_child("link_join").is_some()
+    })
+    .await;
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), joining)
+        .await
+        .expect("the request deadline ends the join");
+    assert!(matches!(
+        outcome.expect("task"),
+        Err(CallError::ResponseTimeout)
+    ));
+    host.gate_sends.store(false, Ordering::Relaxed);
+    answer_next_call_request(&host, "link_join", |id| {
+        NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "link_join")
+            .attr("id", id)
+            .children([NodeBuilder::new("group_info")
+                .attr("call-id", "TEST-CALL-ID")
+                .attr("call-creator", peer())
+                .attr("transaction-id", "5")
+                .attr("media", "audio")
+                .attr("connected-limit", "8")
+                .build()])
+            .build()
+    })
+    .await;
+    wait_for("the late admission to be left", || {
+        sent_actions(&host)
+            .iter()
+            .any(|action| action == "terminate")
+            .then_some(())
+    })
+    .await;
+    assert!(host.call_registry().generation_of("TEST-CALL-ID").is_none());
 }
 
 #[tokio::test]
