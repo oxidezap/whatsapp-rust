@@ -745,7 +745,9 @@ pub const WATCHED: &[abprops::AbProp] = &[
     abprops::web::ENABLE_CALLING_PHONE_NUMBER_PRIVACY,
     abprops::web::GROUP_HISTORY_MESSAGE_COUNT_LIMIT,
     abprops::web::GROUP_HISTORY_MESSAGES_TIME_LIMIT_SECS,
+    abprops::web::GROUP_HISTORY_NEW_USER_THRESHOLD_SECS,
     abprops::web::GROUP_HISTORY_SEND,
+    abprops::web::GROUP_HISTORY_SEND_AFTER_JOIN,
     stale::PRIVACY_TOKEN_ONLY_CHECK_LID,
     stale::PROFILE_PIC_PRIVACY_TOKEN,
 ];

@@ -119,6 +119,10 @@ impl RelayTransport for TappedTransport {
         self.tap.on_packet(PacketDir::Outbound, &data);
         self.inner.send(data).await
     }
+    /// The inner channel's backlog: tapping a call must not hide the congestion that sheds video.
+    fn send_backlog(&self) -> usize {
+        self.inner.send_backlog()
+    }
     async fn disconnect(&self) {
         self.inner.disconnect().await;
     }
@@ -420,6 +424,23 @@ mod tests {
         );
         let endpoint: SocketAddr = "203.0.113.7:3478".parse().expect("endpoint");
         assert!(futures::executor::block_on(tapped.reconnect(endpoint)).is_err());
+    }
+
+    #[test]
+    fn a_tapped_transport_reports_the_inner_send_backlog() {
+        struct Backlogged;
+        #[async_trait]
+        impl RelayTransport for Backlogged {
+            async fn send(&self, _data: Bytes) -> Result<()> {
+                Ok(())
+            }
+            fn send_backlog(&self) -> usize {
+                20_000
+            }
+            async fn disconnect(&self) {}
+        }
+        let tapped = TappedTransport::new(Arc::new(Backlogged), Arc::new(InMemoryTap::default()));
+        assert_eq!(tapped.send_backlog(), 20_000);
     }
 
     #[test]

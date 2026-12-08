@@ -255,13 +255,24 @@ struct PendingAttempt {
     endpoint: RegistrationEndpointPath,
     method: Option<VerificationMethod>,
     deadline_ms: u64,
-    exchange: Option<BoxFuture<'static, Result<HttpResponse, crate::http::HttpError>>>,
-    response: Option<RegistrationResponse>,
-    // Retain a completed HTTP status across cancellation/recovery. An error
-    // status is not a qualified registration outcome and never permits resend.
-    response_status: Option<u16>,
-    // This candidate exists only while dispatch has provably never begun.
-    unsent_rollback: Option<RegistrationCheckpoint>,
+    phase: PendingAttemptPhase,
+}
+
+enum PendingAttemptPhase {
+    Unsent(RegistrationCheckpoint),
+    Exchanging(BoxFuture<'static, Result<HttpResponse, crate::http::HttpError>>),
+    Responded(RegistrationResponse),
+    HttpRejected,
+    OutcomeUnknown,
+}
+
+impl PendingAttemptPhase {
+    fn response(&self) -> Option<&RegistrationResponse> {
+        match self {
+            Self::Responded(response) => Some(response),
+            _ => None,
+        }
+    }
 }
 
 /// One writer per namespace, like PersistenceManager. Retaining this object lets
@@ -531,7 +542,7 @@ impl MobileRegistrationClient {
     pub fn pending_response(&self) -> Option<&RegistrationResponse> {
         self.pending
             .as_ref()
-            .and_then(|pending| pending.response.as_ref())
+            .and_then(|pending| pending.phase.response())
     }
     pub fn persistence(&self) -> &Arc<PersistenceManager> {
         &self.store
@@ -873,10 +884,7 @@ impl MobileRegistrationClient {
             endpoint: wire.endpoint(),
             method,
             deadline_ms,
-            exchange: None,
-            response: None,
-            response_status: None,
-            unsent_rollback: Some(rollback.checkpoint()),
+            phase: PendingAttemptPhase::Unsent(rollback.checkpoint()),
         });
         self.recovering = true;
         let mut next = self.binding.clone();
@@ -893,8 +901,10 @@ impl MobileRegistrationClient {
         let client = self.http.clone();
         // Creating this future does not dispatch; it is retained across cancellation.
         if let Some(pending) = self.pending.as_mut() {
-            pending.unsent_rollback = None;
-            pending.exchange = Some(Box::pin(async move { client.execute(http).await }));
+            pending.phase =
+                PendingAttemptPhase::Exchanging(Box::pin(
+                    async move { client.execute(http).await },
+                ));
         }
         self.finish_pending(false).await
     }
@@ -942,13 +952,13 @@ impl MobileRegistrationClient {
                 confirm_durable_registration(&mut self.workflow)?;
             }
         }
-        if let Some(checkpoint) = self
-            .pending
-            .as_ref()
-            .and_then(|p| p.unsent_rollback.clone())
+        if let Some(PendingAttempt {
+            phase: PendingAttemptPhase::Unsent(checkpoint),
+            ..
+        }) = self.pending.as_ref()
         {
             let candidate = RegistrationWorkflow::restore(
-                checkpoint,
+                checkpoint.clone(),
                 self.environment.binding(),
                 self.identity,
             )?;
@@ -964,7 +974,7 @@ impl MobileRegistrationClient {
             self.recovering = false;
             self.publication = None;
             if let Some(pending) = self.pending.take()
-                && let Some(response) = pending.response
+                && let PendingAttemptPhase::Responded(response) = pending.phase
             {
                 let decision = response.decision(pending.endpoint);
                 return Ok(Some(MobileRegistrationResult {
@@ -990,53 +1000,41 @@ impl MobileRegistrationClient {
             .pending
             .as_mut()
             .ok_or(MobileRegistrationError::DeliveryUnknown)?;
-        if pending
-            .response_status
-            .is_some_and(|status| !(200..300).contains(&status))
-        {
-            return Err(MobileRegistrationError::HttpStatus);
-        }
-        if pending.response.is_none() {
-            let exchange = pending
-                .exchange
-                .as_mut()
-                .ok_or(MobileRegistrationError::DeliveryUnknown)?;
-            let raw = if resume {
-                match exchange.await {
-                    Ok(response) => response,
-                    Err(_) => {
-                        pending.exchange = None;
-                        return Err(MobileRegistrationError::DeliveryUnknown);
+        match &mut pending.phase {
+            PendingAttemptPhase::Exchanging(exchange) => {
+                let result = if resume {
+                    exchange.await
+                } else {
+                    let wait = self.runtime.sleep(Duration::from_millis(
+                        pending.deadline_ms.saturating_sub(now),
+                    ));
+                    match select(exchange, wait).await {
+                        Either::Left((result, _)) => result,
+                        Either::Right(_) => return Err(MobileRegistrationError::DeliveryUnknown),
                     }
+                };
+                pending.phase = PendingAttemptPhase::OutcomeUnknown;
+                let raw = result.map_err(|_| MobileRegistrationError::DeliveryUnknown)?;
+                let body = Zeroizing::new(raw.body);
+                if !(200..300).contains(&raw.status_code) {
+                    pending.phase = PendingAttemptPhase::HttpRejected;
+                    return Err(MobileRegistrationError::HttpStatus);
                 }
-            } else {
-                let wait = self.runtime.sleep(Duration::from_millis(
-                    pending.deadline_ms.saturating_sub(now),
-                ));
-                match select(exchange, wait).await {
-                    Either::Left((Ok(response), _)) => response,
-                    Either::Left((Err(_), _)) => {
-                        pending.exchange = None;
-                        return Err(MobileRegistrationError::DeliveryUnknown);
-                    }
-                    Either::Right(_) => return Err(MobileRegistrationError::DeliveryUnknown),
-                }
-            };
-            pending.exchange = None;
-            pending.response_status = Some(raw.status_code);
-            let body = Zeroizing::new(raw.body);
-            if !(200..300).contains(&raw.status_code) {
-                return Err(MobileRegistrationError::HttpStatus);
+                pending.phase = PendingAttemptPhase::Responded(RegistrationResponse::parse(&body)?);
             }
-            pending.response = Some(RegistrationResponse::parse(&body)?);
+            PendingAttemptPhase::Responded(_) => {}
+            PendingAttemptPhase::HttpRejected => return Err(MobileRegistrationError::HttpStatus),
+            PendingAttemptPhase::Unsent(_) | PendingAttemptPhase::OutcomeUnknown => {
+                return Err(MobileRegistrationError::DeliveryUnknown);
+            }
         }
         let pending = self
             .pending
             .as_ref()
             .ok_or(MobileRegistrationError::DeliveryUnknown)?;
         let response = pending
-            .response
-            .as_ref()
+            .phase
+            .response()
             .ok_or(MobileRegistrationError::DeliveryUnknown)?;
         let decision = response.decision(pending.endpoint);
         let preferred_method = pending.method.or_else(|| {
@@ -1135,9 +1133,9 @@ impl MobileRegistrationClient {
             .pending
             .take()
             .ok_or(MobileRegistrationError::DeliveryUnknown)?;
-        let response = pending
-            .response
-            .ok_or(MobileRegistrationError::DeliveryUnknown)?;
+        let PendingAttemptPhase::Responded(response) = pending.phase else {
+            return Err(MobileRegistrationError::DeliveryUnknown);
+        };
         Ok(MobileRegistrationResult {
             response,
             decision,

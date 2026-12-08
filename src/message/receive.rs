@@ -22,6 +22,11 @@ enum CompanionAccountRecheckError {
     Rejected(usize),
 }
 
+enum RetainedFlushFailure {
+    Reconnected,
+    Undurable,
+}
+
 /// Parsed session envelope with explicit retry/ownership semantics.
 ///
 /// Pre-key payloads are the large history-sync path and can safely donate
@@ -1027,6 +1032,36 @@ impl Client {
         );
     }
 
+    fn flush_retained_before_decrypt<'a>(
+        self: &'a Arc<Self>,
+        processing_permit: &'a mut Option<async_lock::SemaphoreGuardArc>,
+        lane_generation: u64,
+    ) -> impl Future<Output = (PermitSuspension, bool)> + 'a {
+        self.with_stanza_permit_suspended(
+            processing_permit,
+            lane_generation,
+            self.commit_inbound_batch_quiesced(Some(lane_generation)),
+        )
+    }
+
+    fn check_retained_flush(
+        &self,
+        (suspension, durable): (PermitSuspension, bool),
+        info: &Arc<MessageInfo>,
+        payloads: [&[EncPayload]; 3],
+    ) -> Result<(), RetainedFlushFailure> {
+        if suspension == PermitSuspension::Reconnected {
+            let [session, group, bot] = payloads;
+            self.report_stanza_not_attempted(info, session, group, bot);
+            return Err(RetainedFlushFailure::Reconnected);
+        }
+        if !durable {
+            wacore::telemetry::live_admission_refused(LiveAdmissionRefusal::RetainedWrite);
+            return Err(RetainedFlushFailure::Undurable);
+        }
+        Ok(())
+    }
+
     fn report_abandoned_payloads<'a>(
         &self,
         info: &Arc<MessageInfo>,
@@ -1284,6 +1319,7 @@ impl Client {
 
         let stanza_origin = raw_pending::StanzaOrigin::new();
         let mut receipt_producer = None;
+        // A pre-decrypt flush can release the permit before any ratchet advances.
         if self.inbound_journal_enabled()
             && self.inbound_commit_batch.is_active()
             && self.inbound_commit_batch.has_entries()
@@ -1292,26 +1328,17 @@ impl Client {
                 .live_retention
                 .has_owned_for_message(&info)
         {
-            // Pre-decrypt: this stanza has no ratchet advances of its own yet,
-            // so releasing its permit for the quiesced flush exposes nothing.
-            let (suspension, durable) = self
-                .with_stanza_permit_suspended(
-                    &mut processing_permit,
-                    lane_generation,
-                    self.commit_inbound_batch_quiesced(Some(lane_generation)),
-                )
+            let flush = self
+                .flush_retained_before_decrypt(&mut processing_permit, lane_generation)
                 .await;
-            if suspension == PermitSuspension::Reconnected {
-                self.report_stanza_not_attempted(
+            if self
+                .check_retained_flush(
+                    flush,
                     &info,
-                    &session_payloads,
-                    &group_payloads,
-                    &bot_payloads,
-                );
-                return;
-            }
-            if !durable {
-                wacore::telemetry::live_admission_refused(LiveAdmissionRefusal::RetainedWrite);
+                    [&session_payloads, &group_payloads, &bot_payloads],
+                )
+                .is_err()
+            {
                 return;
             }
         }
@@ -1342,24 +1369,17 @@ impl Client {
                 return;
             }
             if self.inbound_commit_batch.is_active() && self.inbound_commit_batch.has_entries() {
-                let (suspension, durable) = self
-                    .with_stanza_permit_suspended(
-                        &mut processing_permit,
-                        lane_generation,
-                        self.commit_inbound_batch_quiesced(Some(lane_generation)),
-                    )
+                let flush = self
+                    .flush_retained_before_decrypt(&mut processing_permit, lane_generation)
                     .await;
-                if suspension == PermitSuspension::Reconnected {
-                    self.report_stanza_not_attempted(
+                if self
+                    .check_retained_flush(
+                        flush,
                         &info,
-                        &session_payloads,
-                        &group_payloads,
-                        &bot_payloads,
-                    );
-                    return;
-                }
-                if !durable {
-                    wacore::telemetry::live_admission_refused(LiveAdmissionRefusal::RetainedWrite);
+                        [&session_payloads, &group_payloads, &bot_payloads],
+                    )
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -1394,25 +1414,17 @@ impl Client {
                 && self.inbound_commit_batch.is_active()
                 && self.inbound_commit_batch.has_entries()
             {
-                let (suspension, durable) = self
-                    .with_stanza_permit_suspended(
-                        &mut processing_permit,
-                        lane_generation,
-                        self.commit_inbound_batch_quiesced(Some(lane_generation)),
-                    )
+                let flush = self
+                    .flush_retained_before_decrypt(&mut processing_permit, lane_generation)
                     .await;
-                if suspension == PermitSuspension::Reconnected {
-                    self.report_stanza_not_attempted(
-                        &info,
-                        &session_payloads,
-                        &group_payloads,
-                        &bot_payloads,
-                    );
-                    return;
-                }
-                if !durable {
-                    wacore::telemetry::live_admission_refused(LiveAdmissionRefusal::RetainedWrite);
-                    log::warn!("Live pending batch flush failed before decrypt");
+                if let Err(error) = self.check_retained_flush(
+                    flush,
+                    &info,
+                    [&session_payloads, &group_payloads, &bot_payloads],
+                ) {
+                    if let RetainedFlushFailure::Undurable = error {
+                        log::warn!("Live pending batch flush failed before decrypt");
+                    }
                     return;
                 }
                 admission = self.inbound_commit_batch.live_retention.reserve_with_info(

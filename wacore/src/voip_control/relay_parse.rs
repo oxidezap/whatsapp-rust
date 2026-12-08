@@ -558,6 +558,26 @@ pub fn token_to_ice_ufrag(token_bytes: &[u8]) -> String {
     BASE64_STANDARD.encode(token_bytes)
 }
 
+/// ice-ufrag for the synthetic SDP of one relay endpoint: its `<auth_token>`, or the allocate
+/// `<token>` when the relay carried no auth token for it. WA Web builds the SDP answer with
+/// `authToken ?? token` (`WAWebVoipRelayConnectionUtils`, `USE_AUTH_TOKEN_FOR_ICE`), where
+/// `authToken` is null when `auth_tokens` is absent or `auth_token_id` is out of range. An
+/// offer ack without `<auth_token>` children (the shape an Android login sees) therefore still
+/// gets a ufrag the relay accepts instead of an empty one.
+///
+/// The two are separately indexed sets (`auth_token_id` and `token_id`), and the `<token>` is
+/// the STUN allocation credential that goes on the wire as `RELAY-TOKEN`. When an auth token
+/// exists, a ufrag built from the allocate token instead is refused at the browser's first
+/// connectivity check, which surfaces as a call that will not connect rather than as a bad
+/// credential.
+pub fn endpoint_ice_ufrag(auth_token: &[u8], relay_token: &[u8]) -> String {
+    if auth_token.is_empty() {
+        token_to_ice_ufrag(relay_token)
+    } else {
+        token_to_ice_ufrag(auth_token)
+    }
+}
+
 /// ice-pwd for the synthetic SDP: base64 of the relay key.
 pub fn get_relay_key_for_sdp(relay_data: &RelayData) -> String {
     match &relay_data.relay_key {

@@ -1846,19 +1846,25 @@ impl Client {
 
         // PDO recovery is event-only (its ack runs on the PDO path, not the
         // message pipeline), so this bypasses the commit batcher on purpose.
+        let item = wacore::types::events::InboundMessage::builder()
+            .message(Arc::from(message))
+            .info(Arc::clone(&message_info))
+            .maybe_ephemeral_expiration(ephemeral_expiration)
+            .build();
         self.core
             .event_bus
             .dispatch(wacore::types::events::Event::Messages(
                 wacore::types::events::MessageBatch::builder()
-                    .messages(Arc::from([wacore::types::events::InboundMessage::builder(
-                    )
-                    .message(Arc::from(message))
-                    .info(Arc::clone(&message_info))
-                    .maybe_ephemeral_expiration(ephemeral_expiration)
-                    .build()]))
+                    .messages(Arc::from([item.clone()]))
                     .origin(wacore::types::events::BatchOrigin::Live)
                     .build(),
             ));
+        // The commit batcher is the only ordinary publisher of typed events, so
+        // recovery publishes its own here, after the generic batch and before
+        // the admitted publication completes.
+        if let Some(update) = crate::message::commit_batch::chat_theme_update(&item) {
+            self.core.event_bus.dispatch(update);
+        }
         self.complete_dispatch_publication(publication, [&message_info], true);
     }
 

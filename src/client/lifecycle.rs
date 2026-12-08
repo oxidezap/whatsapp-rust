@@ -713,9 +713,7 @@ impl Client {
 
             pending_retries: Arc::new(std::sync::Mutex::new(HashSet::new())),
 
-            history_payload_ids: Arc::new(std::sync::Mutex::new(
-                crate::retry::HistoryPayloadRegistry::default(),
-            )),
+            history_payload_ids: Default::default(),
 
             pending_lid_refreshes: Arc::new(std::sync::Mutex::new(HashSet::new())),
 

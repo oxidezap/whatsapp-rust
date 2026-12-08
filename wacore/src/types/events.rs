@@ -1,6 +1,7 @@
 use crate::stanza::BusinessSubscription;
 use crate::time::Timestamp;
 use crate::types::call::{CallEndedElsewhere, IncomingCall, MissedCall};
+use crate::types::chat_theme::ChatTheme;
 use crate::types::message::MessageInfo;
 use crate::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use bytes::Bytes;
@@ -326,6 +327,7 @@ pub enum EventKind {
     FullHistorySyncOnDemandResponse,
     ScheduledMessageRevealed,
     ScheduledMessagePosted,
+    ChatThemeUpdate,
     // Append new kinds here. The list and capacity guard are generated/derived.
 }
 }
@@ -1320,6 +1322,14 @@ pub enum Event {
     ScheduledMessageRevealed(Box<ScheduledMessageRevealed>),
     /// The server reported the outcome of publishing an outgoing scheduled message.
     ScheduledMessagePosted(ScheduledMessagePosted),
+
+    /// A participant set or cleared the chat's shared theme
+    /// (`CHAT_THEME_SETTING` protocol message). Boxed: the payload carries
+    /// two JIDs plus the theme (whose custom-wallpaper form holds key
+    /// material), which would otherwise set the size of every `Event`.
+    /// Delivered in addition to the [`Event::Messages`] carrying the
+    /// protocol message itself, never instead of it.
+    ChatThemeUpdate(Box<ChatThemeUpdate>),
 }
 
 /// Match this notification to a retained envelope by reveal key ID and chat.
@@ -1348,6 +1358,45 @@ impl ScheduledMessagePosted {
     pub fn was_posted(&self) -> bool {
         self.status == "SUCCESS"
     }
+}
+
+/// Payload for [`Event::ChatThemeUpdate`]: a shared-theme change in a DM
+/// or group, as set by `sender` for everyone in `chat`.
+///
+/// This is the whole inbound surface of the feature: official clients
+/// render the "X changed the theme" system message locally from the
+/// setting, so a consumer that wants that line synthesizes it from this
+/// event. The client keeps no theme state of its own; applying, ordering
+/// (by `setting_timestamp_ms`) and persisting the theme is the consumer's
+/// job, as is deciding what a partial theme (only one half present)
+/// preserves.
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct ChatThemeUpdate {
+    /// The DM or group whose shared theme changed.
+    pub chat: Jid,
+    /// Who set it: the peer in a DM, the participant in a group, or this
+    /// account (see `is_from_me`) when another of its devices did.
+    pub sender: Jid,
+    /// ID of the protocol message that carried the setting.
+    pub message_id: MessageId,
+    /// When the stanza was sent, per its envelope.
+    #[serde(with = "crate::time::serde_seconds")]
+    pub timestamp: Timestamp,
+    /// `settingTimestampMs` exactly as carried; `None` when the sender
+    /// omitted it. This is the ordering key between competing changes,
+    /// not a receipt time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setting_timestamp_ms: Option<i64>,
+    /// The sender cleared the shared theme. `theme` is `None` in that
+    /// case even if the setting also carried theme halves.
+    pub clear_theme: bool,
+    /// The new theme; `None` on a clear, and also when the setting
+    /// carried no usable color scheme or wallpaper.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme: Option<ChatTheme>,
+    /// Whether this account sent the change (from any of its devices).
+    pub is_from_me: bool,
 }
 
 /// Payload for [`Event::PairPasskeyRequest`].
@@ -1502,6 +1551,7 @@ impl Event {
             Event::ServerAck(_) => EventKind::ServerAck,
             Event::ScheduledMessageRevealed(_) => EventKind::ScheduledMessageRevealed,
             Event::ScheduledMessagePosted(_) => EventKind::ScheduledMessagePosted,
+            Event::ChatThemeUpdate(_) => EventKind::ChatThemeUpdate,
         }
     }
 
@@ -3313,15 +3363,13 @@ mod tests {
         assert_eq!(EventKind::FullHistorySyncOnDemandResponse as u8, 81);
         assert_eq!(EventKind::ScheduledMessageRevealed as u8, 82);
         assert_eq!(EventKind::ScheduledMessagePosted as u8, 83);
+        assert_eq!(EventKind::ChatThemeUpdate as u8, 84);
     }
 
     #[test]
     fn event_kind_list_is_discriminant_ordered() {
-        assert_eq!(EventKind::ALL.len(), 84);
-        assert_eq!(
-            EventKind::ALL.last(),
-            Some(&EventKind::ScheduledMessagePosted)
-        );
+        assert_eq!(EventKind::ALL.len(), 85);
+        assert_eq!(EventKind::ALL.last(), Some(&EventKind::ChatThemeUpdate));
         assert!(EventKind::ALL.len() <= EventKind::CAPACITY as usize);
         for (i, &kind) in EventKind::ALL.iter().enumerate() {
             assert_eq!(kind as u8 as usize, i);

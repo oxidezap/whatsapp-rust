@@ -743,6 +743,20 @@ where
     S: crate::libsignal::protocol::SessionStore,
     I: crate::libsignal::protocol::IdentityKeyStore,
 {
+    prepare_pairwise_retry_stanza_guarded(session_store, identity_store, request, role, None).await
+}
+
+pub async fn prepare_pairwise_retry_stanza_guarded<S, I>(
+    session_store: &mut S,
+    identity_store: &mut I,
+    request: PairwiseRetryRequest<'_>,
+    role: SenderIdentityRole,
+    guard: Option<crate::libsignal::protocol::PairwiseEncryptGuard<'_>>,
+) -> Result<Node, PairwiseRetryError>
+where
+    S: crate::libsignal::protocol::SessionStore,
+    I: crate::libsignal::protocol::IdentityKeyStore,
+{
     role.validate()?;
     let PairwiseRetryRequest {
         destination,
@@ -775,11 +789,12 @@ where
         return Err(PairwiseRetryError::MissingDeviceIdentity);
     }
 
-    let encrypted = crate::libsignal::protocol::message_encrypt_serialized(
+    let encrypted = crate::libsignal::protocol::message_encrypt_serialized_guarded(
         &plaintext,
         &signal_address,
         session_store,
         identity_store,
+        guard,
     )
     .await?;
 
