@@ -2522,6 +2522,8 @@ mod tests {
             )])
             .build();
         let _pending = client.begin_call_link_join();
+        // Before the join records its request id, no ACK binds it.
+        client.bind_pending_call_link_join_ack(&ack("JOIN-A-REQUEST", "JOIN-A-CALL").as_node_ref());
         client
             .voip_state()
             .direct
@@ -3161,10 +3163,15 @@ mod tests {
         let ack = NodeBuilder::new("ack")
             .attr("class", "call")
             .attr("type", "link_join")
+            .attr("id", "VALID-JOIN-REQUEST")
             .children([NodeBuilder::new("waiting_room")
                 .attr("call-id", call_id)
                 .build()])
             .build();
+        client
+            .voip_state()
+            .direct
+            .expect_call_link_join_ack("VALID-JOIN-REQUEST");
         client.bind_pending_call_link_join_ack(&ack.as_node_ref());
         assert!(
             client.prepare_pending_call_link_join_retry(call_id),
@@ -3387,6 +3394,10 @@ mod tests {
             } else {
                 "SHARED-LINK-JOIN-ACK"
             };
+            client
+                .voip_state()
+                .direct
+                .expect_call_link_join_ack(request_id);
             let (sender, receiver) = futures::channel::oneshot::channel();
             client
                 .response_waiters_guard()

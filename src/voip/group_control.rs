@@ -408,19 +408,41 @@ pub(crate) async fn execute_call_service_request<T>(
         &wacore_binary::NodeRef<'_>,
     ) -> Result<T, wacore::stanza::group_call::GroupCallParseError>,
 ) -> Result<T, CallError> {
+    execute_call_service_request_with_late_ack(client, request_id, request, parse, |_| {}).await
+}
+
+/// [`execute_call_service_request`], handing the still-pending ACK waiter to `on_late` when the
+/// deadline expires, so a request whose ACK can still commit server-side state (a call-link join
+/// admitting this device) keeps an owner for it.
+pub(crate) async fn execute_call_service_request_with_late_ack<T>(
+    client: &dyn DirectCallHost,
+    request_id: &str,
+    request: Node,
+    parse: impl FnOnce(
+        &wacore_binary::NodeRef<'_>,
+    ) -> Result<T, wacore::stanza::group_call::GroupCallParseError>,
+    on_late: impl FnOnce(super::direct::CallAckFuture),
+) -> Result<T, CallError> {
+    use futures::FutureExt;
+
     // Watch before writing so a fast ACK is never missed. The deadline covers the write too: a
     // stalled transport must not hold the waiter (or a link join's lane) open indefinitely.
-    let response = client.watch_ack(request_id)?;
+    let mut response = client.watch_ack(request_id)?;
     let exchange = async {
         // The ACK, not write completion, is what proves the service took the request: a host can
         // deliver it while `send_node` is still pending. Take it as soon as it arrives, so a join
         // the service admitted is never reported as a timeout with nobody owning its cleanup.
         let send = client.send_node(request);
-        futures::pin_mut!(send, response);
-        match futures::future::select(send, response).await {
-            futures::future::Either::Left((sent, response)) => {
-                sent?;
-                response.await
+        futures::pin_mut!(send);
+        match futures::future::select(send, &mut response).await {
+            futures::future::Either::Left((Ok(()), response)) => response.await,
+            // A write error does not outrank an ACK that is already there: the service took the
+            // request either way.
+            futures::future::Either::Left((Err(error), response)) => {
+                match response.now_or_never() {
+                    Some(Ok(ack)) => Ok(ack),
+                    _ => Err(error),
+                }
             }
             futures::future::Either::Right((response, _unfinished_send)) => response,
         }
@@ -430,7 +452,10 @@ pub(crate) async fn execute_call_service_request<T>(
             .await
         {
             Ok(response) => response?,
-            Err(_) => return Err(CallError::ResponseTimeout),
+            Err(_) => {
+                on_late(response);
+                return Err(CallError::ResponseTimeout);
+            }
         };
     parse(&response.as_node_ref()).map_err(|error| CallError::Response(error.to_string()))
 }

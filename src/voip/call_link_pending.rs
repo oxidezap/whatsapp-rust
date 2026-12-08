@@ -319,11 +319,11 @@ impl DirectCallState {
             .pending_call_link_joins
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Exactly the pending join's own request: before its id is recorded, no ACK (a cancelled
+        // join's late one included) may bind the buffer.
         if state.active == 0
-            || state
-                .expected_ack_id
-                .as_deref()
-                .is_some_and(|expected| response_id.as_deref() != Some(expected))
+            || state.expected_ack_id.is_none()
+            || state.expected_ack_id.as_deref() != response_id.as_deref()
         {
             return;
         }

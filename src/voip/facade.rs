@@ -1474,12 +1474,14 @@ async fn start_call_link(
         let listener = registry
             .listen_group_update(&join.call_id, generation)
             .ok_or(CallError::Media("call-link ended before admission"))?;
+        // Phase first: an admission that commits between the two reads then shows up in the
+        // snapshot as well, so a `Connecting` phase never pairs with the waiting-room roster.
+        let phase = registry.phase_if_current(&join.call_id, generation);
         if let Some(update) = registry
             .group_state_if_current(&join.call_id, generation)
             .and_then(|state| state.snapshot().cloned())
         {
             ensure_call_link_admitted_snapshot(&update, &join.call_creator, media)?;
-            let phase = registry.phase_if_current(&join.call_id, generation);
             // A relay-bearing update can reach a join still in the waiting room; media opens only
             // once admission moves it on (which notifies this listener again).
             if update.relay.is_some() && phase != Some(CallPhase::WaitingRoom) {
@@ -3153,6 +3155,8 @@ struct GroupOfferTeardown {
     generation: u64,
     terminate_only_if_admitted: bool,
     armed: bool,
+    /// The connection the offer was sent on. A terminate for it never goes on a later one.
+    epoch: u64,
 }
 
 struct GroupRekeyTeardown {
@@ -3254,6 +3258,7 @@ impl GroupOfferTeardown {
             generation: registration.generation,
             terminate_only_if_admitted: false,
             armed: true,
+            epoch: client.call_state().epoch(),
         };
         // Transfer setup cleanup ownership before this guard can be dropped. Its async teardown
         // must remain able to claim the generation after the surrounding future is cancelled.
@@ -3285,6 +3290,7 @@ impl Drop for GroupOfferTeardown {
         let call_creator = self.call_creator.clone();
         let generation = self.generation;
         let terminate_only_if_admitted = self.terminate_only_if_admitted;
+        let epoch = self.epoch;
         let runtime = client.runtime();
         runtime
             .spawn(Box::pin(async move {
@@ -3296,7 +3302,9 @@ impl Drop for GroupOfferTeardown {
                 else {
                     return;
                 };
-                if terminate_only_if_admitted && phase == CallPhase::WaitingRoom {
+                if (terminate_only_if_admitted && phase == CallPhase::WaitingRoom)
+                    || client.call_state().ensure_epoch(epoch).is_err()
+                {
                     return;
                 }
                 let target = Jid::new(&call_id, Server::Call);

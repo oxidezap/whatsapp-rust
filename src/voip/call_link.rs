@@ -229,7 +229,7 @@ pub(crate) async fn join_registration(
     let capability =
         crate::voip::facade::offer_capability(media == CallLinkMedia::Video, audio_format);
     let pending_join = client.call_state().begin_call_link_join_for(media);
-    let mut join = execute_call_link_join_request(&**client, &token, media, capability).await?;
+    let mut join = execute_call_link_join_request(client, &token, media, capability, epoch).await?;
     if join.call_id.is_empty() {
         return Err(CallError::EmptyCallId);
     }
@@ -245,8 +245,11 @@ pub(crate) async fn join_registration(
     {
         let first_call_id = join.call_id.clone();
         let first_call_creator = join.call_creator.clone();
+        // The first ACK may have reached this task across a reconnect: the refresh belongs to the
+        // connection the join started on, never to its replacement.
+        client.call_state().ensure_epoch(epoch)?;
         let refreshed =
-            execute_call_link_join_request(&**client, &token, media, capability).await?;
+            execute_call_link_join_request(client, &token, media, capability, epoch).await?;
         if refreshed.media != media
             || refreshed.call_id != first_call_id
             || refreshed.call_creator != first_call_creator
@@ -458,10 +461,11 @@ pub(crate) fn normalize_call_link_token(
 
 #[inline(never)]
 async fn execute_call_link_join_request(
-    client: &dyn DirectCallHost,
+    client: &Arc<dyn DirectCallHost>,
     token: &str,
     media: CallLinkMedia,
     capability: &[u8],
+    epoch: u64,
 ) -> Result<CallLinkJoin, CallError> {
     let request_id = client.generate_request_id();
     let request = build_call_link_join_with_capability(token, media, &request_id, capability)
@@ -469,14 +473,80 @@ async fn execute_call_link_join_request(
     // Only this request's ACK may bind the join's staging buffer; a late ACK of a cancelled join
     // would otherwise bind it to that join's call id.
     client.call_state().expect_call_link_join_ack(&request_id);
-    execute_call_service_request(client, &request_id, request, |response| {
-        // The native read loop (and a host following `direct::observe_response`) has bound this
-        // already, before the waiter woke. Binding again is idempotent, and for a host that does
-        // not observe responses it is the earliest point this task can reach.
-        client
-            .call_state()
-            .bind_pending_call_link_join_ack(response);
-        parse_call_link_join_ack(response, token)
-    })
+    let late_client = Arc::downgrade(client);
+    let late_token = token.to_owned();
+    super::group_control::execute_call_service_request_with_late_ack(
+        &**client,
+        &request_id,
+        request,
+        |response| {
+            // The native read loop (and a host following `direct::observe_response`) has bound
+            // this already, before the waiter woke. Binding again is idempotent, and for a host
+            // that does not observe responses it is the earliest point this task can reach.
+            client
+                .call_state()
+                .bind_pending_call_link_join_ack(response);
+            parse_call_link_join_ack(response, token)
+        },
+        move |late| leave_on_late_admission(late_client, late, late_token, epoch),
+    )
     .await
+}
+
+/// A `link_join` whose deadline expired can still be admitted by an ACK that arrives afterwards.
+/// Nobody registers that join, so wait (bounded) for the ACK and leave the call it admitted, on
+/// the connection the join was sent on, unless a later join or offer owns the call id by then.
+fn leave_on_late_admission(
+    client: std::sync::Weak<dyn DirectCallHost>,
+    late: super::direct::CallAckFuture,
+    token: String,
+    epoch: u64,
+) {
+    let Some(host) = client.upgrade() else {
+        return;
+    };
+    let runtime = host.runtime();
+    drop(host);
+    runtime
+        .spawn(Box::pin(async move {
+            let Some(runtime) = client.upgrade().map(|host| host.runtime()) else {
+                return;
+            };
+            let Ok(Ok(ack)) = wacore::runtime::timeout(
+                &*runtime,
+                super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
+                late,
+            )
+            .await
+            else {
+                return;
+            };
+            let Ok(join) = parse_call_link_join_ack(&ack.as_node_ref(), &token) else {
+                return;
+            };
+            if join.in_waiting_room || join.call_id.is_empty() {
+                return;
+            }
+            let Some(client) = client.upgrade() else {
+                return;
+            };
+            // Behind any join still in flight (a newer join for the same link included), then
+            // under the call-id lane: a generation that exists by then is not this request's.
+            let _pending_join_lane = client.call_state().pending_call_link_join_lane.lock().await;
+            let _transition = client
+                .call_state()
+                .transition(&join.call_id)
+                .lock_arc()
+                .await;
+            if client.call_state().ensure_epoch(epoch).is_err()
+                || client
+                    .call_registry()
+                    .generation_of(&join.call_id)
+                    .is_some()
+            {
+                return;
+            }
+            leave_admitted_call(&*client, &join.call_id, &join.call_creator).await;
+        }))
+        .detach();
 }
