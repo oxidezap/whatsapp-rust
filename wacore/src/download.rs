@@ -153,6 +153,11 @@ pub enum MediaType {
     Ptt,
     /// Animated video: Video crypto context; Web routes to video, native profiles may select gif.
     Gif,
+    /// Custom shared-chat-theme wallpaper image. WA Web does not implement
+    /// shared themes, so the wire values (`Chat Wallpaper` HKDF info,
+    /// `chat-wallpaper-image` MMS type) come from the mobile behavior as
+    /// implemented by Baileys forks, not from a WA Web capture.
+    ChatWallpaperImage,
 }
 
 impl MediaType {
@@ -174,6 +179,7 @@ impl MediaType {
             MediaType::MusicArtwork | MediaType::NewsletterMusicArtwork => {
                 "WhatsApp Music Artwork Keys"
             }
+            MediaType::ChatWallpaperImage => "Chat Wallpaper",
         }
     }
 
@@ -194,6 +200,7 @@ impl MediaType {
             MediaType::ProductCatalogImage => "product-catalog-image",
             MediaType::MusicArtwork => "music-artwork",
             MediaType::NewsletterMusicArtwork => "newsletter-music-artwork",
+            MediaType::ChatWallpaperImage => "chat-wallpaper-image",
         }
     }
 
@@ -213,6 +220,7 @@ impl MediaType {
             MediaType::ProductCatalogImage => "/product/image",
             MediaType::MusicArtwork => "/mms/music-artwork",
             MediaType::NewsletterMusicArtwork => "/mms/newsletter-music-artwork",
+            MediaType::ChatWallpaperImage => "/mms/chat-wallpaper-image",
         }
     }
 
@@ -1722,6 +1730,20 @@ mod tests {
     }
 
     #[test]
+    fn chat_wallpaper_image_uses_its_own_media_path_and_key_derivation_context() {
+        assert_eq!(MediaType::ChatWallpaperImage.app_info(), "Chat Wallpaper");
+        assert_eq!(
+            MediaType::ChatWallpaperImage.mms_type(),
+            "chat-wallpaper-image"
+        );
+        assert_eq!(
+            MediaType::ChatWallpaperImage.upload_path(),
+            "/mms/chat-wallpaper-image"
+        );
+        assert!(MediaType::ChatWallpaperImage.is_encrypted());
+    }
+
+    #[test]
     fn group_history_uses_its_own_media_path_and_key_derivation_context() {
         assert_eq!(MediaType::GroupHistory.app_info(), "Group History");
         assert_eq!(MediaType::GroupHistory.mms_type(), "group-history");
@@ -2078,7 +2100,7 @@ mod tests {
     /// Every variant. The exhaustive match in
     /// `every_media_type_builds_download_urls` is what forces a new
     /// one to be named here instead of silently skipping the URL assertions.
-    const ALL_MEDIA_TYPES: [MediaType; 16] = [
+    const ALL_MEDIA_TYPES: [MediaType; 17] = [
         MediaType::Image,
         MediaType::Video,
         MediaType::Audio,
@@ -2095,6 +2117,7 @@ mod tests {
         MediaType::NewsletterMusicArtwork,
         MediaType::Ptt,
         MediaType::Gif,
+        MediaType::ChatWallpaperImage,
     ];
 
     fn encrypted_media_fixture(
@@ -2692,7 +2715,8 @@ mod tests {
                 | MediaType::MusicArtwork
                 | MediaType::NewsletterMusicArtwork
                 | MediaType::Ptt
-                | MediaType::Gif => {}
+                | MediaType::Gif
+                | MediaType::ChatWallpaperImage => {}
             }
 
             let d = MockDownloadable {

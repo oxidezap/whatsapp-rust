@@ -13202,6 +13202,132 @@ async fn app_state_sync_key_share_honored_only_from_self() {
     );
 }
 
+/// A `CHAT_THEME_SETTING` protocol message dispatches the typed
+/// `ChatThemeUpdate` event in addition to the generic message delivery;
+/// a clear carries no theme, a payload-free type dispatches nothing, and
+/// a newsletter chat is not a shared-theme surface.
+#[tokio::test]
+async fn chat_theme_setting_dispatches_typed_event_additively() {
+    use wacore::messages::MessageUtils;
+    use wacore::types::chat_theme::{ChatTheme, ChatWallpaper};
+    use wacore::types::events::Event;
+
+    let client = crate::test_utils::create_test_client().await;
+    ensure_bob_paired(&client).await;
+    let (handler, events) = wacore::types::events::ChannelEventHandler::new();
+    client.core.event_bus.subscribe_handler(handler).detach();
+
+    let theme = ChatTheme::color_scheme("Emerald").with_wallpaper(ChatWallpaper::Stock {
+        stock_image_id: "00002".into(),
+        dim_level: Some(0.5),
+    });
+    let set_msg = wacore::send::build_chat_theme_message(&theme, 1_766_847_151_123);
+    let info = create_test_message_info(
+        "120363000000000001@g.us",
+        "THEME1",
+        "5510000@s.whatsapp.net",
+    );
+    client
+        .handle_decrypted_plaintext(
+            "msg",
+            MessageUtils::encode_and_pad(&set_msg),
+            2,
+            0,
+            Default::default(),
+            &Arc::new(info),
+        )
+        .await
+        .unwrap();
+
+    let clear_msg = wacore::send::build_clear_chat_theme_message(1_766_847_152_000);
+    let info = create_test_message_info(
+        "120363000000000001@g.us",
+        "THEME2",
+        "5510000@s.whatsapp.net",
+    );
+    client
+        .handle_decrypted_plaintext(
+            "msg",
+            MessageUtils::encode_and_pad(&clear_msg),
+            2,
+            0,
+            Default::default(),
+            &Arc::new(info),
+        )
+        .await
+        .unwrap();
+
+    // Type without the setting payload: no typed event.
+    let mut bare = wa::Message::default();
+    bare.protocol_message = waproto::protobuf::MessageField::some({
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.r#type = Some(wa::message::protocol_message::Type::ChatThemeSetting);
+        protocol
+    });
+    let info = create_test_message_info(
+        "120363000000000001@g.us",
+        "THEME3",
+        "5510000@s.whatsapp.net",
+    );
+    client
+        .handle_decrypted_plaintext(
+            "msg",
+            MessageUtils::encode_and_pad(&bare),
+            2,
+            0,
+            Default::default(),
+            &Arc::new(info),
+        )
+        .await
+        .unwrap();
+
+    // Newsletter chat: not a shared-theme surface.
+    let info = create_test_message_info(
+        "120363000000000001@newsletter",
+        "THEME4",
+        "5510000@s.whatsapp.net",
+    );
+    client
+        .handle_decrypted_plaintext(
+            "msg",
+            MessageUtils::encode_and_pad(&set_msg),
+            2,
+            0,
+            Default::default(),
+            &Arc::new(info),
+        )
+        .await
+        .unwrap();
+
+    let mut updates = Vec::new();
+    let mut message_ids = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match &*event {
+            Event::ChatThemeUpdate(update) => updates.push((**update).clone()),
+            Event::Messages(_) => {
+                message_ids.extend(event.messages().map(|m| m.info.id.to_string()))
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(updates.len(), 2, "only the group set + clear dispatch");
+    let set = &updates[0];
+    assert_eq!(set.chat.to_string(), "120363000000000001@g.us");
+    assert_eq!(set.sender.to_string(), "5510000@s.whatsapp.net");
+    assert_eq!(set.message_id.as_str(), "THEME1");
+    assert_eq!(set.setting_timestamp_ms, Some(1_766_847_151_123));
+    assert!(!set.clear_theme);
+    assert_eq!(set.theme, Some(theme));
+    assert!(!set.is_from_me);
+    let clear = &updates[1];
+    assert!(clear.clear_theme);
+    assert_eq!(clear.theme, None);
+    assert!(
+        message_ids.iter().any(|id| id == "THEME1"),
+        "generic delivery is additive, not suppressed: {message_ids:?}"
+    );
+}
+
 #[tokio::test]
 async fn app_state_sync_key_request_preserves_known_and_orphan_ids() {
     use waproto::protobuf::Message as _;

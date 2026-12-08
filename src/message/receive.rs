@@ -3580,6 +3580,40 @@ impl Client {
             }
         }
 
+        // Shared chat theme: a peer/participant protocol message, not
+        // self-only. Dispatch the typed event in addition to the generic
+        // Messages delivery below (the system message is synthesized by
+        // the receiving client, so the event is the whole surface). Only
+        // DMs and groups have shared themes; a setting addressed to a
+        // newsletter/status/broadcast chat is not a theme change.
+        if let Some(protocol_msg) = msg.protocol_message.as_option()
+            && protocol_msg.r#type == Some(wa::message::protocol_message::Type::ChatThemeSetting)
+            && let Some(setting) = protocol_msg.chat_theme_setting.as_option()
+            && (info.source.chat.is_group()
+                || info.source.chat.is_pn()
+                || info.source.chat.is_lid())
+        {
+            let clear_theme = setting.clear_theme == Some(true);
+            self.core
+                .event_bus
+                .dispatch(Event::ChatThemeUpdate(Box::new(
+                    wacore::types::events::ChatThemeUpdate::builder()
+                        .chat(info.source.chat.clone())
+                        .sender(info.source.sender.clone())
+                        .message_id(info.id.clone())
+                        .timestamp(info.timestamp)
+                        .maybe_setting_timestamp_ms(setting.setting_timestamp_ms)
+                        .clear_theme(clear_theme)
+                        .maybe_theme(
+                            (!clear_theme)
+                                .then(|| wacore::types::chat_theme::ChatTheme::from_proto(setting))
+                                .flatten(),
+                        )
+                        .is_from_me(info.source.is_from_me)
+                        .build(),
+                )));
+        }
+
         // PDO responses come from our own account (is_from_me) via device 0 (primary phone)
         if info.source.is_from_me
             && let Some(protocol_msg) = msg.protocol_message.as_option()

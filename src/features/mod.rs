@@ -5,6 +5,7 @@ mod bots;
 mod business;
 pub(crate) mod call_log;
 pub(crate) mod chat_actions;
+mod chat_theme;
 mod chatstate;
 mod comments;
 mod community;
@@ -65,6 +66,9 @@ pub use chat_actions::{
     AppStateError, ChatActions, ClearChatOptions, MediaDeletion, StarredMessages,
     SyncActionMessageRange, message_range,
 };
+
+pub use chat_theme::{ChatThemeError, ChatThemes};
+pub use wacore::types::chat_theme::{ChatTheme, ChatThemeValidationError, ChatWallpaper};
 
 pub use community::{
     Community, CommunityConfigurationStep, CommunityError, CommunitySubgroup,
