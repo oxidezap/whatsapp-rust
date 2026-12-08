@@ -191,14 +191,16 @@ mod tests {
         let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let key =
             rustls::pki_types::PrivatePkcs8KeyDer::from(certificate.signing_key.serialize_der());
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate.cert.der().clone()], key.into())
-        .unwrap();
+        // The ring provider is deprecated upstream for lacking post-quantum
+        // algorithms; this test server only needs a local TLS endpoint.
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.cert.der().clone()], key.into())
+            .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!(
             "https://localhost:{}",
