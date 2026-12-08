@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use e2e_tests::{TestClient, text_msg};
+use whatsapp_rust::NodeFilter;
 
 /// Hang guard only. `shutdown()` drains inbound commits and the outbound
 /// flush under 5s ceilings apiece (sequential), so a correct shutdown can
@@ -46,10 +47,7 @@ async fn shutdown_all(
     Ok(reports)
 }
 
-/// Baseline: 2 clients, multi-thread runtime. Completion and socket
-/// teardown are asserted directly (see `shutdown_all`); the wall clock is
-/// not, because a documented 5s drain ceiling can exceed any tight budget
-/// under load without anything being wrong.
+/// Baseline: 2 clients, multi-thread runtime.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_disconnect_two_clients_multithread() -> anyhow::Result<()> {
     let _ = env_logger::builder().is_test(true).try_init();
@@ -122,13 +120,37 @@ async fn concurrent_disconnect_with_pending_receipts() -> anyhow::Result<()> {
     let bob_jid = bob.jid().await;
 
     const N: usize = 3;
+    // Delivery receipts are built only after the peer message is seen, so
+    // register the sent-node waiters up front with the ids the sends will
+    // carry. `outbound == Completed` alone would pass even if a receipt
+    // task failed its send and released its guard.
+    let mut receipt_waiters = Vec::with_capacity(2 * N);
     for i in 0..N {
+        let a_id = alice.client.generate_message_id();
+        let b_id = bob.client.generate_message_id();
+        receipt_waiters.push((
+            a_id.to_string(),
+            bob.client
+                .wait_for_sent_node(NodeFilter::tag("receipt").attr("id", a_id.as_str())),
+        ));
+        receipt_waiters.push((
+            b_id.to_string(),
+            alice
+                .client
+                .wait_for_sent_node(NodeFilter::tag("receipt").attr("id", b_id.as_str())),
+        ));
         alice
             .client
-            .send_message(bob_jid.clone(), text_msg(&format!("a->b #{i}")))
+            .send(
+                whatsapp_rust::SendRequest::new(&bob_jid, text_msg(&format!("a->b #{i}")))
+                    .with_options(whatsapp_rust::SendOptions::default().with_message_id(a_id)),
+            )
             .await?;
         bob.client
-            .send_message(alice_jid.clone(), text_msg(&format!("b->a #{i}")))
+            .send(
+                whatsapp_rust::SendRequest::new(&alice_jid, text_msg(&format!("b->a #{i}")))
+                    .with_options(whatsapp_rust::SendOptions::default().with_message_id(b_id)),
+            )
             .await?;
     }
     // Retries can deliver #0 after #1/#2. A predicate wait discards unmatched
@@ -141,20 +163,18 @@ async fn concurrent_disconnect_with_pending_receipts() -> anyhow::Result<()> {
 
     let a = Arc::clone(&alice.client);
     let b = Arc::clone(&bob.client);
-    let reports = shutdown_all(&[a, b]).await?;
+    let _reports = shutdown_all(&[a, b]).await?;
 
     drop(alice.run_handle);
     drop(bob.run_handle);
-    // The flush must have completed for both clients: receipts went out
-    // before the sockets closed, which is the invariant this test guards.
-    // A timed-out drain is tolerated by production (`shutdown` stays
-    // bounded), but here it would mean receipts were dropped.
-    for report in &reports {
-        assert_eq!(
-            report.outbound,
-            whatsapp_rust::DrainOutcome::Completed,
-            "pending receipts must drain before the socket closes"
-        );
+    // Every delivery receipt must have been built and handed to the
+    // transport before the sockets closed.
+    for (id, waiter) in receipt_waiters {
+        let node = tokio::time::timeout(Duration::from_secs(15), waiter)
+            .await
+            .map_err(|_| anyhow::anyhow!("receipt {id} was not sent before shutdown"))?
+            .map_err(|_| anyhow::anyhow!("receipt waiter for {id} was canceled"))?;
+        assert_eq!(node.as_node_ref().tag.as_ref(), "receipt");
     }
     Ok(())
 }
