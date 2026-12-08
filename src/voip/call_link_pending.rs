@@ -441,6 +441,7 @@ impl DirectCallState {
     }
 
     /// Retain a creator-authenticated epoch that overtook publication of the call-link generation.
+    #[cfg(test)]
     pub(crate) fn buffer_pending_call_link_epoch(
         &self,
         call_id: &str,
@@ -449,10 +450,56 @@ impl DirectCallState {
         transaction_id: u32,
         raw_epoch: &[u8],
     ) -> PendingCallLinkBuffer {
+        self.buffer_pending_call_link_epoch_in_epoch(
+            call_id,
+            call_creator,
+            sender,
+            transaction_id,
+            raw_epoch,
+            None,
+        )
+        .unwrap_or(PendingCallLinkBuffer::NotPending)
+    }
+
+    /// [`Self::buffer_pending_call_link_epoch`] for a rekey read on connection `epoch`. `None`
+    /// when that connection is gone: checked under the staging lock, which
+    /// [`super::direct::disconnect`] also holds while it moves the epoch on, so a stale rekey can
+    /// never land in a later connection's join.
+    pub(crate) fn buffer_pending_call_link_epoch_in_epoch(
+        &self,
+        call_id: &str,
+        call_creator: &Jid,
+        sender: &Jid,
+        transaction_id: u32,
+        raw_epoch: &[u8],
+        epoch: Option<u64>,
+    ) -> Option<PendingCallLinkBuffer> {
         let mut state = self
             .pending_call_link_joins
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if epoch.is_some_and(|epoch| self.ensure_epoch(epoch).is_err()) {
+            return None;
+        }
+        Some(self.buffer_pending_call_link_epoch_locked(
+            &mut state,
+            call_id,
+            call_creator,
+            sender,
+            transaction_id,
+            raw_epoch,
+        ))
+    }
+
+    fn buffer_pending_call_link_epoch_locked(
+        &self,
+        state: &mut PendingCallLinkJoins,
+        call_id: &str,
+        call_creator: &Jid,
+        sender: &Jid,
+        transaction_id: u32,
+        raw_epoch: &[u8],
+    ) -> PendingCallLinkBuffer {
         if state.active == 0
             || call_id.is_empty()
             || !state.accepts(call_id)

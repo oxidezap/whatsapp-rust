@@ -254,14 +254,12 @@ pub(crate) async fn join_registration(
             || refreshed.call_id != first_call_id
             || refreshed.call_creator != first_call_creator
         {
-            // The refresh may have admitted this device to the call it names; leave that one too
-            // (once per call id: the first ACK's guard already covers its own).
-            let _refreshed_cleanup = if refreshed.call_id == first_call_id {
-                admitted_cleanup.track(&refreshed);
-                None
-            } else {
-                Some(AdmittedJoinCleanup::new(client, &refreshed, epoch))
-            };
+            // The refresh may have admitted this device to the call it names; leave that one too.
+            // The first ACK's guard stays as it was, and a same-id refresh adds nothing when that
+            // guard already leaves the call.
+            let _refreshed_cleanup = (refreshed.call_id != first_call_id
+                || !admitted_cleanup.admitted)
+                .then(|| AdmittedJoinCleanup::new(client, &refreshed, epoch));
             return Err(CallError::Response(
                 "call-link identity changed while refreshing admission state".to_string(),
             ));

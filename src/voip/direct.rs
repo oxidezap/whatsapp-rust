@@ -304,9 +304,17 @@ pub async fn accept_pcm(
 
 /// Synchronous local cleanup; disconnect never sends stale signaling on another connection.
 pub fn disconnect(host: &dyn DirectCallHost) {
-    host.call_state()
-        .epoch
-        .fetch_add(1, portable_atomic::Ordering::AcqRel);
+    {
+        // Under the call-link staging lock, so staging that checked the old epoch finishes first.
+        let _staging = host
+            .call_state()
+            .pending_call_link_joins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        host.call_state()
+            .epoch
+            .fetch_add(1, portable_atomic::Ordering::AcqRel);
+    }
     host.call_state().call_registry.abort_all();
     super::facade::drain_direct_pending(host);
 }

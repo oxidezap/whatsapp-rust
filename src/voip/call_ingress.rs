@@ -563,22 +563,32 @@ pub(crate) async fn ingest_stanza_observed(
                 decrypt_group_epoch_with_answer(&*host, &call, rekey, &sender).await;
             // Decrypt can outlast the connection the rekey arrived on. Past a reconnect the
             // staging buffer may be a newer join's and the receipt would go out on the new
-            // connection, so nothing more happens for this stanza.
+            // connection, so nothing more happens for this stanza. Staging rechecks the epoch
+            // under its own lock, and the fallback after its lane wait.
             if !live() {
                 return out;
             }
             dispatch_call = match decrypted {
                 Ok(raw_epoch) => {
-                    let buffered = host.call_state().buffer_pending_call_link_epoch(
+                    let Some(buffered) = host.call_state().buffer_pending_call_link_epoch_in_epoch(
                         &rekey.call_id,
                         &rekey.call_creator,
                         &sender,
                         rekey.transaction_id,
                         &raw_epoch,
-                    );
+                        Some(epoch),
+                    ) else {
+                        return out;
+                    };
                     if !buffered.suppresses_dispatch() {
-                        apply_current_decrypted_group_epoch(&*host, rekey, &sender, &raw_epoch)
-                            .await;
+                        apply_current_decrypted_group_epoch_in_epoch(
+                            &*host,
+                            rekey,
+                            &sender,
+                            &raw_epoch,
+                            Some(epoch),
+                        )
+                        .await;
                     }
                     false
                 }
@@ -590,6 +600,9 @@ pub(crate) async fn ingest_stanza_observed(
                     false
                 }
             };
+            if !live() {
+                return out;
+            }
             send_enc_rekey_answer(&*host, rekey, answer).await;
         }
         CallAction::GroupUpdate { .. } | CallAction::EncRekey { .. }
@@ -977,11 +990,24 @@ pub(crate) async fn apply_current_group_control(
     apply_group_control(host, call, generation).await
 }
 
+#[cfg(test)]
 pub(crate) async fn apply_current_decrypted_group_epoch(
     host: &dyn DirectCallHost,
     rekey: &GroupCallEncRekey,
     sender: &Jid,
     raw_epoch: &[u8],
+) {
+    apply_current_decrypted_group_epoch_in_epoch(host, rekey, sender, raw_epoch, None).await;
+}
+
+/// [`apply_current_decrypted_group_epoch`] for a rekey read on connection `epoch`: one whose
+/// connection is gone by the time the call's lane is free applies to nothing.
+pub(crate) async fn apply_current_decrypted_group_epoch_in_epoch(
+    host: &dyn DirectCallHost,
+    rekey: &GroupCallEncRekey,
+    sender: &Jid,
+    raw_epoch: &[u8],
+    epoch: Option<u64>,
 ) {
     let registry = host.call_registry();
     let Some((generation, lock)) = registry.current_group_transition(&rekey.call_id) else {
@@ -992,7 +1018,9 @@ pub(crate) async fn apply_current_decrypted_group_epoch(
         return;
     };
     let _guard = lock.lock().await;
-    if !registry.is_current(&rekey.call_id, generation) {
+    if !registry.is_current(&rekey.call_id, generation)
+        || epoch.is_some_and(|epoch| host.call_state().ensure_epoch(epoch).is_err())
+    {
         return;
     }
     if !registry.group_sender_authorized_if_current(

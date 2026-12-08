@@ -2814,6 +2814,42 @@ mod tests {
 
     #[cfg(feature = "voip-control")]
     #[tokio::test]
+    async fn a_call_link_epoch_from_a_previous_connection_is_not_staged() {
+        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        let creator = Jid::new("333333333333333", Server::Lid);
+        let call_id = "STALE-EPOCH-CALL-LINK";
+        let state = &client.voip_state().direct;
+        let read_on = state.epoch();
+        crate::voip::direct::disconnect(&*client.direct_host().expect("host"));
+        let _pending = client.begin_call_link_join();
+        assert_eq!(
+            state.buffer_pending_call_link_epoch_in_epoch(
+                call_id,
+                &creator,
+                &creator.clone().with_device(1),
+                7,
+                &[7; 32],
+                Some(read_on),
+            ),
+            None,
+            "a rekey read before the reconnect must not reach the new connection's join"
+        );
+        assert_eq!(pending_link_updates(&client).await.entries, 0);
+        assert_eq!(
+            state.buffer_pending_call_link_epoch_in_epoch(
+                call_id,
+                &creator,
+                &creator.clone().with_device(1),
+                7,
+                &[7; 32],
+                Some(state.epoch()),
+            ),
+            Some(PendingCallLinkBuffer::Buffered)
+        );
+    }
+
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
     async fn call_link_epoch_before_registration_is_replayed_to_the_generation() {
         let (client, _transport) = crate::test_utils::create_iq_test_client().await;
         let creator = Jid::new("333333333333333", Server::Lid);
