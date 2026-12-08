@@ -398,6 +398,7 @@ pub(crate) async fn synchronize_call_link_admission(
         registry.pending_group_epoch_transaction_if_current(&join.call_id, generation);
     if (rekey_required || update.rekey_requested)
         && retained_epoch.is_none_or(|transaction| transaction < update.transaction_id)
+        && registry.claim_group_rekey_if_current(&join.call_id, generation, update.transaction_id)
     {
         // The shared transition lane keeps roster selection, fan-out, and publication on the
         // same transaction even if a post-registration update tries to overtake the ACK.

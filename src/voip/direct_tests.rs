@@ -2427,3 +2427,55 @@ async fn legacy_ingest_drops_an_offer_whose_identity_learning_fails() {
         .expect("ingest");
     assert!(ingested.call.is_some());
 }
+
+#[tokio::test]
+async fn the_answering_devices_mute_state_ahead_of_its_accept_is_applied() {
+    let host = Host::new();
+    let (source, sink) = ports();
+    let handle = direct::call_pcm(host.clone(), &peer(), source, sink)
+        .await
+        .expect("call");
+    let mut events = handle.take_events().expect("call events");
+    let creator = {
+        let sent = host.sent.lock().unwrap();
+        let offer = sent[0].as_node_ref();
+        let action = offer.get_optional_child("offer").expect("offer child");
+        action
+            .get_attr("call-creator")
+            .unwrap()
+            .as_str()
+            .to_string()
+    };
+    // A callee device sends its `<mute_v2>` a couple of milliseconds before its `<accept>`,
+    // while our call still rings.
+    let mute = NodeBuilder::new("call")
+        .attr("from", peer().with_device(2))
+        .attr("id", "MUTE-BEFORE-ACCEPT")
+        .attr("t", "1700000001")
+        .children([NodeBuilder::new("mute_v2")
+            .attr("call-id", handle.call_id())
+            .attr("call-creator", creator.as_str())
+            .attr("mute-state", "1")
+            .build()])
+        .build();
+    let ingested = direct::ingest_call(host.clone(), &mute.as_node_ref())
+        .await
+        .expect("ingest");
+    assert!(
+        ingested.call.is_some(),
+        "the mute state is applied, not rejected"
+    );
+    let muted = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let wacore::voip_control::CallEvent::PeerMuteChanged { muted, .. } =
+                events.recv().await.expect("event")
+            {
+                break muted;
+            }
+        }
+    })
+    .await
+    .expect("the mute state surfaces");
+    assert!(muted);
+    handle.terminate().await;
+}

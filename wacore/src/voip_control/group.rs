@@ -38,6 +38,11 @@ pub struct GroupCallState {
     /// parked when that ack is admitted and answered by the first ordered roster. It is the
     /// outstanding request, never wire state — nothing about it is serialized onto a snapshot.
     owed_rekey: bool,
+    /// The newest transaction whose rekey request this device has claimed for a fan-out. A
+    /// same-transaction update can carry the request after the roster it names was committed
+    /// (a call-link join's `group_update` repeats the ack's roster with `rekey='1'` and the
+    /// relay), so the request is deduplicated by transaction rather than by roster progress.
+    rekey_claimed: Option<u32>,
 }
 
 impl GroupCallState {
@@ -51,6 +56,7 @@ impl GroupCallState {
             raised_hands: HashSet::new(),
             screen_shares: HashMap::new(),
             owed_rekey: false,
+            rekey_claimed: None,
         }
     }
 
@@ -148,11 +154,21 @@ impl GroupCallState {
         {
             // An older roster may supply the first or a newer allocation, after identity
             // validation, but cannot replace the roster or mutate participant controls.
+            // The same transaction may also fill in PIDs the committed roster lacks: a call-link
+            // join ack names the roster without them, and the `group_update` that follows repeats
+            // that transaction with the PIDs and the relay. Without them no device is addressable
+            // for the epoch fan-out.
+            let completes_pids = update.transaction_id == current.transaction_id
+                && fill_missing_pids(current, &update);
             if advances_relay {
                 current.relay = update.relay;
                 return GroupStateApply::Applied;
             }
-            return GroupStateApply::Stale;
+            return if completes_pids {
+                GroupStateApply::Applied
+            } else {
+                GroupStateApply::Stale
+            };
         }
         // Roster-only updates omit unchanged PIDs. Stabilize the candidate before validation:
         // an explicit reassignment can collide with an inherited PID (including PID zero).
@@ -253,6 +269,19 @@ impl GroupCallState {
     /// roster that arrives — whether or not that update repeats the flag. Consumed exactly once.
     pub fn take_owed_rekey(&mut self) -> bool {
         std::mem::take(&mut self.owed_rekey)
+    }
+
+    /// Claim the fan-out that answers a rekey requested at `transaction_id`. True at most once
+    /// per transaction, and never for a transaction older than one already claimed.
+    pub fn claim_rekey(&mut self, transaction_id: u32) -> bool {
+        if self
+            .rekey_claimed
+            .is_some_and(|claimed| claimed >= transaction_id)
+        {
+            return false;
+        }
+        self.rekey_claimed = Some(transaction_id);
+        true
     }
 
     /// Replace waiting-room state when its optional transaction is not stale.
@@ -531,6 +560,41 @@ pub(crate) fn validate_group_relay_update(update: &GroupCallUpdate) -> Result<()
     let ipv4 = endpoint.ipv4.as_deref().ok_or(())?;
     ipv4.parse::<std::net::Ipv4Addr>().map_err(|_| ())?;
     Ok(())
+}
+
+/// Copy PIDs from a same-transaction `update` onto connected devices of `current` that have
+/// none. Never changes a PID already held or the roster itself. True when any PID was added.
+fn fill_missing_pids(current: &mut GroupCallUpdate, update: &GroupCallUpdate) -> bool {
+    let offered: HashMap<_, _> = update
+        .participants
+        .iter()
+        .filter(|participant| participant.is_connected())
+        .flat_map(|participant| &participant.devices)
+        .filter_map(|device| device.pid.map(|pid| (device.jid.clone(), pid)))
+        .collect();
+    let held: HashSet<u32> = current
+        .participants
+        .iter()
+        .flat_map(|participant| &participant.devices)
+        .filter_map(|device| device.pid)
+        .collect();
+    let mut filled = false;
+    for participant in current
+        .participants
+        .iter_mut()
+        .filter(|participant| participant.is_connected())
+    {
+        for device in &mut participant.devices {
+            if device.pid.is_none()
+                && let Some(&pid) = offered.get(&device.jid)
+                && !held.contains(&pid)
+            {
+                device.pid = Some(pid);
+                filled = true;
+            }
+        }
+    }
+    filled
 }
 
 #[cfg(test)]

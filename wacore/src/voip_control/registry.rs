@@ -1138,6 +1138,34 @@ impl CallRegistry {
         group.take_owed_rekey()
     }
 
+    /// Claim the fan-out answering a rekey requested at `transaction_id` for this call
+    /// generation. True at most once per transaction; false for a superseded or removed
+    /// generation, or a call that holds no group state.
+    pub fn claim_group_rekey_if_current(
+        &self,
+        call_id: &str,
+        generation: u64,
+        transaction_id: u32,
+    ) -> bool {
+        let mut map = self.active_calls();
+        map.get_mut(call_id)
+            .filter(|entry| entry.generation == generation)
+            .and_then(|entry| entry.group.as_mut())
+            .is_some_and(|group| group.claim_rekey(transaction_id))
+    }
+
+    /// The committed snapshot for one call generation when it is at exactly `transaction_id`.
+    pub fn group_snapshot_at_transaction_if_current(
+        &self,
+        call_id: &str,
+        generation: u64,
+        transaction_id: u32,
+    ) -> Option<GroupCallUpdate> {
+        self.group_state_if_current(call_id, generation)
+            .and_then(|group| group.snapshot().cloned())
+            .filter(|snapshot| snapshot.transaction_id == transaction_id)
+    }
+
     /// Apply an update and return its exact committed roster only when the roster advances.
     ///
     /// Relay-only adoption still returns `Applied`, but is not a new roster/rekey transaction.
@@ -3778,6 +3806,24 @@ impl CallRegistry {
 
     /// Record why a call generation's media is ending, so the entry's `Drop` hands the reason to
     /// [`VoipMediaSession::close`]. Generation-guarded and ignored for an unknown call.
+    /// Where a terminate for this generation goes, and the call's creator: the 1:1 peer, or the
+    /// `@call` JID of a group or call-link call. `None` once the generation is gone.
+    pub fn terminate_target_if_current(
+        &self,
+        call_id: &str,
+        generation: u64,
+    ) -> Option<(Jid, Jid)> {
+        self.active_calls()
+            .get(call_id)
+            .filter(|entry| entry.generation == generation)
+            .map(|entry| {
+                (
+                    entry.session.peer_jid.clone(),
+                    entry.session.call_creator.clone(),
+                )
+            })
+    }
+
     pub fn set_close_reason(
         &self,
         call_id: &str,

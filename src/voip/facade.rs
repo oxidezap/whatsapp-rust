@@ -1469,6 +1469,7 @@ async fn start_call_link(
     // atomically inspects the claimed generation's phase: a waiting-room cancellation is local,
     // while an already admitted endpoint must also receive a terminal stanza.
     let mut teardown = GroupOfferTeardown::new_call_link(&host, &mut registration);
+    let own_lid = host.own_lid().ok_or(CallError::Media("no own LID"))?;
 
     let update = loop {
         let listener = registry
@@ -1487,7 +1488,13 @@ async fn start_call_link(
             if update.relay.is_some() && phase != Some(CallPhase::WaitingRoom) {
                 break update;
             }
-            if phase == Some(CallPhase::Connecting) {
+            // Alone in the call (we opened the link first): the service allocates the relay only
+            // once someone else connects, so wait for them like WA Web's "Waiting for others"
+            // instead of timing the relay out. The listener wakes on that roster or on the end.
+            let alone = !update.participants.iter().any(|participant| {
+                participant.is_connected() && participant.jid.user != own_lid.user
+            });
+            if phase == Some(CallPhase::Connecting) && !alone {
                 let update = match wacore::runtime::timeout(
                     &*host.runtime(),
                     OFFER_ACK_RELAY_TIMEOUT,
@@ -1508,7 +1515,6 @@ async fn start_call_link(
         .relay
         .as_ref()
         .ok_or(CallError::Media("call-link group snapshot has no relay"))?;
-    let own_lid = host.own_lid().ok_or(CallError::Media("no own LID"))?;
     let key = wacore::voip_control::MediaSessionKey::builder()
         .call_id(join.call_id.clone())
         .generation(generation)
@@ -3479,7 +3485,8 @@ impl Drop for AnswerTeardown {
     }
 }
 
-pub(crate) async fn send_answer_terminate(
+/// Send `peer_jid` a bare `<terminate>` for `call_id`, logging (not returning) a send failure.
+pub async fn send_answer_terminate(
     client: &dyn DirectCallHost,
     call_id: &str,
     peer_jid: &Jid,

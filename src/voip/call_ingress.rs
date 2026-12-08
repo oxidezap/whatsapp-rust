@@ -673,7 +673,14 @@ pub(crate) async fn ingest_stanza_observed(
             let source = match group_participant {
                 Some(found) => Some(found),
                 None => {
-                    direct_call_peer(&*host, &call, call_creator, group_transition_generation).await
+                    direct_call_peer(
+                        &*host,
+                        &call,
+                        call_creator,
+                        group_transition_generation,
+                        true,
+                    )
+                    .await
                 }
             };
             if let Some((generation, participant)) = source {
@@ -1170,56 +1177,66 @@ pub(crate) async fn apply_group_control(
                         drop(rollback);
                     }
                     drop(video_guard);
-                    // A late relay is not a new roster epoch. Only a fresh committed roster may
-                    // fan out a key, with inherited PIDs included and its original transaction.
-                    if let Some(roster) = roster {
-                        // A transaction-zero ack could not name a fan-out transaction, so its
-                        // request was parked at admission; this first fresh roster answers it —
-                        // taken here whether or not the update itself repeats the flag, and never
-                        // for a roster that did not advance.
-                        let owed_rekey = registry
-                            .take_group_rekey_request_if_current(&update.call_id, generation);
-                        if update.rekey_requested || owed_rekey {
-                            // Keyed to this generation: a same-id replacement registered while
-                            // the media notify above was on the wire must fail the fan-out.
-                            match super::facade::fanout_group_epoch_for_generation_host(
-                                host.clone(),
-                                &roster,
-                                Some(generation),
-                            )
-                            .await
-                            {
-                                Ok(fanout) => {
-                                    let fanout_generation = fanout.generation();
-                                    if let Err(error) = fanout.commit(|epoch| {
-                                        fanout_generation
-                                            .is_some_and(|generation| {
-                                                registry.send_group_epoch_if_current(
-                                                    &update.call_id,
-                                                    generation,
-                                                    update.transaction_id,
-                                                    epoch.to_vec(),
-                                                )
-                                            })
-                                            .then_some(())
-                                            .ok_or(CallError::Media(
-                                                "local group epoch consumer closed",
-                                            ))
-                                    }) {
-                                        warn!(
-                                            "call: failed to commit requested group epoch for {}: {error}",
-                                            update.call_id
-                                        );
-                                        registry.send_call_event_if_current(
-                                            &update.call_id,
-                                            generation,
-                                            CallEvent::GroupRekeyFailed,
-                                        );
-                                    }
-                                }
-                                Err(error) => {
+                    // A fresh committed roster fans out a key with inherited PIDs included and its
+                    // original transaction. A same-transaction update (a late relay) is not a new
+                    // roster epoch, but it can still carry the rekey request for the roster it
+                    // repeats: a call-link join's `group_update` does, right after the join ack
+                    // committed that roster without the flag. Answer it from the committed
+                    // snapshot. Each transaction is answered at most once.
+                    let rekey_roster = match roster {
+                        Some(roster) => {
+                            // A transaction-zero ack could not name a fan-out transaction, so its
+                            // request was parked at admission; this first fresh roster answers it,
+                            // taken here whether or not the update itself repeats the flag, and
+                            // never for a roster that did not advance.
+                            let owed_rekey = registry
+                                .take_group_rekey_request_if_current(&update.call_id, generation);
+                            (update.rekey_requested || owed_rekey).then_some(roster)
+                        }
+                        None if update.rekey_requested => registry
+                            .group_snapshot_at_transaction_if_current(
+                                &update.call_id,
+                                generation,
+                                update.transaction_id,
+                            ),
+                        None => None,
+                    }
+                    .filter(|roster| {
+                        registry.claim_group_rekey_if_current(
+                            &update.call_id,
+                            generation,
+                            roster.transaction_id,
+                        )
+                    });
+                    if let Some(roster) = rekey_roster {
+                        // Keyed to this generation: a same-id replacement registered while
+                        // the media notify above was on the wire must fail the fan-out.
+                        match super::facade::fanout_group_epoch_for_generation_host(
+                            host.clone(),
+                            &roster,
+                            Some(generation),
+                        )
+                        .await
+                        {
+                            Ok(fanout) => {
+                                let fanout_generation = fanout.generation();
+                                if let Err(error) = fanout.commit(|epoch| {
+                                    fanout_generation
+                                        .is_some_and(|generation| {
+                                            registry.send_group_epoch_if_current(
+                                                &update.call_id,
+                                                generation,
+                                                update.transaction_id,
+                                                epoch.to_vec(),
+                                            )
+                                        })
+                                        .then_some(())
+                                        .ok_or(CallError::Media(
+                                            "local group epoch consumer closed",
+                                        ))
+                                }) {
                                     warn!(
-                                        "call: failed to distribute requested group epoch for {}: {error}",
+                                        "call: failed to commit requested group epoch for {}: {error}",
                                         update.call_id
                                     );
                                     registry.send_call_event_if_current(
@@ -1228,6 +1245,17 @@ pub(crate) async fn apply_group_control(
                                         CallEvent::GroupRekeyFailed,
                                     );
                                 }
+                            }
+                            Err(error) => {
+                                warn!(
+                                    "call: failed to distribute requested group epoch for {}: {error}",
+                                    update.call_id
+                                );
+                                registry.send_call_event_if_current(
+                                    &update.call_id,
+                                    generation,
+                                    CallEvent::GroupRekeyFailed,
+                                );
                             }
                         }
                     }
@@ -1492,7 +1520,7 @@ async fn direct_screen_share_peer(
     {
         return None;
     }
-    direct_call_peer(host, call, call_creator, Some(generation)).await
+    direct_call_peer(host, call, call_creator, Some(generation), false).await
 }
 
 /// The peer of a current, answered 1:1 call, when it sent this stanza itself about a call it is
@@ -1502,6 +1530,7 @@ async fn direct_call_peer(
     call: &IncomingCall,
     call_creator: &Jid,
     transition: Option<u64>,
+    before_answer: bool,
 ) -> Option<(u64, Jid)> {
     let call_id = call.action.call_id();
     let registry = host.call_registry();
@@ -1517,11 +1546,20 @@ async fn direct_call_peer(
         return None;
     }
     let session = registry.snapshot_if_current(call_id, generation)?;
-    // An answered call, before or after media connects.
-    if !matches!(
+    // An answered call, before or after media connects. With `before_answer`, also one of our
+    // outgoing calls still ringing: the answering device sends its initial `<mute_v2>` just
+    // before its `<accept>`.
+    let answered = matches!(
         session.phase(),
         wacore::voip_control::CallPhase::Connecting | wacore::voip_control::CallPhase::Active
-    ) {
+    );
+    let ringing_out = before_answer
+        && session.direction == wacore::voip_control::CallDirection::Outgoing
+        && matches!(
+            session.phase(),
+            wacore::voip_control::CallPhase::Calling | wacore::voip_control::CallPhase::Ringing
+        );
+    if !answered && !ringing_out {
         return None;
     }
     canonical_call_identity(host, call_creator, &session.call_creator).await?;
