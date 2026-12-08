@@ -806,6 +806,9 @@ struct VideoPlaneState {
     /// leave a plane that was born requiring an IDR -- every plane is --
     /// waiting for a request nobody ever made.
     keyframe_announced: bool,
+    /// A peer's PLI/FIR is owed an IDR. It never gates deltas; it only keeps the driver retrying
+    /// a request the event queue refused, until an IDR reaches the wire.
+    peer_keyframe_requested: bool,
     /// The peer stream being reassembled and the sequence number its next packet should carry.
     inbound_expected: Option<(u32, u16)>,
     /// A coalesced request that must survive until its throttle expires.
@@ -1143,6 +1146,7 @@ fn make_video_plane(
         keyframe_required: true,
         peer_keyframe_asked_at: None,
         keyframe_announced: false,
+        peer_keyframe_requested: false,
         inbound_expected: None,
         peer_keyframe_pending: None,
         inbound_gap_timestamp: None,
@@ -2128,6 +2132,15 @@ impl CallEngine {
             .is_some_and(|v| v.active && !v.send_gated && v.keyframe_required)
     }
 
+    /// Whether a peer's keyframe request is still waiting for an IDR on a sendable plane. The
+    /// driver keeps retrying an undelivered request while this holds; deltas are not gated on it.
+    pub(crate) fn video_keyframe_requested_by_peer(&self) -> bool {
+        self.media
+            .as_ref()
+            .and_then(|m| m.video.as_ref())
+            .is_some_and(|v| v.active && !v.send_gated && v.peer_keyframe_requested)
+    }
+
     /// The peer picked up.
     ///
     /// Separate from [`rekey_recv`](Self::rekey_recv), which the caller also does on an `<accept>`,
@@ -2206,7 +2219,11 @@ impl CallEngine {
         let Some(video) = self.media.as_mut().and_then(|media| media.video.as_mut()) else {
             return;
         };
-        if video.keyframe_announced || !video.active || video.send_gated {
+        if !video.active || video.send_gated {
+            return;
+        }
+        video.peer_keyframe_requested = true;
+        if video.keyframe_announced {
             return;
         }
         video.keyframe_announced = true;
@@ -4616,6 +4633,9 @@ impl CallEngine {
         let packets = v.pipe.protect_video_captured(au, now, captured);
         if packets.is_empty() {
             return;
+        }
+        if v.peer_keyframe_requested && au_has_idr(au) {
+            v.peer_keyframe_requested = false;
         }
         v.keyframe_required = false;
         v.keyframe_announced = false;
@@ -12206,6 +12226,10 @@ mod tests {
                 .any(|o| matches!(o, Output::Event(CallEvent::VideoKeyframeNeeded))),
             "a PLI asks the application for an IDR"
         );
+        assert!(
+            eng.video_keyframe_requested_by_peer(),
+            "the request stays owed, so the driver can retry one the event queue refused"
+        );
 
         // Our stream is intact, so the deltas keep going: gating them on a PLI froze group video
         // for a whole GOP on each of the periodic PLIs real peers send.
@@ -12215,8 +12239,17 @@ mod tests {
             1,
             "a peer PLI must not suppress dependent group AUs"
         );
+        assert!(!eng.video_keyframe_required());
+        assert!(
+            eng.video_keyframe_requested_by_peer(),
+            "a delta does not answer a keyframe request"
+        );
         eng.handle_input(5, Input::VideoFrame(&video_au(100)));
         assert_eq!(count_transmits(&drain(&mut eng).0), 1);
+        assert!(
+            !eng.video_keyframe_requested_by_peer(),
+            "the IDR answers the request"
+        );
     }
 
     #[test]

@@ -188,6 +188,10 @@ impl MediaBackendHost for crate::client::Client {
     }
 }
 
+/// How long the media task waits for the media-loss `<terminate>` write before it removes the
+/// call anyway.
+const MEDIA_LOSS_TERMINATE_DEADLINE: Duration = Duration::from_secs(5);
+
 /// The resident backend.
 ///
 /// It owns the executor and, through a weak host, the relay-transport path, and reserves one
@@ -431,6 +435,7 @@ impl VoipMediaBackend for WacoreVoipMediaBackend {
         let channels = build_channels(&self.runtime, ctx, stats, group_ctl, rekey, events)?;
 
         let runtime = Arc::clone(&self.runtime);
+        let cleanup_runtime = Arc::clone(&self.runtime);
         let registry_for_task = Arc::clone(&registry);
         let cid = key.call_id.clone();
         let generation = key.generation;
@@ -440,14 +445,22 @@ impl VoipMediaBackend for WacoreVoipMediaBackend {
                 wacore::voip::run_call(runtime, transport, relay_events, channels, engine).await;
             // A local end (hangup, peer terminate) has already been signalled. Anything else is the
             // media dying under a live call: say so to the peer while the entry still names it.
+            // Best effort and bounded: a stalled chat write must not keep the dead call registered.
             if reason != wacore::voip_control::MediaCloseReason::Local {
                 log::warn!("voip: media for {cid} ended: {reason:?}");
                 if let Some(host) = host.upgrade()
                     && host.is_connected()
                     && let Some((peer, creator)) =
                         registry_for_task.terminate_target_if_current(&cid, generation)
+                    && wacore::runtime::timeout(
+                        &*cleanup_runtime,
+                        MEDIA_LOSS_TERMINATE_DEADLINE,
+                        host.terminate_after_media_loss(&cid, &peer, &creator),
+                    )
+                    .await
+                    .is_err()
                 {
-                    host.terminate_after_media_loss(&cid, &peer, &creator).await;
+                    log::warn!("voip: terminate after media loss for {cid} timed out");
                 }
             }
             // Record why the drive ended before the entry drops, so the session's `close` receives

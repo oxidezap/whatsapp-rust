@@ -1122,8 +1122,11 @@ async fn run_call_with_clock_and_wallclock(
             // Either requirement keeps the request owed: an IDR the engine no
             // longer needs can still be the one the send queue is holding the
             // picture for, and cancelling on the engine's flag alone would
-            // leave every delta dropped with nobody asked for a keyframe.
-            eng.video_keyframe_required() || send_queue_needs_keyframe.is_some(),
+            // leave every delta dropped with nobody asked for a keyframe. A peer's
+            // PLI owes an IDR too, though it gates nothing.
+            eng.video_keyframe_required()
+                || eng.video_keyframe_requested_by_peer()
+                || send_queue_needs_keyframe.is_some(),
         );
 
         // The terminal event above must reach the consumer before transport teardown.
