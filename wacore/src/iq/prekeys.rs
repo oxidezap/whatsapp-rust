@@ -240,6 +240,7 @@ pub struct IdentityKeyEntry {
 
 /// Why one `<user>` of an otherwise successful identity-keys answer has no key.
 #[derive(Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
 pub enum IdentityKeyUserError {
     /// The server's per-user `<error>`.
     #[error("identity key refused for user: code={code}, text={}", wacore_binary::diagnostics::ProtocolText::new(.text))]
