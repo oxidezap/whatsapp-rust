@@ -604,9 +604,11 @@ async fn peer_video_queue_keeps_sender_state_and_upgrade_token_in_order() -> Res
     Ok(())
 }
 
+// A 1:1 `<video>` stanza is applied only for the current peer and the call's own creator.
+// Participant metadata outside the call-service envelope, or a creator the call does not have,
+// draws no event (and no typed ack); the peer's own stanza reports its device as the source.
 #[tokio::test]
-async fn peer_video_metadata_reports_routed_sender_and_supplied_creator_without_new_authorization()
--> Result<()> {
+async fn peer_video_metadata_is_applied_only_for_the_direct_peer_and_call_creator() -> Result<()> {
     use wacore::types::call::VideoState;
     use wacore::voip::CallEvent;
 
@@ -622,28 +624,51 @@ async fn peer_video_metadata_reports_routed_sender_and_supplied_creator_without_
             None,
         ))
         .await?;
-    let source = fixture.peer().clone().with_device(0);
-    let supplied_creator = Jid::new("444444444444444", Server::Lid);
-    let video = |state: VideoState| {
-        NodeBuilder::new("call")
+    let creator = fixture.client().lid().unwrap();
+    let video = |participant: Option<Jid>, call_creator: Jid, state: VideoState| {
+        let mut node = NodeBuilder::new("call")
             .attr("from", winner.clone())
-            .attr("participant", source.clone())
             .attr("id", "ROUTED-VIDEO")
-            .attr("t", "1788840000")
-            .children([NodeBuilder::new("video")
-                .attr("call-id", handle.call_id())
-                .attr("call-creator", supplied_creator.clone())
-                .attr("state", state.code().to_string())
-                .build()])
+            .attr("t", "1788840000");
+        if let Some(participant) = participant {
+            node = node.attr("participant", participant);
+        }
+        node.children([NodeBuilder::new("video")
+            .attr("call-id", handle.call_id())
+            .attr("call-creator", call_creator)
+            .attr("state", state.code().to_string())
+            .build()])
             .build()
     };
-    fixture.inject(video(VideoState::Stopped)).await?;
     let mut events = handle.take_events().expect("first acquisition");
+    // Participant metadata on a peer envelope cannot delegate the sender identity.
+    fixture
+        .inject(video(
+            Some(fixture.peer().clone().with_device(0)),
+            creator.clone(),
+            VideoState::Stopped,
+        ))
+        .await?;
+    // Nor can a stanza name a creator this call does not have.
+    fixture
+        .inject(video(
+            None,
+            Jid::new("444444444444444", Server::Lid),
+            VideoState::Stopped,
+        ))
+        .await?;
+    assert!(
+        matches!(events.try_recv(), Err(async_channel::TryRecvError::Empty)),
+        "an unauthorized video stanza must not publish an event"
+    );
+    fixture
+        .inject(video(None, creator.clone(), VideoState::Stopped))
+        .await?;
     assert_eq!(
         events.try_recv()?,
         CallEvent::PeerVideoStateChanged {
-            source: source.clone(),
-            call_creator: supplied_creator.clone(),
+            source: winner.clone(),
+            call_creator: creator.clone(),
             state: VideoState::Stopped,
             orientation: None,
             upgrade_token: None,
@@ -653,7 +678,9 @@ async fn peer_video_metadata_reports_routed_sender_and_supplied_creator_without_
         matches!(events.try_recv(), Err(async_channel::TryRecvError::Empty)),
         "the committed notification must not have a compatibility companion"
     );
-    fixture.inject(video(VideoState::Unknown(99))).await?;
+    fixture
+        .inject(video(None, creator, VideoState::Unknown(99)))
+        .await?;
     assert!(
         matches!(events.try_recv(), Err(async_channel::TryRecvError::Empty)),
         "an ignored transition must not publish an event"
