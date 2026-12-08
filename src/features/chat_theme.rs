@@ -24,7 +24,7 @@ pub enum ChatThemeError {
     #[error("{0}")]
     Upload(#[from] ClientUploadError),
     /// Theme validation failed.
-    #[error(transparent)]
+    #[error("{0}")]
     Validation(#[from] ChatThemeValidationError),
 }
 
