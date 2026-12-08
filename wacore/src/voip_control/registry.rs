@@ -1375,6 +1375,13 @@ impl CallRegistry {
             .is_some_and(|entry| entry.is_group_call)
     }
 
+    /// Whether the registered call-id is a call this side placed.
+    pub fn is_outgoing_call(&self, call_id: &str) -> bool {
+        self.active_calls().get(call_id).is_some_and(|entry| {
+            entry.session.direction == crate::voip_control::CallDirection::Outgoing
+        })
+    }
+
     /// Whether one exact call generation is registered as group media.
     pub fn is_group_call_if_current(&self, call_id: &str, generation: u64) -> bool {
         self.active_calls()
