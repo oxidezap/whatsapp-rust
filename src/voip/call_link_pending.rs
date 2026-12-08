@@ -7,7 +7,7 @@ use std::mem::size_of;
 use std::sync::Arc;
 
 use wacore::stanza::group_call::parse_call_link_join_call_id;
-use wacore::types::group_call::{CallLinkMedia, GroupCallUpdate, WaitingRoom};
+use wacore::types::group_call::{CallLinkMedia, GroupCallRelay, GroupCallUpdate, WaitingRoom};
 use wacore::voip_control::CallSession;
 use wacore_binary::Jid;
 use zeroize::Zeroizing;
@@ -407,17 +407,26 @@ impl DirectCallState {
         // bring the first or a newer relay allocation, and a same-transaction one can complete
         // PIDs, both of which the registry accepts. Only an exact repeat of the same transaction
         // is redundant.
-        let held_relay = retained
-            .iter()
-            .rev()
-            .find_map(|retained| retained.relay.as_ref());
-        let advances_relay = update.relay.as_ref().is_some_and(|incoming| {
-            held_relay.is_none_or(|held| {
+        // The allocation replay would end up holding, by the registry's own rule: the first
+        // relay, then only a strictly newer one.
+        let advances = |held: Option<&GroupCallRelay>, incoming: &GroupCallRelay| {
+            held.is_none_or(|held| {
                 incoming
                     .transaction_id
                     .is_some_and(|next| held.transaction_id.is_none_or(|previous| next > previous))
             })
-        });
+        };
+        let held_relay =
+            retained
+                .iter()
+                .fold(None, |held, retained| match retained.relay.as_ref() {
+                    Some(relay) if advances(held, relay) => Some(relay),
+                    _ => held,
+                });
+        let advances_relay = update
+            .relay
+            .as_ref()
+            .is_some_and(|incoming| advances(held_relay, incoming));
         let redundant = retained.iter().any(|retained| {
             retained.transaction_id > update.transaction_id
                 || (retained.transaction_id == update.transaction_id && *retained == update)

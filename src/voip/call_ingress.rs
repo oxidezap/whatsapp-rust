@@ -940,16 +940,22 @@ impl GroupOfferAttempt {
 
 impl Drop for GroupOfferAttempt {
     fn drop(&mut self) {
-        if !self.controls.is_empty() && self.registry.is_current(&self.call_id, self.generation) {
+        if !self.controls.is_empty() {
             let returns_rekey = self
                 .controls
                 .iter()
                 .any(|(call, _)| matches!(call.action, CallAction::EncRekey { .. }));
-            self.registry
-                .restore_initial_group_controls(std::mem::take(&mut self.controls).into());
+            let restored = self.registry.restore_initial_group_controls_if_current(
+                &self.call_id,
+                self.generation,
+                std::mem::take(&mut self.controls).into(),
+            );
             // The sweeper may have exited while this delivery held the only buffered rekey;
             // without it a returned one would outlive its deadline with no receipt sent.
-            if returns_rekey && let Some(host) = self.host.upgrade() {
+            if restored
+                && returns_rekey
+                && let Some(host) = self.host.upgrade()
+            {
                 schedule_initial_rekey_sweep(&host);
             }
         }
@@ -1337,7 +1343,9 @@ pub(crate) async fn apply_group_control(
                 GroupStateApply::Stale => {
                     // An earlier update in this transaction already committed everything this one
                     // carries, but not necessarily its rekey request. Answer it from the committed
-                    // snapshot; the claim keeps each transaction to one key.
+                    // snapshot; the claim keeps each transaction to one key. Not while a connected
+                    // device still lacks its PID: the fan-out would skip it and the claim would
+                    // refuse the update that completes it.
                     drop(video_guard);
                     if update.rekey_requested
                         && let Some(roster) = registry
@@ -1346,6 +1354,14 @@ pub(crate) async fn apply_group_control(
                                 generation,
                                 update.transaction_id,
                             )
+                            .filter(|roster| {
+                                roster
+                                    .participants
+                                    .iter()
+                                    .filter(|participant| participant.is_connected())
+                                    .flat_map(|participant| &participant.devices)
+                                    .all(|device| device.pid.is_some())
+                            })
                             .filter(|roster| {
                                 registry.claim_group_rekey_if_current(
                                     &update.call_id,

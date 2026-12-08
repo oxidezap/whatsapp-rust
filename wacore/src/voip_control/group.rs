@@ -590,44 +590,55 @@ fn fill_missing_pids(current: &mut GroupCallUpdate, update: &GroupCallUpdate) ->
             .iter()
             .filter(|participant| participant.is_connected())
     };
-    let mut offered: HashMap<_, _> = connected()
+    let offered: HashMap<_, _> = connected()
         .flat_map(|participant| &participant.devices)
         .filter_map(|device| device.pid.map(|pid| (device.jid.clone(), pid)))
         .collect();
     // The same transaction may spell a device in the other namespace (PN for LID or back).
-    // Exact spellings win; mapped aliases are a fallback, as for roster-only updates.
+    // Kept apart from the exact spellings, which win, as for roster-only updates.
+    let mut aliased: HashMap<_, _> = HashMap::new();
     for participant in connected() {
         for device in &participant.devices {
             if let Some(pid) = device.pid
                 && let Some(alias) =
                     mapped_group_device(&participant.jid, participant.pn.as_ref(), &device.jid)
             {
-                offered.entry(alias).or_insert(pid);
+                aliased.entry(alias).or_insert(pid);
             }
         }
     }
-    let held: HashSet<u32> = current
+    let mut held: HashSet<u32> = current
         .participants
         .iter()
         .flat_map(|participant| &participant.devices)
         .filter_map(|device| device.pid)
         .collect();
     let mut filled = false;
-    for participant in current
-        .participants
-        .iter_mut()
-        .filter(|participant| participant.is_connected())
-    {
-        for device in &mut participant.devices {
-            if device.pid.is_none()
-                && let Some(&pid) = offered.get(&device.jid).or_else(|| {
+    // Exact spellings first, then aliases, never handing out a PID twice: a participant with
+    // PID-less PN and LID devices of one suffix must not see both take the LID's PID.
+    for exact in [true, false] {
+        for participant in current
+            .participants
+            .iter_mut()
+            .filter(|participant| participant.is_connected())
+        {
+            for device in &mut participant.devices {
+                if device.pid.is_some() {
+                    continue;
+                }
+                let pid = if exact {
+                    offered.get(&device.jid)
+                } else {
                     mapped_group_device(&participant.jid, participant.pn.as_ref(), &device.jid)
                         .and_then(|alias| offered.get(&alias))
-                })
-                && !held.contains(&pid)
-            {
-                device.pid = Some(pid);
-                filled = true;
+                        .or_else(|| aliased.get(&device.jid))
+                };
+                if let Some(&pid) = pid
+                    && held.insert(pid)
+                {
+                    device.pid = Some(pid);
+                    filled = true;
+                }
             }
         }
     }
@@ -1056,6 +1067,35 @@ mod tests {
             pn.with_device(1),
             "completion fills the PID, never the committed spelling"
         );
+    }
+
+    #[test]
+    fn same_transaction_pid_completion_prefers_the_exact_device() {
+        let lid = Jid::new("200002", Server::Lid);
+        let pn = Jid::new("15550002002", Server::Pn);
+        let mut state = GroupCallState::new("CALL", creator());
+        let mut held = without_pid(participant("200002", "connected", 0));
+        held.pn = Some(pn.clone());
+        held.devices[0].jid = pn.with_device(1);
+        let mut lid_device = held.devices[0].clone();
+        lid_device.jid = lid.with_device(1);
+        held.devices.push(lid_device);
+        assert_eq!(
+            state.apply_update(update(5, vec![held])),
+            GroupStateApply::Applied
+        );
+        let mut completing = participant("200002", "connected", 7);
+        completing.pn = Some(pn.clone());
+        assert_eq!(
+            state.apply_update(update(5, vec![completing])),
+            GroupStateApply::Applied
+        );
+        let devices = &state.snapshot().expect("snapshot").participants[0].devices;
+        assert_eq!(
+            devices[0].pid, None,
+            "the PN alias does not take the LID's PID"
+        );
+        assert_eq!(devices[1].pid, Some(7));
     }
 
     #[test]

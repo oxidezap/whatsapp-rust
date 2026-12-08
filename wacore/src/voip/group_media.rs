@@ -317,10 +317,10 @@ impl GroupMediaRegistry {
         update: &GroupCallUpdate,
     ) -> Result<GroupRosterApply, GroupMediaError> {
         self.validate_update(update)?;
-        if self
-            .roster_transaction
-            .is_some_and(|current| update.transaction_id <= current)
-        {
+        if self.roster_transaction.is_some_and(|current| {
+            update.transaction_id < current
+                || (update.transaction_id == current && !self.completes_pids(update))
+        }) {
             return Ok(GroupRosterApply::Stale);
         }
 
@@ -405,6 +405,30 @@ impl GroupMediaRegistry {
         self.install_best_pending_epoch()?;
         self.rebuild_routes()?;
         Ok(GroupRosterApply::Applied)
+    }
+
+    /// Whether a same-transaction `update` only gives PIDs to devices this roster had to leave
+    /// out: every current receiver is still there with its PID and media, and some device is new.
+    /// The control plane commits exactly that completion (a call-link join ack names its roster
+    /// before the PIDs); any other same-transaction change stays stale.
+    fn completes_pids(&self, update: &GroupCallUpdate) -> bool {
+        let video = update.media == "video";
+        let active: HashMap<String, Option<u32>> = active_devices(update, &self.self_device)
+            .into_iter()
+            .map(|(_, device)| {
+                (
+                    format_e2e_srtp_participant_id(&device.jid.to_string()),
+                    device.pid,
+                )
+            })
+            .collect();
+        active.len() > self.receivers.len()
+            && self.receivers.iter().all(|(participant_id, receiver)| {
+                receiver.video_enabled == video
+                    && active
+                        .get(participant_id)
+                        .is_some_and(|pid| *pid == receiver.pid)
+            })
     }
 
     /// Install immediately when the corresponding roster is known, otherwise
@@ -1219,6 +1243,55 @@ mod tests {
             registry
                 .unprotect_audio(&sender.protect_audio(&[0x52; 20]))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn a_same_transaction_roster_that_only_completes_pids_is_applied() {
+        let mut registry = registry();
+        let mut late = device("300003", 3, 3);
+        late.devices[0].pid = None;
+        let partial = update(
+            5,
+            vec![device("100001", 1, 1), device("200002", 2, 2), late.clone()],
+        );
+        assert_eq!(
+            registry.apply_group_update(&partial),
+            Ok(GroupRosterApply::Applied)
+        );
+        assert_eq!(registry.receivers.len(), 1);
+
+        let completed = update(
+            5,
+            vec![
+                device("100001", 1, 1),
+                device("200002", 2, 2),
+                device("300003", 3, 3),
+            ],
+        );
+        assert_eq!(
+            registry.apply_group_update(&completed),
+            Ok(GroupRosterApply::Applied),
+            "the device that gained its PID gets a receiver"
+        );
+        assert_eq!(registry.receivers.len(), 2);
+        assert_eq!(
+            registry.apply_group_update(&completed),
+            Ok(GroupRosterApply::Stale),
+            "a repeat completes nothing"
+        );
+        assert_eq!(
+            registry.apply_group_update(&update(
+                5,
+                vec![
+                    device("100001", 1, 1),
+                    device("200002", 2, 9),
+                    device("300003", 3, 3),
+                    device("400004", 4, 4),
+                ],
+            )),
+            Ok(GroupRosterApply::Stale),
+            "a same-transaction PID change is not a completion"
         );
     }
 

@@ -116,6 +116,7 @@ struct Host {
     disconnect_during_keys: AtomicBool,
     disconnect_during_token: AtomicBool,
     disconnect_during_watch: AtomicBool,
+    disconnect_during_decrypt: AtomicBool,
     ack: AckMap,
     encryptions: Mutex<Vec<(Vec<Jid>, DeviceKeyPolicy)>>,
     released_tx: async_channel::Sender<String>,
@@ -152,6 +153,7 @@ impl Host {
             disconnect_during_keys: AtomicBool::new(false),
             disconnect_during_token: AtomicBool::new(false),
             disconnect_during_watch: AtomicBool::new(false),
+            disconnect_during_decrypt: AtomicBool::new(false),
             ack: Arc::new(Mutex::new(HashMap::new())),
             encryptions: Mutex::new(Vec::new()),
             released_tx,
@@ -245,6 +247,11 @@ impl DirectCallHost for Host {
             .push((peer.clone(), enc_type, ciphertext.to_vec()));
         if self.fail_decrypt.load(Ordering::Relaxed) {
             return Err(CallError::Decrypt("synthetic decrypt failure".into()));
+        }
+        if self.disconnect_during_decrypt.swap(false, Ordering::AcqRel) {
+            self.connected.store(false, Ordering::Release);
+            direct::disconnect(self);
+            self.connected.store(true, Ordering::Release);
         }
         let mut message = waproto::whatsapp::Message::default();
         let mut call = waproto::whatsapp::message::Call::default();
@@ -2028,6 +2035,61 @@ async fn an_admission_after_the_join_was_cancelled_is_left() {
     })
     .await;
     assert!(host.call_registry().generation_of("TEST-CALL-ID").is_none());
+}
+
+// A call-link rekey whose decrypt outlives its connection must not reach the staging of a join
+// that is still pending, and its receipt must not go out on the next connection.
+#[tokio::test]
+async fn a_call_link_rekey_decrypted_across_a_reconnect_is_dropped() {
+    use wacore::types::group_call::CallLinkMedia;
+    let host = Host::new();
+    let _pending = host
+        .call_state()
+        .begin_call_link_join_for(CallLinkMedia::Audio);
+    host.disconnect_during_decrypt
+        .store(true, Ordering::Relaxed);
+    let rekey = NodeBuilder::new("call")
+        .attr("from", peer().with_device(1))
+        .attr("id", "STALE-REKEY")
+        .children([NodeBuilder::new("enc_rekey")
+            .attr("call-id", "TEST-CALL-ID")
+            .attr("call-creator", peer())
+            .attr("transaction-id", "2")
+            .children([
+                NodeBuilder::new("encopt").attr("keygen", "2").build(),
+                NodeBuilder::new("enc")
+                    .attr("type", "msg")
+                    .attr("v", "2")
+                    .attr("count", "1")
+                    .bytes(vec![0x33; 48])
+                    .build(),
+            ])
+            .build()])
+        .build();
+    let _ = direct::ingest_call(host.clone(), &rekey.as_node_ref()).await;
+    assert!(
+        !host.disconnect_during_decrypt.load(Ordering::Acquire),
+        "the rekey reached decrypt"
+    );
+    assert_eq!(
+        host.call_state()
+            .pending_call_link_joins
+            .lock()
+            .unwrap()
+            .memory_stats()
+            .entries,
+        0,
+        "the stale epoch must not be staged for the join"
+    );
+    assert!(
+        !host
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|node| node.tag == "receipt"),
+        "no receipt on the new connection"
+    );
 }
 
 #[tokio::test]

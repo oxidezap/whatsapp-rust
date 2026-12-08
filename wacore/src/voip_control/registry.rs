@@ -1012,6 +1012,26 @@ impl CallRegistry {
         }
     }
 
+    /// [`Self::restore_initial_group_controls`] only while `generation` is still this call id's.
+    /// The check runs under the queue lock, and [`Self::abort_all`] removes calls before it
+    /// clears the queue, so controls drained on a connection that is gone never reach the next
+    /// one. Returns whether they were restored.
+    pub fn restore_initial_group_controls_if_current(
+        &self,
+        call_id: &str,
+        generation: u64,
+        controls: Vec<(IncomingCall, crate::time::Instant)>,
+    ) -> bool {
+        let mut pending = self.pending_controls();
+        if !self.is_current(call_id, generation) {
+            return false;
+        }
+        for (call, expires_at) in controls.into_iter().rev() {
+            pending.push_front(PendingInitialGroupControl { call, expires_at });
+        }
+        true
+    }
+
     /// Consume controls buffered before this exact group identity registered, preserving wire order.
     pub fn take_initial_group_controls(
         &self,
@@ -3816,8 +3836,6 @@ impl CallRegistry {
     /// Call this from your own disconnect/reconnect teardown; it is not wired into the client.
     pub fn abort_all(&self) -> usize {
         self.ringing_calls().clear();
-        // The connection is gone, so a buffered rekey has no sender left to answer.
-        self.pending_controls().clear();
         let drained: Vec<CallEntry> = {
             let mut map = self.active_calls();
             // The relay is gone, so every session ends for the same reason. Set before the entries
@@ -3827,6 +3845,10 @@ impl CallRegistry {
             }
             map.drain().map(|(_, entry)| entry).collect()
         };
+        // The connection is gone, so a buffered rekey has no sender left to answer. Cleared after
+        // the calls are removed: a cancelled replay restores its controls only under this lock
+        // and only for a generation that still exists, so none survive into the next connection.
+        self.pending_controls().clear();
         let n = drained.len();
         // `drained` drops here, off-lock: every entry closes its media, aborts its media task and
         // fires on_terminal.
@@ -3835,28 +3857,30 @@ impl CallRegistry {
 
     /// Record why a call generation's media is ending, so the entry's `Drop` hands the reason to
     /// [`VoipMediaSession::close`]. Generation-guarded and ignored for an unknown call.
-    /// Where a terminate for this generation goes, and the call's creator: the `@call` JID of a
-    /// group or call-link call (including a 1:1 call promoted to one), otherwise the device that
-    /// answered, falling back to the peer the offer rang. `None` once the generation is gone.
-    pub fn terminate_target_if_current(
+    /// Where the terminates for this generation go, and the call's creator, chosen as hangup
+    /// chooses them: the `@call` JID of a group or call-link call (including a 1:1 call promoted
+    /// to one); otherwise the device that answered; before an answer, every device the offer
+    /// rang, since the server does not fan a terminate out; else the peer the offer named.
+    /// `None` once the generation is gone.
+    pub fn terminate_targets_if_current(
         &self,
         call_id: &str,
         generation: u64,
-    ) -> Option<(Jid, Jid)> {
+    ) -> Option<(Vec<Jid>, Jid)> {
         self.active_calls()
             .get(call_id)
             .filter(|entry| entry.generation == generation)
             .map(|entry| {
-                let target = if entry.is_group_call || entry.group.is_some() {
-                    Jid::new(call_id, wacore_binary::Server::Call)
+                let targets = if entry.is_group_call || entry.group.is_some() {
+                    vec![Jid::new(call_id, wacore_binary::Server::Call)]
+                } else if let Some(device) = entry.session.answering_device.clone() {
+                    vec![device]
+                } else if !entry.session.ring_devices.is_empty() {
+                    entry.session.ring_devices.clone()
                 } else {
-                    entry
-                        .session
-                        .answering_device
-                        .clone()
-                        .unwrap_or_else(|| entry.session.peer_jid.clone())
+                    vec![entry.session.peer_jid.clone()]
                 };
-                (target, entry.session.call_creator.clone())
+                (targets, entry.session.call_creator.clone())
             })
     }
 
@@ -6564,24 +6588,35 @@ mod tests {
         let creator = Jid::new("111111111111111", Server::Lid);
         let g = reg.insert(session("CID"));
         assert_eq!(
-            reg.terminate_target_if_current("CID", g),
-            Some((peer.clone(), creator.clone())),
-            "before an accept the offer's peer is the target"
+            reg.terminate_targets_if_current("CID", g),
+            Some((vec![peer.clone()], creator.clone())),
+            "with nothing rung yet the offer's peer is the target"
+        );
+        let rung = vec![peer.clone().with_device(1), peer.clone().with_device(2)];
+        reg.active_calls()
+            .get_mut("CID")
+            .unwrap()
+            .session
+            .ring_devices = rung.clone();
+        assert_eq!(
+            reg.terminate_targets_if_current("CID", g),
+            Some((rung, creator.clone())),
+            "before an answer every rung device is told"
         );
         let dev = peer.clone().with_device(2);
         reg.set_answering_device("CID", dev.clone());
         assert_eq!(
-            reg.terminate_target_if_current("CID", g),
-            Some((dev, creator.clone())),
+            reg.terminate_targets_if_current("CID", g),
+            Some((vec![dev], creator.clone())),
             "an answered call terminates the device that answered"
         );
         reg.active_calls().get_mut("CID").unwrap().is_group_call = true;
         assert_eq!(
-            reg.terminate_target_if_current("CID", g),
-            Some((Jid::new("CID", Server::Call), creator)),
+            reg.terminate_targets_if_current("CID", g),
+            Some((vec![Jid::new("CID", Server::Call)], creator)),
             "a group call terminates through its call address"
         );
-        assert_eq!(reg.terminate_target_if_current("CID", g + 1), None);
+        assert_eq!(reg.terminate_targets_if_current("CID", g + 1), None);
     }
 
     #[test]
