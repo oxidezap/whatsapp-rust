@@ -648,3 +648,65 @@ async fn gate_enumeration_requires_matching_id_generation_and_source() {
             .await
     );
 }
+
+fn placeholder_response_with_message(info: &MessageInfo, message: wa::Message) -> PlaceholderResponse {
+    let mut web = make_web_msg(
+        &info.source.chat.to_string(),
+        false,
+        &info.id,
+        Some(&info.source.sender.to_string()),
+    );
+    web.message = waproto::protobuf::MessageField::some(message);
+    let mut response = PlaceholderResponse::default();
+    response.web_message_info_bytes = Some(web.encode_to_vec());
+    response
+}
+
+/// A recovered `CHAT_THEME_SETTING` must publish the typed `ChatThemeUpdate`
+/// next to the generic delivery. Recovery bypasses the commit batcher, so no
+/// other path emits it; a duplicate response still publishes neither.
+#[tokio::test]
+async fn recovered_chat_theme_setting_publishes_the_typed_event_once() {
+    use wacore::types::chat_theme::{ChatTheme, ChatWallpaper};
+    use wacore::types::events::Event;
+
+    let (client, info) = client_with_session().await;
+    let request_id = send_automatic(&client, &info).await;
+    let (handler, rx) = ChannelEventHandler::new();
+    client.core.event_bus.subscribe_handler(handler).detach();
+
+    let theme = ChatTheme::color_scheme("Emerald").with_wallpaper(ChatWallpaper::Stock {
+        stock_image_id: "00002".into(),
+        dim_level: Some(0.5),
+    });
+    let setting = wacore::send::build_chat_theme_message(&theme, 1_766_847_151_123).unwrap();
+    let response = placeholder_response_with_message(&info, setting);
+
+    for _ in 0..2 {
+        client
+            .handle_placeholder_resend_response(&response, &request_id)
+            .await;
+    }
+
+    let mut updates = Vec::new();
+    let mut message_ids = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        match &*event {
+            Event::ChatThemeUpdate(update) => updates.push((**update).clone()),
+            Event::Messages(_) => {
+                message_ids.extend(event.messages().map(|m| m.info.id.to_string()))
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(message_ids, ["RECOVER_CONTENT"], "one generic delivery");
+    assert_eq!(updates.len(), 1, "the recovered setting publishes once");
+    let update = &updates[0];
+    assert_eq!(update.chat, info.source.chat);
+    assert_eq!(update.sender, info.source.sender);
+    assert_eq!(update.message_id.as_str(), "RECOVER_CONTENT");
+    assert_eq!(update.setting_timestamp_ms, Some(1_766_847_151_123));
+    assert!(!update.clear_theme);
+    assert_eq!(update.theme.as_ref(), Some(&theme));
+    assert!(!update.is_from_me);
+}

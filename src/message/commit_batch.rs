@@ -2266,7 +2266,7 @@ impl Client {
 /// Shared themes exist for DMs and groups only. A status stanza can carry a
 /// group chat in `source.chat`, so it is excluded by the stanza flag rather
 /// than by the chat JID.
-fn chat_theme_update(item: &InboundMessage) -> Option<Event> {
+pub(crate) fn chat_theme_update(item: &InboundMessage) -> Option<Event> {
     let info = &item.info;
     if info.is_status_stanza {
         return None;
