@@ -344,8 +344,7 @@ pub(crate) async fn ingest_stanza_observed(
     // after the call already ended).
     let mut pending_direct_offer = None;
     let mut duplicate_active_group_offer = false;
-    let mut buffered_initial_group_controls = Vec::new();
-    let mut group_offer_attempt = None;
+    let mut group_offer_attempt: Option<GroupOfferAttempt> = None;
     if is_offer {
         if let Some(group) = call.group.as_deref() {
             let mut session = wacore::voip_control::CallSession::new_incoming(
@@ -360,30 +359,22 @@ pub(crate) async fn ingest_stanza_observed(
             session.group = Some(group.clone());
             duplicate_active_group_offer =
                 match host.call_registry().admit_ringing_group_offer(session) {
-                    Ok(Some(generation)) => {
+                    Ok(Some(admission)) => {
+                        let generation = admission.generation;
                         call.set_ringing_generation(generation);
                         // Owns this delivery's claim on the ringing generation from here on: a
                         // delivery that never presents the offer (cancelled, or the host went away)
                         // releases it unless another delivery did or still may.
-                        let mut attempt = GroupOfferAttempt::new(
-                            host.call_registry(),
-                            call.action.call_id(),
-                            generation,
-                        );
-                        on_accepted(&call);
+                        let mut attempt = GroupOfferAttempt::new(&*host, &call, generation);
+                        // A redelivery joining a delivery still in flight leaves that delivery's
+                        // host bookkeeping alone: replacing it would let the delivery that
+                        // finishes replay be dropped as stale, and no delivery present the offer.
+                        if !admission.joined_in_flight {
+                            on_accepted(&call);
+                        }
                         // Marked before draining, so a concurrent redelivery of the same generation
                         // never sees an empty buffer and an idle replay at once.
-                        attempt.begin_replay();
-                        let runtime = host.runtime();
-                        buffered_initial_group_controls =
-                            host.call_registry().take_initial_group_controls_with_now(
-                                call.action.call_id(),
-                                call.action.call_creator(),
-                                || runtime.monotonic_time(),
-                            );
-                        if buffered_initial_group_controls.is_empty() {
-                            attempt.end_replay();
-                        }
+                        attempt.drain_for_replay();
                         group_offer_attempt = Some(attempt);
                         false
                     }
@@ -720,15 +711,28 @@ pub(crate) async fn ingest_stanza_observed(
         }
         out.call = Some(call);
     }
-    let replayed = !buffered_initial_group_controls.is_empty();
-    if replayed && let Some(attempt) = group_offer_attempt.as_mut() {
-        out.controls = replay_initial_group_controls(
-            &host,
-            attempt.generation,
-            buffered_initial_group_controls,
-        )
-        .await;
-        attempt.end_replay();
+    let mut replayed = false;
+    if let Some(attempt) = group_offer_attempt.as_mut() {
+        // What this delivery drained at admission, then anything a cancelled delivery of the same
+        // generation put back meanwhile.
+        loop {
+            if !attempt.replaying {
+                attempt.drain_for_replay();
+            }
+            if !attempt.replaying {
+                break;
+            }
+            replayed = true;
+            out.controls
+                .extend(replay_initial_group_controls(&host, attempt).await);
+            attempt.end_replay();
+            if !host
+                .call_registry()
+                .is_current(&attempt.call_id, attempt.generation)
+            {
+                break;
+            }
+        }
     }
     // A group offer rings only while its own generation does: `is_ringing` above reads the
     // call-id marker, which a same-id replacement may own by now. Replay can also end the call it
@@ -761,31 +765,50 @@ pub(crate) async fn ingest_stanza_observed(
 /// finishes the delivery, so an offer no delivery presented does not keep holding ringing capacity.
 struct GroupOfferAttempt {
     registry: Arc<wacore::voip_control::registry::CallRegistry>,
+    runtime: Arc<dyn wacore::runtime::Runtime>,
     call_id: String,
+    call_creator: Jid,
     generation: u64,
     replaying: bool,
     presented: bool,
+    /// Controls this delivery drained and has not finished applying. A cancelled delivery puts
+    /// them back for the next delivery of the same generation.
+    controls: std::collections::VecDeque<IncomingCall>,
 }
 
 impl GroupOfferAttempt {
-    fn new(
-        registry: Arc<wacore::voip_control::registry::CallRegistry>,
-        call_id: &str,
-        generation: u64,
-    ) -> Self {
+    fn new(host: &dyn DirectCallHost, call: &IncomingCall, generation: u64) -> Self {
         Self {
-            registry,
-            call_id: call_id.to_owned(),
+            registry: host.call_registry(),
+            runtime: host.runtime(),
+            call_id: call.action.call_id().to_owned(),
+            call_creator: call.action.call_creator().clone(),
             generation,
             replaying: false,
             presented: false,
+            controls: std::collections::VecDeque::new(),
         }
     }
 
-    fn begin_replay(&mut self) {
+    /// Mark a replay pending, then drain the controls buffered ahead of this generation. The
+    /// mark stays only when there is something to replay.
+    fn drain_for_replay(&mut self) {
         self.replaying = self
             .registry
             .begin_ringing_group_offer_replay(&self.call_id, self.generation);
+        if !self.replaying {
+            return;
+        }
+        let runtime = self.runtime.clone();
+        self.controls
+            .extend(self.registry.take_initial_group_controls_with_now(
+                &self.call_id,
+                &self.call_creator,
+                || runtime.monotonic_time(),
+            ));
+        if self.controls.is_empty() {
+            self.end_replay();
+        }
     }
 
     fn end_replay(&mut self) {
@@ -798,6 +821,13 @@ impl GroupOfferAttempt {
 
 impl Drop for GroupOfferAttempt {
     fn drop(&mut self) {
+        if !self.controls.is_empty() && self.registry.is_current(&self.call_id, self.generation) {
+            let runtime = self.runtime.clone();
+            self.registry.restore_initial_group_controls_with_now(
+                std::mem::take(&mut self.controls).into(),
+                || runtime.monotonic_time(),
+            );
+        }
         self.end_replay();
         self.registry
             .finish_ringing_group_offer(&self.call_id, self.generation, self.presented);
@@ -927,12 +957,14 @@ fn apply_waiting_room_update(
 /// same-id replacement registered meanwhile must not commit (or see) controls buffered for it.
 async fn replay_initial_group_controls(
     host: &Arc<dyn DirectCallHost>,
-    generation: u64,
-    controls: Vec<IncomingCall>,
+    attempt: &mut GroupOfferAttempt,
 ) -> Vec<IncomingCall> {
     let registry = host.call_registry();
+    let generation = attempt.generation;
     let mut applied = Vec::new();
-    for call in controls {
+    // Each control leaves the attempt only once applied, so a cancelled replay can hand the rest
+    // back to the next delivery.
+    while let Some(call) = attempt.controls.front().cloned() {
         let call_id = call.action.call_id();
         let Some((current, lock)) = registry.current_group_transition(call_id) else {
             break;
@@ -944,10 +976,14 @@ async fn replay_initial_group_controls(
         if !registry.is_current(call_id, generation) {
             break;
         }
-        if apply_group_control(host, &call, generation).await {
+        let committed = apply_group_control(host, &call, generation).await;
+        attempt.controls.pop_front();
+        if committed {
             applied.push(call);
         }
     }
+    // Whatever is left belongs to a generation that is no longer this call id's.
+    attempt.controls.clear();
     applied
 }
 
@@ -1025,26 +1061,29 @@ pub(crate) async fn apply_group_control(
                             device_orientation: registry
                                 .local_video_orientation(&update.call_id, generation),
                         });
-                        if let Err(error) = host.send_node(enabled).await {
-                            warn!(
+                        // Armed across the write: a failed or cancelled announcement rolls the
+                        // promotion back, so the user can start video again.
+                        let mut rollback = PromotedVideoRollback {
+                            registry: &registry,
+                            call_id: &update.call_id,
+                            generation,
+                            armed: true,
+                        };
+                        match host.send_node(enabled).await {
+                            Err(error) => warn!(
                                 "call: failed to announce promoted video for {}: {error}",
                                 update.call_id
-                            );
-                            if !registry.run_video_teardown(&update.call_id, generation) {
+                            ),
+                            Ok(()) => {
+                                rollback.armed = false;
                                 registry.send_video_ctl(
                                     &update.call_id,
                                     generation,
-                                    VideoControl::Disable,
+                                    VideoControl::Enable,
                                 );
                             }
-                            registry.reset_video(&update.call_id, generation);
-                        } else {
-                            registry.send_video_ctl(
-                                &update.call_id,
-                                generation,
-                                VideoControl::Enable,
-                            );
                         }
+                        drop(rollback);
                     }
                     drop(video_guard);
                     // A late relay is not a new roster epoch. Only a fresh committed roster may
@@ -1275,4 +1314,29 @@ async fn direct_screen_share_peer(
     canonical_call_identity(host, call_creator, &session.call_creator).await?;
     let peer = canonical_call_identity(host, &call.from, &session.peer_jid).await?;
     Some((generation, peer))
+}
+
+/// Rolls back a video promotion whose `Enabled` announcement did not complete (failed, or the
+/// ingress future was dropped during the write): video is torn down and its negotiation reset.
+struct PromotedVideoRollback<'a> {
+    registry: &'a wacore::voip_control::registry::CallRegistry,
+    call_id: &'a str,
+    generation: u64,
+    armed: bool,
+}
+
+impl Drop for PromotedVideoRollback<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if !self
+            .registry
+            .run_video_teardown(self.call_id, self.generation)
+        {
+            self.registry
+                .send_video_ctl(self.call_id, self.generation, VideoControl::Disable);
+        }
+        self.registry.reset_video(self.call_id, self.generation);
+    }
 }

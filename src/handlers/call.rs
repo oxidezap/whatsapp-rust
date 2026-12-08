@@ -2060,6 +2060,10 @@ mod tests {
             "the failed fan-out tears the call down"
         );
         assert!(
+            !client.call_registry().is_ringing("GROUP-CALL"),
+            "nor may its ringing marker outlive it"
+        );
+        assert!(
             !std::iter::from_fn(|| events.try_recv().ok())
                 .any(|event| matches!(&*event, Event::IncomingCall(_))),
             "a call that ended during replay must not ring"

@@ -238,6 +238,17 @@ struct CallEntry {
     offer_replays_pending: u32,
 }
 
+/// One delivery's admission to a ringing group generation; see
+/// [`CallRegistry::admit_ringing_group_offer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupOfferAdmission {
+    /// The ringing generation the delivery joined or created.
+    pub generation: u64,
+    /// Another delivery of this generation was still in flight. That delivery owns the offer's
+    /// host-side bookkeeping, which this one must not replace.
+    pub joined_in_flight: bool,
+}
+
 /// Record `peer`'s rotation, replacing whatever it announced before.
 ///
 /// Linear because the list holds one entry per participant that has announced a
@@ -900,6 +911,26 @@ impl CallRegistry {
             expires_at: now + PENDING_INITIAL_GROUP_CONTROL_TTL,
         });
         true
+    }
+
+    /// Put back controls a delivery drained with
+    /// [`take_initial_group_controls_with_now`](Self::take_initial_group_controls_with_now) but
+    /// could not replay (it was cancelled), ahead of anything buffered since, so the next delivery
+    /// of the call drains them in wire order. They were within the buffer's bounds when taken,
+    /// so they are restored without being charged against it again.
+    pub fn restore_initial_group_controls_with_now(
+        &self,
+        controls: Vec<IncomingCall>,
+        now: impl FnOnce() -> crate::time::Instant,
+    ) {
+        if controls.is_empty() {
+            return;
+        }
+        let expires_at = now() + PENDING_INITIAL_GROUP_CONTROL_TTL;
+        let mut pending = self.pending_controls();
+        for call in controls.into_iter().rev() {
+            pending.push_front(PendingInitialGroupControl { call, expires_at });
+        }
     }
 
     /// Consume controls buffered before this exact group identity registered, preserving wire order.
@@ -1657,16 +1688,17 @@ impl CallRegistry {
         session: CallSession,
     ) -> Result<Option<u64>, GroupStateApply> {
         self.insert_ringing_group_inner(session, false)
+            .map(|admitted| admitted.map(|admitted| admitted.generation))
     }
 
     /// [`insert_ringing_group_if_inactive`](Self::insert_ringing_group_if_inactive) for one
     /// delivery of an incoming group offer, counting it as an attempt on the generation it rang
-    /// in the same registry claim. Each `Ok(Some(generation))` must be paired with exactly one
+    /// in the same registry claim. Each `Ok(Some(_))` must be paired with exactly one
     /// [`finish_ringing_group_offer`](Self::finish_ringing_group_offer).
     pub fn admit_ringing_group_offer(
         &self,
         session: CallSession,
-    ) -> Result<Option<u64>, GroupStateApply> {
+    ) -> Result<Option<GroupOfferAdmission>, GroupStateApply> {
         self.insert_ringing_group_inner(session, true)
     }
 
@@ -1729,6 +1761,12 @@ impl CallRegistry {
                 .get_mut(call_id)
                 .filter(|entry| entry.generation == generation)
             else {
+                // The generation already ended (a buffered rekey whose fan-out failed tears it
+                // down, say) without consuming its marker: release that marker too, so a later
+                // terminate does not report a missed call nobody was shown.
+                if !map.contains_key(call_id) && ringing.get(call_id) == Some(&generation) {
+                    ringing.remove(call_id);
+                }
                 return false;
             };
             entry.offer_attempts = entry.offer_attempts.saturating_sub(1);
@@ -1751,7 +1789,7 @@ impl CallRegistry {
         &self,
         mut session: CallSession,
         count_attempt: bool,
-    ) -> Result<Option<u64>, GroupStateApply> {
+    ) -> Result<Option<GroupOfferAdmission>, GroupStateApply> {
         let Some(initial_update) = session.group.as_ref() else {
             return Err(GroupStateApply::InvalidSnapshot);
         };
@@ -1816,11 +1854,15 @@ impl CallRegistry {
                     .cloned();
                 entry.video = VideoNegotiation::new(session.is_video);
                 entry.adopt_session(session);
+                let joined_in_flight = entry.offer_attempts != 0;
                 if count_attempt {
                     entry.offer_attempts = entry.offer_attempts.saturating_add(1);
                 }
                 ringing.insert(call_id, entry.generation);
-                entry.generation
+                GroupOfferAdmission {
+                    generation: entry.generation,
+                    joined_in_flight,
+                }
             } else {
                 if !Self::ringing_admits(&ringing, &call_id) {
                     return Err(GroupStateApply::InvalidSnapshot);
@@ -1852,7 +1894,10 @@ impl CallRegistry {
                 }
                 ringing.insert(call_id.clone(), generation);
                 map.insert(call_id, entry);
-                generation
+                GroupOfferAdmission {
+                    generation,
+                    joined_in_flight: false,
+                }
             }
         };
         self.registration_event.notify(usize::MAX);
@@ -4316,11 +4361,14 @@ mod tests {
             .admit_ringing_group_offer(incoming())
             .expect("valid group snapshot")
             .expect("first delivery registers");
+        assert!(!first.joined_in_flight);
         let redelivery = reg
             .admit_ringing_group_offer(incoming())
             .expect("valid group snapshot")
             .expect("a redelivery joins the ringing generation");
-        assert_eq!(first, redelivery);
+        assert_eq!(first.generation, redelivery.generation);
+        assert!(redelivery.joined_in_flight);
+        let first = first.generation;
 
         // A replay pending on one delivery keeps every delivery from presenting the offer.
         assert!(reg.begin_ringing_group_offer_replay("GROUP-CALL", first));
@@ -4344,11 +4392,17 @@ mod tests {
             .admit_ringing_group_offer(incoming())
             .expect("valid group snapshot")
             .expect("a fresh delivery registers");
+        let presented = presented.generation;
         assert!(!reg.finish_ringing_group_offer("GROUP-CALL", presented, true));
         let late = reg
             .admit_ringing_group_offer(incoming())
             .expect("valid group snapshot")
             .expect("a redelivery joins the ringing generation");
+        assert!(
+            !late.joined_in_flight,
+            "the earlier delivery already finished"
+        );
+        let late = late.generation;
         assert!(
             !reg.finish_ringing_group_offer("GROUP-CALL", late, false),
             "a presented offer is the app's to answer or let time out"
@@ -4363,6 +4417,7 @@ mod tests {
             .admit_ringing_group_offer(incoming())
             .expect("valid group snapshot")
             .expect("the offer joins the ringing generation");
+        let delivery = delivery.generation;
         assert_eq!(invited, delivery);
         assert!(!reg.finish_ringing_group_offer("GROUP-CALL", delivery, false));
         assert_eq!(reg.generation_of("GROUP-CALL"), Some(invited));
