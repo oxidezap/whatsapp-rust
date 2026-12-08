@@ -3797,6 +3797,32 @@ async fn group_refresh_anchor_request_errors_and_strict_missing_bundles_abort_pu
                 .build()
         };
         answer_iq(&client, &id, &reply).await;
+        if mode == DeviceListApplyMode::StrictRefresh {
+            // The empty bundle spends the identity-query fallback; answer it
+            // empty too so the missing-primary verdict stands.
+            let fallback = decode_sent_iq(&transport, 1).await;
+            let node = fallback.get();
+            assert_eq!(
+                node.get_optional_child("identity")
+                    .unwrap()
+                    .get_optional_child("user")
+                    .unwrap()
+                    .attrs()
+                    .optional_jid("jid")
+                    .unwrap(),
+                cold
+            );
+            let id = node.attrs().optional_string("id").unwrap().into_owned();
+            answer_iq(
+                &client,
+                &id,
+                &NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .children([NodeBuilder::new("list").build()])
+                    .build(),
+            )
+            .await;
+        }
         let error = refresh.await.unwrap().unwrap_err();
         if mode == DeviceListApplyMode::GroupRefresh {
             assert!(
