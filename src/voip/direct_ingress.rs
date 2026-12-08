@@ -805,10 +805,14 @@ async fn direct_video_sender_authorized(
 /// Apply in-call `<video state>` signaling: send the TYPED ack (`type="video"`) — an untyped ack
 /// makes the upgrade requester assume failure and revert after ~5s — then expose the state only
 /// after that ack commits it. Event publication is serialized on the call's video transition lane.
+/// `epoch` and `check_connection` are the ingress liveness fence: a host that went away while the
+/// typed ACK was on the wire must not commit the transition or start further signaling.
 pub(crate) async fn apply_video_state(
     host: &dyn DirectCallHost,
     call: &IncomingCall,
     nr: &NodeRef<'_>,
+    epoch: u64,
+    check_connection: bool,
 ) -> VideoStateIngress {
     use wacore::stanza::call::build_call_video_ack;
     use wacore::voip_control::control::VideoControl;
@@ -951,7 +955,11 @@ pub(crate) async fn apply_video_state(
         }
         return outcome;
     }
-    let mut transition_current = acked && registry.is_current(call_id, generation);
+    let live =
+        host.call_state().ensure_epoch(epoch).is_ok() && (!check_connection || host.is_connected());
+    // Only a terminal state still applies locally (below) once the host is gone: it tears video
+    // down and sends nothing.
+    let mut transition_current = acked && live && registry.is_current(call_id, generation);
     let transition = if transition_current
         || matches!(
             state,

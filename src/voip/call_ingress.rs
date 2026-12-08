@@ -156,8 +156,9 @@ pub(crate) async fn ingest_stanza(
 }
 
 /// [`ingest_stanza`], telling `on_accepted` about a live stanza once it parsed and passed sender
-/// authorization, before the first receipt or identity-learning await. A host's own offer
-/// bookkeeping belongs there: a malformed or forged stanza with the same call id must not touch it.
+/// authorization (and, for an offer, once the registry admitted it), before the first receipt or
+/// identity-learning await. A host's own offer bookkeeping belongs there: a malformed, forged or
+/// refused stanza with the same call id must not touch it.
 pub(crate) async fn ingest_stanza_observed(
     host: Arc<dyn DirectCallHost>,
     nr: &NodeRef<'_>,
@@ -328,7 +329,11 @@ pub(crate) async fn ingest_stanza_observed(
         }
         return out;
     }
-    on_accepted(&call);
+    // An offer reaches the host's bookkeeping only once the registry admitted it: a redelivery
+    // the registry refuses must not invalidate the offer that is still in flight.
+    if !is_offer {
+        on_accepted(&call);
+    }
     // Track an incoming offer as ringing so only an UNANSWERED <terminate> later
     // surfaces a missed call; an answered, outgoing, or duplicate terminate must not.
     // Mirrors WA Web's _ringingCalls. The offline branch above already surfaced its
@@ -340,6 +345,7 @@ pub(crate) async fn ingest_stanza_observed(
     let mut pending_direct_offer = None;
     let mut duplicate_active_group_offer = false;
     let mut buffered_initial_group_controls = Vec::new();
+    let mut group_offer_attempt = None;
     if is_offer {
         if let Some(group) = call.group.as_deref() {
             let mut session = wacore::voip_control::CallSession::new_incoming(
@@ -352,30 +358,44 @@ pub(crate) async fn ingest_stanza_observed(
                 .video_orientation
                 .map(|orientation| (routed_call_sender(&call), orientation));
             session.group = Some(group.clone());
-            duplicate_active_group_offer = match host
-                .call_registry()
-                .insert_ringing_group_if_inactive(session)
-            {
-                Ok(Some(generation)) => {
-                    call.set_ringing_generation(generation);
-                    let runtime = host.runtime();
-                    buffered_initial_group_controls =
-                        host.call_registry().take_initial_group_controls_with_now(
+            duplicate_active_group_offer =
+                match host.call_registry().admit_ringing_group_offer(session) {
+                    Ok(Some(generation)) => {
+                        call.set_ringing_generation(generation);
+                        // Owns this delivery's claim on the ringing generation from here on: a
+                        // delivery that never presents the offer (cancelled, or the host went away)
+                        // releases it unless another delivery did or still may.
+                        let mut attempt = GroupOfferAttempt::new(
+                            host.call_registry(),
                             call.action.call_id(),
-                            call.action.call_creator(),
-                            || runtime.monotonic_time(),
+                            generation,
                         );
-                    false
-                }
-                Ok(None) => true,
-                Err(reason) => {
-                    warn!(
-                        "call: rejected invalid initial group snapshot for {}: {reason:?}",
-                        call.action.call_id()
-                    );
-                    true
-                }
-            };
+                        on_accepted(&call);
+                        // Marked before draining, so a concurrent redelivery of the same generation
+                        // never sees an empty buffer and an idle replay at once.
+                        attempt.begin_replay();
+                        let runtime = host.runtime();
+                        buffered_initial_group_controls =
+                            host.call_registry().take_initial_group_controls_with_now(
+                                call.action.call_id(),
+                                call.action.call_creator(),
+                                || runtime.monotonic_time(),
+                            );
+                        if buffered_initial_group_controls.is_empty() {
+                            attempt.end_replay();
+                        }
+                        group_offer_attempt = Some(attempt);
+                        false
+                    }
+                    Ok(None) => true,
+                    Err(reason) => {
+                        warn!(
+                            "call: rejected invalid initial group snapshot for {}: {reason:?}",
+                            call.action.call_id()
+                        );
+                        true
+                    }
+                };
         } else {
             let Some(token) = host
                 .call_registry()
@@ -384,6 +404,7 @@ pub(crate) async fn ingest_stanza_observed(
                 return out;
             };
             call.set_ringing_generation(token);
+            on_accepted(&call);
             pending_direct_offer = Some(PendingOffer::new(
                 host.call_registry(),
                 call.action.call_id(),
@@ -439,8 +460,13 @@ pub(crate) async fn ingest_stanza_observed(
         let sender = routed_call_sender(&call);
         let _ = host
             .call_state()
-            .retain_or_apply_pending_call_link_terminate(call_id, call_creator, &sender)
+            .retain_or_apply_pending_call_link_terminate(call_id, call_creator, &sender, epoch)
             .await;
+        // The lane may have been held across a reconnect: a same-id offer ringing on the new
+        // connection must keep its ringing marker.
+        if !live() {
+            return out;
+        }
     }
     if let CallAction::Terminate { reason, .. } = &call.action
         && host.call_registry().take_ringing(call.action.call_id())
@@ -676,7 +702,7 @@ pub(crate) async fn ingest_stanza_observed(
         _ => {}
     }
     if matches!(&call.action, CallAction::VideoState { .. }) {
-        let video = apply_video_state(&*host, &call, nr).await;
+        let video = apply_video_state(&*host, &call, nr, epoch, check_connection).await;
         if video.ack == AckOwnership::Engine {
             out.ack = AckOwnership::Engine;
         }
@@ -694,24 +720,88 @@ pub(crate) async fn ingest_stanza_observed(
         }
         out.call = Some(call);
     }
-    if buffered_initial_group_controls.is_empty() {
-        return out;
+    let replayed = !buffered_initial_group_controls.is_empty();
+    if replayed && let Some(attempt) = group_offer_attempt.as_mut() {
+        out.controls = replay_initial_group_controls(
+            &host,
+            attempt.generation,
+            buffered_initial_group_controls,
+        )
+        .await;
+        attempt.end_replay();
     }
-    out.controls = replay_initial_group_controls(&host, buffered_initial_group_controls).await;
-    // Replay can end the call it just registered (a buffered rekey whose fan-out fails tears the
-    // generation down). Neither the offer nor its controls may then reach the app.
+    // A group offer rings only while its own generation does: `is_ringing` above reads the
+    // call-id marker, which a same-id replacement may own by now. Replay can also end the call it
+    // just registered (a buffered rekey whose fan-out fails tears the generation down), or the
+    // host can go away during it. Neither the offer nor its controls may then reach the app. While
+    // another delivery of the same generation is still replaying, that delivery presents the
+    // offer once its replay settles; this one stays quiet.
     let offer_survived = out.call.as_ref().is_none_or(|offer| {
-        offer.ringing_generation().is_some_and(|generation| {
-            host.call_registry()
-                .ringing_group_generation(offer.action.call_id(), offer.action.call_creator())
-                == Some(generation)
-        })
+        offer.group.is_none()
+            || offer.ringing_generation().is_some_and(|generation| {
+                host.call_registry().ringing_group_offer_presentable(
+                    offer.action.call_id(),
+                    offer.action.call_creator(),
+                    generation,
+                )
+            })
     });
-    if !offer_survived {
+    if !offer_survived || (replayed && check_connection && !live()) {
         out.call = None;
         out.controls.clear();
     }
+    if let Some(attempt) = group_offer_attempt.as_mut() {
+        attempt.presented = out.call.is_some();
+    }
     out
+}
+
+/// One delivery's claim on the ringing group generation it was admitted to (see
+/// [`wacore::voip_control::registry::CallRegistry::admit_ringing_group_offer`]). Dropping it, on any return or on cancellation,
+/// finishes the delivery, so an offer no delivery presented does not keep holding ringing capacity.
+struct GroupOfferAttempt {
+    registry: Arc<wacore::voip_control::registry::CallRegistry>,
+    call_id: String,
+    generation: u64,
+    replaying: bool,
+    presented: bool,
+}
+
+impl GroupOfferAttempt {
+    fn new(
+        registry: Arc<wacore::voip_control::registry::CallRegistry>,
+        call_id: &str,
+        generation: u64,
+    ) -> Self {
+        Self {
+            registry,
+            call_id: call_id.to_owned(),
+            generation,
+            replaying: false,
+            presented: false,
+        }
+    }
+
+    fn begin_replay(&mut self) {
+        self.replaying = self
+            .registry
+            .begin_ringing_group_offer_replay(&self.call_id, self.generation);
+    }
+
+    fn end_replay(&mut self) {
+        if std::mem::take(&mut self.replaying) {
+            self.registry
+                .end_ringing_group_offer_replay(&self.call_id, self.generation);
+        }
+    }
+}
+
+impl Drop for GroupOfferAttempt {
+    fn drop(&mut self) {
+        self.end_replay();
+        self.registry
+            .finish_ringing_group_offer(&self.call_id, self.generation, self.presented);
+    }
 }
 
 /// WAWebVoipLidUtils associates caller_pn with peer_jid (the outer `from`), independently of
@@ -833,13 +923,28 @@ fn apply_waiting_room_update(
     }
 }
 
+/// Replay the controls one offer's admission drained, only onto that offer's own generation: a
+/// same-id replacement registered meanwhile must not commit (or see) controls buffered for it.
 async fn replay_initial_group_controls(
     host: &Arc<dyn DirectCallHost>,
+    generation: u64,
     controls: Vec<IncomingCall>,
 ) -> Vec<IncomingCall> {
+    let registry = host.call_registry();
     let mut applied = Vec::new();
     for call in controls {
-        if apply_current_group_control(host, &call).await {
+        let call_id = call.action.call_id();
+        let Some((current, lock)) = registry.current_group_transition(call_id) else {
+            break;
+        };
+        if current != generation {
+            break;
+        }
+        let _guard = lock.lock().await;
+        if !registry.is_current(call_id, generation) {
+            break;
+        }
+        if apply_group_control(host, &call, generation).await {
             applied.push(call);
         }
     }
@@ -952,8 +1057,14 @@ pub(crate) async fn apply_group_control(
                         let owed_rekey = registry
                             .take_group_rekey_request_if_current(&update.call_id, generation);
                         if update.rekey_requested || owed_rekey {
-                            match super::facade::fanout_group_epoch_host(host.clone(), &roster)
-                                .await
+                            // Keyed to this generation: a same-id replacement registered while
+                            // the media notify above was on the wire must fail the fan-out.
+                            match super::facade::fanout_group_epoch_for_generation_host(
+                                host.clone(),
+                                &roster,
+                                Some(generation),
+                            )
+                            .await
                             {
                                 Ok(fanout) => {
                                     let fanout_generation = fanout.generation();

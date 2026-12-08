@@ -363,9 +363,15 @@ impl<'a> GroupControl<'a> {
                         break;
                     }
                 };
-                if let Err(error) = client
-                    .send_node(heartbeat)
-                    .await
+                // Bounded so a write that never completes counts as a failed heartbeat instead of
+                // stalling the loop (and its teardown) forever.
+                if let Err(error) = wacore::runtime::timeout(
+                    &*sleeper,
+                    CALL_SERVICE_REQUEST_TIMEOUT,
+                    client.send_node(heartbeat),
+                )
+                .await
+                .unwrap_or(Err(CallError::ResponseTimeout))
                 {
                     consecutive_failures += 1;
                     warn!(
@@ -406,8 +412,18 @@ pub(crate) async fn execute_call_service_request<T>(
     // stalled transport must not hold the waiter (or a link join's lane) open indefinitely.
     let response = client.watch_ack(request_id)?;
     let exchange = async {
-        client.send_node(request).await?;
-        response.await
+        // The ACK, not write completion, is what proves the service took the request: a host can
+        // deliver it while `send_node` is still pending. Take it as soon as it arrives, so a join
+        // the service admitted is never reported as a timeout with nobody owning its cleanup.
+        let send = client.send_node(request);
+        futures::pin_mut!(send, response);
+        match futures::future::select(send, response).await {
+            futures::future::Either::Left((sent, response)) => {
+                sent?;
+                response.await
+            }
+            futures::future::Either::Right((response, _unfinished_send)) => response,
+        }
     };
     let response =
         match wacore::runtime::timeout(&*client.runtime(), CALL_SERVICE_REQUEST_TIMEOUT, exchange)

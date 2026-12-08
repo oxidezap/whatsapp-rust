@@ -227,6 +227,15 @@ struct CallEntry {
     /// Wakes this call's `wait_ended()` waiter on removal, even before a media task exists. Fires from
     /// `EndedNotify`'s Drop whenever the entry leaves the map.
     on_terminal: Option<EndedNotify>,
+    /// Incoming group-offer deliveries (the first and any redelivery) still deciding whether to
+    /// present this ringing generation. See [`CallRegistry::admit_ringing_group_offer`].
+    offer_attempts: u32,
+    /// An incoming group offer created this generation and no delivery has handed it to the app
+    /// yet. Only such a generation is released when its last delivery gives up.
+    offer_unpresented: bool,
+    /// Deliveries replaying controls buffered ahead of this generation; no delivery presents the
+    /// offer while one is pending, so a replay that ends the call cannot follow a ringing offer.
+    offer_replays_pending: u32,
 }
 
 /// Record `peer`'s rotation, replacing whatever it announced before.
@@ -1645,7 +1654,103 @@ impl CallRegistry {
     /// redelivered offer cannot race an acceptance and supersede the accepted generation.
     pub fn insert_ringing_group_if_inactive(
         &self,
+        session: CallSession,
+    ) -> Result<Option<u64>, GroupStateApply> {
+        self.insert_ringing_group_inner(session, false)
+    }
+
+    /// [`insert_ringing_group_if_inactive`](Self::insert_ringing_group_if_inactive) for one
+    /// delivery of an incoming group offer, counting it as an attempt on the generation it rang
+    /// in the same registry claim. Each `Ok(Some(generation))` must be paired with exactly one
+    /// [`finish_ringing_group_offer`](Self::finish_ringing_group_offer).
+    pub fn admit_ringing_group_offer(
+        &self,
+        session: CallSession,
+    ) -> Result<Option<u64>, GroupStateApply> {
+        self.insert_ringing_group_inner(session, true)
+    }
+
+    /// Mark one delivery of `generation` as replaying controls buffered ahead of it. Returns
+    /// false when the generation is no longer this call id's ringing group entry.
+    pub fn begin_ringing_group_offer_replay(&self, call_id: &str, generation: u64) -> bool {
+        let mut map = self.active_calls();
+        let Some(entry) = map.get_mut(call_id).filter(|entry| {
+            entry.generation == generation && entry.session.phase() == CallPhase::Ringing
+        }) else {
+            return false;
+        };
+        entry.offer_replays_pending = entry.offer_replays_pending.saturating_add(1);
+        true
+    }
+
+    /// End a replay begun with
+    /// [`begin_ringing_group_offer_replay`](Self::begin_ringing_group_offer_replay).
+    pub fn end_ringing_group_offer_replay(&self, call_id: &str, generation: u64) {
+        if let Some(entry) = self
+            .active_calls()
+            .get_mut(call_id)
+            .filter(|entry| entry.generation == generation)
+        {
+            entry.offer_replays_pending = entry.offer_replays_pending.saturating_sub(1);
+        }
+    }
+
+    /// Whether a delivery of `generation` may present the offer now: the generation still rings
+    /// for this creator and no delivery is replaying controls buffered ahead of it.
+    pub fn ringing_group_offer_presentable(
+        &self,
+        call_id: &str,
+        call_creator: &Jid,
+        generation: u64,
+    ) -> bool {
+        self.active_calls().get(call_id).is_some_and(|entry| {
+            entry.generation == generation
+                && entry.is_group_call
+                && entry.session.phase() == CallPhase::Ringing
+                && entry.session.call_creator == *call_creator
+                && entry.offer_replays_pending == 0
+        })
+    }
+
+    /// Finish one delivery admitted by [`admit_ringing_group_offer`](Self::admit_ringing_group_offer).
+    /// When the last delivery of a generation an offer created, and that no delivery presented,
+    /// finishes while the generation still rings, the entry and its ringing marker are released:
+    /// nothing reached the app, so nothing else would end it. Returns whether that release happened.
+    pub fn finish_ringing_group_offer(
+        &self,
+        call_id: &str,
+        generation: u64,
+        presented: bool,
+    ) -> bool {
+        let removed = {
+            let mut ringing = self.ringing_calls();
+            let mut map = self.active_calls();
+            let Some(entry) = map
+                .get_mut(call_id)
+                .filter(|entry| entry.generation == generation)
+            else {
+                return false;
+            };
+            entry.offer_attempts = entry.offer_attempts.saturating_sub(1);
+            entry.offer_unpresented &= !presented;
+            if entry.offer_attempts != 0
+                || !entry.offer_unpresented
+                || entry.session.phase() != CallPhase::Ringing
+                || ringing.get(call_id) != Some(&generation)
+            {
+                return false;
+            }
+            ringing.remove(call_id);
+            map.remove(call_id)
+        };
+        // Dropped off-lock, like every other removal.
+        removed.is_some()
+    }
+
+    fn insert_ringing_group_inner(
+        &self,
         mut session: CallSession,
+        count_attempt: bool,
     ) -> Result<Option<u64>, GroupStateApply> {
         let Some(initial_update) = session.group.as_ref() else {
             return Err(GroupStateApply::InvalidSnapshot);
@@ -1711,6 +1816,9 @@ impl CallRegistry {
                     .cloned();
                 entry.video = VideoNegotiation::new(session.is_video);
                 entry.adopt_session(session);
+                if count_attempt {
+                    entry.offer_attempts = entry.offer_attempts.saturating_add(1);
+                }
                 ringing.insert(call_id, entry.generation);
                 entry.generation
             } else {
@@ -1733,7 +1841,9 @@ impl CallRegistry {
                         )
                     });
                 let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
-                let entry = Self::new_entry(&self.backend(), session, generation, true, false);
+                let mut entry = Self::new_entry(&self.backend(), session, generation, true, false);
+                entry.offer_attempts = u32::from(count_attempt);
+                entry.offer_unpresented = count_attempt;
                 if ringing_group_entries >= MAX_RINGING_GROUP_CALLS
                     || ringing_group_bytes.saturating_add(entry.retained_bytes(&call_id))
                         > MAX_RINGING_GROUP_CALL_BYTES
@@ -1899,6 +2009,9 @@ impl CallRegistry {
             group_invite_peer_selected: false,
             peer_announced_capability: Vec::new(),
             on_terminal: None,
+            offer_attempts: 0,
+            offer_unpresented: false,
+            offer_replays_pending: 0,
         };
         if let Some((announcer, orientation)) = announced {
             entry.retain_peer_orientation(announcer, orientation);
@@ -4186,6 +4299,72 @@ mod tests {
             Jid::new("100001", Server::Lid).with_device(1),
             "crypto namespace stays authoritative"
         );
+    }
+
+    #[test]
+    fn an_unpresented_group_offer_is_released_by_its_last_delivery_only() {
+        let reg = CallRegistry::new();
+        let creator = Jid::new("111111111111111", Server::Lid);
+        let incoming = || {
+            let mut session =
+                CallSession::new_incoming("GROUP-CALL", creator.clone(), creator.clone());
+            session.group = Some(group_update(1));
+            session
+        };
+        let first = reg
+            .admit_ringing_group_offer(incoming())
+            .expect("valid group snapshot")
+            .expect("first delivery registers");
+        let redelivery = reg
+            .admit_ringing_group_offer(incoming())
+            .expect("valid group snapshot")
+            .expect("a redelivery joins the ringing generation");
+        assert_eq!(first, redelivery);
+
+        // A replay pending on one delivery keeps every delivery from presenting the offer.
+        assert!(reg.begin_ringing_group_offer_replay("GROUP-CALL", first));
+        assert!(!reg.ringing_group_offer_presentable("GROUP-CALL", &creator, first));
+        reg.end_ringing_group_offer_replay("GROUP-CALL", first);
+        assert!(reg.ringing_group_offer_presentable("GROUP-CALL", &creator, first));
+
+        assert!(
+            !reg.finish_ringing_group_offer("GROUP-CALL", first, false),
+            "another delivery may still present the offer"
+        );
+        assert!(reg.is_ringing("GROUP-CALL"));
+        assert!(
+            reg.finish_ringing_group_offer("GROUP-CALL", first, false),
+            "the last delivery releases an offer nobody presented"
+        );
+        assert!(!reg.is_ringing("GROUP-CALL"));
+        assert_eq!(reg.generation_of("GROUP-CALL"), None);
+
+        let presented = reg
+            .admit_ringing_group_offer(incoming())
+            .expect("valid group snapshot")
+            .expect("a fresh delivery registers");
+        assert!(!reg.finish_ringing_group_offer("GROUP-CALL", presented, true));
+        let late = reg
+            .admit_ringing_group_offer(incoming())
+            .expect("valid group snapshot")
+            .expect("a redelivery joins the ringing generation");
+        assert!(
+            !reg.finish_ringing_group_offer("GROUP-CALL", late, false),
+            "a presented offer is the app's to answer or let time out"
+        );
+        assert_eq!(reg.generation_of("GROUP-CALL"), Some(presented));
+
+        // A generation another path registered is never released by an offer delivery.
+        reg.remove("GROUP-CALL");
+        reg.take_ringing("GROUP-CALL");
+        let invited = reg.insert_ringing_group(incoming());
+        let delivery = reg
+            .admit_ringing_group_offer(incoming())
+            .expect("valid group snapshot")
+            .expect("the offer joins the ringing generation");
+        assert_eq!(invited, delivery);
+        assert!(!reg.finish_ringing_group_offer("GROUP-CALL", delivery, false));
+        assert_eq!(reg.generation_of("GROUP-CALL"), Some(invited));
     }
 
     #[test]

@@ -1082,6 +1082,9 @@ async fn start_group_call(
             "group-bound call requires a valid group JID".to_string(),
         ));
     }
+    // The connection this call starts on: roster lookup and device discovery can span a
+    // reconnect, and the offer must not reach the wire of a connection it was not built for.
+    let epoch = host.call_state().epoch();
     let group = host.as_group_host().ok_or(CallError::Media(
         "group calls need a host implementing GroupCallHost",
     ))?;
@@ -1212,6 +1215,9 @@ async fn start_group_call(
     // overtake the ACK on the independent call-stanza path, and must have a generation where
     // its roster and first epoch can be retained.
     let mut registration = RegisteredCall::new_inner(&*host, session, true).await;
+    // A reconnect since startup began: dropping `registration` removes the local entry and the
+    // ack waiter, and nothing (offer or terminate) goes on the new connection's wire.
+    host.call_state().ensure_epoch(epoch)?;
     // Sending is delivery-ambiguous: cancellation can drop this future after the server has
     // accepted the bytes but before send_node returns. Arm cleanup before crossing that await.
     let mut teardown = GroupOfferTeardown::new(&host, &mut registration);
@@ -1290,7 +1296,14 @@ async fn start_group_call(
     let group_epoch = if let Some(rekey_update) =
         group_offer_epoch_update(&ack_update, &update, retained_epoch)
     {
-        let fanout = fanout_group_epoch_host(host.clone(), rekey_update).await?;
+        // Keyed to the generation this startup owns, so a removed or replaced call fails before
+        // anything is sent.
+        let fanout = fanout_group_epoch_for_generation_host(
+            host.clone(),
+            rekey_update,
+            Some(registration.generation),
+        )
+        .await?;
         Some(
             fanout
                 .commit(|epoch| Ok(epoch.to_vec()))
@@ -1466,10 +1479,13 @@ async fn start_call_link(
             .and_then(|state| state.snapshot().cloned())
         {
             ensure_call_link_admitted_snapshot(&update, &join.call_creator, media)?;
-            if update.relay.is_some() {
+            let phase = registry.phase_if_current(&join.call_id, generation);
+            // A relay-bearing update can reach a join still in the waiting room; media opens only
+            // once admission moves it on (which notifies this listener again).
+            if update.relay.is_some() && phase != Some(CallPhase::WaitingRoom) {
                 break update;
             }
-            if registry.phase_if_current(&join.call_id, generation) == Some(CallPhase::Connecting) {
+            if phase == Some(CallPhase::Connecting) {
                 let update = match wacore::runtime::timeout(
                     &*host.runtime(),
                     OFFER_ACK_RELAY_TIMEOUT,
@@ -1795,7 +1811,9 @@ pub(crate) async fn fanout_group_epoch(
     fanout_group_epoch_host(client.direct_host()?, update).await
 }
 
-/// Host-generic group epoch fan-out. Needs a host that can encrypt for arbitrary devices.
+/// Host-generic group epoch fan-out against whichever generation is current. Production paths
+/// name the generation they own through [`fanout_group_epoch_for_generation_host`].
+#[cfg(test)]
 pub(crate) async fn fanout_group_epoch_host(
     host: Arc<dyn DirectCallHost>,
     update: &GroupCallUpdate,
@@ -1888,6 +1906,10 @@ pub(crate) async fn fanout_group_epoch_for_generation_host(
     }
     // Every connected device must receive the epoch, so a device that would need a pre-key
     // message we cannot validate fails the fan-out instead of being dropped from it.
+    // Sessions first, then this generation again: a call that ended while sessions were asserted
+    // must not advance any recipient's ratchet for an epoch that will never be sent.
+    group.prepare_device_sessions(&recipients).await?;
+    ensure_group_rekey_generation(client, &update.call_id, generation)?;
     let encrypted = group
         .encrypt_for_devices(&recipients, &padded, DeviceKeyPolicy::RequireAll)
         .await?;
@@ -4292,11 +4314,17 @@ impl CallHandle {
         if !is_group_call_user(&requested_target) {
             return Err(CallError::NoDevices);
         }
-        let target = client
-            .resolve_peer(&requested_target)
-            .await
-            .map_err(|_| CallError::NoDevices)?
-            .to_non_ad();
+        // An explicit LID is the member's address already, as in group startup; only a PN needs
+        // resolving, and the resolver must never swap one LID for another.
+        let target = if requested_target.server == Server::Lid {
+            requested_target.clone()
+        } else {
+            client
+                .resolve_peer(&requested_target)
+                .await
+                .map_err(|_| CallError::NoDevices)?
+                .to_non_ad()
+        };
         let (initial_participants, _) = current_group_invite_offer_context(
             &self.client_registry,
             &self.call_id,

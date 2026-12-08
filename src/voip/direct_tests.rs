@@ -112,6 +112,7 @@ struct Host {
     without_group_support: AtomicBool,
     fail_learn: AtomicBool,
     during_group_ack: OnceHook,
+    during_session_prepare: OnceHook,
     disconnect_during_keys: AtomicBool,
     disconnect_during_token: AtomicBool,
     disconnect_during_watch: AtomicBool,
@@ -148,6 +149,7 @@ impl Host {
             without_group_support: AtomicBool::new(false),
             fail_learn: AtomicBool::new(false),
             during_group_ack: Mutex::new(None),
+            during_session_prepare: Mutex::new(None),
             disconnect_during_keys: AtomicBool::new(false),
             disconnect_during_token: AtomicBool::new(false),
             disconnect_during_watch: AtomicBool::new(false),
@@ -343,6 +345,13 @@ impl GroupCallHost for Host {
     }
     async fn group_participants(&self, _group: &Jid) -> Result<Vec<Jid>, CallError> {
         Ok(vec![own().to_non_ad(), peer(), group_peer()])
+    }
+    async fn prepare_device_sessions(&self, _devices: &[Jid]) -> Result<(), CallError> {
+        let hook = self.during_session_prepare.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(())
     }
     async fn encrypt_for_devices(
         &self,
@@ -1358,6 +1367,54 @@ async fn host_group_invitation_rings_preaccepts_and_rejects() {
     ));
 }
 
+// A group offer reserves its ringing entry before the receipt write. Ingress cancelled during
+// that write never handed the offer to anyone, so the entry and its marker must not stay behind
+// holding ringing capacity.
+#[tokio::test]
+async fn a_cancelled_group_offer_releases_its_ringing_entry() {
+    let host = Host::new();
+    host.gate_sends.store(true, Ordering::Relaxed);
+    let mut ingesting = {
+        let host = host.clone();
+        tokio::spawn(async move {
+            direct::ingest_call(host, &group_offer_node().as_node_ref())
+                .await
+                .map(|_| ())
+        })
+    };
+    wait_for_sent(&host, &mut ingesting, "the offer receipt", |node| {
+        node.tag == "receipt"
+    })
+    .await;
+    assert!(host.call_registry().is_ringing("GROUP-CALL"));
+    ingesting.abort();
+    let _ = ingesting.await;
+    assert!(!host.call_registry().is_ringing("GROUP-CALL"));
+    assert_eq!(host.call_registry().generation_of("GROUP-CALL"), None);
+}
+
+// Group startup is fenced on the connection it started on, like 1:1 startup: a reconnect while
+// the ACK waiter is installed must keep the old attempt's offer (and any terminate) off the new
+// connection's wire, and leave no local entry behind.
+#[tokio::test]
+async fn a_reconnect_during_group_startup_sends_nothing_on_the_new_connection() {
+    let host = Host::new();
+    host.disconnect_during_watch.store(true, Ordering::Relaxed);
+    let targets = [peer(), group_peer()];
+    let placing = direct::group_call(host.clone(), &targets, None, pcm(), None).await;
+    assert!(placing.is_err());
+    assert!(
+        !host.disconnect_during_watch.load(Ordering::Acquire),
+        "the synchronous watch callback was exercised"
+    );
+    assert!(
+        sent_actions(&host).is_empty(),
+        "nothing from the old attempt reaches the new connection: {:?}",
+        sent_actions(&host)
+    );
+    assert_eq!(host.call_registry().memory_stats().entries, 0);
+}
+
 #[tokio::test]
 async fn host_group_offer_uses_host_device_discovery() {
     let host = Host::new();
@@ -1435,6 +1492,49 @@ async fn host_epoch_fanout_requires_every_device_and_sends_one_rekey_each() {
         );
     }
     assert_eq!(sent_actions(&host), ["enc_rekey", "enc_rekey"]);
+}
+
+// A call that ends while the fan-out asserts sessions must not reach encryption: the ratchets
+// would advance for an epoch that is never sent.
+#[tokio::test]
+async fn host_epoch_fanout_stops_before_encryption_when_the_call_ends_during_session_setup() {
+    use wacore::types::group_call::{GroupCallDevice, GroupCallParticipant, GroupCallUpdate};
+    let host = Host::new();
+    let mut device = GroupCallDevice::new(peer().with_device(1));
+    device.pid = Some(2);
+    let mut participant = GroupCallParticipant::new(peer(), vec![device]);
+    participant.state = Some("connected".to_string());
+    let update = GroupCallUpdate::builder()
+        .call_id("00abcdef0123456789abcdef01234567".to_string())
+        .call_creator(own())
+        .transaction_id(7)
+        .media("audio".to_string())
+        .connected_limit(32)
+        .joinable(true)
+        .av_upgradable(true)
+        .rekey_requested(true)
+        .participants(vec![participant])
+        .build();
+    let mut session =
+        wacore::voip_control::CallSession::new_incoming(&update.call_id, own(), own());
+    session.group = Some(update.clone());
+    let generation = host.call_registry().insert(session);
+    let registry = host.call_registry();
+    let call_id = update.call_id.clone();
+    *host.during_session_prepare.lock().unwrap() = Some(Box::new(move || {
+        registry.remove_if_current(&call_id, generation);
+    }));
+    assert!(matches!(
+        super::facade::fanout_group_epoch_for_generation_host(
+            host.clone(),
+            &update,
+            Some(generation)
+        )
+        .await,
+        Err(CallError::CallEndedDuringSetup)
+    ));
+    assert!(host.encryptions.lock().unwrap().is_empty());
+    assert!(sent_actions(&host).is_empty());
 }
 
 #[tokio::test]
@@ -1580,10 +1680,43 @@ async fn host_call_link_request_times_out_and_releases_its_waiter() {
     };
     wait_for_sent(&host, &mut creating, "the link_create request", |_| true).await;
     tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(1), creating)
+        .await
+        .expect("the request deadline ends an unanswered request");
     assert!(matches!(
-        creating.await.expect("task"),
+        outcome.expect("task"),
         Err(CallError::ResponseTimeout)
     ));
+    assert!(host.ack.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_call_service_ack_that_overtakes_its_write_completes_the_request() {
+    use wacore::types::group_call::CallLinkMedia;
+    let host = Host::new();
+    host.gate_sends.store(true, Ordering::Relaxed);
+    let creating = {
+        let host = host.clone();
+        tokio::spawn(async move { direct::create_call_link(&*host, CallLinkMedia::Audio).await })
+    };
+    answer_next_call_request(&host, "link_create", |id| {
+        NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "link_create")
+            .attr("id", id)
+            .children([NodeBuilder::new("link_create")
+                .attr("token", "TEST-CALL-LINK")
+                .attr("media", "audio")
+                .build()])
+            .build()
+    })
+    .await;
+    let link = tokio::time::timeout(std::time::Duration::from_secs(5), creating)
+        .await
+        .expect("the ACK completes the request while its write is still pending")
+        .expect("task")
+        .expect("link");
+    assert_eq!(link.token, "TEST-CALL-LINK");
     assert!(host.ack.lock().unwrap().is_empty());
 }
 
@@ -1986,6 +2119,106 @@ async fn a_stalled_first_heartbeat_does_not_hold_the_join() {
         joining.await.expect("task"),
         Err(CallError::ResponseTimeout)
     ));
+}
+
+// A recurring heartbeat write that never completes counts as a failed heartbeat, so the loop
+// keeps its retry budget and ends a join that can no longer reach the call service.
+#[tokio::test]
+async fn stalled_recurring_heartbeats_end_the_waiting_room_join() {
+    use wacore::types::group_call::CallLinkMedia;
+    use wacore::voip_control::MediaAudioFormat;
+    tokio::time::pause();
+    let host = Host::new();
+    let dyn_host: Arc<dyn DirectCallHost> = host.clone();
+    let joining = tokio::spawn(async move {
+        super::call_link::join_registration(
+            &dyn_host,
+            "TEST-CALL-LINK",
+            CallLinkMedia::Audio,
+            MediaAudioFormat::MLOW_16KHZ_60MS,
+        )
+        .await
+    });
+    answer_next_call_request(&host, "link_join", |id| {
+        NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "link_join")
+            .attr("id", id)
+            .children([NodeBuilder::new("waiting_room")
+                .attr("call-id", "TEST-CALL-ID")
+                .attr("call-creator", peer())
+                .attr("link-token", "TEST-CALL-LINK")
+                .attr("media", "audio")
+                .attr("enabled", "1")
+                .attr("is_admin", "0")
+                .attr("transaction-id", "7")
+                .build()])
+            .build()
+    })
+    .await;
+    let registration = joining.await.expect("task").expect("join");
+    host.gate_sends.store(true, Ordering::Relaxed);
+    // Three intervals to the next heartbeat, each followed by its write deadline.
+    for _ in 0..80 {
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+    wait_for("the stalled heartbeats to end the join", || {
+        host.call_registry()
+            .generation_of("TEST-CALL-ID")
+            .is_none()
+            .then_some(())
+    })
+    .await;
+    assert_ne!(
+        host.call_registry().generation_of("TEST-CALL-ID"),
+        Some(registration.generation)
+    );
+}
+
+// A join whose ACK arrived on the old connection must not replace a same-id entry the new
+// connection registered: the epoch fence runs inside the registration lane, before insertion.
+#[tokio::test]
+async fn a_stale_call_link_registration_leaves_the_new_connections_offer_alone() {
+    use wacore::types::group_call::CallLinkMedia;
+    let host = Host::new();
+    let stale_epoch = host.call_state().epoch();
+    direct::disconnect(&*host);
+    let ingested = direct::ingest_call(host.clone(), &group_offer_node().as_node_ref())
+        .await
+        .expect("group offer on the new connection");
+    assert!(ingested.call.is_some());
+    let offer_generation = host
+        .call_registry()
+        .generation_of("GROUP-CALL")
+        .expect("offer registered");
+    let mut session = wacore::voip_control::CallSession::new_outgoing(
+        "GROUP-CALL",
+        Jid::new("GROUP-CALL", Server::Call),
+        peer(),
+    );
+    let _ = session.transition_to(wacore::voip_control::CallPhase::Calling);
+    let _ = session.transition_to(wacore::voip_control::CallPhase::Connecting);
+    let _pending = host.call_state().begin_call_link_join();
+    assert!(
+        host.call_state()
+            .register_call_link_session_in_epoch(
+                session,
+                None,
+                CallLinkMedia::Audio,
+                "TEST-CALL-LINK",
+                Some(stale_epoch),
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        host.call_registry().generation_of("GROUP-CALL"),
+        Some(offer_generation)
+    );
+    assert!(host.call_registry().is_ringing("GROUP-CALL"));
 }
 
 #[tokio::test]

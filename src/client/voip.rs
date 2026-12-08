@@ -250,9 +250,14 @@ impl Client {
         call_creator: &Jid,
         sender: &Jid,
     ) -> bool {
-        self.voip_state()
-            .direct
-            .retain_or_apply_pending_call_link_terminate(call_id, call_creator, sender)
+        let direct = &self.voip_state().direct;
+        direct
+            .retain_or_apply_pending_call_link_terminate(
+                call_id,
+                call_creator,
+                sender,
+                direct.epoch(),
+            )
             .await
     }
 
@@ -2409,6 +2414,135 @@ mod tests {
         client
             .call_registry()
             .remove_if_current(call_id, generation);
+    }
+
+    // Another stream's rosters cannot spend the join's bounded staging budget, in either arrival
+    // order: the joined stream's admission roster still registers.
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn other_media_rosters_do_not_saturate_an_audio_join() {
+        for audio_first in [true, false] {
+            let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+            let creator = Jid::new("333333333333333", Server::Lid);
+            let call_id = "MEDIA-BUDGET-ADMISSION";
+            let local_device = Jid::new("111111111111111", Server::Lid).with_device(1);
+            let mut participant = GroupCallParticipant::new(
+                local_device.to_non_ad(),
+                vec![GroupCallDevice::new(local_device.clone())],
+            );
+            participant.state = Some("connected".to_string());
+            let roster = |transaction_id: u32, media: &str| {
+                GroupCallUpdate::builder()
+                    .call_id(call_id.to_string())
+                    .call_creator(creator.clone())
+                    .transaction_id(transaction_id)
+                    .media(media.to_string())
+                    .connected_limit(32)
+                    .joinable(true)
+                    .av_upgradable(true)
+                    .rekey_requested(false)
+                    .participants(vec![participant.clone()])
+                    .build()
+            };
+            let creator_sender = creator.clone().with_device(1);
+            let pending = client
+                .voip_state()
+                .direct
+                .begin_call_link_join_for(CallLinkMedia::Audio);
+            let mut updates: Vec<_> = (1..=MAX_PENDING_CALL_LINK_TRANSITIONS as u32)
+                .map(|transaction_id| roster(transaction_id, "video"))
+                .collect();
+            if audio_first {
+                updates.insert(0, roster(100, "audio"));
+            } else {
+                updates.push(roster(100, "audio"));
+            }
+            for update in &updates {
+                assert_eq!(
+                    client.buffer_pending_call_link_update(update, &creator_sender),
+                    PendingCallLinkBuffer::Buffered
+                );
+            }
+            assert_eq!(pending_link_updates(&client).await.entries, 1);
+            let mut session = CallSession::new_outgoing(
+                call_id,
+                Jid::new(call_id, Server::Call),
+                creator.clone(),
+            );
+            let _ = session.transition_to(CallPhase::Calling);
+            let _ = session.transition_to(CallPhase::WaitingRoom);
+            let generation = client
+                .register_call_link_session(session, None, CallLinkMedia::Audio, "TEST-CALL-LINK")
+                .await
+                .expect("video rosters must not saturate the audio join");
+            assert_eq!(
+                client
+                    .call_registry()
+                    .group_state_if_current(call_id, generation)
+                    .and_then(|state| state.snapshot().map(|snapshot| snapshot.transaction_id)),
+                Some(100)
+            );
+            drop(pending);
+            client
+                .call_registry()
+                .remove_if_current(call_id, generation);
+        }
+    }
+
+    // A cancelled join's late ACK names its own call id under its own request id. It must not
+    // bind the next join's buffer (which would drop the next join's staged admission roster).
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn only_the_pending_requests_ack_binds_a_call_link_join() {
+        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        let creator = Jid::new("333333333333333", Server::Lid);
+        let creator_sender = creator.clone().with_device(1);
+        let ack = |id: &str, call_id: &str| {
+            NodeBuilder::new("ack")
+                .attr("class", "call")
+                .attr("type", "link_join")
+                .attr("id", id)
+                .children([NodeBuilder::new("waiting_room")
+                    .attr("call-id", call_id)
+                    .build()])
+                .build()
+        };
+        let roster = GroupCallUpdate::builder()
+            .call_id("JOIN-B-CALL".to_string())
+            .call_creator(creator.clone())
+            .transaction_id(3)
+            .media("audio".to_string())
+            .connected_limit(32)
+            .joinable(true)
+            .av_upgradable(true)
+            .rekey_requested(false)
+            .participants(vec![GroupCallParticipant::new(
+                creator.clone(),
+                vec![GroupCallDevice::new(creator_sender.clone())],
+            )])
+            .build();
+        let _pending = client.begin_call_link_join();
+        client
+            .voip_state()
+            .direct
+            .expect_call_link_join_ack("JOIN-B-REQUEST");
+        assert_eq!(
+            client.buffer_pending_call_link_update(&roster, &creator_sender),
+            PendingCallLinkBuffer::Buffered
+        );
+        client.bind_pending_call_link_join_ack(&ack("JOIN-A-REQUEST", "JOIN-A-CALL").as_node_ref());
+        assert_eq!(
+            pending_link_updates(&client).await.entries,
+            1,
+            "another request's ACK must leave the staged roster alone"
+        );
+        client.bind_pending_call_link_join_ack(&ack("JOIN-B-REQUEST", "JOIN-B-CALL").as_node_ref());
+        assert_eq!(pending_link_updates(&client).await.entries, 1);
+        assert_eq!(
+            client.buffer_pending_call_link_terminate("JOIN-A-CALL", &creator, &creator_sender),
+            PendingCallLinkBuffer::NotPending,
+            "the join is bound to its own call id"
+        );
     }
 
     #[cfg(feature = "voip-control")]

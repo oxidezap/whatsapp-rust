@@ -71,8 +71,10 @@ impl Drop for CallLinkRegistrationGuard {
             .spawn(Box::pin(async move {
                 // A cancelled admitted join is still live on the call service. Claim this exact
                 // generation under the replacement lane before deciding whether a wire terminate
-                // is required; waiting-room cancellation remains local-only.
-                let _transition = client.lock_answer_transition(&call_id).await;
+                // is required; waiting-room cancellation remains local-only. The state's own
+                // lane, not the host-overridable one, so registration and terminal ingress
+                // serialize against this cleanup.
+                let _transition = client.call_state().transition(&call_id).lock_arc().await;
                 let Some(phase) = registry.remove_if_current_with_phase(&call_id, generation)
                 else {
                     return;
@@ -154,8 +156,9 @@ impl Drop for AdmittedJoinCleanup {
             .runtime()
             .spawn(Box::pin(async move {
                 // Under the call-id lane, a generation that now exists belongs to a later join
-                // or offer for the same call; leaving would end that one too.
-                let _transition = client.lock_answer_transition(&call_id).await;
+                // or offer for the same call; leaving would end that one too. Same lane as
+                // call-link registration.
+                let _transition = client.call_state().transition(&call_id).lock_arc().await;
                 if client.call_state().ensure_epoch(epoch).is_err()
                     || client.call_registry().generation_of(&call_id).is_some()
                 {
@@ -225,7 +228,7 @@ pub(crate) async fn join_registration(
     let token = normalize_call_link_token(token_or_url, media)?;
     let capability =
         crate::voip::facade::offer_capability(media == CallLinkMedia::Video, audio_format);
-    let pending_join = client.call_state().begin_call_link_join();
+    let pending_join = client.call_state().begin_call_link_join_for(media);
     let mut join = execute_call_link_join_request(&**client, &token, media, capability).await?;
     if join.call_id.is_empty() {
         return Err(CallError::EmptyCallId);
@@ -273,10 +276,22 @@ pub(crate) async fn join_registration(
     let registry = client.call_registry();
     let generation = client
         .call_state()
-        .register_call_link_session(session, join.waiting_room.clone(), media, &token)
+        .register_call_link_session_in_epoch(
+            session,
+            join.waiting_room.clone(),
+            media,
+            &token,
+            Some(epoch),
+        )
         .await
         .map_err(|_| {
-            CallError::Response("call-link admission snapshot was rejected".to_string())
+            client
+                .call_state()
+                .ensure_epoch(epoch)
+                .err()
+                .unwrap_or_else(|| {
+                    CallError::Response("call-link admission snapshot was rejected".to_string())
+                })
         })?;
     if let Err(error) = client.call_state().ensure_epoch(epoch) {
         // Only this join's generation, which the new connection knows nothing about.
@@ -451,6 +466,9 @@ async fn execute_call_link_join_request(
     let request_id = client.generate_request_id();
     let request = build_call_link_join_with_capability(token, media, &request_id, capability)
         .map_err(|error| CallError::Response(error.to_string()))?;
+    // Only this request's ACK may bind the join's staging buffer; a late ACK of a cancelled join
+    // would otherwise bind it to that join's call id.
+    client.call_state().expect_call_link_join_ack(&request_id);
     execute_call_service_request(client, &request_id, request, |response| {
         // The native read loop (and a host following `direct::observe_response`) has bound this
         // already, before the waiter woke. Binding again is idempotent, and for a host that does

@@ -167,10 +167,11 @@ async fn handle_signal_only(
             );
             let is_offer = matches!(call.action, CallAction::Offer { .. });
             let is_offer_notice = matches!(call.action, CallAction::OfferNotice { .. });
-            if (is_offer || is_offer_notice) && call.offline {
+            if (is_offer || is_offer_notice) && (call.offline || call.call_ended) {
                 learn_offer_identity(&client, &call).await;
-                // Offline-queue replay: the call is long dead. Surface a non-ringing missed call
-                // so a consumer can't auto-accept it.
+                // Offline-queue replay, or an offer the server already marked `is_call_ended`:
+                // the call is dead. Don't ack or ring it; surface a non-ringing missed call so a
+                // consumer can't auto-accept it.
                 if let Some(timestamp) = call.timestamp {
                     client
                         .core
@@ -179,7 +180,11 @@ async fn handle_signal_only(
                             call.from.clone(),
                             call.action.call_id().to_string(),
                             timestamp,
-                            MissedReason::Offline,
+                            if call.offline {
+                                MissedReason::Offline
+                            } else {
+                                MissedReason::Ended
+                            },
                         )));
                 }
                 return true;
@@ -4517,7 +4522,6 @@ mod tests {
     // An offer that arrives already marked `is_call_ended="1"` (e.g. `terminate_reason=
     // "accepted_elsewhere"`) never rings: it surfaces as MissedCall(Ended) and is not registered, so
     // a consumer cannot answer a call that is over (an accept to it is refused).
-    #[cfg(feature = "voip-control")]
     #[tokio::test]
     async fn ended_offer_is_not_rung() {
         let client = make_client().await;
@@ -4560,6 +4564,7 @@ mod tests {
             }
         }
         assert_eq!(ended_missed, 1);
+        #[cfg(feature = "voip-control")]
         assert!(
             client
                 .call_registry()

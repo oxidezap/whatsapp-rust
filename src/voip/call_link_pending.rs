@@ -90,6 +90,13 @@ impl PendingCallLinkTransition {
 pub(crate) struct PendingCallLinkJoins {
     active: usize,
     bound_call_id: Option<String>,
+    /// The media mode the pending join asked for. Registration replays only rosters of that
+    /// stream, so another stream's rosters are not staged at all: they would only spend the
+    /// bounded budget the joined stream's admission roster needs.
+    media: Option<CallLinkMedia>,
+    /// The id of the pending join's latest `link_join` request. An ACK observed for any other id
+    /// (a cancelled join's, say) must not bind this join's buffer.
+    expected_ack_id: Option<String>,
     transitions: std::collections::HashMap<String, Vec<PendingCallLinkTransition>>,
     saturation_fingerprints: Vec<u64>,
     saturation_hash_builder: std::collections::hash_map::RandomState,
@@ -240,6 +247,8 @@ impl Drop for PendingCallLinkJoinGuard {
         state.active = state.active.saturating_sub(1);
         if state.active == 0 {
             state.bound_call_id = None;
+            state.media = None;
+            state.expected_ack_id = None;
             state.transitions.clear();
             state.saturation_fingerprints.clear();
             state.untracked_saturation = false;
@@ -248,13 +257,28 @@ impl Drop for PendingCallLinkJoinGuard {
 }
 
 impl DirectCallState {
+    #[cfg(test)]
     pub(crate) fn begin_call_link_join(&self) -> PendingCallLinkJoinGuard {
+        self.begin_call_link_join_inner(None)
+    }
+
+    /// Start staging admission state for a join that asked for `media`.
+    pub(crate) fn begin_call_link_join_for(
+        &self,
+        media: CallLinkMedia,
+    ) -> PendingCallLinkJoinGuard {
+        self.begin_call_link_join_inner(Some(media))
+    }
+
+    fn begin_call_link_join_inner(&self, media: Option<CallLinkMedia>) -> PendingCallLinkJoinGuard {
         let mut state = self
             .pending_call_link_joins
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.active == 0 {
             state.bound_call_id = None;
+            state.media = media;
+            state.expected_ack_id = None;
             state.transitions.clear();
             state.saturation_fingerprints.clear();
             state.untracked_saturation = false;
@@ -290,12 +314,31 @@ impl DirectCallState {
         let Ok(call_id) = parse_call_link_join_call_id(response) else {
             return;
         };
+        let response_id = response.attrs().optional_string("id");
+        let mut state = self
+            .pending_call_link_joins
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.active == 0
+            || state
+                .expected_ack_id
+                .as_deref()
+                .is_some_and(|expected| response_id.as_deref() != Some(expected))
+        {
+            return;
+        }
+        state.bind_call_id(&call_id);
+    }
+
+    /// Record the id of the pending join's `link_join` request (the first or a refresh) before
+    /// it is sent, so only that request's ACK binds the join's buffer.
+    pub(crate) fn expect_call_link_join_ack(&self, request_id: &str) {
         let mut state = self
             .pending_call_link_joins
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if state.active != 0 {
-            state.bind_call_id(&call_id);
+            state.expected_ack_id = Some(request_id.to_owned());
         }
     }
 
@@ -329,6 +372,15 @@ impl DirectCallState {
         }
         if state.is_saturated(&update.call_id) {
             return PendingCallLinkBuffer::Saturated;
+        }
+        if state
+            .media
+            .as_ref()
+            .is_some_and(|media| update.media != media.as_str())
+        {
+            // Another stream's roster for the joined call: registration would discard it, so it
+            // is neither staged nor surfaced as a control for a call this client does not know.
+            return PendingCallLinkBuffer::Buffered;
         }
         if state
             .transitions
@@ -492,8 +544,14 @@ impl DirectCallState {
         call_id: &str,
         call_creator: &Jid,
         sender: &Jid,
+        epoch: u64,
     ) -> bool {
         let _answer_transition = self.transition(call_id).lock_arc().await;
+        // The lane can be busy across a reconnect; a terminate read on the old connection must
+        // neither retain a control for nor remove a generation of the new one.
+        if self.ensure_epoch(epoch).is_err() {
+            return false;
+        }
         let buffered = self.buffer_pending_call_link_terminate(call_id, call_creator, sender);
         if buffered.suppresses_dispatch() {
             return true;
@@ -573,12 +631,34 @@ impl DirectCallState {
         PendingCallLinkBuffer::Buffered
     }
 
+    #[cfg(test)]
     pub(crate) async fn register_call_link_session(
         &self,
         session: CallSession,
         waiting_room: Option<WaitingRoom>,
         expected_media: CallLinkMedia,
         expected_token: &str,
+    ) -> Result<u64, wacore::voip_control::group::GroupStateApply> {
+        self.register_call_link_session_in_epoch(
+            session,
+            waiting_room,
+            expected_media,
+            expected_token,
+            None,
+        )
+        .await
+    }
+
+    /// [`register_call_link_session`](Self::register_call_link_session), refusing (with
+    /// `UnknownCall`, before touching the registry) when the connection changed since `epoch`: a
+    /// join whose ACK arrived on the old connection must not replace an entry of the new one.
+    pub(crate) async fn register_call_link_session_in_epoch(
+        &self,
+        session: CallSession,
+        waiting_room: Option<WaitingRoom>,
+        expected_media: CallLinkMedia,
+        expected_token: &str,
+        epoch: Option<u64>,
     ) -> Result<u64, wacore::voip_control::group::GroupStateApply> {
         let call_id = session.call_id.clone();
         let call_creator = session.call_creator.clone();
@@ -590,6 +670,9 @@ impl DirectCallState {
         // inserts its generation, no re-offer can replace it until all staged admission state has
         // either committed to that generation or caused registration to fail.
         let _answer_transition = self.transition(&call_id).lock_arc().await;
+        if epoch.is_some_and(|epoch| self.ensure_epoch(epoch).is_err()) {
+            return Err(wacore::voip_control::group::GroupStateApply::UnknownCall);
+        }
         let mut state = self
             .pending_call_link_joins
             .lock()

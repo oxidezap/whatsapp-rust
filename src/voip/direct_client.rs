@@ -213,6 +213,15 @@ impl GroupCallHost for Client {
             .map_err(|error| CallError::Setup(error.to_string()))
     }
 
+    async fn prepare_device_sessions(&self, devices: &[Jid]) -> Result<(), CallError> {
+        let epoch = self.call_state().epoch();
+        self.signal()
+            .assert_sessions(devices)
+            .await
+            .map_err(|error| CallError::Setup(error.to_string()))?;
+        self.call_state().ensure_epoch(epoch)
+    }
+
     async fn encrypt_for_devices(
         &self,
         devices: &[Jid],
