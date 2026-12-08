@@ -88,9 +88,8 @@ impl ChatTheme {
         Ok(self.to_proto_unchecked())
     }
 
-    /// Wire form without validation, for the send builder whose signature
-    /// cannot fail. Callers validate first; encoding an invalid theme
-    /// verbatim beats silently dropping a half of it.
+    /// Wire form without validation, for callers that already validated
+    /// and must not encode the same theme twice.
     pub(crate) fn to_proto_unchecked(&self) -> wa::message::ChatThemeSetting {
         let mut proto = wa::message::ChatThemeSetting::default();
         proto.color_scheme_id = self.color_scheme_id.clone();
@@ -384,12 +383,12 @@ impl ChatWallpaper {
                     .filter(|path| !path.trim().is_empty())?;
                 // Without the key material the image is undecryptable;
                 // surface no wallpaper rather than a broken reference.
-                let media_key = proto.media_key.clone().filter(|key| !key.is_empty())?;
+                let media_key = proto.media_key.clone().filter(|key| key.len() == 32)?;
                 let file_enc_sha256 = proto
                     .file_enc_sha256
                     .clone()
-                    .filter(|hash| !hash.is_empty())?;
-                let file_sha256 = proto.file_sha256.clone().filter(|hash| !hash.is_empty())?;
+                    .filter(|hash| hash.len() == 32)?;
+                let file_sha256 = proto.file_sha256.clone().filter(|hash| hash.len() == 32)?;
                 Some(Self::Custom {
                     direct_path,
                     media_key,
@@ -560,6 +559,44 @@ mod tests {
                 dim_level: None,
             })
         );
+    }
+
+    #[test]
+    fn chat_theme_from_proto_drops_custom_wallpaper_with_wrong_key_lengths() {
+        let wa::message::chat_theme_setting::Wallpaper::CustomImage(proto) = custom().to_proto()
+        else {
+            panic!("custom wallpaper expected");
+        };
+        let proto = *proto;
+        let parse = |wallpaper: wa::message::ChatCustomImageWallpaper| {
+            let mut setting = wa::message::ChatThemeSetting::default();
+            setting.wallpaper = Some(wa::message::chat_theme_setting::Wallpaper::CustomImage(
+                Box::new(wallpaper),
+            ));
+            ChatTheme::from_proto(&setting)
+        };
+        assert!(parse(proto.clone()).is_some());
+
+        // Exactly 32 bytes on every field, or the image is undecryptable.
+        for corrupt in [
+            {
+                let mut p = proto.clone();
+                p.media_key = Some(vec![1; 31]);
+                p
+            },
+            {
+                let mut p = proto.clone();
+                p.file_enc_sha256 = Some(vec![2; 33]);
+                p
+            },
+            {
+                let mut p = proto;
+                p.file_sha256 = Some(Vec::new());
+                p
+            },
+        ] {
+            assert_eq!(parse(corrupt), None);
+        }
     }
 
     #[test]

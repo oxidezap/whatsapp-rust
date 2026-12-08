@@ -23,18 +23,15 @@ pub enum ChatThemeError {
     /// Uploading a custom wallpaper image failed.
     #[error("{0}")]
     Upload(#[from] ClientUploadError),
+    /// Theme validation failed.
+    #[error(transparent)]
+    Validation(#[from] ChatThemeValidationError),
 }
 
 impl std::fmt::Debug for ChatThemeError {
     #[inline(never)]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(self, f)
-    }
-}
-
-impl From<ChatThemeValidationError> for ChatThemeError {
-    fn from(error: ChatThemeValidationError) -> Self {
-        Self::InvalidRequest(error.to_string())
     }
 }
 
@@ -80,13 +77,12 @@ impl<'a> ChatThemes<'a> {
         theme: ChatTheme,
     ) -> Result<SendResult, ChatThemeError> {
         let chat = validate_chat(chat.into())?;
-        theme.validate()?;
         let msg =
-            wacore::send::build_chat_theme_message(&theme, self.client.runtime.wall_time_millis());
+            wacore::send::build_chat_theme_message(&theme, self.client.runtime.wall_time_millis())?;
         Ok(self.client.send_message(chat, msg).await?)
     }
 
-    /// Clear the chat's shared theme, returning everyone to the default.
+    /// Ask receivers to drop the chat's shared theme.
     pub async fn clear(&self, chat: impl Into<Jid>) -> Result<SendResult, ChatThemeError> {
         let chat = validate_chat(chat.into())?;
         let msg =
@@ -98,10 +94,11 @@ impl<'a> ChatThemes<'a> {
     /// shared theme, optionally with a color scheme. `dim_level` is the
     /// overlay dimming, `0.0..=1.0`.
     ///
-    /// The upload uses the `chat-wallpaper-image` media type (HKDF info
-    /// `"Chat Wallpaper"`). WA Web does not implement shared themes, so
-    /// those wire values come from the mobile behavior as implemented by
-    /// Baileys forks rather than from a WA Web capture.
+    /// The upload uses the `chat-wallpaper-image` media type and the
+    /// `WhatsApp Chat Wallpaper Keys` HKDF context. WA Web does not
+    /// implement shared themes, so those wire values come from the mobile
+    /// behavior as implemented by Baileys forks rather than from a WA Web
+    /// capture.
     pub async fn set_custom_image(
         &self,
         chat: impl Into<Jid>,
@@ -158,7 +155,7 @@ impl Client {
 /// nothing, so fail fast instead (same shape as the disappearing-timer
 /// gate in `set_chat_disappearing_timer`).
 fn validate_chat(chat: Jid) -> Result<Jid, ChatThemeError> {
-    if chat.is_pn() || chat.is_lid() || chat.is_group() {
+    if chat.server.is_pn_family() || chat.server.is_lid_family() || chat.is_group() {
         Ok(chat)
     } else {
         Err(ChatThemeError::InvalidRequest(format!(
@@ -176,6 +173,8 @@ mod tests {
         for accepted in [
             "12025550111@s.whatsapp.net",
             "100000000000024@lid",
+            "12345@hosted",
+            "12345@hosted.lid",
             "120363000000000001@g.us",
         ] {
             let jid: Jid = accepted.parse().unwrap();
@@ -192,5 +191,25 @@ mod tests {
                 "{rejected}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn custom_image_validation_fails_before_upload() {
+        let client = crate::test_utils::create_test_client().await;
+        let themes = client.chat_themes();
+        let chat: Jid = "12025550111@s.whatsapp.net".parse().unwrap();
+        let error = themes
+            .set_custom_image(chat.clone(), vec![1, 2, 3], None, Some(2.0))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            ChatThemeError::Validation(ChatThemeValidationError::InvalidDimLevel(2.0))
+        ));
+        let error = themes
+            .set_custom_image(chat, Vec::new(), None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ChatThemeError::InvalidRequest(_)));
     }
 }

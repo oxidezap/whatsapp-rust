@@ -154,8 +154,8 @@ pub enum MediaType {
     /// Animated video: Video crypto context; Web routes to video, native profiles may select gif.
     Gif,
     /// Custom shared-chat-theme wallpaper image. WA Web does not implement
-    /// shared themes, so the wire values (`Chat Wallpaper` HKDF info,
-    /// `chat-wallpaper-image` MMS type) come from the mobile behavior as
+    /// shared themes, so the wire values (`WhatsApp Chat Wallpaper Keys` HKDF
+    /// info, `chat-wallpaper-image` MMS type) come from the mobile behavior as
     /// implemented by Baileys forks, not from a WA Web capture.
     ChatWallpaperImage,
 }
@@ -179,7 +179,7 @@ impl MediaType {
             MediaType::MusicArtwork | MediaType::NewsletterMusicArtwork => {
                 "WhatsApp Music Artwork Keys"
             }
-            MediaType::ChatWallpaperImage => "Chat Wallpaper",
+            MediaType::ChatWallpaperImage => "WhatsApp Chat Wallpaper Keys",
         }
     }
 
@@ -482,6 +482,27 @@ impl Downloadable for wa::message::MessageHistoryBundle {
 
     fn app_info(&self) -> MediaType {
         MediaType::GroupHistory
+    }
+}
+
+impl Downloadable for wa::message::ChatCustomImageWallpaper {
+    fn direct_path(&self) -> Option<&str> {
+        self.direct_path.as_deref()
+    }
+    fn media_key(&self) -> Option<&[u8]> {
+        self.media_key.as_deref()
+    }
+    fn file_enc_sha256(&self) -> Option<&[u8]> {
+        self.file_enc_sha256.as_deref()
+    }
+    fn file_sha256(&self) -> Option<&[u8]> {
+        self.file_sha256.as_deref()
+    }
+    fn file_length(&self) -> Option<u64> {
+        None
+    }
+    fn app_info(&self) -> MediaType {
+        MediaType::ChatWallpaperImage
     }
 }
 
@@ -1731,7 +1752,10 @@ mod tests {
 
     #[test]
     fn chat_wallpaper_image_uses_its_own_media_path_and_key_derivation_context() {
-        assert_eq!(MediaType::ChatWallpaperImage.app_info(), "Chat Wallpaper");
+        assert_eq!(
+            MediaType::ChatWallpaperImage.app_info(),
+            "WhatsApp Chat Wallpaper Keys"
+        );
         assert_eq!(
             MediaType::ChatWallpaperImage.mms_type(),
             "chat-wallpaper-image"
@@ -1741,6 +1765,18 @@ mod tests {
             "/mms/chat-wallpaper-image"
         );
         assert!(MediaType::ChatWallpaperImage.is_encrypted());
+    }
+
+    #[test]
+    fn custom_chat_wallpaper_is_downloadable_without_declared_length() {
+        let mut wallpaper = wa::message::ChatCustomImageWallpaper::default();
+        wallpaper.direct_path = Some("/v/t62.7118-24/example.enc".into());
+        wallpaper.media_key = Some(vec![1; 32]);
+        wallpaper.file_enc_sha256 = Some(vec![2; 32]);
+        wallpaper.file_sha256 = Some(vec![3; 32]);
+        assert_eq!(wallpaper.app_info(), MediaType::ChatWallpaperImage);
+        assert_eq!(wallpaper.file_length(), None);
+        assert_eq!(wallpaper.direct_path(), Some("/v/t62.7118-24/example.enc"));
     }
 
     #[test]
@@ -1766,6 +1802,23 @@ mod tests {
             [
                 0x71, 0xba, 0xe6, 0x97, 0x44, 0x61, 0xbf, 0x53, 0xab, 0xc8, 0x9a, 0xcd, 0xf9, 0xca,
                 0xbe, 0x19
+            ]
+        );
+    }
+
+    #[test]
+    fn chat_wallpaper_uses_mobile_hkdf_context() {
+        let keys = DownloadUtils::get_media_keys(&[0x5A; 32], MediaType::ChatWallpaperImage)
+            .expect("chat wallpaper media keys");
+        // Independent HKDF-SHA256 (empty salt, 112 bytes) over
+        // `WhatsApp Chat Wallpaper Keys`, the info string the Baileys forks
+        // that implement shared themes derive from. Only the IV is pinned:
+        // the cipher and MAC keys follow from the same expansion.
+        assert_eq!(
+            keys.0,
+            [
+                0xF3, 0x66, 0x11, 0x59, 0xEB, 0x9D, 0x7F, 0x60, 0x37, 0x56, 0x78, 0x4D, 0x6E, 0x0D,
+                0x29, 0xDC
             ]
         );
     }

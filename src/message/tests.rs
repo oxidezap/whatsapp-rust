@@ -13221,23 +13221,27 @@ async fn chat_theme_setting_dispatches_typed_event_additively() {
         stock_image_id: "00002".into(),
         dim_level: Some(0.5),
     });
-    let set_msg = wacore::send::build_chat_theme_message(&theme, 1_766_847_151_123);
-    let info = create_test_message_info(
+    let set_msg = wacore::send::build_chat_theme_message(&theme, 1_766_847_151_123).unwrap();
+    let theme1_info = Arc::new(create_test_message_info(
         "120363000000000001@g.us",
         "THEME1",
         "5510000@s.whatsapp.net",
-    );
-    client
-        .handle_decrypted_plaintext(
-            "msg",
-            MessageUtils::encode_and_pad(&set_msg),
-            2,
-            0,
-            Default::default(),
-            &Arc::new(info),
-        )
-        .await
-        .unwrap();
+    ));
+    // Delivered twice: the resend takes the duplicate path and must not
+    // re-publish the typed event.
+    for _ in 0..2 {
+        client
+            .handle_decrypted_plaintext(
+                "msg",
+                MessageUtils::encode_and_pad(&set_msg),
+                2,
+                0,
+                Default::default(),
+                &theme1_info,
+            )
+            .await
+            .unwrap();
+    }
 
     let clear_msg = wacore::send::build_clear_chat_theme_message(1_766_847_152_000);
     let info = create_test_message_info(
@@ -13310,7 +13314,16 @@ async fn chat_theme_setting_dispatches_typed_event_additively() {
             _ => {}
         }
     }
-    assert_eq!(updates.len(), 2, "only the group set + clear dispatch");
+    assert_eq!(
+        updates.len(),
+        2,
+        "only the group set + clear dispatch, once each"
+    );
+    assert_eq!(
+        client.stats().messages_suppressed_duplicate,
+        1,
+        "the setting resend was suppressed"
+    );
     let set = &updates[0];
     assert_eq!(set.chat.to_string(), "120363000000000001@g.us");
     assert_eq!(set.sender.to_string(), "5510000@s.whatsapp.net");

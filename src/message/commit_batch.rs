@@ -2238,16 +2238,69 @@ impl Client {
         origin: BatchOrigin,
         hook_committed: bool,
     ) {
-        if !items.is_empty() {
-            self.core.event_bus.dispatch(Event::Messages(
-                MessageBatch::builder()
-                    .messages(items)
-                    .origin(origin)
-                    .hook_committed(hook_committed)
-                    .build(),
-            ));
+        if items.is_empty() {
+            return;
+        }
+        self.core.event_bus.dispatch(Event::Messages(
+            MessageBatch::builder()
+                .messages(items.clone())
+                .origin(origin)
+                .hook_committed(hook_committed)
+                .build(),
+        ));
+        // Typed events ride the same commit as `Event::Messages`, so a
+        // duplicate the probe suppresses or a message whose commit failed
+        // never surfaces one. Emitting from the plaintext handler would
+        // publish before either gate.
+        for item in items.iter() {
+            if let Some(update) = chat_theme_update(item) {
+                self.core.event_bus.dispatch(update);
+            }
         }
     }
+}
+
+/// The typed event for a committed `CHAT_THEME_SETTING` protocol message,
+/// or `None` for every other message.
+///
+/// Shared themes exist for DMs and groups only. A status stanza can carry a
+/// group chat in `source.chat`, so it is excluded by the stanza flag rather
+/// than by the chat JID.
+fn chat_theme_update(item: &InboundMessage) -> Option<Event> {
+    let info = &item.info;
+    if info.is_status_stanza {
+        return None;
+    }
+    let chat = &info.source.chat;
+    if !(chat.is_group() || chat.server.is_pn_family() || chat.server.is_lid_family()) {
+        return None;
+    }
+    let setting = item
+        .message
+        .protocol_message
+        .as_option()
+        .filter(|protocol| {
+            protocol.r#type == Some(wa::message::protocol_message::Type::ChatThemeSetting)
+        })?
+        .chat_theme_setting
+        .as_option()?;
+    let clear_theme = setting.clear_theme == Some(true);
+    Some(Event::ChatThemeUpdate(Box::new(
+        wacore::types::events::ChatThemeUpdate::builder()
+            .chat(chat.clone())
+            .sender(info.source.sender.clone())
+            .message_id(info.id.clone())
+            .timestamp(info.timestamp)
+            .maybe_setting_timestamp_ms(setting.setting_timestamp_ms)
+            .clear_theme(clear_theme)
+            .maybe_theme(
+                (!clear_theme)
+                    .then(|| wacore::types::chat_theme::ChatTheme::from_proto(setting))
+                    .flatten(),
+            )
+            .is_from_me(info.source.is_from_me)
+            .build(),
+    )))
 }
 
 #[cfg(test)]
@@ -2295,6 +2348,54 @@ mod tests {
                 ..Default::default()
             }))
             .build()
+    }
+
+    fn chat_theme_item(chat: &str, is_status_stanza: bool) -> InboundMessage {
+        InboundMessage::builder()
+            .message(Arc::new({
+                let mut message = wa::Message::default();
+                message.protocol_message = waproto::protobuf::MessageField::some({
+                    let mut protocol = wa::message::ProtocolMessage::default();
+                    protocol.r#type = Some(wa::message::protocol_message::Type::ChatThemeSetting);
+                    protocol.chat_theme_setting = waproto::protobuf::MessageField::some({
+                        let mut setting = wa::message::ChatThemeSetting::default();
+                        setting.color_scheme_id = Some("Emerald".into());
+                        setting
+                    });
+                    protocol
+                });
+                message
+            }))
+            .info(Arc::new(MessageInfo {
+                id: "THEME".into(),
+                source: MessageSource {
+                    chat: chat.parse().unwrap(),
+                    sender: "200@s.whatsapp.net".parse().unwrap(),
+                    ..Default::default()
+                },
+                is_status_stanza,
+                ..Default::default()
+            }))
+            .build()
+    }
+
+    #[test]
+    fn chat_theme_update_requires_a_dm_or_group_setting() {
+        let Some(Event::ChatThemeUpdate(update)) =
+            chat_theme_update(&chat_theme_item("100@g.us", false))
+        else {
+            panic!("a group setting must dispatch");
+        };
+        assert_eq!(update.message_id.as_str(), "THEME");
+        let group: Jid = "100@g.us".parse().unwrap();
+        assert_eq!(update.chat, group);
+        assert!(!update.clear_theme);
+        assert!(update.theme.is_some());
+
+        // A group status carries a group chat but changes no chat's theme.
+        assert!(chat_theme_update(&chat_theme_item("100@g.us", true)).is_none());
+        assert!(chat_theme_update(&chat_theme_item("100@newsletter", false)).is_none());
+        assert!(chat_theme_update(&item("plain text")).is_none());
     }
 
     #[derive(Clone, Copy)]

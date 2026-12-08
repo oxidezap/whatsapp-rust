@@ -1,7 +1,7 @@
 //! Builders for shared-chat-theme protocol messages.
 
 use super::*;
-use crate::types::chat_theme::ChatTheme;
+use crate::types::chat_theme::{ChatTheme, ChatThemeValidationError};
 
 /// Build a `Message.ProtocolMessage` of type `CHAT_THEME_SETTING` carrying
 /// `theme`, for the normal E2EE send path to the chat JID (DM or group).
@@ -11,13 +11,15 @@ use crate::types::chat_theme::ChatTheme;
 /// is set: the setting is not anchored to another message, same as the
 /// member-label precedent.
 ///
-/// The theme is assumed valid ([`ChatTheme::validate`]); an invalid theme
-/// is encoded as constructed rather than silently altered. The high-level
-/// facade validates before calling this.
-pub fn build_chat_theme_message(theme: &ChatTheme, setting_timestamp_ms: i64) -> wa::Message {
-    let mut setting = theme.to_proto_unchecked();
+/// The theme is validated here, so a direct caller of this builder cannot
+/// encode an empty or otherwise invalid setting.
+pub fn build_chat_theme_message(
+    theme: &ChatTheme,
+    setting_timestamp_ms: i64,
+) -> Result<wa::Message, ChatThemeValidationError> {
+    let mut setting = theme.to_proto()?;
     setting.setting_timestamp_ms = Some(setting_timestamp_ms);
-    build_chat_theme_setting_message(setting)
+    Ok(build_chat_theme_setting_message(setting))
 }
 
 /// Build the clear form: `clearTheme=true` with no color scheme and no
@@ -65,7 +67,7 @@ mod tests {
                 stock_image_id: "00002".into(),
                 dim_level: Some(0.5),
             });
-        let msg = build_chat_theme_message(&theme, 1_766_847_151_123);
+        let msg = build_chat_theme_message(&theme, 1_766_847_151_123).unwrap();
         let setting = setting_of(&msg);
         assert_eq!(setting.setting_timestamp_ms, Some(1_766_847_151_123));
         assert_eq!(setting.clear_theme, None);
@@ -92,7 +94,7 @@ mod tests {
         // rides the plain protocol-message classification: stanza type
         // "text", no <meta>, and decrypt-fail="hide" like the other
         // infrastructure protocol messages.
-        let msg = build_chat_theme_message(&ChatTheme::color_scheme("Emerald"), 1);
+        let msg = build_chat_theme_message(&ChatTheme::color_scheme("Emerald"), 1).unwrap();
         assert_eq!(stanza_type_from_message(&msg), "text");
         assert!(message_meta_from_message(&msg).is_none());
         assert!(should_hide_decrypt_fail(&msg));
@@ -101,8 +103,6 @@ mod tests {
 
     #[test]
     fn chat_theme_message_round_trips_through_proto_codec() {
-        use waproto::protobuf::Message as _;
-
         let theme = ChatTheme::wallpaper(ChatWallpaper::Solid {
             background_light_argb: 0xFFE7_FFDB,
             background_dark_argb: 0xFF0B_141A,
@@ -110,9 +110,9 @@ mod tests {
             doodle_light_argb: None,
             doodle_dark_argb: None,
         });
-        let msg = build_chat_theme_message(&theme, 7);
-        let encoded = msg.encode_to_vec();
-        let decoded = wa::Message::decode(&mut &encoded[..]).expect("decode");
+        let msg = build_chat_theme_message(&theme, 7).unwrap();
+        let encoded = waproto::codec::message_to_vec(&msg);
+        let decoded = waproto::codec::message_decode(&encoded).expect("decode");
         assert_eq!(ChatTheme::from_proto(setting_of(&decoded)), Some(theme));
     }
 }
