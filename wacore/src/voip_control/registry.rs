@@ -996,21 +996,18 @@ impl CallRegistry {
     }
 
     /// Put back controls a delivery drained with
-    /// [`take_initial_group_controls_with_now`](Self::take_initial_group_controls_with_now) but
-    /// could not replay (it was cancelled), ahead of anything buffered since, so the next delivery
-    /// of the call drains them in wire order. They were within the buffer's bounds when taken,
-    /// so they are restored without being charged against it again.
-    pub fn restore_initial_group_controls_with_now(
+    /// [`take_initial_group_controls_with_deadlines`](Self::take_initial_group_controls_with_deadlines)
+    /// but could not replay (it was cancelled), ahead of anything buffered since, so the next
+    /// delivery of the call drains them in wire order. Each keeps the deadline it was buffered
+    /// with, so a handback never extends a control's life; one that lapsed meanwhile is expired
+    /// by the next drain or sweep like any other. They were within the buffer's bounds when
+    /// taken, so they are restored without being charged against it again.
+    pub fn restore_initial_group_controls(
         &self,
-        controls: Vec<IncomingCall>,
-        now: impl FnOnce() -> crate::time::Instant,
+        controls: Vec<(IncomingCall, crate::time::Instant)>,
     ) {
-        if controls.is_empty() {
-            return;
-        }
-        let expires_at = now() + PENDING_INITIAL_GROUP_CONTROL_TTL;
         let mut pending = self.pending_controls();
-        for call in controls.into_iter().rev() {
+        for (call, expires_at) in controls.into_iter().rev() {
             pending.push_front(PendingInitialGroupControl { call, expires_at });
         }
     }
@@ -1042,6 +1039,23 @@ impl CallRegistry {
         call_creator: &Jid,
         now: impl FnOnce() -> crate::time::Instant,
     ) -> (Vec<IncomingCall>, Vec<IncomingCall>) {
+        let (matched, discarded) =
+            self.take_initial_group_controls_with_deadlines(call_id, call_creator, now);
+        (
+            matched.into_iter().map(|(call, _)| call).collect(),
+            discarded,
+        )
+    }
+
+    /// [`Self::take_initial_group_controls_reporting_discards`], keeping each control's buffer
+    /// deadline so a cancelled replay can hand it back unchanged
+    /// ([`Self::restore_initial_group_controls`]).
+    pub fn take_initial_group_controls_with_deadlines(
+        &self,
+        call_id: &str,
+        call_creator: &Jid,
+        now: impl FnOnce() -> crate::time::Instant,
+    ) -> (Vec<(IncomingCall, crate::time::Instant)>, Vec<IncomingCall>) {
         let mut discarded = Vec::new();
         let creator = call_creator.to_non_ad();
         let mut pending = self.pending_controls();
@@ -1052,7 +1066,7 @@ impl CallRegistry {
             if queued.call.action.call_id() == call_id
                 && queued.call.action.call_creator().to_non_ad() == creator
             {
-                matched.push(queued.call);
+                matched.push((queued.call, queued.expires_at));
             } else {
                 retained.push_back(queued);
             }
@@ -3692,6 +3706,21 @@ impl CallRegistry {
         self.ringing_calls().get(call_id).copied() == Some(token)
     }
 
+    /// The token of the offer ringing under `call_id` right now, so a later consumer can take
+    /// that offer without taking a same-ID one that started ringing meanwhile.
+    #[must_use]
+    pub fn ringing_token(&self, call_id: &str) -> Option<u64> {
+        self.ringing_calls().get(call_id).copied()
+    }
+
+    /// Whether `generation` is current and was registered by a call-link join.
+    #[must_use]
+    pub fn is_call_link_if_current(&self, call_id: &str, generation: u64) -> bool {
+        self.active_calls()
+            .get(call_id)
+            .is_some_and(|entry| entry.generation == generation && entry.is_call_link)
+    }
+
     /// Cancel an asynchronous offer attempt without removing a newer same-ID redelivery.
     pub fn take_current_ringing_offer(&self, call_id: &str, token: u64) -> bool {
         let mut ringing = self.ringing_calls();
@@ -3806,8 +3835,9 @@ impl CallRegistry {
 
     /// Record why a call generation's media is ending, so the entry's `Drop` hands the reason to
     /// [`VoipMediaSession::close`]. Generation-guarded and ignored for an unknown call.
-    /// Where a terminate for this generation goes, and the call's creator: the 1:1 peer, or the
-    /// `@call` JID of a group or call-link call. `None` once the generation is gone.
+    /// Where a terminate for this generation goes, and the call's creator: the `@call` JID of a
+    /// group or call-link call (including a 1:1 call promoted to one), otherwise the device that
+    /// answered, falling back to the peer the offer rang. `None` once the generation is gone.
     pub fn terminate_target_if_current(
         &self,
         call_id: &str,
@@ -3817,10 +3847,16 @@ impl CallRegistry {
             .get(call_id)
             .filter(|entry| entry.generation == generation)
             .map(|entry| {
-                (
-                    entry.session.peer_jid.clone(),
-                    entry.session.call_creator.clone(),
-                )
+                let target = if entry.is_group_call || entry.group.is_some() {
+                    Jid::new(call_id, wacore_binary::Server::Call)
+                } else {
+                    entry
+                        .session
+                        .answering_device
+                        .clone()
+                        .unwrap_or_else(|| entry.session.peer_jid.clone())
+                };
+                (target, entry.session.call_creator.clone())
             })
     }
 
@@ -4391,6 +4427,43 @@ mod tests {
     // An enc_rekey is answered with a receipt, never acked, so a buffered one that expires or is
     // replaced before its offer registers must be handed back for its receipt, and it stays in the
     // memory report until then.
+    #[test]
+    fn a_handed_back_control_keeps_its_original_deadline() {
+        let reg = CallRegistry::new();
+        let creator = Jid::new("111111111111111", Server::Lid);
+        assert!(reg.buffer_initial_group_control(initial_group_rekey(
+            "HANDBACK-GROUP",
+            "HANDBACK-EPOCH",
+            creator.clone().with_device(1),
+            32,
+        )));
+        let (drained, discarded) = reg.take_initial_group_controls_with_deadlines(
+            "HANDBACK-GROUP",
+            &creator,
+            crate::time::Instant::now,
+        );
+        assert!(discarded.is_empty());
+        let deadline = drained[0].1;
+        reg.restore_initial_group_controls(drained);
+        assert_eq!(
+            reg.pending_controls()
+                .iter()
+                .map(|queued| queued.expires_at)
+                .collect::<Vec<_>>(),
+            [deadline],
+            "a cancelled replay must not extend the control's life"
+        );
+        let swept = reg.take_expired_initial_rekeys_with_now(|| deadline);
+        assert_eq!(
+            swept
+                .iter()
+                .map(|call| call.stanza_id.as_str())
+                .collect::<Vec<_>>(),
+            ["HANDBACK-EPOCH"],
+            "past its first deadline the returned rekey is answered, not replayed"
+        );
+    }
+
     #[test]
     fn expired_or_replaced_pre_offer_rekeys_are_handed_back_for_a_receipt() {
         let reg = CallRegistry::new();
@@ -6482,6 +6555,33 @@ mod tests {
             "a stale generation must not read the replacement's device"
         );
         assert_eq!(reg.answering_device_if_current("CID", g2), None);
+    }
+
+    #[test]
+    fn media_loss_terminate_targets_the_current_signaling_destination() {
+        let reg = CallRegistry::new();
+        let peer = Jid::new("222222222222222", Server::Lid);
+        let creator = Jid::new("111111111111111", Server::Lid);
+        let g = reg.insert(session("CID"));
+        assert_eq!(
+            reg.terminate_target_if_current("CID", g),
+            Some((peer.clone(), creator.clone())),
+            "before an accept the offer's peer is the target"
+        );
+        let dev = peer.clone().with_device(2);
+        reg.set_answering_device("CID", dev.clone());
+        assert_eq!(
+            reg.terminate_target_if_current("CID", g),
+            Some((dev, creator.clone())),
+            "an answered call terminates the device that answered"
+        );
+        reg.active_calls().get_mut("CID").unwrap().is_group_call = true;
+        assert_eq!(
+            reg.terminate_target_if_current("CID", g),
+            Some((Jid::new("CID", Server::Call), creator)),
+            "a group call terminates through its call address"
+        );
+        assert_eq!(reg.terminate_target_if_current("CID", g + 1), None);
     }
 
     #[test]

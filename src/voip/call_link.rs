@@ -254,6 +254,14 @@ pub(crate) async fn join_registration(
             || refreshed.call_id != first_call_id
             || refreshed.call_creator != first_call_creator
         {
+            // The refresh may have admitted this device to the call it names; leave that one too
+            // (once per call id: the first ACK's guard already covers its own).
+            let _refreshed_cleanup = if refreshed.call_id == first_call_id {
+                admitted_cleanup.track(&refreshed);
+                None
+            } else {
+                Some(AdmittedJoinCleanup::new(client, &refreshed, epoch))
+            };
             return Err(CallError::Response(
                 "call-link identity changed while refreshing admission state".to_string(),
             ));
@@ -398,7 +406,7 @@ pub(crate) async fn synchronize_call_link_admission(
         registry.pending_group_epoch_transaction_if_current(&join.call_id, generation);
     if (rekey_required || update.rekey_requested)
         && retained_epoch.is_none_or(|transaction| transaction < update.transaction_id)
-        && registry.claim_group_rekey_if_current(&join.call_id, generation, update.transaction_id)
+        && claim_join_rekey(&registry, &join.call_id, generation, update.transaction_id)?
     {
         // The shared transition lane keeps roster selection, fan-out, and publication on the
         // same transaction even if a post-registration update tries to overtake the ACK.
@@ -425,6 +433,24 @@ pub(crate) async fn synchronize_call_link_admission(
         })?;
     }
     Ok(false)
+}
+
+/// Claim the join's rekey for `transaction_id`. `Ok(false)` when the transaction was already
+/// answered; a generation replaced since the phase check is the join ending during setup, not a
+/// join that succeeded without a key.
+fn claim_join_rekey(
+    registry: &wacore::voip_control::registry::CallRegistry,
+    call_id: &str,
+    generation: u64,
+    transaction_id: u32,
+) -> Result<bool, CallError> {
+    if registry.claim_group_rekey_if_current(call_id, generation, transaction_id) {
+        Ok(true)
+    } else if registry.is_current(call_id, generation) {
+        Ok(false)
+    } else {
+        Err(CallError::CallEndedDuringSetup)
+    }
 }
 
 /// The `<media>/<token>` part of a call-link URL, for the hosts
@@ -580,4 +606,34 @@ fn leave_on_late_admission(
             leave_admitted_call(&*client, &join.call_id, &join.call_creator).await;
         }))
         .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wacore::voip_control::registry::CallRegistry;
+    use wacore::voip_control::signaling::CallSession;
+    use wacore_binary::Server;
+
+    #[test]
+    fn a_replaced_join_generation_ends_setup_instead_of_skipping_the_rekey() {
+        let registry = CallRegistry::new();
+        let session = || {
+            CallSession::new_outgoing(
+                "LINK",
+                Jid::new("LINK", Server::Call),
+                Jid::new("111111111111111", Server::Lid),
+            )
+        };
+        let first = registry.insert(session());
+        assert!(
+            matches!(claim_join_rekey(&registry, "LINK", first, 3), Ok(false)),
+            "a current generation that cannot claim skips the fan-out"
+        );
+        registry.insert(session());
+        assert!(matches!(
+            claim_join_rekey(&registry, "LINK", first, 3),
+            Err(CallError::CallEndedDuringSetup)
+        ));
+    }
 }

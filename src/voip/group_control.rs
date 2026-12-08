@@ -412,8 +412,8 @@ pub(crate) async fn execute_call_service_request<T>(
 }
 
 /// [`execute_call_service_request`], handing the still-pending ACK waiter to `on_late` when the
-/// deadline expires, so a request whose ACK can still commit server-side state (a call-link join
-/// admitting this device) keeps an owner for it.
+/// deadline expires or the caller drops the request, so a request whose ACK can still commit
+/// server-side state (a call-link join admitting this device) keeps an owner for it.
 pub(crate) async fn execute_call_service_request_with_late_ack<T>(
     client: &dyn DirectCallHost,
     request_id: &str,
@@ -427,14 +427,23 @@ pub(crate) async fn execute_call_service_request_with_late_ack<T>(
 
     // Watch before writing so a fast ACK is never missed. The deadline covers the write too: a
     // stalled transport must not hold the waiter (or a link join's lane) open indefinitely.
-    let mut response = client.watch_ack(request_id)?;
+    // Owned by a guard from here on: a timeout or a cancelled caller hands the waiter to
+    // `on_late`; only an exchange that settles here takes it back.
+    let mut late = LateAck {
+        response: Some(client.watch_ack(request_id)?),
+        on_late: Some(on_late),
+    };
     let exchange = async {
+        let response = late
+            .response
+            .as_mut()
+            .expect("the waiter stays in the guard until the exchange settles");
         // The ACK, not write completion, is what proves the service took the request: a host can
         // deliver it while `send_node` is still pending. Take it as soon as it arrives, so a join
         // the service admitted is never reported as a timeout with nobody owning its cleanup.
         let send = client.send_node(request);
         futures::pin_mut!(send);
-        match futures::future::select(send, &mut response).await {
+        match futures::future::select(send, &mut *response).await {
             futures::future::Either::Left((Ok(()), response)) => response.await,
             // A write error does not outrank an ACK that is already there: the service took the
             // request either way.
@@ -451,11 +460,33 @@ pub(crate) async fn execute_call_service_request_with_late_ack<T>(
         match wacore::runtime::timeout(&*client.runtime(), CALL_SERVICE_REQUEST_TIMEOUT, exchange)
             .await
         {
-            Ok(response) => response?,
-            Err(_) => {
-                on_late(response);
-                return Err(CallError::ResponseTimeout);
+            Ok(response) => {
+                late.settle();
+                response?
             }
+            // Dropping the guard hands the waiter over.
+            Err(_) => return Err(CallError::ResponseTimeout),
         };
     parse(&response.as_node_ref()).map_err(|error| CallError::Response(error.to_string()))
+}
+
+/// The ACK waiter of a call-service request and who takes it if the request stops waiting.
+struct LateAck<F: FnOnce(super::direct::CallAckFuture)> {
+    response: Option<super::direct::CallAckFuture>,
+    on_late: Option<F>,
+}
+
+impl<F: FnOnce(super::direct::CallAckFuture)> LateAck<F> {
+    /// The exchange settled with an ACK or an error; nothing is left to hand over.
+    fn settle(&mut self) {
+        self.on_late = None;
+    }
+}
+
+impl<F: FnOnce(super::direct::CallAckFuture)> Drop for LateAck<F> {
+    fn drop(&mut self) {
+        if let (Some(response), Some(on_late)) = (self.response.take(), self.on_late.take()) {
+            on_late(response);
+        }
+    }
 }

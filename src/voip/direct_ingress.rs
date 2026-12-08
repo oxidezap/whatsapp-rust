@@ -1000,6 +1000,15 @@ pub(crate) async fn apply_video_state(
                 registry.send_video_ctl(call_id, generation, VideoControl::Disable);
             }
             if transition_current && (answer_upgrade || *state == VideoState::UpgradeAccept) {
+                // Armed across the writes: the registry already holds video enabled, so a
+                // failed write or a host dropping this ingest mid-write rolls it back. Disarmed
+                // only right before the gate opens, with no await in between.
+                let mut rollback = super::call_ingress::PromotedVideoRollback {
+                    registry: &registry,
+                    call_id,
+                    generation,
+                    armed: true,
+                };
                 if answer_upgrade {
                     let accept = build_video_state(&VideoStateParams {
                         call_id,
@@ -1044,12 +1053,7 @@ pub(crate) async fn apply_video_state(
                     }
                     transition_current &= live() && registry.is_current(call_id, generation);
                 }
-                if !transition_current {
-                    if !registry.run_video_teardown(call_id, generation) {
-                        registry.send_video_ctl(call_id, generation, VideoControl::Disable);
-                    }
-                    registry.reset_video(call_id, generation);
-                }
+                rollback.armed = !transition_current;
             }
             if enable_plane && transition_current {
                 registry.send_video_ctl(call_id, generation, VideoControl::Enable);

@@ -117,7 +117,6 @@ struct Host {
     disconnect_during_token: AtomicBool,
     disconnect_during_watch: AtomicBool,
     ack: AckMap,
-    acks: Mutex<Vec<String>>,
     encryptions: Mutex<Vec<(Vec<Jid>, DeviceKeyPolicy)>>,
     released_tx: async_channel::Sender<String>,
     released_rx: async_channel::Receiver<String>,
@@ -154,7 +153,6 @@ impl Host {
             disconnect_during_token: AtomicBool::new(false),
             disconnect_during_watch: AtomicBool::new(false),
             ack: Arc::new(Mutex::new(HashMap::new())),
-            acks: Mutex::new(Vec::new()),
             encryptions: Mutex::new(Vec::new()),
             released_tx,
             released_rx,
@@ -337,18 +335,6 @@ impl DirectCallHost for Host {
 
 #[async_trait]
 impl GroupCallHost for Host {
-    async fn send_ack(&self, node: &wacore_binary::NodeRef<'_>) -> Result<(), CallError> {
-        let id = node
-            .get_attr("id")
-            .map(|id| id.as_str().into_owned())
-            .unwrap_or_default();
-        self.acks.lock().unwrap().push(id);
-        let hook = self.during_group_ack.lock().unwrap().take();
-        if let Some(hook) = hook {
-            hook();
-        }
-        Ok(())
-    }
     async fn user_devices(&self, users: &[Jid]) -> Result<Vec<Jid>, CallError> {
         Ok(users
             .iter()
@@ -1984,6 +1970,57 @@ async fn a_late_admission_after_the_join_deadline_is_left() {
     })
     .await;
     wait_for("the late admission to be left", || {
+        sent_actions(&host)
+            .iter()
+            .any(|action| action == "terminate")
+            .then_some(())
+    })
+    .await;
+    assert!(host.call_registry().generation_of("TEST-CALL-ID").is_none());
+}
+
+// A caller that gives up on a link_join after it was written hands the ACK to the same late
+// cleanup a deadline does: the service may still admit this device.
+#[tokio::test]
+async fn an_admission_after_the_join_was_cancelled_is_left() {
+    use wacore::types::group_call::CallLinkMedia;
+    use wacore::voip_control::MediaAudioFormat;
+    let host = Host::new();
+    host.gate_sends.store(true, Ordering::Relaxed);
+    let dyn_host: Arc<dyn DirectCallHost> = host.clone();
+    let mut joining = tokio::spawn(async move {
+        super::call_link::join_registration(
+            &dyn_host,
+            "TEST-CALL-LINK",
+            CallLinkMedia::Audio,
+            MediaAudioFormat::MLOW_16KHZ_60MS,
+        )
+        .await
+        .map(|_| ())
+    });
+    wait_for_sent(&host, &mut joining, "the link_join request", |node| {
+        node.as_node_ref().get_optional_child("link_join").is_some()
+    })
+    .await;
+    joining.abort();
+    assert!(joining.await.is_err_and(|error| error.is_cancelled()));
+    host.gate_sends.store(false, Ordering::Relaxed);
+    answer_next_call_request(&host, "link_join", |id| {
+        NodeBuilder::new("ack")
+            .attr("class", "call")
+            .attr("type", "link_join")
+            .attr("id", id)
+            .children([NodeBuilder::new("group_info")
+                .attr("call-id", "TEST-CALL-ID")
+                .attr("call-creator", peer())
+                .attr("transaction-id", "5")
+                .attr("media", "audio")
+                .attr("connected-limit", "8")
+                .build()])
+            .build()
+    })
+    .await;
+    wait_for("the cancelled join's admission to be left", || {
         sent_actions(&host)
             .iter()
             .any(|action| action == "terminate")

@@ -158,8 +158,17 @@ impl GroupCallState {
             // join ack names the roster without them, and the `group_update` that follows repeats
             // that transaction with the PIDs and the relay. Without them no device is addressable
             // for the epoch fan-out.
-            let completes_pids = update.transaction_id == current.transaction_id
-                && fill_missing_pids(current, &update);
+            // Built and validated as a candidate: filling PIDs can raise the active-device count
+            // past the limit, and a refused candidate leaves the committed roster untouched.
+            let completes_pids = update.transaction_id == current.transaction_id && {
+                let mut candidate = current.clone();
+                let filled = fill_missing_pids(&mut candidate, &update)
+                    && valid_group_snapshot(&candidate, admission_of(&candidate));
+                if filled {
+                    *current = candidate;
+                }
+                filled
+            };
             if advances_relay {
                 current.relay = update.relay;
                 return GroupStateApply::Applied;
@@ -397,6 +406,16 @@ enum SnapshotAdmission {
     InitialOfferAck,
 }
 
+/// The admission a committed snapshot was held under: a partial ack leaves the transaction or
+/// the connected limit at zero, which strict admission would refuse.
+fn admission_of(snapshot: &GroupCallUpdate) -> SnapshotAdmission {
+    if snapshot.transaction_id == 0 || snapshot.connected_limit == 0 {
+        SnapshotAdmission::InitialOfferAck
+    } else {
+        SnapshotAdmission::Strict
+    }
+}
+
 fn valid_group_snapshot(update: &GroupCallUpdate, admission: SnapshotAdmission) -> bool {
     // The ack's partial snapshot leaves the ordering transaction unallocated and declares no
     // connected limit, which `0` is how it says so; a strict roster that writes `0` there is
@@ -565,13 +584,28 @@ pub(crate) fn validate_group_relay_update(update: &GroupCallUpdate) -> Result<()
 /// Copy PIDs from a same-transaction `update` onto connected devices of `current` that have
 /// none. Never changes a PID already held or the roster itself. True when any PID was added.
 fn fill_missing_pids(current: &mut GroupCallUpdate, update: &GroupCallUpdate) -> bool {
-    let offered: HashMap<_, _> = update
-        .participants
-        .iter()
-        .filter(|participant| participant.is_connected())
+    let connected = || {
+        update
+            .participants
+            .iter()
+            .filter(|participant| participant.is_connected())
+    };
+    let mut offered: HashMap<_, _> = connected()
         .flat_map(|participant| &participant.devices)
         .filter_map(|device| device.pid.map(|pid| (device.jid.clone(), pid)))
         .collect();
+    // The same transaction may spell a device in the other namespace (PN for LID or back).
+    // Exact spellings win; mapped aliases are a fallback, as for roster-only updates.
+    for participant in connected() {
+        for device in &participant.devices {
+            if let Some(pid) = device.pid
+                && let Some(alias) =
+                    mapped_group_device(&participant.jid, participant.pn.as_ref(), &device.jid)
+            {
+                offered.entry(alias).or_insert(pid);
+            }
+        }
+    }
     let held: HashSet<u32> = current
         .participants
         .iter()
@@ -586,7 +620,10 @@ fn fill_missing_pids(current: &mut GroupCallUpdate, update: &GroupCallUpdate) ->
     {
         for device in &mut participant.devices {
             if device.pid.is_none()
-                && let Some(&pid) = offered.get(&device.jid)
+                && let Some(&pid) = offered.get(&device.jid).or_else(|| {
+                    mapped_group_device(&participant.jid, participant.pn.as_ref(), &device.jid)
+                        .and_then(|alias| offered.get(&alias))
+                })
                 && !held.contains(&pid)
             {
                 device.pid = Some(pid);
@@ -990,6 +1027,68 @@ mod tests {
             state.snapshot().expect("snapshot").participants[0].devices[0].pid,
             None,
             "equal user text in different namespaces is not an identity mapping"
+        );
+    }
+
+    #[test]
+    fn same_transaction_pid_completion_follows_the_pn_lid_mapping() {
+        let lid = Jid::new("200002", Server::Lid);
+        let pn = Jid::new("15550002002", Server::Pn);
+        let mut state = GroupCallState::new("CALL", creator());
+        let mut held = without_pid(participant("200002", "connected", 0));
+        held.pn = Some(pn.clone());
+        held.devices[0].jid = pn.with_device(1);
+        assert_eq!(
+            state.apply_update(update(5, vec![held])),
+            GroupStateApply::Applied
+        );
+        let mut completing = participant("200002", "connected", 7);
+        completing.pn = Some(pn.clone());
+        completing.devices[0].jid = lid.with_device(1);
+        assert_eq!(
+            state.apply_update(update(5, vec![completing])),
+            GroupStateApply::Applied
+        );
+        let device = &state.snapshot().expect("snapshot").participants[0].devices[0];
+        assert_eq!(device.pid, Some(7));
+        assert_eq!(
+            device.jid,
+            pn.with_device(1),
+            "completion fills the PID, never the committed spelling"
+        );
+    }
+
+    #[test]
+    fn same_transaction_pid_completion_cannot_exceed_the_active_device_limit() {
+        let mut users: Vec<_> = (1..GROUP_CALL_MAX_PARTICIPANTS as u32)
+            .map(|index| participant(&format!("3{index:05}"), "connected", index))
+            .collect();
+        let mut multi = participant("400000", "connected", 100);
+        multi.devices.push(GroupCallDevice {
+            jid: Jid::new("400000", Server::Lid).with_device(2),
+            platform: Some("web".to_string()),
+            pid: None,
+            capability_version: None,
+            capability: Vec::new(),
+        });
+        users.push(multi.clone());
+        let mut state = GroupCallState::new("CALL", creator());
+        assert_eq!(
+            state.apply_update(update(5, users)),
+            GroupStateApply::Applied
+        );
+        let before = state.snapshot().cloned();
+
+        multi.devices[1].pid = Some(101);
+        assert_eq!(
+            state.apply_update(update(5, vec![multi])),
+            GroupStateApply::Stale,
+            "a 33rd active device is refused"
+        );
+        assert_eq!(
+            state.snapshot().cloned(),
+            before,
+            "and nothing is committed"
         );
     }
 

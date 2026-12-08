@@ -193,10 +193,6 @@ impl DirectCallHost for Client {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl GroupCallHost for Client {
-    async fn send_ack(&self, node: &wacore_binary::NodeRef<'_>) -> Result<(), CallError> {
-        self.send_ack_for(node, None).await.map_err(Into::into)
-    }
-
     fn sender_identity_role(&self) -> wacore::send::SenderIdentityRole {
         self.sending_identity_role()
     }

@@ -81,14 +81,12 @@ pub enum DeviceKeyPolicy {
     RequireAll,
 }
 
-/// Group-call capabilities on top of [`DirectCallHost`]: device discovery, multi-device Signal
-/// encryption and the typed transport ack some group stanzas need before slow work begins.
+/// Group-call capabilities on top of [`DirectCallHost`]: device discovery and multi-device Signal
+/// encryption. The typed ack a group update needs before its fan-out goes through
+/// [`DirectCallHost::send_node`] like every other stanza.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait GroupCallHost: DirectCallHost {
-    /// Send the generic transport `<ack>` for a received stanza now. Used when the engine must
-    /// acknowledge before a long operation (an epoch fan-out) and so owns that stanza's ack.
-    async fn send_ack(&self, node: &wacore_binary::NodeRef<'_>) -> Result<(), CallError>;
     /// The sender's identity role, which decides whether a pkmsg must carry `<device-identity>`.
     fn sender_identity_role(&self) -> wacore::send::SenderIdentityRole {
         wacore::send::SenderIdentityRole::Companion

@@ -382,20 +382,19 @@ impl DirectCallState {
             // is neither staged nor surfaced as a control for a call this client does not know.
             return PendingCallLinkBuffer::Buffered;
         }
-        if state
+        // Registration replays only rosters from the link's creator in the joined media, so a
+        // newer roster of another stream must not stand in for this one.
+        let retained: Vec<&GroupCallUpdate> = state
             .transitions
             .get(&update.call_id)
             .into_iter()
             .flatten()
-            .rev()
-            .find_map(|transition| match transition {
-                // Registration replays only rosters from the link's creator in the joined media,
-                // so a newer roster of another stream must not stand in for this one.
+            .filter_map(|transition| match transition {
                 PendingCallLinkTransition::Group(retained)
                     if retained.call_creator == update.call_creator
                         && retained.media == update.media =>
                 {
-                    Some(retained.transaction_id)
+                    Some(&**retained)
                 }
                 PendingCallLinkTransition::Group(_)
                 | PendingCallLinkTransition::WaitingRoom(_)
@@ -403,8 +402,27 @@ impl DirectCallState {
                 | PendingCallLinkTransition::Terminated { .. }
                 | PendingCallLinkTransition::Saturated => None,
             })
-            .is_some_and(|transaction_id| transaction_id >= update.transaction_id)
-        {
+            .collect();
+        // Suppress a roster that advances nothing replay would keep: an older roster can still
+        // bring the first or a newer relay allocation, and a same-transaction one can complete
+        // PIDs, both of which the registry accepts. Only an exact repeat of the same transaction
+        // is redundant.
+        let held_relay = retained
+            .iter()
+            .rev()
+            .find_map(|retained| retained.relay.as_ref());
+        let advances_relay = update.relay.as_ref().is_some_and(|incoming| {
+            held_relay.is_none_or(|held| {
+                incoming
+                    .transaction_id
+                    .is_some_and(|next| held.transaction_id.is_none_or(|previous| next > previous))
+            })
+        });
+        let redundant = retained.iter().any(|retained| {
+            retained.transaction_id > update.transaction_id
+                || (retained.transaction_id == update.transaction_id && *retained == update)
+        });
+        if redundant && !advances_relay {
             return PendingCallLinkBuffer::Buffered;
         }
         if !state.can_buffer_transition(
@@ -559,12 +577,18 @@ impl DirectCallState {
         let Some(generation) = self.call_registry.generation_of(call_id) else {
             return false;
         };
-        if !self.call_registry.group_creator_authorized_if_current(
-            call_id,
-            generation,
-            call_creator,
-            sender,
-        ) {
+        // Only a call-link join's generation is this deferred terminate's to claim: a same-id
+        // direct call registered while it waited answers to the ordinary terminate path.
+        if !self
+            .call_registry
+            .is_call_link_if_current(call_id, generation)
+            || !self.call_registry.group_creator_authorized_if_current(
+                call_id,
+                generation,
+                call_creator,
+                sender,
+            )
+        {
             return false;
         }
         self.call_registry.remove_if_current(call_id, generation)
@@ -592,6 +616,15 @@ impl DirectCallState {
         }
         if state.is_saturated(&room.call_id) {
             return PendingCallLinkBuffer::Saturated;
+        }
+        if state
+            .media
+            .as_ref()
+            .is_some_and(|media| *media != room.media)
+        {
+            // Another stream's waiting room for the joined call: registration discards it, so
+            // it must not spend the budget the joined stream's admission still needs.
+            return PendingCallLinkBuffer::Buffered;
         }
         // Replay drops a snapshot no newer than one already applied, so retaining a duplicate or
         // an older one only spends the bounded buffer that a real admission may still need.

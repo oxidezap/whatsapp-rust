@@ -1293,9 +1293,16 @@ async fn start_group_call(
     // epoch; fan out against the current roster so newly arrived participants receive it too.
     let retained_epoch =
         registry.pending_group_epoch_transaction_if_current(&call_id, registration.generation);
+    // Claimed like the update path's fan-out: a same-transaction `group_update` that repeats the
+    // request must not publish a second key for a transaction this startup already keyed.
     let group_epoch = if let Some(rekey_update) =
-        group_offer_epoch_update(&ack_update, &update, retained_epoch)
-    {
+        group_offer_epoch_update(&ack_update, &update, retained_epoch).filter(|rekey_update| {
+            registry.claim_group_rekey_if_current(
+                &call_id,
+                registration.generation,
+                rekey_update.transaction_id,
+            )
+        }) {
         // Keyed to the generation this startup owns, so a removed or replaced call fails before
         // anything is sent.
         let fanout = fanout_group_epoch_for_generation_host(
@@ -1491,8 +1498,15 @@ async fn start_call_link(
             // Alone in the call (we opened the link first): the service allocates the relay only
             // once someone else connects, so wait for them like WA Web's "Waiting for others"
             // instead of timing the relay out. The listener wakes on that roster or on the end.
+            // Self is matched by user and namespace, under either of our identities: a PN user
+            // part equal to some LID user part is someone else.
+            let own_pn = host.own_pn().map(|pn| pn.to_non_ad());
+            let own_lid_user = own_lid.to_non_ad();
             let alone = !update.participants.iter().any(|participant| {
-                participant.is_connected() && participant.jid.user != own_lid.user
+                let user = participant.jid.to_non_ad();
+                participant.is_connected()
+                    && user != own_lid_user
+                    && own_pn.as_ref().is_none_or(|own_pn| user != *own_pn)
             });
             if phase == Some(CallPhase::Connecting) && !alone {
                 let update = match wacore::runtime::timeout(
@@ -3226,6 +3240,23 @@ impl GroupRekeyTeardown {
     }
 }
 
+/// Send the call-scoped terminate that abandons a group setup. Callers hold the call-id lane
+/// across it so a replacement cannot register in between; the deadline keeps a stalled write from
+/// holding that lane.
+async fn leave_group_call_bounded(client: &dyn DirectCallHost, call_id: &str, call_creator: &Jid) {
+    let target = Jid::new(call_id, Server::Call);
+    if wacore::runtime::timeout(
+        &*client.runtime(),
+        super::group_control::CALL_SERVICE_REQUEST_TIMEOUT,
+        send_answer_terminate(client, call_id, &target, call_creator),
+    )
+    .await
+    .is_err()
+    {
+        warn!("voip: terminate for abandoned group setup {call_id} did not complete");
+    }
+}
+
 fn claim_group_rekey_generation(
     client: &dyn DirectCallHost,
     call_id: &str,
@@ -3267,8 +3298,7 @@ impl Drop for GroupRekeyTeardown {
             runtime
                 .spawn(Box::pin(async move {
                     let _transition = transition;
-                    let target = Jid::new(&call_id, Server::Call);
-                    send_answer_terminate(&*client, &call_id, &target, &call_creator).await;
+                    leave_group_call_bounded(&*client, &call_id, &call_creator).await;
                 }))
                 .detach();
             return;
@@ -3279,8 +3309,7 @@ impl Drop for GroupRekeyTeardown {
                 if !claim_group_rekey_generation(&*client, &call_id, generation) {
                     return;
                 }
-                let target = Jid::new(&call_id, Server::Call);
-                send_answer_terminate(&*client, &call_id, &target, &call_creator).await;
+                leave_group_call_bounded(&*client, &call_id, &call_creator).await;
             }))
             .detach();
     }
@@ -3345,8 +3374,7 @@ impl Drop for GroupOfferTeardown {
                 {
                     return;
                 }
-                let target = Jid::new(&call_id, Server::Call);
-                send_answer_terminate(&*client, &call_id, &target, &call_creator).await;
+                leave_group_call_bounded(&*client, &call_id, &call_creator).await;
             }))
             .detach();
     }

@@ -2421,6 +2421,96 @@ mod tests {
 
     #[cfg(feature = "voip-control")]
     #[tokio::test]
+    async fn other_media_waiting_rooms_do_not_spend_an_audio_join_budget() {
+        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        let creator = Jid::new("333333333333333", Server::Lid);
+        let call_id = "OTHER-MEDIA-WAITING-ROOM";
+        let sender = creator.clone().with_device(1);
+        let pending = client
+            .voip_state()
+            .direct
+            .begin_call_link_join_for(CallLinkMedia::Audio);
+        for transaction_id in 1..=(MAX_PENDING_CALL_LINK_TRANSITIONS as u32 + 8) {
+            let room = WaitingRoom::builder()
+                .call_id(call_id.to_string())
+                .call_creator(creator.clone())
+                .link_token("TEST-CALL-LINK".to_string())
+                .media(CallLinkMedia::Video)
+                .enabled(true)
+                .is_admin(false)
+                .transaction_id(transaction_id)
+                .users(Vec::new())
+                .build();
+            assert_eq!(
+                client.buffer_pending_call_link_waiting_room(&room, &sender),
+                PendingCallLinkBuffer::Buffered
+            );
+        }
+        assert_eq!(pending_link_updates(&client).await.entries, 0);
+        drop(pending);
+    }
+
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn an_older_roster_bringing_the_first_relay_is_staged() {
+        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        let creator = Jid::new("333333333333333", Server::Lid);
+        let call_id = "OLDER-ROSTER-RELAY";
+        let local_device = Jid::new("111111111111111", Server::Lid).with_device(1);
+        let mut participant = GroupCallParticipant::new(
+            local_device.to_non_ad(),
+            vec![GroupCallDevice::new(local_device)],
+        );
+        participant.state = Some("connected".to_string());
+        let relay = GroupCallRelay::builder()
+            .transaction_id(1)
+            .self_pid(1)
+            .uuid("TEST-RELAY".to_string())
+            .participant_uuid("TEST-PARTICIPANT".to_string())
+            .attribute_padding(false)
+            .warp_mi_tag_len(4)
+            .key(vec![7; 32])
+            .tokens(vec![vec![9; 16]])
+            .endpoints(Vec::new())
+            .build();
+        let roster = |transaction_id: u32, relay: Option<GroupCallRelay>| {
+            let mut update = GroupCallUpdate::builder()
+                .call_id(call_id.to_string())
+                .call_creator(creator.clone())
+                .transaction_id(transaction_id)
+                .media("audio".to_string())
+                .connected_limit(32)
+                .joinable(true)
+                .av_upgradable(true)
+                .rekey_requested(false)
+                .participants(vec![participant.clone()])
+                .build();
+            update.relay = relay;
+            update
+        };
+        let creator_sender = creator.clone().with_device(1);
+        let pending = client.begin_call_link_join();
+        for update in [
+            roster(9, None),
+            roster(8, Some(relay.clone())),
+            roster(8, Some(relay)),
+            roster(9, None),
+        ] {
+            assert_eq!(
+                client.buffer_pending_call_link_update(&update, &creator_sender),
+                PendingCallLinkBuffer::Buffered
+            );
+        }
+        assert_eq!(
+            pending_link_updates(&client).await.entries,
+            2,
+            "the older roster's first relay is kept; repeats that advance nothing are not"
+        );
+        drop(pending);
+    }
+
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
     async fn a_newer_roster_for_other_media_does_not_hide_the_admission_roster() {
         let (client, _transport) = crate::test_utils::create_iq_test_client().await;
         let creator = Jid::new("333333333333333", Server::Lid);
@@ -2638,6 +2728,14 @@ mod tests {
             .register_call_link_session(session, None, CallLinkMedia::Audio, "TEST-CALL-LINK")
             .await
             .expect("duplicates of one snapshot must not saturate the join");
+        assert_eq!(
+            client
+                .call_registry()
+                .group_state_if_current(call_id, generation)
+                .and_then(|state| state.waiting_room().and_then(|room| room.transaction_id)),
+            Some(1),
+            "deduplication keeps the snapshot it saw first"
+        );
         drop(pending);
         client
             .call_registry()
