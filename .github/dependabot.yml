@@ -47,6 +47,12 @@ updates:
     ignore:
       - dependency-name: zstd
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # sqlite-wasm-rs must unify with the copy Diesel depends on (the direct
+      # edge only selects its wasm-bindgen hooks), and Diesel 2.4 caps that
+      # range at <0.7. A 0.7 bump splits the graph into two versions and
+      # breaks the wasm consumers. Bump by hand once Diesel accepts 0.7.
+      - dependency-name: sqlite-wasm-rs
+        update-types: ["version-update:semver-major"]
 
   # Not previously configured, and the workflows show it: actions/cache is
   # pinned at both v4 and v5, upload-artifact at v4, v7 and a bare SHA. One
