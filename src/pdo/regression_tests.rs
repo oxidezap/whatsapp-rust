@@ -655,7 +655,7 @@ fn placeholder_response_with_message(
 ) -> PlaceholderResponse {
     let mut web = make_web_msg(
         &info.source.chat.to_string(),
-        false,
+        info.source.is_from_me,
         &info.id,
         Some(&info.source.sender.to_string()),
     );
@@ -686,6 +686,15 @@ async fn recovered_chat_theme_setting_publishes(device_sent: bool) {
     use wacore::types::events::Event;
 
     let (client, info) = client_with_session().await;
+    // A device-sent setting was sent by this account, so the fixture must
+    // carry that identity too, not just the wrapper.
+    let info = if device_sent {
+        let mut info = (*info).clone();
+        info.source.is_from_me = true;
+        Arc::new(info)
+    } else {
+        info
+    };
     let request_id = send_automatic(&client, &info).await;
     let (handler, rx) = ChannelEventHandler::new();
     client.core.event_bus.subscribe_handler(handler).detach();
@@ -728,5 +737,5 @@ async fn recovered_chat_theme_setting_publishes(device_sent: bool) {
     assert_eq!(update.setting_timestamp_ms, Some(1_766_847_151_123));
     assert!(!update.clear_theme);
     assert_eq!(update.theme.as_ref(), Some(&theme));
-    assert!(!update.is_from_me);
+    assert_eq!(update.is_from_me, device_sent);
 }
