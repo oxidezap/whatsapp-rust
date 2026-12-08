@@ -4710,9 +4710,15 @@ impl Client {
             .await
         {
             Ok(report) if report.all_synced() => {}
+            Ok(report) if !report.fatal.is_empty() => {
+                // Permanent refusal: repeating the snapshot would only
+                // re-ask. Keep the claim spent.
+                log::warn!("regular_high replay refused; WASA root still missing");
+                return Err(error);
+            }
             Ok(_) => {
-                // Incomplete (offline, partial): the claim spent a snapshot
-                // that proved nothing, so release it for the next send
+                // Incomplete but retryable (offline, partial): the snapshot
+                // proved nothing, so release the claim for the next send
                 // instead of disabling recovery for this client's life.
                 self.wasa().release_resync();
                 log::warn!("regular_high replay did not complete; WASA root still missing");

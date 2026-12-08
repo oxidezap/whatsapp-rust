@@ -2011,6 +2011,16 @@ pub struct WasaApplyResult {
 }
 
 impl WasaRootState {
+    fn rejected() -> WasaTransitionOutcome {
+        WasaTransitionOutcome {
+            accepted: false,
+            new_state: None,
+            upsert_secrets: Vec::new(),
+            retire_secrets: Vec::new(),
+            active_secret: None,
+        }
+    }
+
     /// Single shared transition for AppState sync and live `RootSecretDistributeMessage`.
     ///
     /// - AppState selects only explicit `is_active` (`Status::ACTIVE`) entries,
@@ -2042,13 +2052,7 @@ impl WasaRootState {
                     .zip(action_max_epoch)
                     .is_some_and(|(current, incoming)| incoming < current);
                 if replayed || stale_epoch {
-                    return WasaTransitionOutcome {
-                        accepted: false,
-                        new_state: None,
-                        upsert_secrets: Vec::new(),
-                        retire_secrets: Vec::new(),
-                        active_secret: None,
-                    };
+                    return Self::rejected();
                 }
 
                 let mut selected: Option<(&str, i64, &MessageSecret)> = None;
@@ -2134,35 +2138,17 @@ impl WasaRootState {
                 live_ts,
             } => {
                 if root_id.is_empty() {
-                    return WasaTransitionOutcome {
-                        accepted: false,
-                        new_state: None,
-                        upsert_secrets: Vec::new(),
-                        retire_secrets: Vec::new(),
-                        active_secret: None,
-                    };
+                    return Self::rejected();
                 }
                 if let Some(cur) = existing {
                     if cur.live_ts.is_some_and(|cur_ts| *live_ts <= cur_ts) {
-                        return WasaTransitionOutcome {
-                            accepted: false,
-                            new_state: None,
-                            upsert_secrets: Vec::new(),
-                            retire_secrets: Vec::new(),
-                            active_secret: None,
-                        };
+                        return Self::rejected();
                     }
                     if cur.history.retired.contains(root_id)
                         || (cur.history.known.contains_key(root_id)
                             && cur.active.as_ref().is_none_or(|a| a.root_id != *root_id))
                     {
-                        return WasaTransitionOutcome {
-                            accepted: false,
-                            new_state: None,
-                            upsert_secrets: Vec::new(),
-                            retire_secrets: Vec::new(),
-                            active_secret: None,
-                        };
+                        return Self::rejected();
                     }
                 }
 
