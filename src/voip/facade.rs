@@ -1295,14 +1295,14 @@ async fn start_group_call(
         registry.pending_group_epoch_transaction_if_current(&call_id, registration.generation);
     // Claimed like the update path's fan-out: a same-transaction `group_update` that repeats the
     // request must not publish a second key for a transaction this startup already keyed.
-    let group_epoch = if let Some(rekey_update) =
-        group_offer_epoch_update(&ack_update, &update, retained_epoch).filter(|rekey_update| {
-            registry.claim_group_rekey_if_current(
-                &call_id,
-                registration.generation,
-                rekey_update.transaction_id,
-            )
-        }) {
+    let group_epoch = if let Some(rekey_update) = claim_group_offer_rekey(
+        &registry,
+        &call_id,
+        registration.generation,
+        &ack_update,
+        &update,
+        retained_epoch,
+    ) {
         // Keyed to the generation this startup owns, so a removed or replaced call fails before
         // anything is sent.
         let fanout = fanout_group_epoch_for_generation_host(
@@ -1644,6 +1644,28 @@ fn ensure_group_offer_media(
             "group offer ack changed the requested media mode".to_string(),
         ))
     }
+}
+
+/// The roster a group call's startup keys for its offer ack's rekey request, claimed for this
+/// generation. A roster with a connected device still missing its PID is not keyed here: the
+/// fan-out would skip that device and the claim would retire the request. It is parked instead,
+/// and the update that completes the PIDs answers it.
+fn claim_group_offer_rekey<'a>(
+    registry: &wacore::voip_control::registry::CallRegistry,
+    call_id: &str,
+    generation: u64,
+    ack_update: &GroupCallUpdate,
+    current_update: &'a GroupCallUpdate,
+    retained_epoch: Option<u32>,
+) -> Option<&'a GroupCallUpdate> {
+    let rekey_update = group_offer_epoch_update(ack_update, current_update, retained_epoch)?;
+    if !rekey_update.connected_pids_complete() {
+        registry.defer_group_rekey_if_current(call_id, generation, rekey_update.transaction_id);
+        return None;
+    }
+    registry
+        .claim_group_rekey_if_current(call_id, generation, rekey_update.transaction_id)
+        .then_some(rekey_update)
 }
 
 fn group_offer_epoch_update<'a>(
@@ -6396,6 +6418,59 @@ mod tests {
         assert!(group_offer_epoch_update(&ack, &current, Some(4)).is_some());
         assert!(group_offer_epoch_update(&ack, &current, Some(5)).is_none());
         assert!(group_offer_epoch_update(&ack, &current, Some(6)).is_none());
+    }
+
+    /// A startup roster with a connected device still missing its PID is not keyed: the request is
+    /// parked for the update that completes the PIDs instead of being claimed and retired.
+    #[test]
+    fn group_offer_rekey_waits_for_every_connected_pid() {
+        use wacore::types::group_call::{GroupCallDevice, GroupCallParticipant};
+        let registry = wacore::voip_control::registry::CallRegistry::new();
+        let creator = Jid::new("111111111111111", Server::Lid);
+        let mut late = GroupCallParticipant::new(
+            Jid::new("222222222222222", Server::Lid),
+            vec![GroupCallDevice::new(
+                Jid::new("222222222222222", Server::Lid).with_device(1),
+            )],
+        );
+        late.state = Some("connected".to_string());
+        let ack = GroupCallUpdate::builder()
+            .call_id("GROUP-CALL".to_string())
+            .call_creator(creator.clone())
+            .transaction_id(5)
+            .media("audio".to_string())
+            .connected_limit(32)
+            .joinable(true)
+            .av_upgradable(true)
+            .rekey_requested(true)
+            .participants(vec![late])
+            .build();
+        let mut session = wacore::voip_control::CallSession::new_outgoing(
+            "GROUP-CALL",
+            Jid::new("GROUP-CALL", Server::Call),
+            creator,
+        );
+        session.group = Some(ack.clone());
+        let generation = registry.insert_group(session);
+
+        assert!(
+            claim_group_offer_rekey(&registry, "GROUP-CALL", generation, &ack, &ack, None)
+                .is_none(),
+            "no key while a connected device has no PID"
+        );
+        assert!(
+            registry.take_deferred_group_rekey_if_current("GROUP-CALL", generation, 5),
+            "the request is parked, not retired"
+        );
+
+        let mut complete = ack.clone();
+        complete.participants[0].devices[0].pid = Some(3);
+        assert_eq!(
+            claim_group_offer_rekey(&registry, "GROUP-CALL", generation, &ack, &complete, None)
+                .map(|update| update.transaction_id),
+            Some(5),
+            "a complete roster is keyed"
+        );
     }
 
     /// An accepted ack may arrive with neither update-plane integer and still request a rekey.

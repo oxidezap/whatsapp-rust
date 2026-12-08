@@ -1148,13 +1148,7 @@ fn ready_rekey_roster(
     roster: wacore::types::group_call::GroupCallUpdate,
     generation: u64,
 ) -> Option<wacore::types::group_call::GroupCallUpdate> {
-    let complete = roster
-        .participants
-        .iter()
-        .filter(|participant| participant.is_connected())
-        .flat_map(|participant| &participant.devices)
-        .all(|device| device.pid.is_some());
-    if complete {
+    if roster.connected_pids_complete() {
         Some(roster)
     } else {
         registry.defer_group_rekey_if_current(&roster.call_id, generation, roster.transaction_id);
