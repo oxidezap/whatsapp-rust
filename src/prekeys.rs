@@ -612,7 +612,51 @@ impl Client {
     /// Cold bootstrap asks for the identity alone, as WhatsApp Web does before
     /// trusting an unknown contact's signed device list. Since 2026-12-07 the
     /// server answers the old single-primary pre-key fetch for this with 400.
+    ///
+    /// A refusal or a malformed answer still falls back to that fetch: a
+    /// server that does not speak the identity query (the E2E mock among
+    /// them) refuses it for contacts that plainly exist, and the signed
+    /// bundle authenticates the same anchor. Throttling and faults do not
+    /// fall back, and a fallback that also fails returns the identity
+    /// query's verdict, so a refused contact stays missing.
     async fn query_account_identity_key(
+        &self,
+        primary: &Jid,
+    ) -> Result<[u8; 32], AdvIdentityQueryError> {
+        match self.query_identity_key_only(primary).await {
+            Ok(key) => Ok(key),
+            Err(error)
+                if matches!(
+                    error,
+                    AdvIdentityQueryError::Bundle(ref bundle)
+                        if matches!(**bundle, AdvPrimaryBundleError::Missing)
+                ) || matches!(
+                    error,
+                    AdvIdentityQueryError::Iq(ref iq)
+                        if matches!(
+                            **iq,
+                            crate::request::IqError::ParseError(_)
+                                | crate::request::IqError::UnexpectedResponseType { .. }
+                        )
+                ) || matches!(
+                    error,
+                    AdvIdentityQueryError::Identity(ref identity)
+                        if matches!(
+                            **identity,
+                            wacore::iq::prekeys::IdentityKeyUserError::Malformed
+                        )
+                ) =>
+            {
+                match self.query_adv_account_identity(primary, None).await {
+                    Ok(key) => Ok(key),
+                    Err(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn query_identity_key_only(
         &self,
         primary: &Jid,
     ) -> Result<[u8; 32], AdvIdentityQueryError> {

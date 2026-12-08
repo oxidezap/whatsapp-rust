@@ -396,7 +396,25 @@ async fn answer(client: &Arc<Client>, id: &str, primary: &Jid, account: &KeyPair
         .await;
 }
 
-/// Concurrent callers share both success and a per-user refusal without a second IQ.
+/// Answer the signed-bundle fallback a refused identity query spends, refusing it too.
+async fn answer_fallback_refusal(
+    client: &Arc<Client>,
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    primary: &Jid,
+) {
+    let fallback = decode_sent_iq(transport, 1).await;
+    let id = fallback
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    answer(client, &id, primary, &account, false).await;
+}
+
+/// Concurrent callers share both success and a per-user refusal without refetching per caller.
+/// A refusal spends one shared fallback fetch of the signed primary bundle.
 #[tokio::test]
 async fn adv_bootstrap_shares_success_and_refusal_without_refetching() {
     for valid in [true, false] {
@@ -409,6 +427,9 @@ async fn adv_bootstrap_shares_success_and_refusal_without_refetching() {
         wait_for_joiner(&client).await;
         let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
         answer(&client, &id, &primary, &account, valid).await;
+        if !valid {
+            answer_fallback_refusal(&client, &transport, &primary).await;
+        }
         let first = leader.await.unwrap();
         let second = joined.await.unwrap();
         assert_eq!(first.is_ok(), valid);
@@ -416,7 +437,7 @@ async fn adv_bootstrap_shares_success_and_refusal_without_refetching() {
         if valid {
             assert_eq!(first.unwrap(), second.unwrap());
         }
-        assert_eq!(transport.sent_count(), 1);
+        assert_eq!(transport.sent_count(), if valid { 1 } else { 2 });
         let persisted = client
             .persistence_manager
             .backend()
@@ -684,6 +705,9 @@ async fn cold_bootstrap_maps_only_refusals_to_a_missing_primary() {
                     .build(),
             ))
             .await;
+        if refusal {
+            answer_fallback_refusal(&client, &transport, &primary).await;
+        }
         let error = leader.await.unwrap().unwrap_err();
         assert_eq!(
             error
@@ -735,6 +759,9 @@ async fn cold_bootstrap_treats_a_whole_iq_refusal_as_that_contact_missing() {
                     .build(),
             ))
             .await;
+        if refusal {
+            answer_fallback_refusal(&client, &transport, &primary).await;
+        }
         let error = leader.await.unwrap().unwrap_err();
         assert_eq!(
             error
@@ -745,4 +772,45 @@ async fn cold_bootstrap_treats_a_whole_iq_refusal_as_that_contact_missing() {
         );
         client.signal_shutdown_sync();
     }
+}
+
+/// A server that does not speak the identity query refuses it for a contact
+/// that exists; the signed primary bundle then anchors the same trust.
+#[tokio::test]
+async fn cold_bootstrap_falls_back_to_the_signed_bundle_when_identity_is_refused() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000192");
+    let leader = request(&client, primary.with_device(7));
+    let iq = decode_sent_iq(&transport, 0).await;
+    let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    client
+        .process_node(node_to_owned_ref(
+            &NodeBuilder::new("iq")
+                .attr("id", id.as_str())
+                .attr("type", "error")
+                .attr("from", "s.whatsapp.net")
+                .children([NodeBuilder::new("error")
+                    .attr("code", "400")
+                    .attr("text", "bad-request")
+                    .build()])
+                .build(),
+        ))
+        .await;
+    let fallback = decode_sent_iq(&transport, 1).await;
+    let fallback_id = fallback
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    answer(&client, &fallback_id, &primary, &account, true).await;
+    let key = leader.await.unwrap().unwrap();
+    assert_eq!(key, *account.public_key.public_key_bytes());
+    assert_eq!(
+        client.cached_adv_account_identity(&primary).await.unwrap(),
+        Some(key)
+    );
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
 }

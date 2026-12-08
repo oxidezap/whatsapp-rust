@@ -279,6 +279,7 @@ voip-relay-native = [
     "tokio-runtime",
     "tokio/macros",
     "tokio/net",
+    "dep:rcgen",
     "dep:rtc-dtls",
     "dep:rtc-sctp",
     "dep:rtc-datachannel",
@@ -319,6 +320,11 @@ rand = { workspace = true }
 # rather than at compile time. `crypto-ring` (the default) rather
 # than aws-lc-rs because `ring` is already compiled here for rustls, via the websocket transport and
 # the HTTP client, so the media stack costs no new crypto crate.
+# Named directly only to pin the DTLS self-signed certificate's signature
+# algorithm: rcgen's default key pair is P-384 since 0.14.11, which rtc-dtls
+# cannot import as a signing key. Already in the tree under rtc-dtls, with
+# the same ring backend it selects there.
+rcgen = { version = "0.14", optional = true, default-features = false, features = ["ring"] }
 rtc-datachannel = { version = "=0.21.1", optional = true }
 rtc-dtls = { version = "=0.21.1", optional = true, default-features = false, features = [
     "crypto-ring",
