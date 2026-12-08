@@ -1159,12 +1159,6 @@ impl CallRegistry {
             .0
     }
 
-    /// Take the rekey request an initial `offer` ack left outstanding for this call generation.
-    ///
-    /// A transaction-zero ack cannot carry a fan-out, so its request is parked when the ack is
-    /// admitted and answered by the first fresh ordered roster on the update path. Consumed
-    /// exactly once, and only while `generation` still owns the call-id: a superseded or
-    /// removed generation hands nothing out.
     /// Park a same-transaction rekey request until that roster's PIDs are complete; see
     /// [`GroupCallState::defer_rekey`].
     pub fn defer_group_rekey_if_current(
@@ -1197,6 +1191,12 @@ impl CallRegistry {
             .is_some_and(|group| group.take_deferred_rekey(transaction_id))
     }
 
+    /// Take the rekey request an initial `offer` ack left outstanding for this call generation.
+    ///
+    /// A transaction-zero ack cannot carry a fan-out, so its request is parked when the ack is
+    /// admitted and answered by the first fresh ordered roster on the update path. Consumed
+    /// exactly once, and only while `generation` still owns the call-id: a superseded or
+    /// removed generation hands nothing out.
     pub fn take_group_rekey_request_if_current(&self, call_id: &str, generation: u64) -> bool {
         let mut map = self.active_calls();
         let Some(entry) = map

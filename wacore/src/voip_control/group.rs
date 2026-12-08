@@ -291,9 +291,20 @@ impl GroupCallState {
     }
 
     /// Take a request parked by [`Self::defer_rekey`] for exactly `transaction_id`. A request
-    /// parked for another transaction is dropped: a newer roster carries its own.
+    /// parked for an older transaction is dropped, since a newer roster carries its own; one
+    /// parked for a newer transaction stays for that roster.
     pub fn take_deferred_rekey(&mut self, transaction_id: u32) -> bool {
-        self.deferred_rekey.take() == Some(transaction_id)
+        match self.deferred_rekey {
+            Some(parked) if parked == transaction_id => {
+                self.deferred_rekey = None;
+                true
+            }
+            Some(parked) if parked < transaction_id => {
+                self.deferred_rekey = None;
+                false
+            }
+            _ => false,
+        }
     }
 
     /// Claim the fan-out that answers a rekey requested at `transaction_id`. True at most once
@@ -1098,7 +1109,11 @@ mod tests {
             "and a newer roster dropped it"
         );
         state.defer_rekey(5);
-        assert!(state.take_deferred_rekey(5));
+        assert!(
+            !state.take_deferred_rekey(4),
+            "an older roster does not answer it"
+        );
+        assert!(state.take_deferred_rekey(5), "and does not drop it");
         assert!(!state.take_deferred_rekey(5), "taken exactly once");
     }
 
