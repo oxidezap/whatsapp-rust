@@ -104,7 +104,7 @@ async fn hosted_and_ordinary_companions_share_one_canonical_cold_bootstrap() {
         let iq = decode_sent_iq(&transport, 0).await;
         let node = iq.get();
         let requested = node
-            .get_optional_child("identity")
+            .get_optional_child("key")
             .unwrap()
             .get_optional_child("user")
             .unwrap()
@@ -396,7 +396,7 @@ async fn answer(client: &Arc<Client>, id: &str, primary: &Jid, account: &KeyPair
         .await;
 }
 
-/// Answer the signed-bundle fallback a refused identity query spends, refusing it too.
+/// Answer the identity-query fallback a refused bundle fetch spends, refusing it too.
 async fn answer_fallback_refusal(
     client: &Arc<Client>,
     transport: &Arc<crate::transport::mock::CapturingMockTransport>,
@@ -414,7 +414,7 @@ async fn answer_fallback_refusal(
 }
 
 /// Concurrent callers share both success and a per-user refusal without refetching per caller.
-/// A refusal spends one shared fallback fetch of the signed primary bundle.
+/// A refusal spends one shared identity-query fallback.
 #[tokio::test]
 async fn adv_bootstrap_shares_success_and_refusal_without_refetching() {
     for valid in [true, false] {
@@ -723,7 +723,7 @@ async fn cold_bootstrap_maps_only_refusals_to_a_missing_primary() {
             !refusal,
             "code {code}: {error}"
         );
-        // Only a refusal spends the signed-bundle fallback IQ.
+        // Only a refusal spends the identity-query fallback IQ.
         assert_eq!(
             transport.sent_count(),
             if refusal { 2 } else { 1 },
@@ -776,7 +776,7 @@ async fn cold_bootstrap_treats_a_whole_iq_refusal_as_that_contact_missing() {
             refusal,
             "code {code} backoff {backoff:?}: {error}"
         );
-        // Throttling and faults must not spend the signed-bundle fallback IQ.
+        // Throttling and faults must not spend the identity-query fallback IQ.
         assert_eq!(
             transport.sent_count(),
             if refusal { 2 } else { 1 },
@@ -786,10 +786,10 @@ async fn cold_bootstrap_treats_a_whole_iq_refusal_as_that_contact_missing() {
     }
 }
 
-/// A server that does not speak the identity query refuses it for a contact
-/// that exists; the signed primary bundle then anchors the same trust.
+/// A server that refuses the single-primary bundle fetch (the real server
+/// since 2026-12-07) still anchors the contact through the identity query.
 #[tokio::test]
-async fn cold_bootstrap_falls_back_to_the_signed_bundle_when_identity_is_refused() {
+async fn cold_bootstrap_falls_back_to_the_identity_query_when_bundle_is_refused() {
     let (client, transport) = create_iq_test_client().await;
     let primary = Jid::lid("100000000000192");
     let leader = request(&client, primary.with_device(7));
@@ -827,10 +827,10 @@ async fn cold_bootstrap_falls_back_to_the_signed_bundle_when_identity_is_refused
     client.signal_shutdown_sync();
 }
 
-/// A malformed identity answer reaches the fallback through the IQ parser,
-/// not just a refusal: no `<list>` at all, and a short `<identity>`.
+/// A malformed bundle answer reaches the identity fallback through the IQ
+/// parser, not just a refusal: no `<list>` at all, and a short `<identity>`.
 #[tokio::test]
-async fn cold_bootstrap_falls_back_to_the_signed_bundle_when_identity_is_malformed() {
+async fn cold_bootstrap_falls_back_to_the_identity_query_when_bundle_is_malformed() {
     for malformed in ["missing-list", "short-identity"] {
         let (client, transport) = create_iq_test_client().await;
         let primary = Jid::lid("100000000000193");
