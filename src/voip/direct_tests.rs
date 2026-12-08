@@ -2292,7 +2292,7 @@ async fn a_relay_only_rekey_waits_for_every_connected_pid() {
     session.group = Some(roster);
     host.call_registry().insert_group(session);
 
-    let update = |id: &str, second_pid: Option<&str>, relay: bool| {
+    let update = |id: &str, second_pid: Option<&str>, relay: bool, rekey: bool| {
         let mut device = NodeBuilder::new("device").attr("jid", group_peer().with_device(1));
         if let Some(pid) = second_pid {
             device = device.attr("pid", pid);
@@ -2303,7 +2303,7 @@ async fn a_relay_only_rekey_waits_for_every_connected_pid() {
                 .attr("connected-limit", "32")
                 .attr("media", "audio")
                 .attr("joinable", "1")
-                .attr("rekey", "1")
+                .attr("rekey", if rekey { "1" } else { "0" })
                 .children([
                     NodeBuilder::new("user")
                         .attr("jid", peer())
@@ -2367,7 +2367,7 @@ async fn a_relay_only_rekey_waits_for_every_connected_pid() {
             .build()
     };
 
-    let relay_only = update("RELAY-ONLY", None, true);
+    let relay_only = update("RELAY-ONLY", None, true, true);
     direct::ingest_call(host.clone(), &relay_only.as_node_ref())
         .await
         .expect("ingest relay-only update");
@@ -2376,7 +2376,8 @@ async fn a_relay_only_rekey_waits_for_every_connected_pid() {
         "no key while a connected device has no PID"
     );
 
-    let completes = update("PID-COMPLETION", Some("3"), false);
+    // No rekey flag of its own: only the parked request can key it.
+    let completes = update("PID-COMPLETION", Some("3"), false, false);
     direct::ingest_call(host.clone(), &completes.as_node_ref())
         .await
         .expect("ingest PID completion");
