@@ -193,15 +193,8 @@ pub(crate) async fn answer_group_invite(
     else {
         return Err(CallError::NotAnOffer);
     };
-    let Some(group) = incoming.group.as_deref() else {
+    if incoming.group.is_none() {
         return Err(CallError::Media("offer is not an active group invitation"));
-    };
-    // The same check the media accept makes: the answer states a media mode, and the offer's
-    // signaling and roster must agree on which one.
-    if (group.media == "video") != *is_video {
-        return Err(CallError::Response(
-            "group offer signaling and roster media modes differ".to_string(),
-        ));
     }
     let registry = host.call_registry();
     let Some(retained_generation) = incoming.ringing_generation() else {
@@ -212,6 +205,18 @@ pub(crate) async fn answer_group_invite(
         .ok_or(CallError::CallEndedDuringSetup)?;
     if generation != retained_generation {
         return Err(CallError::CallEndedDuringSetup);
+    }
+    // The same check the media accept makes, against the same current roster: the answer states
+    // a media mode, and the offer's signaling and roster must agree on which one. A newer roster
+    // for this ringing generation can correct the one the offer carried.
+    let group = registry
+        .group_state_if_current(call_id, generation)
+        .and_then(|state| state.snapshot().cloned())
+        .ok_or(CallError::CallEndedDuringSetup)?;
+    if (group.media == "video") != *is_video {
+        return Err(CallError::Response(
+            "group offer signaling and roster media modes differ".to_string(),
+        ));
     }
     let id = host.generate_request_id();
     let node = if accept {

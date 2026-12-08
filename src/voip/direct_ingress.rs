@@ -765,7 +765,9 @@ impl Drop for PendingOffer {
 pub enum AckOwnership {
     /// The host sends its usual generic `<ack>`.
     Host,
-    /// The engine sent (or deliberately withheld) a typed ack; the host must not ack.
+    /// The host must not send its own ack: ingress already acknowledged the stanza (with the
+    /// typed ack it needs, or with an early generic ack before a long epoch fan-out) or
+    /// deliberately withheld the ack.
     Engine,
 }
 
@@ -821,6 +823,9 @@ pub(crate) async fn apply_video_state(
     let mut outcome = VideoStateIngress {
         dispatch: false,
         ack: AckOwnership::Host,
+    };
+    let live = || {
+        host.call_state().ensure_epoch(epoch).is_ok() && (!check_connection || host.is_connected())
     };
     let CallAction::VideoState {
         state, orientation, ..
@@ -903,8 +908,9 @@ pub(crate) async fn apply_video_state(
     };
     if let Some(sender) = group_sender {
         // Sending the ACK crosses a transport await. Reauthorize the sender
-        // against the current roster before publishing participant-scoped state.
-        let participant = acked
+        // against the current roster before publishing participant-scoped state, and only while
+        // the host that received the stanza is still the live one.
+        let participant = (acked && live())
             .then(|| {
                 registry.canonical_group_participant_if_current(
                     call_id,
@@ -955,11 +961,9 @@ pub(crate) async fn apply_video_state(
         }
         return outcome;
     }
-    let live =
-        host.call_state().ensure_epoch(epoch).is_ok() && (!check_connection || host.is_connected());
     // Only a terminal state still applies locally (below) once the host is gone: it tears video
     // down and sends nothing.
-    let mut transition_current = acked && live && registry.is_current(call_id, generation);
+    let mut transition_current = acked && live() && registry.is_current(call_id, generation);
     let transition = if transition_current
         || matches!(
             state,
@@ -1013,6 +1017,8 @@ pub(crate) async fn apply_video_state(
                         warn!("call: failed to answer concurrent video upgrade: {e}");
                         transition_current = false;
                     }
+                    // The write can outlast the host or the generation: stop signaling then.
+                    transition_current &= live() && registry.is_current(call_id, generation);
                 }
                 if transition_current {
                     let enabled = build_video_state(&VideoStateParams {
@@ -1032,6 +1038,7 @@ pub(crate) async fn apply_video_state(
                         warn!("call: failed to announce accepted video upgrade: {e}");
                         transition_current = false;
                     }
+                    transition_current &= live() && registry.is_current(call_id, generation);
                 }
                 if !transition_current {
                     if !registry.run_video_teardown(call_id, generation) {
