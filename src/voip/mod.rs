@@ -32,6 +32,9 @@ compile_error!(
 );
 
 pub mod audio;
+pub(crate) mod call_ingress;
+pub(crate) mod call_link;
+pub(crate) mod call_link_pending;
 pub mod direct;
 mod direct_client;
 pub(crate) mod direct_control;
@@ -41,6 +44,7 @@ mod direct_tests;
 pub mod driver;
 mod events;
 pub mod facade;
+pub(crate) mod group_control;
 pub mod registry;
 pub mod session;
 mod state;

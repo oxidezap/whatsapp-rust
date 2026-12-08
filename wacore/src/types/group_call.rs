@@ -281,6 +281,18 @@ pub struct GroupCallUpdate {
     pub relay: Option<GroupCallRelay>,
 }
 
+impl GroupCallUpdate {
+    /// Whether every device of a connected participant has a PID, so a key fanned out for this
+    /// roster reaches all of them.
+    pub fn connected_pids_complete(&self) -> bool {
+        self.participants
+            .iter()
+            .filter(|participant| participant.is_connected())
+            .flat_map(|participant| &participant.devices)
+            .all(|device| device.pid.is_some())
+    }
+}
+
 impl crate::stats::HeapSize for GroupCallUpdate {
     fn heap_bytes(&self) -> usize {
         use crate::stats::HeapSize;

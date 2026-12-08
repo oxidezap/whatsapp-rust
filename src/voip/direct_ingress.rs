@@ -1,5 +1,6 @@
 //! Direct-call ingress shared by the native dispatcher and external socket adapters.
 
+use super::call_ingress::Ingested;
 use super::direct::DirectCallHost;
 use crate::client::CallError;
 use log::{debug, warn};
@@ -757,7 +758,348 @@ impl Drop for PendingOffer {
     }
 }
 
-/// Apply a parsed 1:1 stanza without taking ownership of the host's generic transport ACK.
+/// Who acknowledges a `<call>` stanza on the wire.
+///
+/// Most call actions take the transport's generic `<ack>`. A few need a typed one (`type="video"`,
+/// `type="raise_hand"`, ...) whose absence makes the sender assume failure and revert; an untyped
+/// ack for those is just as wrong as none. The engine sends those itself, so a host that acks
+/// every `<call>` must skip its own when this says [`AckOwnership::Engine`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AckOwnership {
+    /// The host sends its usual generic `<ack>`.
+    Host,
+    /// The host must not send its own ack: ingress already acknowledged the stanza with the
+    /// typed ack it needs (sent early, before a long epoch fan-out, for a rekey request),
+    /// answered it with a receipt instead (an `<enc_rekey>`), or deliberately withheld the ack.
+    Engine,
+}
+
+/// Outcome of applying an in-call `<video state>`.
+pub(crate) struct VideoStateIngress {
+    /// The transition committed and the stanza may be surfaced.
+    pub(crate) dispatch: bool,
+    pub(crate) ack: AckOwnership,
+}
+
+/// Whether a 1:1 `<video>` stanza comes from the peer of the current direct generation about the
+/// call that peer is in. Participant metadata counts only inside this call's service envelope.
+async fn direct_video_sender_authorized(
+    host: &dyn DirectCallHost,
+    call: &IncomingCall,
+    generation: u64,
+) -> bool {
+    let call_id = call.action.call_id();
+    let registry = host.call_registry();
+    if registry.is_group_call_if_current(call_id, generation)
+        || (call.participant.is_some() && !is_call_service_sender(&call.from, call_id))
+    {
+        return false;
+    }
+    let Some(session) = registry.snapshot_if_current(call_id, generation) else {
+        return false;
+    };
+    canonical_call_identity(host, call.action.call_creator(), &session.call_creator)
+        .await
+        .is_some()
+        && canonical_call_identity(host, &routed_call_sender(call), &session.peer_jid)
+            .await
+            .is_some()
+        && registry.is_current(call_id, generation)
+}
+
+/// Apply in-call `<video state>` signaling: send the TYPED ack (`type="video"`) — an untyped ack
+/// makes the upgrade requester assume failure and revert after ~5s — then expose the state only
+/// after that ack commits it. Event publication is serialized on the call's video transition lane.
+/// `epoch` and `check_connection` are the ingress liveness fence: a host that went away while the
+/// typed ACK was on the wire must not commit the transition or start further signaling.
+pub(crate) async fn apply_video_state(
+    host: &dyn DirectCallHost,
+    call: &IncomingCall,
+    nr: &NodeRef<'_>,
+    epoch: u64,
+    check_connection: bool,
+) -> VideoStateIngress {
+    use wacore::stanza::call::build_call_video_ack;
+    use wacore::voip_control::control::VideoControl;
+    use wacore::voip_control::registry::PeerVideoTransition;
+
+    let mut outcome = VideoStateIngress {
+        dispatch: false,
+        ack: AckOwnership::Host,
+    };
+    let live = || {
+        host.call_state().ensure_epoch(epoch).is_ok() && (!check_connection || host.is_connected())
+    };
+    let CallAction::VideoState {
+        state, orientation, ..
+    } = &call.action
+    else {
+        return outcome;
+    };
+    let call_id = call.action.call_id();
+    let registry = host.call_registry();
+    let Some((generation, transition_lock)) = registry.current_video_transition(call_id) else {
+        warn!("call: video state has no active call; leaving the transition unacknowledged");
+        return outcome;
+    };
+    let _transition_guard = transition_lock.lock().await;
+    let group_sender = if registry
+        .group_state_if_current(call_id, generation)
+        .is_some()
+    {
+        let sender = routed_call_sender(call);
+        if registry
+            .canonical_group_participant_if_current(
+                call_id,
+                generation,
+                call.action.call_creator(),
+                &sender,
+            )
+            .is_none()
+        {
+            warn!("call: rejected video state from unauthorized group sender for {call_id}");
+            return outcome;
+        }
+        Some(sender)
+    } else {
+        None
+    };
+    if group_sender.is_none() && !direct_video_sender_authorized(host, call, generation).await {
+        // A forged stanza must not draw the typed ack or move the call's video state. The
+        // generic ack stays with the host, as for any other stanza nobody applied.
+        warn!("call: rejected video state from a sender outside the direct call {call_id}");
+        return outcome;
+    }
+    // From here the call is live and the sender is its peer: any ack this stanza gets must be
+    // the typed one, so a missing event slot withholds it rather than handing it to the host.
+    outcome.ack = AckOwnership::Engine;
+    let event_permit = group_sender
+        .is_none()
+        .then(|| {
+            registry
+                .is_current(call_id, generation)
+                .then(|| registry.reserve_call_event(call_id))
+                .flatten()
+                .filter(|permit| permit.generation() == generation)
+        })
+        .flatten();
+    if group_sender.is_none() && event_permit.is_none() {
+        warn!(
+            "call: video state event queue is unavailable; leaving the transition unacknowledged"
+        );
+    }
+    let acked = if group_sender.is_some() || event_permit.is_some() {
+        match build_call_video_ack(call, nr) {
+            Some(ack) => {
+                // A failed write stays engine-owned: a generic ack would be read as a refusal,
+                // which is worse than the sender's own retry on silence.
+                match host.send_node(ack).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        warn!("call: failed to send typed video ack: {e}");
+                        false
+                    }
+                }
+            }
+            None => {
+                warn!("call: video stanza has no id; cannot send the typed ack");
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if let Some(sender) = group_sender {
+        // Sending the ACK crosses a transport await. Reauthorize the sender
+        // against the current roster before publishing participant-scoped state, and only while
+        // the host that received the stanza is still the live one.
+        let participant = (acked && live())
+            .then(|| {
+                registry.canonical_group_participant_if_current(
+                    call_id,
+                    generation,
+                    call.action.call_creator(),
+                    &sender,
+                )
+            })
+            .flatten();
+        outcome.dispatch = participant.is_some();
+        if let (Some(participant), Some(orientation)) = (participant, orientation) {
+            let orientation_key = (sender.device != 0)
+                .then(|| {
+                    registry.canonical_group_device_if_current(
+                        call_id,
+                        generation,
+                        call.action.call_creator(),
+                        &sender,
+                    )
+                })
+                .flatten()
+                .unwrap_or(participant);
+            // Through the registry rather than straight down
+            // the channel: a rotation the peer states once
+            // has to survive the plane it was stated to.
+            registry.set_peer_video_orientation(
+                call_id,
+                generation,
+                &orientation_key,
+                *orientation,
+            );
+        }
+        // A group participant's `<video>` state describes only that sender.
+        // The authoritative roster owns group media mode; never feed this into
+        // the 1:1 negotiation state machine or tear down the local plane.
+        if outcome.dispatch {
+            registry.send_call_event_if_current(
+                call_id,
+                generation,
+                CallEvent::PeerVideoStateChanged {
+                    source: sender,
+                    call_creator: call.action.call_creator().clone(),
+                    state: *state,
+                    orientation: *orientation,
+                    upgrade_token: None,
+                },
+            );
+        }
+        return outcome;
+    }
+    // Only a terminal state still applies locally (below) once the host is gone: it tears video
+    // down and sends nothing.
+    let mut transition_current = acked && live() && registry.is_current(call_id, generation);
+    let transition = if transition_current
+        || matches!(
+            state,
+            VideoState::UpgradeReject
+                | VideoState::UpgradeRejectByTimeout
+                | VideoState::UpgradeCancel
+                | VideoState::UpgradeCancelByTimeout
+                | VideoState::Disabled
+                | VideoState::Error
+        ) {
+        registry.apply_peer_video_state(call_id, generation, *state)
+    } else {
+        PeerVideoTransition::Ignored
+    };
+
+    let mut upgrade_token = None;
+    match transition {
+        PeerVideoTransition::Ignored => {
+            transition_current = false;
+        }
+        PeerVideoTransition::UpgradeRequested(token) => {
+            upgrade_token = Some(token);
+        }
+        PeerVideoTransition::Applied {
+            enable_plane,
+            teardown_local,
+            answer_upgrade,
+        } => {
+            if teardown_local && !registry.run_video_teardown(call_id, generation) {
+                registry.send_video_ctl(call_id, generation, VideoControl::Disable);
+            }
+            if transition_current && (answer_upgrade || *state == VideoState::UpgradeAccept) {
+                // Armed across the writes: the registry already holds video enabled, so a
+                // failed write or a host dropping this ingest mid-write rolls it back. Disarmed
+                // only right before the gate opens, with no await in between.
+                let mut rollback = super::call_ingress::PromotedVideoRollback {
+                    registry: &registry,
+                    call_id,
+                    generation,
+                    armed: true,
+                };
+                if answer_upgrade {
+                    let accept = build_video_state(&VideoStateParams {
+                        call_id,
+                        to: &call.from,
+                        id: &host.generate_request_id(),
+                        call_creator: call.action.call_creator(),
+                        state: VideoState::UpgradeAccept,
+                        dec: Some("H264,AV1"),
+                        // Ours, not the peer's: accepting an
+                        // upgrade announces a direction, so it
+                        // carries the rotation the app set.
+                        device_orientation: Some(
+                            registry
+                                .local_video_orientation(call_id, generation)
+                                .unwrap_or(0),
+                        ),
+                    });
+                    if let Err(e) = host.send_node(accept).await {
+                        warn!("call: failed to answer concurrent video upgrade: {e}");
+                        transition_current = false;
+                    }
+                    // The write can outlast the host or the generation: stop signaling then.
+                    transition_current &= live() && registry.is_current(call_id, generation);
+                }
+                if transition_current {
+                    let enabled = build_video_state(&VideoStateParams {
+                        call_id,
+                        to: &call.from,
+                        id: &host.generate_request_id(),
+                        call_creator: call.action.call_creator(),
+                        state: VideoState::Enabled,
+                        dec: Some("H264"),
+                        device_orientation: Some(
+                            registry
+                                .local_video_orientation(call_id, generation)
+                                .unwrap_or(0),
+                        ),
+                    });
+                    if let Err(e) = host.send_node(enabled).await {
+                        warn!("call: failed to announce accepted video upgrade: {e}");
+                        transition_current = false;
+                    }
+                    transition_current &= live() && registry.is_current(call_id, generation);
+                }
+                rollback.armed = !transition_current;
+            }
+            if enable_plane && transition_current {
+                registry.send_video_ctl(call_id, generation, VideoControl::Enable);
+            }
+        }
+        _ => {
+            transition_current = false;
+        }
+    }
+
+    transition_current &= registry.is_current(call_id, generation);
+    if transition_current {
+        if let Some(orientation) = orientation {
+            registry.set_peer_video_orientation(
+                call_id,
+                generation,
+                &routed_call_sender(call),
+                *orientation,
+            );
+        }
+        let event_delivered = event_permit.as_ref().is_some_and(|permit| {
+            permit.send(CallEvent::PeerVideoStateChanged {
+                source: routed_call_sender(call),
+                call_creator: call.action.call_creator().clone(),
+                state: *state,
+                orientation: *orientation,
+                upgrade_token,
+            })
+        });
+        if !event_delivered {
+            warn!("call: video state event receiver closed after typed ack");
+        }
+    }
+    outcome.dispatch = transition_current;
+    // Keep the transition serialized through every committed side effect.
+    drop(event_permit);
+    outcome
+}
+
+/// Apply a parsed 1:1 stanza for a host that always sends its own generic `<ack>`.
+///
+/// Kept for hosts written before [`ingest_call`]: stanzas whose ack the engine must own (typed
+/// `<video>`, raise-hand, screen-share and waiting-room acks) and group stanzas are refused
+/// unapplied, as they always were, so such a host never double-acks. Offline-replay and
+/// ended-elsewhere notices are dropped. New hosts call [`ingest_call`] and honour its
+/// [`AckOwnership`].
 pub async fn ingest_direct_call(
     host: Arc<dyn DirectCallHost>,
     node: &NodeRef<'_>,
@@ -765,89 +1107,56 @@ pub async fn ingest_direct_call(
     if !host.is_connected() {
         return Err(CallError::Connect("host is disconnected".into()));
     }
-    let epoch = host.call_state().epoch();
-    let Some(mut call) =
+    if super::call_ingress::engine_owns_ack(node) {
+        return Err(CallError::Media(
+            "this stanza needs an engine-owned typed ack; use direct::ingest_call",
+        ));
+    }
+    let Some(call) =
         parse_call_stanza(node).map_err(|error| CallError::Setup(error.to_string()))?
     else {
         return Ok(None);
     };
-    if call.group.is_some()
-        || host.call_registry().is_group_call(call.action.call_id())
-        || !matches!(
-            &call.action,
-            CallAction::Offer {
-                is_video: false,
-                group_jid: None,
-                ..
-            } | CallAction::PreAccept { .. }
-                | CallAction::Accept { .. }
-                | CallAction::Reject { .. }
-                | CallAction::Terminate { .. }
-                | CallAction::Transport { .. }
-                | CallAction::RelayLatency { .. }
-        )
-    {
+    if super::call_ingress::needs_group_host(&*host, &call) {
         return Err(CallError::Media(
-            "external call control currently supports 1:1 audio only",
+            "external call control currently supports 1:1 calls only",
         ));
     }
-    let terminal_generation = host.call_registry().generation_of(call.action.call_id());
-    let (answer, alias) = match authorize_answer(&*host, &mut call, node).await {
-        AnswerAuthorization::Continue { answer, alias } => (answer, alias),
-        AnswerAuthorization::Observe => return Ok(Some(call)),
-        AnswerAuthorization::Ignore => return Ok(None),
-    };
-    if host.call_state().ensure_epoch(epoch).is_err() {
-        return Ok(None);
+    let ingested = super::call_ingress::ingest_stanza_observed(
+        host,
+        node,
+        true,
+        super::call_ingress::IdentityFailure::DropOffer,
+        &mut |_| {},
+    )
+    .await;
+    match ingested.identity_error {
+        Some(error) => Err(error),
+        None => Ok(ingested.call),
     }
-    let mut offer = if matches!(&call.action, CallAction::Offer { .. }) {
-        if call.is_stale_offer() {
-            return Ok(None);
-        }
-        let Some(token) = host
-            .call_registry()
-            .admit_incoming_offer(call.action.call_id())
-        else {
-            return Ok(None);
-        };
-        call.set_ringing_generation(token);
-        let pending = PendingOffer::new(host.call_registry(), call.action.call_id(), token);
-        if let Err(error) = send_offer_receipt(&*host, &call).await {
-            warn!("call: failed to send offer ack receipt: {error}");
-        }
-        Some(pending)
-    } else {
-        None
-    };
-    learn_offer_identity(&*host, &call).await?;
-    if !host.is_connected() || host.call_state().ensure_epoch(epoch).is_err() {
-        return Ok(None);
+}
+
+/// Apply one `<call>` stanza received by the host. The returned [`Ingested::ack`] says whether
+/// the host still owes the stanza its generic `<ack>`.
+///
+/// Group stanzas need a host whose [`DirectCallHost::as_group_host`] returns one; any other host
+/// gets them refused unapplied, with the ack left to it.
+pub async fn ingest_call(
+    host: Arc<dyn DirectCallHost>,
+    node: &NodeRef<'_>,
+) -> Result<Ingested, CallError> {
+    if !host.is_connected() {
+        return Err(CallError::Connect("host is disconnected".into()));
     }
-    if !apply_answer(&host, &call, node, answer.as_ref(), alias.as_ref()).await
-        || host.call_state().ensure_epoch(epoch).is_err()
+    if host.as_group_host().is_none()
+        && let Ok(Some(call)) = parse_call_stanza(node)
+        && super::call_ingress::needs_group_host(&*host, &call)
     {
-        return Ok(None);
+        return Err(CallError::Media(
+            "group call stanzas need a host implementing GroupCallHost",
+        ));
     }
-    if matches!(&call.action, CallAction::Terminate { .. }) {
-        host.call_registry().take_ringing(call.action.call_id());
-    }
-    // On an incoming call a <reject> is another device of our account declining for itself; the
-    // caller's <terminate reason="rejected_elsewhere"> ends the call, so only a decline of a call we
-    // placed retires it here (same rule as CallHandler).
-    if (matches!(&call.action, CallAction::Terminate { .. })
-        || matches!(&call.action, CallAction::Reject { .. } if !reject_is_device_busy(&call.action)
-            && host.call_registry().is_outgoing_call(call.action.call_id())))
-        && let Some(generation) = terminal_generation
-    {
-        super::direct::terminate_local_if_current(&*host, call.action.call_id(), generation);
-    }
-    if offer.as_ref().is_some_and(|pending| !pending.is_current()) {
-        return Ok(None);
-    }
-    if let Some(pending) = &mut offer {
-        pending.retain();
-    }
-    Ok(Some(call))
+    Ok(super::call_ingress::ingest_stanza(host, node, true).await)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1626,5 +1935,112 @@ mod tests {
                 .is_current("DIRECT-INGRESS", generation)
         );
         assert!(host.sent.lock().expect("sent").is_empty());
+    }
+
+    #[tokio::test]
+    async fn generic_ingest_reports_offline_and_elsewhere_outcomes_as_notices() {
+        use crate::voip::call_ingress::CallNotice;
+        let host = Host::new();
+        let offline = NodeBuilder::new("call")
+            .attr("id", "OFFLINE-NOTICE")
+            .attr("from", peer())
+            .attr("offline", "1")
+            // A minute in the offline queue: stale, so it never rings.
+            .attr("e", "60")
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("offer")
+                .attr("call-id", "DIRECT-INGRESS")
+                .attr("call-creator", peer())
+                .build()])
+            .build();
+        let ingested = ingest_call(host.clone(), &offline.as_node_ref())
+            .await
+            .expect("offline offer");
+        assert!(ingested.call.is_none());
+        assert_eq!(ingested.ack, AckOwnership::Host);
+        assert!(matches!(
+            ingested.notices.as_slice(),
+            [CallNotice::Missed(_)]
+        ));
+
+        let offer = stanza("offer", peer().with_device(2), peer(), &[]);
+        assert!(
+            ingest_call(host.clone(), &offer.as_node_ref())
+                .await
+                .expect("offer")
+                .call
+                .is_some()
+        );
+        let elsewhere = stanza(
+            "terminate",
+            peer().with_device(2),
+            peer(),
+            &[("reason", "accepted_elsewhere")],
+        );
+        let ingested = ingest_call(host.clone(), &elsewhere.as_node_ref())
+            .await
+            .expect("terminate");
+        assert!(matches!(
+            ingested.notices.as_slice(),
+            [CallNotice::EndedElsewhere(_)]
+        ));
+        assert!(!host.call_registry().is_ringing("DIRECT-INGRESS"));
+    }
+
+    #[tokio::test]
+    async fn typed_controls_are_acked_by_the_engine_even_without_a_call() {
+        let host = Host::new();
+        let mut node = wacore::stanza::group_call::build_screen_share(
+            "DIRECT-INGRESS",
+            &own(),
+            &peer(),
+            "SHARE-IN",
+            wacore::types::group_call::ScreenShareState::Started,
+            None,
+        )
+        .expect("screen share");
+        node.attrs.insert("from", peer().with_device(2));
+        node.attrs.insert("t", "1766847151");
+        let ingested = ingest_call(host.clone(), &node.as_node_ref())
+            .await
+            .expect("screen share");
+        assert_eq!(ingested.ack, AckOwnership::Engine);
+        assert!(ingested.call.is_none());
+        let sent = host.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].tag.as_ref(), "ack");
+        assert_eq!(
+            sent[0]
+                .as_node_ref()
+                .get_attr("type")
+                .map(|value| value.as_str().into_owned()),
+            Some("screen_share".to_owned())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_without_group_support_refuses_group_stanzas_unapplied() {
+        let host = Host::new();
+        let mut node = wacore::stanza::group_call::build_raise_hand(
+            "DIRECT-INGRESS",
+            &own(),
+            &peer(),
+            "HAND-IN",
+            true,
+        )
+        .expect("raise hand");
+        node.attrs
+            .insert("from", Jid::new("DIRECT-INGRESS", Server::Call));
+        node.attrs.insert("t", "1766847151");
+        assert!(
+            parse_call_stanza(&node.as_node_ref())
+                .expect("parses")
+                .is_some()
+        );
+        assert!(matches!(
+            ingest_call(host.clone(), &node.as_node_ref()).await,
+            Err(CallError::Media(_))
+        ));
+        assert!(host.sent.lock().unwrap().is_empty());
     }
 }

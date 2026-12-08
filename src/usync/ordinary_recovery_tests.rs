@@ -3694,7 +3694,7 @@ async fn group_refresh_anchor_lookups_overlap_and_keep_the_unavailable_members_d
             let iq = decode_sent_iq(&transport, frame).await;
             let node = iq.get();
             let user = node
-                .get_optional_child("key")
+                .get_optional_child("identity")
                 .unwrap()
                 .get_optional_child("user")
                 .unwrap()
