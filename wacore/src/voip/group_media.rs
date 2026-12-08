@@ -151,6 +151,9 @@ pub struct GroupMediaRegistry {
     warp_mi_tag_len: usize,
     video_ts_stride: u32,
     roster_transaction: Option<u32>,
+    /// Connected remote devices the current roster named without a PID. Only these may gain a
+    /// receiver from a same-transaction update; see [`Self::completes_pids`].
+    pidless_devices: std::collections::HashSet<String>,
     receivers: HashMap<String, ParticipantReceiver>,
     audio_routes: HashMap<u32, String>,
     video_routes: HashMap<u32, String>,
@@ -181,6 +184,7 @@ impl GroupMediaRegistry {
             warp_mi_tag_len,
             video_ts_stride,
             roster_transaction: None,
+            pidless_devices: std::collections::HashSet::new(),
             receivers: HashMap::new(),
             audio_routes: HashMap::new(),
             video_routes: HashMap::new(),
@@ -332,6 +336,7 @@ impl GroupMediaRegistry {
             self.receivers.clear();
             self.rebuild_routes()?;
             self.roster_transaction = Some(update.transaction_id);
+            self.pidless_devices = pidless_devices(update, &self.self_device);
             self.install_best_pending_epoch()?;
             return Ok(GroupRosterApply::Applied);
         }
@@ -402,13 +407,15 @@ impl GroupMediaRegistry {
         }
         self.receivers = next;
         self.roster_transaction = Some(update.transaction_id);
+        self.pidless_devices = pidless_devices(update, &self.self_device);
         self.install_best_pending_epoch()?;
         self.rebuild_routes()?;
         Ok(GroupRosterApply::Applied)
     }
 
     /// Whether a same-transaction `update` only gives PIDs to devices this roster had to leave
-    /// out: every current receiver is still there with its PID and media, and some device is new.
+    /// out: every current receiver is still there with its PID and media, some device is new,
+    /// and every new one is a device this roster already named without a PID.
     /// The control plane commits exactly that completion (a call-link join ack names its roster
     /// before the PIDs); any other same-transaction change stays stale.
     fn completes_pids(&self, update: &GroupCallUpdate) -> bool {
@@ -423,6 +430,10 @@ impl GroupMediaRegistry {
             })
             .collect();
         active.len() > self.receivers.len()
+            && active.keys().all(|participant_id| {
+                self.receivers.contains_key(participant_id)
+                    || self.pidless_devices.contains(participant_id)
+            })
             && self.receivers.iter().all(|(participant_id, receiver)| {
                 receiver.video_enabled == video
                     && active
@@ -852,6 +863,27 @@ pub(crate) fn validate_group_media_snapshot(
 }
 
 pub(crate) use crate::voip_control::group::group_device_is_local;
+
+/// Participant ids of the connected remote devices `update` names without a PID.
+fn pidless_devices(
+    update: &GroupCallUpdate,
+    local_device: &Jid,
+) -> std::collections::HashSet<String> {
+    update
+        .participants
+        .iter()
+        .filter(|participant| participant.is_connected())
+        .flat_map(|participant| {
+            participant
+                .devices
+                .iter()
+                .filter(|device| device.pid.is_none())
+                .map(move |device| (participant, device))
+        })
+        .filter(|(participant, device)| !group_device_is_local(participant, device, local_device))
+        .map(|(_, device)| format_e2e_srtp_participant_id(&device.jid.to_string()))
+        .collect()
+}
 
 fn active_devices<'a>(
     update: &'a GroupCallUpdate,
@@ -1293,6 +1325,20 @@ mod tests {
             Ok(GroupRosterApply::Stale),
             "a same-transaction PID change is not a completion"
         );
+        assert_eq!(
+            registry.apply_group_update(&update(
+                5,
+                vec![
+                    device("100001", 1, 1),
+                    device("200002", 2, 2),
+                    device("300003", 3, 3),
+                    device("400004", 4, 4),
+                ],
+            )),
+            Ok(GroupRosterApply::Stale),
+            "a device the roster never named is a membership change, not a completion"
+        );
+        assert_eq!(registry.receivers.len(), 2);
     }
 
     #[test]

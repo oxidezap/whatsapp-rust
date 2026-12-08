@@ -1022,13 +1022,20 @@ impl CallRegistry {
         generation: u64,
         controls: Vec<(IncomingCall, crate::time::Instant)>,
     ) -> bool {
+        // Both locks, queue first as everywhere else: a same-id removal or replacement takes the
+        // calls lock, so it cannot slip between the generation check and the push.
         let mut pending = self.pending_controls();
-        if !self.is_current(call_id, generation) {
+        let calls = self.active_calls();
+        if !calls
+            .get(call_id)
+            .is_some_and(|entry| entry.generation == generation)
+        {
             return false;
         }
         for (call, expires_at) in controls.into_iter().rev() {
             pending.push_front(PendingInitialGroupControl { call, expires_at });
         }
+        drop(calls);
         true
     }
 
@@ -1158,6 +1165,38 @@ impl CallRegistry {
     /// admitted and answered by the first fresh ordered roster on the update path. Consumed
     /// exactly once, and only while `generation` still owns the call-id: a superseded or
     /// removed generation hands nothing out.
+    /// Park a same-transaction rekey request until that roster's PIDs are complete; see
+    /// [`GroupCallState::defer_rekey`].
+    pub fn defer_group_rekey_if_current(
+        &self,
+        call_id: &str,
+        generation: u64,
+        transaction_id: u32,
+    ) {
+        if let Some(group) = self
+            .active_calls()
+            .get_mut(call_id)
+            .filter(|entry| entry.generation == generation)
+            .and_then(|entry| entry.group.as_mut())
+        {
+            group.defer_rekey(transaction_id);
+        }
+    }
+
+    /// Take a request parked by [`Self::defer_group_rekey_if_current`] for `transaction_id`.
+    pub fn take_deferred_group_rekey_if_current(
+        &self,
+        call_id: &str,
+        generation: u64,
+        transaction_id: u32,
+    ) -> bool {
+        self.active_calls()
+            .get_mut(call_id)
+            .filter(|entry| entry.generation == generation)
+            .and_then(|entry| entry.group.as_mut())
+            .is_some_and(|group| group.take_deferred_rekey(transaction_id))
+    }
+
     pub fn take_group_rekey_request_if_current(&self, call_id: &str, generation: u64) -> bool {
         let mut map = self.active_calls();
         let Some(entry) = map

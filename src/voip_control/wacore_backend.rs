@@ -448,7 +448,8 @@ impl VoipMediaBackend for WacoreVoipMediaBackend {
             // Best effort and bounded: a stalled chat write must not keep the dead call registered.
             if reason != wacore::voip_control::MediaCloseReason::Local {
                 log::warn!("voip: media for {cid} ended: {reason:?}");
-                // One deadline covers every target's write.
+                // One deadline covers every target, written concurrently so one stalled write
+                // cannot keep the rest from going out.
                 if let Some(host) = host.upgrade()
                     && host.is_connected()
                     && let Some((targets, creator)) =
@@ -456,11 +457,11 @@ impl VoipMediaBackend for WacoreVoipMediaBackend {
                     && wacore::runtime::timeout(
                         &*cleanup_runtime,
                         MEDIA_LOSS_TERMINATE_DEADLINE,
-                        async {
-                            for peer in &targets {
-                                host.terminate_after_media_loss(&cid, peer, &creator).await;
-                            }
-                        },
+                        futures::future::join_all(
+                            targets
+                                .iter()
+                                .map(|peer| host.terminate_after_media_loss(&cid, peer, &creator)),
+                        ),
                     )
                     .await
                     .is_err()

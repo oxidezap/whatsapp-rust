@@ -1140,6 +1140,28 @@ async fn replay_initial_group_controls(
     applied
 }
 
+/// `roster` when every connected device in it has a PID, so a fan-out reaches all of them.
+/// Otherwise the request is parked for this transaction: claiming now would key a roster that
+/// skips a device and refuse the update that completes it.
+fn ready_rekey_roster(
+    registry: &wacore::voip_control::registry::CallRegistry,
+    roster: wacore::types::group_call::GroupCallUpdate,
+    generation: u64,
+) -> Option<wacore::types::group_call::GroupCallUpdate> {
+    let complete = roster
+        .participants
+        .iter()
+        .filter(|participant| participant.is_connected())
+        .flat_map(|participant| &participant.devices)
+        .all(|device| device.pid.is_some());
+    if complete {
+        Some(roster)
+    } else {
+        registry.defer_group_rekey_if_current(&roster.call_id, generation, roster.transaction_id);
+        None
+    }
+}
+
 /// Fan a fresh epoch out for the committed `roster` and hand it to this generation's media,
 /// reporting `GroupRekeyFailed` on the call when either step fails. The caller has claimed the
 /// roster's transaction.
@@ -1310,12 +1332,31 @@ pub(crate) async fn apply_group_control(
                                 .take_group_rekey_request_if_current(&update.call_id, generation);
                             (update.rekey_requested || owed_rekey).then_some(roster)
                         }
+                        // A same-transaction update answers its own request as before. One that
+                        // a stale repeat parked until the PIDs were complete is answered once this
+                        // update has completed them.
                         None if update.rekey_requested => registry
                             .group_snapshot_at_transaction_if_current(
                                 &update.call_id,
                                 generation,
                                 update.transaction_id,
                             ),
+                        None if registry.take_deferred_group_rekey_if_current(
+                            &update.call_id,
+                            generation,
+                            update.transaction_id,
+                        ) =>
+                        {
+                            registry
+                                .group_snapshot_at_transaction_if_current(
+                                    &update.call_id,
+                                    generation,
+                                    update.transaction_id,
+                                )
+                                .and_then(|roster| {
+                                    ready_rekey_roster(&registry, roster, generation)
+                                })
+                        }
                         None => None,
                     }
                     .filter(|roster| {
@@ -1343,9 +1384,7 @@ pub(crate) async fn apply_group_control(
                 GroupStateApply::Stale => {
                     // An earlier update in this transaction already committed everything this one
                     // carries, but not necessarily its rekey request. Answer it from the committed
-                    // snapshot; the claim keeps each transaction to one key. Not while a connected
-                    // device still lacks its PID: the fan-out would skip it and the claim would
-                    // refuse the update that completes it.
+                    // snapshot; the claim keeps each transaction to one key.
                     drop(video_guard);
                     if update.rekey_requested
                         && let Some(roster) = registry
@@ -1354,14 +1393,7 @@ pub(crate) async fn apply_group_control(
                                 generation,
                                 update.transaction_id,
                             )
-                            .filter(|roster| {
-                                roster
-                                    .participants
-                                    .iter()
-                                    .filter(|participant| participant.is_connected())
-                                    .flat_map(|participant| &participant.devices)
-                                    .all(|device| device.pid.is_some())
-                            })
+                            .and_then(|roster| ready_rekey_roster(&registry, roster, generation))
                             .filter(|roster| {
                                 registry.claim_group_rekey_if_current(
                                     &update.call_id,

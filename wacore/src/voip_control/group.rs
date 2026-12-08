@@ -43,6 +43,10 @@ pub struct GroupCallState {
     /// (a call-link join's `group_update` repeats the ack's roster with `rekey='1'` and the
     /// relay), so the request is deduplicated by transaction rather than by roster progress.
     rekey_claimed: Option<u32>,
+    /// A same-transaction rekey request that arrived while a connected device of that roster
+    /// still had no PID. Answered when an update of the same transaction completes the PIDs,
+    /// whether or not that update repeats the flag.
+    deferred_rekey: Option<u32>,
 }
 
 impl GroupCallState {
@@ -57,6 +61,7 @@ impl GroupCallState {
             screen_shares: HashMap::new(),
             owed_rekey: false,
             rekey_claimed: None,
+            deferred_rekey: None,
         }
     }
 
@@ -278,6 +283,17 @@ impl GroupCallState {
     /// roster that arrives — whether or not that update repeats the flag. Consumed exactly once.
     pub fn take_owed_rekey(&mut self) -> bool {
         std::mem::take(&mut self.owed_rekey)
+    }
+
+    /// Park a rekey request for `transaction_id` until its roster's PIDs are complete.
+    pub fn defer_rekey(&mut self, transaction_id: u32) {
+        self.deferred_rekey = Some(transaction_id);
+    }
+
+    /// Take a request parked by [`Self::defer_rekey`] for exactly `transaction_id`. A request
+    /// parked for another transaction is dropped: a newer roster carries its own.
+    pub fn take_deferred_rekey(&mut self, transaction_id: u32) -> bool {
+        self.deferred_rekey.take() == Some(transaction_id)
     }
 
     /// Claim the fan-out that answers a rekey requested at `transaction_id`. True at most once
@@ -1067,6 +1083,23 @@ mod tests {
             pn.with_device(1),
             "completion fills the PID, never the committed spelling"
         );
+    }
+
+    #[test]
+    fn a_deferred_rekey_is_answered_only_for_its_transaction_and_once() {
+        let mut state = GroupCallState::new("CALL", creator());
+        state.defer_rekey(5);
+        assert!(
+            !state.take_deferred_rekey(6),
+            "another transaction does not answer it"
+        );
+        assert!(
+            !state.take_deferred_rekey(5),
+            "and a newer roster dropped it"
+        );
+        state.defer_rekey(5);
+        assert!(state.take_deferred_rekey(5));
+        assert!(!state.take_deferred_rekey(5), "taken exactly once");
     }
 
     #[test]
