@@ -1177,7 +1177,8 @@ impl CallRegistry {
         }
     }
 
-    /// Take a request parked by [`Self::defer_group_rekey_if_current`] for `transaction_id`.
+    /// Take a request parked by [`Self::defer_group_rekey_if_current`] for `transaction_id` or an
+    /// older transaction.
     pub fn take_deferred_group_rekey_if_current(
         &self,
         call_id: &str,

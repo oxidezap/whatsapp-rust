@@ -2260,13 +2260,11 @@ async fn a_rekey_update_acked_across_a_replacement_does_not_touch_the_new_call()
     );
 }
 
-// A same-transaction update that only brings the relay can carry the rekey request while a connected
-// device still has no PID. Keying then would skip that device for good, so the request waits for
-// the update that completes the PIDs.
-#[tokio::test]
-async fn a_relay_only_rekey_waits_for_every_connected_pid() {
+const PID_GAP_CALL: &str = "00abcdef0123456789abcdef01234568";
+
+/// A group call whose committed roster at transaction 7 has a connected device without a PID.
+fn pid_gap_host() -> Arc<Host> {
     use wacore::types::group_call::{GroupCallDevice, GroupCallParticipant, GroupCallUpdate};
-    const CALL_ID: &str = "00abcdef0123456789abcdef01234568";
     let host = Host::new();
     let mut keyed = GroupCallDevice::new(peer().with_device(1));
     keyed.pid = Some(2);
@@ -2278,7 +2276,7 @@ async fn a_relay_only_rekey_waits_for_every_connected_pid() {
     );
     second.state = Some("connected".to_string());
     let roster = GroupCallUpdate::builder()
-        .call_id(CALL_ID.to_string())
+        .call_id(PID_GAP_CALL.to_string())
         .call_creator(peer())
         .transaction_id(7)
         .media("audio".to_string())
@@ -2288,104 +2286,160 @@ async fn a_relay_only_rekey_waits_for_every_connected_pid() {
         .rekey_requested(false)
         .participants(vec![first, second])
         .build();
-    let mut session = wacore::voip_control::CallSession::new_incoming(CALL_ID, peer(), peer());
+    let mut session = wacore::voip_control::CallSession::new_incoming(PID_GAP_CALL, peer(), peer());
     session.group = Some(roster);
     host.call_registry().insert_group(session);
+    host
+}
 
-    let update = |id: &str, second_pid: Option<&str>, relay: bool, rekey: bool| {
-        let mut device = NodeBuilder::new("device").attr("jid", group_peer().with_device(1));
-        if let Some(pid) = second_pid {
-            device = device.attr("pid", pid);
-        }
-        let mut children = vec![
-            NodeBuilder::new("group_info")
+fn pid_gap_update(
+    id: &str,
+    transaction: u32,
+    second_pid: Option<&str>,
+    relay: bool,
+    rekey: bool,
+) -> Node {
+    let mut device = NodeBuilder::new("device").attr("jid", group_peer().with_device(1));
+    if let Some(pid) = second_pid {
+        device = device.attr("pid", pid);
+    }
+    let mut children = vec![
+        NodeBuilder::new("group_info")
+            .attr("transaction-id", transaction.to_string())
+            .attr("connected-limit", "32")
+            .attr("media", "audio")
+            .attr("joinable", "1")
+            .attr("rekey", if rekey { "1" } else { "0" })
+            .children([
+                NodeBuilder::new("user")
+                    .attr("jid", peer())
+                    .attr("state", "connected")
+                    .children([NodeBuilder::new("device")
+                        .attr("jid", peer().with_device(1))
+                        .attr("pid", "2")
+                        .build()])
+                    .build(),
+                NodeBuilder::new("user")
+                    .attr("jid", group_peer())
+                    .attr("state", "connected")
+                    .children([device.build()])
+                    .build(),
+            ])
+            .build(),
+    ];
+    if relay {
+        children.push(
+            NodeBuilder::new("relay")
                 .attr("transaction-id", "7")
-                .attr("connected-limit", "32")
-                .attr("media", "audio")
-                .attr("joinable", "1")
-                .attr("rekey", if rekey { "1" } else { "0" })
+                .attr("self_pid", "11")
+                .attr("uuid", "relay-uuid")
+                .attr("participant_uuid", "participant-uuid")
+                .attr("warp_mi_tag_len", "8")
                 .children([
-                    NodeBuilder::new("user")
-                        .attr("jid", peer())
-                        .attr("state", "connected")
-                        .children([NodeBuilder::new("device")
-                            .attr("jid", peer().with_device(1))
-                            .attr("pid", "2")
-                            .build()])
+                    NodeBuilder::new("key").bytes(b"relay-key".to_vec()).build(),
+                    NodeBuilder::new("hbh_key")
+                        .bytes(b"hbh-key".to_vec())
                         .build(),
-                    NodeBuilder::new("user")
-                        .attr("jid", group_peer())
-                        .attr("state", "connected")
-                        .children([device.build()])
+                    NodeBuilder::new("token")
+                        .attr("id", "0")
+                        .bytes(b"token".to_vec())
+                        .build(),
+                    NodeBuilder::new("auth_token")
+                        .attr("id", "0")
+                        .bytes(b"auth".to_vec())
+                        .build(),
+                    NodeBuilder::new("te2")
+                        .attr("relay_id", "3")
+                        .attr("token_id", "0")
+                        .attr("auth_token_id", "0")
+                        .attr("relay_name", "zrh1c01")
+                        .attr("c2r_rtt", "24")
+                        .attr("is_fna", "0")
+                        .bytes(vec![1, 2, 3, 4, 0x1f, 0x90])
                         .build(),
                 ])
                 .build(),
-        ];
-        if relay {
-            children.push(
-                NodeBuilder::new("relay")
-                    .attr("transaction-id", "7")
-                    .attr("self_pid", "11")
-                    .attr("uuid", "relay-uuid")
-                    .attr("participant_uuid", "participant-uuid")
-                    .attr("warp_mi_tag_len", "8")
-                    .children([
-                        NodeBuilder::new("key").bytes(b"relay-key".to_vec()).build(),
-                        NodeBuilder::new("hbh_key")
-                            .bytes(b"hbh-key".to_vec())
-                            .build(),
-                        NodeBuilder::new("token")
-                            .attr("id", "0")
-                            .bytes(b"token".to_vec())
-                            .build(),
-                        NodeBuilder::new("auth_token")
-                            .attr("id", "0")
-                            .bytes(b"auth".to_vec())
-                            .build(),
-                        NodeBuilder::new("te2")
-                            .attr("relay_id", "3")
-                            .attr("token_id", "0")
-                            .attr("auth_token_id", "0")
-                            .attr("relay_name", "zrh1c01")
-                            .attr("c2r_rtt", "24")
-                            .attr("is_fna", "0")
-                            .bytes(vec![1, 2, 3, 4, 0x1f, 0x90])
-                            .build(),
-                    ])
-                    .build(),
-            );
-        }
-        NodeBuilder::new("call")
-            .attr("from", peer())
-            .attr("id", id)
-            .attr("t", "1700000001")
-            .children([NodeBuilder::new("group_update")
-                .attr("call-id", CALL_ID)
-                .attr("call-creator", peer())
-                .children(children)
-                .build()])
-            .build()
-    };
+        );
+    }
+    NodeBuilder::new("call")
+        .attr("from", peer())
+        .attr("id", id)
+        .attr("t", "1700000001")
+        .children([NodeBuilder::new("group_update")
+            .attr("call-id", PID_GAP_CALL)
+            .attr("call-creator", peer())
+            .children(children)
+            .build()])
+        .build()
+}
 
-    let relay_only = update("RELAY-ONLY", None, true, true);
-    direct::ingest_call(host.clone(), &relay_only.as_node_ref())
+async fn ingest(host: &Arc<Host>, node: Node) {
+    direct::ingest_call(host.clone(), &node.as_node_ref())
         .await
-        .expect("ingest relay-only update");
+        .expect("ingest group_update");
+}
+
+fn keyed_the_late_device(host: &Host) -> bool {
+    let encryptions = host.encryptions.lock().unwrap();
+    encryptions.len() == 1 && encryptions[0].0.contains(&group_peer().with_device(1))
+}
+
+// A same-transaction update that only brings the relay can carry the rekey request while a connected
+// device still has no PID. Keying then would skip that device for good, so the request waits for
+// the update that completes the PIDs, which carries no request of its own.
+#[tokio::test]
+async fn a_relay_only_rekey_waits_for_every_connected_pid() {
+    let host = pid_gap_host();
+    ingest(&host, pid_gap_update("RELAY-ONLY", 7, None, true, true)).await;
     assert!(
         host.encryptions.lock().unwrap().is_empty(),
         "no key while a connected device has no PID"
     );
-
-    // No rekey flag of its own: only the parked request can key it.
-    let completes = update("PID-COMPLETION", Some("3"), false, false);
-    direct::ingest_call(host.clone(), &completes.as_node_ref())
-        .await
-        .expect("ingest PID completion");
-    let encryptions = host.encryptions.lock().unwrap();
-    assert_eq!(encryptions.len(), 1, "keyed once the PIDs are complete");
+    ingest(
+        &host,
+        pid_gap_update("PID-COMPLETION", 7, Some("3"), false, false),
+    )
+    .await;
     assert!(
-        encryptions[0].0.contains(&group_peer().with_device(1)),
-        "the late device gets the key"
+        keyed_the_late_device(&host),
+        "keyed once the PIDs are complete"
+    );
+}
+
+// The same holds for a fresh roster: a newer transaction does not mean every PID is known.
+#[tokio::test]
+async fn a_fresh_roster_rekey_waits_for_every_connected_pid() {
+    let host = pid_gap_host();
+    ingest(&host, pid_gap_update("FRESH-ROSTER", 8, None, false, true)).await;
+    assert!(
+        host.encryptions.lock().unwrap().is_empty(),
+        "no key while a connected device has no PID"
+    );
+    ingest(
+        &host,
+        pid_gap_update("PID-COMPLETION", 8, Some("3"), false, false),
+    )
+    .await;
+    assert!(
+        keyed_the_late_device(&host),
+        "keyed once the PIDs are complete"
+    );
+}
+
+// A parked request whose PIDs only arrive with a newer roster is answered by that roster.
+#[tokio::test]
+async fn a_parked_rekey_is_answered_by_a_newer_complete_roster() {
+    let host = pid_gap_host();
+    ingest(&host, pid_gap_update("RELAY-ONLY", 7, None, true, true)).await;
+    assert!(host.encryptions.lock().unwrap().is_empty());
+    ingest(
+        &host,
+        pid_gap_update("NEWER-ROSTER", 8, Some("3"), false, false),
+    )
+    .await;
+    assert!(
+        keyed_the_late_device(&host),
+        "the newer complete roster answers it"
     );
 }
 

@@ -1330,7 +1330,18 @@ pub(crate) async fn apply_group_control(
                             // never for a roster that did not advance.
                             let owed_rekey = registry
                                 .take_group_rekey_request_if_current(&update.call_id, generation);
-                            (update.rekey_requested || owed_rekey).then_some(roster)
+                            // A request parked until the PIDs were complete is answered by the
+                            // first ready roster at or after its transaction.
+                            let parked_rekey = registry.take_deferred_group_rekey_if_current(
+                                &update.call_id,
+                                generation,
+                                roster.transaction_id,
+                            );
+                            (update.rekey_requested || owed_rekey || parked_rekey)
+                                .then_some(roster)
+                                .and_then(|roster| {
+                                    ready_rekey_roster(&registry, roster, generation)
+                                })
                         }
                         // A same-transaction update answers its own request once every connected
                         // device has a PID; until then the request is parked. One that this or a
