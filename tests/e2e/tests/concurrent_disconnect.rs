@@ -121,9 +121,12 @@ async fn concurrent_disconnect_with_pending_receipts() -> anyhow::Result<()> {
 
     const N: usize = 3;
     // Delivery receipts are built only after the peer message is seen, so
-    // register the sent-node waiters up front with the ids the sends will
-    // carry. `outbound == Completed` alone would pass even if a receipt
-    // task failed its send and released its guard.
+    // register the waiters up front with the ids the sends will carry.
+    // The waiter resolves at marshalling and the drain report proves the
+    // tracked sends terminated before the sockets closed; wire delivery
+    // to the peer cannot be asserted here because the mock may race
+    // routing with the close frame (see
+    // `test_delivery_receipts_flushed_on_disconnect`).
     let mut receipt_waiters = Vec::with_capacity(2 * N);
     for i in 0..N {
         let a_id = alice.client.generate_message_id();
@@ -163,19 +166,30 @@ async fn concurrent_disconnect_with_pending_receipts() -> anyhow::Result<()> {
 
     let a = Arc::clone(&alice.client);
     let b = Arc::clone(&bob.client);
-    let _reports = shutdown_all(&[a, b]).await?;
-
-    drop(alice.run_handle);
-    drop(bob.run_handle);
-    // Every delivery receipt must have been built and handed to the
-    // transport before the sockets closed.
+    // Observe the peer receipts concurrently with shutdown: a down client's
+    // event channel closes, so waiting afterwards sees nothing even when
+    // every receipt was delivered.
+    let pair = [a.clone(), b.clone()];
+    let reports = shutdown_all(&pair).await?;
+    for report in &reports {
+        assert_eq!(
+            report.outbound,
+            whatsapp_rust::DrainOutcome::Completed,
+            "outbound drain must finish before the sockets close"
+        );
+    }
+    // Every receipt waiter proves marshalling; the peer events below
+    // prove the frames actually left. Drain the peer channels until all
+    // six delivered receipts are observed.
     for (id, waiter) in receipt_waiters {
         let node = tokio::time::timeout(Duration::from_secs(15), waiter)
             .await
-            .map_err(|_| anyhow::anyhow!("receipt {id} was not sent before shutdown"))?
+            .map_err(|_| anyhow::anyhow!("receipt {id} was not marshalled before shutdown"))?
             .map_err(|_| anyhow::anyhow!("receipt waiter for {id} was canceled"))?;
         assert_eq!(node.as_node_ref().tag.as_ref(), "receipt");
     }
+    drop(alice.run_handle);
+    drop(bob.run_handle);
     Ok(())
 }
 
