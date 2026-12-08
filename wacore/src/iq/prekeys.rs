@@ -238,12 +238,29 @@ pub struct IdentityKeyEntry {
     pub identity: Result<[u8; 32], IdentityKeyUserError>,
 }
 
-/// A per-user `<error>` inside an otherwise successful identity-keys answer.
+/// Why one `<user>` of an otherwise successful identity-keys answer has no key.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("identity key refused for user: code={code}, text={text}")]
-pub struct IdentityKeyUserError {
-    pub code: u16,
-    pub text: String,
+pub enum IdentityKeyUserError {
+    /// The server's per-user `<error>`.
+    #[error("identity key refused for user: code={code}, text={text}")]
+    Server { code: u16, text: String },
+    /// No 32-byte `<identity>` to read; only this user's entry is unusable.
+    #[error("malformed identity for user")]
+    Malformed,
+}
+
+impl IdentityKeyUserError {
+    /// A verdict about this contact, unlike throttling (429) or a server fault (5xx).
+    pub fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Malformed
+                | Self::Server {
+                    code: 400 | 403 | 404 | 406,
+                    ..
+                }
+        )
+    }
 }
 
 impl IqSpec for IdentityKeysSpec {
@@ -268,44 +285,35 @@ impl IqSpec for IdentityKeysSpec {
         let list = required_child(response, "list")?;
         let mut entries = Vec::new();
         for user in list.get_children_by_tag("user") {
-            let jid = user
-                .attrs()
-                .optional_jid("jid")
-                .ok_or(PreKeyParseError::MissingJid)?;
-            if let Some(error) = user.get_optional_child("error") {
-                let mut attrs = error.attrs();
-                entries.push(IdentityKeyEntry {
-                    jid,
-                    identity: Err(IdentityKeyUserError {
-                        code: attrs
-                            .optional_string("code")
-                            .and_then(|code| code.parse().ok())
-                            .unwrap_or(0),
-                        text: attrs
-                            .optional_string("text")
-                            .map(|text| text.into_owned())
-                            .unwrap_or_default(),
-                    }),
-                });
+            // A user the answer cannot attribute is left for the caller to miss.
+            let Some(jid) = user.attrs().optional_jid("jid") else {
                 continue;
-            }
-            let identity = required_child(user, "identity")?;
-            let identity: [u8; 32] = match identity.content.as_ref() {
-                Some(NodeContentRef::Bytes(bytes)) => {
-                    bytes
-                        .as_ref()
-                        .try_into()
-                        .map_err(|_| PreKeyParseError::InvalidLength {
-                            name: "identity",
-                            length: 32,
-                        })?
-                }
-                _ => return Err(PreKeyParseError::MissingBytes("identity")),
             };
-            entries.push(IdentityKeyEntry {
-                jid,
-                identity: Ok(identity),
-            });
+            let identity = if let Some(error) = user.get_optional_child("error") {
+                let mut attrs = error.attrs();
+                Err(IdentityKeyUserError::Server {
+                    code: attrs
+                        .optional_string("code")
+                        .and_then(|code| code.parse().ok())
+                        .unwrap_or(0),
+                    text: attrs
+                        .optional_string("text")
+                        .map(|text| text.into_owned())
+                        .unwrap_or_default(),
+                })
+            } else {
+                match user
+                    .get_optional_child("identity")
+                    .map(|node| node.content.as_ref())
+                {
+                    Some(Some(NodeContentRef::Bytes(bytes))) => {
+                        <[u8; 32]>::try_from(bytes.as_ref())
+                            .map_err(|_| IdentityKeyUserError::Malformed)
+                    }
+                    _ => Err(IdentityKeyUserError::Malformed),
+                }
+            };
+            entries.push(IdentityKeyEntry { jid, identity });
         }
         Ok(entries)
     }
@@ -1138,7 +1146,7 @@ mod tests {
                 },
                 IdentityKeyEntry {
                     jid: refused,
-                    identity: Err(IdentityKeyUserError {
+                    identity: Err(IdentityKeyUserError::Server {
                         code: 404,
                         text: "item-not-found".into(),
                     }),
@@ -1148,21 +1156,51 @@ mod tests {
     }
 
     #[test]
-    fn identity_keys_spec_rejects_a_short_identity() {
-        let jid: Jid = "100000000000001@lid".parse().unwrap();
+    fn identity_keys_spec_keeps_a_malformed_identity_to_its_user() {
+        let short: Jid = "100000000000001@lid".parse().unwrap();
+        let ok: Jid = "100000000000002@lid".parse().unwrap();
         let response = NodeBuilder::new("iq")
             .attr("type", "result")
             .children([NodeBuilder::new("list")
-                .children([NodeBuilder::new("user")
-                    .attr("jid", &jid)
-                    .children([NodeBuilder::new("identity").bytes(vec![7; 31]).build()])
-                    .build()])
+                .children([
+                    NodeBuilder::new("user")
+                        .attr("jid", &short)
+                        .children([NodeBuilder::new("identity").bytes(vec![7; 31]).build()])
+                        .build(),
+                    NodeBuilder::new("user").build(),
+                    NodeBuilder::new("user")
+                        .attr("jid", &ok)
+                        .children([NodeBuilder::new("identity").bytes(vec![9; 32]).build()])
+                        .build(),
+                ])
                 .build()])
             .build();
-        assert!(matches!(
-            IdentityKeysSpec::new(vec![jid]).parse_response(&response.as_node_ref()),
-            Err(PreKeyParseError::InvalidLength { .. })
-        ));
+        let entries = IdentityKeysSpec::new(vec![short.clone(), ok.clone()])
+            .parse_response(&response.as_node_ref())
+            .unwrap();
+        let identity = |jid: &Jid| {
+            entries
+                .iter()
+                .find(|entry| entry.jid == *jid)
+                .map(|entry| entry.identity.clone())
+        };
+        assert_eq!(identity(&short), Some(Err(IdentityKeyUserError::Malformed)));
+        assert_eq!(identity(&ok), Some(Ok([9; 32])));
+    }
+
+    #[test]
+    fn identity_key_refusals_exclude_throttling_and_server_faults() {
+        let server = |code| IdentityKeyUserError::Server {
+            code,
+            text: String::new(),
+        };
+        assert!(IdentityKeyUserError::Malformed.is_refusal());
+        for code in [400, 403, 404, 406] {
+            assert!(server(code).is_refusal(), "{code}");
+        }
+        for code in [0, 429, 500, 503] {
+            assert!(!server(code).is_refusal(), "{code}");
+        }
     }
 
     #[test]

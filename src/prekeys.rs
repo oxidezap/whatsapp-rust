@@ -48,6 +48,7 @@ impl std::fmt::Debug for AdvPrimaryBundleError {
 pub(crate) enum AdvIdentityQueryError {
     Iq(Box<crate::request::IqError>),
     Bundle(Box<AdvPrimaryBundleError>),
+    Identity(Box<wacore::iq::prekeys::IdentityKeyUserError>),
 }
 
 impl std::fmt::Debug for AdvIdentityQueryError {
@@ -62,6 +63,7 @@ impl std::fmt::Display for AdvIdentityQueryError {
         match self {
             Self::Iq(error) => std::fmt::Display::fmt(error, f),
             Self::Bundle(error) => std::fmt::Display::fmt(error, f),
+            Self::Identity(error) => std::fmt::Display::fmt(error, f),
         }
     }
 }
@@ -71,6 +73,7 @@ impl std::error::Error for AdvIdentityQueryError {
         match self {
             Self::Iq(error) => Some(error.as_ref()),
             Self::Bundle(error) => Some(error.as_ref()),
+            Self::Identity(error) => Some(error.as_ref()),
         }
     }
 }
@@ -616,11 +619,17 @@ impl Client {
         let entries = self
             .execute(IdentityKeysSpec::new(vec![primary.clone()]))
             .await?;
-        entries
+        let entry = entries
             .into_iter()
             .find(|entry| entry.jid.to_non_ad() == primary.to_non_ad())
-            .and_then(|entry| entry.identity.ok())
-            .ok_or_else(|| AdvPrimaryBundleError::Missing.into())
+            .ok_or(AdvPrimaryBundleError::Missing)?;
+        match entry.identity {
+            Ok(identity) => Ok(identity),
+            // Group refresh leaves a refused contact out of the fanout; a
+            // throttled or faulted lookup must fail the send instead.
+            Err(error) if error.is_refusal() => Err(AdvPrimaryBundleError::Missing.into()),
+            Err(error) => Err(AdvIdentityQueryError::Identity(Box::new(error))),
+        }
     }
 
     /// Fetch and authenticate a primary without installing it. Cold bootstrap

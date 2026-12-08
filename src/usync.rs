@@ -3512,6 +3512,15 @@ mod tests {
                 .sources()
                 .any(|cause| cause.is::<CachedAdvIdentityError>())
         );
+        let throttled = AdvBootstrapError::Shared(Arc::new(AdvBootstrapError::Query(
+            AdvIdentityQueryError::Identity(Box::new(
+                wacore::iq::prekeys::IdentityKeyUserError::Server {
+                    code: 429,
+                    text: "rate-overlimit".into(),
+                },
+            )),
+        )));
+        assert!(!is_group_identity_rejection(&throttled));
     }
 
     /// Sign fictitious key-index details with the shared test account.
