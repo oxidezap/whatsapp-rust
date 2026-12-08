@@ -2426,6 +2426,33 @@ async fn a_fresh_roster_rekey_waits_for_every_connected_pid() {
     );
 }
 
+// One request, one key: a parked request answered at its own transaction is not answered again by
+// a later roster that asks for nothing.
+#[tokio::test]
+async fn a_rekey_answered_at_its_transaction_is_not_answered_again() {
+    let host = pid_gap_host();
+    ingest(&host, pid_gap_update("RELAY-ONLY", 7, None, true, true)).await;
+    ingest(
+        &host,
+        pid_gap_update("PID-COMPLETION", 7, Some("3"), false, true),
+    )
+    .await;
+    assert!(
+        keyed_the_late_device(&host),
+        "keyed once the PIDs are complete"
+    );
+    ingest(
+        &host,
+        pid_gap_update("NEWER-ROSTER", 8, Some("3"), false, false),
+    )
+    .await;
+    assert_eq!(
+        host.encryptions.lock().unwrap().len(),
+        1,
+        "a roster that asks for nothing gets no key"
+    );
+}
+
 // A parked request whose PIDs only arrive with a newer roster is answered by that roster.
 #[tokio::test]
 async fn a_parked_rekey_is_answered_by_a_newer_complete_roster() {

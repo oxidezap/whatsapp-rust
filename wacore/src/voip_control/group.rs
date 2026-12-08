@@ -312,6 +312,13 @@ impl GroupCallState {
             return false;
         }
         self.rekey_claimed = Some(transaction_id);
+        // A request parked for this or an older transaction is answered by this claim.
+        if self
+            .deferred_rekey
+            .is_some_and(|parked| parked <= transaction_id)
+        {
+            self.deferred_rekey = None;
+        }
         true
     }
 
@@ -1104,6 +1111,23 @@ mod tests {
         state.defer_rekey(5);
         assert!(state.take_deferred_rekey(6), "a newer roster answers it");
         assert!(!state.take_deferred_rekey(6), "taken exactly once");
+    }
+
+    #[test]
+    fn claiming_a_transaction_answers_the_request_parked_for_it() {
+        let mut state = GroupCallState::new("CALL", creator());
+        state.defer_rekey(7);
+        assert!(state.claim_rekey(7));
+        assert!(
+            !state.take_deferred_rekey(8),
+            "a later roster must not answer it again"
+        );
+        state.defer_rekey(9);
+        assert!(state.claim_rekey(8));
+        assert!(
+            state.take_deferred_rekey(9),
+            "a claim for an older transaction leaves a newer request parked"
+        );
     }
 
     #[test]
