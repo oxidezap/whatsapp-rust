@@ -574,6 +574,35 @@ fn shed_to_cap(
     dropped
 }
 
+/// Transport backlog past which queued video waits for the next keyframe instead of joining it:
+/// WhatsApp's own `vid_rc.sctp_buffer_high_threshold_bytes`. A channel that neither retransmits
+/// nor pushes back only grows this backlog when the send rate is above the link's, and every
+/// packet queued behind it, audio included, arrives that much later.
+const TRANSPORT_VIDEO_CONGESTION_BYTES: usize = 15_000;
+
+/// Drops every queued video access unit not yet started, whole, while the transport is congested,
+/// and holds video until the next IDR: a delta decoded across a dropped unit is garbage, while an
+/// access unit already partly sent finishes, since cutting it would break it for the receiver.
+fn shed_video_for_congestion(
+    queue: &mut VecDeque<SendBatch>,
+    awaiting_video_keyframe: &mut SendKeyframeGate,
+) -> DroppedMedia {
+    let mut dropped = DroppedMedia::default();
+    let mut dropped_video = false;
+    queue.retain(|batch| {
+        let shed = !batch.started && batch.kind.is_video();
+        if shed {
+            dropped_video |= batch.kind == SendBatchKind::Video;
+            record_drop(&mut dropped, batch);
+        }
+        !shed
+    });
+    if dropped_video {
+        awaiting_video_keyframe.raise();
+    }
+    dropped
+}
+
 fn enqueue_batch(
     queue: &mut VecDeque<SendBatch>,
     awaiting_video_keyframe: &mut SendKeyframeGate,
@@ -1038,6 +1067,17 @@ async fn run_call_with_clock_and_wallclock(
                 }
             }
         }
+        if transport.send_backlog() > TRANSPORT_VIDEO_CONGESTION_BYTES {
+            let dropped = shed_video_for_congestion(&mut send_queue, &mut awaiting_video_keyframe);
+            if dropped.packets != 0 {
+                reset_video_fec |= dropped.video_access_units != 0;
+                let _ = channels.events.try_send(CallEvent::OutboundMediaDropped {
+                    video_access_units: dropped.video_access_units,
+                    packets: dropped.packets,
+                });
+            }
+        }
+
         if reset_video_fec {
             reset_video_fec = false;
             eng.reset_video_fec();
@@ -1388,6 +1428,10 @@ async fn run_call_with_clock_and_wallclock(
                             Ok(_) => true,
                             Err(error) => {
                                 if is_fatal_group_update_error(&error) {
+                                    log::warn!(
+                                        "voip: ending group media on transaction {}: {error}",
+                                        update.transaction_id
+                                    );
                                     break 'drive;
                                 }
                                 let _ = channels.events.try_send(
@@ -1566,7 +1610,12 @@ async fn run_call_with_clock_and_wallclock(
                 }
                 // The channel is already open by the time we run; Connected is a redundant confirm.
                 Ok(RelayTransportEvent::Connected) => {}
-                Ok(RelayTransportEvent::Disconnected(_)) | Err(_) => {
+                Ok(RelayTransportEvent::Disconnected(reason)) => {
+                    log::warn!("voip: relay channel closed: {reason:?}");
+                    close_reason = MediaCloseReason::RelayDisconnected;
+                    break 'drive;
+                }
+                Err(_) => {
                     close_reason = MediaCloseReason::RelayDisconnected;
                     break 'drive;
                 }
@@ -2316,6 +2365,67 @@ mod tests {
 
         let dropped = enqueue_batch(&mut queue, &mut awaiting_keyframe, video(true));
         assert_eq!(dropped.video_access_units, 0);
+        assert_eq!(queue.len(), 1);
+        assert!(!awaiting_keyframe.awaiting());
+    }
+
+    #[test]
+    fn congestion_sheds_queued_video_whole_and_waits_for_a_keyframe() {
+        let batch = |kind, started, keyframe| SendBatch {
+            packets: VecDeque::from([Bytes::from_static(b"one"), Bytes::from_static(b"two")]),
+            bytes: 6,
+            kind,
+            started,
+            video_keyframe: keyframe,
+            repairable: false,
+        };
+        let mut queue = VecDeque::from([
+            // Already partly on the wire: cutting it would break it for the receiver.
+            batch(SendBatchKind::Video, true, false),
+            batch(SendBatchKind::Media, false, false),
+            batch(SendBatchKind::Video, false, false),
+            batch(SendBatchKind::VideoRetransmission, false, false),
+            batch(SendBatchKind::Video, false, true),
+        ]);
+        let mut awaiting_keyframe = SendKeyframeGate::default();
+
+        let dropped = shed_video_for_congestion(&mut queue, &mut awaiting_keyframe);
+        assert_eq!(
+            dropped.video_access_units, 2,
+            "both queued access units go, whole"
+        );
+        assert_eq!(dropped.packets, 6);
+        assert_eq!(
+            queue.iter().map(|batch| batch.kind).collect::<Vec<_>>(),
+            [SendBatchKind::Video, SendBatchKind::Media],
+            "audio and the started access unit stay"
+        );
+        assert!(awaiting_keyframe.awaiting());
+
+        let dropped = enqueue_batch(
+            &mut queue,
+            &mut awaiting_keyframe,
+            batch(SendBatchKind::Video, false, false),
+        );
+        assert_eq!(
+            dropped.video_access_units, 1,
+            "a delta after the cut cannot decode"
+        );
+        let dropped = enqueue_batch(
+            &mut queue,
+            &mut awaiting_keyframe,
+            batch(SendBatchKind::Video, false, true),
+        );
+        assert_eq!(dropped.video_access_units, 0);
+        assert!(!awaiting_keyframe.awaiting());
+    }
+
+    #[test]
+    fn congestion_without_queued_video_holds_nothing() {
+        let mut queue = VecDeque::from([SendBatch::packet(Bytes::from_static(b"audio"))]);
+        let mut awaiting_keyframe = SendKeyframeGate::default();
+        let dropped = shed_video_for_congestion(&mut queue, &mut awaiting_keyframe);
+        assert_eq!(dropped.packets, 0);
         assert_eq!(queue.len(), 1);
         assert!(!awaiting_keyframe.awaiting());
     }
