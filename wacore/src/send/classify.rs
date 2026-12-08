@@ -503,6 +503,7 @@ pub fn should_hide_decrypt_fail(msg: &wa::Message) -> bool {
                 Some(t) if t == ProtocolType::EphemeralSyncResponse
                     || t == ProtocolType::RequestWelcomeMessage
                     || t == ProtocolType::GroupMemberLabelChange
+                    || t == ProtocolType::ChatThemeSetting
                     || t == ProtocolType::MessageUnschedule
             ) || p.edited_message.is_set()
         })
