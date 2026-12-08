@@ -4711,10 +4711,15 @@ impl Client {
         {
             Ok(report) if report.all_synced() => {}
             Ok(_) => {
+                // Incomplete (offline, partial): the claim spent a snapshot
+                // that proved nothing, so release it for the next send
+                // instead of disabling recovery for this client's life.
+                self.wasa().release_resync();
                 log::warn!("regular_high replay did not complete; WASA root still missing");
                 return Err(error);
             }
             Err(resync_error) => {
+                self.wasa().release_resync();
                 log::warn!("regular_high replay failed: {resync_error}");
                 return Err(error);
             }

@@ -65,6 +65,13 @@ impl WasaRootManager {
         !self.resync_attempted.swap(true, Ordering::AcqRel)
     }
 
+    /// Return an unspent claim to the pool. Called only when a replay made
+    /// no progress (offline, partial, or failed), so the next send may try
+    /// again; a completed replay keeps the claim.
+    pub(crate) fn release_resync(&self) {
+        self.resync_attempted.store(false, Ordering::Release);
+    }
+
     pub(crate) fn memory_counts(&self) -> (usize, usize, usize, usize) {
         let roots = self.roots.read().unwrap_or_else(|p| p.into_inner());
         let mut pending = 0;
@@ -244,7 +251,11 @@ impl WasaRootManager {
         }
 
         if !backend.supports_wasa_active_root() {
-            return Err(SendInternalError::MissingWasaRootSecret(bot.observe().to_string()).into());
+            // Absent on an unsupported backend is the same never-synced
+            // condition as `Ok(None)` below: its root row cannot exist, so
+            // the `regular_high` replay is the only recovery and must see
+            // the not-synced verdict, not a plain missing-secret one.
+            return Err(SendInternalError::WasaRootNotSynced(bot.observe().to_string()).into());
         }
 
         let hydrated = match backend.get_wasa_active_root_with_secret(bot_str).await {
@@ -325,8 +336,10 @@ mod tests {
             .unwrap_err();
         assert!(is_not_synced(&error), "unexpected error: {error}");
 
-        // Offline, the replay cannot run: the caller keeps the original error
-        // and the one replay this client may run is spent.
+        // Offline, the replay cannot run: the caller keeps the original
+        // not-synced error and the claim is released, so a later send after
+        // reconnecting may still recover. The claim is spent only by a
+        // completed replay.
         let error = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             client.encrypt_wasa_message_recovering(&bot, "M-ABSENT", &msg, None),
@@ -335,7 +348,11 @@ mod tests {
         .expect("an offline replay must not wait for a connection")
         .unwrap_err();
         assert!(is_not_synced(&error), "unexpected error: {error}");
-        assert!(!client.wasa().claim_resync());
+        assert!(
+            client.wasa().claim_resync(),
+            "a failed replay must release its claim"
+        );
+        client.wasa().release_resync();
     }
 
     #[tokio::test]
