@@ -2149,6 +2149,38 @@ pub(crate) struct TerminateDelivery {
     pub(crate) failure: Option<CallError>,
 }
 
+/// The `<media>/<token>` part of a call-link URL, for the hosts
+/// `WAWebParseCallLinkType` accepts: `call.whatsapp.com`, regional
+/// `call.<region>.whatsapp.com` and `web.whatsapp.com/call`. The scheme and
+/// host match case-insensitively, as WA Web's patterns carry the `i` flag.
+#[cfg(feature = "voip-control")]
+fn call_link_url_path(value: &str) -> Option<&str> {
+    const SCHEME: &str = "https://";
+    let scheme = value.get(..SCHEME.len())?;
+    if !scheme.eq_ignore_ascii_case(SCHEME) {
+        return None;
+    }
+    let rest = &value[SCHEME.len()..];
+    let (host, path) = rest.split_once('/')?;
+    let host = host.to_ascii_lowercase();
+    if host == "web.whatsapp.com" {
+        let (prefix, path) = path.split_once('/')?;
+        return prefix.eq_ignore_ascii_case("call").then_some(path);
+    }
+    let regional = host
+        .strip_prefix("call.")
+        .and_then(|host| host.strip_suffix(".whatsapp.com"))
+        // Hostname characters only: `call.us@chat.whatsapp.com` is userinfo
+        // in front of `chat.whatsapp.com`, and a `:` would carry a port.
+        .is_some_and(|region| {
+            !region.is_empty()
+                && region
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        });
+    (host == "call.whatsapp.com" || regional).then_some(path)
+}
+
 #[cfg(feature = "voip-control")]
 fn normalize_call_link_token(
     token_or_url: &str,
@@ -2160,17 +2192,16 @@ fn normalize_call_link_token(
             "call-link token is required".to_string(),
         ));
     }
-    const PREFIX: &str = "https://call.whatsapp.com/";
-    if let Some(path) = value.strip_prefix(PREFIX) {
+    if let Some(path) = call_link_url_path(value) {
         let path = path.split_once(['?', '#']).map_or(path, |(path, _)| path);
         let mut parts = path.split('/');
-        let media = parts.next();
+        let media = parts.next().and_then(CallLinkMedia::from_url_segment);
         let Some(token) = parts.next().filter(|token| !token.is_empty()) else {
             return Err(CallError::Response(
                 "invalid call-link URL or media mode".to_string(),
             ));
         };
-        if parts.next().is_some() || media != Some(expected_media.as_str()) {
+        if parts.next().is_some() || media != Some(expected_media) {
             return Err(CallError::Response(
                 "invalid call-link URL or media mode".to_string(),
             ));
@@ -2337,6 +2368,56 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(feature = "voip-control")]
+    #[test]
+    fn audio_call_link_urls_use_the_voice_segment() {
+        // WA Web builds audio links as /voice/ (WAWebVoipCallLinkUrl) and parses
+        // voice|video on call.whatsapp.com, web.whatsapp.com/call and regional
+        // call.*.whatsapp.com hosts, case-insensitively (WAWebParseCallLinkType).
+        for url in [
+            "https://call.whatsapp.com/voice/TESTTOKEN",
+            "https://call.whatsapp.com/VOICE/TESTTOKEN?utm_source=test",
+            "https://web.whatsapp.com/call/voice/TESTTOKEN",
+            "https://call.example.whatsapp.com/voice/TESTTOKEN",
+            "https://call.whatsapp.com/audio/TESTTOKEN",
+        ] {
+            assert_eq!(
+                super::normalize_call_link_token(url, CallLinkMedia::Audio).unwrap(),
+                "TESTTOKEN",
+                "{url}"
+            );
+        }
+        assert!(
+            super::normalize_call_link_token(
+                "https://call.whatsapp.com/voice/TESTTOKEN",
+                CallLinkMedia::Video,
+            )
+            .is_err()
+        );
+        assert!(
+            super::normalize_call_link_token(
+                "https://chat.whatsapp.com/voice/TESTTOKEN",
+                CallLinkMedia::Audio,
+            )
+            .is_err()
+        );
+        // A userinfo prefix makes the real host chat.whatsapp.com, not a region.
+        for url in [
+            "https://call.us@chat.whatsapp.com/voice/TESTTOKEN",
+            "https://call.us:443.whatsapp.com/voice/TESTTOKEN",
+        ] {
+            assert!(
+                super::normalize_call_link_token(url, CallLinkMedia::Audio).is_err(),
+                "{url}"
+            );
+        }
+        let link = wacore::types::group_call::CallLink::builder()
+            .token("TESTTOKEN".to_string())
+            .media(CallLinkMedia::Audio)
+            .build();
+        assert_eq!(link.url(), "https://call.whatsapp.com/voice/TESTTOKEN");
         assert!(
             super::normalize_call_link_token(
                 "https://call.whatsapp.com/video/?x=1",
