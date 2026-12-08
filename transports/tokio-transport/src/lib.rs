@@ -168,7 +168,11 @@ static BUILT_IN_PROVIDER: std::sync::LazyLock<Arc<CryptoProvider>> =
     std::sync::LazyLock::new(|| {
         #[cfg(feature = "aws-lc-rs")]
         let provider = rustls::crypto::aws_lc_rs::default_provider();
+        // rustls deprecated the ring provider for lacking post-quantum
+        // algorithms; ring stays the default here and aws-lc-rs is the
+        // opt-in provider that provides them.
         #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         Arc::new(provider)
     });
