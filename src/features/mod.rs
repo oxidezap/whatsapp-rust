@@ -26,6 +26,7 @@ mod mex;
 #[cfg(feature = "mobile-core")]
 mod mobile_api;
 pub(crate) mod newsletter;
+pub(crate) mod notes;
 #[cfg(test)]
 mod picture_mutation_tests;
 mod pictures;

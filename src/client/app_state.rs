@@ -4457,6 +4457,7 @@ fn redacted_index(
         "mute" | "pin" | "pin_v1" | "archive" | "contact" | "mark_chat_as_read"
         | "markChatAsRead" | "lock" | "userStatusMute" => &[Jid],
         "quick_reply"
+        | "note_edit"
         | "label_edit"
         | "nct_salt_sync"
         | "setting_pushName"
@@ -4478,7 +4479,7 @@ fn redacted_index(
         "call_log" => &["", "call", "writer_flag"],
         "deleteChat" => &["", "delete_media"],
         "clearChat" => &["", "delete_starred", "delete_media"],
-        "quick_reply" => &["id"],
+        "quick_reply" | "note_edit" => &["id"],
         "favoriteSticker" | "removeRecentSticker" => &["filehash"],
         "label_edit" => &["label"],
         "nct_salt_sync" => &["salt"],
@@ -4552,7 +4553,7 @@ fn mutation_target(m: &crate::appstate_sync::Mutation) -> Option<String> {
     let fp = |label: &str, i: usize| get(i).map(|id| format!("{label}={}", fingerprint_id(id)));
     match command {
         // Opaque single-arg commands: fingerprint, never `target=`.
-        "quick_reply" => fp("id", 1),
+        "quick_reply" | "note_edit" => fp("id", 1),
         "favoriteSticker" | "removeRecentSticker" => fp("filehash", 1),
         "label_edit" => fp("label", 1),
         "star" | "deleteMessageForMe" => match (jid(1), fp("msg", 2)) {
@@ -4701,6 +4702,11 @@ fn mutation_effect_detail(m: &crate::appstate_sync::Mutation) -> Option<Mutation
             .map(|b| MutationEffectDetail::Bool("muted", b)),
         "quick_reply" => v
             .quick_reply_action
+            .as_option()
+            .and_then(|a| a.deleted)
+            .map(|b| MutationEffectDetail::Bool("deleted", b)),
+        "note_edit" => v
+            .note_edit_action
             .as_option()
             .and_then(|a| a.deleted)
             .map(|b| MutationEffectDetail::Bool("deleted", b)),
@@ -5152,6 +5158,15 @@ impl Client {
             );
         if outcome != AppStateDispatchOutcome::Unclaimed {
             return report("quick_replies", m, outcome, effect_detail);
+        }
+        let outcome = crate::features::notes::dispatch_note_mutation_outcome_with_clock(
+            || self.runtime.wall_time_utc(),
+            &self.core.event_bus,
+            m,
+            event_full_sync,
+        );
+        if outcome != AppStateDispatchOutcome::Unclaimed {
+            return report("notes", m, outcome, effect_detail);
         }
         let outcome = crate::features::stickers::dispatch_sticker_mutation_outcome_with_clock(
             || self.runtime.wall_time_utc(),
@@ -6028,6 +6043,38 @@ mod tests {
                 wa::SyncActionValue::default()
             )),
             None
+        );
+    }
+
+    /// A note's id is fingerprinted and its text and chat never reach the
+    /// log; only the `deleted` flag is surfaced.
+    #[test]
+    fn note_edit_logs_only_a_fingerprinted_id_and_the_deleted_flag() {
+        use crate::appstate_sync::Mutation;
+
+        let note_id = "1700000000000";
+        let mutation = Mutation {
+            index: vec!["note_edit".to_string(), note_id.to_string()],
+            operation: wa::syncd_mutation::SyncdOperation::SET,
+            action_value: Some({
+                let mut proto = wa::SyncActionValue::default();
+                proto.note_edit_action = waproto::protobuf::MessageField::some({
+                    let mut proto = wa::sync_action_value::NoteEditAction::default();
+                    proto.deleted = Some(true);
+                    proto.chat_jid = Some("15550000001@s.whatsapp.net".to_string());
+                    proto.unstructured_content = Some("private text".to_string());
+                    proto
+                });
+                proto
+            }),
+        };
+        assert_eq!(
+            mutation_target(&mutation),
+            Some(format!("id={}", fingerprint_id(note_id)))
+        );
+        assert_eq!(
+            mutation_effect_detail(&mutation),
+            Some(MutationEffectDetail::Bool("deleted", true))
         );
     }
 
@@ -10295,6 +10342,65 @@ mod critical_bootstrap_tests {
             assert_eq!(update["predefined_id"], 11);
             assert_eq!(update["action_timestamp"], 0);
             assert_eq!(update["from_full_sync"], false);
+        }
+    }
+
+    /// `note_edit` must be claimed by the client dispatcher, not fall through
+    /// to `Unclaimed`: the wiring the feature-module tests cannot see.
+    #[tokio::test]
+    async fn note_edit_is_claimed_by_the_client_dispatcher() {
+        use std::sync::{Arc, Mutex};
+        use wacore::types::events::{Event, EventHandler, EventInterest};
+
+        struct Recorder(Mutex<Vec<Arc<Event>>>);
+        impl EventHandler for Recorder {
+            fn handle_event(&self, event: Arc<Event>) {
+                self.0.lock().expect("recorder mutex").push(event);
+            }
+            fn interest(&self) -> EventInterest {
+                EventInterest::ALL
+            }
+        }
+
+        let client = crate::test_utils::create_test_client_with_name("note_edit_dispatch").await;
+        let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
+        let _subscription = client
+            .core
+            .event_bus
+            .subscribe_handler(Arc::clone(&recorder) as _);
+
+        let mut mutation = crate::appstate_sync::Mutation {
+            index: vec!["note_edit".into(), "1700000000000".into()],
+            operation: wa::syncd_mutation::SyncdOperation::Set,
+            action_value: Some({
+                let mut proto = wa::SyncActionValue::default();
+                proto.note_edit_action = waproto::protobuf::MessageField::some({
+                    let mut proto = wa::sync_action_value::NoteEditAction::default();
+                    proto.chat_jid = Some("15550000001@s.whatsapp.net".into());
+                    proto.unstructured_content = Some("note body".into());
+                    proto.deleted = Some(false);
+                    proto
+                });
+                proto.timestamp = Some(1_700_000_000_000);
+                proto
+            }),
+        };
+        let outcome = client
+            .dispatch_app_state_mutation(&mut mutation, true, (WAPatchName::RegularLow, 7, 1, 1))
+            .await;
+        assert_eq!(outcome, AppStateDispatchOutcome::Event("NoteEditUpdate"));
+        let events = recorder.0.lock().expect("recorder mutex");
+        assert_eq!(events.len(), 1);
+        match &*events[0] {
+            Event::NoteEditUpdate(update) => {
+                assert_eq!(update.id, "1700000000000");
+                assert!(update.from_full_sync);
+                assert_eq!(
+                    update.action.unstructured_content.as_deref(),
+                    Some("note body")
+                );
+            }
+            other => panic!("expected NoteEditUpdate, got {other:?}"),
         }
     }
 

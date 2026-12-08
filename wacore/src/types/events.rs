@@ -328,6 +328,7 @@ pub enum EventKind {
     ScheduledMessageRevealed,
     ScheduledMessagePosted,
     ChatThemeUpdate,
+    NoteEditUpdate,
     // Append new kinds here. The list and capacity guard are generated/derived.
 }
 }
@@ -1330,6 +1331,10 @@ pub enum Event {
     /// Delivered in addition to the [`Event::Messages`] carrying the
     /// protocol message itself, never instead of it.
     ChatThemeUpdate(Box<ChatThemeUpdate>),
+
+    /// A WhatsApp Business contact note was created, edited, or deleted on a
+    /// linked device (`note_edit` syncd mutation).
+    NoteEditUpdate(NoteEditUpdate),
 }
 
 /// Match this notification to a retained envelope by reveal key ID and chat.
@@ -1552,6 +1557,7 @@ impl Event {
             Event::ScheduledMessageRevealed(_) => EventKind::ScheduledMessageRevealed,
             Event::ScheduledMessagePosted(_) => EventKind::ScheduledMessagePosted,
             Event::ChatThemeUpdate(_) => EventKind::ChatThemeUpdate,
+            Event::NoteEditUpdate(_) => EventKind::NoteEditUpdate,
         }
     }
 
@@ -3120,6 +3126,23 @@ pub struct QuickReplyUpdate {
     pub from_full_sync: bool,
 }
 
+/// A WhatsApp Business contact note was created, edited, or deleted on a
+/// linked device (`note_edit`, `NoteEditAction`).
+///
+/// Deletion is the same mutation with `action.deleted == Some(true)`, not a
+/// syncd `Remove`, so a consumer must check that flag rather than assume the
+/// event always describes a live note. The chat the note belongs to is
+/// `action.chat_jid`; `id` is the index key identifying the note itself.
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct NoteEditUpdate {
+    /// The note's identifier (the index key, not a JID).
+    pub id: String,
+    pub timestamp: Timestamp,
+    pub action: Box<wa::sync_action_value::NoteEditAction>,
+    pub from_full_sync: bool,
+}
+
 /// A sticker was favorited or unfavorited on a linked device
 /// (`favoriteSticker`). Unfavoriting is the same `Set` with
 /// `action.is_favorite == Some(false)`; the event is only emitted when the
@@ -3364,12 +3387,13 @@ mod tests {
         assert_eq!(EventKind::ScheduledMessageRevealed as u8, 82);
         assert_eq!(EventKind::ScheduledMessagePosted as u8, 83);
         assert_eq!(EventKind::ChatThemeUpdate as u8, 84);
+        assert_eq!(EventKind::NoteEditUpdate as u8, 85);
     }
 
     #[test]
     fn event_kind_list_is_discriminant_ordered() {
-        assert_eq!(EventKind::ALL.len(), 85);
-        assert_eq!(EventKind::ALL.last(), Some(&EventKind::ChatThemeUpdate));
+        assert_eq!(EventKind::ALL.len(), 86);
+        assert_eq!(EventKind::ALL.last(), Some(&EventKind::NoteEditUpdate));
         assert!(EventKind::ALL.len() <= EventKind::CAPACITY as usize);
         for (i, &kind) in EventKind::ALL.iter().enumerate() {
             assert_eq!(kind as u8 as usize, i);
