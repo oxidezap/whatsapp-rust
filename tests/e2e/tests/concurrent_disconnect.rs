@@ -166,9 +166,8 @@ async fn concurrent_disconnect_with_pending_receipts() -> anyhow::Result<()> {
 
     let a = Arc::clone(&alice.client);
     let b = Arc::clone(&bob.client);
-    // Observe the peer receipts concurrently with shutdown: a down client's
-    // event channel closes, so waiting afterwards sees nothing even when
-    // every receipt was delivered.
+    // Shut both clients down concurrently; the drain reports below assert
+    // the outbound queues finished before the sockets closed.
     let pair = [a.clone(), b.clone()];
     let reports = shutdown_all(&pair).await?;
     for report in &reports {
@@ -178,9 +177,8 @@ async fn concurrent_disconnect_with_pending_receipts() -> anyhow::Result<()> {
             "outbound drain must finish before the sockets close"
         );
     }
-    // Every receipt waiter proves marshalling; the peer events below
-    // prove the frames actually left. Drain the peer channels until all
-    // six delivered receipts are observed.
+    // Each waiter only proves its receipt was marshalled before shutdown
+    // (see the note above); it does not prove wire delivery to the peer.
     for (id, waiter) in receipt_waiters {
         let node = tokio::time::timeout(Duration::from_secs(15), waiter)
             .await
