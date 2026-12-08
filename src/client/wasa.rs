@@ -3,7 +3,7 @@
 use crate::send::{SendError, SendInternalError};
 use crate::store::traits::Backend;
 use async_lock::{Mutex as AsyncMutex, MutexGuardArc};
-use portable_atomic::{AtomicU64, Ordering};
+use portable_atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use wacore::store::traits::{
@@ -39,6 +39,7 @@ pub(crate) struct WasaRootManager {
     roots: RwLock<HashMap<String, CachedWasaRoot>>,
     locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
     db_failures: AtomicU64,
+    resync_attempted: AtomicBool,
 }
 
 impl Default for WasaRootManager {
@@ -53,7 +54,15 @@ impl WasaRootManager {
             roots: RwLock::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             db_failures: AtomicU64::new(0),
+            resync_attempted: AtomicBool::new(false),
         }
+    }
+
+    /// Claim the single `regular_high` replay this client may run to recover
+    /// root state that was never synced. A replay is a full collection
+    /// snapshot, so a bot the account never set up must not repeat it per send.
+    pub(crate) fn claim_resync(&self) -> bool {
+        !self.resync_attempted.swap(true, Ordering::AcqRel)
     }
 
     pub(crate) fn memory_counts(&self) -> (usize, usize, usize, usize) {
@@ -241,9 +250,7 @@ impl WasaRootManager {
         let hydrated = match backend.get_wasa_active_root_with_secret(bot_str).await {
             Ok(Some(hydrated)) => hydrated,
             Ok(None) => {
-                return Err(
-                    SendInternalError::MissingWasaRootSecret(bot.observe().to_string()).into(),
-                );
+                return Err(SendInternalError::WasaRootNotSynced(bot.observe().to_string()).into());
             }
             Err(err) => {
                 self.db_failures.fetch_add(1, Ordering::Relaxed);
@@ -287,6 +294,48 @@ mod tests {
         assert_eq!(report.wasa_roots, 0);
         assert_eq!(report.wasa_pending_updates, 0);
         assert!(client.wasa.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn absent_root_state_is_reported_apart_and_replayed_at_most_once() {
+        use crate::store::commands::DeviceCommand;
+        let client = crate::test_utils::create_test_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000010"))))
+            .await;
+        let bot: Jid = format!("{MUSE_BOT_USER}@bot").parse().unwrap();
+        let mut msg = waproto::whatsapp::Message::default();
+        msg.conversation = Some("hello muse".into());
+
+        let is_not_synced = |error: &SendError| {
+            matches!(
+                error,
+                SendError::Internal(inner)
+                    if matches!(
+                        inner.downcast_ref::<SendInternalError>(),
+                        Some(SendInternalError::WasaRootNotSynced(_))
+                    )
+            )
+        };
+
+        let error = client
+            .encrypt_wasa_message(&bot, "M-ABSENT", &msg, None)
+            .await
+            .unwrap_err();
+        assert!(is_not_synced(&error), "unexpected error: {error}");
+
+        // Offline, the replay cannot run: the caller keeps the original error
+        // and the one replay this client may run is spent.
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            client.encrypt_wasa_message_recovering(&bot, "M-ABSENT", &msg, None),
+        )
+        .await
+        .expect("an offline replay must not wait for a connection")
+        .unwrap_err();
+        assert!(is_not_synced(&error), "unexpected error: {error}");
+        assert!(!client.wasa().claim_resync());
     }
 
     #[tokio::test]

@@ -140,6 +140,8 @@ pub(crate) enum SendInternalError {
     GroupRepairNoEncryptedDevices,
     #[error("missing active WASA root secret for {0}")]
     MissingWasaRootSecret(String),
+    #[error("missing active WASA root secret for {0}: no root state has been synced")]
+    WasaRootNotSynced(String),
     #[error("WASA root secret {root_id} not found in storage for {bot}")]
     WasaRootSecretNotFound { root_id: String, bot: String },
     #[cfg(test)]
@@ -4366,7 +4368,7 @@ impl Client {
             let wasa_recipient_plaintext =
                 if is_muse && !wacore::send::is_bot_request_welcome_message(effective_message) {
                     Some(
-                        self.encrypt_wasa_message(
+                        self.encrypt_wasa_message_recovering(
                             to,
                             request_id,
                             effective_message,
@@ -4665,6 +4667,60 @@ impl Client {
         } else {
             self.pn()
         }
+    }
+
+    /// [`Self::encrypt_wasa_message`], replaying `regular_high` once when no
+    /// root state was ever synced for the bot.
+    ///
+    /// The root arrives only as a `wasa_root_secret` AppState mutation. A store
+    /// that consumed that mutation before it persisted roots (or lost the row)
+    /// is already past its version, so an incremental sync never repeats it and
+    /// every send would fail. Only absent state triggers this: a revoked root
+    /// keeps its row and stays a plain failure.
+    pub(crate) async fn encrypt_wasa_message_recovering(
+        &self,
+        bot: &Jid,
+        msg_id: &str,
+        message: &wa::Message,
+        pre_encoded: Option<&[u8]>,
+    ) -> Result<Vec<u8>, SendError> {
+        let first = self
+            .encrypt_wasa_message(bot, msg_id, message, pre_encoded)
+            .await;
+        let Err(error) = first else {
+            return first;
+        };
+        let not_synced = matches!(
+            &error,
+            SendError::Internal(inner)
+                if matches!(
+                    inner.downcast_ref::<SendInternalError>(),
+                    Some(SendInternalError::WasaRootNotSynced(_))
+                )
+        );
+        if !not_synced || !self.wasa().claim_resync() {
+            return Err(error);
+        }
+        log::warn!(
+            "No WASA root state for {}; replaying regular_high to recover it",
+            bot.observe()
+        );
+        match self
+            .resync_app_state_collection(crate::WAPatchName::RegularHigh)
+            .await
+        {
+            Ok(report) if report.all_synced() => {}
+            Ok(_) => {
+                log::warn!("regular_high replay did not complete; WASA root still missing");
+                return Err(error);
+            }
+            Err(resync_error) => {
+                log::warn!("regular_high replay failed: {resync_error}");
+                return Err(error);
+            }
+        }
+        self.encrypt_wasa_message(bot, msg_id, message, pre_encoded)
+            .await
     }
 
     pub(crate) async fn encrypt_wasa_message(
