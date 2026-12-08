@@ -2652,18 +2652,18 @@ fn socket_addr_from_config(config: &CallConfig) -> Result<SocketAddr, CallError>
 /// dialer ignores both; a browser cannot build an `RTCPeerConnection` without them, and looking
 /// them up from the transport would mean handing every transport the call's whole `RelayData`.
 ///
-/// `auth_token` and **not** `relay_token`, which is the neighbouring field and the wrong one: they
-/// are two indexed sets, selected by `auth_token_id` and `token_id` respectively, and where those
-/// differ a ufrag built from the allocate token is one the relay refuses the browser's very first
-/// connectivity check over. `token_to_ice_ufrag`'s own doc has always named its input the auth
-/// token.
+/// Which token becomes the ufrag is decided in
+/// [`endpoint_ice_ufrag`](wacore::voip_control::relay_parse::endpoint_ice_ufrag).
 #[cfg(all(test, feature = "voip-engine-wacore"))]
 fn relay_endpoint_from_config(
     config: &CallConfig,
 ) -> Result<wacore::voip_control::transport::RelayEndpointParams, CallError> {
     Ok(wacore::voip_control::transport::RelayEndpointParams {
         addr: socket_addr_from_config(config)?,
-        ice_ufrag: wacore::voip_control::relay_parse::token_to_ice_ufrag(&config.auth_token),
+        ice_ufrag: wacore::voip_control::relay_parse::endpoint_ice_ufrag(
+            &config.auth_token,
+            &config.relay_token,
+        ),
         // Lossy rather than fallible: the relay key is base64 text in every offer that has one, and
         // a call is not worth failing over a byte that is not. A relay that then refuses the
         // credential says so in the ICE check, which is a far more legible failure than "the
@@ -7828,9 +7828,10 @@ mod tests {
     }
 
     /// The redaction is the point of the manual Debug: a transport implementation reaching for a
-    /// `{:?}` must not put the relay key in a log.
+    /// `{:?}` must not put the relay key in a log, nor the ufrag, which is the relay token when
+    /// the relay sent no auth token.
     #[test]
-    fn a_relay_endpoint_does_not_print_its_password() {
+    fn a_relay_endpoint_does_not_print_its_ice_credentials() {
         let printed = format!(
             "{:?}",
             wacore::voip_control::transport::RelayEndpointParams {
@@ -7840,7 +7841,8 @@ mod tests {
             }
         );
         assert!(!printed.contains("SECRET-RELAY-KEY"), "got: {printed}");
-        assert!(printed.contains("UFRAG"), "got: {printed}");
+        assert!(!printed.contains("UFRAG"), "got: {printed}");
+        assert!(printed.contains("203.0.113.7:3480"), "got: {printed}");
     }
 
     /// A factory whose `connect()` never resolves fails the call rather than hanging it.

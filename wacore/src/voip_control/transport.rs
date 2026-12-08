@@ -179,21 +179,16 @@ pub trait RelayTransport: crate::sync_marker::MaybeSendSync {
 /// Both are derived rather than invented, and *which* credential is which matters: the relay block
 /// carries two separately indexed token sets and swapping them is a call that will not connect.
 ///
-/// - `ice_ufrag` is [`token_to_ice_ufrag`](crate::voip::relay_parse::token_to_ice_ufrag) of the
-///   selected endpoint's `<auth_token>`, indexed by its `auth_token_id`.
+/// - `ice_ufrag` is [`endpoint_ice_ufrag`](crate::voip_control::relay_parse::endpoint_ice_ufrag)
+///   of the selected endpoint's tokens; its doc says which token it picks and why.
 /// - `ice_pwd` is the relay `<key>` in the ASCII base64 form it arrived in -- the same bytes the
 ///   engine keys STUN MESSAGE-INTEGRITY with.
-///
-/// The `<token>` beside them, indexed by `token_id`, is the STUN *allocation* credential and goes
-/// on the wire as `RELAY-TOKEN`. It is never a ufrag. A ufrag built from it is refused at the
-/// browser's first connectivity check, which surfaces as a call that will not connect rather than
-/// as anything resembling a bad credential -- so it is worth naming here rather than leaving to be
-/// inferred from a neighbouring field name.
 #[derive(Clone)]
 pub struct RelayEndpointParams {
     /// Where the relay is.
     pub addr: SocketAddr,
-    /// `a=ice-ufrag` for a synthetic SDP answer.
+    /// `a=ice-ufrag` for a synthetic SDP answer. Credential material: with no auth token it is
+    /// the relay allocation token.
     pub ice_ufrag: String,
     /// `a=ice-pwd` for a synthetic SDP answer. Live credential material.
     pub ice_pwd: String,
@@ -202,7 +197,7 @@ pub struct RelayEndpointParams {
 impl RelayEndpointParams {
     /// Build the dial parameters from a session spec.
     ///
-    /// `ice_ufrag` is `token_to_ice_ufrag` of the selected endpoint's `<auth_token>`, and `ice_pwd`
+    /// `ice_ufrag` is `endpoint_ice_ufrag` of the selected endpoint's tokens, and `ice_pwd`
     /// is the relay `<key>` in the ASCII base64 form it arrived in, lossy-decoded because a call is
     /// not worth failing over a non-UTF-8 byte. A native dialer ignores both; a browser cannot build
     /// an `RTCPeerConnection` without them.
@@ -212,19 +207,19 @@ impl RelayEndpointParams {
             .ok()?;
         Some(Self {
             addr,
-            ice_ufrag: super::relay_parse::token_to_ice_ufrag(&spec.auth_token),
+            ice_ufrag: super::relay_parse::endpoint_ice_ufrag(&spec.auth_token, &spec.relay_token),
             ice_pwd: String::from_utf8_lossy(&spec.integrity_key).into_owned(),
         })
     }
 }
 
-// Manual Debug: `ice_pwd` is the relay key, and this struct is the kind of thing a `{:?}` in a
+// Manual Debug: `ice_pwd` is the relay key and `ice_ufrag` may be the relay token, and this struct is the kind of thing a `{:?}` in a
 // transport implementation reaches for. Matches the redaction `RelayData` and `CallConfig` apply.
 impl core::fmt::Debug for RelayEndpointParams {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RelayEndpointParams")
             .field("addr", &self.addr)
-            .field("ice_ufrag", &self.ice_ufrag)
+            .field("ice_ufrag", &"[redacted]")
             .field("ice_pwd", &"[redacted]")
             .finish()
     }
@@ -274,6 +269,72 @@ pub trait RelayTransportFactory: crate::sync_marker::MaybeSendSync {
 mod tests {
     use super::*;
     use std::error::Error as _;
+
+    fn spec_with_tokens(
+        relay_token: Vec<u8>,
+        auth_token: Vec<u8>,
+    ) -> super::super::MediaSessionSpec {
+        use super::super::{
+            CallDirection, MediaAudioFormat, MediaAudioIo, MediaAudioSpec, MediaSessionKey,
+            MediaSessionSpec,
+        };
+        MediaSessionSpec::builder()
+            .key(
+                MediaSessionKey::builder()
+                    .call_id("cid".into())
+                    .generation(1)
+                    .build(),
+            )
+            .direction(CallDirection::Incoming)
+            .self_lid("1:0@lid".into())
+            .peer_lid("2:0@lid".into())
+            .call_key(vec![0xAB; 32])
+            .ssrc(1)
+            .audio(
+                MediaAudioSpec::builder()
+                    .format(MediaAudioFormat::MLOW_16KHZ_60MS)
+                    .io(MediaAudioIo::Pcm)
+                    .build(),
+            )
+            .relay_token(relay_token)
+            .auth_token(auth_token)
+            .relay_ip("198.51.100.9".into())
+            .relay_port(3480)
+            .integrity_key(b"EBESExQVFhcYGRobHB0eHw==".to_vec())
+            .warp_mi_tag_len(4)
+            .enable_media(true)
+            .enable_video(false)
+            .enable_sframe(false)
+            .build()
+    }
+
+    // WA Web's synthetic SDP uses `authToken ?? token` for a=ice-ufrag
+    // (WAWebVoipRelayConnectionUtils, USE_AUTH_TOKEN_FOR_ICE=true).
+    #[test]
+    fn ice_ufrag_falls_back_to_the_relay_token_only_without_an_auth_token() {
+        let with_auth = RelayEndpointParams::from_spec(&spec_with_tokens(
+            vec![0x11, 0x22, 0x33],
+            vec![0xaa, 0xbb, 0xcc],
+        ))
+        .expect("endpoint");
+        assert_eq!(with_auth.ice_ufrag, "qrvM");
+
+        let without_auth =
+            RelayEndpointParams::from_spec(&spec_with_tokens(vec![0x11, 0x22, 0x33], Vec::new()))
+                .expect("endpoint");
+        assert_eq!(without_auth.ice_ufrag, "ESIz");
+    }
+
+    #[test]
+    fn debug_redacts_both_ice_credentials() {
+        let params =
+            RelayEndpointParams::from_spec(&spec_with_tokens(vec![0x11, 0x22, 0x33], Vec::new()))
+                .expect("endpoint");
+        let debug = format!("{params:?}");
+        assert!(!debug.contains(&params.ice_ufrag), "{debug}");
+        assert!(!debug.contains(&params.ice_pwd), "{debug}");
+        assert!(debug.contains("198.51.100.9:3480"), "{debug}");
+    }
 
     #[test]
     fn relay_error_is_one_pointer_and_preserves_adapter_cause() {
