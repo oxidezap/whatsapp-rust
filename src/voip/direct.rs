@@ -103,9 +103,9 @@ pub trait GroupCallHost: DirectCallHost {
     async fn user_devices(&self, users: &[Jid]) -> Result<Vec<Jid>, CallError>;
     /// The current members of a WhatsApp group, as user JIDs.
     async fn group_participants(&self, group: &Jid) -> Result<Vec<Jid>, CallError>;
-    /// Assert Signal sessions for `devices` ahead of [`encrypt_for_devices`]
-    /// (Self::encrypt_for_devices), so a caller can recheck its own state between the two before
-    /// any ratchet advances. Idempotent; the default leaves assertion to `encrypt_for_devices`.
+    /// Assert Signal sessions for `devices` ahead of
+    /// [`encrypt_for_devices`](Self::encrypt_for_devices), so a caller can recheck its own state
+    /// between the two before any ratchet advances. Idempotent; the default leaves assertion to `encrypt_for_devices`.
     async fn prepare_device_sessions(&self, devices: &[Jid]) -> Result<(), CallError> {
         let _ = devices;
         Ok(())

@@ -11754,9 +11754,15 @@ mod tests {
         let call_id = "RELAYLESS-TIMEOUT";
         let (client, _transport, start, own_lid, creator, generation) =
             start_waiting_room_call_link(call_id).await;
+        // Someone else is connected, so the relay is due; alone, the join waits for others.
         let mut participant =
             GroupCallParticipant::new(own_lid.to_non_ad(), vec![GroupCallDevice::new(own_lid)]);
         participant.state = Some("connected".to_string());
+        let mut other = GroupCallParticipant::new(
+            creator.clone(),
+            vec![GroupCallDevice::new(creator.with_device(1))],
+        );
+        other.state = Some("connected".to_string());
         assert_eq!(
             client.call_registry().apply_group_update(
                 GroupCallUpdate::builder()
@@ -11768,7 +11774,7 @@ mod tests {
                     .joinable(true)
                     .av_upgradable(true)
                     .rekey_requested(false)
-                    .participants(vec![participant])
+                    .participants(vec![participant, other])
                     .build(),
             ),
             wacore::voip_control::group::GroupStateApply::Applied
