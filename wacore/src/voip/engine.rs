@@ -2195,6 +2195,25 @@ impl CallEngine {
             .push_back(Output::Event(CallEvent::VideoKeyframeNeeded));
     }
 
+    /// Passes a peer's PLI/FIR on to the application's encoder, without gating our stream on it.
+    ///
+    /// A peer asks for a keyframe when its own decoder lost sync, and iPhones also ask several times
+    /// a minute on a clean path. Our stream is intact either way, so the deltas that follow still
+    /// decode for every other receiver and for this one once an IDR arrives; dropping them until our
+    /// next IDR froze video for up to a GOP on each request (the whole stream when the source cannot
+    /// make an IDR on demand). `keyframe_required` stays for breaks on our side only.
+    fn announce_peer_keyframe_request(&mut self) {
+        let Some(video) = self.media.as_mut().and_then(|media| media.video.as_mut()) else {
+            return;
+        };
+        if video.keyframe_announced || !video.active || video.send_gated {
+            return;
+        }
+        video.keyframe_announced = true;
+        self.outbox
+            .push_back(Output::Event(CallEvent::VideoKeyframeNeeded));
+    }
+
     /// How much forward error correction a 1:1 call sends with its video, from the next access
     /// unit on. On by default ([`VideoFecConfig::default`]); a group call sends none whatever this
     /// says. [`CallMediaStats::video_fec_bytes_sent`] counts what it costs.
@@ -3152,10 +3171,8 @@ impl CallEngine {
             };
             if let Some(video_ssrc) = video_ssrc
                 && requests_keyframe(&summary.feedback, video_ssrc)
-                && let Some(video) = self.media.as_mut().and_then(|media| media.video.as_mut())
             {
-                video.keyframe_required = true;
-                self.announce_video_keyframe();
+                self.announce_peer_keyframe_request();
             }
             if let Some((sender, ntp_seconds, ntp_fraction)) =
                 parse_sender_report_timing(&participant.payload)
@@ -3206,10 +3223,9 @@ impl CallEngine {
             };
             if let Some(video_ssrc) = video_ssrc
                 && requests_keyframe(&summary.feedback, video_ssrc)
-                && let Some(video) = m.video.as_mut()
+                && m.video.is_some()
             {
                 newly_needs_keyframe = true;
-                video.keyframe_required = true;
             }
             // How much of our video the peer reports lost sets how much FEC follows it.
             if let Some(video_ssrc) = video_ssrc
@@ -3261,7 +3277,7 @@ impl CallEngine {
         // After the media borrow ends: the peer's RTCP asked for a keyframe, and
         // only the application's encoder can make one.
         if newly_needs_keyframe {
-            self.announce_video_keyframe();
+            self.announce_peer_keyframe_request();
         }
         self.outbox.push_back(Output::Event(event));
     }
@@ -12159,7 +12175,7 @@ mod tests {
     }
 
     #[test]
-    fn authenticated_group_pli_requires_a_new_idr() {
+    fn authenticated_group_pli_asks_for_an_idr_without_gating_deltas() {
         use crate::voip::e2e_srtp::{derive_srtcp_keys_from_raw, protect_srtcp};
 
         let (mut eng, epoch) = group_engine(true);
@@ -12183,20 +12199,24 @@ mod tests {
             derive_srtcp_keys_from_raw(&epoch, &peer_id).expect("peer group SRTCP keys");
         let protected = protect_srtcp(&peer_keys, peer_audio_ssrc, 0, &pli);
         eng.handle_input(3, Input::RelayPacket(&protected));
-        let _ = drain(&mut eng);
+        assert!(
+            drain(&mut eng)
+                .0
+                .iter()
+                .any(|o| matches!(o, Output::Event(CallEvent::VideoKeyframeNeeded))),
+            "a PLI asks the application for an IDR"
+        );
 
+        // Our stream is intact, so the deltas keep going: gating them on a PLI froze group video
+        // for a whole GOP on each of the periodic PLIs real peers send.
         eng.handle_input(4, Input::VideoFrame(&video_delta_au(100)));
         assert_eq!(
             count_transmits(&drain(&mut eng).0),
-            0,
-            "PLI must suppress dependent group AUs"
+            1,
+            "a peer PLI must not suppress dependent group AUs"
         );
         eng.handle_input(5, Input::VideoFrame(&video_au(100)));
-        assert_eq!(
-            count_transmits(&drain(&mut eng).0),
-            1,
-            "the next IDR must recover group transmission"
-        );
+        assert_eq!(count_transmits(&drain(&mut eng).0), 1);
     }
 
     #[test]
