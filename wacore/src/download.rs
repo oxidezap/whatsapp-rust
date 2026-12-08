@@ -1768,15 +1768,33 @@ mod tests {
     }
 
     #[test]
-    fn custom_chat_wallpaper_is_downloadable_without_declared_length() {
+    fn custom_chat_wallpaper_downloads_through_the_typed_media_path() {
+        let plaintext = b"synthetic chat wallpaper bytes";
+        let enc = crate::upload::encrypt_media(plaintext, MediaType::ChatWallpaperImage)
+            .expect("encrypt chat wallpaper fixture");
         let mut wallpaper = wa::message::ChatCustomImageWallpaper::default();
         wallpaper.direct_path = Some("/v/t62.7118-24/example.enc".into());
-        wallpaper.media_key = Some(vec![1; 32]);
-        wallpaper.file_enc_sha256 = Some(vec![2; 32]);
-        wallpaper.file_sha256 = Some(vec![3; 32]);
+        wallpaper.media_key = Some(enc.media_key.to_vec());
+        wallpaper.file_enc_sha256 = Some(enc.file_enc_sha256.to_vec());
+        wallpaper.file_sha256 = Some(enc.file_sha256.to_vec());
+        assert!(wallpaper.file_length().is_none());
         assert_eq!(wallpaper.app_info(), MediaType::ChatWallpaperImage);
-        assert_eq!(wallpaper.file_length(), None);
-        assert_eq!(wallpaper.direct_path(), Some("/v/t62.7118-24/example.enc"));
+
+        let requests = DownloadUtils::prepare_download_requests(&wallpaper, &mock_route())
+            .expect("wallpaper download requests");
+        assert!(!requests.is_empty());
+        let MediaDecryption::Encrypted {
+            media_key,
+            media_type,
+        } = &requests[0].decryption
+        else {
+            panic!("chat wallpaper must decrypt as E2E media");
+        };
+        assert_eq!(*media_type, MediaType::ChatWallpaperImage);
+        let decrypted =
+            DownloadUtils::verify_and_decrypt(&enc.data_to_upload, media_key, *media_type)
+                .expect("decrypt chat wallpaper fixture");
+        assert_eq!(decrypted, plaintext);
     }
 
     #[test]
