@@ -311,6 +311,10 @@ pub struct GroupCallEncRekey {
     pub encryption_version: u32,
     #[serde(skip)]
     pub ciphertext: Vec<u8>,
+    /// The `<enc count>` the sender stamped: how many times this epoch was
+    /// already re-sent after a retry receipt. Zero when absent.
+    #[builder(default)]
+    pub retry_count: u32,
 }
 
 impl core::fmt::Debug for GroupCallEncRekey {
@@ -323,6 +327,7 @@ impl core::fmt::Debug for GroupCallEncRekey {
             .field("encryption_type", &self.encryption_type)
             .field("encryption_version", &self.encryption_version)
             .field("ciphertext", &"[redacted]")
+            .field("retry_count", &self.retry_count)
             .finish()
     }
 }
