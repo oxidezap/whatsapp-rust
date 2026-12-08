@@ -2260,6 +2260,134 @@ async fn a_rekey_update_acked_across_a_replacement_does_not_touch_the_new_call()
     );
 }
 
+// A same-transaction update that only brings the relay can carry the rekey request while a connected
+// device still has no PID. Keying then would skip that device for good, so the request waits for
+// the update that completes the PIDs.
+#[tokio::test]
+async fn a_relay_only_rekey_waits_for_every_connected_pid() {
+    use wacore::types::group_call::{GroupCallDevice, GroupCallParticipant, GroupCallUpdate};
+    const CALL_ID: &str = "00abcdef0123456789abcdef01234568";
+    let host = Host::new();
+    let mut keyed = GroupCallDevice::new(peer().with_device(1));
+    keyed.pid = Some(2);
+    let mut first = GroupCallParticipant::new(peer().to_non_ad(), vec![keyed]);
+    first.state = Some("connected".to_string());
+    let mut second = GroupCallParticipant::new(
+        group_peer(),
+        vec![GroupCallDevice::new(group_peer().with_device(1))],
+    );
+    second.state = Some("connected".to_string());
+    let roster = GroupCallUpdate::builder()
+        .call_id(CALL_ID.to_string())
+        .call_creator(peer())
+        .transaction_id(7)
+        .media("audio".to_string())
+        .connected_limit(32)
+        .joinable(true)
+        .av_upgradable(true)
+        .rekey_requested(false)
+        .participants(vec![first, second])
+        .build();
+    let mut session = wacore::voip_control::CallSession::new_incoming(CALL_ID, peer(), peer());
+    session.group = Some(roster);
+    host.call_registry().insert_group(session);
+
+    let update = |id: &str, second_pid: Option<&str>, relay: bool| {
+        let mut device = NodeBuilder::new("device").attr("jid", group_peer().with_device(1));
+        if let Some(pid) = second_pid {
+            device = device.attr("pid", pid);
+        }
+        let mut children = vec![
+            NodeBuilder::new("group_info")
+                .attr("transaction-id", "7")
+                .attr("connected-limit", "32")
+                .attr("media", "audio")
+                .attr("joinable", "1")
+                .attr("rekey", "1")
+                .children([
+                    NodeBuilder::new("user")
+                        .attr("jid", peer())
+                        .attr("state", "connected")
+                        .children([NodeBuilder::new("device")
+                            .attr("jid", peer().with_device(1))
+                            .attr("pid", "2")
+                            .build()])
+                        .build(),
+                    NodeBuilder::new("user")
+                        .attr("jid", group_peer())
+                        .attr("state", "connected")
+                        .children([device.build()])
+                        .build(),
+                ])
+                .build(),
+        ];
+        if relay {
+            children.push(
+                NodeBuilder::new("relay")
+                    .attr("transaction-id", "7")
+                    .attr("self_pid", "11")
+                    .attr("uuid", "relay-uuid")
+                    .attr("participant_uuid", "participant-uuid")
+                    .attr("warp_mi_tag_len", "8")
+                    .children([
+                        NodeBuilder::new("key").bytes(b"relay-key".to_vec()).build(),
+                        NodeBuilder::new("hbh_key")
+                            .bytes(b"hbh-key".to_vec())
+                            .build(),
+                        NodeBuilder::new("token")
+                            .attr("id", "0")
+                            .bytes(b"token".to_vec())
+                            .build(),
+                        NodeBuilder::new("auth_token")
+                            .attr("id", "0")
+                            .bytes(b"auth".to_vec())
+                            .build(),
+                        NodeBuilder::new("te2")
+                            .attr("relay_id", "3")
+                            .attr("token_id", "0")
+                            .attr("auth_token_id", "0")
+                            .attr("relay_name", "zrh1c01")
+                            .attr("c2r_rtt", "24")
+                            .attr("is_fna", "0")
+                            .bytes(vec![1, 2, 3, 4, 0x1f, 0x90])
+                            .build(),
+                    ])
+                    .build(),
+            );
+        }
+        NodeBuilder::new("call")
+            .attr("from", peer())
+            .attr("id", id)
+            .attr("t", "1700000001")
+            .children([NodeBuilder::new("group_update")
+                .attr("call-id", CALL_ID)
+                .attr("call-creator", peer())
+                .children(children)
+                .build()])
+            .build()
+    };
+
+    let relay_only = update("RELAY-ONLY", None, true);
+    direct::ingest_call(host.clone(), &relay_only.as_node_ref())
+        .await
+        .expect("ingest relay-only update");
+    assert!(
+        host.encryptions.lock().unwrap().is_empty(),
+        "no key while a connected device has no PID"
+    );
+
+    let completes = update("PID-COMPLETION", Some("3"), false);
+    direct::ingest_call(host.clone(), &completes.as_node_ref())
+        .await
+        .expect("ingest PID completion");
+    let encryptions = host.encryptions.lock().unwrap();
+    assert_eq!(encryptions.len(), 1, "keyed once the PIDs are complete");
+    assert!(
+        encryptions[0].0.contains(&group_peer().with_device(1)),
+        "the late device gets the key"
+    );
+}
+
 #[tokio::test]
 async fn a_stalled_cleanup_terminate_releases_the_call_id_lane() {
     use wacore::voip_control::CallPhase;

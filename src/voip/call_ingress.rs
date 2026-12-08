@@ -1332,15 +1332,16 @@ pub(crate) async fn apply_group_control(
                                 .take_group_rekey_request_if_current(&update.call_id, generation);
                             (update.rekey_requested || owed_rekey).then_some(roster)
                         }
-                        // A same-transaction update answers its own request as before. One that
-                        // a stale repeat parked until the PIDs were complete is answered once this
-                        // update has completed them.
+                        // A same-transaction update answers its own request once every connected
+                        // device has a PID; until then the request is parked. One that this or a
+                        // stale repeat parked is answered by the update that completes the PIDs.
                         None if update.rekey_requested => registry
                             .group_snapshot_at_transaction_if_current(
                                 &update.call_id,
                                 generation,
                                 update.transaction_id,
-                            ),
+                            )
+                            .and_then(|roster| ready_rekey_roster(&registry, roster, generation)),
                         None if registry.take_deferred_group_rekey_if_current(
                             &update.call_id,
                             generation,
