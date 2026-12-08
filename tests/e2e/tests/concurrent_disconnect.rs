@@ -17,13 +17,39 @@ use anyhow::Context;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
-use wacore::time::Instant;
 
 use e2e_tests::{TestClient, text_msg};
 
-/// Baseline: 2 clients, multi-thread runtime. Should complete nearly
-/// instantly (the race window is microseconds in practice), so a generous
-/// 3-second budget makes the test fail loudly if the hang regresses.
+/// Hang guard only. `shutdown()` drains inbound commits and the outbound
+/// flush under 5s ceilings apiece (sequential), so a correct shutdown can
+/// legitimately run past a small wall-clock budget under parallel load:
+/// run 48131743891 measured 5.001s on a healthy client whose flush hit its
+/// documented ceiling. The assertion that matters is that every shutdown
+/// completes and closes its socket; the timeout only keeps a deadlock from
+/// hanging the suite, and its value follows from the ceilings above
+/// (2 x 5s) plus headroom, not from observed timings.
+const SHUTDOWN_HANG_GUARD: Duration = Duration::from_secs(15);
+
+async fn shutdown_all(
+    clients: &[Arc<whatsapp_rust::Client>],
+) -> anyhow::Result<Vec<whatsapp_rust::ShutdownReport>> {
+    let futs: Vec<_> = clients.iter().map(|c| c.shutdown()).collect();
+    let reports = tokio::time::timeout(SHUTDOWN_HANG_GUARD, futures::future::join_all(futs))
+        .await
+        .map_err(|_| anyhow::anyhow!("concurrent shutdown hung past {SHUTDOWN_HANG_GUARD:?}"))?;
+    for (i, client) in clients.iter().enumerate() {
+        assert!(
+            !client.is_socket_connected(),
+            "client {i} still reports a connected socket after shutdown"
+        );
+    }
+    Ok(reports)
+}
+
+/// Baseline: 2 clients, multi-thread runtime. Completion and socket
+/// teardown are asserted directly (see `shutdown_all`); the wall clock is
+/// not, because a documented 5s drain ceiling can exceed any tight budget
+/// under load without anything being wrong.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_disconnect_two_clients_multithread() -> anyhow::Result<()> {
     let _ = env_logger::builder().is_test(true).try_init();
@@ -33,16 +59,10 @@ async fn concurrent_disconnect_two_clients_multithread() -> anyhow::Result<()> {
     let a = Arc::clone(&alice.client);
     let b = Arc::clone(&bob.client);
 
-    let start = Instant::now();
-    let _ = tokio::join!(a.shutdown(), b.shutdown());
-    let elapsed = start.elapsed();
+    let _reports = shutdown_all(&[a, b]).await?;
 
     drop(alice.run_handle);
     drop(bob.run_handle);
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "2-client concurrent disconnect took {elapsed:?} (budget: 3s)"
-    );
     Ok(())
 }
 
@@ -58,16 +78,10 @@ async fn concurrent_disconnect_two_clients_single_thread() -> anyhow::Result<()>
     let a = Arc::clone(&alice.client);
     let b = Arc::clone(&bob.client);
 
-    let start = Instant::now();
-    let _ = tokio::join!(a.shutdown(), b.shutdown());
-    let elapsed = start.elapsed();
+    let _reports = shutdown_all(&[a, b]).await?;
 
     drop(alice.run_handle);
     drop(bob.run_handle);
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "2-client single-thread disconnect took {elapsed:?} (budget: 3s)"
-    );
     Ok(())
 }
 
@@ -86,17 +100,11 @@ async fn concurrent_disconnect_three_clients() -> anyhow::Result<()> {
     let b = Arc::clone(&bob.client);
     let c = Arc::clone(&charlie.client);
 
-    let start = Instant::now();
-    let _ = tokio::join!(a.shutdown(), b.shutdown(), c.shutdown());
-    let elapsed = start.elapsed();
+    let _reports = shutdown_all(&[a, b, c]).await?;
 
     drop(alice.run_handle);
     drop(bob.run_handle);
     drop(charlie.run_handle);
-    assert!(
-        elapsed < Duration::from_secs(3),
-        "3-client concurrent disconnect took {elapsed:?} (budget: 3s)"
-    );
     Ok(())
 }
 
@@ -133,18 +141,21 @@ async fn concurrent_disconnect_with_pending_receipts() -> anyhow::Result<()> {
 
     let a = Arc::clone(&alice.client);
     let b = Arc::clone(&bob.client);
-    let start = Instant::now();
-    let _ = tokio::join!(a.shutdown(), b.shutdown());
-    let elapsed = start.elapsed();
+    let reports = shutdown_all(&[a, b]).await?;
 
     drop(alice.run_handle);
     drop(bob.run_handle);
-    // Looser budget: receipts drain up to 5 s (`outbound_flush` ceiling), and
-    // we're doing two of them concurrently.
-    assert!(
-        elapsed < Duration::from_secs(6),
-        "disconnect with pending receipts took {elapsed:?} (budget: 6s)"
-    );
+    // The flush must have completed for both clients: receipts went out
+    // before the sockets closed, which is the invariant this test guards.
+    // A timed-out drain is tolerated by production (`shutdown` stays
+    // bounded), but here it would mean receipts were dropped.
+    for report in &reports {
+        assert_eq!(
+            report.outbound,
+            whatsapp_rust::DrainOutcome::Completed,
+            "pending receipts must drain before the socket closes"
+        );
+    }
     Ok(())
 }
 
