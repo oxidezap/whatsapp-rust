@@ -249,6 +249,14 @@ pub enum CallAction {
         call_creator: Jid,
         screen_share: ScreenShare,
     },
+    /// The sender's microphone state, `mute-state="1"` muted and `"0"` open. The same shape this
+    /// crate sends from `set_muted`.
+    #[wire = "mute_v2"]
+    MuteV2 {
+        call_id: String,
+        call_creator: Jid,
+        muted: bool,
+    },
 }
 
 impl CallAction {
@@ -264,7 +272,8 @@ impl CallAction {
             | Self::RelayLatency { call_id, .. }
             | Self::VideoState { call_id, .. }
             | Self::RaiseHand { call_id, .. }
-            | Self::ScreenShare { call_id, .. } => call_id,
+            | Self::ScreenShare { call_id, .. }
+            | Self::MuteV2 { call_id, .. } => call_id,
             Self::GroupUpdate { update } => &update.call_id,
             Self::EncRekey { rekey } => &rekey.call_id,
             Self::WaitingRoomUpdate { room } => &room.call_id,
@@ -283,7 +292,8 @@ impl CallAction {
             | Self::RelayLatency { call_creator, .. }
             | Self::VideoState { call_creator, .. }
             | Self::RaiseHand { call_creator, .. }
-            | Self::ScreenShare { call_creator, .. } => call_creator,
+            | Self::ScreenShare { call_creator, .. }
+            | Self::MuteV2 { call_creator, .. } => call_creator,
             Self::GroupUpdate { update } => &update.call_creator,
             Self::EncRekey { rekey } => &rekey.call_creator,
             Self::WaitingRoomUpdate { room } => &room.call_creator,
@@ -323,6 +333,12 @@ pub struct IncomingCall {
     #[builder(default)]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub call_ended: bool,
+    /// Seconds the stanza waited in the server's offline queue: the `<call>`
+    /// wrapper's `e` attribute. WA Web reads it as a time and names the parsed
+    /// value `queuedMs` (`WAWebVoipCallOfferStanzaParser`); it is not a
+    /// timestamp. `None` when absent, which WA Web treats as zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued_secs: Option<u64>,
     pub action: CallAction,
     /// Peer measurements retained as metadata, never as trusted transport destinations.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -377,9 +393,9 @@ pub struct IncomingCall {
 }
 
 /// A call that must NOT ring: surfaced instead of [`IncomingCall`] so a consumer cannot auto-accept
-/// it. This is an offer the server replayed from the offline queue on reconnect (the `<call>`
-/// carried the `offline` attribute) -- the call is long dead (no relay, not connectable) -- or an
-/// offer already marked `is_call_ended="1"`.
+/// it. This is an offer that sat in the server's offline queue for 30 s or more (the `<call>` `e`
+/// attribute) -- the call is long dead (no relay, not connectable) --, an offer already marked
+/// `is_call_ended="1"`, or a group `offer_notice` replayed from the offline queue.
 /// Mirrors WA Web's `cancel_call` + `missed_call` path for `offerReceivedWhileOffline`.
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
@@ -410,7 +426,9 @@ impl MissedCall {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum MissedReason {
-    /// The offer was replayed from the offline queue on reconnect (server-set `offline` attribute).
+    /// The offer waited in the offline queue for 30 s or more (the `<call>`
+    /// `e` attribute), so it is no longer live; or a group `offer_notice`
+    /// replayed from the offline queue.
     Offline,
     /// A `<terminate>` arrived for an incoming call we never answered (the peer gave up). Mirrors WA
     /// Web's "missed" call-log outcome for an unanswered call.
@@ -463,7 +481,28 @@ pub enum ElsewhereOutcome {
     Rejected,
 }
 
+/// The first queued time at which an offer no longer rings.
+/// `WAWebVoipIncomingOfferRoute.isFreshIncomingOffer` compares the queued time
+/// against 30 000 ms.
+const STALE_OFFER_QUEUED_SECS: u64 = 30;
+
 impl IncomingCall {
+    /// Whether this offer sat in the offline queue too long to ring. This is
+    /// the queued-time half of WA Web's freshness test; the server's
+    /// `offline` flag alone does not decide it, so an offer replayed a few
+    /// seconds after reconnect still rings there.
+    pub fn queued_too_long(&self) -> bool {
+        self.queued_secs
+            .is_some_and(|secs| secs >= STALE_OFFER_QUEUED_SECS)
+    }
+
+    /// Whether this offer must not ring: the server marked it
+    /// `is_call_ended`, or it waited too long in the offline queue
+    /// ([`Self::queued_too_long`]).
+    pub fn is_stale_offer(&self) -> bool {
+        self.call_ended || self.queued_too_long()
+    }
+
     /// Attach the exact ringing generation to a dispatched offer.
     #[doc(hidden)]
     pub fn set_ringing_generation(&mut self, generation: u64) {

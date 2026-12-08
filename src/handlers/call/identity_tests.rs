@@ -28,7 +28,8 @@ fn offer(from: Jid, creator: Jid, pn: Option<Jid>, username: Option<&str>, offli
         .attr("t", "1766847151")
         .children([action.build()]);
     if offline {
-        stanza = stanza.attr("offline", "1");
+        // A replay that sat a minute in the offline queue, so it is stale and never rings.
+        stanza = stanza.attr("offline", "1").attr("e", "60");
     }
     stanza.build()
 }

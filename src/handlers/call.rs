@@ -167,6 +167,7 @@ impl StanzaHandler for CallHandler {
                         | CallAction::WaitingRoomUpdate { .. }
                         | CallAction::RaiseHand { .. }
                         | CallAction::ScreenShare { .. }
+                        | CallAction::MuteV2 { .. }
                 ) || is_terminate;
                 #[cfg(feature = "voip-control")]
                 let group_transition = if is_group_transition {
@@ -249,11 +250,17 @@ impl StanzaHandler for CallHandler {
                 );
                 let is_offer = matches!(call.action, CallAction::Offer { .. });
                 let is_offer_notice = matches!(call.action, CallAction::OfferNotice { .. });
-                if (is_offer || is_offer_notice) && (call.offline || call.call_ended) {
+                // An offer is stale when the server marked it `is_call_ended`, or once it waited
+                // 30 s or more in the offline queue (`e`); the `offline` flag alone does not
+                // decide it, so a fresh replay still rings
+                // (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer). offer_notice keeps the
+                // offline-flag rule.
+                let stale =
+                    (is_offer && call.is_stale_offer()) || (is_offer_notice && call.offline);
+                if stale {
                     learn_offer_identity(&client, &call).await;
-                    // Offline-queue replay (an offer or a group-call offer_notice), or an offer the
-                    // server already marked `is_call_ended`: the call is dead (no relay, not
-                    // connectable). Don't ack or ring it -- surface a non-ringing
+                    // Stale offer or offline-replayed offer_notice: the call is dead (no relay,
+                    // not connectable). Don't ack or ring it -- surface a non-ringing
                     // missed-call so a consumer can't auto-accept it (WA Web drops the stale notice
                     // rather than ringing; its cancel_call + missed_call for offerReceivedWhileOffline).
                     if let Some(timestamp) = call.timestamp {
@@ -264,10 +271,10 @@ impl StanzaHandler for CallHandler {
                                 call.from.clone(),
                                 call.action.call_id().to_string(),
                                 timestamp,
-                                if call.offline {
-                                    MissedReason::Offline
-                                } else {
+                                if call.call_ended {
                                     MissedReason::Ended
+                                } else {
+                                    MissedReason::Offline
                                 },
                             )));
                     }
@@ -434,7 +441,10 @@ impl StanzaHandler for CallHandler {
                     // A per-device reject (`reject_is_device_busy`) speaks for one device, and a group
                     // reject speaks for one invited participant. Neither tears down the registered
                     // call; authoritative timeout/terminate or the group roster owns the
-                    // corresponding final state.
+                    // corresponding final state. On an incoming call a reject comes from another
+                    // device of our own account declining for itself; WA Web keeps ringing, and the
+                    // caller's <terminate reason="rejected_elsewhere"> ends the call, so only a
+                    // decline of a call we placed tears it down here.
                     #[cfg(feature = "voip-control")]
                     if let CallAction::Terminate { .. } = &call.action
                         && let Some(generation) = group_transition_generation
@@ -448,7 +458,10 @@ impl StanzaHandler for CallHandler {
                             if !reject_is_device_busy(&call.action)
                                 && !client
                                     .call_registry()
-                                    .is_group_call(call.action.call_id()))
+                                    .is_group_call(call.action.call_id())
+                                && client
+                                    .call_registry()
+                                    .is_outgoing_call(call.action.call_id()))
                     {
                         crate::voip::facade::terminate_call(&client, call.action.call_id());
                     }
@@ -599,6 +612,52 @@ impl StanzaHandler for CallHandler {
                             } else {
                                 warn!(
                                     "call: rejected hand state from unauthorized sender for {call_id}"
+                                );
+                                dispatch_call = false;
+                            }
+                        }
+                        CallAction::MuteV2 {
+                            call_id,
+                            call_creator,
+                            muted,
+                        } => {
+                            let sender = routed_call_sender(&call);
+                            let group_participant =
+                                group_transition_generation.and_then(|generation| {
+                                    client
+                                        .call_registry()
+                                        .canonical_group_participant_if_current(
+                                            call_id,
+                                            generation,
+                                            call_creator,
+                                            &sender,
+                                        )
+                                        .map(|participant| (generation, participant))
+                                });
+                            let source = match group_participant {
+                                Some(found) => Some(found),
+                                None => {
+                                    direct_call_peer(
+                                        &client,
+                                        &call,
+                                        call_creator,
+                                        group_transition_generation,
+                                    )
+                                    .await
+                                }
+                            };
+                            if let Some((generation, participant)) = source {
+                                client.call_registry().send_call_event_if_current(
+                                    call_id,
+                                    generation,
+                                    CallEvent::PeerMuteChanged {
+                                        participant: participant.to_non_ad(),
+                                        muted: *muted,
+                                    },
+                                );
+                            } else {
+                                warn!(
+                                    "call: rejected mute state from unauthorized sender for {call_id}"
                                 );
                                 dispatch_call = false;
                             }
@@ -1575,6 +1634,28 @@ async fn direct_screen_share_peer(
     let call_id = call.action.call_id();
     let registry = client.call_registry();
     let generation = transition.or_else(|| registry.generation_of(call_id))?;
+    if state == ScreenShareState::Started
+        && !registry
+            .snapshot_if_current(call_id, generation)
+            .is_some_and(|session| session.is_video)
+    {
+        return None;
+    }
+    direct_call_peer(client, call, call_creator, Some(generation)).await
+}
+
+/// The peer of a current, answered 1:1 call, when it sent this stanza itself about a call it is
+/// in; `None` for a group call, a relayed sender, or anyone else.
+#[cfg(feature = "voip-control")]
+async fn direct_call_peer(
+    client: &Client,
+    call: &IncomingCall,
+    call_creator: &Jid,
+    transition: Option<u64>,
+) -> Option<(u64, Jid)> {
+    let call_id = call.action.call_id();
+    let registry = client.call_registry();
+    let generation = transition.or_else(|| registry.generation_of(call_id))?;
     if registry.is_group_call_if_current(call_id, generation)
         || registry
             .group_state_if_current(call_id, generation)
@@ -1586,14 +1667,11 @@ async fn direct_screen_share_peer(
         return None;
     }
     let session = registry.snapshot_if_current(call_id, generation)?;
-    // The native screen-share guard accepts an answered call before media connects.
+    // An answered call, before or after media connects.
     if !matches!(
         session.phase(),
         wacore::voip_control::CallPhase::Connecting | wacore::voip_control::CallPhase::Active
     ) {
-        return None;
-    }
-    if state == ScreenShareState::Started && !session.is_video {
         return None;
     }
     crate::voip::direct_ingress::canonical_call_identity(
@@ -1689,10 +1767,11 @@ async fn learn_offer_identity(client: &Arc<Client>, call: &IncomingCall) {
     // WA Web's "voip-lid" takes createLidPnMappings' default policy: seed
     // unknown LIDs, and reconcile known conflicts via usync instead of replacing
     // them. Other supplies that policy without extending the public source enum.
-    // Offline replay retains cache-only semantics. For a live offer, wait until
+    // A stale offline replay, which never rings, retains cache-only semantics.
+    // For an offer that can ring, including a fresh offline replay, wait until
     // the shared path persists the pair and completes PN-keyed Signal/session
     // migrations before dispatch can trigger decryption through the new LID.
-    let result = if call.offline {
+    let result = if call.offline && call.is_stale_offer() {
         client
             .learn_lid_pn_mapping_fast(&peer.user, &pn.user, LearningSource::Other, true)
             .await;
@@ -4397,6 +4476,79 @@ mod tests {
 
     #[cfg(feature = "voip-control")]
     #[tokio::test]
+    /// The answered direct peer's `<mute_v2>` surfaces as its mute state; nobody else's does.
+    async fn a_one_to_one_peer_mute_state_reaches_the_call_events() {
+        use wacore::voip_control::CallEvent;
+
+        let client = make_sending_client().await;
+        let registry = client.call_registry();
+        let session = wacore::voip_control::CallSession::new_incoming(
+            "CALL-ID-0001",
+            fake_caller_lid(),
+            fake_caller_lid(),
+        );
+        let generation = registry.insert(session);
+        let (event_tx, event_rx) = async_channel::unbounded::<CallEvent>();
+        let (control_tx, _control_rx) = video_control_channel();
+        registry.set_video_channels(
+            "CALL-ID-0001",
+            generation,
+            event_tx,
+            control_tx,
+            Box::new(|| {}),
+        );
+        let mute = |from: Jid, id: &str, state: &str| {
+            NodeBuilder::new("call")
+                .attr("from", from)
+                .attr("id", id.to_string())
+                .attr("t", "1766847151")
+                .children([NodeBuilder::new("mute_v2")
+                    .attr("call-id", "CALL-ID-0001")
+                    .attr("call-creator", fake_caller_lid())
+                    .attr("mute-state", state)
+                    .build()])
+                .build()
+        };
+        assert!(registry.transition_if_current(
+            "CALL-ID-0001",
+            generation,
+            wacore::voip_control::CallPhase::Active,
+        ));
+        let outsider = Jid::new("333333333333333", Server::Lid);
+        for (from, id, state) in [
+            (outsider, "STANZA-ID-0003", "1"),
+            (fake_caller_lid(), "STANZA-ID-0004", "1"),
+            (fake_caller_lid(), "STANZA-ID-0005", "0"),
+        ] {
+            let mut cancelled = false;
+            assert!(
+                CallHandler
+                    .handle(
+                        client.clone(),
+                        node_to_owned_ref(&mute(from, id, state)),
+                        &mut cancelled,
+                    )
+                    .await
+            );
+        }
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(CallEvent::PeerMuteChanged { participant, muted: true })
+                if participant == fake_caller_lid()
+        ));
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(CallEvent::PeerMuteChanged { muted: false, .. })
+        ));
+        assert!(
+            event_rx.try_recv().is_err(),
+            "the outsider's state is dropped"
+        );
+        registry.remove_if_current("CALL-ID-0001", generation);
+    }
+
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
     /// Only the authenticated direct peer may announce screen sharing.
     async fn a_one_to_one_peer_screen_share_reaches_the_call_events() {
         use wacore::voip_control::CallEvent;
@@ -5760,6 +5912,97 @@ mod tests {
         );
     }
 
+    // On an incoming call a <reject> comes from another device of this account declining for
+    // itself: a sibling (`unavailable`) or, on a coexistence number, the hosted Cloud API device,
+    // which rejects every offer with `uncallable` within ~200 ms. WA Web keeps ringing and can
+    // still answer; the caller's <terminate> is what ends the call.
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn sibling_reject_keeps_an_incoming_call_ringing() {
+        let client = make_client().await;
+        let caller = Jid::new("222222222222222", Server::Lid);
+        let own = Jid::new("111111111111111", Server::Lid);
+        client
+            .persistence_manager()
+            .process_command(crate::store::commands::DeviceCommand::SetLid(Some(
+                own.clone(),
+            )))
+            .await;
+        let sibling = own.with_device(5);
+
+        let session = wacore::voip_control::CallSession::new_incoming(
+            "CALL-ID-0001",
+            caller.with_device(1),
+            caller.clone(),
+        );
+        client.call_registry().insert(session);
+        client
+            .call_registry()
+            .admit_incoming_offer("CALL-ID-0001")
+            .expect("offer rings");
+
+        let reject = NodeBuilder::new("call")
+            .attr("from", sibling)
+            .attr("id", "STANZA-UNAVAILABLE")
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("reject")
+                .attr("call-creator", caller.clone())
+                .attr("call-id", "CALL-ID-0001")
+                .attr("reason", "unavailable")
+                .build()])
+            .build();
+
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&reject), &mut cancelled)
+                .await
+        );
+
+        assert!(
+            client
+                .call_registry()
+                .generation_of("CALL-ID-0001")
+                .is_some(),
+            "another device's reject must not end an incoming call"
+        );
+        assert!(
+            client.call_registry().is_ringing("CALL-ID-0001"),
+            "the call must still be answerable after a sibling reject"
+        );
+
+        let terminate = NodeBuilder::new("call")
+            .attr("from", caller.with_device(1))
+            .attr("id", "STANZA-TERMINATE")
+            .attr("t", "1766847152")
+            .children([NodeBuilder::new("terminate")
+                .attr("call-creator", caller.clone())
+                .attr("call-id", "CALL-ID-0001")
+                .attr("reason", "rejected_elsewhere")
+                .build()])
+            .build();
+        assert!(
+            CallHandler
+                .handle(
+                    client.clone(),
+                    node_to_owned_ref(&terminate),
+                    &mut cancelled
+                )
+                .await
+        );
+        assert!(
+            !client.call_registry().is_ringing("CALL-ID-0001"),
+            "the caller's terminate ends the ringing"
+        );
+        assert!(
+            client
+                .call_registry()
+                .generation_of("CALL-ID-0001")
+                .is_none(),
+            "the caller's terminate ends the call"
+        );
+    }
+
     #[cfg(feature = "voip-control")]
     #[tokio::test]
     async fn participant_reject_keeps_the_active_group_call() {
@@ -6113,6 +6356,68 @@ mod tests {
                 .is_none(),
             "an ended offer must not register a call"
         );
+    }
+
+    // The `<call>` `e` attribute is seconds spent in the offline queue. WA Web rings an offer iff
+    // it waited under 30 s, whatever the `offline` flag says
+    // (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer, WAWebVoipCallOfferStanzaParser).
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn offline_offer_rings_only_while_fresh() {
+        let client = make_client().await;
+        let (handler, rx) = ChannelEventHandler::new();
+        client.subscribe_handler(handler).detach();
+
+        let offer = |stanza_id: &str, call_id: &str, queued: &str| {
+            NodeBuilder::new("call")
+                .attr("from", fake_caller_lid())
+                .attr("id", stanza_id)
+                .attr("t", "1766847151")
+                .attr("offline", "0")
+                .attr("e", queued)
+                .children([NodeBuilder::new("offer")
+                    .attr("call-creator", fake_caller_lid())
+                    .attr("call-id", call_id)
+                    .children([NodeBuilder::new("audio")
+                        .attr("enc", "opus")
+                        .attr("rate", "16000")
+                        .build()])
+                    .build()])
+                .build()
+        };
+        for node in [
+            offer("STANZA-ID-0001", "CALL-ID-FRESH", "2"),
+            offer("STANZA-ID-0002", "CALL-ID-STALE", "45"),
+        ] {
+            let mut cancelled = false;
+            assert!(
+                CallHandler
+                    .handle(client.clone(), node_to_owned_ref(&node), &mut cancelled)
+                    .await
+            );
+        }
+
+        let (mut fresh_rang, mut stale_missed) = (false, false);
+        while let Ok(ev) = rx.try_recv() {
+            match &*ev {
+                Event::IncomingCall(call) if call.action.call_id() == "CALL-ID-FRESH" => {
+                    fresh_rang = true;
+                }
+                Event::IncomingCall(call) if call.action.call_id() == "CALL-ID-STALE" => {
+                    panic!("an offer queued for 45 s must not ring")
+                }
+                Event::MissedCall(m) if m.call_id == "CALL-ID-STALE" => {
+                    assert!(matches!(m.reason, MissedReason::Offline));
+                    stale_missed = true;
+                }
+                Event::MissedCall(m) if m.call_id == "CALL-ID-FRESH" => {
+                    panic!("an offer queued for 2 s must ring, not surface as missed")
+                }
+                _ => {}
+            }
+        }
+        assert!(fresh_rang, "a fresh offline-flagged offer must ring");
+        assert!(stale_missed);
     }
 
     // A duplicate <terminate> for the same unanswered call must NOT re-fire a missed call: the ringing

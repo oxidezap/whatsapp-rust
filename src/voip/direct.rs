@@ -43,7 +43,7 @@ pub trait DirectCallHost: MaybeSendSync + 'static {
         &self,
         lid: &Jid,
         pn: &Jid,
-        offline: bool,
+        cache_only: bool,
         has_username: bool,
     ) -> Result<(), CallError>;
     fn is_connected(&self) -> bool;
