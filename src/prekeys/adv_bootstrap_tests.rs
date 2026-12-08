@@ -702,3 +702,47 @@ async fn cold_bootstrap_maps_only_refusals_to_a_missing_primary() {
         client.signal_shutdown_sync();
     }
 }
+
+/// The bootstrap IQ names one contact: a whole-IQ refusal leaves only it out, throttling does not.
+#[tokio::test]
+async fn cold_bootstrap_treats_a_whole_iq_refusal_as_that_contact_missing() {
+    use crate::error::ErrorChainExt;
+    for (code, backoff, refusal) in [
+        ("400", None, true),
+        ("404", None, true),
+        ("400", Some("30"), false),
+        ("429", None, false),
+        ("503", None, false),
+    ] {
+        let (client, transport) = create_iq_test_client().await;
+        let primary = Jid::lid("100000000000191");
+        let leader = request(&client, primary.with_device(7));
+        let iq = decode_sent_iq(&transport, 0).await;
+        let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+        let mut error = NodeBuilder::new("error")
+            .attr("code", code)
+            .attr("text", "bad-request");
+        if let Some(backoff) = backoff {
+            error = error.attr("backoff", backoff);
+        }
+        client
+            .process_node(node_to_owned_ref(
+                &NodeBuilder::new("iq")
+                    .attr("id", id.as_str())
+                    .attr("type", "error")
+                    .attr("from", "s.whatsapp.net")
+                    .children([error.build()])
+                    .build(),
+            ))
+            .await;
+        let error = leader.await.unwrap().unwrap_err();
+        assert_eq!(
+            error
+                .sources()
+                .any(|cause| cause.is::<AdvPrimaryBundleError>()),
+            refusal,
+            "code {code} backoff {backoff:?}: {error}"
+        );
+        client.signal_shutdown_sync();
+    }
+}

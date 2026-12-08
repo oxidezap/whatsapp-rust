@@ -616,9 +616,21 @@ impl Client {
         &self,
         primary: &Jid,
     ) -> Result<[u8; 32], AdvIdentityQueryError> {
-        let entries = self
+        let entries = match self
             .execute(IdentityKeysSpec::new(vec![primary.clone()]))
-            .await?;
+            .await
+        {
+            Ok(entries) => entries,
+            // The IQ names this one contact, so a whole-IQ refusal is a verdict on
+            // it: since 2026-12-07 the server answers some contacts with 400.
+            // A server-directed backoff is throttling, not a verdict.
+            Err(crate::request::IqError::ServerError {
+                code: 400 | 403 | 404 | 406,
+                backoff: None,
+                ..
+            }) => return Err(AdvPrimaryBundleError::Missing.into()),
+            Err(error) => return Err(error.into()),
+        };
         let entry = entries
             .into_iter()
             .find(|entry| entry.jid.to_non_ad() == primary.to_non_ad())
