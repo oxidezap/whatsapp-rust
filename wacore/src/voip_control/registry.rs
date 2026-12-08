@@ -3571,18 +3571,19 @@ impl CallRegistry {
     ) -> bool {
         let removed = {
             let mut map = self.active_calls();
-            let Some(entry) = map
-                .get(call_id)
-                .filter(|entry| entry.generation == generation && entry.session.phase() == phase)
-            else {
+            if !map.get(call_id).is_some_and(|entry| {
+                entry.generation == generation && entry.session.phase() == phase
+            }) {
                 return false;
-            };
-            if let Some(media) = entry.media.clone() {
-                media.publish(event);
             }
             map.remove(call_id)
         };
-        // `removed` drops here, off-lock, as in `remove_if_current_with_phase`.
+        // Claimed and removed under the lock; published off it, through the removed entry and
+        // before that entry drops and closes its stream, so a media session whose `publish` reads
+        // the registry cannot deadlock here.
+        if let Some(media) = removed.as_ref().and_then(|entry| entry.media.clone()) {
+            media.publish(event);
+        }
         removed.is_some()
     }
 
