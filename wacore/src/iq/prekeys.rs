@@ -239,14 +239,28 @@ pub struct IdentityKeyEntry {
 }
 
 /// Why one `<user>` of an otherwise successful identity-keys answer has no key.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IdentityKeyUserError {
     /// The server's per-user `<error>`.
-    #[error("identity key refused for user: code={code}, text={text}")]
+    #[error("identity key refused for user: code={code}, text={}", wacore_binary::diagnostics::ProtocolText::new(.text))]
     Server { code: u16, text: String },
     /// No 32-byte `<identity>` to read; only this user's entry is unusable.
     #[error("malformed identity for user")]
     Malformed,
+}
+
+// The server text stays on the typed error, but logs only ever see it as a protocol atom.
+impl std::fmt::Debug for IdentityKeyUserError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Server { code, text } => f
+                .debug_struct("Server")
+                .field("code", code)
+                .field("text", &wacore_binary::diagnostics::ProtocolText::new(text))
+                .finish(),
+            Self::Malformed => f.write_str("Malformed"),
+        }
+    }
 }
 
 impl IdentityKeyUserError {
@@ -1186,6 +1200,21 @@ mod tests {
         };
         assert_eq!(identity(&short), Some(Err(IdentityKeyUserError::Malformed)));
         assert_eq!(identity(&ok), Some(Ok([9; 32])));
+    }
+
+    #[test]
+    fn identity_key_error_text_is_not_a_log_payload() {
+        let error = IdentityKeyUserError::Server {
+            code: 500,
+            text: "secret detail from the server".into(),
+        };
+        for shown in [error.to_string(), format!("{error:?}")] {
+            assert!(shown.contains("500"), "{shown}");
+            assert!(!shown.contains("secret detail"), "{shown}");
+        }
+        assert!(
+            matches!(&error, IdentityKeyUserError::Server { text, .. } if text == "secret detail from the server")
+        );
     }
 
     #[test]
