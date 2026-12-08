@@ -649,7 +649,10 @@ async fn gate_enumeration_requires_matching_id_generation_and_source() {
     );
 }
 
-fn placeholder_response_with_message(info: &MessageInfo, message: wa::Message) -> PlaceholderResponse {
+fn placeholder_response_with_message(
+    info: &MessageInfo,
+    message: wa::Message,
+) -> PlaceholderResponse {
     let mut web = make_web_msg(
         &info.source.chat.to_string(),
         false,
@@ -667,6 +670,18 @@ fn placeholder_response_with_message(info: &MessageInfo, message: wa::Message) -
 /// other path emits it; a duplicate response still publishes neither.
 #[tokio::test]
 async fn recovered_chat_theme_setting_publishes_the_typed_event_once() {
+    recovered_chat_theme_setting_publishes(false).await;
+}
+
+/// A self-sent theme recovered over PDO can still be wrapped in
+/// `device_sent_message` — recovery does not unwrap it the way the ordinary
+/// receive path does — and must publish the same typed event.
+#[tokio::test]
+async fn recovered_device_sent_chat_theme_setting_publishes_the_typed_event_once() {
+    recovered_chat_theme_setting_publishes(true).await;
+}
+
+async fn recovered_chat_theme_setting_publishes(device_sent: bool) {
     use wacore::types::chat_theme::{ChatTheme, ChatWallpaper};
     use wacore::types::events::Event;
 
@@ -680,6 +695,11 @@ async fn recovered_chat_theme_setting_publishes_the_typed_event_once() {
         dim_level: Some(0.5),
     });
     let setting = wacore::send::build_chat_theme_message(&theme, 1_766_847_151_123).unwrap();
+    let setting = if device_sent {
+        wacore::messages::wrap_device_sent(setting, info.source.chat.to_string())
+    } else {
+        setting
+    };
     let response = placeholder_response_with_message(&info, setting);
 
     for _ in 0..2 {

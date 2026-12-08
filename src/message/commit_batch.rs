@@ -2275,10 +2275,20 @@ pub(crate) fn chat_theme_update(item: &InboundMessage) -> Option<Event> {
     if !(chat.is_group() || chat.server.is_pn_family() || chat.server.is_lid_family()) {
         return None;
     }
-    let setting = item
-        .message
-        .protocol_message
-        .as_option()
+    // The ordinary receive path unwraps `device_sent_message` before the
+    // commit batcher, but PDO recovery hands over the raw recovered message,
+    // so a self-sent theme can still arrive wrapped. Look through the
+    // wrapper instead of requiring every publisher to unwrap first.
+    let protocol = item.message.protocol_message.as_option().or_else(|| {
+        item.message
+            .device_sent_message
+            .as_option()?
+            .message
+            .as_option()?
+            .protocol_message
+            .as_option()
+    });
+    let setting = protocol
         .filter(|protocol| {
             protocol.r#type == Some(wa::message::protocol_message::Type::ChatThemeSetting)
         })?
@@ -2391,6 +2401,18 @@ mod tests {
         assert_eq!(update.chat, group);
         assert!(!update.clear_theme);
         assert!(update.theme.is_some());
+
+        // PDO recovery does not unwrap `device_sent_message`, so a self-sent
+        // setting can reach here still wrapped.
+        let mut wrapped = chat_theme_item("100@g.us", false);
+        wrapped.message = Arc::new(wacore::messages::wrap_device_sent(
+            (*wrapped.message).clone(),
+            "100@g.us".into(),
+        ));
+        assert!(matches!(
+            chat_theme_update(&wrapped),
+            Some(Event::ChatThemeUpdate(_))
+        ));
 
         // A group status carries a group chat but changes no chat's theme.
         assert!(chat_theme_update(&chat_theme_item("100@g.us", true)).is_none());
