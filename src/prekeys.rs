@@ -638,18 +638,21 @@ impl Client {
                             crate::request::IqError::ParseError(_)
                                 | crate::request::IqError::UnexpectedResponseType { .. }
                         )
-                ) || matches!(
-                    error,
-                    AdvIdentityQueryError::Identity(ref identity)
-                        if matches!(
-                            **identity,
-                            wacore::iq::prekeys::IdentityKeyUserError::Malformed
-                        )
                 ) =>
             {
+                // A malformed per-user identity never reaches here as
+                // Identity(Malformed): query_identity_key_only already maps
+                // refusals, Malformed included, to Missing above.
                 match self.query_adv_account_identity(primary, None).await {
                     Ok(key) => Ok(key),
-                    Err(_) => Err(error),
+                    Err(fallback) => {
+                        log::debug!(
+                            "signed-bundle fallback for {} also failed: {fallback:?}; \
+                             returning the identity query verdict",
+                            primary.observe()
+                        );
+                        Err(error)
+                    }
                 }
             }
             Err(error) => Err(error),

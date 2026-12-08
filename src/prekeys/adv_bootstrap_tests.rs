@@ -723,6 +723,12 @@ async fn cold_bootstrap_maps_only_refusals_to_a_missing_primary() {
             !refusal,
             "code {code}: {error}"
         );
+        // Only a refusal spends the signed-bundle fallback IQ.
+        assert_eq!(
+            transport.sent_count(),
+            if refusal { 2 } else { 1 },
+            "code {code}"
+        );
         client.signal_shutdown_sync();
     }
 }
@@ -770,6 +776,12 @@ async fn cold_bootstrap_treats_a_whole_iq_refusal_as_that_contact_missing() {
             refusal,
             "code {code} backoff {backoff:?}: {error}"
         );
+        // Throttling and faults must not spend the signed-bundle fallback IQ.
+        assert_eq!(
+            transport.sent_count(),
+            if refusal { 2 } else { 1 },
+            "code {code} backoff {backoff:?}"
+        );
         client.signal_shutdown_sync();
     }
 }
@@ -813,4 +825,50 @@ async fn cold_bootstrap_falls_back_to_the_signed_bundle_when_identity_is_refused
     );
     assert_eq!(transport.sent_count(), 2);
     client.signal_shutdown_sync();
+}
+
+/// A malformed identity answer reaches the fallback through the IQ parser,
+/// not just a refusal: no `<list>` at all, and a short `<identity>`.
+#[tokio::test]
+async fn cold_bootstrap_falls_back_to_the_signed_bundle_when_identity_is_malformed() {
+    for malformed in ["missing-list", "short-identity"] {
+        let (client, transport) = create_iq_test_client().await;
+        let primary = Jid::lid("100000000000193");
+        let leader = request(&client, primary.with_device(7));
+        let iq = decode_sent_iq(&transport, 0).await;
+        let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+        let response = NodeBuilder::new("iq")
+            .attr("id", id.as_str())
+            .attr("type", "result");
+        let response = match malformed {
+            "missing-list" => response.build(),
+            _ => response
+                .children([NodeBuilder::new("list")
+                    .children([NodeBuilder::new("user")
+                        .attr("jid", &primary)
+                        .children([NodeBuilder::new("identity").bytes(vec![7; 31]).build()])
+                        .build()])
+                    .build()])
+                .build(),
+        };
+        client.process_node(node_to_owned_ref(&response)).await;
+        let fallback = decode_sent_iq(&transport, 1).await;
+        let fallback_id = fallback
+            .get()
+            .attrs()
+            .optional_string("id")
+            .unwrap()
+            .into_owned();
+        let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+        answer(&client, &fallback_id, &primary, &account, true).await;
+        let key = leader.await.unwrap().unwrap();
+        assert_eq!(key, *account.public_key.public_key_bytes(), "{malformed}");
+        assert_eq!(
+            client.cached_adv_account_identity(&primary).await.unwrap(),
+            Some(key),
+            "{malformed}"
+        );
+        assert_eq!(transport.sent_count(), 2, "{malformed}");
+        client.signal_shutdown_sync();
+    }
 }
