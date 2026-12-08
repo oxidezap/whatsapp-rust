@@ -104,7 +104,7 @@ async fn hosted_and_ordinary_companions_share_one_canonical_cold_bootstrap() {
         let iq = decode_sent_iq(&transport, 0).await;
         let node = iq.get();
         let requested = node
-            .get_optional_child("identity")
+            .get_optional_child("key")
             .unwrap()
             .get_optional_child("user")
             .unwrap()
@@ -396,7 +396,25 @@ async fn answer(client: &Arc<Client>, id: &str, primary: &Jid, account: &KeyPair
         .await;
 }
 
-/// Concurrent callers share both success and a per-user refusal without a second IQ.
+/// Answer the identity-query fallback a refused bundle fetch spends, refusing it too.
+async fn answer_fallback_refusal(
+    client: &Arc<Client>,
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    primary: &Jid,
+) {
+    let fallback = decode_sent_iq(transport, 1).await;
+    let id = fallback
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    answer(client, &id, primary, &account, false).await;
+}
+
+/// Concurrent callers share both success and a per-user refusal without refetching per caller.
+/// A refusal spends one shared identity-query fallback.
 #[tokio::test]
 async fn adv_bootstrap_shares_success_and_refusal_without_refetching() {
     for valid in [true, false] {
@@ -409,6 +427,9 @@ async fn adv_bootstrap_shares_success_and_refusal_without_refetching() {
         wait_for_joiner(&client).await;
         let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
         answer(&client, &id, &primary, &account, valid).await;
+        if !valid {
+            answer_fallback_refusal(&client, &transport, &primary).await;
+        }
         let first = leader.await.unwrap();
         let second = joined.await.unwrap();
         assert_eq!(first.is_ok(), valid);
@@ -416,7 +437,7 @@ async fn adv_bootstrap_shares_success_and_refusal_without_refetching() {
         if valid {
             assert_eq!(first.unwrap(), second.unwrap());
         }
-        assert_eq!(transport.sent_count(), 1);
+        assert_eq!(transport.sent_count(), if valid { 1 } else { 2 });
         let persisted = client
             .persistence_manager
             .backend()
@@ -684,6 +705,9 @@ async fn cold_bootstrap_maps_only_refusals_to_a_missing_primary() {
                     .build(),
             ))
             .await;
+        if refusal {
+            answer_fallback_refusal(&client, &transport, &primary).await;
+        }
         let error = leader.await.unwrap().unwrap_err();
         assert_eq!(
             error
@@ -698,6 +722,12 @@ async fn cold_bootstrap_maps_only_refusals_to_a_missing_primary() {
                 .any(|cause| cause.is::<wacore::iq::prekeys::IdentityKeyUserError>()),
             !refusal,
             "code {code}: {error}"
+        );
+        // Only a refusal spends the identity-query fallback IQ.
+        assert_eq!(
+            transport.sent_count(),
+            if refusal { 2 } else { 1 },
+            "code {code}"
         );
         client.signal_shutdown_sync();
     }
@@ -735,6 +765,9 @@ async fn cold_bootstrap_treats_a_whole_iq_refusal_as_that_contact_missing() {
                     .build(),
             ))
             .await;
+        if refusal {
+            answer_fallback_refusal(&client, &transport, &primary).await;
+        }
         let error = leader.await.unwrap().unwrap_err();
         assert_eq!(
             error
@@ -743,6 +776,99 @@ async fn cold_bootstrap_treats_a_whole_iq_refusal_as_that_contact_missing() {
             refusal,
             "code {code} backoff {backoff:?}: {error}"
         );
+        // Throttling and faults must not spend the identity-query fallback IQ.
+        assert_eq!(
+            transport.sent_count(),
+            if refusal { 2 } else { 1 },
+            "code {code} backoff {backoff:?}"
+        );
+        client.signal_shutdown_sync();
+    }
+}
+
+/// A server that refuses the single-primary bundle fetch (the real server
+/// since 2026-12-07) still anchors the contact through the identity query.
+#[tokio::test]
+async fn cold_bootstrap_falls_back_to_the_identity_query_when_bundle_is_refused() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000192");
+    let leader = request(&client, primary.with_device(7));
+    let iq = decode_sent_iq(&transport, 0).await;
+    let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    client
+        .process_node(node_to_owned_ref(
+            &NodeBuilder::new("iq")
+                .attr("id", id.as_str())
+                .attr("type", "error")
+                .attr("from", "s.whatsapp.net")
+                .children([NodeBuilder::new("error")
+                    .attr("code", "400")
+                    .attr("text", "bad-request")
+                    .build()])
+                .build(),
+        ))
+        .await;
+    let fallback = decode_sent_iq(&transport, 1).await;
+    let fallback_id = fallback
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    answer(&client, &fallback_id, &primary, &account, true).await;
+    let key = leader.await.unwrap().unwrap();
+    assert_eq!(key, *account.public_key.public_key_bytes());
+    assert_eq!(
+        client.cached_adv_account_identity(&primary).await.unwrap(),
+        Some(key)
+    );
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+/// A malformed bundle answer reaches the identity fallback through the IQ
+/// parser, not just a refusal: no `<list>` at all, and a short `<identity>`.
+#[tokio::test]
+async fn cold_bootstrap_falls_back_to_the_identity_query_when_bundle_is_malformed() {
+    for malformed in ["missing-list", "short-identity"] {
+        let (client, transport) = create_iq_test_client().await;
+        let primary = Jid::lid("100000000000193");
+        let leader = request(&client, primary.with_device(7));
+        let iq = decode_sent_iq(&transport, 0).await;
+        let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+        let response = NodeBuilder::new("iq")
+            .attr("id", id.as_str())
+            .attr("type", "result");
+        let response = match malformed {
+            "missing-list" => response.build(),
+            _ => response
+                .children([NodeBuilder::new("list")
+                    .children([NodeBuilder::new("user")
+                        .attr("jid", &primary)
+                        .children([NodeBuilder::new("identity").bytes(vec![7; 31]).build()])
+                        .build()])
+                    .build()])
+                .build(),
+        };
+        client.process_node(node_to_owned_ref(&response)).await;
+        let fallback = decode_sent_iq(&transport, 1).await;
+        let fallback_id = fallback
+            .get()
+            .attrs()
+            .optional_string("id")
+            .unwrap()
+            .into_owned();
+        let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+        answer(&client, &fallback_id, &primary, &account, true).await;
+        let key = leader.await.unwrap().unwrap();
+        assert_eq!(key, *account.public_key.public_key_bytes(), "{malformed}");
+        assert_eq!(
+            client.cached_adv_account_identity(&primary).await.unwrap(),
+            Some(key),
+            "{malformed}"
+        );
+        assert_eq!(transport.sent_count(), 2, "{malformed}");
         client.signal_shutdown_sync();
     }
 }

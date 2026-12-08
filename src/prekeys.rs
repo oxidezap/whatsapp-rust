@@ -609,10 +609,62 @@ impl Client {
             .await
     }
 
-    /// Cold bootstrap asks for the identity alone, as WhatsApp Web does before
-    /// trusting an unknown contact's signed device list. Since 2026-12-07 the
-    /// server answers the old single-primary pre-key fetch for this with 400.
+    /// Cold bootstrap prefers the signed primary bundle: its identity is
+    /// authenticated by the signed pre-key, so it is the anchor a companion
+    /// certificate and a signed device list actually verify against. The
+    /// identity-only query WhatsApp Web uses is unauthenticated, and a
+    /// server can answer it successfully with a key that anchors neither
+    /// (the E2E mock does exactly that for LID primaries), which poisons
+    /// the persisted anchor and leaves every companion message
+    /// unverifiable. Since 2026-12-07 the real server answers the
+    /// single-primary bundle fetch with 400, so a refusal or a malformed
+    /// bundle answer falls back to the identity query. A bundle that fails
+    /// authentication does not: its signature verdict stands. Throttling
+    /// and faults do not fall back either, and when the identity query
+    /// also fails its verdict stands, so a refused contact stays missing.
     async fn query_account_identity_key(
+        &self,
+        primary: &Jid,
+    ) -> Result<[u8; 32], AdvIdentityQueryError> {
+        match self.query_adv_account_identity(primary, None).await {
+            Ok(key) => Ok(key),
+            Err(error)
+                if matches!(
+                    error,
+                    AdvIdentityQueryError::Bundle(ref bundle)
+                        if matches!(**bundle, AdvPrimaryBundleError::Missing)
+                ) || matches!(
+                    error,
+                    AdvIdentityQueryError::Iq(ref iq)
+                        if matches!(
+                            **iq,
+                            crate::request::IqError::ParseError(_)
+                                | crate::request::IqError::UnexpectedResponseType { .. }
+                                | crate::request::IqError::ServerError {
+                                    code: 400 | 403 | 404 | 406,
+                                    backoff: None,
+                                    ..
+                                }
+                        )
+                ) =>
+            {
+                match self.query_identity_key_only(primary).await {
+                    Ok(key) => Ok(key),
+                    Err(fallback) => {
+                        log::debug!(
+                            "identity-query fallback for {} also failed: {fallback:?}; \
+                             returning its verdict over the bundle error {error:?}",
+                            primary.observe()
+                        );
+                        Err(fallback)
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn query_identity_key_only(
         &self,
         primary: &Jid,
     ) -> Result<[u8; 32], AdvIdentityQueryError> {
@@ -658,10 +710,26 @@ impl Client {
                 None => PreKeyFetchSpec::new(vec![primary.clone()]),
             };
             let response = self.execute(spec).await?;
-            let bundle = response
-                .bundles
-                .get(primary)
-                .ok_or(AdvPrimaryBundleError::Missing)?;
+            let Some(bundle) = response.bundles.get(primary) else {
+                // A per-user rejection carries its code: a refusal is a
+                // verdict on this contact, throttling or a fault is not.
+                // Losing the code here would let a 429 masquerade as a
+                // missing primary and spend the identity-query fallback.
+                if let Some(rejected) = response
+                    .rejected
+                    .iter()
+                    .find(|entry| entry.jid.to_non_ad() == primary.to_non_ad())
+                    && !matches!(rejected.code, 400 | 403 | 404 | 406)
+                {
+                    return Err(AdvIdentityQueryError::Identity(Box::new(
+                        wacore::iq::prekeys::IdentityKeyUserError::Server {
+                            code: rejected.code,
+                            text: String::new(),
+                        },
+                    )));
+                }
+                return Err(AdvPrimaryBundleError::Missing.into());
+            };
             Ok(*authenticated_primary_identity(bundle)
                 .map_err(AdvPrimaryBundleError::Invalid)?
                 .public_key()
@@ -1971,7 +2039,7 @@ mod tests {
             assert_eq!(
                 request
                     .get()
-                    .get_optional_child("identity")
+                    .get_optional_child("key")
                     .unwrap()
                     .get_optional_child("user")
                     .unwrap()
@@ -2000,20 +2068,11 @@ mod tests {
                 IdentityKey::new(account.public_key),
             )
             .unwrap();
-            // The identity query carries no signature; a refused user is the failure.
-            let user = if valid {
-                PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
-                    .unwrap()
-                    .into_node()
-            } else {
-                NodeBuilder::new("user")
-                    .attr("jid", &primary)
-                    .children([NodeBuilder::new("error")
-                        .attr("code", "404")
-                        .attr("text", "item-not-found")
-                        .build()])
-                    .build()
-            };
+            // The invalid iteration sends the signature-corrupted bundle:
+            // authentication failure must not spend the identity fallback.
+            let user = PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
+                .unwrap()
+                .into_node();
             let response = NodeBuilder::new("iq")
                 .attr("id", id.as_str())
                 .attr("type", "result")
@@ -2076,6 +2135,11 @@ mod tests {
                     "warm trust must not fetch another primary bundle"
                 );
             } else {
+                assert_eq!(
+                    transport.sent_count(),
+                    1,
+                    "an unauthenticated bundle must not spend the identity fallback"
+                );
                 assert!(
                     persisted.is_none(),
                     "invalid signatures must not persist trust"

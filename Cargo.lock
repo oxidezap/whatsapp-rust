@@ -6176,6 +6176,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "portable-atomic",
  "rand",
+ "rcgen",
  "rtc-datachannel",
  "rtc-dtls",
  "rtc-sctp",
