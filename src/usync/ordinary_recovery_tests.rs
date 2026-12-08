@@ -3684,17 +3684,15 @@ async fn group_refresh_anchor_lookups_overlap_and_keep_the_unavailable_members_d
                 .await
         })
     };
-    for (chunk, window) in users
-        .chunks(crate::prekeys::ADV_BOOTSTRAP_CONCURRENCY)
-        .enumerate()
-    {
+    let mut next_frame = 0;
+    for window in users.chunks(crate::prekeys::ADV_BOOTSTRAP_CONCURRENCY) {
         let mut requests = vec![];
-        for offset in 0..window.len() {
-            let frame = chunk * crate::prekeys::ADV_BOOTSTRAP_CONCURRENCY + offset;
-            let iq = decode_sent_iq(&transport, frame).await;
+        for _ in 0..window.len() {
+            let iq = decode_sent_iq(&transport, next_frame).await;
+            next_frame += 1;
             let node = iq.get();
             let user = node
-                .get_optional_child("identity")
+                .get_optional_child("key")
                 .unwrap()
                 .get_optional_child("user")
                 .unwrap()
@@ -3705,10 +3703,7 @@ async fn group_refresh_anchor_lookups_overlap_and_keep_the_unavailable_members_d
             requests.push((user, id));
         }
         // All requests in this window reached the transport before its first reply.
-        assert_eq!(
-            transport.sent_count(),
-            chunk * crate::prekeys::ADV_BOOTSTRAP_CONCURRENCY + window.len()
-        );
+        assert_eq!(transport.sent_count(), next_frame);
         for (user, id) in requests.into_iter().rev() {
             let reply = if user == *unavailable {
                 NodeBuilder::new("iq")
@@ -3719,6 +3714,33 @@ async fn group_refresh_anchor_lookups_overlap_and_keep_the_unavailable_members_d
                 primary_response(&user, crate::test_utils::adv_test_account(), true)
             };
             answer_iq(&client, &id, &reply).await;
+        }
+        if window.contains(unavailable) {
+            // The unavailable member's empty bundle spends the identity-query
+            // fallback; answer it empty too so the member stays unavailable.
+            let fallback = decode_sent_iq(&transport, next_frame).await;
+            next_frame += 1;
+            let node = fallback.get();
+            assert_eq!(
+                node.get_optional_child("identity")
+                    .unwrap()
+                    .get_optional_child("user")
+                    .unwrap()
+                    .attrs()
+                    .optional_jid("jid")
+                    .unwrap(),
+                *unavailable
+            );
+            let id = node.attrs().optional_string("id").unwrap().into_owned();
+            answer_iq(
+                &client,
+                &id,
+                &NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .children([NodeBuilder::new("list").build()])
+                    .build(),
+            )
+            .await;
         }
     }
     let devices = refresh.await.unwrap().unwrap().unwrap();
@@ -3734,7 +3756,8 @@ async fn group_refresh_anchor_lookups_overlap_and_keep_the_unavailable_members_d
     for user in &users[1..] {
         assert!(devices.contains(&user.with_device(7)));
     }
-    assert_eq!(transport.sent_count(), users.len());
+    // One bundle query per member plus the unavailable member's identity fallback.
+    assert_eq!(transport.sent_count(), users.len() + 1);
     client.signal_shutdown_sync();
 }
 
@@ -3774,6 +3797,32 @@ async fn group_refresh_anchor_request_errors_and_strict_missing_bundles_abort_pu
                 .build()
         };
         answer_iq(&client, &id, &reply).await;
+        if mode == DeviceListApplyMode::StrictRefresh {
+            // The empty bundle spends the identity-query fallback; answer it
+            // empty too so the missing-primary verdict stands.
+            let fallback = decode_sent_iq(&transport, 1).await;
+            let node = fallback.get();
+            assert_eq!(
+                node.get_optional_child("identity")
+                    .unwrap()
+                    .get_optional_child("user")
+                    .unwrap()
+                    .attrs()
+                    .optional_jid("jid")
+                    .unwrap(),
+                cold
+            );
+            let id = node.attrs().optional_string("id").unwrap().into_owned();
+            answer_iq(
+                &client,
+                &id,
+                &NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .children([NodeBuilder::new("list").build()])
+                    .build(),
+            )
+            .await;
+        }
         let error = refresh.await.unwrap().unwrap_err();
         if mode == DeviceListApplyMode::GroupRefresh {
             assert!(
