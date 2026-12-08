@@ -618,9 +618,10 @@ impl Client {
     /// the persisted anchor and leaves every companion message
     /// unverifiable. Since 2026-12-07 the real server answers the
     /// single-primary bundle fetch with 400, so a refusal or a malformed
-    /// bundle answer falls back to the identity query. Throttling and
-    /// faults do not fall back, and when the identity query also fails its
-    /// verdict stands, so a refused contact stays missing.
+    /// bundle answer falls back to the identity query. A bundle that fails
+    /// authentication does not: its signature verdict stands. Throttling
+    /// and faults do not fall back either, and when the identity query
+    /// also fails its verdict stands, so a refused contact stays missing.
     async fn query_account_identity_key(
         &self,
         primary: &Jid,
@@ -628,21 +629,24 @@ impl Client {
         match self.query_adv_account_identity(primary, None).await {
             Ok(key) => Ok(key),
             Err(error)
-                if matches!(error, AdvIdentityQueryError::Bundle(_))
-                    || matches!(
-                        error,
-                        AdvIdentityQueryError::Iq(ref iq)
-                            if matches!(
-                                **iq,
-                                crate::request::IqError::ParseError(_)
-                                    | crate::request::IqError::UnexpectedResponseType { .. }
-                                    | crate::request::IqError::ServerError {
-                                        code: 400 | 403 | 404 | 406,
-                                        backoff: None,
-                                        ..
-                                    }
-                            )
-                    ) =>
+                if matches!(
+                    error,
+                    AdvIdentityQueryError::Bundle(ref bundle)
+                        if matches!(**bundle, AdvPrimaryBundleError::Missing)
+                ) || matches!(
+                    error,
+                    AdvIdentityQueryError::Iq(ref iq)
+                        if matches!(
+                            **iq,
+                            crate::request::IqError::ParseError(_)
+                                | crate::request::IqError::UnexpectedResponseType { .. }
+                                | crate::request::IqError::ServerError {
+                                    code: 400 | 403 | 404 | 406,
+                                    backoff: None,
+                                    ..
+                                }
+                        )
+                ) =>
             {
                 match self.query_identity_key_only(primary).await {
                     Ok(key) => Ok(key),
@@ -2064,20 +2068,11 @@ mod tests {
                 IdentityKey::new(account.public_key),
             )
             .unwrap();
-            // A refused user is the failure; the identity fallback refuses it too.
-            let user = if valid {
-                PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
-                    .unwrap()
-                    .into_node()
-            } else {
-                NodeBuilder::new("user")
-                    .attr("jid", &primary)
-                    .children([NodeBuilder::new("error")
-                        .attr("code", "404")
-                        .attr("text", "item-not-found")
-                        .build()])
-                    .build()
-            };
+            // The invalid iteration sends the signature-corrupted bundle:
+            // authentication failure must not spend the identity fallback.
+            let user = PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
+                .unwrap()
+                .into_node();
             let response = NodeBuilder::new("iq")
                 .attr("id", id.as_str())
                 .attr("type", "result")
@@ -2140,6 +2135,11 @@ mod tests {
                     "warm trust must not fetch another primary bundle"
                 );
             } else {
+                assert_eq!(
+                    transport.sent_count(),
+                    1,
+                    "an unauthenticated bundle must not spend the identity fallback"
+                );
                 assert!(
                     persisted.is_none(),
                     "invalid signatures must not persist trust"
