@@ -1,8 +1,12 @@
 //! Signaling controls shared by native and injected direct-call hosts.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use wacore::stanza::call::{TerminateParams, build_mute_v2, build_reject, build_terminate};
 use wacore::stanza::group_call::{build_active_group_accept, build_active_group_preaccept};
 use wacore::types::call::{CallAction, IncomingCall};
+use wacore::voip_control::CallDirection;
 use wacore_binary::Jid;
 
 use super::direct::DirectCallHost;
@@ -30,6 +34,59 @@ pub(crate) async fn announce_muted_locked(
         muted,
     ))
     .await
+}
+
+/// Tell the device that answered an outgoing direct call our microphone state, once its media is
+/// up. Without it a callee shows this side as open until the caller happens to toggle mute, and a
+/// caller that muted while the call rang never says so.
+///
+/// Runs under the call's answer-transition lane, the one `CallHandle::set_muted` holds across its
+/// own commit and send, and reads the mute flag only once it holds the lane. So an announcement
+/// racing a `set_muted` either goes first and is followed by the newer state, or goes second and
+/// repeats it: an older state can never land after a newer one.
+pub(crate) async fn announce_initial_mute(
+    host: Arc<dyn DirectCallHost>,
+    call_id: String,
+    generation: u64,
+    muted: Arc<AtomicBool>,
+) {
+    let registry = host.call_state().registry();
+    // `CallRegistry::accept_direct_if_current` hands the answer's keys to media, which can bring
+    // media up and fire this hook, before it records `answering_device`, and it holds the call's
+    // group-transition lock across both. Passing through that lock once waits out an in-flight
+    // answer commit. It is released before the answer lane is taken, so the two never nest.
+    if let Some(lock) = registry.group_transition_lock(&call_id, generation) {
+        drop(lock.lock().await);
+    }
+    let _transition = host.lock_answer_transition(&call_id).await;
+    if registry
+        .group_state_if_current(&call_id, generation)
+        .is_some()
+    {
+        return;
+    }
+    let Some(session) = registry.snapshot_if_current(&call_id, generation) else {
+        return;
+    };
+    if session.direction != CallDirection::Outgoing {
+        return;
+    }
+    let Some(target) = session.answering_device else {
+        return;
+    };
+    let state = muted.load(Ordering::Relaxed);
+    if let Err(error) = announce_muted_locked(
+        &*host,
+        &call_id,
+        &target,
+        &session.call_creator,
+        generation,
+        state,
+    )
+    .await
+    {
+        log::warn!("call: failed to announce the initial mute state for {call_id}: {error}");
+    }
 }
 
 pub(crate) async fn terminate(

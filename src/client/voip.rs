@@ -359,6 +359,13 @@ pub enum CallError {
     #[cfg(feature = "voip-control")]
     #[error("callKey decrypt failed: {0}")]
     Decrypt(String),
+    /// The Signal protocol rejected a peer's message (a bad MAC, a missing session, a malformed
+    /// envelope). Unlike a store failure, a re-sent message can decrypt, so a host's
+    /// [`DirectCallHost::decrypt`](crate::voip::direct::DirectCallHost::decrypt) returns this to
+    /// have a group epoch answered with an `enc_rekey_retry` receipt.
+    #[cfg(feature = "voip-control")]
+    #[error("Signal decrypt failed: {0}")]
+    SignalProtocol(String),
     /// Assembling the call config from the offer's relay block failed.
     #[cfg(feature = "voip-control")]
     #[error("call setup failed: {0}")]
@@ -990,6 +997,58 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[cfg(feature = "voip-control")]
+    #[test]
+    fn audio_call_link_urls_use_the_voice_segment() {
+        // WA Web builds audio links as /voice/ (WAWebVoipCallLinkUrl) and parses
+        // voice|video on call.whatsapp.com, web.whatsapp.com/call and regional
+        // call.*.whatsapp.com hosts, case-insensitively (WAWebParseCallLinkType).
+        for url in [
+            "https://call.whatsapp.com/voice/TESTTOKEN",
+            "https://call.whatsapp.com/VOICE/TESTTOKEN?utm_source=test",
+            "https://web.whatsapp.com/call/voice/TESTTOKEN",
+            "https://call.example.whatsapp.com/voice/TESTTOKEN",
+            "https://call.whatsapp.com/audio/TESTTOKEN",
+        ] {
+            assert_eq!(
+                crate::voip::call_link::normalize_call_link_token(url, CallLinkMedia::Audio)
+                    .unwrap(),
+                "TESTTOKEN",
+                "{url}"
+            );
+        }
+        assert!(
+            crate::voip::call_link::normalize_call_link_token(
+                "https://call.whatsapp.com/voice/TESTTOKEN",
+                CallLinkMedia::Video,
+            )
+            .is_err()
+        );
+        assert!(
+            crate::voip::call_link::normalize_call_link_token(
+                "https://chat.whatsapp.com/voice/TESTTOKEN",
+                CallLinkMedia::Audio,
+            )
+            .is_err()
+        );
+        // A userinfo prefix makes the real host chat.whatsapp.com, not a region.
+        for url in [
+            "https://call.us@chat.whatsapp.com/voice/TESTTOKEN",
+            "https://call.us:443.whatsapp.com/voice/TESTTOKEN",
+        ] {
+            assert!(
+                crate::voip::call_link::normalize_call_link_token(url, CallLinkMedia::Audio)
+                    .is_err(),
+                "{url}"
+            );
+        }
+        let link = wacore::types::group_call::CallLink::builder()
+            .token("TESTTOKEN".to_string())
+            .media(CallLinkMedia::Audio)
+            .build();
+        assert_eq!(link.url(), "https://call.whatsapp.com/voice/TESTTOKEN");
         assert!(
             crate::voip::call_link::normalize_call_link_token(
                 "https://call.whatsapp.com/video/?x=1",

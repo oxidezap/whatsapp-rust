@@ -137,9 +137,12 @@ async fn handle_signal_only(
                 Ok(CallActionTag::WaitingRoomUpdate)
                     | Ok(CallActionTag::RaiseHand)
                     | Ok(CallActionTag::ScreenShare)
+                    | Ok(CallActionTag::GroupUpdate)
             )
         })
         .map(|child| child.tag.as_ref());
+    // WA Web acks every non-receipt call action with `type=<action tag>`
+    // (WAWebHandleVoipCall, ack builder fed `payloadTag`).
     let typed_control_ack =
         typed_control_type.and_then(|action_type| build_call_control_ack(nr, action_type));
     if typed_control_type.is_some() {
@@ -167,10 +170,13 @@ async fn handle_signal_only(
             );
             let is_offer = matches!(call.action, CallAction::Offer { .. });
             let is_offer_notice = matches!(call.action, CallAction::OfferNotice { .. });
-            if (is_offer || is_offer_notice) && (call.offline || call.call_ended) {
+            // An offer is stale when the server marked it `is_call_ended`, or once it waited
+            // 30 s or more in the offline queue (`e`); the `offline` flag alone does not decide
+            // it, so a fresh replay still rings (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer).
+            // offer_notice keeps the offline-flag rule.
+            if (is_offer && call.is_stale_offer()) || (is_offer_notice && call.offline) {
                 learn_offer_identity(&client, &call).await;
-                // Offline-queue replay, or an offer the server already marked `is_call_ended`:
-                // the call is dead. Don't ack or ring it; surface a non-ringing missed call so a
+                // The call is dead. Don't ack or ring it; surface a non-ringing missed call so a
                 // consumer can't auto-accept it.
                 if let Some(timestamp) = call.timestamp {
                     client
@@ -180,10 +186,10 @@ async fn handle_signal_only(
                             call.from.clone(),
                             call.action.call_id().to_string(),
                             timestamp,
-                            if call.offline {
-                                MissedReason::Offline
-                            } else {
+                            if call.call_ended {
                                 MissedReason::Ended
+                            } else {
+                                MissedReason::Offline
                             },
                         )));
                 }
@@ -341,10 +347,11 @@ async fn learn_offer_identity(client: &Arc<Client>, call: &IncomingCall) {
     // WA Web's "voip-lid" takes createLidPnMappings' default policy: seed
     // unknown LIDs, and reconcile known conflicts via usync instead of replacing
     // them. Other supplies that policy without extending the public source enum.
-    // Offline replay retains cache-only semantics. For a live offer, wait until
+    // A stale offline replay, which never rings, retains cache-only semantics.
+    // For an offer that can ring, including a fresh offline replay, wait until
     // the shared path persists the pair and completes PN-keyed Signal/session
     // migrations before dispatch can trigger decryption through the new LID.
-    let result = if call.offline {
+    let result = if call.offline && call.is_stale_offer() {
         client
             .learn_lid_pn_mapping_fast(&peer.user, &pn.user, LearningSource::Other, true)
             .await;
@@ -968,6 +975,252 @@ mod tests {
         assert_eq!(
             ack.as_node_ref().attrs().optional_string("type").as_deref(),
             Some("user_action")
+        );
+    }
+
+    /// A group call with the creator and one member device, for enc_rekey answers. Returns the
+    /// creator.
+    #[cfg(feature = "voip-control")]
+    fn enc_rekey_group(client: &Client, call_id: &str) -> Jid {
+        use wacore::types::group_call::{GroupCallParticipant, GroupCallUpdate};
+        use wacore::voip_control::CallSession;
+        use wacore::voip_control::group::GroupStateApply;
+
+        let creator = fake_caller_lid();
+        let member = Jid::new("200000000000002", Server::Lid);
+        let registry = client.call_registry();
+        registry.insert(CallSession::new_outgoing(
+            call_id,
+            Jid::new(call_id, Server::Call),
+            creator.clone(),
+        ));
+        let update = GroupCallUpdate::builder()
+            .call_id(call_id.to_string())
+            .call_creator(creator.clone())
+            .transaction_id(1)
+            .media("audio".to_string())
+            .connected_limit(32)
+            .joinable(true)
+            .av_upgradable(true)
+            .rekey_requested(false)
+            .participants(vec![
+                GroupCallParticipant::new(
+                    creator.clone(),
+                    vec![GroupCallDevice::new(creator.clone().with_device(1))],
+                ),
+                GroupCallParticipant::new(
+                    member.clone(),
+                    vec![GroupCallDevice::new(member.clone().with_device(2))],
+                ),
+            ])
+            .build();
+        assert_eq!(
+            registry.apply_group_update(update),
+            GroupStateApply::Applied
+        );
+        creator
+    }
+
+    #[cfg(feature = "voip-control")]
+    fn enc_rekey_stanza(
+        from: &Jid,
+        stanza_id: &str,
+        call_id: &str,
+        creator: &Jid,
+    ) -> wacore_binary::Node {
+        NodeBuilder::new("call")
+            .attr("from", from.clone())
+            .attr("id", stanza_id)
+            .children([NodeBuilder::new("enc_rekey")
+                .attr("call-id", call_id)
+                .attr("call-creator", creator.clone())
+                .attr("transaction-id", "2")
+                .children([
+                    NodeBuilder::new("encopt").attr("keygen", "2").build(),
+                    NodeBuilder::new("enc")
+                        .attr("type", "msg")
+                        .attr("v", "2")
+                        .attr("count", "1")
+                        .bytes(vec![0x33; 48])
+                        .build(),
+                ])
+                .build()])
+            .build()
+    }
+
+    // WA Web never acks an enc_rekey: an undecryptable Signal payload is answered with an
+    // enc_rekey_retry receipt carrying count+1 and our registration id
+    // (WAWebHandleVoipCall ENC_REKEY branch, WAWebVoipSendGroupCallRekeyRetryReceiptJob).
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn undecryptable_enc_rekey_gets_a_retry_receipt_not_an_ack() {
+        let client = make_sending_client().await;
+        let call_id = "ENC-REKEY-RETRY";
+        let creator = enc_rekey_group(&client, call_id);
+        // The creator's own device is always an authorized epoch sender.
+        let sender = creator.clone().with_device(1);
+        let stanza = enc_rekey_stanza(&sender, "ENC-REKEY-RETRY-STANZA", call_id, &creator);
+        let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("receipt"));
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&stanza), &mut cancelled)
+                .await
+        );
+        assert!(
+            cancelled,
+            "enc_rekey must not receive the router's generic ACK"
+        );
+        let receipt = waiter.await.expect("retry receipt");
+        let receipt = receipt.as_node_ref();
+        assert_eq!(
+            receipt.attrs().optional_string("type").as_deref(),
+            Some("enc_rekey_retry")
+        );
+        assert_eq!(
+            receipt.attrs().optional_string("id").as_deref(),
+            Some("ENC-REKEY-RETRY-STANZA")
+        );
+        let child = receipt.get_optional_child("enc_rekey").expect("enc_rekey");
+        assert_eq!(child.attrs().optional_string("count").as_deref(), Some("2"));
+        assert!(receipt.get_optional_child("registration").is_some());
+    }
+
+    // An enc_rekey dropped before its decrypt is still confirmed with the plain receipt.
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn rejected_enc_rekey_is_confirmed_with_a_receipt_not_an_ack() {
+        let client = make_sending_client().await;
+        let call_id = "ENC-REKEY-OUTSIDER";
+        let creator = enc_rekey_group(&client, call_id);
+        let outsider = Jid::new("999999999999999", Server::Lid).with_device(9);
+        let stanza = enc_rekey_stanza(&outsider, "ENC-REKEY-OUTSIDER-STANZA", call_id, &creator);
+        let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("receipt"));
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&stanza), &mut cancelled)
+                .await
+        );
+        assert!(
+            cancelled,
+            "enc_rekey must not receive the router's generic ACK"
+        );
+        let receipt = waiter.await.expect("receipt");
+        let receipt = receipt.as_node_ref();
+        assert!(receipt.attrs().optional_string("type").is_none());
+        let child = receipt.get_optional_child("enc_rekey").expect("enc_rekey");
+        assert_eq!(
+            child.attrs().optional_string("call-id").as_deref(),
+            Some(call_id)
+        );
+        assert!(child.attrs().optional_string("count").is_none());
+    }
+
+    // WA Web returns NO_ACK for a call stanza it cannot parse, and never acks an enc_rekey, so a
+    // malformed enc_rekey must get neither the router's generic ACK nor a receipt.
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn malformed_enc_rekey_gets_no_ack() {
+        let client = make_sending_client().await;
+        let call_id = "ENC-REKEY-MALFORMED";
+        let creator = enc_rekey_group(&client, call_id);
+        let stanza = NodeBuilder::new("call")
+            .attr("from", creator.clone().with_device(1))
+            .attr("id", "ENC-REKEY-MALFORMED-STANZA")
+            .children([NodeBuilder::new("enc_rekey")
+                .attr("call-id", call_id)
+                .attr("call-creator", creator)
+                .attr("transaction-id", "2")
+                .build()])
+            .build();
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&stanza), &mut cancelled)
+                .await
+        );
+        assert!(
+            cancelled,
+            "a malformed enc_rekey must not receive the router's generic ACK"
+        );
+    }
+
+    // A rekey-requesting group_update without a routable id cannot be acked, so it must stay
+    // uncommitted like any other typed control without an id.
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn rekey_group_update_without_id_is_left_uncommitted() {
+        let client = make_sending_client().await;
+        let call_id = "GROUP-UPDATE-NO-ID";
+        let creator = enc_rekey_group(&client, call_id);
+        let stanza = NodeBuilder::new("call")
+            .attr("from", creator.clone())
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("group_update")
+                .attr("call-id", call_id)
+                .attr("call-creator", creator)
+                .children([NodeBuilder::new("group_info")
+                    .attr("transaction-id", "2")
+                    .attr("connected-limit", "32")
+                    .attr("media", "audio")
+                    .attr("joinable", "1")
+                    .attr("rekey", "1")
+                    .build()])
+                .build()])
+            .build();
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&stanza), &mut cancelled)
+                .await
+        );
+        assert!(cancelled);
+        let transaction = client
+            .call_registry()
+            .group_state(call_id)
+            .and_then(|state| state.snapshot().map(|update| update.transaction_id));
+        assert_eq!(
+            transaction,
+            Some(1),
+            "an unacknowledgeable group_update must not commit"
+        );
+    }
+
+    // WA Web acks a non-receipt call action with type=<action tag> (WAWebHandleVoipCall).
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn group_update_gets_a_typed_ack() {
+        let client = make_sending_client().await;
+        let call_id = "GROUP-UPDATE-TYPED-ACK";
+        let creator = enc_rekey_group(&client, call_id);
+        let stanza = NodeBuilder::new("call")
+            .attr("from", creator.clone())
+            .attr("id", "GROUP-UPDATE-TYPED-ACK-STANZA")
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("group_update")
+                .attr("call-id", call_id)
+                .attr("call-creator", creator)
+                .children([NodeBuilder::new("group_info")
+                    .attr("transaction-id", "2")
+                    .attr("connected-limit", "32")
+                    .attr("media", "audio")
+                    .attr("joinable", "1")
+                    .build()])
+                .build()])
+            .build();
+        let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("ack"));
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&stanza), &mut cancelled)
+                .await
+        );
+        assert!(cancelled, "the router must not add an untyped ACK");
+        let ack = waiter.await.expect("typed ACK");
+        assert_eq!(
+            ack.as_node_ref().attrs().optional_string("type").as_deref(),
+            Some("group_update")
         );
     }
 
@@ -2860,6 +3113,79 @@ mod tests {
 
     #[cfg(feature = "voip-control")]
     #[tokio::test]
+    /// The answered direct peer's `<mute_v2>` surfaces as its mute state; nobody else's does.
+    async fn a_one_to_one_peer_mute_state_reaches_the_call_events() {
+        use wacore::voip_control::CallEvent;
+
+        let client = make_sending_client().await;
+        let registry = client.call_registry();
+        let session = wacore::voip_control::CallSession::new_incoming(
+            "CALL-ID-0001",
+            fake_caller_lid(),
+            fake_caller_lid(),
+        );
+        let generation = registry.insert(session);
+        let (event_tx, event_rx) = async_channel::unbounded::<CallEvent>();
+        let (control_tx, _control_rx) = video_control_channel();
+        registry.set_video_channels(
+            "CALL-ID-0001",
+            generation,
+            event_tx,
+            control_tx,
+            Box::new(|| {}),
+        );
+        let mute = |from: Jid, id: &str, state: &str| {
+            NodeBuilder::new("call")
+                .attr("from", from)
+                .attr("id", id.to_string())
+                .attr("t", "1766847151")
+                .children([NodeBuilder::new("mute_v2")
+                    .attr("call-id", "CALL-ID-0001")
+                    .attr("call-creator", fake_caller_lid())
+                    .attr("mute-state", state)
+                    .build()])
+                .build()
+        };
+        assert!(registry.transition_if_current(
+            "CALL-ID-0001",
+            generation,
+            wacore::voip_control::CallPhase::Active,
+        ));
+        let outsider = Jid::new("333333333333333", Server::Lid);
+        for (from, id, state) in [
+            (outsider, "STANZA-ID-0003", "1"),
+            (fake_caller_lid(), "STANZA-ID-0004", "1"),
+            (fake_caller_lid(), "STANZA-ID-0005", "0"),
+        ] {
+            let mut cancelled = false;
+            assert!(
+                CallHandler
+                    .handle(
+                        client.clone(),
+                        node_to_owned_ref(&mute(from, id, state)),
+                        &mut cancelled,
+                    )
+                    .await
+            );
+        }
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(CallEvent::PeerMuteChanged { participant, muted: true })
+                if participant == fake_caller_lid()
+        ));
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(CallEvent::PeerMuteChanged { muted: false, .. })
+        ));
+        assert!(
+            event_rx.try_recv().is_err(),
+            "the outsider's state is dropped"
+        );
+        registry.remove_if_current("CALL-ID-0001", generation);
+    }
+
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
     /// Only the authenticated direct peer may announce screen sharing.
     async fn a_one_to_one_peer_screen_share_reaches_the_call_events() {
         use wacore::voip_control::CallEvent;
@@ -4223,6 +4549,97 @@ mod tests {
         );
     }
 
+    // On an incoming call a <reject> comes from another device of this account declining for
+    // itself: a sibling (`unavailable`) or, on a coexistence number, the hosted Cloud API device,
+    // which rejects every offer with `uncallable` within ~200 ms. WA Web keeps ringing and can
+    // still answer; the caller's <terminate> is what ends the call.
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn sibling_reject_keeps_an_incoming_call_ringing() {
+        let client = make_client().await;
+        let caller = Jid::new("222222222222222", Server::Lid);
+        let own = Jid::new("111111111111111", Server::Lid);
+        client
+            .persistence_manager()
+            .process_command(crate::store::commands::DeviceCommand::SetLid(Some(
+                own.clone(),
+            )))
+            .await;
+        let sibling = own.with_device(5);
+
+        let session = wacore::voip_control::CallSession::new_incoming(
+            "CALL-ID-0001",
+            caller.with_device(1),
+            caller.clone(),
+        );
+        client.call_registry().insert(session);
+        client
+            .call_registry()
+            .admit_incoming_offer("CALL-ID-0001")
+            .expect("offer rings");
+
+        let reject = NodeBuilder::new("call")
+            .attr("from", sibling)
+            .attr("id", "STANZA-UNAVAILABLE")
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("reject")
+                .attr("call-creator", caller.clone())
+                .attr("call-id", "CALL-ID-0001")
+                .attr("reason", "unavailable")
+                .build()])
+            .build();
+
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&reject), &mut cancelled)
+                .await
+        );
+
+        assert!(
+            client
+                .call_registry()
+                .generation_of("CALL-ID-0001")
+                .is_some(),
+            "another device's reject must not end an incoming call"
+        );
+        assert!(
+            client.call_registry().is_ringing("CALL-ID-0001"),
+            "the call must still be answerable after a sibling reject"
+        );
+
+        let terminate = NodeBuilder::new("call")
+            .attr("from", caller.with_device(1))
+            .attr("id", "STANZA-TERMINATE")
+            .attr("t", "1766847152")
+            .children([NodeBuilder::new("terminate")
+                .attr("call-creator", caller.clone())
+                .attr("call-id", "CALL-ID-0001")
+                .attr("reason", "rejected_elsewhere")
+                .build()])
+            .build();
+        assert!(
+            CallHandler
+                .handle(
+                    client.clone(),
+                    node_to_owned_ref(&terminate),
+                    &mut cancelled
+                )
+                .await
+        );
+        assert!(
+            !client.call_registry().is_ringing("CALL-ID-0001"),
+            "the caller's terminate ends the ringing"
+        );
+        assert!(
+            client
+                .call_registry()
+                .generation_of("CALL-ID-0001")
+                .is_none(),
+            "the caller's terminate ends the call"
+        );
+    }
+
     #[cfg(feature = "voip-control")]
     #[tokio::test]
     async fn participant_reject_keeps_the_active_group_call() {
@@ -4576,6 +4993,68 @@ mod tests {
                 .is_none(),
             "an ended offer must not register a call"
         );
+    }
+
+    // The `<call>` `e` attribute is seconds spent in the offline queue. WA Web rings an offer iff
+    // it waited under 30 s, whatever the `offline` flag says
+    // (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer, WAWebVoipCallOfferStanzaParser).
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn offline_offer_rings_only_while_fresh() {
+        let client = make_client().await;
+        let (handler, rx) = ChannelEventHandler::new();
+        client.subscribe_handler(handler).detach();
+
+        let offer = |stanza_id: &str, call_id: &str, queued: &str| {
+            NodeBuilder::new("call")
+                .attr("from", fake_caller_lid())
+                .attr("id", stanza_id)
+                .attr("t", "1766847151")
+                .attr("offline", "0")
+                .attr("e", queued)
+                .children([NodeBuilder::new("offer")
+                    .attr("call-creator", fake_caller_lid())
+                    .attr("call-id", call_id)
+                    .children([NodeBuilder::new("audio")
+                        .attr("enc", "opus")
+                        .attr("rate", "16000")
+                        .build()])
+                    .build()])
+                .build()
+        };
+        for node in [
+            offer("STANZA-ID-0001", "CALL-ID-FRESH", "2"),
+            offer("STANZA-ID-0002", "CALL-ID-STALE", "45"),
+        ] {
+            let mut cancelled = false;
+            assert!(
+                CallHandler
+                    .handle(client.clone(), node_to_owned_ref(&node), &mut cancelled)
+                    .await
+            );
+        }
+
+        let (mut fresh_rang, mut stale_missed) = (false, false);
+        while let Ok(ev) = rx.try_recv() {
+            match &*ev {
+                Event::IncomingCall(call) if call.action.call_id() == "CALL-ID-FRESH" => {
+                    fresh_rang = true;
+                }
+                Event::IncomingCall(call) if call.action.call_id() == "CALL-ID-STALE" => {
+                    panic!("an offer queued for 45 s must not ring")
+                }
+                Event::MissedCall(m) if m.call_id == "CALL-ID-STALE" => {
+                    assert!(matches!(m.reason, MissedReason::Offline));
+                    stale_missed = true;
+                }
+                Event::MissedCall(m) if m.call_id == "CALL-ID-FRESH" => {
+                    panic!("an offer queued for 2 s must ring, not surface as missed")
+                }
+                _ => {}
+            }
+        }
+        assert!(fresh_rang, "a fresh offline-flagged offer must ring");
+        assert!(stale_missed);
     }
 
     // A duplicate <terminate> for the same unanswered call must NOT re-fire a missed call: the ringing

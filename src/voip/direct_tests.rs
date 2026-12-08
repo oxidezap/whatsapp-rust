@@ -281,7 +281,19 @@ impl DirectCallHost for Host {
                 "ACK observation precedes the transport write"
             );
         }
+        // A rekey-requesting group_update is acked by type before its epoch fan-out.
+        let is_group_update_ack = node.tag == "ack"
+            && node
+                .attrs
+                .get("type")
+                .is_some_and(|kind| kind.as_str() == "group_update");
         self.sent.lock().unwrap().push(node);
+        if is_group_update_ack {
+            let hook = self.during_group_ack.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
         if self.fail_send.load(Ordering::Relaxed) {
             return Err(CallError::Setup("synthetic transport failure".into()));
         }

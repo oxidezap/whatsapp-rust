@@ -52,7 +52,7 @@ impl DirectCallHost for Client {
         &self,
         lid: &Jid,
         pn: &Jid,
-        offline: bool,
+        cache_only: bool,
         has_username: bool,
     ) -> Result<(), CallError> {
         use crate::lid_pn_cache::LearningSource;
@@ -67,7 +67,7 @@ impl DirectCallHost for Client {
                 return Ok(());
             }
         }
-        if offline {
+        if cache_only {
             let client = self
                 .self_weak
                 .get()
@@ -145,7 +145,12 @@ impl DirectCallHost for Client {
         self.signal()
             .decrypt_message(peer, enc_type, ciphertext)
             .await
-            .map_err(|error| CallError::Decrypt(error.to_string()))
+            .map_err(|error| match error {
+                crate::features::SignalError::Protocol(error) => {
+                    CallError::SignalProtocol(error.to_string())
+                }
+                error => CallError::Decrypt(error.to_string()),
+            })
     }
 
     async fn read_token(&self, peer: &Jid) -> Result<Option<Vec<u8>>, CallError> {
@@ -194,6 +199,14 @@ impl GroupCallHost for Client {
 
     fn sender_identity_role(&self) -> wacore::send::SenderIdentityRole {
         self.sending_identity_role()
+    }
+
+    fn registration_id(&self) -> Option<u32> {
+        Some(
+            self.persistence_manager
+                .get_device_snapshot()
+                .registration_id,
+        )
     }
 
     async fn user_devices(&self, users: &[Jid]) -> Result<Vec<Jid>, CallError> {

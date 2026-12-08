@@ -426,6 +426,37 @@ pub(crate) async fn synchronize_call_link_admission(
     Ok(false)
 }
 
+/// The `<media>/<token>` part of a call-link URL, for the hosts
+/// `WAWebParseCallLinkType` accepts: `call.whatsapp.com`, regional
+/// `call.<region>.whatsapp.com` and `web.whatsapp.com/call`. The scheme and
+/// host match case-insensitively, as WA Web's patterns carry the `i` flag.
+fn call_link_url_path(value: &str) -> Option<&str> {
+    const SCHEME: &str = "https://";
+    let scheme = value.get(..SCHEME.len())?;
+    if !scheme.eq_ignore_ascii_case(SCHEME) {
+        return None;
+    }
+    let rest = &value[SCHEME.len()..];
+    let (host, path) = rest.split_once('/')?;
+    let host = host.to_ascii_lowercase();
+    if host == "web.whatsapp.com" {
+        let (prefix, path) = path.split_once('/')?;
+        return prefix.eq_ignore_ascii_case("call").then_some(path);
+    }
+    let regional = host
+        .strip_prefix("call.")
+        .and_then(|host| host.strip_suffix(".whatsapp.com"))
+        // Hostname characters only: `call.us@chat.whatsapp.com` is userinfo
+        // in front of `chat.whatsapp.com`, and a `:` would carry a port.
+        .is_some_and(|region| {
+            !region.is_empty()
+                && region
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        });
+    (host == "call.whatsapp.com" || regional).then_some(path)
+}
+
 pub(crate) fn normalize_call_link_token(
     token_or_url: &str,
     expected_media: CallLinkMedia,
@@ -436,17 +467,16 @@ pub(crate) fn normalize_call_link_token(
             "call-link token is required".to_string(),
         ));
     }
-    const PREFIX: &str = "https://call.whatsapp.com/";
-    if let Some(path) = value.strip_prefix(PREFIX) {
+    if let Some(path) = call_link_url_path(value) {
         let path = path.split_once(['?', '#']).map_or(path, |(path, _)| path);
         let mut parts = path.split('/');
-        let media = parts.next();
+        let media = parts.next().and_then(CallLinkMedia::from_url_segment);
         let Some(token) = parts.next().filter(|token| !token.is_empty()) else {
             return Err(CallError::Response(
                 "invalid call-link URL or media mode".to_string(),
             ));
         };
-        if parts.next().is_some() || media != Some(expected_media.as_str()) {
+        if parts.next().is_some() || media != Some(expected_media) {
             return Err(CallError::Response(
                 "invalid call-link URL or media mode".to_string(),
             ));

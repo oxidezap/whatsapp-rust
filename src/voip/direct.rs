@@ -43,7 +43,7 @@ pub trait DirectCallHost: MaybeSendSync + 'static {
         &self,
         lid: &Jid,
         pn: &Jid,
-        offline: bool,
+        cache_only: bool,
         has_username: bool,
     ) -> Result<(), CallError>;
     fn is_connected(&self) -> bool;
@@ -92,6 +92,12 @@ pub trait GroupCallHost: DirectCallHost {
     /// The sender's identity role, which decides whether a pkmsg must carry `<device-identity>`.
     fn sender_identity_role(&self) -> wacore::send::SenderIdentityRole {
         wacore::send::SenderIdentityRole::Companion
+    }
+    /// This device's Signal registration id. An `<enc_rekey>` whose decrypt failed with
+    /// [`CallError::SignalProtocol`] is answered with an `enc_rekey_retry` receipt carrying it;
+    /// `None` (the default) answers such a failure with nothing, as for a malformed payload.
+    fn registration_id(&self) -> Option<u32> {
+        None
     }
     /// Every device of each user (usync), without hosted (Cloud API) companions.
     async fn user_devices(&self, users: &[Jid]) -> Result<Vec<Jid>, CallError>;

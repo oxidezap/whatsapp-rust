@@ -711,7 +711,11 @@ pub(crate) async fn learn_offer_identity(
         .caller_username
         .as_deref()
         .is_some_and(|username| !username.is_empty());
-    host.learn_identity(peer, pn, call.offline, has_username)
+    // Only a stale offline replay, which never rings, stays cache-only. A fresh
+    // offline offer can be answered, and answering decrypts through the LID, so
+    // it needs the same PN-keyed session migration as a live offer.
+    let cache_only = call.offline && call.is_stale_offer();
+    host.learn_identity(peer, pn, cache_only, has_username)
         .await
 }
 
@@ -765,9 +769,9 @@ impl Drop for PendingOffer {
 pub enum AckOwnership {
     /// The host sends its usual generic `<ack>`.
     Host,
-    /// The host must not send its own ack: ingress already acknowledged the stanza (with the
-    /// typed ack it needs, or with an early generic ack before a long epoch fan-out) or
-    /// deliberately withheld the ack.
+    /// The host must not send its own ack: ingress already acknowledged the stanza with the
+    /// typed ack it needs (sent early, before a long epoch fan-out, for a rekey request),
+    /// answered it with a receipt instead (an `<enc_rekey>`), or deliberately withheld the ack.
     Engine,
 }
 
@@ -1490,19 +1494,45 @@ mod tests {
         assert!(sent[0].as_node_ref().get_optional_child("offer").is_some());
     }
 
-    #[tokio::test]
-    async fn offline_offer_never_rings_or_sends_a_receipt() {
-        let host = Host::new();
-        let node = NodeBuilder::new("call")
+    fn offline_offer(queued_secs: &str) -> Node {
+        NodeBuilder::new("call")
             .attr("id", "OFFLINE")
             .attr("from", peer())
             .attr("offline", "1")
             .attr("t", "1766847151")
+            .attr("e", queued_secs)
             .children([NodeBuilder::new("offer")
                 .attr("call-id", "DIRECT-INGRESS")
                 .attr("call-creator", peer())
+                .attr("caller_pn", "15550000002@s.whatsapp.net")
                 .build()])
-            .build();
+            .build()
+    }
+
+    // A fresh offline offer can ring and be answered, and answering decrypts through the LID,
+    // so its identity takes the full migration path. Only a stale replay stays cache-only.
+    #[tokio::test]
+    async fn only_a_stale_offline_offer_learns_identity_cache_only() {
+        let phone = Jid::pn("15550000002");
+        for (queued, cache_only) in [("3", false), ("45", true)] {
+            let host = Host::new();
+            let node = offline_offer(queued);
+            let call = parse_call_stanza(&node.as_node_ref())
+                .expect("parse")
+                .expect("call");
+            learn_offer_identity(&*host, &call).await.expect("learn");
+            assert_eq!(
+                *host.learned.lock().expect("learned"),
+                vec![(peer(), phone.clone(), cache_only, false)],
+                "e={queued}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_offline_offer_never_rings_or_sends_a_receipt() {
+        let host = Host::new();
+        let node = offline_offer("45");
         assert!(
             ingest_direct_call(host.clone(), &node.as_node_ref())
                 .await
@@ -1511,6 +1541,29 @@ mod tests {
         );
         assert!(!host.call_registry().is_ringing("DIRECT-INGRESS"));
         assert!(host.sent.lock().expect("sent").is_empty());
+    }
+
+    // WA Web rings an offline-flagged offer that waited under 30 s in the queue
+    // (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer reads `e`, not `offline`).
+    #[tokio::test]
+    async fn fresh_offline_offer_rings_and_sends_its_receipt() {
+        let host = Host::new();
+        let node = offline_offer("3");
+        assert!(
+            ingest_direct_call(host.clone(), &node.as_node_ref())
+                .await
+                .expect("offline")
+                .is_some()
+        );
+        assert!(host.call_registry().is_ringing("DIRECT-INGRESS"));
+        let sent = host.sent.lock().expect("sent");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].tag.as_ref(), "receipt");
+        // It can be answered, so its identity takes the full path, not the cache-only one.
+        assert_eq!(
+            *host.learned.lock().expect("learned"),
+            vec![(peer(), Jid::pn("15550000002"), false, false)]
+        );
     }
 
     #[tokio::test]
@@ -1832,6 +1885,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sibling_reject_keeps_an_incoming_call_ringing() {
+        let host = Host::new();
+        let generation = host.call_registry().insert(CallSession::new_incoming(
+            "DIRECT-INGRESS",
+            peer().with_device(1),
+            peer(),
+        ));
+        let sibling = Jid::lid("100000000000001").with_device(5);
+        let declined = stanza("reject", sibling, peer(), &[("reason", "unavailable")]);
+        ingest_direct_call(host.clone(), &declined.as_node_ref())
+            .await
+            .expect("sibling reject");
+        assert!(
+            host.call_registry()
+                .is_current("DIRECT-INGRESS", generation),
+            "another device's reject must not end an incoming call"
+        );
+    }
+
+    #[tokio::test]
     async fn typed_video_and_group_offers_are_rejected_without_ack_or_state_mutation() {
         let host = Host::new();
         let generation = register(&host);
@@ -1868,6 +1941,8 @@ mod tests {
             .attr("id", "OFFLINE-NOTICE")
             .attr("from", peer())
             .attr("offline", "1")
+            // A minute in the offline queue: stale, so it never rings.
+            .attr("e", "60")
             .attr("t", "1766847151")
             .children([NodeBuilder::new("offer")
                 .attr("call-id", "DIRECT-INGRESS")
