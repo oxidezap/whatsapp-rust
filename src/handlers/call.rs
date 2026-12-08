@@ -222,11 +222,17 @@ impl StanzaHandler for CallHandler {
                 );
                 let is_offer = matches!(call.action, CallAction::Offer { .. });
                 let is_offer_notice = matches!(call.action, CallAction::OfferNotice { .. });
-                if (is_offer || is_offer_notice) && (call.offline || call.call_ended) {
+                // An offer is stale when the server marked it `is_call_ended`, or once it waited
+                // 30 s or more in the offline queue (`e`); the `offline` flag alone does not
+                // decide it, so a fresh replay still rings
+                // (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer). offer_notice keeps the
+                // offline-flag rule.
+                let stale =
+                    (is_offer && call.is_stale_offer()) || (is_offer_notice && call.offline);
+                if stale {
                     learn_offer_identity(&client, &call).await;
-                    // Offline-queue replay (an offer or a group-call offer_notice), or an offer the
-                    // server already marked `is_call_ended`: the call is dead (no relay, not
-                    // connectable). Don't ack or ring it -- surface a non-ringing
+                    // Stale offer or offline-replayed offer_notice: the call is dead (no relay,
+                    // not connectable). Don't ack or ring it -- surface a non-ringing
                     // missed-call so a consumer can't auto-accept it (WA Web drops the stale notice
                     // rather than ringing; its cancel_call + missed_call for offerReceivedWhileOffline).
                     if let Some(timestamp) = call.timestamp {
@@ -237,10 +243,10 @@ impl StanzaHandler for CallHandler {
                                 call.from.clone(),
                                 call.action.call_id().to_string(),
                                 timestamp,
-                                if call.offline {
-                                    MissedReason::Offline
-                                } else {
+                                if call.call_ended {
                                     MissedReason::Ended
+                                } else {
+                                    MissedReason::Offline
                                 },
                             )));
                     }
@@ -1592,10 +1598,11 @@ async fn learn_offer_identity(client: &Arc<Client>, call: &IncomingCall) {
     // WA Web's "voip-lid" takes createLidPnMappings' default policy: seed
     // unknown LIDs, and reconcile known conflicts via usync instead of replacing
     // them. Other supplies that policy without extending the public source enum.
-    // Offline replay retains cache-only semantics. For a live offer, wait until
+    // A stale offline replay, which never rings, retains cache-only semantics.
+    // For an offer that can ring, including a fresh offline replay, wait until
     // the shared path persists the pair and completes PN-keyed Signal/session
     // migrations before dispatch can trigger decryption through the new LID.
-    let result = if call.offline {
+    let result = if call.offline && call.is_stale_offer() {
         client
             .learn_lid_pn_mapping_fast(&peer.user, &pn.user, LearningSource::Other, true)
             .await;
@@ -5843,6 +5850,68 @@ mod tests {
                 .is_none(),
             "an ended offer must not register a call"
         );
+    }
+
+    // The `<call>` `e` attribute is seconds spent in the offline queue. WA Web rings an offer iff
+    // it waited under 30 s, whatever the `offline` flag says
+    // (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer, WAWebVoipCallOfferStanzaParser).
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn offline_offer_rings_only_while_fresh() {
+        let client = make_client().await;
+        let (handler, rx) = ChannelEventHandler::new();
+        client.subscribe_handler(handler).detach();
+
+        let offer = |stanza_id: &str, call_id: &str, queued: &str| {
+            NodeBuilder::new("call")
+                .attr("from", fake_caller_lid())
+                .attr("id", stanza_id)
+                .attr("t", "1766847151")
+                .attr("offline", "0")
+                .attr("e", queued)
+                .children([NodeBuilder::new("offer")
+                    .attr("call-creator", fake_caller_lid())
+                    .attr("call-id", call_id)
+                    .children([NodeBuilder::new("audio")
+                        .attr("enc", "opus")
+                        .attr("rate", "16000")
+                        .build()])
+                    .build()])
+                .build()
+        };
+        for node in [
+            offer("STANZA-ID-0001", "CALL-ID-FRESH", "2"),
+            offer("STANZA-ID-0002", "CALL-ID-STALE", "45"),
+        ] {
+            let mut cancelled = false;
+            assert!(
+                CallHandler
+                    .handle(client.clone(), node_to_owned_ref(&node), &mut cancelled)
+                    .await
+            );
+        }
+
+        let (mut fresh_rang, mut stale_missed) = (false, false);
+        while let Ok(ev) = rx.try_recv() {
+            match &*ev {
+                Event::IncomingCall(call) if call.action.call_id() == "CALL-ID-FRESH" => {
+                    fresh_rang = true;
+                }
+                Event::IncomingCall(call) if call.action.call_id() == "CALL-ID-STALE" => {
+                    panic!("an offer queued for 45 s must not ring")
+                }
+                Event::MissedCall(m) if m.call_id == "CALL-ID-STALE" => {
+                    assert!(matches!(m.reason, MissedReason::Offline));
+                    stale_missed = true;
+                }
+                Event::MissedCall(m) if m.call_id == "CALL-ID-FRESH" => {
+                    panic!("an offer queued for 2 s must ring, not surface as missed")
+                }
+                _ => {}
+            }
+        }
+        assert!(fresh_rang, "a fresh offline-flagged offer must ring");
+        assert!(stale_missed);
     }
 
     // A duplicate <terminate> for the same unanswered call must NOT re-fire a missed call: the ringing

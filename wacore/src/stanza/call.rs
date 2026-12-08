@@ -113,8 +113,15 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, Cal
         return Err(CallParseError::MissingTimestamp);
     };
     // Server-set presence flag marking an offline-queue replay (WA Web `hasAttr("offline")`), the
-    // same idiom we already use for messages/receipts. NOT the `e` attr, which is an offer timestamp.
+    // same idiom we already use for messages/receipts. Informational: WA Web does not gate ringing
+    // on it.
     let offline = attrs.optional_string("offline").is_some();
+    // Seconds spent in the offline queue (WA Web `maybeAttrTime("e")`, kept as `queuedMs`).
+    // Read leniently: it only decides whether a replayed offer still rings, so a malformed value
+    // is treated as absent (WA Web's default of 0) instead of failing the whole stanza.
+    let queued_secs = attrs
+        .optional_string("e")
+        .and_then(|secs| secs.parse::<u64>().ok());
 
     attrs
         .finish()
@@ -182,6 +189,7 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, Cal
         .maybe_timestamp(timestamp)
         .offline(offline)
         .call_ended(call_ended)
+        .maybe_queued_secs(queued_secs)
         .action(action)
         .maybe_relay_latency(relay_latency)
         .maybe_caller_username(caller_username)
@@ -2620,21 +2628,49 @@ mod tests {
                 .offline
         );
 
-        // A live offer has no `offline` attr. The `e` attr (an offer timestamp) must NOT be mistaken
+        // A live offer has no `offline` attr. The `e` attr (seconds queued) must NOT be mistaken
         // for the offline flag -- regression guard against the old `optional_string("e")` bug.
         let online_node = NodeBuilder::new("call")
             .attr("from", fake_caller_lid())
             .attr("id", "S")
             .attr("t", "1766847151")
-            .attr("e", "1766847151")
+            .attr("e", "4")
             .children([offer_builder_base().build()])
             .build();
-        assert!(
-            !parse_call_stanza(&as_ref(&online_node))
-                .unwrap()
-                .unwrap()
-                .offline
-        );
+        let online = parse_call_stanza(&as_ref(&online_node)).unwrap().unwrap();
+        assert!(!online.offline);
+        assert_eq!(online.queued_secs, Some(4));
+    }
+
+    #[test]
+    fn offer_freshness_follows_queued_seconds_not_offline_flag() {
+        // WA Web: `e` is seconds queued (`queuedMs` in WAWebVoipCallOfferStanzaParser) and an
+        // offer is fresh iff e < 30 s (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer). The
+        // `offline` flag is parsed but does not gate ringing.
+        let offer = |offline: bool, e: Option<&str>| {
+            let mut call = NodeBuilder::new("call")
+                .attr("from", fake_caller_lid())
+                .attr("id", "S")
+                .attr("t", "1766847151");
+            if offline {
+                call = call.attr("offline", "0");
+            }
+            if let Some(e) = e {
+                call = call.attr("e", e);
+            }
+            let node = call.children([offer_builder_base().build()]).build();
+            parse_call_stanza(&as_ref(&node)).unwrap().unwrap()
+        };
+        assert!(!offer(true, Some("3")).queued_too_long());
+        assert!(!offer(true, None).queued_too_long());
+        assert!(!offer(false, Some("29")).queued_too_long());
+        assert!(offer(true, Some("30")).queued_too_long());
+        assert!(offer(false, Some("600")).queued_too_long());
+        // A malformed `e` reads as absent instead of failing the stanza.
+        let malformed = offer(true, Some("soon"));
+        assert_eq!(malformed.queued_secs, None);
+        assert!(!malformed.queued_too_long());
+        assert_eq!(offer(false, Some("-5")).queued_secs, None);
     }
 
     #[test]
