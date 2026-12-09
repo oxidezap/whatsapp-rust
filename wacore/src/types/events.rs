@@ -3138,7 +3138,16 @@ pub struct QuickReplyUpdate {
 pub struct NoteEditUpdate {
     /// The note's identifier (the index key, not a JID).
     pub id: String,
+    /// The mutation's action time when carried and representable, otherwise
+    /// the local dispatch time. Absence never reads as the epoch here; use
+    /// `action_timestamp` when the distinction matters.
     pub timestamp: Timestamp,
+    /// The mutation's timestamp converted without a fallback. `None` when
+    /// absent or outside `Timestamp`'s range; explicit zero is `Some` of the
+    /// Unix epoch. This is not a server receipt time and does not classify a
+    /// mutation as replayed or live. See `from_full_sync` for whether the
+    /// event was dispatched during a full sync.
+    pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::NoteEditAction>,
     pub from_full_sync: bool,
 }
