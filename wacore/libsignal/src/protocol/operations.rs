@@ -29,6 +29,14 @@ pub struct DecryptionResult {
 pub type PairwiseEncryptGuard<'a> = &'a (dyn Fn() -> Result<()> + Sync);
 #[cfg(target_arch = "wasm32")]
 pub type PairwiseEncryptGuard<'a> = &'a dyn Fn() -> Result<()>;
+/// What receiving a message consumes from the prekey stores, plus the PQ
+/// identity preparation a Kyber-bearing message carries.
+struct ReceivedSessionCommit {
+    consumed_prekey: Option<PreKeyId>,
+    consumed_kyber: Option<KyberPreKeyId>,
+    pq_identity: Option<PqIdentityAttempt>,
+}
+
 // Shared by ordinary and prekey receives, independently of the crypto provider.
 // Keep this storage transition out of their otherwise specialized state machines.
 #[inline(never)]
@@ -37,11 +45,14 @@ async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore +
     candidate: SessionRecord,
     address: &ProtocolAddress,
     identities: &mut I,
-    consumed_prekey: Option<PreKeyId>,
-    consumed_kyber: Option<KyberPreKeyId>,
-    pq_identity: Option<PqIdentityAttempt>,
+    commit: ReceivedSessionCommit,
     plaintext: &[u8],
 ) -> Result<IdentityChange> {
+    let ReceivedSessionCommit {
+        consumed_prekey,
+        consumed_kyber,
+        pq_identity,
+    } = commit;
     if let Some(attempt) = pq_identity {
         let remote = check_received_identity(&candidate, address, identities).await?;
         let publication = prepare_pq_identity(identities, attempt, address, remote).await?;
@@ -1125,9 +1136,11 @@ async fn message_decrypt_prekey_using<
         candidate,
         address,
         identities,
-        consumed_prekey_id,
-        consumed_kyber,
-        pq_identity,
+        ReceivedSessionCommit {
+            consumed_prekey: consumed_prekey_id,
+            consumed_kyber,
+            pq_identity,
+        },
         &plaintext,
     )
     .await?;
