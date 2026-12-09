@@ -3121,7 +3121,16 @@ pub struct MessageLabelAssociationUpdate {
 pub struct QuickReplyUpdate {
     /// The quick reply's identifier (the index key, not a JID).
     pub id: String,
+    /// The mutation's action time when carried and representable, otherwise
+    /// the local dispatch time. Absence never reads as the epoch here; use
+    /// `action_timestamp` when the distinction matters.
     pub timestamp: Timestamp,
+    /// The mutation's timestamp converted without a fallback. `None` when
+    /// absent or outside `Timestamp`'s range; explicit zero is `Some` of the
+    /// Unix epoch. This is not a server receipt time and does not classify a
+    /// mutation as replayed or live. See `from_full_sync` for whether the
+    /// event was dispatched during a full sync.
+    pub action_timestamp: Option<Timestamp>,
     pub action: Box<wa::sync_action_value::QuickReplyAction>,
     pub from_full_sync: bool,
 }
@@ -3162,7 +3171,16 @@ pub struct FavoriteStickerUpdate {
     /// WA Web's sticker `filehash` (the index key): the base64 SHA-256 of the
     /// decrypted sticker file.
     pub filehash: String,
+    /// The mutation's action time when carried and representable, otherwise
+    /// the local dispatch time. Absence never reads as the epoch here; use
+    /// `action_timestamp` when the distinction matters.
     pub timestamp: Timestamp,
+    /// The mutation's timestamp converted without a fallback. `None` when
+    /// absent or outside `Timestamp`'s range; explicit zero is `Some` of the
+    /// Unix epoch. This is not a server receipt time and does not classify a
+    /// mutation as replayed or live. See `from_full_sync` for whether the
+    /// event was dispatched during a full sync.
+    pub action_timestamp: Option<Timestamp>,
     /// `is_favorite` plus the media fields (`direct_path`, `media_key`,
     /// `file_enc_sha256`, `mimetype`, `width`, `height`) needed to download a
     /// newly favorited sticker.
@@ -3177,7 +3195,16 @@ pub struct FavoriteStickerUpdate {
 pub struct RemoveRecentStickerUpdate {
     /// WA Web's sticker `filehash` (the index key).
     pub filehash: String,
+    /// The mutation's action time when carried and representable, otherwise
+    /// the local dispatch time. Absence never reads as the epoch here; use
+    /// `action_timestamp` when the distinction matters.
     pub timestamp: Timestamp,
+    /// The mutation's timestamp converted without a fallback. `None` when
+    /// absent or outside `Timestamp`'s range; explicit zero is `Some` of the
+    /// Unix epoch. This is not a server receipt time and does not classify a
+    /// mutation as replayed or live. See `from_full_sync` for whether the
+    /// event was dispatched during a full sync.
+    pub action_timestamp: Option<Timestamp>,
     /// `last_sticker_sent_ts`: WA Web drops its recent entry only when that
     /// entry is not newer than this, and unconditionally when it is `None`.
     pub action: Box<wa::sync_action_value::RemoveRecentStickerAction>,

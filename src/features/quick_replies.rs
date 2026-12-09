@@ -42,7 +42,7 @@ pub(crate) fn dispatch_quick_reply_mutation_outcome_with_clock(
     m: &mut Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
-    let (id, time) = match claim_indexed_set_mutation(
+    let (id, time, action_timestamp) = match claim_indexed_set_mutation(
         m,
         &[schemas::QUICK_REPLY.name],
         "missing-id",
@@ -51,7 +51,12 @@ pub(crate) fn dispatch_quick_reply_mutation_outcome_with_clock(
     ) {
         IndexedSetClaim::Unclaimed => return AppStateDispatchOutcome::Unclaimed,
         IndexedSetClaim::Skipped(reason) => return AppStateDispatchOutcome::Skipped(reason),
-        IndexedSetClaim::Claimed { id, timestamp, .. } => (id, timestamp),
+        IndexedSetClaim::Claimed {
+            id,
+            timestamp,
+            action_timestamp,
+            ..
+        } => (id, timestamp, action_timestamp),
     };
 
     if let Some(val) = &mut m.action_value
@@ -61,6 +66,7 @@ pub(crate) fn dispatch_quick_reply_mutation_outcome_with_clock(
             QuickReplyUpdate::builder()
                 .id(id)
                 .timestamp(time)
+                .maybe_action_timestamp(action_timestamp)
                 .action(Box::new(act))
                 .from_full_sync(event_full_sync)
                 .build(),
@@ -454,7 +460,10 @@ mod tests {
         let outcome = dispatch_quick_reply_mutation_outcome_with_clock(|| now, &bus, &mut m, false);
         assert_eq!(outcome, AppStateDispatchOutcome::Event("QuickReplyUpdate"));
         match &*rec.events.lock().unwrap()[0] {
-            Event::QuickReplyUpdate(u) => assert_eq!(u.timestamp, now),
+            Event::QuickReplyUpdate(u) => {
+                assert_eq!(u.timestamp, now);
+                assert_eq!(u.action_timestamp, None);
+            }
             other => panic!("expected QuickReplyUpdate, got {other:?}"),
         }
     }

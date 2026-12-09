@@ -41,7 +41,7 @@ pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
 ) -> AppStateDispatchOutcome {
     // The filehash is the sticker's identity; without one (or with an empty
     // one, which WA Web's favorite handler also rejects) nothing is addressed.
-    let (command, filehash, time) = match claim_indexed_set_mutation(
+    let (command, filehash, time, action_timestamp) = match claim_indexed_set_mutation(
         m,
         &[
             schemas::FAVORITE_STICKER.name,
@@ -57,8 +57,9 @@ pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
             command,
             id,
             timestamp,
+            action_timestamp,
             ..
-        } => (command, id, timestamp),
+        } => (command, id, timestamp, action_timestamp),
     };
     let is_favorite = command == schemas::FAVORITE_STICKER.name;
 
@@ -76,6 +77,7 @@ pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
                 FavoriteStickerUpdate::builder()
                     .filehash(filehash)
                     .timestamp(time)
+                    .maybe_action_timestamp(action_timestamp)
                     .action(Box::new(act))
                     .from_full_sync(event_full_sync)
                     .build(),
@@ -98,6 +100,7 @@ pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
             RemoveRecentStickerUpdate::builder()
                 .filehash(filehash)
                 .timestamp(time)
+                .maybe_action_timestamp(action_timestamp)
                 .action(Box::new(act))
                 .from_full_sync(event_full_sync)
                 .build(),
@@ -268,6 +271,10 @@ mod tests {
                 assert_eq!(u.filehash, FILEHASH);
                 assert_eq!(u.action.last_sticker_sent_ts, Some(1_700_000_000_000));
                 assert_eq!(u.timestamp.as_millis(), 1_700_000_000_500);
+                assert_eq!(
+                    u.action_timestamp.map(|t| t.as_millis()),
+                    Some(1_700_000_000_500)
+                );
             }
             other => panic!("expected RemoveRecentStickerUpdate, got {other:?}"),
         }
