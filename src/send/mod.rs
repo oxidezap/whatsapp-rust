@@ -1135,10 +1135,16 @@ mod group_direct_tests {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct SendAckContext {
     pub(crate) expected_phash: Option<wacore_binary::CompactString>,
     pub(crate) scheduled: Option<crate::features::scheduled::ScheduledWire>,
     pub(crate) repair: Option<ScheduledAckRepair>,
+    /// Handed the filled context right after the transport write succeeds,
+    /// before any post-write await (secret persistence, SKDM marking), so a
+    /// caller-owned settler task owns the ack state from the write boundary
+    /// on. Dropped uncalled when the write never happens.
+    pub(crate) detach: Option<Box<dyn FnOnce(SendAckContext) + Send>>,
 }
 
 pub(crate) struct ScheduledAckRepair {
@@ -3139,6 +3145,7 @@ impl Client {
             expected_phash: None,
             scheduled: None,
             repair: None,
+            detach: None,
         };
         let (send_observer, _, retry_publication) = self
             .prepare_history_retry_observer(to, message_id, message, mode)
@@ -3358,7 +3365,7 @@ impl Client {
             device_freshness,
             borrowed_message_id,
             group_history,
-            caller_ack,
+            mut caller_ack,
             mut creation_sender,
         } = options;
         // Callers that already stamped their message hand the instant down; the
@@ -3582,7 +3589,7 @@ impl Client {
             return Err(SendInternalError::ConnectionChangedDuringGroupPrepare.into());
         }
         let caller_handles_ack = caller_ack.is_some();
-        if let Some(context) = caller_ack {
+        if let Some(context) = caller_ack.as_deref_mut() {
             context.expected_phash = ack_phash.clone();
             if let Some(scheduled) = &context.scheduled {
                 let device = self.persistence_manager.get_device_snapshot();
@@ -3600,6 +3607,12 @@ impl Client {
             if (context.scheduled.is_some() || to.is_group())
                 && let Some(expected) = &ack_phash
             {
+                // A non-publish caller-owned send (an unschedule) retains its
+                // payload for the repair: with a DB-only retry cache a failed
+                // store still lets the stanza out, and the repair would
+                // otherwise find no row to resend from.
+                let resend_payload = (context.scheduled.is_none() && to.is_group())
+                    .then(|| std::sync::Arc::new(waproto::codec::message_to_vec(message)));
                 let group = group_devices
                     .clone()
                     .map(|devices| group_repair::GroupSendSnapshot {
@@ -3615,6 +3628,7 @@ impl Client {
                         } else {
                             AddressingMode::Pn
                         },
+                        resend_payload: resend_payload.clone(),
                     });
                 context.repair = Some(ScheduledAckRepair {
                     generation: send_generation,
@@ -3674,6 +3688,7 @@ impl Client {
                             } else {
                                 AddressingMode::Pn
                             },
+                            resend_payload: None,
                         },
                     ),
                 );
@@ -3718,6 +3733,15 @@ impl Client {
                 self.response_waiters_guard().remove(msg_id);
             }
             return Err(e.into());
+        }
+        // The stanza is on the wire: hand caller-owned ack state to its
+        // settler now, before the post-write awaits below can be cancelled
+        // with this future. Sender-key marking still runs here, ahead of
+        // any rollback the settler starts on the ack.
+        if let Some(context) = caller_ack
+            && let Some(detach) = context.detach.take()
+        {
+            detach(std::mem::take(context));
         }
         // Skip when the stanza id is borrowed from another message: binding the
         // outbound secret under the borrowed id would overwrite the original
@@ -12474,10 +12498,11 @@ mod tests {
 
     /// #2244: dropping the caller future after the write must not strand the
     /// ack settler: the guard and receiver live on a detached task, so a
-    /// later 421 still un-marks the cancel's SKDM recipients.
+    /// later 421 still un-marks the cancel's SKDM recipients. The drop waits
+    /// for the explicit handoff signal (the stanza seen on the wire in an
+    /// earlier poll cycle, the future then parked pending), not a warm row.
     #[tokio::test]
     async fn a_dropped_unschedule_still_unmarks_on_421() {
-        use crate::client::NodeFilter;
         use std::time::Duration;
         use wacore::iq::abprops::web;
 
@@ -12490,36 +12515,51 @@ mod tests {
                 [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
             )
             .await;
-        let group = fixture.group.clone();
-        let capture = client.wait_for_sent_node(NodeFilter::tag("message").attr("edit", "7"));
-        let task = tokio::spawn(async move {
-            let target = crate::MessageRef::new(
-                &group,
-                crate::MessageId::new("SCHEDULED-ORIGINAL").unwrap(),
-                None,
-                true,
-            )
-            .unwrap();
-            client.scheduled().unschedule(&target, "test-key").await
-        });
-        let stanza = tokio::time::timeout(Duration::from_secs(3), capture)
-            .await
-            .unwrap()
-            .unwrap();
+        let target = crate::MessageRef::new(
+            &fixture.group,
+            crate::MessageId::new("SCHEDULED-ORIGINAL").unwrap(),
+            None,
+            true,
+        )
+        .unwrap();
+        let scheduled = client.scheduled();
+        let mut unschedule = Box::pin(scheduled.unschedule(&target, "test-key"));
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while fixture.member_has_sender_key().await != Some(true) {
+        let mut cancel_id: Option<String> = None;
+        loop {
+            if cancel_id.is_none() {
+                for index in 0..fixture.transport.sent_count() {
+                    let node = fixture.stanza(index).await;
+                    let node = node.get();
+                    if node.attrs().optional_string("edit").as_deref() == Some("7")
+                        && let Some(id) = node.attrs().optional_string("id")
+                    {
+                        cancel_id = Some(id.into_owned());
+                    }
+                }
+            }
+            if cancel_id.is_some() && fixture.member_has_sender_key().await == Some(true) {
+                break;
+            }
             assert!(
                 std::time::Instant::now() < deadline,
-                "the cold cancel marks its SKDM recipients"
+                "the cold cancel must reach the wire and mark its recipients"
             );
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::select! {
+                biased;
+                done = &mut unschedule => panic!("unschedule finished before the drop: {done:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
         }
-        // Let the send reach its ack wait, where the settler takes over.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
+        // The write poll already handed the ack state to the settler; one
+        // more pending poll proves the caller is parked at its ack wait.
+        for _ in 0..3 {
+            assert!(futures::poll!(&mut unschedule).is_pending());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(unschedule);
 
-        let id = stanza.attrs().optional_string("id").unwrap().into_owned();
+        let id = cancel_id.expect("cancel stanza seen");
         assert!(
             fixture.deliver_nack(&id, "421"),
             "the detached settler must still claim the ack"
@@ -12628,14 +12668,17 @@ mod tests {
             .refresh(generation, &fixture.group)
             .lock()
             .await = Some(true);
-        // Poll the publish into its ack wait, where the settler takes over,
-        // then drop the caller future.
+        // Poll the publish into its ack wait: the write poll handed the ack
+        // state to the settler, and the pending poll proves the caller is
+        // parked there. Only then drop the caller future.
         for _ in 0..10 {
             tokio::select! {
+                biased;
                 done = &mut publish => panic!("publish finished before the drop: {done:?}"),
                 _ = tokio::time::sleep(Duration::from_millis(10)) => {}
             }
         }
+        assert!(futures::poll!(&mut publish).is_pending());
         drop(publish);
 
         assert!(fixture.deliver_ack(id.as_str(), Some("2:delta")).await);
@@ -12643,6 +12686,347 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        assert!(stanza.get_optional_child("meta").is_none());
+        let participants = stanza.get_optional_child("participants").unwrap();
+        let Some(NodeContent::Nodes(targets)) = participants.content.as_ref() else {
+            panic!("repair participants must contain the missed device");
+        };
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].attrs().optional_jid("jid"), Some(missed));
+    }
+
+    /// Cubic/greptile #2250: ack ownership transfers at the transport-write
+    /// boundary, before the post-write epilogue. Park the publish inside its
+    /// secret-persistence wait (buffer full, drain blocked), drop the caller
+    /// there, and the settler must still claim the 421 and roll back.
+    #[tokio::test]
+    async fn a_publish_dropped_during_secret_persistence_still_rolls_back_on_421() {
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+        use wacore::store::traits::MsgSecretEntry;
+
+        let fixture = GroupSendFixture::new().await;
+        let client = Arc::clone(&fixture.client);
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        // One pending slot, drain blocked: the publish's post-write secret
+        // capture parks on capacity instead of returning.
+        client.msg_secret_buffer.set_pending_limit_for_tests(1);
+        let _write_guard = client.msg_secret_buffer.hold_write_lock_for_tests().await;
+        let filler = {
+            let buffer = Arc::clone(&client.msg_secret_buffer);
+            let chat = fixture.group.clone();
+            let sender = fixture.own_sending.clone();
+            tokio::spawn(async move {
+                let now = wacore::time::now_secs();
+                let entry = MsgSecretEntry::new(
+                    &chat,
+                    &sender,
+                    "FILLER-SECRET",
+                    [7u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    now + 3600,
+                    now,
+                );
+                buffer.queue_one(entry).await
+            })
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while client.msg_secret_buffer.pending_count_for_tests() != 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the filler secret must take the single pending slot"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let mut publish = Box::pin(prepared.publish());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut seen_initial = false;
+        loop {
+            if !seen_initial {
+                for index in 0..fixture.transport.sent_count() {
+                    let node = fixture.stanza(index).await;
+                    let node = node.get();
+                    if node.attrs().optional_string("id").as_deref() == Some(id.as_str())
+                        && node.get_optional_child("meta").is_some()
+                    {
+                        seen_initial = true;
+                    }
+                }
+            }
+            if seen_initial {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the publish stanza must reach the wire"
+            );
+            tokio::select! {
+                biased;
+                done = &mut publish => panic!("publish finished before the drop: {done:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+        // Parked means inside the epilogue: the write (and handoff) already
+        // happened, the caller future is stuck in secret persistence, and
+        // SKDM marking has not run yet.
+        for _ in 0..10 {
+            tokio::select! {
+                biased;
+                done = &mut publish => panic!("publish finished before the drop: {done:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+            if futures::poll!(&mut publish).is_pending() {
+                break;
+            }
+        }
+        assert!(futures::poll!(&mut publish).is_pending());
+        assert_ne!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "marking is still behind the parked persistence wait"
+        );
+        drop(publish);
+
+        assert!(
+            fixture.deliver_nack(id.as_str(), "421"),
+            "the settler must claim the ack even though the drop landed mid-epilogue"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while fixture
+            .client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .is_some()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the 421 rollback must invalidate the group cache after the drop"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        drop(_write_guard);
+        filler.abort();
+        let _ = filler.await;
+    }
+
+    /// Cubic #2250: a dropped publish rejected after the drop settles its
+    /// retry wire back into the preparation's restore cell (owned by the
+    /// detached settler), so the schedule can be published again.
+    #[tokio::test]
+    async fn a_dropped_publish_rejected_with_420_restores_its_retry_wire() {
+        use crate::ScheduledAcknowledgement;
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                peer.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        assert!(prepared.has_retry_wire_for_tests());
+
+        let mut publish = Box::pin(prepared.publish());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut seen_initial = false;
+        loop {
+            if !seen_initial {
+                for index in 0..transport.sent_count() {
+                    let node = crate::test_utils::decode_sent_iq(&transport, index).await;
+                    let node = node.get();
+                    if node.attrs().optional_string("id").as_deref() == Some(id.as_str())
+                        && node.get_optional_child("meta").is_some()
+                    {
+                        seen_initial = true;
+                    }
+                }
+            }
+            if seen_initial {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the publish stanza must reach the wire"
+            );
+            tokio::select! {
+                biased;
+                done = &mut publish => panic!("publish finished before the drop: {done:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+        for _ in 0..5 {
+            assert!(futures::poll!(&mut publish).is_pending());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        drop(publish);
+
+        let nack = NodeBuilder::new("ack")
+            .attr("class", "message")
+            .attr("id", id.as_str())
+            .attr("error", "420")
+            .build();
+        assert!(
+            client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&nack)),
+            "the settler must claim the ack after the caller dropped"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !prepared.has_retry_wire_for_tests() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the rejection settle must restore the retry wire into the cell"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // The restored wire makes the same preparation publishable again.
+        let capture = client.wait_for_sent_node(
+            crate::client::NodeFilter::tag("message")
+                .attr("id", id.as_str())
+                .with_child("meta"),
+        );
+        let (result, ()) = tokio::join!(prepared.publish(), async {
+            tokio::time::timeout(Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            let ack = NodeBuilder::new("ack")
+                .attr("class", "message")
+                .attr("id", id.as_str())
+                .build();
+            assert!(client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack)));
+        });
+        assert_eq!(
+            result.unwrap().acknowledgement,
+            ScheduledAcknowledgement::Accepted
+        );
+        assert!(!prepared.has_retry_wire_for_tests());
+    }
+
+    /// CodeRabbit #2250: with a DB-only retry cache a failed store lets the
+    /// cancel reach the wire with no retry row behind it. The settler
+    /// retains the cancel payload, so a phash mismatch still resends it to
+    /// the missed device instead of giving up on the missing row.
+    #[tokio::test]
+    async fn an_unschedule_without_a_retry_row_still_repairs_on_phash_mismatch() {
+        use crate::ScheduledAcknowledgement;
+        use crate::client::NodeFilter;
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let fixture = GroupSendFixture::new().await;
+        let client = &fixture.client;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        let target = crate::MessageRef::new(
+            &fixture.group,
+            crate::MessageId::new("SCHEDULED-ORIGINAL").unwrap(),
+            None,
+            true,
+        )
+        .unwrap();
+        let missed = fixture.member.with_device(2);
+        crate::test_utils::seed_peer_session(client, &missed).await;
+
+        let initial = client.wait_for_sent_node(NodeFilter::tag("message").attr("edit", "7"));
+        let repair =
+            client.wait_for_sent_node(NodeFilter::tag("message").attr("device_fanout", "false"));
+        let timeout = Duration::from_secs(5);
+        let scheduled = client.scheduled();
+        let (cancelled, cancel_id) =
+            tokio::join!(scheduled.unschedule(&target, "test-key"), async {
+                let stanza = tokio::time::timeout(Duration::from_secs(3), initial)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let id = stanza.attrs().optional_string("id").unwrap().into_owned();
+                // Simulate the failed DB-only store: the retry row is gone.
+                assert!(
+                    client
+                        .take_recent_message(&fixture.group, &id)
+                        .await
+                        .is_some(),
+                    "the cancel retry row exists before eviction"
+                );
+                assert!(
+                    client
+                        .recent_message_bytes(&fixture.group, &id)
+                        .await
+                        .is_none(),
+                    "the retry row stays absent, as after a failed store"
+                );
+                let user: Arc<str> = fixture.member.user.as_str().into();
+                client
+                    .device_registry_cache
+                    .raw_insert_for_tests(
+                        user.clone(),
+                        Arc::new(DeviceListRecord {
+                            user,
+                            devices: [DeviceInfo::new(0, None), DeviceInfo::new(2, None)].into(),
+                            timestamp: wacore::time::now_secs(),
+                            phash: None,
+                            raw_id: None,
+                        }),
+                    )
+                    .await;
+                let generation = client
+                    .connection_generation
+                    .load(std::sync::atomic::Ordering::Acquire);
+                *client
+                    .pending_group_device_resync
+                    .refresh(generation, &fixture.group)
+                    .lock()
+                    .await = Some(true);
+                assert!(fixture.deliver_ack(&id, Some("2:delta")).await);
+                id
+            });
+        assert_eq!(
+            cancelled.unwrap().acknowledgement,
+            ScheduledAcknowledgement::Indeterminate
+        );
+
+        let stanza = tokio::time::timeout(timeout, repair)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stanza.attrs().optional_string("id").as_deref(),
+            Some(cancel_id.as_str())
+        );
+        assert_eq!(stanza.attrs().optional_string("edit").as_deref(), Some("7"));
         assert!(stanza.get_optional_child("meta").is_none());
         let participants = stanza.get_optional_child("participants").unwrap();
         let Some(NodeContent::Nodes(targets)) = participants.content.as_ref() else {

@@ -3873,6 +3873,7 @@ mod tests {
             devices: Arc::new(wacore::send::ResolvedGroupDevices::new(Vec::new())),
             message_secret: None,
             addressing_mode: wacore::types::message::AddressingMode::Pn,
+            resend_payload: None,
         };
         client.set_generation_for_test(2, Ordering::Release);
         let ack = NodeBuilder::new("ack")

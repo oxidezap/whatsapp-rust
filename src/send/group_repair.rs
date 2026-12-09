@@ -71,6 +71,10 @@ pub(crate) struct GroupSendSnapshot {
     pub(crate) devices: Arc<wacore::send::ResolvedGroupDevices>,
     pub(crate) message_secret: Option<[u8; 32]>,
     pub(crate) addressing_mode: AddressingMode,
+    /// Encoded send payload retained by the caller-owned ack path, used only
+    /// when the retry-cache row is absent (a DB-only store failure lets the
+    /// stanza reach the wire without a row the repair could read back).
+    pub(crate) resend_payload: Option<Arc<Vec<u8>>>,
 }
 
 pub(super) struct RepairPublication(pub Arc<futures::future::AbortHandle>);
@@ -403,7 +407,11 @@ impl Client {
         if delta.is_empty() {
             return Ok(());
         }
-        let Some(bytes) = self.recent_message_bytes(group, message_id).await else {
+        let Some(bytes) = self
+            .recent_message_bytes(group, message_id)
+            .await
+            .or_else(|| sent.resend_payload.clone())
+        else {
             return Ok(());
         };
         // WA Web leaves schedule metadata off group phash repairs. The
@@ -592,6 +600,7 @@ mod tests {
             devices: Arc::new(wacore::send::ResolvedGroupDevices::new(Vec::new())),
             message_secret: None,
             addressing_mode: AddressingMode::Pn,
+            resend_payload: None,
         };
         let repair = client.repair_group_message(&group, "NOHISTORY", sent, generation, None);
         futures::pin_mut!(repair);

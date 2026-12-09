@@ -152,7 +152,7 @@ pub(crate) struct MsgSecretWriteBuffer {
     // the backend-owned batch later copies only Arc handles and inline bytes.
     pending: Mutex<Pending>,
     #[cfg(test)]
-    pending_limit: usize,
+    pending_limit: std::sync::atomic::AtomicUsize,
     failures: Mutex<SecretFlushReport>,
     /// Registered while holding `pending`, so a removal notification cannot
     /// race between a full-capacity check and the producer starting to wait.
@@ -197,7 +197,7 @@ impl MsgSecretWriteBuffer {
         Arc::new(Self {
             pending: Mutex::new(HashMap::with_hasher(RandomState::new())),
             #[cfg(test)]
-            pending_limit,
+            pending_limit: std::sync::atomic::AtomicUsize::new(pending_limit),
             failures: Mutex::new(SecretFlushReport::default()),
             capacity_available: event_listener::Event::new(),
             sealed: AtomicBool::new(false),
@@ -213,12 +213,31 @@ impl MsgSecretWriteBuffer {
     fn pending_limit(&self) -> usize {
         #[cfg(test)]
         {
-            self.pending_limit
+            self.pending_limit.load(Ordering::SeqCst)
         }
         #[cfg(not(test))]
         {
             MAX_PENDING_MSG_SECRETS
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pending_limit_for_tests(&self, pending_limit: usize) {
+        assert!(
+            pending_limit > 0,
+            "pending message-secret limit must be positive"
+        );
+        self.pending_limit.store(pending_limit, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_count_for_tests(&self) -> usize {
+        self.pending.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hold_write_lock_for_tests(&self) -> async_lock::MutexGuard<'_, ()> {
+        self.write_lock.lock().await
     }
 
     /// Make `entries` immediately visible to readers and schedule the durable
