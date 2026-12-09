@@ -1143,7 +1143,9 @@ pub(crate) struct SendAckContext {
     /// Handed the filled context right after the transport write succeeds,
     /// before any post-write await (secret persistence, SKDM marking), so a
     /// caller-owned settler task owns the ack state from the write boundary
-    /// on. Dropped uncalled when the write never happens.
+    /// on. The caller invokes it instead when a started write fails, so an
+    /// already-queued reply still settles; dropped uncalled only when the
+    /// write never starts.
     pub(crate) detach: Option<Box<dyn FnOnce(SendAckContext) + Send>>,
 }
 
@@ -12928,6 +12930,81 @@ mod tests {
             ScheduledAcknowledgement::Accepted
         );
         assert!(!prepared.has_retry_wire_for_tests());
+    }
+
+    /// Greptile #2250: a write that started and then failed may already have
+    /// a reply queued. The context still reaches the settler on that path, so
+    /// a definite rejection restores the publish retry wire cell (and runs
+    /// the group rollback) instead of being dropped unread with the receiver.
+    /// Group fixture: its caches are warm, so the stanza is the first frame
+    /// the armed transport failure can hit.
+    #[tokio::test]
+    async fn a_write_error_after_the_write_started_still_settles_the_arrived_ack() {
+        use crate::ScheduledAcknowledgement;
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let fixture = GroupSendFixture::new().await;
+        let client = &fixture.client;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        assert!(prepared.has_retry_wire_for_tests());
+
+        fixture.transport.fail_next_sends(1);
+        let result = tokio::time::timeout(Duration::from_secs(5), prepared.publish())
+            .await
+            .expect("the started-write failure must surface promptly")
+            .unwrap();
+        assert_eq!(
+            result.acknowledgement,
+            ScheduledAcknowledgement::Indeterminate
+        );
+        assert_eq!(fixture.transport.failed_sends(), 1);
+        assert!(
+            !prepared.has_retry_wire_for_tests(),
+            "the wire is taken by the failed attempt and not yet settled"
+        );
+
+        assert!(
+            fixture.deliver_nack(id.as_str(), "420"),
+            "the settler must still claim the ack that raced the write error"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !prepared.has_retry_wire_for_tests() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the rejection settle must restore the retry wire into the cell"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while fixture
+            .client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .is_some()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the 420 rollback must invalidate the group cache"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// CodeRabbit #2250: with a DB-only retry cache a failed store lets the

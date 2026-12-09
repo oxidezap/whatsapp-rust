@@ -399,6 +399,14 @@ impl<'a> Scheduled<'a> {
             ),
             Err(error) if write_started.load(Ordering::Acquire) => {
                 log::debug!("Scheduled transport write failed after it began: {error}");
+                // The write began, so a reply may already be queued in the
+                // receiver: hand the context to the settler instead of
+                // dropping it unread. The caller reports Indeterminate now;
+                // settlement (wire restore, rollback, repair) still runs
+                // when the ack lands.
+                if let Some(detach) = ack_context.detach.take() {
+                    detach(std::mem::take(&mut ack_context));
+                }
                 (None, ScheduledAcknowledgement::Indeterminate)
             }
             Err(error) => {
