@@ -551,6 +551,7 @@ fn authenticate_cold_primary_bundles(
     outcome: &mut wacore::prekeys::PreKeyFetchOutcome,
     companions: &[Jid],
     primaries: &[Jid],
+    recovered: &std::collections::HashMap<Jid, [u8; 32]>,
     mut authenticate: impl FnMut(&PreKeyBundle) -> Result<IdentityKey, PrimaryIdentityError>,
 ) -> Result<(), PrimaryIdentityError> {
     // Validate every primary before publication. The fetch owns its immutable
@@ -560,10 +561,25 @@ fn authenticate_cold_primary_bundles(
             authenticate(bundle)?;
         }
     }
-    // Do not let a companion certificate replace an omitted primary bundle.
+    // Do not let a companion certificate replace an omitted primary bundle. A
+    // primary whose identity was recovered through the identity query anchors
+    // the companion instead, but only when the bundle's account key is that
+    // recovered key.
     for companion in companions {
         let primary = wacore::types::jid::adv_account_jid(companion);
-        if !outcome.bundles.contains_key(&primary) {
+        if outcome.bundles.contains_key(&primary) {
+            continue;
+        }
+        let anchored = outcome
+            .bundles
+            .get(companion)
+            .and_then(|bundle| bundle.account_identity())
+            .is_some_and(|account| {
+                recovered.get(&primary).is_some_and(|key| {
+                    account.public_key().public_key_bytes().as_slice() == key.as_slice()
+                })
+            });
+        if !anchored {
             outcome.bundles.remove(companion);
         }
     }
@@ -765,6 +781,7 @@ impl Client {
                 requested.push(primary);
             }
         }
+        let refetch_reason = reason.clone();
         let spec = match reason {
             Some(r) => PreKeyFetchSpec::with_reason(requested, r),
             None => PreKeyFetchSpec::new(requested),
@@ -779,10 +796,70 @@ impl Client {
         let spec = spec.with_account_identities(account_identities);
 
         let mut outcome = self.execute(spec).await?;
+        // A cold primary the batch explicitly refused leaves its companions
+        // unanchored: the parser needs a stored account key, and the server
+        // has refused the primary bundle since 2026-12-07. Recover the anchor
+        // the way cold bootstrap does (signed bundle, then the identity
+        // query) so those companions can still be keyed this send instead of
+        // waiting for a retry receipt to teach us the session. Only an
+        // explicit per-user refusal spends the extra round trips: a batch
+        // that simply answered without the primary keeps its prompt return.
+        // A refusal keeps the previous drop; any other failure is logged and
+        // also drops only that primary's companions, because the batch
+        // itself already succeeded for every other device.
+        let missing_primaries: Vec<Jid> = bootstrap_primaries
+            .iter()
+            .filter(|primary| {
+                !outcome.bundles.contains_key(*primary)
+                    && outcome.rejected.iter().any(|entry| {
+                        entry.jid.device == 0 && entry.jid.to_non_ad() == primary.to_non_ad()
+                    })
+            })
+            .cloned()
+            .collect();
+        let mut recovered_identities: std::collections::HashMap<Jid, [u8; 32]> =
+            std::collections::HashMap::new();
+        if !missing_primaries.is_empty() {
+            use futures::StreamExt as _;
+            let recovered: Vec<(Jid, Result<[u8; 32], AdvIdentityQueryError>)> =
+                futures::stream::iter(missing_primaries)
+                    .map(|primary| async move {
+                        let result = self.query_account_identity_key(&primary).await;
+                        (primary, result)
+                    })
+                    .buffer_unordered(ADV_BOOTSTRAP_CONCURRENCY)
+                    .collect()
+                    .await;
+            for (primary, result) in recovered {
+                match result {
+                    Ok(key) => {
+                        if !self
+                            .persist_adv_bootstrap_identity_in_epoch(
+                                &primary,
+                                &key,
+                                bootstrap_epoch,
+                            )
+                            .await?
+                        {
+                            return Err(PreKeyFetchError::PrimaryIdentityChanged);
+                        }
+                        recovered_identities.insert(primary, key);
+                    }
+                    Err(error) => {
+                        log::debug!(
+                            "cold primary identity recovery for {} failed: {error:?}; \
+                             its companions stay unkeyed this round",
+                            primary.observe()
+                        );
+                    }
+                }
+            }
+        }
         authenticate_cold_primary_bundles(
             &mut outcome,
             &cold_companions,
             &bootstrap_primaries,
+            &recovered_identities,
             authenticated_primary_identity,
         )?;
         // Remember every cold account anchor before returning companions, even
@@ -802,6 +879,62 @@ impl Client {
                     .await?
                 {
                     return Err(PreKeyFetchError::PrimaryIdentityChanged);
+                }
+            }
+        }
+        // Companions whose primary was recovered but whose bundle the parser
+        // dropped for want of an anchor get one re-fetch now that the anchor
+        // is stored, with the recovered keys as the parser fallback. Best
+        // effort: a refused re-fetch leaves them dropped, as before.
+        let missing_companions: Vec<Jid> = cold_companions
+            .iter()
+            .filter(|companion| {
+                !outcome.bundles.contains_key(*companion)
+                    && recovered_identities
+                        .contains_key(&wacore::types::jid::adv_account_jid(companion))
+            })
+            .cloned()
+            .collect();
+        if !missing_companions.is_empty() {
+            let anchors: std::collections::HashMap<Jid, [u8; 32]> = missing_companions
+                .iter()
+                .map(|companion| {
+                    (
+                        companion.clone(),
+                        recovered_identities[&wacore::types::jid::adv_account_jid(companion)],
+                    )
+                })
+                .collect();
+            let spec = match &refetch_reason {
+                Some(reason) => {
+                    PreKeyFetchSpec::with_reason(missing_companions.clone(), reason.clone())
+                }
+                None => PreKeyFetchSpec::new(missing_companions.clone()),
+            }
+            .with_account_identities(anchors);
+            match self.execute(spec).await {
+                Ok(refetched) => {
+                    for (jid, bundle) in refetched.bundles {
+                        if missing_companions.contains(&jid) {
+                            outcome.bundles.insert(jid, bundle);
+                        }
+                    }
+                    for rejected in refetched.rejected {
+                        if missing_companions.contains(&rejected.jid)
+                            && !outcome
+                                .rejected
+                                .iter()
+                                .any(|entry| entry.jid == rejected.jid)
+                        {
+                            outcome.rejected.push(rejected);
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::debug!(
+                        "companion re-fetch after primary identity recovery failed: {error:?}; \
+                         those companions stay unkeyed this round"
+                    );
                 }
             }
         }
