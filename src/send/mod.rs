@@ -1145,6 +1145,10 @@ mod group_direct_tests {
 pub(crate) struct SendAckContext {
     pub(crate) expected_phash: Option<wacore_binary::CompactString>,
     pub(crate) scheduled: Option<crate::features::scheduled::ScheduledWire>,
+    /// Reveal key id of a scheduled-message cancel, set only by the
+    /// unschedule path. A DM cancel has no publish wire to rebuild the
+    /// scheduled meta from, so the repair stanza's rkid travels here.
+    pub(crate) scheduled_cancel_rkid: Option<String>,
     pub(crate) repair: Option<ScheduledAckRepair>,
     /// Handed the filled context right after the transport write succeeds,
     /// before any post-write await (secret persistence, SKDM marking), so a
@@ -1173,8 +1177,22 @@ pub(crate) struct ScheduledDmRepair {
     pub(crate) generation: u64,
     pub(crate) identity: group_repair::GroupIdentitySnapshot,
     pub(crate) message: std::sync::Arc<wa::Message>,
-    pub(crate) wire: crate::features::scheduled::ScheduledWire,
-    pub(crate) key: crate::ScheduledRevealKey,
+    pub(crate) meta: ScheduledDmRepairMeta,
+}
+
+/// The scheduled meta a DM repair resend re-attaches. WA Web's DM job
+/// passes its `scheduledMsgMetadata` through the resend unchanged
+/// (`WAWebSendUserMsgJob` -> `resendUserMsg` in both the pinned and latest
+/// bundles): a publish rebuilds the full meta from its wire and key, an
+/// unschedule carries only the reveal key id.
+pub(crate) enum ScheduledDmRepairMeta {
+    Publish {
+        wire: crate::features::scheduled::ScheduledWire,
+        key: crate::ScheduledRevealKey,
+    },
+    Cancel {
+        reveal_key_id: String,
+    },
 }
 
 #[derive(Default)]
@@ -3090,9 +3108,15 @@ impl Client {
                 &local
             }
         };
-        let meta = scheduled
-            .wire
-            .repair_meta(&scheduled.message, &scheduled.key)?;
+        let (meta, edit) = match &scheduled.meta {
+            ScheduledDmRepairMeta::Publish { wire, key } => {
+                (wire.repair_meta(&scheduled.message, key)?, None)
+            }
+            ScheduledDmRepairMeta::Cancel { reveal_key_id } => (
+                wacore::scheduled::unschedule_meta(reveal_key_id),
+                Some(EditAttribute::SenderRevoke),
+            ),
+        };
         let mut prepared = {
             let guards = self.session_guards_for(addressing.lock_keys()).await;
             for target in devices.devices().iter().chain(addressing.encryption()) {
@@ -3113,7 +3137,7 @@ impl Client {
                     peer_recipient_pn: peer_recipient_pn.as_ref(),
                     message: &scheduled.message,
                     message_id,
-                    edit: None,
+                    edit: edit.as_ref(),
                     extra_nodes: &[meta],
                     devices: &devices,
                     pre_encoded: None,
@@ -3121,13 +3145,13 @@ impl Client {
             )
             .await?
         };
-        scheduled
-            .wire
-            .apply(&mut prepared.node, message_id, None, Some(own));
-        prepared
-            .node
-            .attrs
-            .insert("type", scheduled.wire.stanza_type().as_wire());
+        if let ScheduledDmRepairMeta::Publish { wire, .. } = &scheduled.meta {
+            wire.apply(&mut prepared.node, message_id, None, Some(own));
+            prepared
+                .node
+                .attrs
+                .insert("type", wire.stanza_type().as_wire());
+        }
         prepared.node.attrs.insert("device_fanout", "false");
         let pending =
             wacore::session_engine::publication::PreparedSignal::new(prepared.node).begin_commit();
@@ -3173,6 +3197,7 @@ impl Client {
         let mut ack_context = SendAckContext {
             expected_phash: None,
             scheduled: None,
+            scheduled_cancel_rkid: None,
             repair: None,
             detach: None,
         };
@@ -3630,10 +3655,13 @@ impl Client {
                 );
             }
             // A cancel carries no `ScheduledWire` but is still a group stanza
-            // that can distribute an SKDM, so a 420/421 must roll it back too.
+            // that can distribute an SKDM, so a 420/421 must roll it back too,
+            // and a DM cancel still needs its repair context for a mismatch.
             // The caller decides whether a phash mismatch also repairs:
             // group sends resend on mismatch, unschedule included.
-            if (context.scheduled.is_some() || to.is_group())
+            if (context.scheduled.is_some()
+                || to.is_group()
+                || context.scheduled_cancel_rkid.is_some())
                 && let Some(expected) = &ack_phash
             {
                 // A non-publish caller-owned send (an unschedule) retains its
@@ -12296,15 +12324,17 @@ mod tests {
                     .load(std::sync::atomic::Ordering::Acquire),
                 identity: group_repair::GroupIdentitySnapshot::capture(&client),
                 message: Arc::new(sealed.message),
-                wire: ScheduledWire::new(
-                    ScheduledRetry {
-                        kind: ScheduledKind::Image,
-                        scheduled_at,
-                    },
-                    sealed.reporting_content,
-                    sealed.message_secret,
-                ),
-                key: key.clone(),
+                meta: ScheduledDmRepairMeta::Publish {
+                    wire: ScheduledWire::new(
+                        ScheduledRetry {
+                            kind: ScheduledKind::Image,
+                            scheduled_at,
+                        },
+                        sealed.reporting_content,
+                        sealed.message_secret,
+                    ),
+                    key: key.clone(),
+                },
             };
             let capture =
                 client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
@@ -12356,6 +12386,143 @@ mod tests {
             };
             assert_eq!(bytes.as_slice(), key.as_bytes());
         }
+    }
+
+    /// #2252: a DM unschedule repair resends the cancel itself: `edit="7"`
+    /// plus the unschedule meta (rkid only, no key bytes, no `st`), exactly
+    /// the extra node the original cancel stanza carried.
+    #[tokio::test]
+    async fn scheduled_dm_cancel_resend_carries_unschedule_meta_and_edit() {
+        let (client, _) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let (peer, peer_lid) = seed_dm_wire_namespace_state(&client).await;
+        let missed = peer_lid.with_device(2);
+        crate::test_utils::seed_peer_session(&client, &missed).await;
+        let mut message = wa::Message::default();
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_UNSCHEDULE);
+        message.protocol_message = Some(protocol).into();
+        let repair = ScheduledDmRepair {
+            generation: client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+            identity: group_repair::GroupIdentitySnapshot::capture(&client),
+            message: Arc::new(message),
+            meta: ScheduledDmRepairMeta::Cancel {
+                reveal_key_id: "synthetic-reveal-id".into(),
+            },
+        };
+        let id = "SCHEDULE-CANCEL-DELTA";
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
+        client
+            .resend_scheduled_dm(
+                &peer,
+                &peer_lid,
+                id,
+                vec![missed.clone()],
+                repair,
+                Arc::new(futures::future::AbortHandle::new_pair().0),
+            )
+            .await
+            .unwrap();
+        let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stanza.attrs().optional_string("edit").as_deref(), Some("7"));
+        assert_eq!(
+            stanza.attrs().optional_string("device_fanout").as_deref(),
+            Some("false")
+        );
+        assert_eq!(stanza.attrs().optional_jid("to"), Some(peer_lid.clone()));
+        let participants = stanza
+            .get_optional_child("participants")
+            .unwrap()
+            .children()
+            .unwrap();
+        assert_eq!(participants.len(), 1);
+        assert_eq!(participants[0].attrs().optional_jid("jid"), Some(missed));
+        let meta = stanza.get_optional_child("meta").unwrap();
+        assert_eq!(
+            meta.attrs().optional_string("type").as_deref(),
+            Some("scheduled_message")
+        );
+        assert_eq!(
+            meta.attrs().optional_u64("st"),
+            None,
+            "an unschedule meta carries no scheduled-at stamp"
+        );
+        let node = meta.get_optional_child("key").unwrap();
+        assert_eq!(
+            node.attrs().optional_string("rkid").as_deref(),
+            Some("synthetic-reveal-id")
+        );
+        assert!(
+            node.content.is_none(),
+            "an unschedule meta key carries no key bytes"
+        );
+    }
+
+    /// #2252: a DM unschedule owns its ack like a publish does, so a phash
+    /// mismatch settles Indeterminate and drives the DM device refresh
+    /// instead of reporting a plain Accepted.
+    #[tokio::test]
+    async fn a_dm_unschedule_phash_mismatch_goes_indeterminate_and_refreshes_devices() {
+        use crate::ScheduledAcknowledgement;
+        use wacore::iq::abprops::web;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+
+        let target = crate::MessageRef::new(
+            &peer,
+            crate::MessageId::new("SCHEDULED-DM-ORIGINAL").unwrap(),
+            None,
+            true,
+        )
+        .unwrap();
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("edit", "7"));
+        let scheduled = client.scheduled();
+        let (cancelled, ()) =
+            tokio::join!(scheduled.unschedule(&target, "test-reveal-id"), async {
+                let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let meta = stanza.get_optional_child("meta").unwrap();
+                let key = meta.get_optional_child("key").unwrap();
+                assert_eq!(
+                    key.attrs().optional_string("rkid").as_deref(),
+                    Some("test-reveal-id"),
+                    "the original cancel carries the unschedule meta"
+                );
+                let id = stanza.attrs().optional_string("id").unwrap();
+                let ack = NodeBuilder::new("ack")
+                    .attr("class", "message")
+                    .attr("id", id.as_ref())
+                    .attr("phash", "2:delta")
+                    .build();
+                assert!(
+                    client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack))
+                );
+            });
+        assert_eq!(
+            cancelled.unwrap().acknowledgement,
+            ScheduledAcknowledgement::Indeterminate
+        );
+        assert!(
+            wait_for_usync_request(&transport, 8).await,
+            "the mismatch drives the DM device refresh that finds missed devices"
+        );
     }
 
     /// Group repair retains a group snapshot rather than taking the DM retry route.
