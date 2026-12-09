@@ -2481,7 +2481,9 @@ impl Client {
             && let Some(code) = node.get_attr("error")
             && matches!(code.as_str().as_ref(), "420" | "421")
         {
-            self.spawn_group_send_rejected(waiter.jid, sent.skdm_devices.clone());
+            if self.connection_generation.load(Ordering::Acquire) == sent.connection_generation {
+                self.spawn_group_send_rejected(waiter.jid, waiter.ack_devices);
+            }
             return;
         }
         let Some(server) = node.get_attr("phash") else {
@@ -2505,7 +2507,7 @@ impl Client {
         let message_id = (waiter.dm_devices.is_some() || group_devices.is_some())
             .then(|| node.get_attr("id").map(|id| id.as_str().to_string()))
             .flatten();
-        let unreached = waiter.dm_unreached;
+        let unreached = waiter.ack_devices;
         let shutdown = self.connection_shutdown_signal();
         let group_abort = group_devices.as_ref().and(message_id.as_deref()).map(|id| {
             self.pending_group_device_resync
@@ -2596,23 +2598,32 @@ impl Client {
     fn spawn_group_send_rejected(self: &Arc<Self>, group: Jid, skdm_devices: Vec<Jid>) {
         let client = Arc::clone(self);
         self.runtime.spawn_detached(Box::pin(async move {
-            client.lock_group_metadata(&group).await.invalidate().await;
+            // One distribution guard for both steps: the epilogue marks under
+            // it and the ack can only follow the write, so the un-marking lands
+            // after the marking, and no send runs between the two steps.
+            let metadata = client.lock_group_metadata(&group).await;
+            metadata.invalidate().await;
             if skdm_devices.is_empty() {
                 return;
             }
-            // The epilogue marks under this guard and the ack can only follow
-            // the write, so taking it orders the un-marking after the marking.
-            let _guard = client.group_distribution_lock(&group).await;
             let group_str = group.to_string();
             if let Err(e) = client
                 .set_sender_key_status_for_devices(&group_str, &skdm_devices, false, true)
                 .await
             {
+                // The persisted rows still say warm; reloading them would skip
+                // the SKDM again. Dropping the whole tracking forces a full
+                // redistribution instead.
                 warn!(
                     "Failed to un-mark sender key devices after a rejected send to {}: {e:?}",
                     group.observe()
                 );
-                client.sender_key_device_cache.invalidate(&group_str).await;
+                if let Err(e) = client.reset_sender_key_device_tracking(&group_str).await {
+                    warn!(
+                        "Failed to reset sender key tracking for {}: {e:?}",
+                        group.observe()
+                    );
+                }
             }
         }));
     }
@@ -3838,7 +3849,7 @@ mod tests {
             jid: group,
             invalidate_group_cache: true,
             dm_devices: None,
-            dm_unreached: Vec::new(),
+            ack_devices: Vec::new(),
             registered_epoch: 0,
         };
         let sent = crate::send::group_repair::GroupSendSnapshot {
@@ -3847,7 +3858,6 @@ mod tests {
             devices: Arc::new(wacore::send::ResolvedGroupDevices::new(Vec::new())),
             message_secret: None,
             addressing_mode: wacore::types::message::AddressingMode::Pn,
-            skdm_devices: Vec::new(),
         };
         client.set_generation_for_test(2, Ordering::Release);
         let ack = NodeBuilder::new("ack")

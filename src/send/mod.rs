@@ -2929,7 +2929,7 @@ impl Client {
                         device.lid.as_ref(),
                         &message_id,
                         &addressed,
-                        &waiter.dm_unreached,
+                        &waiter.ack_devices,
                     )
                     .await
                 else {
@@ -3597,10 +3597,6 @@ impl Client {
                                 } else {
                                     AddressingMode::Pn
                                 },
-                                skdm_devices: skdm_update
-                                    .as_ref()
-                                    .map(|update| update.devices.clone())
-                                    .unwrap_or_default(),
                             });
                     context.repair = Some(ScheduledAckRepair {
                         generation: send_generation,
@@ -3610,7 +3606,14 @@ impl Client {
                             jid: to.clone(),
                             invalidate_group_cache: to.is_group(),
                             dm_devices: covered_dm_devices.clone(),
-                            dm_unreached: dm_unreached.clone(),
+                            ack_devices: if to.is_group() {
+                                skdm_update
+                                    .as_ref()
+                                    .map(|update| update.devices.clone())
+                                    .unwrap_or_default()
+                            } else {
+                                dm_unreached.clone()
+                            },
                             registered_epoch: 0,
                         },
                         group,
@@ -3635,7 +3638,10 @@ impl Client {
                             jid: to.clone(),
                             invalidate_group_cache: true,
                             dm_devices: None,
-                            dm_unreached: Vec::new(),
+                            ack_devices: skdm_update
+                                .as_ref()
+                                .map(|update| update.devices.clone())
+                                .unwrap_or_default(),
                             registered_epoch,
                         },
                         group_repair::GroupSendSnapshot {
@@ -3651,10 +3657,6 @@ impl Client {
                             } else {
                                 AddressingMode::Pn
                             },
-                            skdm_devices: skdm_update
-                                .as_ref()
-                                .map(|update| update.devices.clone())
-                                .unwrap_or_default(),
                         },
                     ),
                 );
@@ -4086,13 +4088,24 @@ impl Client {
                 Some(targets) => targets,
                 None if force_skdm => group_distribution_targets(&addressed, &own_sending_jid),
                 None => {
+                    // Same single-flight as the cold path: a 420/421 rollback
+                    // takes this guard, so it must wait for this send's marking.
+                    if distribution_guard.is_none() {
+                        distribution_guard = Some(self.group_distribution_lock(to).await);
+                    }
                     let cached_map = self.skdm_device_map(&to_str).await;
-                    self.filter_skdm_targets(
+                    let targets = self.filter_skdm_targets(
                         &to_str,
                         addressed.devices(),
                         &cached_map,
                         &own_sending_jid,
-                    )
+                    );
+                    if targets.is_empty()
+                        || skdm_needs_only_own_devices(&targets, Some(own_jid), Some(own_lid))
+                    {
+                        distribution_guard = None;
+                    }
+                    targets
                 }
             };
             match wacore::send::prepare_group_stanza(
@@ -12111,6 +12124,30 @@ mod tests {
                 .await
                 .is_none(),
             "a stale addressing mode must force a full group re-query"
+        );
+    }
+
+    /// A 420/421 for a stanza written on a previous connection says nothing
+    /// about the current routing state and must not roll it back.
+    #[tokio::test]
+    async fn a_rejection_from_an_old_connection_keeps_the_marking() {
+        let fixture = GroupSendFixture::new().await;
+        let message_id = "GROUPSKDMNACKOLD";
+        fixture.send_with_id(message_id).await;
+        assert_eq!(fixture.member_has_sender_key().await, Some(true));
+
+        use std::sync::atomic::Ordering;
+        let current = fixture.client.connection_generation.load(Ordering::Acquire);
+        fixture
+            .client
+            .set_generation_for_test(current + 1, Ordering::Release);
+        fixture.deliver_nack(message_id, "421");
+
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "an old-connection nack must not un-mark"
         );
     }
 
