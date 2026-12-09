@@ -126,6 +126,7 @@ const SQLITE_MIGRATIONS: &[SqliteMigration] = &[
     sqlite_migration!("20261129000000", "2026-11-29-000000_add_chat_labels"),
     sqlite_migration!("20261204000000", "2026-12-04-000000_add_kyber_prekeys"),
     sqlite_migration!("20261205000000", "2026-12-05-000000_add_kyber_set_plan"),
+    sqlite_migration!("20261206000000", "2026-12-06-000000_add_wasa_active_roots"),
 ];
 
 #[derive(diesel::QueryableByName)]

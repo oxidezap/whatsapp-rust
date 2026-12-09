@@ -370,9 +370,20 @@ async fn answer(client: &Arc<Client>, id: &str, primary: &Jid, account: &KeyPair
         IdentityKey::new(account.public_key),
     )
     .unwrap();
-    let user = PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
-        .unwrap()
-        .into_node();
+    // The identity query carries no signature; a refused user is the failure.
+    let user = if valid {
+        PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
+            .unwrap()
+            .into_node()
+    } else {
+        NodeBuilder::new("user")
+            .attr("jid", primary)
+            .children([NodeBuilder::new("error")
+                .attr("code", "404")
+                .attr("text", "item-not-found")
+                .build()])
+            .build()
+    };
     // Exercise the actual IQ correlator, not direct waiter completion.
     client
         .process_node(node_to_owned_ref(
@@ -385,9 +396,27 @@ async fn answer(client: &Arc<Client>, id: &str, primary: &Jid, account: &KeyPair
         .await;
 }
 
-/// Concurrent callers share both authenticated success and signature failure without a second IQ.
+/// Answer the identity-query fallback a refused bundle fetch spends, refusing it too.
+async fn answer_fallback_refusal(
+    client: &Arc<Client>,
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    primary: &Jid,
+) {
+    let fallback = decode_sent_iq(transport, 1).await;
+    let id = fallback
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    answer(client, &id, primary, &account, false).await;
+}
+
+/// Concurrent callers share both success and a per-user refusal without refetching per caller.
+/// A refusal spends one shared identity-query fallback.
 #[tokio::test]
-async fn adv_bootstrap_shares_success_and_invalid_signature_without_refetching() {
+async fn adv_bootstrap_shares_success_and_refusal_without_refetching() {
     for valid in [true, false] {
         let (client, transport) = create_iq_test_client().await;
         let primary = Jid::pn("12025550170");
@@ -398,6 +427,9 @@ async fn adv_bootstrap_shares_success_and_invalid_signature_without_refetching()
         wait_for_joiner(&client).await;
         let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
         answer(&client, &id, &primary, &account, valid).await;
+        if !valid {
+            answer_fallback_refusal(&client, &transport, &primary).await;
+        }
         let first = leader.await.unwrap();
         let second = joined.await.unwrap();
         assert_eq!(first.is_ok(), valid);
@@ -405,7 +437,7 @@ async fn adv_bootstrap_shares_success_and_invalid_signature_without_refetching()
         if valid {
             assert_eq!(first.unwrap(), second.unwrap());
         }
-        assert_eq!(transport.sent_count(), 1);
+        assert_eq!(transport.sent_count(), if valid { 1 } else { 2 });
         let persisted = client
             .persistence_manager
             .backend()
@@ -644,4 +676,574 @@ async fn adv_bootstrap_writer_delays_store_release_after_client_drop() {
         .await
         .unwrap();
     assert!(dropped.load(Ordering::SeqCst));
+}
+
+/// A refused contact is a missing primary; throttling or a server fault stays a lookup failure.
+#[tokio::test]
+async fn cold_bootstrap_maps_only_refusals_to_a_missing_primary() {
+    use crate::error::ErrorChainExt;
+    for (code, refusal) in [("404", true), ("429", false), ("500", false)] {
+        let (client, transport) = create_iq_test_client().await;
+        let primary = Jid::lid("100000000000190");
+        let leader = request(&client, primary.with_device(7));
+        let iq = decode_sent_iq(&transport, 0).await;
+        let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+        client
+            .process_node(node_to_owned_ref(
+                &NodeBuilder::new("iq")
+                    .attr("id", id.as_str())
+                    .attr("type", "result")
+                    .children([NodeBuilder::new("list")
+                        .children([NodeBuilder::new("user")
+                            .attr("jid", &primary)
+                            .children([NodeBuilder::new("error")
+                                .attr("code", code)
+                                .attr("text", "test")
+                                .build()])
+                            .build()])
+                        .build()])
+                    .build(),
+            ))
+            .await;
+        if refusal {
+            answer_fallback_refusal(&client, &transport, &primary).await;
+        }
+        let error = leader.await.unwrap().unwrap_err();
+        assert_eq!(
+            error
+                .sources()
+                .any(|cause| cause.is::<AdvPrimaryBundleError>()),
+            refusal,
+            "code {code}: {error}"
+        );
+        assert_eq!(
+            error
+                .sources()
+                .any(|cause| cause.is::<wacore::iq::prekeys::IdentityKeyUserError>()),
+            !refusal,
+            "code {code}: {error}"
+        );
+        // Only a refusal spends the identity-query fallback IQ.
+        assert_eq!(
+            transport.sent_count(),
+            if refusal { 2 } else { 1 },
+            "code {code}"
+        );
+        client.signal_shutdown_sync();
+    }
+}
+
+/// The bootstrap IQ names one contact: a whole-IQ refusal leaves only it out, throttling does not.
+#[tokio::test]
+async fn cold_bootstrap_treats_a_whole_iq_refusal_as_that_contact_missing() {
+    use crate::error::ErrorChainExt;
+    for (code, backoff, refusal) in [
+        ("400", None, true),
+        ("404", None, true),
+        ("400", Some("30"), false),
+        ("429", None, false),
+        ("503", None, false),
+    ] {
+        let (client, transport) = create_iq_test_client().await;
+        let primary = Jid::lid("100000000000191");
+        let leader = request(&client, primary.with_device(7));
+        let iq = decode_sent_iq(&transport, 0).await;
+        let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+        let mut error = NodeBuilder::new("error")
+            .attr("code", code)
+            .attr("text", "bad-request");
+        if let Some(backoff) = backoff {
+            error = error.attr("backoff", backoff);
+        }
+        client
+            .process_node(node_to_owned_ref(
+                &NodeBuilder::new("iq")
+                    .attr("id", id.as_str())
+                    .attr("type", "error")
+                    .attr("from", "s.whatsapp.net")
+                    .children([error.build()])
+                    .build(),
+            ))
+            .await;
+        if refusal {
+            answer_fallback_refusal(&client, &transport, &primary).await;
+        }
+        let error = leader.await.unwrap().unwrap_err();
+        assert_eq!(
+            error
+                .sources()
+                .any(|cause| cause.is::<AdvPrimaryBundleError>()),
+            refusal,
+            "code {code} backoff {backoff:?}: {error}"
+        );
+        // Throttling and faults must not spend the identity-query fallback IQ.
+        assert_eq!(
+            transport.sent_count(),
+            if refusal { 2 } else { 1 },
+            "code {code} backoff {backoff:?}"
+        );
+        client.signal_shutdown_sync();
+    }
+}
+
+/// A server that refuses the single-primary bundle fetch (the real server
+/// since 2026-12-07) still anchors the contact through the identity query.
+#[tokio::test]
+async fn cold_bootstrap_falls_back_to_the_identity_query_when_bundle_is_refused() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000192");
+    let leader = request(&client, primary.with_device(7));
+    let iq = decode_sent_iq(&transport, 0).await;
+    let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    client
+        .process_node(node_to_owned_ref(
+            &NodeBuilder::new("iq")
+                .attr("id", id.as_str())
+                .attr("type", "error")
+                .attr("from", "s.whatsapp.net")
+                .children([NodeBuilder::new("error")
+                    .attr("code", "400")
+                    .attr("text", "bad-request")
+                    .build()])
+                .build(),
+        ))
+        .await;
+    let fallback = decode_sent_iq(&transport, 1).await;
+    let fallback_id = fallback
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    answer(&client, &fallback_id, &primary, &account, true).await;
+    let key = leader.await.unwrap().unwrap();
+    assert_eq!(key, *account.public_key.public_key_bytes());
+    assert_eq!(
+        client.cached_adv_account_identity(&primary).await.unwrap(),
+        Some(key)
+    );
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+/// A malformed bundle answer reaches the identity fallback through the IQ
+/// parser, not just a refusal: no `<list>` at all, and a short `<identity>`.
+#[tokio::test]
+async fn cold_bootstrap_falls_back_to_the_identity_query_when_bundle_is_malformed() {
+    for malformed in ["missing-list", "short-identity"] {
+        let (client, transport) = create_iq_test_client().await;
+        let primary = Jid::lid("100000000000193");
+        let leader = request(&client, primary.with_device(7));
+        let iq = decode_sent_iq(&transport, 0).await;
+        let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+        let response = NodeBuilder::new("iq")
+            .attr("id", id.as_str())
+            .attr("type", "result");
+        let response = match malformed {
+            "missing-list" => response.build(),
+            _ => response
+                .children([NodeBuilder::new("list")
+                    .children([NodeBuilder::new("user")
+                        .attr("jid", &primary)
+                        .children([NodeBuilder::new("identity").bytes(vec![7; 31]).build()])
+                        .build()])
+                    .build()])
+                .build(),
+        };
+        client.process_node(node_to_owned_ref(&response)).await;
+        let fallback = decode_sent_iq(&transport, 1).await;
+        let fallback_id = fallback
+            .get()
+            .attrs()
+            .optional_string("id")
+            .unwrap()
+            .into_owned();
+        let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+        answer(&client, &fallback_id, &primary, &account, true).await;
+        let key = leader.await.unwrap().unwrap();
+        assert_eq!(key, *account.public_key.public_key_bytes(), "{malformed}");
+        assert_eq!(
+            client.cached_adv_account_identity(&primary).await.unwrap(),
+            Some(key),
+            "{malformed}"
+        );
+        assert_eq!(transport.sent_count(), 2, "{malformed}");
+        client.signal_shutdown_sync();
+    }
+}
+
+/// A companion bundle whose identity key is `device`, signed accordingly.
+fn bundle_for(device: &KeyPair) -> PreKeyBundle {
+    let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+    let signed = KeyPair::generate(&mut rng);
+    PreKeyBundle::new(
+        1,
+        0u32.into(),
+        None,
+        1u32.into(),
+        signed.public_key,
+        device
+            .private_key
+            .calculate_signature(&signed.public_key.serialize(), &mut rng)
+            .unwrap()
+            .to_vec(),
+        IdentityKey::new(device.public_key),
+    )
+    .unwrap()
+}
+
+/// The `<user>` node for one companion, with a trimmed certificate unless
+/// `include_account_key` asks for the in-blob account key.
+fn companion_user(
+    account: &KeyPair,
+    device: &KeyPair,
+    companion: &Jid,
+    include_account_key: bool,
+) -> wacore_binary::Node {
+    let certificate = waproto::codec::adv_signed_device_identity_to_vec(
+        &wacore::adv::test_util::signed_identity(
+            account,
+            device,
+            b"\x18\x07",
+            &[6, 0],
+            Some(&[6, 1]),
+            include_account_key,
+        ),
+    );
+    PreKeyBundleUserNode::from_bundle(companion.clone(), &bundle_for(device), Some(certificate))
+        .unwrap()
+        .into_node()
+}
+
+fn refused_user(jid: &Jid, code: &str) -> wacore_binary::Node {
+    NodeBuilder::new("user")
+        .attr("jid", jid)
+        .children([NodeBuilder::new("error")
+            .attr("code", code)
+            .attr("text", "refused")
+            .build()])
+        .build()
+}
+
+async fn answer_list(client: &Arc<Client>, id: &str, users: Vec<wacore_binary::Node>) {
+    client
+        .process_node(node_to_owned_ref(
+            &NodeBuilder::new("iq")
+                .attr("id", id)
+                .attr("type", "result")
+                .children([NodeBuilder::new("list").children(users).build()])
+                .build(),
+        ))
+        .await;
+}
+
+fn iq_id(iq: &Arc<wacore_binary::OwnedNodeRef>) -> String {
+    iq.get().attrs().optional_string("id").unwrap().into_owned()
+}
+
+/// A batch that refuses the primary drops the trimmed companion bundle in
+/// the parser; the identity-query recovery anchors a re-fetch that keys it.
+#[tokio::test]
+async fn cold_batch_fetch_recovers_a_refused_primary_through_the_identity_query() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000194");
+    let companion = primary.with_device(7);
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let fetch = {
+        let client = client.clone();
+        let companion = companion.clone();
+        tokio::spawn(async move { client.fetch_pre_keys(&[companion], None).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    assert!(batch.get().get_optional_child("key").is_some());
+    answer_list(
+        &client,
+        &iq_id(&batch),
+        vec![
+            refused_user(&companion, "406"),
+            refused_user(&primary, "400"),
+        ],
+    )
+    .await;
+    let bundle_query = decode_sent_iq(&transport, 1).await;
+    assert!(bundle_query.get().get_optional_child("key").is_some());
+    answer_list(
+        &client,
+        &iq_id(&bundle_query),
+        vec![refused_user(&primary, "400")],
+    )
+    .await;
+    // A per-user refusal in the single bundle answer spends the identity
+    // query, whose answer carries the account key.
+    let identity_query = decode_sent_iq(&transport, 2).await;
+    assert!(
+        identity_query
+            .get()
+            .get_optional_child("identity")
+            .is_some()
+    );
+    answer(&client, &iq_id(&identity_query), &primary, &account, true).await;
+    let refetch = decode_sent_iq(&transport, 3).await;
+    let refetched: Vec<_> = refetch
+        .get()
+        .get_optional_child("key")
+        .unwrap()
+        .children()
+        .unwrap()
+        .iter()
+        .map(|user| user.attrs().optional_jid("jid").unwrap())
+        .collect();
+    assert_eq!(refetched, vec![companion.clone()]);
+    answer_list(
+        &client,
+        &iq_id(&refetch),
+        vec![companion_user(&account, &device, &companion, false)],
+    )
+    .await;
+    let outcome = fetch.await.unwrap().unwrap();
+    let bundle = outcome.bundles.get(&companion).expect("companion keyed");
+    assert_eq!(
+        bundle
+            .account_identity()
+            .unwrap()
+            .public_key()
+            .public_key_bytes()
+            .as_slice(),
+        account.public_key.public_key_bytes().as_slice()
+    );
+    assert_eq!(
+        client.cached_adv_account_identity(&primary).await.unwrap(),
+        Some(*account.public_key.public_key_bytes())
+    );
+    assert!(
+        !outcome.rejected.iter().any(|entry| entry.jid == companion),
+        "the recovered bundle supersedes the first batch's 406 for the companion"
+    );
+    assert_eq!(transport.sent_count(), 4);
+    client.signal_shutdown_sync();
+}
+
+/// A companion whose embedded account key matches the recovered primary
+/// stays keyed without a second fetch; a mismatching embedded key would not.
+#[tokio::test]
+async fn cold_batch_fetch_keeps_companion_when_recovered_primary_matches_embedded_key() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000195");
+    let companion = primary.with_device(7);
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let fetch = {
+        let client = client.clone();
+        let companion = companion.clone();
+        tokio::spawn(async move { client.fetch_pre_keys(&[companion], None).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    answer_list(
+        &client,
+        &iq_id(&batch),
+        vec![
+            companion_user(&account, &device, &companion, true),
+            refused_user(&primary, "400"),
+        ],
+    )
+    .await;
+    let bundle_query = decode_sent_iq(&transport, 1).await;
+    assert!(bundle_query.get().get_optional_child("key").is_some());
+    answer(&client, &iq_id(&bundle_query), &primary, &account, true).await;
+    let outcome = fetch.await.unwrap().unwrap();
+    assert!(outcome.bundles.contains_key(&companion));
+    assert_eq!(
+        client.cached_adv_account_identity(&primary).await.unwrap(),
+        Some(*account.public_key.public_key_bytes())
+    );
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+/// Recovery of many refused primaries stays within the bootstrap query
+/// bound instead of spending one in-flight IQ per primary.
+#[tokio::test]
+async fn cold_batch_recovery_caps_queries_at_the_bootstrap_bound() {
+    let (client, transport) = create_iq_test_client().await;
+    let mut accounts = std::collections::HashMap::new();
+    let mut devices = std::collections::HashMap::new();
+    let mut companions = Vec::new();
+    for index in 0..10 {
+        let primary = Jid::lid(format!("1000000000002{index:02}"));
+        let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+        let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+        let companion = primary.with_device(7);
+        companions.push(companion.clone());
+        accounts.insert(primary, account);
+        devices.insert(companion, device);
+    }
+    let fetch = {
+        let client = client.clone();
+        let requested = companions.clone();
+        tokio::spawn(async move { client.fetch_pre_keys(&requested, None).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    let mut users = Vec::new();
+    for companion in &companions {
+        let primary = companion.to_non_ad();
+        users.push(companion_user(
+            &accounts[&primary],
+            &devices[companion],
+            companion,
+            false,
+        ));
+        users.push(refused_user(&primary, "400"));
+    }
+    answer_list(&client, &iq_id(&batch), users).await;
+    // Eight recovery bundle queries fly; the ninth primary stays queued.
+    poll_until("eight recovery queries in flight", || {
+        transport.sent_count() == 9 && client.response_waiters_guard().len() == 8
+    })
+    .await;
+    for index in 1..9 {
+        let query = decode_sent_iq(&transport, index).await;
+        assert!(query.get().get_optional_child("key").is_some());
+        answer_list(
+            &client,
+            &iq_id(&query),
+            vec![refused_user(
+                &query
+                    .get()
+                    .get_optional_child("key")
+                    .unwrap()
+                    .get_optional_child("user")
+                    .unwrap()
+                    .attrs()
+                    .optional_jid("jid")
+                    .unwrap(),
+                "400",
+            )],
+        )
+        .await;
+    }
+    // Each refusal spends its identity query inside the same slot.
+    poll_until("eight identity queries in flight", || {
+        transport.sent_count() == 17
+    })
+    .await;
+    for index in 9..17 {
+        let query = decode_sent_iq(&transport, index).await;
+        let primary = query
+            .get()
+            .get_optional_child("identity")
+            .unwrap()
+            .get_optional_child("user")
+            .unwrap()
+            .attrs()
+            .optional_jid("jid")
+            .unwrap();
+        answer(&client, &iq_id(&query), &primary, &accounts[&primary], true).await;
+    }
+    // Freed slots start the remaining two primaries the same way.
+    poll_until("remaining recovery queries", || {
+        transport.sent_count() == 19
+    })
+    .await;
+    for index in 17..19 {
+        let query = decode_sent_iq(&transport, index).await;
+        let primary = query
+            .get()
+            .get_optional_child("key")
+            .unwrap()
+            .get_optional_child("user")
+            .unwrap()
+            .attrs()
+            .optional_jid("jid")
+            .unwrap();
+        answer_list(&client, &iq_id(&query), vec![refused_user(&primary, "400")]).await;
+    }
+    poll_until("remaining identity queries", || {
+        transport.sent_count() == 21
+    })
+    .await;
+    for index in 19..21 {
+        let query = decode_sent_iq(&transport, index).await;
+        let primary = query
+            .get()
+            .get_optional_child("identity")
+            .unwrap()
+            .get_optional_child("user")
+            .unwrap()
+            .attrs()
+            .optional_jid("jid")
+            .unwrap();
+        answer(&client, &iq_id(&query), &primary, &accounts[&primary], true).await;
+    }
+    // One re-fetch for every recovered companion, then all ten key.
+    let refetch = decode_sent_iq(&transport, 21).await;
+    let refetched: Vec<_> = refetch
+        .get()
+        .get_optional_child("key")
+        .unwrap()
+        .children()
+        .unwrap()
+        .iter()
+        .map(|user| user.attrs().optional_jid("jid").unwrap())
+        .collect();
+    assert_eq!(refetched.len(), 10);
+    assert!(refetched.iter().all(|jid| companions.contains(jid)));
+    let users = companions
+        .iter()
+        .map(|companion| {
+            companion_user(
+                &accounts[&companion.to_non_ad()],
+                &devices[companion],
+                companion,
+                false,
+            )
+        })
+        .collect();
+    answer_list(&client, &iq_id(&refetch), users).await;
+    let outcome = fetch.await.unwrap().unwrap();
+    assert_eq!(outcome.bundles.len(), 10);
+    for companion in &companions {
+        assert!(outcome.bundles.contains_key(companion));
+    }
+    assert_eq!(transport.sent_count(), 22);
+    assert!(client.response_waiters_guard().is_empty());
+    client.signal_shutdown_sync();
+}
+
+/// A throttling refusal on the primary is not a verdict on the contact:
+/// recovery round trips stay unspent and the batch answer stands as-is.
+#[tokio::test]
+async fn cold_batch_fetch_does_not_recover_a_throttled_primary() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000196");
+    let companion = primary.with_device(7);
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let fetch = {
+        let client = client.clone();
+        let companion = companion.clone();
+        tokio::spawn(async move { client.fetch_pre_keys(&[companion], None).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    answer_list(
+        &client,
+        &iq_id(&batch),
+        vec![
+            companion_user(&account, &device, &companion, false),
+            refused_user(&primary, "429"),
+        ],
+    )
+    .await;
+    let outcome = tokio::time::timeout(Duration::from_secs(5), fetch)
+        .await
+        .expect("a throttled primary must not spend recovery round trips")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !outcome.bundles.contains_key(&companion),
+        "without an anchor the companion stays unkeyed this round"
+    );
+    assert_eq!(transport.sent_count(), 1);
+    client.signal_shutdown_sync();
 }

@@ -13,7 +13,7 @@
 use crate::appstate_sync::Mutation;
 use crate::client::Client;
 use crate::client::{AppStateDispatchOutcome, fingerprint_id};
-use crate::features::chat_actions::AppStateError;
+use crate::features::chat_actions::{AppStateError, IndexedSetClaim, claim_indexed_set_mutation};
 use log::debug;
 use wacore::appstate::schemas;
 use wacore::types::events::{Event, QuickReplyUpdate};
@@ -42,23 +42,22 @@ pub(crate) fn dispatch_quick_reply_mutation_outcome_with_clock(
     m: &mut Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
-    if m.operation != wa::syncd_mutation::SyncdOperation::Set
-        || m.index.first().map(String::as_str) != Some(schemas::QUICK_REPLY.name)
-    {
-        return AppStateDispatchOutcome::Unclaimed;
-    }
-
-    let Some(id) = m.index.get(1).cloned() else {
-        log::warn!("Skipping quick_reply mutation: missing id in index");
-        return AppStateDispatchOutcome::Skipped("missing-id");
+    let (id, time, action_timestamp) = match claim_indexed_set_mutation(
+        m,
+        &[schemas::QUICK_REPLY.name],
+        "missing-id",
+        "Skipping quick_reply mutation: missing id in index",
+        now,
+    ) {
+        IndexedSetClaim::Unclaimed => return AppStateDispatchOutcome::Unclaimed,
+        IndexedSetClaim::Skipped(reason) => return AppStateDispatchOutcome::Skipped(reason),
+        IndexedSetClaim::Claimed {
+            id,
+            timestamp,
+            action_timestamp,
+            ..
+        } => (id, timestamp, action_timestamp),
     };
-
-    let ts = m
-        .action_value
-        .as_ref()
-        .and_then(|v| v.timestamp)
-        .unwrap_or(0);
-    let time = wacore::time::from_millis(ts).unwrap_or_else(now);
 
     if let Some(val) = &mut m.action_value
         && let Some(act) = val.quick_reply_action.take()
@@ -67,6 +66,7 @@ pub(crate) fn dispatch_quick_reply_mutation_outcome_with_clock(
             QuickReplyUpdate::builder()
                 .id(id)
                 .timestamp(time)
+                .maybe_action_timestamp(action_timestamp)
                 .action(Box::new(act))
                 .from_full_sync(event_full_sync)
                 .build(),
@@ -424,14 +424,48 @@ mod tests {
 
     #[test]
     fn missing_id_is_claimed_but_not_dispatched() {
-        let m = Mutation {
-            index: vec!["quick_reply".into()],
+        // An empty id addresses no quick reply, so it counts as missing.
+        for index in [
+            vec!["quick_reply".to_string()],
+            vec!["quick_reply".into(), String::new()],
+        ] {
+            let m = Mutation {
+                index,
+                operation: wa::syncd_mutation::SyncdOperation::Set,
+                action_value: Some(wa::SyncActionValue::default()),
+            };
+            let (outcome, events) = run(&m);
+            assert!(outcome != AppStateDispatchOutcome::Unclaimed);
+            assert!(events.is_empty());
+        }
+    }
+
+    #[test]
+    fn absent_timestamp_uses_the_injected_clock() {
+        let now = wacore::time::Timestamp::from_millis(2_000).expect("representable");
+        let mut m = Mutation {
+            index: vec!["quick_reply".into(), "1700000000".into()],
             operation: wa::syncd_mutation::SyncdOperation::Set,
-            action_value: Some(wa::SyncActionValue::default()),
+            action_value: Some({
+                let mut proto = wa::SyncActionValue::default();
+                proto.quick_reply_action = waproto::protobuf::MessageField::some(
+                    wa::sync_action_value::QuickReplyAction::default(),
+                );
+                proto
+            }),
         };
-        let (outcome, events) = run(&m);
-        assert!(outcome != AppStateDispatchOutcome::Unclaimed);
-        assert!(events.is_empty());
+        let bus = CoreEventBus::new();
+        let rec = Arc::new(Recorder::default());
+        bus.subscribe_handler(rec.clone()).detach();
+        let outcome = dispatch_quick_reply_mutation_outcome_with_clock(|| now, &bus, &mut m, false);
+        assert_eq!(outcome, AppStateDispatchOutcome::Event("QuickReplyUpdate"));
+        match &*rec.events.lock().unwrap()[0] {
+            Event::QuickReplyUpdate(u) => {
+                assert_eq!(u.timestamp, now);
+                assert_eq!(u.action_timestamp, None);
+            }
+            other => panic!("expected QuickReplyUpdate, got {other:?}"),
+        }
     }
 
     #[test]

@@ -24,6 +24,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(test)]
 use portable_atomic::AtomicU64;
 use wacore::store::traits::MsgSecretEntry;
 
@@ -150,7 +151,8 @@ pub(crate) struct MsgSecretWriteBuffer {
     // Values are Arc so the flush snapshot is a refcount bump. Materializing
     // the backend-owned batch later copies only Arc handles and inline bytes.
     pending: Mutex<Pending>,
-    pending_limit: usize,
+    #[cfg(test)]
+    pending_limit: std::sync::atomic::AtomicUsize,
     failures: Mutex<SecretFlushReport>,
     /// Registered while holding `pending`, so a removal notification cannot
     /// race between a full-capacity check and the producer starting to wait.
@@ -167,19 +169,12 @@ pub(crate) struct MsgSecretWriteBuffer {
     /// Wake signal for the drain worker. Capacity one: the token means "there
     /// is work", so a burst collapses into a single wakeup and a full channel
     /// is success, not backpressure.
-    wake_tx: async_channel::Sender<()>,
-    wake_rx: async_channel::Receiver<()>,
-    /// Guards the one-time worker start. The worker is not permanent by
-    /// ownership: it holds a Weak, and the Sender above lives here, so dropping
-    /// the buffer closes the channel and ends the worker.
-    worker_started: AtomicBool,
+    wake_tx: std::sync::OnceLock<async_channel::Sender<()>>,
     backend: crate::store::release::BackendLease,
     runtime: Arc<dyn wacore::runtime::Runtime>,
     /// Batches written so far; test observability for the coalescing claim.
     #[cfg(test)]
     pub(crate) flushed_batches: AtomicU64,
-    #[cfg(not(test))]
-    flushed_batches: AtomicU64,
 }
 
 impl MsgSecretWriteBuffer {
@@ -199,21 +194,50 @@ impl MsgSecretWriteBuffer {
             pending_limit > 0,
             "pending message-secret limit must be positive"
         );
-        let (wake_tx, wake_rx) = async_channel::bounded(1);
         Arc::new(Self {
             pending: Mutex::new(HashMap::with_hasher(RandomState::new())),
-            pending_limit,
+            #[cfg(test)]
+            pending_limit: std::sync::atomic::AtomicUsize::new(pending_limit),
             failures: Mutex::new(SecretFlushReport::default()),
             capacity_available: event_listener::Event::new(),
             sealed: AtomicBool::new(false),
             write_lock: async_lock::Mutex::new(()),
-            wake_tx,
-            wake_rx,
-            worker_started: AtomicBool::new(false),
+            wake_tx: std::sync::OnceLock::new(),
             backend,
             runtime,
+            #[cfg(test)]
             flushed_batches: AtomicU64::new(0),
         })
+    }
+
+    fn pending_limit(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.pending_limit.load(Ordering::SeqCst)
+        }
+        #[cfg(not(test))]
+        {
+            MAX_PENDING_MSG_SECRETS
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pending_limit_for_tests(&self, pending_limit: usize) {
+        assert!(
+            pending_limit > 0,
+            "pending message-secret limit must be positive"
+        );
+        self.pending_limit.store(pending_limit, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_count_for_tests(&self) -> usize {
+        self.pending.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hold_write_lock_for_tests(&self) -> async_lock::MutexGuard<'_, ()> {
+        self.write_lock.lock().await
     }
 
     /// Make `entries` immediately visible to readers and schedule the durable
@@ -251,7 +275,7 @@ impl MsgSecretWriteBuffer {
                     let Some(entry) = next else {
                         break None;
                     };
-                    match Self::try_insert_pending(&mut pending, entry, self.pending_limit) {
+                    match Self::try_insert_pending(&mut pending, entry, self.pending_limit()) {
                         PendingInsert::ReachedLimit => {
                             // Register before dropping the mutex: finish_batch
                             // takes the same mutex before notifying waiters.
@@ -323,10 +347,16 @@ impl MsgSecretWriteBuffer {
     /// Switch the buffer to inline writes. Terminal: called once by
     /// `disconnect()` right before its final flush.
     pub(crate) fn seal(&self) {
-        self.sealed.store(true, Ordering::Release);
+        let wake_tx = {
+            let _pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            self.sealed.store(true, Ordering::Release);
+            self.wake_tx.get()
+        };
         // From here every queue writes inline, so the worker has nothing left
         // to do; closing releases it without waiting for a wakeup.
-        self.wake_tx.close();
+        if let Some(wake_tx) = wake_tx {
+            wake_tx.close();
+        }
     }
 
     /// Byte-only projection for the crypto paths that do not use parent time.
@@ -369,22 +399,34 @@ impl MsgSecretWriteBuffer {
     /// channel keeps the same write-behind semantics without that per-message
     /// task.
     fn schedule_drain(self: &Arc<Self>) {
-        self.start_worker();
+        let wake_tx = match self.wake_tx.get() {
+            Some(wake_tx) => wake_tx,
+            None => {
+                let wake_tx = self.wake_tx.get_or_init(|| self.start_worker());
+                // Serialize the first sender's publication with seal(), even
+                // when shutdown saw the slot before it was initialized.
+                let sealed = {
+                    let _pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+                    self.sealed.load(Ordering::Acquire)
+                };
+                if sealed {
+                    wake_tx.close();
+                }
+                wake_tx
+            }
+        };
         // Full means a wakeup is already pending, which is exactly what this
         // call wanted; closed means the worker is gone with the buffer.
-        let _ = self.wake_tx.try_send(());
+        let _ = wake_tx.try_send(());
     }
 
-    fn start_worker(self: &Arc<Self>) {
-        if self.worker_started.swap(true, Ordering::AcqRel) {
-            return;
-        }
+    fn start_worker(self: &Arc<Self>) -> async_channel::Sender<()> {
         // Weak so a live worker never keeps the buffer (and through it the
         // backend) alive. The Sender lives in the buffer, so a dropped buffer
         // closes the channel and the worker returns; there is no permanent task
         // to abort at teardown.
         let weak = Arc::downgrade(self);
-        let wake_rx = self.wake_rx.clone();
+        let (wake_tx, wake_rx) = async_channel::bounded(1);
         self.runtime
             .spawn(Box::pin(async move {
                 while wake_rx.recv().await.is_ok() {
@@ -395,6 +437,7 @@ impl MsgSecretWriteBuffer {
                 }
             }))
             .detach();
+        wake_tx
     }
 
     /// Write one snapshot of the pending map. Returns whether anything was
@@ -422,6 +465,7 @@ impl MsgSecretWriteBuffer {
                 failures.first_error = Some(Arc::new(e));
             }
         }
+        #[cfg(test)]
         self.flushed_batches.fetch_add(1, Ordering::Relaxed);
         self.finish_batch(&mut batch);
         true
@@ -1018,6 +1062,7 @@ mod tests {
     #[tokio::test]
     async fn sealed_queue_writes_inline() {
         let buf = buffer().await;
+        assert!(buf.wake_tx.get().is_none());
         buf.seal();
         buf.queue(vec![entry("g@g.us", "a@s.whatsapp.net", "LATE", 0x55)])
             .await;
@@ -1029,6 +1074,15 @@ mod tests {
             .await
             .expect("backend read");
         assert_eq!(stored.as_deref(), Some(&[0x55u8; 32][..]));
+        assert!(buf.wake_tx.get().is_none());
+    }
+
+    #[tokio::test]
+    async fn seal_closes_a_sender_initialized_after_shutdown() {
+        let buf = buffer().await;
+        buf.seal();
+        buf.schedule_drain();
+        assert!(buf.wake_tx.get().unwrap().is_closed());
     }
 
     /// The production flush drains everything synchronously, covering the

@@ -70,6 +70,7 @@ impl StanzaType {
     }
 }
 
+mod chat_theme;
 mod classify;
 mod dm;
 mod encrypt;
@@ -78,6 +79,7 @@ mod peer;
 mod resolved_devices;
 mod status;
 
+pub use chat_theme::*;
 pub use classify::*;
 #[cfg(test)]
 pub(crate) use dm::partition_dm_devices;

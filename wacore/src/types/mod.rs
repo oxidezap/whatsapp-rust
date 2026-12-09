@@ -1,4 +1,5 @@
 pub mod call;
+pub mod chat_theme;
 pub mod events;
 pub mod group_call;
 pub mod jid;

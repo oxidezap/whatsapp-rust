@@ -7,13 +7,13 @@ use async_lock::Mutex;
 use async_trait::async_trait;
 use thiserror::Error;
 
+use crate::appstate::expand_app_state_keys;
 use crate::appstate::hash::HashState;
 use crate::appstate::hash::generate_index_mac;
 use crate::appstate::keys::ExpandedAppStateKeys;
-use crate::appstate::patch_decode::{CollectionSyncError, PatchList, WAPatchName};
+use crate::appstate::patch_decode::{CollectionSyncError, PatchList, PatchSnapshot, WAPatchName};
 use crate::appstate::processor::AppStateMutationMAC;
-use crate::appstate::{collect_key_id_refs_from_patch_list, expand_app_state_keys};
-use crate::store::traits::Backend;
+use crate::store::traits::{Backend, WasaAppStateRevision};
 use crate::types::labels::{ChatLabel, ChatLabelMembership, LabelCommit, LabelMutationOp};
 use waproto::whatsapp as wa;
 
@@ -135,6 +135,21 @@ pub trait AppStateMutationPersistence: crate::sync_marker::MaybeSendSync {
     ) -> crate::store::error::Result<()> {
         Ok(())
     }
+
+    /// Persist validated `wasa_root_secret` mutations before advancing the collection cursor.
+    /// The default preserves compatibility with adapters that ignore WASA root secrets.
+    async fn persist_wasa_root_secrets(
+        &self,
+        _updates: Vec<WasaRootMutation>,
+    ) -> crate::store::error::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct WasaRootMutation {
+    pub bot: wacore_binary::Jid,
+    pub revision: WasaAppStateRevision,
+    pub action: wa::sync_action_value::WASARootSecretAction,
 }
 
 /// Return a complete `status_privacy` SET action with a mode.
@@ -188,6 +203,60 @@ pub fn pn_for_lid_chat_pair(m: &Mutation) -> Option<(wacore_binary::Jid, wacore_
             && jid.integrator == 0
     };
     (lid.is_lid() && pn.is_pn() && valid_user(&lid) && valid_user(&pn)).then_some((lid, pn))
+}
+
+/// Extract a validated `wasa_root_secret` SET action along with the bot JID it targets.
+pub fn wasa_root_secret_action(
+    m: &Mutation,
+) -> Option<(
+    wacore_binary::Jid,
+    &wa::sync_action_value::WASARootSecretAction,
+)> {
+    let [command, bot] = m.index.as_slice() else {
+        return None;
+    };
+    if command != crate::appstate::schemas::WASA_ROOT_SECRET.name
+        || m.operation != wa::syncd_mutation::SyncdOperation::Set
+    {
+        return None;
+    }
+    let bot_jid: wacore_binary::Jid = bot.parse().ok()?;
+    if bot_jid.server != wacore_binary::Server::Bot || bot_jid.user.is_empty() {
+        return None;
+    }
+    let action = m
+        .action_value
+        .as_ref()?
+        .wasa_root_secret_action
+        .as_option()?;
+    Some((bot_jid.to_non_ad(), action))
+}
+
+fn ordered_wasa_root_mutations(mutations: &[Mutation], version: u64) -> Vec<WasaRootMutation> {
+    let mut bots = HashSet::new();
+    let mut updates: Vec<_> = mutations
+        .iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(index, mutation)| {
+            let (bot, action) = wasa_root_secret_action(mutation)?;
+            // A snapshot at this version describes the same final root state as
+            // the last patch mutation for this bot. Earlier aliases of the same
+            // bot still need their own position when a write fails mid-patch.
+            let revision = if bots.insert(bot.clone()) {
+                WasaAppStateRevision::complete(version)
+            } else {
+                WasaAppStateRevision::mutation(version, index as u64)
+            };
+            Some(WasaRootMutation {
+                bot,
+                revision,
+                action: action.clone(),
+            })
+        })
+        .collect();
+    updates.reverse();
+    updates
 }
 
 /// Extract ordered chat label definitions and membership operations from
@@ -538,9 +607,17 @@ pub fn validate_patch_list_metadata(pl: &PatchList) -> Result<(), AppStatePrepar
 #[inline(never)]
 fn validate_snapshot_for_processing(
     collection: &str,
-    snapshot: &wa::SyncdSnapshot,
+    snapshot: &PatchSnapshot,
 ) -> Result<(), AppStatePreparationError> {
-    crate::appstate::validation::validate_snapshot(collection, snapshot).map_err(|error| {
+    let result = match snapshot {
+        PatchSnapshot::Owned(snapshot) => {
+            crate::appstate::validation::validate_snapshot(collection, snapshot)
+        }
+        PatchSnapshot::Downloaded(snapshot) => {
+            crate::appstate::validation::validate_snapshot_view(collection, snapshot.view())
+        }
+    };
+    result.map_err(|error| {
         if matches!(
             error.metric.as_deref(),
             Some("MISSING_SNAPSHOT_MAC" | "MISSING_SNAPSHOT_KEY_ID")
@@ -578,12 +655,13 @@ fn decode_external_blobs(
                 source,
             })
         })?;
-        let snapshot = waproto::codec::syncd_snapshot_decode(&data).map_err(|source| {
+        let snapshot = wa::SyncdSnapshotOwnedView::decode(data).map_err(|source| {
             AppStatePreparationError::new(AppStatePreparationErrorKind::DecodeSnapshot {
                 name,
                 source,
             })
         })?;
+        let snapshot = PatchSnapshot::Downloaded(snapshot);
         if validate {
             validate_snapshot_for_processing(collection, &snapshot)?;
         }
@@ -943,6 +1021,8 @@ impl AppStateProcessor {
 
     async fn persist_mutation_effects(
         &self,
+        collection: &str,
+        version: u64,
         mutations: &[Mutation],
     ) -> Result<(), crate::store::error::StoreError> {
         let Some(persistence) = self.mutation_persistence.as_ref() else {
@@ -958,6 +1038,12 @@ impl AppStateProcessor {
             .collect();
         if !mappings.is_empty() {
             persistence.persist_lid_pn_mappings(mappings).await?;
+        }
+        if collection == WAPatchName::RegularHigh.as_str() {
+            let updates = ordered_wasa_root_mutations(mutations, version);
+            if !updates.is_empty() {
+                persistence.persist_wasa_root_secrets(updates).await?;
+            }
         }
         Ok(())
     }
@@ -1524,7 +1610,8 @@ impl AppStateProcessor {
         } else {
             Vec::new()
         };
-        self.persist_mutation_effects(&mutations).await?;
+        self.persist_mutation_effects(name, version, &mutations)
+            .await?;
         self.backend
             .commit_snapshot_with_labels(
                 name,
@@ -1580,7 +1667,7 @@ impl AppStateProcessor {
         &self,
         pl: &PatchList,
     ) -> Result<HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>, AppStateSyncError> {
-        let key_ids = collect_key_id_refs_from_patch_list(pl.snapshot.as_ref(), &pl.patches);
+        let key_ids = pl.key_id_refs();
         let mut keys = HashMap::with_capacity(key_ids.len());
         for key_id in key_ids {
             match self.get_app_state_key(key_id).await {
@@ -1864,7 +1951,7 @@ impl AppStateProcessor {
         // roll the collection backward. No-op on the benign first-sync path, where snapshots
         // are requested only at version 0.
         let snapshot_fresh = pl.snapshot.as_ref().is_some_and(|snapshot| {
-            let snapshot_version = snapshot.version.as_option().and_then(|v| v.version).unwrap_or(0);
+            let snapshot_version = snapshot.version().unwrap_or(0);
             if snapshot_is_stale(state.version, snapshot_version) {
                 log::warn!(
                     target: "AppState",
@@ -2137,7 +2224,7 @@ impl AppStateProcessor {
         &self,
         pl: &PatchList,
     ) -> crate::store::error::Result<Vec<Vec<u8>>> {
-        let key_ids = collect_key_id_refs_from_patch_list(pl.snapshot.as_ref(), &pl.patches);
+        let key_ids = pl.key_id_refs();
         let mut missing = Vec::with_capacity(key_ids.len());
         for id in key_ids {
             if self.backend.get_sync_key(id).await?.is_none() {
@@ -2149,7 +2236,7 @@ impl AppStateProcessor {
 
     async fn apply_patch_list_snapshot(
         &self,
-        snapshot: wa::SyncdSnapshot,
+        snapshot: PatchSnapshot,
         pl: &mut PatchList,
         keys_map: Arc<HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>>,
         progress: &mut PatchListProgress,
@@ -2191,8 +2278,12 @@ impl AppStateProcessor {
         // Only mark bootstrapped on the snapshot itself when no patches remain in this response;
         // otherwise the last trailing patch commits completeness after all patches land.
         progress.state.bootstrapped |= !pl.has_more_patches && pl.patches.is_empty();
-        self.persist_mutation_effects(&snapshot_result.mutations)
-            .await?;
+        self.persist_mutation_effects(
+            collection_name,
+            progress.state.version,
+            &snapshot_result.mutations,
+        )
+        .await?;
         self.backend
             .commit_snapshot_with_labels(
                 collection_name,
@@ -2264,8 +2355,12 @@ impl AppStateProcessor {
         } else {
             Vec::new()
         };
-        self.persist_mutation_effects(&prepared.result().mutations)
-            .await?;
+        self.persist_mutation_effects(
+            collection_name,
+            prepared.result().state.version,
+            &prepared.result().mutations,
+        )
+        .await?;
         self.backend
             .commit_patch_with_labels(
                 collection_name,
@@ -2651,7 +2746,7 @@ mod future_layout_tests {
         };
         let snapshot = {
             let future = processor.apply_patch_list_snapshot(
-                wa::SyncdSnapshot::default(),
+                wa::SyncdSnapshot::default().into(),
                 &mut pl,
                 keys.clone(),
                 &mut progress,
@@ -2749,7 +2844,7 @@ mod prepared_validation_tests {
             name: WAPatchName::Regular,
             has_more_patches: false,
             patches: vec![],
-            snapshot: Some(snapshot),
+            snapshot: Some(snapshot.into()),
             snapshot_ref: None,
             error: None,
         }
@@ -2860,13 +2955,11 @@ mod prepared_validation_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(metadata_calls.load(Ordering::SeqCst), 1);
         METADATA_VALIDATION_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        let Some(PatchSnapshot::Owned(snapshot)) = &prepared.list().snapshot else {
+            panic!("an inline snapshot must preserve its owned records");
+        };
         assert_eq!(
-            prepared.list().snapshot.as_ref().unwrap().records[0]
-                .value
-                .blob
-                .as_ref()
-                .unwrap()
-                .as_ptr() as usize,
+            snapshot.records[0].value.blob.as_ref().unwrap().as_ptr() as usize,
             ptr
         );
         assert!(
@@ -3129,5 +3222,50 @@ mod prepared_validation_tests {
                 Some(&[(position + 1) as u8][..])
             );
         }
+    }
+
+    #[test]
+    fn wasa_root_secret_action_rejects_non_bot_jids() {
+        let mut act = wa::sync_action_value::WASARootSecretAction::default();
+        act.secrets =
+            vec![wa::sync_action_value::wasa_root_secret_action::RootSecretEntry::default()];
+        let mut val = wa::SyncActionValue::default();
+        val.wasa_root_secret_action = waproto::protobuf::MessageField::some(act);
+
+        for invalid_jid in ["12345@s.whatsapp.net", "12345@lid", "@bot", "not-a-jid"] {
+            let m = Mutation {
+                index: vec!["wasa_root_secret".into(), invalid_jid.into()],
+                operation: wa::syncd_mutation::SyncdOperation::Set,
+                action_value: Some(val.clone()),
+            };
+            assert!(
+                wasa_root_secret_action(&m).is_none(),
+                "expected non-bot JID {invalid_jid} to be rejected"
+            );
+        }
+
+        let valid = Mutation {
+            index: vec!["wasa_root_secret".into(), "1807055946647697@bot".into()],
+            operation: wa::syncd_mutation::SyncdOperation::Set,
+            action_value: Some(val),
+        };
+        let (bot, _) = wasa_root_secret_action(&valid).expect("valid @bot JID should parse");
+        assert_eq!(bot.server, wacore_binary::Server::Bot);
+        assert_eq!(bot.user, "1807055946647697");
+
+        let mut other = valid.clone();
+        other.index[1] = "1807055946647698@bot".into();
+        let ordered = ordered_wasa_root_mutations(&[valid.clone(), other, valid], 12);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|update| update.revision)
+                .collect::<Vec<_>>(),
+            vec![
+                WasaAppStateRevision::mutation(12, 0),
+                WasaAppStateRevision::complete(12),
+                WasaAppStateRevision::complete(12),
+            ]
+        );
     }
 }

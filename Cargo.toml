@@ -129,7 +129,7 @@ itoa = "1"
 # wire-visible and must stay byte-identical with WhatsApp clients.
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
 log = "0.4"
-metrics = "0.24"
+metrics = "0.25"
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
 rand = "0.10"
 serde = { version = "1.0", features = ["derive", "rc"] }
@@ -137,8 +137,8 @@ serde-big-array = "0.5"
 serde_json = { version = "1.0", default-features = false }
 sha1 = { version = "0.11.0", default-features = false }
 sha2 = { version = "0.11.0", default-features = false }
-wasm-encoder = "0.263"
-wasmparser = { version = "0.263", default-features = false, features = ["std", "validate", "features"] }
+wasm-encoder = "0.264"
+wasmparser = { version = "0.264", default-features = false, features = ["std", "validate", "features"] }
 wasmtime = { version = "48.0.11", default-features = false, features = [
     "runtime",
     "anyhow",
@@ -282,6 +282,7 @@ voip-relay-native = [
     "tokio-runtime",
     "tokio/macros",
     "tokio/net",
+    "dep:rcgen",
     "dep:rtc-dtls",
     "dep:rtc-sctp",
     "dep:rtc-datachannel",
@@ -322,6 +323,10 @@ rand = { workspace = true }
 # rather than at compile time. `crypto-ring` (the default) rather
 # than aws-lc-rs because `ring` is already compiled here for rustls, via the websocket transport and
 # the HTTP client, so the media stack costs no new crypto crate.
+# Named directly only to pin the DTLS certificate algorithm (see
+# `dtls_config`). Already in the tree under rtc-dtls, with the same ring
+# backend it selects there.
+rcgen = { version = "0.14", optional = true, default-features = false, features = ["ring"] }
 rtc-datachannel = { version = "=0.21.1", optional = true }
 rtc-dtls = { version = "=0.21.1", optional = true, default-features = false, features = [
     "crypto-ring",
@@ -386,7 +391,10 @@ hkdf = { workspace = true }
 hmac = { workspace = true }
 # Raises real SIGINT/SIGTERM at the current process in the shutdown-signal test.
 libc = "0.2"
-metrics-exporter-prometheus = "0.18"
+# Must track the workspace `metrics` facade line: a recorder installed
+# through a different `metrics` major is a separate global and never sees
+# the counters wacore emits.
+metrics-exporter-prometheus = "0.19"
 # Parses the crate sources in tests/error_surface.rs. Text scanning silently
 # missed error enums whose doc comments carried unbalanced braces.
 syn = { version = "3.0", features = ["full", "visit"] }

@@ -11,7 +11,8 @@ use log;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use wacore::iq::prekeys::{
-    DigestKeyBundleSpec, PreKeyCountSpec, PreKeyFetchReason, PreKeyFetchSpec, PreKeyUploadSpec,
+    DigestKeyBundleSpec, IdentityKeysSpec, PreKeyCountSpec, PreKeyFetchReason, PreKeyFetchSpec,
+    PreKeyUploadSpec,
 };
 use wacore::libsignal::protocol::{IdentityKey, KeyPair, PreKeyBundle, PublicKey};
 use wacore::libsignal::store::record_helpers::encode_pre_key_record_to;
@@ -47,6 +48,7 @@ impl std::fmt::Debug for AdvPrimaryBundleError {
 pub(crate) enum AdvIdentityQueryError {
     Iq(Box<crate::request::IqError>),
     Bundle(Box<AdvPrimaryBundleError>),
+    Identity(Box<wacore::iq::prekeys::IdentityKeyUserError>),
 }
 
 impl std::fmt::Debug for AdvIdentityQueryError {
@@ -61,6 +63,7 @@ impl std::fmt::Display for AdvIdentityQueryError {
         match self {
             Self::Iq(error) => std::fmt::Display::fmt(error, f),
             Self::Bundle(error) => std::fmt::Display::fmt(error, f),
+            Self::Identity(error) => std::fmt::Display::fmt(error, f),
         }
     }
 }
@@ -70,6 +73,7 @@ impl std::error::Error for AdvIdentityQueryError {
         match self {
             Self::Iq(error) => Some(error.as_ref()),
             Self::Bundle(error) => Some(error.as_ref()),
+            Self::Identity(error) => Some(error.as_ref()),
         }
     }
 }
@@ -547,6 +551,7 @@ fn authenticate_cold_primary_bundles(
     outcome: &mut wacore::prekeys::PreKeyFetchOutcome,
     companions: &[Jid],
     primaries: &[Jid],
+    recovered: &std::collections::HashMap<Jid, [u8; 32]>,
     mut authenticate: impl FnMut(&PreKeyBundle) -> Result<IdentityKey, PrimaryIdentityError>,
 ) -> Result<(), PrimaryIdentityError> {
     // Validate every primary before publication. The fetch owns its immutable
@@ -556,10 +561,25 @@ fn authenticate_cold_primary_bundles(
             authenticate(bundle)?;
         }
     }
-    // Do not let a companion certificate replace an omitted primary bundle.
+    // Do not let a companion certificate replace an omitted primary bundle. A
+    // primary whose identity was recovered through the identity query anchors
+    // the companion instead, but only when the bundle's account key is that
+    // recovered key.
     for companion in companions {
         let primary = wacore::types::jid::adv_account_jid(companion);
-        if !outcome.bundles.contains_key(&primary) {
+        if outcome.bundles.contains_key(&primary) {
+            continue;
+        }
+        let anchored = outcome
+            .bundles
+            .get(companion)
+            .and_then(|bundle| bundle.account_identity())
+            .is_some_and(|account| {
+                recovered.get(&primary).is_some_and(|key| {
+                    account.public_key().public_key_bytes().as_slice() == key.as_slice()
+                })
+            });
+        if !anchored {
             outcome.bundles.remove(companion);
         }
     }
@@ -610,6 +630,93 @@ impl Client {
             .await
     }
 
+    /// Cold bootstrap prefers the signed primary bundle: its identity is
+    /// authenticated by the signed pre-key, so it is the anchor a companion
+    /// certificate and a signed device list actually verify against. The
+    /// identity-only query WhatsApp Web uses is unauthenticated, and a
+    /// server can answer it successfully with a key that anchors neither
+    /// (the E2E mock does exactly that for LID primaries), which poisons
+    /// the persisted anchor and leaves every companion message
+    /// unverifiable. Since 2026-12-07 the real server answers the
+    /// single-primary bundle fetch with 400, so a refusal or a malformed
+    /// bundle answer falls back to the identity query. A bundle that fails
+    /// authentication does not: its signature verdict stands. Throttling
+    /// and faults do not fall back either, and when the identity query
+    /// also fails its verdict stands, so a refused contact stays missing.
+    async fn query_account_identity_key(
+        &self,
+        primary: &Jid,
+    ) -> Result<[u8; 32], AdvIdentityQueryError> {
+        match self.query_adv_account_identity(primary, None).await {
+            Ok(key) => Ok(key),
+            Err(error)
+                if matches!(
+                    error,
+                    AdvIdentityQueryError::Bundle(ref bundle)
+                        if matches!(**bundle, AdvPrimaryBundleError::Missing)
+                ) || matches!(
+                    error,
+                    AdvIdentityQueryError::Iq(ref iq)
+                        if matches!(
+                            **iq,
+                            crate::request::IqError::ParseError(_)
+                                | crate::request::IqError::UnexpectedResponseType { .. }
+                                | crate::request::IqError::ServerError {
+                                    code: 400 | 403 | 404 | 406,
+                                    backoff: None,
+                                    ..
+                                }
+                        )
+                ) =>
+            {
+                match self.query_identity_key_only(primary).await {
+                    Ok(key) => Ok(key),
+                    Err(fallback) => {
+                        log::debug!(
+                            "identity-query fallback for {} also failed: {fallback:?}; \
+                             returning its verdict over the bundle error {error:?}",
+                            primary.observe()
+                        );
+                        Err(fallback)
+                    }
+                }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn query_identity_key_only(
+        &self,
+        primary: &Jid,
+    ) -> Result<[u8; 32], AdvIdentityQueryError> {
+        let entries = match self
+            .execute(IdentityKeysSpec::new(vec![primary.clone()]))
+            .await
+        {
+            Ok(entries) => entries,
+            // The IQ names this one contact, so a whole-IQ refusal is a verdict on
+            // it: since 2026-12-07 the server answers some contacts with 400.
+            // A server-directed backoff is throttling, not a verdict.
+            Err(crate::request::IqError::ServerError {
+                code: 400 | 403 | 404 | 406,
+                backoff: None,
+                ..
+            }) => return Err(AdvPrimaryBundleError::Missing.into()),
+            Err(error) => return Err(error.into()),
+        };
+        let entry = entries
+            .into_iter()
+            .find(|entry| entry.jid.to_non_ad() == primary.to_non_ad())
+            .ok_or(AdvPrimaryBundleError::Missing)?;
+        match entry.identity {
+            Ok(identity) => Ok(identity),
+            // Group refresh leaves a refused contact out of the fanout; a
+            // throttled or faulted lookup must fail the send instead.
+            Err(error) if error.is_refusal() => Err(AdvPrimaryBundleError::Missing.into()),
+            Err(error) => Err(AdvIdentityQueryError::Identity(Box::new(error))),
+        }
+    }
+
     /// Fetch and authenticate a primary without installing it. Cold bootstrap
     /// and rotation recovery decide separately whether it may become trusted.
     #[inline(never)]
@@ -624,10 +731,26 @@ impl Client {
                 None => PreKeyFetchSpec::new(vec![primary.clone()]),
             };
             let response = self.execute(spec).await?;
-            let bundle = response
-                .bundles
-                .get(primary)
-                .ok_or(AdvPrimaryBundleError::Missing)?;
+            let Some(bundle) = response.bundles.get(primary) else {
+                // A per-user rejection carries its code: a refusal is a
+                // verdict on this contact, throttling or a fault is not.
+                // Losing the code here would let a 429 masquerade as a
+                // missing primary and spend the identity-query fallback.
+                if let Some(rejected) = response
+                    .rejected
+                    .iter()
+                    .find(|entry| entry.jid.to_non_ad() == primary.to_non_ad())
+                    && !matches!(rejected.code, 400 | 403 | 404 | 406)
+                {
+                    return Err(AdvIdentityQueryError::Identity(Box::new(
+                        wacore::iq::prekeys::IdentityKeyUserError::Server {
+                            code: rejected.code,
+                            text: String::new(),
+                        },
+                    )));
+                }
+                return Err(AdvPrimaryBundleError::Missing.into());
+            };
             Ok(*authenticated_primary_identity(bundle)
                 .map_err(AdvPrimaryBundleError::Invalid)?
                 .public_key()
@@ -674,6 +797,7 @@ impl Client {
                 requested.push(primary);
             }
         }
+        let refetch_reason = reason.clone();
         let spec = match reason {
             Some(r) => PreKeyFetchSpec::with_reason(requested, r),
             None => PreKeyFetchSpec::new(requested),
@@ -690,10 +814,91 @@ impl Client {
             .with_pq_support(pq_support);
 
         let mut outcome = self.execute(spec).await?;
+        // A cold primary the batch explicitly refused leaves its companions
+        // unanchored: the parser needs a stored account key, and the server
+        // has refused the primary bundle since 2026-12-07. Recover the anchor
+        // the way cold bootstrap does (signed bundle, then the identity
+        // query) so those companions can still be keyed this send instead of
+        // waiting for a retry receipt to teach us the session. Only an
+        // explicit per-user refusal spends the extra round trips: a batch
+        // that simply answered without the primary keeps its prompt return.
+        // A refusal keeps the previous drop; any other failure is logged and
+        // also drops only that primary's companions, because the batch
+        // itself already succeeded for every other device.
+        let missing_primaries: Vec<Jid> = bootstrap_primaries
+            .iter()
+            .filter(|primary| {
+                // Only verdict codes spend recovery round trips: throttling
+                // and server faults keep the prompt drop, exactly as the
+                // identity-query fallback in `query_adv_account_identity`
+                // already distinguishes them.
+                !outcome.bundles.contains_key(*primary)
+                    && outcome.rejected.iter().any(|entry| {
+                        entry.jid.device == 0
+                            && entry.jid.to_non_ad() == primary.to_non_ad()
+                            && matches!(entry.code, 400 | 403 | 404 | 406)
+                    })
+            })
+            .cloned()
+            .collect();
+        let mut recovered_identities: std::collections::HashMap<Jid, [u8; 32]> =
+            std::collections::HashMap::new();
+        if !missing_primaries.is_empty() {
+            use futures::StreamExt as _;
+            let recovered: Vec<(Jid, Result<[u8; 32], AdvIdentityQueryError>)> =
+                futures::stream::iter(missing_primaries)
+                    .map(|primary| async move {
+                        // The shared bootstrap permit bounds recovery across
+                        // concurrent sends, not just within this call; the
+                        // per-call buffer below only caps this call's fan-in.
+                        let _query = self.adv_bootstrap().queries.acquire().await;
+                        let result = self.query_account_identity_key(&primary).await;
+                        (primary, result)
+                    })
+                    .buffer_unordered(ADV_BOOTSTRAP_CONCURRENCY)
+                    .collect()
+                    .await;
+            for (primary, result) in recovered {
+                match result {
+                    Ok(key) => {
+                        // A conflict with an already-stored alias is local
+                        // to this primary: its companions stay unkeyed this
+                        // round, but independent recipients in the batch
+                        // keep their bundles. The hard error stays reserved
+                        // for fetched bundles below, where the identity
+                        // changed under a bundle we were about to trust.
+                        if !self
+                            .persist_adv_bootstrap_identity_in_epoch(
+                                &primary,
+                                &key,
+                                bootstrap_epoch,
+                            )
+                            .await?
+                        {
+                            log::debug!(
+                                "cold primary identity recovery for {} conflicts with a \
+                                 stored alias; its companions stay unkeyed this round",
+                                primary.observe()
+                            );
+                            continue;
+                        }
+                        recovered_identities.insert(primary, key);
+                    }
+                    Err(error) => {
+                        log::debug!(
+                            "cold primary identity recovery for {} failed: {error:?}; \
+                             its companions stay unkeyed this round",
+                            primary.observe()
+                        );
+                    }
+                }
+            }
+        }
         authenticate_cold_primary_bundles(
             &mut outcome,
             &cold_companions,
             &bootstrap_primaries,
+            &recovered_identities,
             authenticated_primary_identity,
         )?;
         // Remember every cold account anchor before returning companions, even
@@ -713,6 +918,67 @@ impl Client {
                     .await?
                 {
                     return Err(PreKeyFetchError::PrimaryIdentityChanged);
+                }
+            }
+        }
+        // Companions whose primary was recovered but whose bundle the parser
+        // dropped for want of an anchor get one re-fetch now that the anchor
+        // is stored, with the recovered keys as the parser fallback. Best
+        // effort: a refused re-fetch leaves them dropped, as before.
+        let missing_companions: Vec<Jid> = cold_companions
+            .iter()
+            .filter(|companion| {
+                !outcome.bundles.contains_key(*companion)
+                    && recovered_identities
+                        .contains_key(&wacore::types::jid::adv_account_jid(companion))
+            })
+            .cloned()
+            .collect();
+        if !missing_companions.is_empty() {
+            let anchors: std::collections::HashMap<Jid, [u8; 32]> = missing_companions
+                .iter()
+                .map(|companion| {
+                    (
+                        companion.clone(),
+                        recovered_identities[&wacore::types::jid::adv_account_jid(companion)],
+                    )
+                })
+                .collect();
+            let spec = match &refetch_reason {
+                Some(reason) => {
+                    PreKeyFetchSpec::with_reason(missing_companions.clone(), reason.clone())
+                }
+                None => PreKeyFetchSpec::new(missing_companions.clone()),
+            }
+            .with_account_identities(anchors);
+            match self.execute(spec).await {
+                Ok(refetched) => {
+                    for (jid, bundle) in refetched.bundles {
+                        if missing_companions.contains(&jid) {
+                            // A working bundle supersedes the first batch's
+                            // refusal for this device; leaving the stale
+                            // rejection would read as unregistered downstream
+                            // and cost the user their cached device list.
+                            outcome.rejected.retain(|entry| entry.jid != jid);
+                            outcome.bundles.insert(jid, bundle);
+                        }
+                    }
+                    for rejected in refetched.rejected {
+                        if missing_companions.contains(&rejected.jid) {
+                            // The refetch verdict replaces the first batch's
+                            // for this device, code included: keeping the
+                            // stale entry would hide a 406 behind an earlier
+                            // 404 (or the reverse) from downstream handling.
+                            outcome.rejected.retain(|entry| entry.jid != rejected.jid);
+                            outcome.rejected.push(rejected);
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::debug!(
+                        "companion re-fetch after primary identity recovery failed: {error:?}; \
+                         those companions stay unkeyed this round"
+                    );
                 }
             }
         }
@@ -886,7 +1152,7 @@ impl Client {
             return Ok(identity);
         }
         let epoch = self.signal_cache.identity_continuity.primary_snapshot();
-        let key = self.query_adv_account_identity(primary, None).await?;
+        let key = self.query_account_identity_key(primary).await?;
         drop(query);
         let address = primary.to_protocol_address();
         let lock = self.session_lock_for(address.as_str()).await;
@@ -2115,7 +2381,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn adv_bootstrap_authenticates_primary_prekeys_before_persisting_trust() {
+    async fn adv_bootstrap_fetches_primary_identity_before_persisting_trust() {
         use wacore::iq::prekeys::PreKeyBundleUserNode;
         use wacore::libsignal::protocol::{IdentityKey, KeyPair, PreKeyBundle};
         use wacore::protocol::ProtocolNode;
@@ -2210,6 +2476,8 @@ mod tests {
                 IdentityKey::new(account.public_key),
             )
             .unwrap();
+            // The invalid iteration sends the signature-corrupted bundle:
+            // authentication failure must not spend the identity fallback.
             let user = PreKeyBundleUserNode::from_bundle(primary.clone(), &bundle, None)
                 .unwrap()
                 .into_node();
@@ -2275,6 +2543,11 @@ mod tests {
                     "warm trust must not fetch another primary bundle"
                 );
             } else {
+                assert_eq!(
+                    transport.sent_count(),
+                    1,
+                    "an unauthenticated bundle must not spend the identity fallback"
+                );
                 assert!(
                     persisted.is_none(),
                     "invalid signatures must not persist trust"

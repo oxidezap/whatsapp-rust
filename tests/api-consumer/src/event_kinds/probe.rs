@@ -87,7 +87,9 @@ fn disposition(kind: EventKind) -> Option<bool> {
         | ReachoutTimelockUpdate
         | UnarchiveChatsSettingUpdate
         | ScheduledMessageRevealed
-        | ScheduledMessagePosted => Some(false),
+        | ScheduledMessagePosted
+        | ChatThemeUpdate
+        | NoteEditUpdate => Some(false),
         _ => None,
     }
 }

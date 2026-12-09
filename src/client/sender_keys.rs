@@ -10,15 +10,25 @@ use super::Client;
 pub(crate) struct RetryRecord {
     pub(crate) message: wa::Message,
     pub(crate) scheduled: Option<crate::features::scheduled::ScheduledRetry>,
+    pub(crate) history: Option<crate::retry::HistoryPayloadProvenance>,
     pub(crate) consumed: bool,
 }
 
 impl RetryRecord {
     fn decode(bytes: &[u8]) -> Result<Self, waproto::protobuf::DecodeError> {
-        let (scheduled, payload) = crate::features::scheduled::ScheduledRetry::split(bytes);
+        let (scheduled, history, payload) =
+            match crate::retry::HistoryPayloadProvenance::split(bytes) {
+                Some((history, payload)) => (None, Some(history), payload),
+                None => {
+                    let (scheduled, payload) =
+                        crate::features::scheduled::ScheduledRetry::split(bytes);
+                    (scheduled, None, payload)
+                }
+            };
         Ok(Self {
             message: waproto::codec::message_decode(payload)?,
             scheduled,
+            history,
             consumed: false,
         })
     }
@@ -405,6 +415,11 @@ impl Client {
         consume: bool,
     ) -> Option<(RetryRecord, Option<Jid>)> {
         let primary_key = self.make_chat_message_id(to, id).await;
+        if let Some(bytes) = self.pending_history_retry_bytes(to, id, consume).await
+            && let Ok(record) = RetryRecord::decode(&bytes)
+        {
+            return Some((record, None));
+        }
         if let Some(msg) = self.retry_by_key(&primary_key, consume).await {
             return Some((msg, None));
         }
@@ -617,6 +632,9 @@ impl Client {
         id: &str,
     ) -> Option<std::sync::Arc<Vec<u8>>> {
         let primary_key = self.make_chat_message_id(to, id).await;
+        if let Some(bytes) = self.pending_history_retry_bytes(to, id, false).await {
+            return Some(bytes);
+        }
         if let Some(bytes) = self.recent_message_bytes_by_key(&primary_key).await {
             return Some(bytes);
         }

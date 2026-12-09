@@ -168,7 +168,11 @@ static BUILT_IN_PROVIDER: std::sync::LazyLock<Arc<CryptoProvider>> =
     std::sync::LazyLock::new(|| {
         #[cfg(feature = "aws-lc-rs")]
         let provider = rustls::crypto::aws_lc_rs::default_provider();
+        // rustls deprecated the ring provider for lacking post-quantum
+        // algorithms; ring stays the default here and aws-lc-rs is the
+        // opt-in provider that provides them.
         #[cfg(all(feature = "ring", not(feature = "aws-lc-rs")))]
+        #[allow(deprecated)]
         let provider = rustls::crypto::ring::default_provider();
         Arc::new(provider)
     });
@@ -337,10 +341,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Transport for WsTranspo
     }
 }
 
-/// Reads at or above this size are moved out of the WebSocket codec's buffer
-/// into their own allocation before handoff.
+/// Shared reads at or above this size get their own allocation before handoff.
 ///
-/// tokio-websockets cuts each message out of its long-lived read buffer
+/// tokio-websockets cuts each unfragmented message out of its read buffer
 /// (`BytesMut::split_to`, which always promotes the buffer to shared), so the
 /// `Bytes` inside a message is a shared view into it: `FrameDecoder::feed_owned`
 /// could never adopt such a read (`Bytes::try_into_mut` fails while the codec
@@ -349,7 +352,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Transport for WsTranspo
 /// it — alive until the read loop got around to that copy. Moving a large read
 /// into its own `Vec` hands the decoder a uniquely-owned buffer it adopts with
 /// no further copy, and drops the shared view here so the codec reuses its
-/// buffer for the next read.
+/// buffer for the next read. A reassembled WebSocket message can already own
+/// its buffer and can be handed off directly.
 ///
 /// Reads below this size keep the zero-copy shared handoff: the decoder copies
 /// those into its amortized chunk buffer regardless, so a `Vec` here would add
@@ -366,10 +370,11 @@ const ADOPT_THRESHOLD: usize = 1024;
 /// reads keep the zero-copy shared view (copied into the decoder's chunk
 /// buffer regardless). Rationale on [`ADOPT_THRESHOLD`].
 fn handoff_bytes(payload: tokio_websockets::Payload) -> Bytes {
-    if payload.len() >= ADOPT_THRESHOLD {
-        Bytes::from(payload.to_vec())
+    let bytes = Bytes::from(payload);
+    if bytes.len() >= ADOPT_THRESHOLD && !bytes.is_unique() {
+        Bytes::from(bytes.to_vec())
     } else {
-        Bytes::from(payload)
+        bytes
     }
 }
 
@@ -784,6 +789,15 @@ mod tests {
             bytes.try_into_mut().is_ok(),
             "a large read must be adoptable by feed_owned"
         );
+    }
+
+    #[test]
+    fn large_owned_reads_keep_the_original_allocation() {
+        let backing = Bytes::from(vec![0xA5u8; ADOPT_THRESHOLD * 4]);
+        let original = backing.as_ptr();
+        let bytes = handoff_bytes(tokio_websockets::Payload::from(backing));
+        assert_eq!(bytes.as_ptr(), original);
+        assert!(bytes.try_into_mut().is_ok());
     }
 
     /// Small reads keep the shared handoff: the decoder copies them into its

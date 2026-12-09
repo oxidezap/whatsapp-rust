@@ -758,6 +758,64 @@ impl Client {
         self.get_user_devices_cached_first(jids, true).await
     }
 
+    /// Primary wids for group participants the sync left without devices.
+    /// WA Web's fanout list keeps the primary wid for such a user
+    /// (`WAWebDBDeviceListFanout.getFanOutList`), so the send still attempts
+    /// the `<key reason="identity">` fetch the retry path uses instead of
+    /// dropping the member until a retry receipt arrives. Only a user with
+    /// no stored account identity in either namespace qualifies: a stored
+    /// anchor means trust state exists to conflict with, and those users
+    /// stay out exactly as the conflict rejection left them.
+    async fn group_primary_fallback_devices(&self, candidates: Vec<Jid>) -> Vec<Jid> {
+        use futures::StreamExt as _;
+        let mut fallbacks: Vec<Jid> = futures::stream::iter(candidates)
+            .map(|user| async move {
+                match self.device_list_account_identity(&user).await {
+                    Ok(None) => Some(user.to_non_ad()),
+                    _ => None,
+                }
+            })
+            .buffer_unordered(16)
+            .filter_map(|fallback| async move { fallback })
+            .collect()
+            .await;
+        wacore::types::jid::sort_dedup_by_user(&mut fallbacks);
+        fallbacks
+    }
+
+    /// The unresolved requested users worth a primary fallback: a user
+    /// namespace with devices in this addressing form, and none resolved yet.
+    fn group_primary_fallback_candidates(requested: &[Jid], devices: &[Jid]) -> Vec<Jid> {
+        // Same account means same user in the same namespace family: a PN
+        // participant and a LID participant can carry the same digit string
+        // under different servers, and neither resolves the other.
+        fn same_account(a: &Jid, b: &Jid) -> bool {
+            use wacore_binary::Server;
+            a.user == b.user
+                && matches!(
+                    (a.server, b.server),
+                    (Server::Pn | Server::Hosted, Server::Pn | Server::Hosted)
+                        | (
+                            Server::Lid | Server::HostedLid,
+                            Server::Lid | Server::HostedLid
+                        )
+                )
+        }
+        requested
+            .iter()
+            .filter(|user| {
+                matches!(
+                    user.server,
+                    wacore_binary::Server::Pn
+                        | wacore_binary::Server::Lid
+                        | wacore_binary::Server::Hosted
+                        | wacore_binary::Server::HostedLid
+                ) && !devices.iter().any(|device| same_account(device, user))
+            })
+            .cloned()
+            .collect()
+    }
+
     async fn get_user_devices_cached_first(
         &self,
         jids: Vec<Jid>,
@@ -782,11 +840,13 @@ impl Client {
                 jids_to_fetch.len()
             );
             let requested = jids_to_fetch.len();
+            let unresolved = jids_to_fetch.clone();
             let fetched = if group {
-                self.fetch_group_user_devices(
+                // Keep the group-only sync out of the future carried by DM device lookups.
+                Box::pin(self.fetch_group_user_devices(
                     jids_to_fetch,
                     crate::cache::Freshness::CachePreferred,
-                )
+                ))
                 .await?
             } else {
                 self.fetch_user_devices(jids_to_fetch).await?
@@ -800,6 +860,13 @@ impl Client {
             self.remove_superseded_cached_devices(&mut all_devices, &fetched)
                 .await;
             all_devices.extend(fetched);
+            if group {
+                // After `complete` is settled: a primary fallback is still a
+                // partial view and must not be memoized as complete.
+                let candidates = Self::group_primary_fallback_candidates(&unresolved, &all_devices);
+                let fallbacks = self.group_primary_fallback_devices(candidates).await;
+                all_devices.extend(fallbacks);
+            }
             return Ok((all_devices, complete));
         }
 
@@ -825,8 +892,13 @@ impl Client {
         &self,
         jids: Vec<Jid>,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
-        self.fetch_group_user_devices(jids, crate::cache::Freshness::Refresh)
-            .await
+        let mut devices = self
+            .fetch_group_user_devices(jids.clone(), crate::cache::Freshness::Refresh)
+            .await?;
+        let candidates = Self::group_primary_fallback_candidates(&jids, &devices);
+        let fallbacks = self.group_primary_fallback_devices(candidates).await;
+        devices.extend(fallbacks);
+        Ok(devices)
     }
 
     async fn fetch_group_user_devices(
@@ -3512,6 +3584,15 @@ mod tests {
                 .sources()
                 .any(|cause| cause.is::<CachedAdvIdentityError>())
         );
+        let throttled = AdvBootstrapError::Shared(Arc::new(AdvBootstrapError::Query(
+            AdvIdentityQueryError::Identity(Box::new(
+                wacore::iq::prekeys::IdentityKeyUserError::Server {
+                    code: 429,
+                    text: "rate-overlimit".into(),
+                },
+            )),
+        )));
+        assert!(!is_group_identity_rejection(&throttled));
     }
 
     /// Sign fictitious key-index details with the shared test account.

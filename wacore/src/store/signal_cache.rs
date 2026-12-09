@@ -998,6 +998,20 @@ struct SessionStoreState {
 }
 
 impl SessionStoreState {
+    fn has_pending_wire_session(
+        &self,
+        devices: &[wacore_binary::Jid],
+        resolved: &[wacore_binary::Jid],
+    ) -> bool {
+        use crate::types::jid::{JidExt, make_reusable_protocol_address};
+
+        let mut address = make_reusable_protocol_address();
+        devices.iter().chain(resolved).any(|jid| {
+            jid.reset_protocol_address(&mut address);
+            self.reservation_pending.contains(address.as_str())
+        })
+    }
+
     fn collect_flush_records(&self) -> SessionFlush {
         let mut batch = Vec::with_capacity(self.dirty.len());
         let mut versions = Vec::with_capacity(self.dirty.len());
@@ -3386,18 +3400,70 @@ impl SignalStoreCache {
     /// Answered from the gates' flags so the common (open) case does not take
     /// either store lock.
     pub async fn needs_pre_wire_flush(&self) -> bool {
+        if let Some(needs_flush) = self.try_needs_pre_wire_flush() {
+            return needs_flush;
+        }
+        drop(self.lock_sessions().await);
+        self.wire_gates_raised()
+    }
+
+    /// Return the global gate decision when no deferred restore needs draining.
+    pub fn try_needs_pre_wire_flush(&self) -> Option<bool> {
         if self.wire_gates_raised() {
-            return true;
+            return Some(true);
         }
         // A restore that could not take the sessions lock is still holding its
         // record, and with it any lease that record raised. Only the drain in
         // `lock_sessions` moves it into the gate, so a queued restore is the
         // one state the flags cannot describe.
         if self.has_pending_session_restores.load(Ordering::Acquire) {
-            drop(self.lock_sessions().await);
-            return self.wire_gates_raised();
+            return None;
         }
-        false
+        Some(false)
+    }
+
+    /// A memoized DM fanout can encrypt under either the original device
+    /// address or its resolved LID. Check both, including own companions,
+    /// since a missing LID session can fall back to the original address.
+    /// A deferred restore or a contended lock needs the async check.
+    pub fn try_needs_pre_wire_flush_for_dm(
+        &self,
+        devices: &crate::send::ResolvedDmDevices,
+    ) -> Option<bool> {
+        let resolved = Self::dm_signal_addresses(devices)?;
+        let pending_gate = self.wire_gates[SESSION_WIRE_GATE].load(Ordering::Acquire);
+        if self.has_pending_session_restores.load(Ordering::Acquire) {
+            return None;
+        }
+        if !pending_gate {
+            return Some(false);
+        }
+        let state = self.sessions.try_lock()?;
+        if self.has_pending_session_restores.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(state.has_pending_wire_session(devices.devices(), resolved))
+    }
+
+    /// Slow path for a contended session cache, pending restores, or a DM
+    /// without memoized addressing.
+    pub async fn needs_pre_wire_flush_for_dm(
+        &self,
+        devices: &crate::send::ResolvedDmDevices,
+    ) -> bool {
+        let Some(resolved) = Self::dm_signal_addresses(devices) else {
+            return self.needs_pre_wire_flush().await;
+        };
+        self.lock_sessions()
+            .await
+            .has_pending_wire_session(devices.devices(), resolved)
+    }
+
+    fn dm_signal_addresses(
+        devices: &crate::send::ResolvedDmDevices,
+    ) -> Option<&[wacore_binary::Jid]> {
+        let resolved = devices.signal_addressing()?.encryption();
+        (resolved.len() == devices.devices().len()).then_some(resolved)
     }
 
     /// `Acquire` pairs with the gates' `Release` publish: observing a lowered
@@ -6792,6 +6858,49 @@ mod pre_wire_gate_tests {
         let mut record = SenderKeyRecord::new_empty();
         record.mark_wire_gated();
         record
+    }
+
+    #[tokio::test]
+    async fn dm_wire_gate_checks_aliases_and_defers_when_the_cache_is_locked() {
+        use crate::send::{DmSignalAddressing, ResolvedDmDevices};
+        use crate::types::jid::JidExt;
+
+        let cache = SignalStoreCache::new();
+        let peer = wacore_binary::Jid::new("12025550113", wacore_binary::Server::Pn);
+        let lid = wacore_binary::Jid::new("100000000000013", wacore_binary::Server::Lid);
+        let own = wacore_binary::Jid::new("12025550114", wacore_binary::Server::Pn);
+        let devices = ResolvedDmDevices::new(vec![peer.clone()], &own, None);
+        assert!(
+            devices
+                .signal_addressing_or_init(DmSignalAddressing::new(
+                    vec![lid.clone()],
+                    vec![lid.clone()],
+                ))
+                .is_ok()
+        );
+
+        let lock = cache.sessions.lock().await;
+        assert_eq!(cache.try_needs_pre_wire_flush_for_dm(&devices), Some(false));
+        drop(lock);
+
+        cache
+            .put_session(&addr("12025550119"), leased_record())
+            .await;
+        let lock = cache.sessions.lock().await;
+        assert_eq!(cache.try_needs_pre_wire_flush_for_dm(&devices), None);
+        drop(lock);
+        assert!(!cache.needs_pre_wire_flush_for_dm(&devices).await);
+
+        cache
+            .put_session(&peer.to_protocol_address(), leased_record())
+            .await;
+        assert_eq!(cache.try_needs_pre_wire_flush_for_dm(&devices), Some(true));
+        cache.flush(&InMemoryBackend::new()).await.unwrap();
+
+        cache
+            .put_session(&lid.to_protocol_address(), leased_record())
+            .await;
+        assert_eq!(cache.try_needs_pre_wire_flush_for_dm(&devices), Some(true));
     }
 
     #[tokio::test]

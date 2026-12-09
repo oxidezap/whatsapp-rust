@@ -5,6 +5,7 @@ mod bots;
 mod business;
 pub(crate) mod call_log;
 pub(crate) mod chat_actions;
+mod chat_theme;
 mod chatstate;
 mod comments;
 mod community;
@@ -14,7 +15,10 @@ mod events;
 pub(crate) mod favorites;
 mod group_history;
 mod groups;
-pub(crate) use groups::{GroupMetadataRegistry, group_history_audience_is_current};
+pub(crate) use groups::GroupHistorySendContext;
+pub(crate) use groups::{
+    GroupMetadataRegistry, group_history_audience_is_current, notice_receivers_are_current,
+};
 pub(crate) mod labels;
 mod media_reupload;
 pub mod message_edit;
@@ -22,6 +26,7 @@ mod mex;
 #[cfg(feature = "mobile-core")]
 mod mobile_api;
 pub(crate) mod newsletter;
+pub(crate) mod notes;
 #[cfg(test)]
 mod picture_mutation_tests;
 mod pictures;
@@ -63,6 +68,9 @@ pub use chat_actions::{
     SyncActionMessageRange, message_range,
 };
 
+pub use chat_theme::{ChatThemeError, ChatThemes};
+pub use wacore::types::chat_theme::{ChatTheme, ChatThemeValidationError, ChatWallpaper};
+
 pub use community::{
     Community, CommunityConfigurationStep, CommunityError, CommunitySubgroup,
     CreateCommunityOptions, CreateCommunityResult, CreateSubgroupOptions, LinkSubgroupOptions,
@@ -85,8 +93,14 @@ pub use contacts::{
 
 pub use events::{CreatedEvent, EventCreationParams, EventRef, EventResponseType, Events};
 
-pub(crate) use group_history::group_history_bundle_fits_current_limits;
+#[cfg(test)]
+pub(crate) use group_history::GroupHistoryLimits;
 pub use group_history::{GroupHistoryRetryToken, GroupHistoryShareOutcome, GroupHistorySkipReason};
+pub(crate) use group_history::{GroupHistoryShareKind, group_history_bundle_deadline};
+pub(crate) use groups::{
+    account_matches_owner, group_history_post_join_deadline, group_participant_matches_jid,
+    post_join_history_join_deadline,
+};
 
 pub use groups::{
     CreateGroupResult, GroupAppealStatus, GroupCreateOptions, GroupDescription,

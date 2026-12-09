@@ -374,6 +374,11 @@ impl Client {
     pub async fn memory_report(&self) -> MemoryReport {
         use wacore::stats::{CollectionStats, HeapSize};
 
+        let (wasa_roots, wasa_pending_updates, wasa_history_entries, wasa_locks) = self
+            .wasa
+            .get()
+            .map(Box::as_ref)
+            .map_or((0, 0, 0, 0), wasa::WasaRootManager::memory_counts);
         let (signal_sessions, signal_identities, signal_sender_keys) =
             self.signal_cache.memory_stats().await;
         let lid_pn = self.lid_pn_cache.memory_stats().await;
@@ -392,11 +397,9 @@ impl Client {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .len();
-        let history_payload_ids = self
-            .history_payload_ids
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .len() as u64;
+        let history_payload_ids = self.history_payload_ids.get().map_or(0, |registry| {
+            registry.lock().unwrap_or_else(|p| p.into_inner()).len() as u64
+        });
 
         // `get()`, not `get_group_cache()`: a report must not be what builds the
         // cache, so an un-warmed client still reports zero entries.
@@ -595,6 +598,10 @@ impl Client {
             .unwrap_or_default();
 
         MemoryReport {
+            wasa_roots,
+            wasa_pending_updates,
+            wasa_history_entries,
+            wasa_locks,
             group_cache,
             device_registry_cache: self.device_registry_cache.memory_stats().await,
             lid_pn_lid_entries: lid_pn.lid,

@@ -44,12 +44,13 @@ pub mod test_util;
 
 pub use edge_routing::{
     EdgeRoutingError, MAX_EDGE_ROUTING_LEN, build_edge_routing_preintro, build_handshake_header,
+    handshake_header,
 };
 pub use error::{NoiseError, Result};
 pub use handshake::{
-    HandshakeError, HandshakeUtils, IkFallbackInputs, IkHandshakeOutcome, IkHandshakeState,
-    IkServerHelloOutcome, NoiseCertPolicy, NoiseHandshake, Result as HandshakeResult,
-    VerifiedServerCertChain, WA_CERT_PUB_KEY, XxFallbackHandshakeState, XxHandshakeOutcome,
-    XxHandshakeState,
+    HandshakeError, HandshakeUtils, IkAwaitingServerHello, IkFallbackInputs, IkHandshakeOutcome,
+    IkHandshakeState, IkServerHelloOutcome, NoiseCertPolicy, NoiseHandshake,
+    Result as HandshakeResult, VerifiedServerCertChain, WA_CERT_PUB_KEY, XxClientFinish,
+    XxFallbackHandshakeState, XxHandshakeOutcome, XxHandshakeState,
 };
 pub use state::{NoiseCipher, NoiseKeys, NoiseState, generate_iv};

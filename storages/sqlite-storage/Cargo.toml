@@ -62,6 +62,10 @@ gloo-timers = { version = "0.4", features = ["futures"] }
 
 # `js` selects the browser host hooks.
 # 0.6.3 bundles SQLite 3.54.1, the first line fixed for RUSTSEC-2026-0459.
+# Held below 0.7: Diesel 2.4 caps its sqlite-wasm-rs range at <0.7, so a
+# 0.7 edge here stops unifying with Diesel's copy (the feature selection
+# above is the whole point of this edge) and splits the graph into two
+# sqlite-wasm-rs versions. Bump by hand once Diesel accepts 0.7.
 [target.'cfg(all(target_family = "wasm", target_os = "unknown"))'.dependencies]
 sqlite-wasm-rs = { version = "0.6.3", default-features = false, features = ["wasm-bindgen"], optional = true }
 

@@ -11031,6 +11031,94 @@ fn enc_payload_from_ciphertext(ct: &CiphertextMessage) -> EncPayload {
     EncPayload::from_node_ref(&enc.as_node_ref(), 0).expect("ciphertext payload")
 }
 
+#[tokio::test]
+async fn wasa_root_storage_failure_keeps_the_signal_carrier_retryable() {
+    use crate::store::release::tests::ProbeBackend;
+    use wacore::libsignal::protocol::SessionStore;
+
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (mut backend, _) = ProbeBackend::new();
+    backend.fail_before_method = Some(("apply_wasa_root_update", Arc::clone(&failed)));
+    let client = crate::test_utils::create_test_client_with_backend(Arc::new(backend)).await;
+    let (bundle, bob) = bobs_prekey_bundle(&client).await;
+    let bob_addr = bob.to_protocol_address();
+    let mut sender = AlicePeer::new("100000000000002:1@lid").await;
+    sender.install_bob_session(&bob_addr, &bundle).await;
+
+    let bot = format!("{}@bot", crate::client::MUSE_BOT_USER);
+    let mut root = wa::message::RootSecretDistributeMessage::default();
+    root.chat_jid = Some(bot.clone());
+    let mut context = wa::MessageContextInfo::default();
+    context.message_secret = Some(vec![7; 32]);
+    let mut msg = wa::Message::default();
+    msg.root_secret_distribute_message = waproto::protobuf::MessageField::some(root);
+    msg.message_context_info = waproto::protobuf::MessageField::some(context);
+    let info = Arc::new(MessageInfo {
+        id: "ROOT-REPLAY".into(),
+        timestamp: wacore::time::Timestamp::from_secs(100).unwrap(),
+        source: crate::types::message::MessageSource {
+            is_from_me: true,
+            chat: sender.jid.to_non_ad(),
+            sender: sender.jid.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let ciphertext = sender
+        .encrypt(&bob_addr, &MessageUtils::encode_and_pad(&msg))
+        .await;
+    let (recorder, _leases) = watch_enc_outcomes(&client);
+    let receive = |payloads| {
+        client.clone().process_session_enc_batch(
+            payloads,
+            &info,
+            &sender.jid,
+            DecryptFailMode::Show,
+        )
+    };
+    let rejected = receive(vec![
+        enc_payload_from_ciphertext(&ciphertext),
+        enc_payload_at("msg", vec![0; 40], 1),
+    ])
+    .await;
+    assert!(rejected.recovery_deferred);
+    assert!(!rejected.decrypted);
+    assert_eq!(
+        recorder.failures(),
+        vec![
+            (
+                0,
+                Some("pkmsg".into()),
+                EncDecryptFailureReason::StorageFailure
+            ),
+            (1, Some("msg".into()), EncDecryptFailureReason::NotAttempted),
+        ]
+    );
+    assert!(
+        !client
+            .signal_adapter()
+            .session_store
+            .has_session(&sender.address)
+            .await
+            .unwrap()
+    );
+    assert!(client.wasa().cached(&bot).is_none());
+
+    client.wasa().clear_cache(&bot);
+    failed.store(false, Ordering::SeqCst);
+    let replayed = receive(vec![enc_payload_from_ciphertext(&ciphertext)]).await;
+    assert!(replayed.decrypted);
+    assert!(!replayed.duplicate);
+    let stored = client
+        .persistence_manager
+        .backend()
+        .get_wasa_active_root_with_secret(&bot)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state.active.unwrap().root_id, "ROOT-REPLAY");
+}
+
 fn skmsg_payload_from_bytes(bytes: Vec<u8>) -> EncPayload {
     let enc = NodeBuilder::new("enc")
         .attr("type", "skmsg")
@@ -13199,6 +13287,145 @@ async fn app_state_sync_key_share_honored_only_from_self() {
             .await
             .contains_key(key_id.as_slice()),
         "a stored key must become requestable again if it is later lost"
+    );
+}
+
+/// A `CHAT_THEME_SETTING` protocol message dispatches the typed
+/// `ChatThemeUpdate` event in addition to the generic message delivery;
+/// a clear carries no theme, a payload-free type dispatches nothing, and
+/// a newsletter chat is not a shared-theme surface.
+#[tokio::test]
+async fn chat_theme_setting_dispatches_typed_event_additively() {
+    use wacore::messages::MessageUtils;
+    use wacore::types::chat_theme::{ChatTheme, ChatWallpaper};
+    use wacore::types::events::Event;
+
+    let client = crate::test_utils::create_test_client().await;
+    ensure_bob_paired(&client).await;
+    let (handler, events) = wacore::types::events::ChannelEventHandler::new();
+    client.core.event_bus.subscribe_handler(handler).detach();
+
+    let theme = ChatTheme::color_scheme("Emerald").with_wallpaper(ChatWallpaper::Stock {
+        stock_image_id: "00002".into(),
+        dim_level: Some(0.5),
+    });
+    let set_msg = wacore::send::build_chat_theme_message(&theme, 1_766_847_151_123).unwrap();
+    let theme1_info = Arc::new(create_test_message_info(
+        "120363000000000001@g.us",
+        "THEME1",
+        "5510000@s.whatsapp.net",
+    ));
+    // Delivered twice: the resend takes the duplicate path and must not
+    // re-publish the typed event.
+    for _ in 0..2 {
+        client
+            .handle_decrypted_plaintext(
+                "msg",
+                MessageUtils::encode_and_pad(&set_msg),
+                2,
+                0,
+                Default::default(),
+                &theme1_info,
+            )
+            .await
+            .unwrap();
+    }
+
+    let clear_msg = wacore::send::build_clear_chat_theme_message(1_766_847_152_000);
+    let info = create_test_message_info(
+        "120363000000000001@g.us",
+        "THEME2",
+        "5510000@s.whatsapp.net",
+    );
+    client
+        .handle_decrypted_plaintext(
+            "msg",
+            MessageUtils::encode_and_pad(&clear_msg),
+            2,
+            0,
+            Default::default(),
+            &Arc::new(info),
+        )
+        .await
+        .unwrap();
+
+    // Type without the setting payload: no typed event.
+    let mut bare = wa::Message::default();
+    bare.protocol_message = waproto::protobuf::MessageField::some({
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.r#type = Some(wa::message::protocol_message::Type::ChatThemeSetting);
+        protocol
+    });
+    let info = create_test_message_info(
+        "120363000000000001@g.us",
+        "THEME3",
+        "5510000@s.whatsapp.net",
+    );
+    client
+        .handle_decrypted_plaintext(
+            "msg",
+            MessageUtils::encode_and_pad(&bare),
+            2,
+            0,
+            Default::default(),
+            &Arc::new(info),
+        )
+        .await
+        .unwrap();
+
+    // Newsletter chat: not a shared-theme surface.
+    let info = create_test_message_info(
+        "120363000000000001@newsletter",
+        "THEME4",
+        "5510000@s.whatsapp.net",
+    );
+    client
+        .handle_decrypted_plaintext(
+            "msg",
+            MessageUtils::encode_and_pad(&set_msg),
+            2,
+            0,
+            Default::default(),
+            &Arc::new(info),
+        )
+        .await
+        .unwrap();
+
+    let mut updates = Vec::new();
+    let mut message_ids = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match &*event {
+            Event::ChatThemeUpdate(update) => updates.push((**update).clone()),
+            Event::Messages(_) => {
+                message_ids.extend(event.messages().map(|m| m.info.id.to_string()))
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        updates.len(),
+        2,
+        "only the group set + clear dispatch, once each"
+    );
+    assert_eq!(
+        client.stats().messages_suppressed_duplicate,
+        1,
+        "the setting resend was suppressed"
+    );
+    let set = &updates[0];
+    assert_eq!(set.chat.to_string(), "120363000000000001@g.us");
+    assert_eq!(set.sender.to_string(), "5510000@s.whatsapp.net");
+    assert_eq!(set.message_id.as_str(), "THEME1");
+    assert_eq!(set.setting_timestamp_ms, Some(1_766_847_151_123));
+    assert!(!set.clear_theme);
+    assert_eq!(set.theme, Some(theme));
+    assert!(!set.is_from_me);
+    let clear = &updates[1];
+    assert!(clear.clear_theme);
+    assert_eq!(clear.theme, None);
+    assert!(
+        message_ids.iter().any(|id| id == "THEME1"),
+        "generic delivery is additive, not suppressed: {message_ids:?}"
     );
 }
 

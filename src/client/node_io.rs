@@ -2405,9 +2405,11 @@ impl Client {
                     Self::warn_ack_waiter_dropped(&rejected);
                 }
             }
-            ResponseWaiter::Phash(waiter) => self.check_phash_against_ack(node.get(), waiter, None),
+            ResponseWaiter::Phash(waiter) => {
+                self.check_phash_against_ack(node.get(), waiter, None, None)
+            }
             ResponseWaiter::GroupPhash(waiter, devices) => {
-                self.check_phash_against_ack(node.get(), waiter, Some(devices))
+                self.check_phash_against_ack(node.get(), waiter, Some(devices), None)
             }
             ResponseWaiter::Stream(_) => Self::warn_ack_for_stream_waiter(),
         }
@@ -2432,9 +2434,11 @@ impl Client {
                     Self::warn_ack_waiter_dropped(&rejected);
                 }
             }
-            ResponseWaiter::Phash(waiter) => self.check_phash_against_ack(node.get(), waiter, None),
+            ResponseWaiter::Phash(waiter) => {
+                self.check_phash_against_ack(node.get(), waiter, None, None)
+            }
             ResponseWaiter::GroupPhash(waiter, devices) => {
-                self.check_phash_against_ack(node.get(), waiter, Some(devices))
+                self.check_phash_against_ack(node.get(), waiter, Some(devices), None)
             }
             ResponseWaiter::Stream(_) => Self::warn_ack_for_stream_waiter(),
         }
@@ -2504,7 +2508,7 @@ impl Client {
                 );
             }
         } else {
-            self.check_phash_against_ack(node, repair.waiter, repair.group);
+            self.check_phash_against_ack(node, repair.waiter, repair.group, repair.resend_payload);
         }
     }
 
@@ -2516,7 +2520,22 @@ impl Client {
         node: &wacore_binary::NodeRef<'_>,
         waiter: PhashWaiter,
         group_devices: Option<crate::send::group_repair::GroupSendSnapshot>,
+        resend_payload: Option<Arc<Vec<u8>>>,
     ) {
+        // Same precedence as the scheduled path's `parse_ack`.
+        if let Some(sent) = group_devices.as_ref()
+            && let Some(code) = node.get_attr("code").or_else(|| node.get_attr("error"))
+            && matches!(code.as_str().as_ref(), "420" | "421")
+        {
+            if self.connection_generation.load(Ordering::Acquire) == sent.connection_generation {
+                self.spawn_group_send_rejected(
+                    waiter.jid,
+                    waiter.ack_devices,
+                    sent.connection_generation,
+                );
+            }
+            return;
+        }
         let Some(server) = node.get_attr("phash") else {
             return;
         };
@@ -2538,7 +2557,7 @@ impl Client {
         let message_id = (waiter.dm_devices.is_some() || group_devices.is_some())
             .then(|| node.get_attr("id").map(|id| id.as_str().to_string()))
             .flatten();
-        let unreached = waiter.dm_unreached;
+        let unreached = waiter.ack_devices;
         let shutdown = self.connection_shutdown_signal();
         let group_abort = group_devices.as_ref().and(message_id.as_deref()).map(|id| {
             self.pending_group_device_resync
@@ -2578,6 +2597,7 @@ impl Client {
                         &waiter.jid,
                         id,
                         devices,
+                        resend_payload,
                         generation,
                         group_handle.as_ref(),
                     );
@@ -2615,6 +2635,56 @@ impl Client {
                 let _ = futures::future::Abortable::new(scoped, abort).await;
             } else {
                 let _ = scoped.await;
+            }
+        }));
+    }
+
+    /// A group stanza acked with 420 (MessageNotAllowed) or 421
+    /// (StaleGroupAddressingMode). WA Web's `WAWebSendGroupSkmsgJob` returns
+    /// before `markHasSenderKey` on these codes and re-queries the group
+    /// (`sendQueryGroup`, a full query with no participant phash). The send
+    /// epilogue has already marked the SKDM recipients warm, so un-mark them
+    /// and drop the cached metadata: the next send then re-queries in full
+    /// and redistributes to the devices this stanza never reached.
+    fn spawn_group_send_rejected(
+        self: &Arc<Self>,
+        group: Jid,
+        skdm_devices: Vec<Jid>,
+        generation: u64,
+    ) {
+        let client = Arc::clone(self);
+        self.runtime.spawn_detached(Box::pin(async move {
+            // One distribution guard for both steps: the epilogue marks under
+            // it and the ack can only follow the write, so the un-marking lands
+            // after the marking, and no send runs between the two steps.
+            let metadata = client.lock_group_metadata(&group).await;
+            // A reconnect while waiting for the guard: the marks are the new
+            // connection's now.
+            if client.connection_generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            metadata.invalidate().await;
+            if skdm_devices.is_empty() {
+                return;
+            }
+            let group_str = group.to_string();
+            if let Err(e) = client
+                .set_sender_key_status_for_devices(&group_str, &skdm_devices, false, true)
+                .await
+            {
+                // The persisted rows still say warm; reloading them would skip
+                // the SKDM again. Dropping the whole tracking forces a full
+                // redistribution instead.
+                warn!(
+                    "Failed to un-mark sender key devices after a rejected send to {}: {e:?}",
+                    group.observe()
+                );
+                if let Err(e) = client.reset_sender_key_device_tracking(&group_str).await {
+                    warn!(
+                        "Failed to reset sender key tracking for {}: {e:?}",
+                        group.observe()
+                    );
+                }
             }
         }));
     }
@@ -3840,7 +3910,7 @@ mod tests {
             jid: group,
             invalidate_group_cache: true,
             dm_devices: None,
-            dm_unreached: Vec::new(),
+            ack_devices: Vec::new(),
             registered_epoch: 0,
         };
         let sent = crate::send::group_repair::GroupSendSnapshot {
@@ -3855,7 +3925,7 @@ mod tests {
             .attr("id", "OLDGROUPACK")
             .attr("phash", "2:new")
             .build();
-        client.check_phash_against_ack(&ack.as_node_ref(), waiter, Some(sent));
+        client.check_phash_against_ack(&ack.as_node_ref(), waiter, Some(sent), None);
         assert_eq!(
             client.pending_group_device_resync.retained_message_count(),
             0

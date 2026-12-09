@@ -24,6 +24,11 @@ pub struct DecryptionResult {
     pub used_kyber_prekey_id: Option<KyberPreKeyId>,
     pub identity_change: IdentityChange,
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type PairwiseEncryptGuard<'a> = &'a (dyn Fn() -> Result<()> + Sync);
+#[cfg(target_arch = "wasm32")]
+pub type PairwiseEncryptGuard<'a> = &'a dyn Fn() -> Result<()>;
 // Shared by ordinary and prekey receives, independently of the crypto provider.
 // Keep this storage transition out of their otherwise specialized state machines.
 #[inline(never)]
@@ -35,6 +40,7 @@ async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore +
     consumed_prekey: Option<PreKeyId>,
     consumed_kyber: Option<KyberPreKeyId>,
     pq_identity: Option<PqIdentityAttempt>,
+    plaintext: &[u8],
 ) -> Result<IdentityChange> {
     if let Some(attempt) = pq_identity {
         let remote = check_received_identity(&candidate, address, identities).await?;
@@ -46,6 +52,9 @@ async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore +
         return Ok(publication.committed());
     }
     let change = accept_received_identity(&candidate, address, identities).await?;
+    if let Some(commit) = checkout.receive_plaintext_commit() {
+        commit.commit_plaintext(plaintext).await?;
+    }
     // The original session remains recoverable until the identity step succeeds.
     *checkout.record_mut() = candidate;
     checkout
@@ -234,6 +243,7 @@ pub async fn message_encrypt_with_provider<
         address,
         sessions,
         identities,
+        None,
         parse_encrypted_message,
     )
     .await
@@ -283,6 +293,30 @@ pub async fn message_encrypt_serialized_with_provider<
         address,
         sessions,
         identities,
+        None,
+        SerializedCiphertext::from_pairwise,
+    )
+    .await
+}
+
+/// Check authorization after the store awaits and before advancing the sender chain.
+pub async fn message_encrypt_serialized_guarded<
+    S: SessionStore + ?Sized,
+    I: IdentityKeyStore + ?Sized,
+>(
+    plaintext: &[u8],
+    address: &ProtocolAddress,
+    sessions: &mut S,
+    identities: &mut I,
+    guard: Option<PairwiseEncryptGuard<'_>>,
+) -> Result<SerializedCiphertext> {
+    message_encrypt_using(
+        &crate::crypto::RustCryptoProvider,
+        plaintext,
+        address,
+        sessions,
+        identities,
+        guard,
         SerializedCiphertext::from_pairwise,
     )
     .await
@@ -294,6 +328,7 @@ async fn message_encrypt_using<S: SessionStore + ?Sized, I: IdentityKeyStore + ?
     address: &ProtocolAddress,
     sessions: &mut S,
     identities: &mut I,
+    guard: Option<PairwiseEncryptGuard<'_>>,
     finish: impl FnOnce(Vec<u8>, bool) -> Result<T>,
 ) -> Result<T> {
     let crypto = crate::crypto::ProviderCrypto::new(provider);
@@ -314,6 +349,9 @@ async fn message_encrypt_using<S: SessionStore + ?Sized, I: IdentityKeyStore + ?
     // Identity callbacks must succeed before advancing the owned sender state.
     // A failed or cancelled save can then return the unchanged checkout.
     save_identity(identities, address, &remote).await?;
+    if let Some(guard) = guard {
+        guard()?;
+    }
     let record = checkout.record_mut();
     let index = record
         .session_state()
@@ -867,6 +905,9 @@ async fn message_decrypt_signal_using<
         SignalReceiveUpdate::Archived(candidate) => candidate,
     };
     accept_received_identity(selected, address, identities).await?;
+    if let Some(commit) = checkout.receive_plaintext_commit() {
+        commit.commit_plaintext(&plaintext).await?;
+    }
     match update {
         SignalReceiveUpdate::Current(update) => {
             checkout.record_mut().commit_current_receive(update)
@@ -1087,6 +1128,7 @@ async fn message_decrypt_prekey_using<
         consumed_prekey_id,
         consumed_kyber,
         pq_identity,
+        &plaintext,
     )
     .await?;
     Ok(DecryptionResult {

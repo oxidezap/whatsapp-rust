@@ -556,6 +556,67 @@ pub(crate) fn build_action_index(schema: &Schema, args: &[&str]) -> Result<Vec<u
     serde_json::to_vec(&parts).map_err(|e| AppStateError::Internal(Box::new(e)))
 }
 
+/// The claim preamble shared by the single-key `Set` dispatchers (quick
+/// replies, stickers, notes): operation and command gate, the index id, and
+/// the mutation timestamp conversion.
+pub(crate) enum IndexedSetClaim<'a> {
+    /// Not a `Set` for any command this dispatcher owns.
+    Unclaimed,
+    /// The command matched but the index carries no usable id.
+    Skipped(&'static str),
+    Claimed {
+        /// The matched command (`index[0]`).
+        command: &'a str,
+        /// The index id, owned because the dispatch branch must release the
+        /// borrow on the mutation to take its action value.
+        id: String,
+        /// The wire timestamp when carried and representable, the
+        /// dispatcher's clock otherwise. Absence must not read as the epoch.
+        timestamp: wacore::time::Timestamp,
+        /// The wire timestamp converted without a fallback: `None` when
+        /// absent or unrepresentable, explicit zero stays `Some` epoch.
+        action_timestamp: Option<wacore::time::Timestamp>,
+    },
+}
+
+pub(crate) fn claim_indexed_set_mutation<'a>(
+    m: &'a Mutation,
+    commands: &[&str],
+    missing_reason: &'static str,
+    missing_log: &'static str,
+    now: impl FnOnce() -> wacore::time::Timestamp,
+) -> IndexedSetClaim<'a> {
+    if m.operation != wa::syncd_mutation::SyncdOperation::Set {
+        return IndexedSetClaim::Unclaimed;
+    }
+    let Some(command) = m
+        .index
+        .first()
+        .map(String::as_str)
+        .filter(|c| commands.contains(c))
+    else {
+        return IndexedSetClaim::Unclaimed;
+    };
+    // An empty id addresses nothing, and WA Web's own handlers reject it, so
+    // it is the missing case rather than a claimable key.
+    let Some(id) = m.index.get(1).filter(|id| !id.is_empty()).cloned() else {
+        log::warn!("{}", missing_log);
+        return IndexedSetClaim::Skipped(missing_reason);
+    };
+    let action_timestamp = m
+        .action_value
+        .as_ref()
+        .and_then(|v| v.timestamp)
+        .and_then(wacore::time::from_millis);
+    let timestamp = action_timestamp.unwrap_or_else(now);
+    IndexedSetClaim::Claimed {
+        command,
+        id,
+        timestamp,
+        action_timestamp,
+    }
+}
+
 /// Access via `client.chat_actions()`.
 pub struct ChatActions<'a> {
     client: &'a Client,

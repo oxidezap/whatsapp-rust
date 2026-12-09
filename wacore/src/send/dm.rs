@@ -240,7 +240,27 @@ pub fn prepare_dm_stanza(
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
 ) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
-    prepare_dm_stanza_inner(runtime, stores, resolver, request, false)
+    prepare_dm_stanza_inner(runtime, stores, resolver, request, None, false)
+}
+
+/// Prepare a DM stanza whose recipient copy uses a dedicated wrapped message
+/// (e.g. `SecretEncryptedMessage` for WASA bot sends), while own companion
+/// devices still receive the standard `DeviceSentMessage`.
+pub fn prepare_dm_stanza_with_recipient_plaintext(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    request: DmStanzaRequest<'_>,
+    recipient_plaintext: Option<Vec<u8>>,
+) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
+    prepare_dm_stanza_inner(
+        runtime,
+        stores,
+        resolver,
+        request,
+        recipient_plaintext,
+        false,
+    )
 }
 
 /// Prepare a device-list resend to an existing chat, including a delta
@@ -252,7 +272,7 @@ pub fn prepare_dm_resend_stanza(
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
 ) -> impl Future<Output = Result<PreparedDmStanza, DmStanzaError>> {
-    prepare_dm_stanza_inner(runtime, stores, resolver, request, true)
+    prepare_dm_stanza_inner(runtime, stores, resolver, request, None, true)
 }
 
 #[cfg_attr(
@@ -264,6 +284,7 @@ async fn prepare_dm_stanza_inner(
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     request: DmStanzaRequest<'_>,
+    recipient_plaintext_override: Option<Vec<u8>>,
     allow_own_only: bool,
 ) -> Result<PreparedDmStanza, DmStanzaError> {
     let sender_role = resolver.sender_identity_role();
@@ -344,18 +365,36 @@ async fn prepare_dm_stanza_inner(
     // account with nothing else linked), the DSM plaintext would be built only to
     // go unused, so encode just the recipient. The mci-hoist path re-encodes via
     // `encode_dm_plaintexts` (see `shared_content`).
+    let used_override = recipient_plaintext_override.is_some();
     let crate::messages::DmPlaintexts {
         recipient: recipient_plaintext,
         own_devices: own_devices_plaintext,
-    } = match &shared_content {
-        Some(content) if own_other_devices.is_empty() => crate::messages::DmPlaintexts {
+    } = match (recipient_plaintext_override, &shared_content) {
+        (Some(plaintext), _) => {
+            let own_devices = if own_other_devices.is_empty() {
+                Vec::new()
+            } else if let Some(content) = &shared_content {
+                MessageUtils::own_device_plaintext_from_encoded(
+                    content,
+                    extra_context.as_ref(),
+                    to_jid,
+                )
+            } else {
+                MessageUtils::encode_own_device_plaintext(message, extra_context.as_ref(), to_jid)
+            };
+            crate::messages::DmPlaintexts {
+                recipient: MessageUtils::pad_message_v2(plaintext),
+                own_devices,
+            }
+        }
+        (None, Some(content)) if own_other_devices.is_empty() => crate::messages::DmPlaintexts {
             recipient: MessageUtils::pad_with_context_from_encoded(content, extra_context.as_ref()),
             own_devices: Vec::new(),
         },
-        Some(content) => {
+        (None, Some(content)) => {
             MessageUtils::dm_plaintexts_from_encoded(content, extra_context.as_ref(), to_jid)
         }
-        None => MessageUtils::encode_dm_plaintexts(message, extra_context.as_ref(), to_jid),
+        (None, None) => MessageUtils::encode_dm_plaintexts(message, extra_context.as_ref(), to_jid),
     };
 
     let mut participant_nodes = Vec::with_capacity(total_devices);
@@ -495,7 +534,11 @@ async fn prepare_dm_stanza_inner(
         recipient_fanout,
         unreached_devices,
         phash,
-        message_secret: reporting_result.map(|r| r.message_secret),
+        message_secret: if used_override && existing_secret.is_none() {
+            None
+        } else {
+            reporting_result.map(|r| r.message_secret)
+        },
     })
 }
 
@@ -710,6 +753,20 @@ where
     S: crate::libsignal::protocol::SessionStore,
     I: crate::libsignal::protocol::IdentityKeyStore,
 {
+    prepare_pairwise_retry_stanza_guarded(session_store, identity_store, request, role, None).await
+}
+
+pub async fn prepare_pairwise_retry_stanza_guarded<S, I>(
+    session_store: &mut S,
+    identity_store: &mut I,
+    request: PairwiseRetryRequest<'_>,
+    role: SenderIdentityRole,
+    guard: Option<crate::libsignal::protocol::PairwiseEncryptGuard<'_>>,
+) -> Result<Node, PairwiseRetryError>
+where
+    S: crate::libsignal::protocol::SessionStore,
+    I: crate::libsignal::protocol::IdentityKeyStore,
+{
     role.validate()?;
     let PairwiseRetryRequest {
         destination,
@@ -747,11 +804,12 @@ where
         return Err(PairwiseRetryError::MissingDeviceIdentity);
     }
 
-    let encrypted = crate::libsignal::protocol::message_encrypt_serialized(
+    let encrypted = crate::libsignal::protocol::message_encrypt_serialized_guarded(
         &plaintext,
         &signal_address,
         session_store,
         identity_store,
+        guard,
     )
     .await?;
 

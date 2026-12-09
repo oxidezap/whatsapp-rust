@@ -1,6 +1,5 @@
 use crate::send::{SendAckContext, SendError, SendInstant, SendPipelineOptions, SendResult};
 use crate::{Client, Jid, MessageId, MessageRef, MessageRefError, Server};
-use futures::FutureExt;
 use std::{
     sync::{
         Arc,
@@ -112,7 +111,9 @@ pub struct PreparedScheduledMessage<'a> {
     reveal_key_id: String,
     reveal_key: ScheduledRevealKey,
     envelope: Arc<wa::Message>,
-    wire: Option<ScheduledWire>,
+    /// Shared with the detached ack settler: a rejected publication settles
+    /// its wire back here even when the publishing future was dropped.
+    wire: Arc<std::sync::Mutex<Option<ScheduledWire>>>,
 }
 
 impl PreparedScheduledMessage<'_> {
@@ -141,12 +142,23 @@ impl PreparedScheduledMessage<'_> {
         MessageRef::new(&self.to, self.message_id.clone(), None, true)
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_retry_wire_for_tests(&self) -> bool {
+        self.wire
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+    }
+
     /// Publish this schedule. A pre-write error or a rejected ACK leaves it
-    /// available to retry. The reference, envelope and key survive a dropped
-    /// publication future, so an uncertain attempt can still be reconciled.
+    /// available to retry. The reference, envelope, key and retry wire
+    /// survive a dropped publication future, so an uncertain attempt can
+    /// still be reconciled or retried.
     pub async fn publish(&mut self) -> Result<ScheduledSendResult, ScheduledError> {
         let kind = self
             .wire
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
             .as_ref()
             .ok_or(ScheduledError::AlreadyAttempted)?
             .retry
@@ -183,7 +195,7 @@ impl PreparedScheduledMessage<'_> {
                     sent_at,
                     node,
                     action: ScheduleAction::Publish {
-                        wire: &mut self.wire,
+                        wire: Arc::clone(&self.wire),
                         key,
                     },
                 },
@@ -229,7 +241,7 @@ impl<'a> Scheduled<'a> {
             reveal_key_id: id,
             reveal_key: sealed.reveal_key,
             envelope: Arc::new(sealed.message),
-            wire: Some(wire),
+            wire: Arc::new(std::sync::Mutex::new(Some(wire))),
         })
     }
 
@@ -263,7 +275,10 @@ impl<'a> Scheduled<'a> {
                 PublishedSchedule {
                     sent_at,
                     node: scheduled::unschedule_meta(reveal_key_id),
-                    action: ScheduleAction::Cancel(target.id()),
+                    action: ScheduleAction::Cancel {
+                        target: target.id(),
+                        reveal_key_id,
+                    },
                 },
             )
             .await?;
@@ -285,48 +300,83 @@ impl<'a> Scheduled<'a> {
             .require_pn()
             .map_err(|error| match &publication.action {
                 ScheduleAction::Publish { .. } => ScheduledError::AccountChanged,
-                ScheduleAction::Cancel(_) => SendError::from(error).into(),
+                ScheduleAction::Cancel { .. } => SendError::from(error).into(),
             })?;
         let (ack, generation) = client
             .try_register_ack_waiter(message_id.as_str())
             .ok_or(ScheduledError::AckAlreadyPending)?;
-        let _guard = crate::request::ResponseWaiterGuard::new(
+        let guard = crate::request::ResponseWaiterGuard::new(
             client.response_waiters.clone(),
             message_id.as_str().to_owned(),
             generation,
         );
         let write_started = Arc::new(AtomicBool::new(false));
-        let (wire, restore, key, stanza_type, edit, cancel) = match publication.action {
-            ScheduleAction::Publish { wire, key } => {
-                let content = wire.as_ref().ok_or(ScheduledError::AlreadyAttempted)?;
-                client
-                    .store_scheduled_retry(&to, message_id.as_str(), &message, content.retry)
-                    .await
-                    .map_err(|error| {
-                        SendError::Store(wacore::error::BoxedErrorSource::new(error))
-                    })?;
-                let stanza_type = content.stanza_type();
-                (wire.take(), Some(wire), Some(key), stanza_type, None, None)
-            }
-            ScheduleAction::Cancel(target) => (
-                None,
-                None,
-                None,
-                StanzaType::Text,
-                Some(EditAttribute::SenderRevoke),
-                Some(CancelRepair {
-                    client: client.self_weak.get().cloned().unwrap_or_default(),
-                    chat: to.clone(),
-                    target: target.clone(),
-                }),
-            ),
-        };
+        let (wire, restore_cell, key, stanza_type, edit, cancel, cancel_rkid) =
+            match publication.action {
+                ScheduleAction::Publish { wire, key } => {
+                    let (retry, stanza_type) = {
+                        let held = wire.lock().unwrap_or_else(|p| p.into_inner());
+                        let content = held.as_ref().ok_or(ScheduledError::AlreadyAttempted)?;
+                        (content.retry, content.stanza_type())
+                    };
+                    client
+                        .store_scheduled_retry(&to, message_id.as_str(), &message, retry)
+                        .await
+                        .map_err(|error| {
+                            SendError::Store(wacore::error::BoxedErrorSource::new(error))
+                        })?;
+                    let taken = wire.lock().unwrap_or_else(|p| p.into_inner()).take();
+                    (taken, Some(wire), Some(key), stanza_type, None, None, None)
+                }
+                ScheduleAction::Cancel {
+                    target,
+                    reveal_key_id,
+                } => (
+                    None,
+                    None,
+                    None,
+                    StanzaType::Text,
+                    Some(EditAttribute::SenderRevoke),
+                    Some(CancelRepair {
+                        client: client.self_weak.get().cloned().unwrap_or_default(),
+                        chat: to.clone(),
+                        target: target.clone(),
+                    }),
+                    Some(reveal_key_id.to_string()),
+                ),
+            };
         let mut author = None;
         let capture_author = to.is_group() && wire.is_some();
+        let publishes = wire.is_some();
+        // The settler waits for the filled context at the write boundary: if
+        // this future is dropped before the write, the context (and with it
+        // the parts sender) drops too and the settler exits, removing the
+        // waiter through its guard.
+        let (parts_tx, parts_rx) = futures::channel::oneshot::channel::<SendAckContext>();
+        let (result_tx, result_rx) =
+            futures::channel::oneshot::channel::<ScheduledAcknowledgement>();
+        spawn_scheduled_ack_settler(DetachedAckSettler {
+            client: client.self_weak.get().and_then(|weak| weak.upgrade()),
+            runtime: Arc::clone(&client.runtime),
+            ack,
+            guard,
+            parts_rx,
+            result_tx,
+            restore_cell: restore_cell.clone(),
+            to: to.clone(),
+            message: Arc::clone(&message),
+            key: key.cloned(),
+            publishes,
+            message_id: message_id.as_str().to_owned(),
+        });
         let mut ack_context = SendAckContext {
             expected_phash: None,
             scheduled: wire,
+            scheduled_cancel_rkid: cancel_rkid,
             repair: None,
+            detach: Some(Box::new(move |parts| {
+                let _ = parts_tx.send(parts);
+            })),
         };
         let publication = client
             .send_message_impl(
@@ -348,63 +398,38 @@ impl<'a> Scheduled<'a> {
                 },
             )
             .await;
-        let (recipient_fanout, ack) = match publication {
+        let (recipient_fanout, acknowledgement) = match publication {
             Ok(fanout) => (
                 fanout,
-                wacore::runtime::timeout(&*client.runtime, Duration::from_secs(30), ack)
+                result_rx
                     .await
                     .ok()
-                    .and_then(Result::ok),
+                    .unwrap_or(ScheduledAcknowledgement::Indeterminate),
             ),
             Err(error) if write_started.load(Ordering::Acquire) => {
                 log::debug!("Scheduled transport write failed after it began: {error}");
-                (None, ack.now_or_never().and_then(Result::ok))
+                // The write began, so a reply may already be queued in the
+                // receiver: hand the context to the settler instead of
+                // dropping it unread. The caller reports Indeterminate now;
+                // settlement (wire restore, rollback, repair) still runs
+                // when the ack lands.
+                if let Some(detach) = ack_context.detach.take() {
+                    detach(std::mem::take(&mut ack_context));
+                }
+                (None, ScheduledAcknowledgement::Indeterminate)
             }
             Err(error) => {
-                if let Some(restore) = restore {
-                    *restore = ack_context.scheduled.take();
+                if let Some(cell) = &restore_cell {
+                    *cell.lock().unwrap_or_else(|p| p.into_inner()) = ack_context.scheduled.take();
                 }
+                // Dropping the context drops the parts sender; wait for the
+                // settler to exit through it so its guard has removed the
+                // waiter before an immediate retry re-registers this id.
+                drop(ack_context);
+                let _ = result_rx.await;
                 return Err(error.into());
             }
         };
-        let acknowledgement = ack.map_or(ScheduledAcknowledgement::Indeterminate, |ack| {
-            let ack = ack.get();
-            let result = parse_ack(ack, message_id.as_str());
-            if matches!(result, ScheduledAcknowledgement::Accepted)
-                && let Some(phash) = ack.attrs().optional_string("phash")
-                && ack_context
-                    .expected_phash
-                    .as_deref()
-                    .is_some_and(|expected| expected != phash)
-            {
-                if let Some(repair) = ack_context.repair.take()
-                    && let Some(client) = client.self_weak.get().and_then(|weak| weak.upgrade())
-                {
-                    let scheduled = if !to.is_group() {
-                        ack_context.scheduled.take().zip(key).map(|(wire, key)| {
-                            crate::send::ScheduledDmRepair {
-                                generation: repair.generation,
-                                identity: repair.identity,
-                                message: Arc::clone(&message),
-                                wire,
-                                key: key.clone(),
-                            }
-                        })
-                    } else {
-                        None
-                    };
-                    client.check_scheduled_phash(ack, repair, scheduled);
-                }
-                ScheduledAcknowledgement::Indeterminate
-            } else {
-                result
-            }
-        });
-        if matches!(acknowledgement, ScheduledAcknowledgement::Rejected { .. })
-            && let Some(restore) = restore
-        {
-            *restore = ack_context.scheduled.take();
-        }
         Ok((
             SendResult {
                 message_id,
@@ -416,6 +441,167 @@ impl<'a> Scheduled<'a> {
             author,
         ))
     }
+}
+
+/// The settled-send facts the ack handling needs besides the ack itself and
+/// the mutable [`SendAckContext`] the pipeline filled in.
+struct ScheduledAckSettle<'a> {
+    client: Option<&'a Arc<Client>>,
+    to: &'a Jid,
+    message: &'a Arc<wa::Message>,
+    key: Option<&'a ScheduledRevealKey>,
+    publishes: bool,
+    message_id: &'a str,
+}
+
+/// Run the ack-triggered repairs for one scheduled send and classify the ack.
+/// 420/421 rejections share the non-scheduled rollback, which
+/// `check_phash_against_ack` runs before its phash comparison. A group
+/// phash mismatch resends whatever was sent, an unschedule included, and
+/// WA Web leaves scheduled metadata off that resend. A DM mismatch resends
+/// through the DM repair, which re-attaches the scheduled meta for a
+/// publish and the unschedule meta for a cancel, mirroring how WA Web's
+/// DM job passes `scheduledMsgMetadata` into its resend.
+fn settle_scheduled_ack(
+    ack: Option<&Arc<wacore_binary::OwnedNodeRef>>,
+    context: &mut SendAckContext,
+    settle: &ScheduledAckSettle<'_>,
+) -> ScheduledAcknowledgement {
+    let ScheduledAckSettle {
+        client,
+        to,
+        message,
+        key,
+        publishes,
+        message_id,
+    } = settle;
+    let Some(ack) = ack else {
+        return ScheduledAcknowledgement::Indeterminate;
+    };
+    let ack = ack.get();
+    let result = parse_ack(ack, message_id);
+    if to.is_group()
+        && matches!(&result, ScheduledAcknowledgement::Rejected { code } if matches!(code.as_str(), "420" | "421"))
+        && let Some(repair) = context.repair.take()
+        && let Some(client) = client
+    {
+        client.check_scheduled_phash(ack, repair, None);
+    }
+    if (*publishes || to.is_group() || (!to.is_group() && context.scheduled_cancel_rkid.is_some()))
+        && matches!(result, ScheduledAcknowledgement::Accepted)
+        && let Some(phash) = ack.attrs().optional_string("phash")
+        && context
+            .expected_phash
+            .as_deref()
+            .is_some_and(|expected| expected != phash)
+    {
+        if let Some(repair) = context.repair.take()
+            && let Some(client) = client
+        {
+            let scheduled = if !to.is_group() {
+                let base = |meta| crate::send::ScheduledDmRepair {
+                    generation: repair.generation,
+                    identity: repair.identity,
+                    message: Arc::clone(message),
+                    meta,
+                };
+                match (
+                    context.scheduled.take(),
+                    *key,
+                    context.scheduled_cancel_rkid.take(),
+                ) {
+                    (Some(wire), Some(key), _) => {
+                        Some(base(crate::send::ScheduledDmRepairMeta::Publish {
+                            wire,
+                            key: key.clone(),
+                        }))
+                    }
+                    (None, _, Some(reveal_key_id)) => {
+                        Some(base(crate::send::ScheduledDmRepairMeta::Cancel {
+                            reveal_key_id,
+                        }))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            client.check_scheduled_phash(ack, repair, scheduled);
+        }
+        ScheduledAcknowledgement::Indeterminate
+    } else {
+        result
+    }
+}
+
+/// Owned counterpart of [`ScheduledAckSettle`] plus the ack machinery, for
+/// the detached settler task. The filled [`SendAckContext`] arrives over
+/// `parts_rx` at the pipeline's write boundary; if the sender drops first,
+/// the write never happened and the settler just exits through its guard.
+struct DetachedAckSettler {
+    client: Option<Arc<Client>>,
+    runtime: Arc<dyn wacore::runtime::Runtime>,
+    ack: futures::channel::oneshot::Receiver<Arc<wacore_binary::OwnedNodeRef>>,
+    guard: crate::request::ResponseWaiterGuard,
+    parts_rx: futures::channel::oneshot::Receiver<SendAckContext>,
+    result_tx: futures::channel::oneshot::Sender<ScheduledAcknowledgement>,
+    restore_cell: Option<Arc<std::sync::Mutex<Option<ScheduledWire>>>>,
+    to: Jid,
+    message: Arc<wa::Message>,
+    key: Option<ScheduledRevealKey>,
+    publishes: bool,
+    message_id: String,
+}
+
+/// Spawn the settler on a detached task: it owns the ack receiver, its
+/// waiter guard and, from the write boundary on, the repair context, with
+/// the same 30 s ack window the caller used to await inline. A rejection
+/// also settles the publish wire back into the restore cell here, so a
+/// dropped caller cannot lose the retry.
+fn spawn_scheduled_ack_settler(settler: DetachedAckSettler) {
+    let DetachedAckSettler {
+        client,
+        runtime,
+        ack,
+        guard,
+        parts_rx,
+        result_tx,
+        restore_cell,
+        to,
+        message,
+        key,
+        publishes,
+        message_id,
+    } = settler;
+    let spawn_runtime = Arc::clone(&runtime);
+    spawn_runtime.spawn_detached(Box::pin(async move {
+        let Ok(mut context) = parts_rx.await else {
+            drop(guard);
+            drop(ack);
+            let _ = result_tx.send(ScheduledAcknowledgement::Indeterminate);
+            return;
+        };
+        let ack = wacore::runtime::timeout(&*runtime, Duration::from_secs(30), ack)
+            .await
+            .ok()
+            .and_then(Result::ok);
+        let settle = ScheduledAckSettle {
+            client: client.as_ref(),
+            to: &to,
+            message: &message,
+            key: key.as_ref(),
+            publishes,
+            message_id: &message_id,
+        };
+        let acknowledgement = settle_scheduled_ack(ack.as_ref(), &mut context, &settle);
+        if matches!(acknowledgement, ScheduledAcknowledgement::Rejected { .. })
+            && let Some(cell) = &restore_cell
+        {
+            *cell.lock().unwrap_or_else(|p| p.into_inner()) = context.scheduled.take();
+        }
+        drop(guard);
+        let _ = result_tx.send(acknowledgement);
+    }));
 }
 
 struct CancelRepair {
@@ -448,10 +634,13 @@ impl wacore::socket::noise_socket::SendObserver for ScheduledWriteObserver {
 
 enum ScheduleAction<'a> {
     Publish {
-        wire: &'a mut Option<ScheduledWire>,
+        wire: Arc<std::sync::Mutex<Option<ScheduledWire>>>,
         key: &'a ScheduledRevealKey,
     },
-    Cancel(&'a MessageId),
+    Cancel {
+        target: &'a MessageId,
+        reveal_key_id: &'a str,
+    },
 }
 
 struct PublishedSchedule<'a> {

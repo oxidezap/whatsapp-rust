@@ -443,7 +443,7 @@ impl<'a> Signal<'a> {
         )
         .begin_commit();
         drop(chain_guard);
-        let confirmation = self.client.confirm_signal_state_pre_wire().await?;
+        let confirmation = self.client.confirm_signal_state_pre_wire(None).await?;
         Ok(distribution.confirm(confirmation).into_payload())
     }
 
@@ -564,7 +564,7 @@ impl<'a> Signal<'a> {
 
         // Same pre-wire gate as the send path: the caller transmits these
         // bytes, so a raised lease must be durable before they leave here.
-        let confirmation = self.client.confirm_signal_state_pre_wire().await?;
+        let confirmation = self.client.confirm_signal_state_pre_wire(None).await?;
 
         let (_, is_prekey, bytes) =
             wacore::send::extract_ciphertext(encrypted.confirm(confirmation).into_payload())
@@ -722,7 +722,7 @@ impl<'a> Signal<'a> {
         // The durability gate can need the processing permit, whose holder may
         // need this chain lock.
         drop(_chain_guard);
-        let confirmation = self.client.confirm_signal_state_pre_wire().await?;
+        let confirmation = self.client.confirm_signal_state_pre_wire(None).await?;
 
         let ciphertext = ciphertext.confirm(confirmation).into_payload();
         if let Some(distribution) = &skdm_bytes {
@@ -861,7 +861,7 @@ impl<'a> Signal<'a> {
             )
             .begin_commit()
         };
-        let confirmation = self.client.confirm_signal_state_pre_wire().await?;
+        let confirmation = self.client.confirm_signal_state_pre_wire(None).await?;
 
         let result = result.confirm(confirmation).into_payload();
         Ok((result.participant_nodes, result.includes_prekey_message))

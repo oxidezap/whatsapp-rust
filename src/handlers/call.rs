@@ -1,47 +1,19 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use log::{debug, warn};
-#[cfg(feature = "voip-control")]
-use wacore::message_processing::EncType;
-#[cfg(feature = "voip-control")]
-use wacore::messages::MessageUtils;
 #[cfg(not(feature = "voip-control"))]
-use wacore::stanza::call::build_offer_ack_receipt;
-use wacore::stanza::call::parse_call_stanza;
-#[cfg(feature = "voip-control")]
-use wacore::stanza::call::{
-    TERMINATE_REASON_ACCEPTED_ELSEWHERE, TERMINATE_REASON_GROUP_CALL_ENDED,
-    TERMINATE_REASON_REJECTED_ELSEWHERE, TERMINATE_REASON_TIMEOUT, VideoStateParams,
-    build_call_video_ack, build_video_state,
-};
+use log::{debug, warn};
+#[cfg(not(feature = "voip-control"))]
+use wacore::stanza::call::{build_offer_ack_receipt, parse_call_stanza};
+#[cfg(not(feature = "voip-control"))]
 use wacore::stanza::group_call::build_call_control_ack;
+#[cfg(not(feature = "voip-control"))]
 use wacore::types::call::{CallAction, CallActionTag, IncomingCall, MissedCall, MissedReason};
-#[cfg(feature = "voip-control")]
-use wacore::types::call::{CallEndedElsewhere, ElsewhereOutcome, VideoState};
 use wacore::types::events::Event;
-#[cfg(all(test, feature = "voip-control"))]
-use wacore::types::group_call::GroupCallDevice;
-#[cfg(feature = "voip-control")]
-use wacore::types::group_call::{GroupCallEncRekey, ScreenShareState};
-#[cfg(feature = "voip-control")]
-use wacore::voip_control::CallEvent;
-#[cfg(feature = "voip-control")]
-use wacore::voip_control::control::VideoControl;
-#[cfg(feature = "voip-control")]
-use wacore::voip_control::group::GroupStateApply;
-#[cfg(feature = "voip-control")]
-use wacore::voip_control::registry::PeerVideoTransition;
-#[cfg(feature = "voip-control")]
-use wacore_binary::Jid;
 use wacore_binary::OwnedNodeRef;
 #[cfg(any(test, not(feature = "voip-control")))]
 use wacore_binary::Server;
-#[cfg(feature = "voip-control")]
-use zeroize::Zeroizing;
 
-#[cfg(feature = "voip-control")]
-use crate::client::CallError;
 use crate::client::Client;
 
 use super::traits::StanzaHandler;
@@ -70,1342 +42,249 @@ impl StanzaHandler for CallHandler {
         node: Arc<OwnedNodeRef>,
         cancelled: &mut bool,
     ) -> bool {
-        let nr = node.get();
-        let typed_control_type = nr
-            .children()
-            .and_then(|children| {
-                children.iter().find(|child| {
-                    matches!(
-                        CallActionTag::try_from(child.tag.as_ref()),
-                        Ok(CallActionTag::WaitingRoomUpdate)
-                            | Ok(CallActionTag::RaiseHand)
-                            | Ok(CallActionTag::ScreenShare)
-                    )
-                })
-            })
-            .map(|child| child.tag.as_ref());
-        let typed_control_ack =
-            typed_control_type.and_then(|action_type| build_call_control_ack(nr, action_type));
-        if typed_control_type.is_some() {
-            // These actions require a typed ACK. Never let the router send its generic ACK,
-            // including when parsing fails or the typed send itself fails.
-            *cancelled = true;
+        #[cfg(feature = "voip-control")]
+        {
+            handle_with_voip(client, node.get(), cancelled).await
         }
-        match parse_call_stanza(nr) {
-            Ok(Some(call)) => {
-                #[cfg(feature = "voip-control")]
-                let mut call = call;
-                #[cfg(feature = "voip-control")]
-                let direct_host: Arc<dyn crate::voip::direct::DirectCallHost> = client.clone();
-                #[cfg(feature = "voip-control")]
-                let (direct_accept, direct_accept_alias) =
-                    match crate::voip::direct_ingress::authorize_answer(
-                        &*direct_host,
-                        &mut call,
-                        nr,
-                    )
-                    .await
-                    {
-                        crate::voip::direct_ingress::AnswerAuthorization::Continue {
-                            answer,
-                            alias,
-                        } => (answer, alias),
-                        crate::voip::direct_ingress::AnswerAuthorization::Observe => {
-                            client
-                                .core
-                                .event_bus
-                                .dispatch(Event::IncomingCall(Box::new(call)));
-                            return true;
-                        }
-                        crate::voip::direct_ingress::AnswerAuthorization::Ignore => return true,
-                    };
-                #[cfg(feature = "voip-control")]
-                if matches!(
-                    &call.action,
-                    CallAction::GroupUpdate { update } if update.rekey_requested
-                ) {
-                    // This is a transport receipt, independent of whether the authoritative
-                    // transition later commits. Send it before Signal fanout can block for every
-                    // participant, and suppress the router's deferred generic ACK.
-                    *cancelled = true;
-                    if let Err(error) = client.send_ack_for(nr, None).await {
-                        warn!(
-                            "call: failed to acknowledge group update before epoch fanout: {error}"
-                        );
-                    }
+        #[cfg(not(feature = "voip-control"))]
+        {
+            handle_signal_only(client, node.get(), cancelled).await
+        }
+    }
+}
+
+/// The client-only shell around the host-generic ingress: offer bookkeeping that exists without
+/// a call registry, the event bus, and the router's generic ack.
+#[cfg(feature = "voip-control")]
+async fn handle_with_voip(
+    client: Arc<Client>,
+    nr: &wacore_binary::NodeRef<'_>,
+    cancelled: &mut bool,
+) -> bool {
+    use crate::voip::call_ingress::{CallNotice, IdentityFailure, ingest_stanza_observed};
+    use crate::voip::direct_ingress::AckOwnership;
+    use wacore::types::call::CallAction;
+
+    // Keep an offer's liveness visible to `memory_report` and to a racing terminate while the
+    // shared ingress awaits its receipt and identity learning. Only a stanza that parsed and
+    // passed authorization reaches this: a malformed redelivery or a forged terminate with the
+    // same call id must not hide a valid offer that is still in flight.
+    let mut pending_offer = None;
+    let pending_offers = &client.pending_call_offers;
+    let host: Arc<dyn crate::voip::direct::DirectCallHost> = client.clone();
+    let ingested =
+        ingest_stanza_observed(
+            host,
+            nr,
+            false,
+            IdentityFailure::Ring,
+            &mut |call| match &call.action {
+                CallAction::Offer { .. } => {
+                    pending_offer = Some(pending_offers.register(call.action.call_id()));
                 }
-                #[cfg(feature = "voip-control")]
-                let is_terminate = matches!(&call.action, CallAction::Terminate { .. });
-                #[cfg(feature = "voip-control")]
-                let is_group_transition = matches!(
-                    &call.action,
-                    CallAction::GroupUpdate { .. }
-                        | CallAction::EncRekey { .. }
-                        | CallAction::WaitingRoomUpdate { .. }
-                        | CallAction::RaiseHand { .. }
-                        | CallAction::ScreenShare { .. }
-                ) || is_terminate;
-                #[cfg(feature = "voip-control")]
-                let group_transition = if is_group_transition {
+                CallAction::Terminate { .. } => pending_offers.terminate(call.action.call_id()),
+                _ => {}
+            },
+        )
+        .await;
+    if ingested.ack == AckOwnership::Engine {
+        *cancelled = true;
+    }
+    for notice in ingested.notices {
+        let event = match notice {
+            CallNotice::Missed(missed) => Event::MissedCall(missed),
+            CallNotice::EndedElsewhere(ended) => Event::CallEndedElsewhere(ended),
+        };
+        client.core.event_bus.dispatch(event);
+    }
+    if let Some(call) = ingested.call
+        && pending_offer.as_ref().is_none_or(|offer| offer.is_alive())
+    {
+        client
+            .core
+            .event_bus
+            .dispatch(Event::IncomingCall(Box::new(call)));
+    }
+    for control in ingested.controls {
+        client
+            .core
+            .event_bus
+            .dispatch(Event::IncomingCall(Box::new(control)));
+    }
+    true
+}
+
+/// Without the call registry only offer receipts, identity learning and offline missed calls
+/// remain.
+#[cfg(not(feature = "voip-control"))]
+async fn handle_signal_only(
+    client: Arc<Client>,
+    nr: &wacore_binary::NodeRef<'_>,
+    cancelled: &mut bool,
+) -> bool {
+    // Typed only when the action the parser dispatches is typed; a trailing typed child after
+    // another action is never applied.
+    let typed_control_type = nr
+        .children()
+        .and_then(|children| {
+            children
+                .iter()
+                .find(|child| CallActionTag::try_from(child.tag.as_ref()).is_ok())
+        })
+        .filter(|child| {
+            matches!(
+                CallActionTag::try_from(child.tag.as_ref()),
+                Ok(CallActionTag::WaitingRoomUpdate)
+                    | Ok(CallActionTag::RaiseHand)
+                    | Ok(CallActionTag::ScreenShare)
+                    | Ok(CallActionTag::GroupUpdate)
+            )
+        })
+        .map(|child| child.tag.as_ref());
+    // WA Web acks every non-receipt call action with `type=<action tag>`
+    // (WAWebHandleVoipCall, ack builder fed `payloadTag`).
+    let typed_control_ack =
+        typed_control_type.and_then(|action_type| build_call_control_ack(nr, action_type));
+    if typed_control_type.is_some() {
+        // These actions require a typed ACK. Never let the router send its generic ACK,
+        // including when parsing fails or the typed send itself fails.
+        *cancelled = true;
+    }
+    match parse_call_stanza(nr) {
+        Ok(Some(call)) => {
+            if let Some(action_type) = typed_control_type {
+                let Some(ack) = typed_control_ack else {
+                    warn!("call: {action_type} stanza has no routable id; leaving it uncommitted");
+                    return true;
+                };
+                if let Err(error) = client.send_node(ack).await {
+                    warn!("call: failed to send typed {action_type} ack: {error}");
+                    return true;
+                }
+            }
+            debug!(
+                "call: received {} for {} from {}",
+                call.action.wire_tag(),
+                call.action.call_id(),
+                call.from.observe()
+            );
+            let is_offer = matches!(call.action, CallAction::Offer { .. });
+            let is_offer_notice = matches!(call.action, CallAction::OfferNotice { .. });
+            // An offer is stale when the server marked it `is_call_ended`, or once it waited
+            // 30 s or more in the offline queue (`e`); the `offline` flag alone does not decide
+            // it, so a fresh replay still rings (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer).
+            // offer_notice keeps the offline-flag rule.
+            if (is_offer && call.is_stale_offer()) || (is_offer_notice && call.offline) {
+                learn_offer_identity(&client, &call).await;
+                // The call is dead. Don't ack or ring it; surface a non-ringing missed call so a
+                // consumer can't auto-accept it.
+                if let Some(timestamp) = call.timestamp {
                     client
-                        .call_registry()
-                        .current_group_transition(call.action.call_id())
-                } else {
-                    None
-                };
-                #[cfg(feature = "voip-control")]
-                let group_transition_generation =
-                    group_transition.as_ref().map(|(generation, _)| *generation);
-                #[cfg(feature = "voip-control")]
-                let _group_transition_guard = if let Some((_, lock)) = group_transition.as_ref() {
-                    Some(lock.lock().await)
-                } else {
-                    None
-                };
-                if let Some(action_type) = typed_control_type {
-                    let Some(ack) = typed_control_ack else {
-                        warn!(
-                            "call: {action_type} stanza has no routable id; leaving it uncommitted"
-                        );
-                        return true;
-                    };
-                    if let Err(error) = send_node_boxed(&client, ack).await {
-                        warn!("call: failed to send typed {action_type} ack: {error}");
-                        return true;
-                    }
-                }
-                #[cfg(feature = "voip-control")]
-                if let Some(generation) = group_transition_generation
-                    && !client
-                        .call_registry()
-                        .is_current(call.action.call_id(), generation)
-                {
-                    debug!(
-                        "call: discarded stale {} after call generation changed for {}",
-                        call.action.wire_tag(),
-                        call.action.call_id()
-                    );
-                    return true;
-                }
-                #[cfg(feature = "voip-control")]
-                let is_group_terminate = is_terminate
-                    && group_transition_generation.is_some_and(|generation| {
-                        client
-                            .call_registry()
-                            .is_group_call_if_current(call.action.call_id(), generation)
-                    });
-                #[cfg(feature = "voip-control")]
-                if is_group_terminate
-                    && !group_transition_generation.is_some_and(|generation| {
-                        client.call_registry().group_creator_authorized_if_current(
-                            call.action.call_id(),
-                            generation,
-                            call.action.call_creator(),
-                            &routed_call_sender(&call),
-                        )
-                    })
-                    && !is_call_service_sender(&routed_call_sender(&call), call.action.call_id())
-                {
-                    warn!(
-                        "call: rejected group terminate from non-creator sender for {}",
-                        call.action.call_id()
-                    );
-                    return true;
-                }
-                // Diagnostic: every recognized <call> action we receive (offer/accept/reject/
-                // terminate/transport/relaylatency...). Lets us see whether the caller actually gets a
-                // peer device's <accept> (which drives the sibling dismiss).
-                debug!(
-                    "call: received {} for {} from {}",
-                    call.action.wire_tag(),
-                    call.action.call_id(),
-                    call.from.observe()
-                );
-                let is_offer = matches!(call.action, CallAction::Offer { .. });
-                let is_offer_notice = matches!(call.action, CallAction::OfferNotice { .. });
-                if (is_offer || is_offer_notice) && call.offline {
-                    learn_offer_identity(&client, &call).await;
-                    // Offline-queue replay (an offer or a group-call offer_notice): the call is long
-                    // dead (no relay, not connectable). Don't ack or ring it -- surface a non-ringing
-                    // missed-call so a consumer can't auto-accept it (WA Web drops the stale notice
-                    // rather than ringing; its cancel_call + missed_call for offerReceivedWhileOffline).
-                    if let Some(timestamp) = call.timestamp {
-                        client
-                            .core
-                            .event_bus
-                            .dispatch(Event::MissedCall(MissedCall::new(
-                                call.from.clone(),
-                                call.action.call_id().to_string(),
-                                timestamp,
-                                MissedReason::Offline,
-                            )));
-                    }
-                } else {
-                    // Signal-only clients have no VoIP registry; keep the offer's
-                    // liveness through the receipt and identity-learning awaits.
-                    // The guard also removes an offer if its handler is cancelled.
-                    let pending_offer = is_offer
-                        .then(|| client.pending_call_offers.register(call.action.call_id()));
-                    if matches!(call.action, CallAction::Terminate { .. }) {
-                        client.pending_call_offers.terminate(call.action.call_id());
-                    }
-                    // Track an incoming offer as ringing so only an UNANSWERED <terminate> later
-                    // surfaces a missed call; an answered, outgoing, or duplicate terminate must not.
-                    // Mirrors WA Web's _ringingCalls. The offline branch above already surfaced its
-                    // own missed-offline, so it is intentionally not marked here. Mark BEFORE the
-                    // identity-learning and offer-ack awaits: <call> stanzas are processed
-                    // concurrently, so a fast <terminate> racing the await must see the
-                    // ringing flag (else its missed-call is lost and we'd set a stale flag
-                    // after the call already ended).
-                    #[cfg(feature = "voip-control")]
-                    let mut pending_direct_offer = None;
-                    #[cfg(feature = "voip-control")]
-                    let mut duplicate_active_group_offer = false;
-                    #[cfg(feature = "voip-control")]
-                    let mut buffered_initial_group_controls = Vec::new();
-                    #[cfg(feature = "voip-control")]
-                    if is_offer {
-                        if let Some(group) = call.group.as_deref() {
-                            let mut session = wacore::voip_control::CallSession::new_incoming(
-                                call.action.call_id(),
-                                call.from.clone(),
-                                call.action.call_creator().clone(),
-                            );
-                            session.is_video =
-                                matches!(&call.action, CallAction::Offer { is_video: true, .. });
-                            session.peer_video_orientation = call
-                                .video_orientation
-                                .map(|orientation| (routed_call_sender(&call), orientation));
-                            session.group = Some(group.clone());
-                            duplicate_active_group_offer = match client
-                                .call_registry()
-                                .insert_ringing_group_if_inactive(session)
-                            {
-                                Ok(Some(generation)) => {
-                                    call.set_ringing_generation(generation);
-                                    buffered_initial_group_controls = client
-                                        .call_registry()
-                                        .take_initial_group_controls_with_now(
-                                            call.action.call_id(),
-                                            call.action.call_creator(),
-                                            || client.runtime.monotonic_time(),
-                                        );
-                                    false
-                                }
-                                Ok(None) => true,
-                                Err(reason) => {
-                                    warn!(
-                                        "call: rejected invalid initial group snapshot for {}: {reason:?}",
-                                        call.action.call_id()
-                                    );
-                                    true
-                                }
-                            };
-                        } else {
-                            let Some(token) = client
-                                .call_registry()
-                                .admit_incoming_offer(call.action.call_id())
-                            else {
-                                return true;
-                            };
-                            call.set_ringing_generation(token);
-                            pending_direct_offer =
-                                Some(crate::voip::direct_ingress::PendingOffer::new(
-                                    client.call_registry(),
-                                    call.action.call_id(),
-                                    token,
-                                ));
-                        }
-                    }
-                    if is_offer && let Err(e) = send_offer_ack_receipt(&client, &call).await {
-                        warn!("call: failed to send offer ack receipt: {e}");
-                    }
-                    learn_offer_identity(&client, &call).await;
-                    #[cfg(feature = "voip-control")]
-                    if !crate::voip::direct_ingress::apply_answer(
-                        &direct_host,
-                        &call,
-                        nr,
-                        direct_accept.as_ref(),
-                        direct_accept_alias.as_ref(),
-                    )
-                    .await
-                    {
-                        return true;
-                    }
-                    // A <terminate> for a call that was still ringing (an incoming offer we never
-                    // answered) gets a terminal outcome. We mirror WA Web's
-                    // ActionWebHandleIncomingSignalingMessage, which maps it from the `reason`:
-                    // timeout / group_call_ended / absent -> missed; accepted_elsewhere /
-                    // rejected_elsewhere -> answered/declined on another of our devices (NOT missed);
-                    // any other reason -> no outcome. take_ringing is one-shot and false for an
-                    // answered, outgoing, or already-terminated call, so we never misfire for our own
-                    // outgoing call or a duplicate terminate; it still consumes the flag on any reason.
-                    // Decided BEFORE terminate_call below.
-                    #[cfg(feature = "voip-control")]
-                    if let CallAction::Terminate {
-                        call_id,
-                        call_creator,
-                        ..
-                    } = &call.action
-                        && group_transition_generation.is_none()
-                    {
-                        // The ACK can reveal a call-link id before its join task publishes the
-                        // generation. Share its registration lane: either retain the terminal
-                        // control first, or claim and remove the generation registration won.
-                        let sender = routed_call_sender(&call);
-                        let _ = client
-                            .retain_or_apply_pending_call_link_terminate(
-                                call_id,
-                                call_creator,
-                                &sender,
-                            )
-                            .await;
-                    }
-                    #[cfg(feature = "voip-control")]
-                    if let CallAction::Terminate { reason, .. } = &call.action
-                        && client.call_registry().take_ringing(call.action.call_id())
-                        && let Some(ts) = call.timestamp
-                    {
-                        // Shared provenance for whichever outcome this reason maps to.
-                        let from = call.from.clone();
-                        let cid = call.action.call_id().to_string();
-                        let outcome = match reason.as_deref() {
-                            None
-                            | Some(TERMINATE_REASON_TIMEOUT)
-                            | Some(TERMINATE_REASON_GROUP_CALL_ENDED) => Some(Event::MissedCall(
-                                MissedCall::new(from, cid, ts, MissedReason::Remote),
-                            )),
-                            Some(TERMINATE_REASON_ACCEPTED_ELSEWHERE) => {
-                                Some(Event::CallEndedElsewhere(CallEndedElsewhere::new(
-                                    from,
-                                    cid,
-                                    ts,
-                                    ElsewhereOutcome::Accepted,
-                                )))
-                            }
-                            Some(TERMINATE_REASON_REJECTED_ELSEWHERE) => {
-                                Some(Event::CallEndedElsewhere(CallEndedElsewhere::new(
-                                    from,
-                                    cid,
-                                    ts,
-                                    ElsewhereOutcome::Rejected,
-                                )))
-                            }
-                            _ => None,
-                        };
-                        if let Some(outcome) = outcome {
-                            client.core.event_bus.dispatch(outcome);
-                        }
-                    }
-                    // A per-device reject (`reject_is_device_busy`) speaks for one device, and a group
-                    // reject speaks for one invited participant. Neither tears down the registered
-                    // call; authoritative timeout/terminate or the group roster owns the
-                    // corresponding final state.
-                    #[cfg(feature = "voip-control")]
-                    if let CallAction::Terminate { .. } = &call.action
-                        && let Some(generation) = group_transition_generation
-                    {
-                        crate::voip::facade::terminate_call_if_current(
-                            &client,
-                            call.action.call_id(),
-                            generation,
-                        );
-                    } else if matches!(&call.action, CallAction::Reject { .. }
-                            if !reject_is_device_busy(&call.action)
-                                && !client
-                                    .call_registry()
-                                    .is_group_call(call.action.call_id()))
-                    {
-                        crate::voip::facade::terminate_call(&client, call.action.call_id());
-                    }
-                    #[cfg(feature = "voip-control")]
-                    let mut dispatch_call = !duplicate_active_group_offer;
-                    #[cfg(not(feature = "voip-control"))]
-                    let dispatch_call = true;
-                    #[cfg(feature = "voip-control")]
-                    match &call.action {
-                        CallAction::GroupUpdate { update }
-                            if client
-                                .buffer_pending_call_link_update(update, &routed_call_sender(&call))
-                                .suppresses_dispatch() =>
-                        {
-                            // A call-link admission can overtake the join task after its ACK wakes.
-                            // Registration consumes it atomically, or rejects a saturated join.
-                            dispatch_call = false;
-                        }
-                        CallAction::EncRekey { rekey }
-                            if group_transition_generation.is_none()
-                                && client.pending_call_link_control_candidate(
-                                    &rekey.call_id,
-                                    &rekey.call_creator,
-                                    &routed_call_sender(&call),
-                                ) =>
-                        {
-                            let sender = routed_call_sender(&call);
-                            dispatch_call = match decrypt_group_epoch(&client, rekey, &sender).await
-                            {
-                                Ok(raw_epoch) => {
-                                    let buffered = client.buffer_pending_call_link_epoch(
-                                        &rekey.call_id,
-                                        &rekey.call_creator,
-                                        &sender,
-                                        rekey.transaction_id,
-                                        &raw_epoch,
-                                    );
-                                    if buffered.suppresses_dispatch() {
-                                        false
-                                    } else {
-                                        apply_current_decrypted_group_epoch(
-                                            &client, rekey, &sender, &raw_epoch,
-                                        )
-                                        .await;
-                                        false
-                                    }
-                                }
-                                Err(error) => {
-                                    warn!(
-                                        "call: rejected encrypted group epoch for {}: {error}",
-                                        rekey.call_id
-                                    );
-                                    false
-                                }
-                            };
-                        }
-                        CallAction::GroupUpdate { .. } | CallAction::EncRekey { .. }
-                            if group_transition_generation.is_none() =>
-                        {
-                            let registry = client.call_registry();
-                            dispatch_call = if registry
-                                .buffer_initial_group_control_with_now(call.clone(), || {
-                                    client.runtime.monotonic_time()
-                                }) {
-                                false
+                        .core
+                        .event_bus
+                        .dispatch(Event::MissedCall(MissedCall::new(
+                            call.from.clone(),
+                            call.action.call_id().to_string(),
+                            timestamp,
+                            if call.call_ended {
+                                MissedReason::Ended
                             } else {
-                                apply_current_group_control(&client, &call).await
-                            };
-                        }
-                        CallAction::GroupUpdate { .. } | CallAction::EncRekey { .. } => {
-                            dispatch_call = apply_group_control(
-                                &client,
-                                &call,
-                                group_transition_generation
-                                    .expect("matched group transition has a generation"),
-                            )
-                            .await;
-                        }
-                        CallAction::WaitingRoomUpdate { room }
-                            if client
-                                .buffer_pending_call_link_waiting_room(
-                                    room,
-                                    &routed_call_sender(&call),
-                                )
-                                .suppresses_dispatch() =>
-                        {
-                            // The ACK can wake the join task before it publishes its generation.
-                            // Registration replays it in order, or rejects a saturated join.
-                            dispatch_call = false;
-                        }
-                        CallAction::WaitingRoomUpdate { room }
-                            if group_transition_generation.is_none() =>
-                        {
-                            dispatch_call =
-                                apply_current_waiting_room_update(&client, room, &call).await;
-                        }
-                        CallAction::WaitingRoomUpdate { room } => {
-                            dispatch_call = apply_waiting_room_update(
-                                &client,
-                                room,
-                                &call,
-                                group_transition_generation
-                                    .expect("matched waiting-room update has a generation"),
-                            );
-                        }
-                        CallAction::RaiseHand {
-                            call_id,
-                            call_creator,
-                            raised,
-                        } => {
-                            let sender = routed_call_sender(&call);
-                            if let Some((generation, participant)) = group_transition_generation
-                                .and_then(|generation| {
-                                    client
-                                        .call_registry()
-                                        .canonical_group_participant_if_current(
-                                            call_id,
-                                            generation,
-                                            call_creator,
-                                            &sender,
-                                        )
-                                        .map(|participant| (generation, participant))
-                                })
-                            {
-                                client.call_registry().set_raised_hand_if_current(
-                                    call_id,
-                                    generation,
-                                    &participant,
-                                    *raised,
-                                );
-                                client.call_registry().send_call_event_if_current(
-                                    call_id,
-                                    generation,
-                                    CallEvent::HandRaised {
-                                        participant,
-                                        raised: *raised,
-                                    },
-                                );
-                            } else {
-                                warn!(
-                                    "call: rejected hand state from unauthorized sender for {call_id}"
-                                );
-                                dispatch_call = false;
-                            }
-                        }
-                        CallAction::ScreenShare {
-                            call_id,
-                            call_creator,
-                            screen_share,
-                        } => {
-                            let sender = routed_call_sender(&call);
-                            if let Some((generation, participant)) = group_transition_generation
-                                .and_then(|generation| {
-                                    client
-                                        .call_registry()
-                                        .canonical_group_participant_if_current(
-                                            call_id,
-                                            generation,
-                                            call_creator,
-                                            &sender,
-                                        )
-                                        .map(|participant| (generation, participant))
-                                })
-                            {
-                                let registry = client.call_registry();
-                                let media_allows_share = screen_share.state
-                                    != ScreenShareState::Started
-                                    || registry
-                                        .group_state_if_current(call_id, generation)
-                                        .and_then(|state| {
-                                            state
-                                                .snapshot()
-                                                .map(|snapshot| snapshot.media == "video")
-                                        })
-                                        .unwrap_or(false);
-                                if !media_allows_share {
-                                    warn!(
-                                        "call: rejected screen-share start for audio-only group {call_id}"
-                                    );
-                                    dispatch_call = false;
-                                } else if registry.set_screen_share_if_current(
-                                    call_id,
-                                    generation,
-                                    &participant,
-                                    screen_share.clone(),
-                                ) {
-                                    registry.send_call_event_if_current(
-                                        call_id,
-                                        generation,
-                                        CallEvent::ScreenShareChanged {
-                                            participant,
-                                            screen_share: screen_share.clone(),
-                                        },
-                                    );
-                                } else {
-                                    dispatch_call = false;
-                                }
-                            } else if let Some((generation, peer)) = direct_screen_share_peer(
-                                &client,
-                                &call,
-                                call_creator,
-                                screen_share.state,
-                                group_transition_generation,
-                            )
-                            .await
-                            {
-                                // A 1:1 peer shares its screen as its ordinary video
-                                // plane, announcing it with the same stanza a group
-                                // participant sends. Nothing in group state changes;
-                                // the event lets the app show the whole picture.
-                                client.call_registry().send_call_event_if_current(
-                                    call_id,
-                                    generation,
-                                    CallEvent::ScreenShareChanged {
-                                        participant: peer.to_non_ad(),
-                                        screen_share: screen_share.clone(),
-                                    },
-                                );
-                            } else {
-                                warn!(
-                                    "call: rejected screen-share state from unauthorized sender for {call_id}"
-                                );
-                                dispatch_call = false;
-                            }
-                        }
-                        _ => {}
-                    }
-                    // In-call <video state> signaling: send the TYPED ack (`type="video"`) and
-                    // suppress the router's generic one — an untyped ack makes the upgrade
-                    // requester assume failure and revert after ~5s. Serialize event publication,
-                    // then expose the state only after that ack commits it.
-                    #[cfg(feature = "voip-control")]
-                    if let CallAction::VideoState {
-                        state, orientation, ..
-                    } = &call.action
-                    {
-                        let call_id = call.action.call_id();
-                        let registry = client.call_registry();
-                        let Some((generation, transition_lock)) =
-                            registry.current_video_transition(call_id)
-                        else {
-                            warn!(
-                                "call: video state has no active call; leaving the transition unacknowledged"
-                            );
-                            return true;
-                        };
-                        let _transition_guard = transition_lock.lock().await;
-                        let group_sender = if registry
-                            .group_state_if_current(call_id, generation)
-                            .is_some()
-                        {
-                            let sender = routed_call_sender(&call);
-                            if registry
-                                .canonical_group_participant_if_current(
-                                    call_id,
-                                    generation,
-                                    call.action.call_creator(),
-                                    &sender,
-                                )
-                                .is_none()
-                            {
-                                warn!(
-                                    "call: rejected video state from unauthorized group sender for {call_id}"
-                                );
-                                return true;
-                            }
-                            Some(sender)
-                        } else {
-                            None
-                        };
-                        let event_permit = group_sender
-                            .is_none()
-                            .then(|| {
-                                registry
-                                    .is_current(call_id, generation)
-                                    .then(|| registry.reserve_call_event(call_id))
-                                    .flatten()
-                                    .filter(|permit| permit.generation() == generation)
-                            })
-                            .flatten();
-                        if group_sender.is_none() && event_permit.is_none() {
-                            warn!(
-                                "call: video state event queue is unavailable; leaving the transition unacknowledged"
-                            );
-                        }
-                        let acked = if group_sender.is_some() || event_permit.is_some() {
-                            match build_call_video_ack(&call, nr) {
-                                Some(ack) => {
-                                    *cancelled = true;
-                                    match client.send_node(ack).await {
-                                        Ok(()) => true,
-                                        Err(e) => {
-                                            warn!("call: failed to send typed video ack: {e}");
-                                            false
-                                        }
-                                    }
-                                }
-                                None => {
-                                    warn!(
-                                        "call: video stanza has no id; cannot send the typed ack"
-                                    );
-                                    false
-                                }
-                            }
-                        } else {
-                            false
-                        };
-                        if let Some(sender) = group_sender {
-                            // Sending the ACK crosses a transport await. Reauthorize the sender
-                            // against the current roster before publishing participant-scoped state.
-                            let participant = acked
-                                .then(|| {
-                                    registry.canonical_group_participant_if_current(
-                                        call_id,
-                                        generation,
-                                        call.action.call_creator(),
-                                        &sender,
-                                    )
-                                })
-                                .flatten();
-                            dispatch_call = participant.is_some();
-                            if let (Some(participant), Some(orientation)) =
-                                (participant, orientation)
-                            {
-                                let orientation_key = (sender.device != 0)
-                                    .then(|| {
-                                        registry.canonical_group_device_if_current(
-                                            call_id,
-                                            generation,
-                                            call.action.call_creator(),
-                                            &sender,
-                                        )
-                                    })
-                                    .flatten()
-                                    .unwrap_or(participant);
-                                // Through the registry rather than straight down
-                                // the channel: a rotation the peer states once
-                                // has to survive the plane it was stated to.
-                                registry.set_peer_video_orientation(
-                                    call_id,
-                                    generation,
-                                    &orientation_key,
-                                    *orientation,
-                                );
-                            }
-                            // A group participant's `<video>` state describes only that sender.
-                            // The authoritative roster owns group media mode; never feed this into
-                            // the 1:1 negotiation state machine or tear down the local plane.
-                            if dispatch_call {
-                                registry.send_call_event_if_current(
-                                    call_id,
-                                    generation,
-                                    CallEvent::PeerVideoStateChanged {
-                                        source: sender,
-                                        call_creator: call.action.call_creator().clone(),
-                                        state: *state,
-                                        orientation: *orientation,
-                                        upgrade_token: None,
-                                    },
-                                );
-                            }
-                            drop(event_permit);
-                            drop(_transition_guard);
-                            if dispatch_call {
-                                client
-                                    .core
-                                    .event_bus
-                                    .dispatch(Event::IncomingCall(Box::new(call)));
-                            }
-                            replay_initial_group_controls(&client, buffered_initial_group_controls)
-                                .await;
-                            return true;
-                        }
-                        let mut transition_current =
-                            acked && registry.is_current(call_id, generation);
-                        let transition = if transition_current
-                            || matches!(
-                                state,
-                                VideoState::UpgradeReject
-                                    | VideoState::UpgradeRejectByTimeout
-                                    | VideoState::UpgradeCancel
-                                    | VideoState::UpgradeCancelByTimeout
-                                    | VideoState::Disabled
-                                    | VideoState::Error
-                            ) {
-                            registry.apply_peer_video_state(call_id, generation, *state)
-                        } else {
-                            PeerVideoTransition::Ignored
-                        };
-
-                        let mut upgrade_token = None;
-                        match transition {
-                            PeerVideoTransition::Ignored => {
-                                transition_current = false;
-                            }
-                            PeerVideoTransition::UpgradeRequested(token) => {
-                                upgrade_token = Some(token);
-                            }
-                            PeerVideoTransition::Applied {
-                                enable_plane,
-                                teardown_local,
-                                answer_upgrade,
-                            } => {
-                                if teardown_local
-                                    && !registry.run_video_teardown(call_id, generation)
-                                {
-                                    registry.send_video_ctl(
-                                        call_id,
-                                        generation,
-                                        VideoControl::Disable,
-                                    );
-                                }
-                                if transition_current
-                                    && (answer_upgrade || *state == VideoState::UpgradeAccept)
-                                {
-                                    if answer_upgrade {
-                                        let accept = build_video_state(&VideoStateParams {
-                                            call_id,
-                                            to: &call.from,
-                                            id: &client.generate_request_id(),
-                                            call_creator: call.action.call_creator(),
-                                            state: VideoState::UpgradeAccept,
-                                            dec: Some("H264,AV1"),
-                                            // Ours, not the peer's: accepting an
-                                            // upgrade announces a direction, so it
-                                            // carries the rotation the app set.
-                                            device_orientation: Some(
-                                                registry
-                                                    .local_video_orientation(call_id, generation)
-                                                    .unwrap_or(0),
-                                            ),
-                                        });
-                                        if let Err(e) = client.send_node(accept).await {
-                                            warn!(
-                                                "call: failed to answer concurrent video upgrade: {e}"
-                                            );
-                                            transition_current = false;
-                                        }
-                                    }
-                                    if transition_current {
-                                        let enabled = build_video_state(&VideoStateParams {
-                                            call_id,
-                                            to: &call.from,
-                                            id: &client.generate_request_id(),
-                                            call_creator: call.action.call_creator(),
-                                            state: VideoState::Enabled,
-                                            dec: Some("H264"),
-                                            device_orientation: Some(
-                                                registry
-                                                    .local_video_orientation(call_id, generation)
-                                                    .unwrap_or(0),
-                                            ),
-                                        });
-                                        if let Err(e) = client.send_node(enabled).await {
-                                            warn!(
-                                                "call: failed to announce accepted video upgrade: {e}"
-                                            );
-                                            transition_current = false;
-                                        }
-                                    }
-                                    if !transition_current {
-                                        if !registry.run_video_teardown(call_id, generation) {
-                                            registry.send_video_ctl(
-                                                call_id,
-                                                generation,
-                                                VideoControl::Disable,
-                                            );
-                                        }
-                                        registry.reset_video(call_id, generation);
-                                    }
-                                }
-                                if enable_plane && transition_current {
-                                    registry.send_video_ctl(
-                                        call_id,
-                                        generation,
-                                        VideoControl::Enable,
-                                    );
-                                }
-                            }
-                            _ => {
-                                transition_current = false;
-                            }
-                        }
-
-                        transition_current &= registry.is_current(call_id, generation);
-                        if transition_current {
-                            if let Some(orientation) = orientation {
-                                registry.set_peer_video_orientation(
-                                    call_id,
-                                    generation,
-                                    &routed_call_sender(&call),
-                                    *orientation,
-                                );
-                            }
-                            let event_delivered = event_permit.as_ref().is_some_and(|permit| {
-                                permit.send(CallEvent::PeerVideoStateChanged {
-                                    source: routed_call_sender(&call),
-                                    call_creator: call.action.call_creator().clone(),
-                                    state: *state,
-                                    orientation: *orientation,
-                                    upgrade_token,
-                                })
-                            });
-                            if !event_delivered {
-                                warn!("call: video state event receiver closed after typed ack");
-                            }
-                        }
-                        dispatch_call = transition_current;
-                        // Keep the transition serialized through every committed side effect.
-                        drop(event_permit);
-                    }
-                    #[cfg(feature = "voip-control")]
-                    if is_offer && !client.call_registry().is_ringing(call.action.call_id()) {
-                        dispatch_call = false;
-                    }
-                    #[cfg(feature = "voip-control")]
-                    let current_direct_offer = pending_direct_offer
-                        .as_ref()
-                        .is_none_or(|offer| offer.is_current());
-                    #[cfg(not(feature = "voip-control"))]
-                    let current_direct_offer = true;
-                    if dispatch_call
-                        && current_direct_offer
-                        && pending_offer.as_ref().is_none_or(|offer| offer.is_alive())
-                    {
-                        #[cfg(feature = "voip-control")]
-                        if let Some(offer) = &mut pending_direct_offer {
-                            offer.retain();
-                        }
-                        client
-                            .core
-                            .event_bus
-                            .dispatch(Event::IncomingCall(Box::new(call)));
-                    }
-                    #[cfg(feature = "voip-control")]
-                    replay_initial_group_controls(&client, buffered_initial_group_controls).await;
+                                MissedReason::Offline
+                            },
+                        )));
                 }
+                return true;
             }
-            Ok(None) => {
-                if let Some(ack) = typed_control_ack
-                    && let Err(error) = send_node_boxed(&client, ack).await
-                {
-                    warn!("call: failed to acknowledge unrecognized typed control: {error}");
-                }
-                debug!("call: ignoring unrecognized action (forward-compat)");
+            // Keep the offer's liveness through the receipt and identity-learning awaits. The
+            // guard also removes an offer if its handler is cancelled.
+            let pending_offer =
+                is_offer.then(|| client.pending_call_offers.register(call.action.call_id()));
+            if matches!(call.action, CallAction::Terminate { .. }) {
+                client.pending_call_offers.terminate(call.action.call_id());
             }
-            Err(e) => {
-                if let Some(ack) = typed_control_ack
-                    && let Err(error) = send_node_boxed(&client, ack).await
-                {
-                    warn!("call: failed to acknowledge malformed typed control: {error}");
-                }
-                warn!("call: failed to parse stanza: {e}");
+            if is_offer && let Err(e) = send_offer_ack_receipt(&client, &call).await {
+                warn!("call: failed to send offer ack receipt: {e}");
+            }
+            learn_offer_identity(&client, &call).await;
+            if pending_offer.as_ref().is_none_or(|offer| offer.is_alive()) {
+                client
+                    .core
+                    .event_bus
+                    .dispatch(Event::IncomingCall(Box::new(call)));
             }
         }
-        true
+        Ok(None) => {
+            if let Some(ack) = typed_control_ack
+                && let Err(error) = client.send_node(ack).await
+            {
+                warn!("call: failed to acknowledge unrecognized typed control: {error}");
+            }
+            debug!("call: ignoring unrecognized action (forward-compat)");
+        }
+        Err(e) => {
+            if let Some(ack) = typed_control_ack
+                && let Err(error) = client.send_node(ack).await
+            {
+                warn!("call: failed to acknowledge malformed typed control: {error}");
+            }
+            warn!("call: failed to parse stanza: {e}");
+        }
     }
+    true
 }
 
-/// Erase the rare typed-ACK send future so all three handler outcomes share one poll/drop path.
-fn send_node_boxed(
-    client: &Client,
-    node: wacore_binary::Node,
-) -> wacore::runtime::BoxFuture<'_, Result<(), crate::client::ClientError>> {
-    Box::pin(client.send_node(node))
-}
+#[cfg(all(test, feature = "voip-control"))]
+use crate::voip::call_ingress::validate_group_epoch_key;
+#[cfg(all(test, feature = "voip-control"))]
+use crate::voip::direct_ingress::{is_call_service_sender, routed_call_sender};
+#[cfg(all(test, feature = "voip-control"))]
+use wacore::messages::MessageUtils;
+#[cfg(all(test, feature = "voip-control"))]
+use wacore::stanza::call::parse_call_stanza;
+#[cfg(all(test, feature = "voip-control"))]
+use wacore::types::call::{
+    CallAction, CallActionTag, ElsewhereOutcome, IncomingCall, MissedReason,
+};
+#[cfg(all(test, feature = "voip-control"))]
+use wacore::types::group_call::GroupCallDevice;
+#[cfg(all(test, feature = "voip-control"))]
+use wacore::types::group_call::ScreenShareState;
+#[cfg(all(test, feature = "voip-control"))]
+use wacore::voip_control::CallEvent;
+#[cfg(all(test, feature = "voip-control"))]
+use wacore_binary::Jid;
 
-#[cfg(feature = "voip-control")]
-async fn apply_current_group_control(client: &Client, call: &IncomingCall) -> bool {
-    let registry = client.call_registry();
-    let call_id = call.action.call_id();
-    let Some((generation, lock)) = registry.current_group_transition(call_id) else {
-        warn!(
-            "call: rejected {} without a matching group offer for {call_id}",
-            call.action.wire_tag()
-        );
-        return false;
-    };
-    let _guard = lock.lock().await;
-    if !registry.is_current(call_id, generation) {
-        return false;
-    }
-    apply_group_control(client, call, generation).await
-}
-
-#[cfg(feature = "voip-control")]
+#[cfg(all(test, feature = "voip-control"))]
 async fn apply_current_decrypted_group_epoch(
     client: &Client,
-    rekey: &GroupCallEncRekey,
+    rekey: &wacore::types::group_call::GroupCallEncRekey,
     sender: &Jid,
     raw_epoch: &[u8],
 ) {
-    let registry = client.call_registry();
-    let Some((generation, lock)) = registry.current_group_transition(&rekey.call_id) else {
-        warn!(
-            "call: rejected enc_rekey without a matching group offer for {}",
-            rekey.call_id
-        );
-        return;
-    };
-    let _guard = lock.lock().await;
-    if !registry.is_current(&rekey.call_id, generation) {
-        return;
-    }
-    if !registry.group_sender_authorized_if_current(
-        &rekey.call_id,
-        generation,
-        &rekey.call_creator,
-        sender,
-    ) {
-        warn!(
-            "call: rejected group epoch from unauthorized sender for {}",
-            rekey.call_id
-        );
-        return;
-    }
-    commit_decrypted_group_epoch(client, rekey, generation, raw_epoch);
+    crate::voip::call_ingress::apply_current_decrypted_group_epoch(
+        client, rekey, sender, raw_epoch,
+    )
+    .await;
 }
 
-#[cfg(feature = "voip-control")]
+#[cfg(all(test, feature = "voip-control"))]
 async fn apply_current_waiting_room_update(
     client: &Client,
     room: &wacore::types::group_call::WaitingRoom,
     call: &IncomingCall,
 ) -> bool {
-    let registry = client.call_registry();
-    let Some((generation, lock)) = registry.current_group_transition(&room.call_id) else {
-        warn!(
-            "call: rejected waiting-room snapshot without a matching link join for {}",
-            room.call_id
-        );
-        return false;
-    };
-    let _guard = lock.lock().await;
-    apply_waiting_room_update(client, room, call, generation)
+    crate::voip::call_ingress::apply_current_waiting_room_update(client, room, call).await
 }
 
-#[cfg(feature = "voip-control")]
-fn apply_waiting_room_update(
-    client: &Client,
-    room: &wacore::types::group_call::WaitingRoom,
-    call: &IncomingCall,
-    generation: u64,
-) -> bool {
-    let registry = client.call_registry();
-    if !registry.group_creator_authorized_if_current(
-        &room.call_id,
-        generation,
-        &room.call_creator,
-        &routed_call_sender(call),
-    ) {
-        warn!(
-            "call: rejected waiting-room snapshot from unauthorized sender for {}",
-            room.call_id
-        );
-        return false;
-    }
-    match registry.apply_waiting_room_if_current(room.clone(), generation) {
-        GroupStateApply::Applied => {
-            registry.send_call_event_if_current(
-                &room.call_id,
-                generation,
-                CallEvent::WaitingRoomUpdated(Box::new(room.clone())),
-            );
-            true
-        }
-        GroupStateApply::Stale | GroupStateApply::UnknownCall => false,
-        GroupStateApply::IdentityMismatch | GroupStateApply::InvalidSnapshot => {
-            warn!(
-                "call: rejected invalid waiting-room snapshot for {}",
-                room.call_id
-            );
-            false
-        }
-        _ => false,
-    }
-}
-
-#[cfg(feature = "voip-control")]
-async fn replay_initial_group_controls(client: &Client, controls: Vec<IncomingCall>) {
-    for call in controls {
-        if apply_current_group_control(client, &call).await {
-            client
-                .core
-                .event_bus
-                .dispatch(Event::IncomingCall(Box::new(call)));
-        }
-    }
-}
-
-#[cfg(feature = "voip-control")]
-async fn apply_group_control(client: &Client, call: &IncomingCall, generation: u64) -> bool {
-    let registry = client.call_registry();
-    let sender = routed_call_sender(call);
-    match &call.action {
-        CallAction::GroupUpdate { update } => {
-            if !registry.group_creator_authorized_if_current(
-                &update.call_id,
-                generation,
-                &update.call_creator,
-                &sender,
-            ) && !is_call_service_sender(&sender, &update.call_id)
-            {
-                warn!(
-                    "call: rejected group snapshot from non-creator sender for {}",
-                    update.call_id
-                );
-                return false;
-            }
-            let (applied, roster) = registry
-                .apply_group_update_if_current_with_roster(update.as_ref().clone(), generation);
-            match applied {
-                GroupStateApply::Applied => {
-                    // Media follows the committed snapshot, not the raw update: the committed one
-                    // keeps the relay and the pids a roster-only update leaves out.
-                    let Some(committed) = registry
-                        .group_state_if_current(&update.call_id, generation)
-                        .and_then(|group| group.snapshot().cloned())
-                    else {
-                        // A concurrently ended/replaced generation has no snapshot to publish.
-                        // Never substitute the raw roster that omits inherited relay/PID state.
-                        debug!(
-                            "committed group snapshot no longer available for call generation {generation}"
-                        );
-                        return false;
-                    };
-                    if !registry.send_group_update_if_current(
-                        &update.call_id,
-                        generation,
-                        committed,
-                    ) {
-                        warn!(
-                            "call: terminating {} after its committed group snapshot could not reach media",
-                            update.call_id
-                        );
-                        registry.remove_if_current(&update.call_id, generation);
-                        return false;
-                    }
-                    // A late relay is not a new roster epoch. Only a fresh committed roster may
-                    // fan out a key, with inherited PIDs included and its original transaction.
-                    if let Some(roster) = roster {
-                        // A transaction-zero ack could not name a fan-out transaction, so its
-                        // request was parked at admission; this first fresh roster answers it —
-                        // taken here whether or not the update itself repeats the flag, and never
-                        // for a roster that did not advance.
-                        let owed_rekey = registry
-                            .take_group_rekey_request_if_current(&update.call_id, generation);
-                        if update.rekey_requested || owed_rekey {
-                            match crate::voip::facade::fanout_group_epoch(client, &roster).await {
-                                Ok(fanout) => {
-                                    let fanout_generation = fanout.generation();
-                                    if let Err(error) = fanout.commit(|epoch| {
-                                        fanout_generation
-                                            .is_some_and(|generation| {
-                                                client.call_registry().send_group_epoch_if_current(
-                                                    &update.call_id,
-                                                    generation,
-                                                    update.transaction_id,
-                                                    epoch.to_vec(),
-                                                )
-                                            })
-                                            .then_some(())
-                                            .ok_or(CallError::Media(
-                                                "local group epoch consumer closed",
-                                            ))
-                                    }) {
-                                        warn!(
-                                            "call: failed to commit requested group epoch for {}: {error}",
-                                            update.call_id
-                                        );
-                                        client.call_registry().send_call_event_if_current(
-                                            &update.call_id,
-                                            generation,
-                                            CallEvent::GroupRekeyFailed,
-                                        );
-                                    }
-                                }
-                                Err(error) => {
-                                    warn!(
-                                        "call: failed to distribute requested group epoch for {}: {error}",
-                                        update.call_id
-                                    );
-                                    client.call_registry().send_call_event_if_current(
-                                        &update.call_id,
-                                        generation,
-                                        CallEvent::GroupRekeyFailed,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    if let Some(committed) = client
-                        .call_registry()
-                        .group_state_if_current(&update.call_id, generation)
-                        .and_then(|group| group.snapshot().cloned())
-                    {
-                        client.call_registry().send_call_event_if_current(
-                            &update.call_id,
-                            generation,
-                            CallEvent::GroupUpdated(Box::new(committed)),
-                        );
-                    }
-                    true
-                }
-                GroupStateApply::Stale | GroupStateApply::UnknownCall => false,
-                GroupStateApply::IdentityMismatch | GroupStateApply::InvalidSnapshot => {
-                    warn!(
-                        "call: rejected invalid group snapshot for {}",
-                        update.call_id
-                    );
-                    false
-                }
-                _ => false,
-            }
-        }
-        CallAction::EncRekey { rekey } => {
-            if !registry.group_sender_authorized_if_current(
-                &rekey.call_id,
-                generation,
-                &rekey.call_creator,
-                &sender,
-            ) {
-                warn!(
-                    "call: rejected group epoch from unauthorized sender for {}",
-                    rekey.call_id
-                );
-                return false;
-            }
-            match decrypt_group_epoch(client, rekey, &sender).await {
-                Ok(raw_epoch) => {
-                    commit_decrypted_group_epoch(client, rekey, generation, &raw_epoch)
-                }
-                Err(error) => {
-                    warn!(
-                        "call: rejected encrypted group epoch for {}: {error}",
-                        rekey.call_id
-                    );
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-#[cfg(feature = "voip-control")]
-fn commit_decrypted_group_epoch(
-    client: &Client,
-    rekey: &GroupCallEncRekey,
-    generation: u64,
-    raw_epoch: &[u8],
-) {
-    let registry = client.call_registry();
-    if !registry.send_group_epoch_if_current(
-        &rekey.call_id,
-        generation,
-        rekey.transaction_id,
-        raw_epoch.to_vec(),
-    ) {
-        debug!(
-            "call: group epoch for {} has no active media consumer",
-            rekey.call_id
-        );
-    }
-}
-
-#[cfg(feature = "voip-control")]
-#[derive(thiserror::Error)]
-enum GroupEpochDecryptError {
-    #[error("unsupported Signal envelope type")]
-    UnsupportedEnvelopeType,
-    #[error("Signal decrypt failed: {0}")]
-    Decrypt(#[from] crate::features::SignalError),
-    #[error("unsupported padding version")]
-    UnsupportedPaddingVersion,
-    #[error("message unpad failed: {0}")]
-    Unpad(#[from] wacore::messages::PaddingError),
-    #[error("message decode failed: {0}")]
-    Decode(#[from] waproto::protobuf::DecodeError),
-    #[error("message has no call key")]
-    MissingCallKey,
-    #[error("call key must contain exactly 32 bytes")]
-    InvalidCallKeyLength,
-}
-
-#[cfg(feature = "voip-control")]
-impl std::fmt::Debug for GroupEpochDecryptError {
-    #[inline(never)]
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
-
-#[cfg(feature = "voip-control")]
-async fn decrypt_group_epoch(
-    client: &Client,
-    rekey: &GroupCallEncRekey,
-    sender: &Jid,
-) -> Result<Zeroizing<Vec<u8>>, GroupEpochDecryptError> {
-    let enc_type = EncType::from_wire(&rekey.encryption_type)
-        .ok_or(GroupEpochDecryptError::UnsupportedEnvelopeType)?;
-    let plaintext = Zeroizing::new(
-        client
-            .signal()
-            .decrypt_message(sender, enc_type, &rekey.ciphertext)
-            .await?,
-    );
-    let version = u8::try_from(rekey.encryption_version)
-        .map_err(|_| GroupEpochDecryptError::UnsupportedPaddingVersion)?;
-    let unpadded = MessageUtils::unpad_message_ref(&plaintext, version)?;
-    let decoded = waproto::codec::message_decode(unpadded)?;
-    let raw_epoch = Zeroizing::new(
-        decoded
-            .call
-            .into_option()
-            .and_then(|call| call.call_key)
-            .ok_or(GroupEpochDecryptError::MissingCallKey)?,
-    );
-    validate_group_epoch_key(&raw_epoch)?;
-    Ok(raw_epoch)
-}
-
-#[cfg(feature = "voip-control")]
-fn validate_group_epoch_key(raw_epoch: &[u8]) -> Result<(), GroupEpochDecryptError> {
-    if raw_epoch.len() != 32 {
-        return Err(GroupEpochDecryptError::InvalidCallKeyLength);
-    }
-    Ok(())
-}
-
-#[cfg(feature = "voip-control")]
-use crate::voip::direct_ingress::{
-    is_call_service_sender, reject_is_device_busy, routed_call_sender,
-};
-
-/// The peer of a current 1:1 video call, when it sent this screen-share
-/// stanza itself about a call it is in; `None` for anything else.
-#[cfg(feature = "voip-control")]
-async fn direct_screen_share_peer(
-    client: &Client,
-    call: &IncomingCall,
-    call_creator: &Jid,
-    state: ScreenShareState,
-    transition: Option<u64>,
-) -> Option<(u64, Jid)> {
-    let call_id = call.action.call_id();
-    let registry = client.call_registry();
-    let generation = transition.or_else(|| registry.generation_of(call_id))?;
-    if registry.is_group_call_if_current(call_id, generation)
-        || registry
-            .group_state_if_current(call_id, generation)
-            .is_some()
-        || is_call_service_sender(&call.from, call_id)
-        // Direct peer envelopes cannot delegate sender identity through participant metadata.
-        || call.participant.is_some()
-    {
-        return None;
-    }
-    let session = registry.snapshot_if_current(call_id, generation)?;
-    // The native screen-share guard accepts an answered call before media connects.
-    if !matches!(
-        session.phase(),
-        wacore::voip_control::CallPhase::Connecting | wacore::voip_control::CallPhase::Active
-    ) {
-        return None;
-    }
-    if state == ScreenShareState::Started && !session.is_video {
-        return None;
-    }
-    crate::voip::direct_ingress::canonical_call_identity(
-        client,
-        call_creator,
-        &session.call_creator,
-    )
-    .await?;
-    let peer =
-        crate::voip::direct_ingress::canonical_call_identity(client, &call.from, &session.peer_jid)
-            .await?;
-    Some((generation, peer))
+#[cfg(all(test, feature = "voip-control"))]
+async fn apply_group_control(client: &Arc<Client>, call: &IncomingCall, generation: u64) -> bool {
+    let host: Arc<dyn crate::voip::direct::DirectCallHost> = client.clone();
+    crate::voip::call_ingress::apply_group_control(&host, call, generation).await
 }
 
 #[cfg(all(test, feature = "voip-control"))]
 async fn canonical_call_identity(client: &Client, observed: &Jid, expected: &Jid) -> Option<Jid> {
     crate::voip::direct_ingress::canonical_call_identity(client, observed, expected).await
-}
-
-#[cfg(feature = "voip-control")]
-#[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.call_offer_ack", level = "debug", skip_all, fields(peer = %call.from.observe()), err(Debug)))]
-async fn send_offer_ack_receipt(client: &Client, call: &IncomingCall) -> Result<(), CallError> {
-    crate::voip::direct_ingress::send_offer_receipt(client, call).await
 }
 
 #[cfg(not(feature = "voip-control"))]
@@ -1422,16 +301,6 @@ async fn send_offer_ack_receipt(
         client.send_node(receipt).await?;
     }
     Ok(())
-}
-
-/// WAWebVoipLidUtils associates caller_pn with peer_jid (the outer `from`),
-/// independently of call-creator. Learn before online/offline event dispatch;
-/// the shared fast path owns persistence, migration, and conflict reconciliation.
-#[cfg(feature = "voip-control")]
-async fn learn_offer_identity(client: &Arc<Client>, call: &IncomingCall) {
-    if let Err(error) = crate::voip::direct_ingress::learn_offer_identity(&**client, call).await {
-        warn!("call: failed to persist/migrate caller LID-PN mapping: {error}");
-    }
 }
 
 #[cfg(not(feature = "voip-control"))]
@@ -1478,10 +347,11 @@ async fn learn_offer_identity(client: &Arc<Client>, call: &IncomingCall) {
     // WA Web's "voip-lid" takes createLidPnMappings' default policy: seed
     // unknown LIDs, and reconcile known conflicts via usync instead of replacing
     // them. Other supplies that policy without extending the public source enum.
-    // Offline replay retains cache-only semantics. For a live offer, wait until
+    // A stale offline replay, which never rings, retains cache-only semantics.
+    // For an offer that can ring, including a fresh offline replay, wait until
     // the shared path persists the pair and completes PN-keyed Signal/session
     // migrations before dispatch can trigger decryption through the new LID.
-    let result = if call.offline {
+    let result = if call.offline && call.is_stale_offer() {
         client
             .learn_lid_pn_mapping_fast(&peer.user, &pn.user, LearningSource::Other, true)
             .await;
@@ -1501,6 +371,8 @@ mod tests {
     use super::*;
     use crate::test_utils::node_to_owned_ref;
     use std::sync::Arc;
+    #[cfg(feature = "voip-control")]
+    use wacore::types::call::VideoState;
     use wacore::types::events::{ChannelEventHandler, Event};
     #[cfg(feature = "voip-control")]
     use wacore::types::group_call::{GroupCallParticipant, GroupCallUpdate};
@@ -2103,6 +975,252 @@ mod tests {
         assert_eq!(
             ack.as_node_ref().attrs().optional_string("type").as_deref(),
             Some("user_action")
+        );
+    }
+
+    /// A group call with the creator and one member device, for enc_rekey answers. Returns the
+    /// creator.
+    #[cfg(feature = "voip-control")]
+    fn enc_rekey_group(client: &Client, call_id: &str) -> Jid {
+        use wacore::types::group_call::{GroupCallParticipant, GroupCallUpdate};
+        use wacore::voip_control::CallSession;
+        use wacore::voip_control::group::GroupStateApply;
+
+        let creator = fake_caller_lid();
+        let member = Jid::new("200000000000002", Server::Lid);
+        let registry = client.call_registry();
+        registry.insert(CallSession::new_outgoing(
+            call_id,
+            Jid::new(call_id, Server::Call),
+            creator.clone(),
+        ));
+        let update = GroupCallUpdate::builder()
+            .call_id(call_id.to_string())
+            .call_creator(creator.clone())
+            .transaction_id(1)
+            .media("audio".to_string())
+            .connected_limit(32)
+            .joinable(true)
+            .av_upgradable(true)
+            .rekey_requested(false)
+            .participants(vec![
+                GroupCallParticipant::new(
+                    creator.clone(),
+                    vec![GroupCallDevice::new(creator.clone().with_device(1))],
+                ),
+                GroupCallParticipant::new(
+                    member.clone(),
+                    vec![GroupCallDevice::new(member.clone().with_device(2))],
+                ),
+            ])
+            .build();
+        assert_eq!(
+            registry.apply_group_update(update),
+            GroupStateApply::Applied
+        );
+        creator
+    }
+
+    #[cfg(feature = "voip-control")]
+    fn enc_rekey_stanza(
+        from: &Jid,
+        stanza_id: &str,
+        call_id: &str,
+        creator: &Jid,
+    ) -> wacore_binary::Node {
+        NodeBuilder::new("call")
+            .attr("from", from.clone())
+            .attr("id", stanza_id)
+            .children([NodeBuilder::new("enc_rekey")
+                .attr("call-id", call_id)
+                .attr("call-creator", creator.clone())
+                .attr("transaction-id", "2")
+                .children([
+                    NodeBuilder::new("encopt").attr("keygen", "2").build(),
+                    NodeBuilder::new("enc")
+                        .attr("type", "msg")
+                        .attr("v", "2")
+                        .attr("count", "1")
+                        .bytes(vec![0x33; 48])
+                        .build(),
+                ])
+                .build()])
+            .build()
+    }
+
+    // WA Web never acks an enc_rekey: an undecryptable Signal payload is answered with an
+    // enc_rekey_retry receipt carrying count+1 and our registration id
+    // (WAWebHandleVoipCall ENC_REKEY branch, WAWebVoipSendGroupCallRekeyRetryReceiptJob).
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn undecryptable_enc_rekey_gets_a_retry_receipt_not_an_ack() {
+        let client = make_sending_client().await;
+        let call_id = "ENC-REKEY-RETRY";
+        let creator = enc_rekey_group(&client, call_id);
+        // The creator's own device is always an authorized epoch sender.
+        let sender = creator.clone().with_device(1);
+        let stanza = enc_rekey_stanza(&sender, "ENC-REKEY-RETRY-STANZA", call_id, &creator);
+        let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("receipt"));
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&stanza), &mut cancelled)
+                .await
+        );
+        assert!(
+            cancelled,
+            "enc_rekey must not receive the router's generic ACK"
+        );
+        let receipt = waiter.await.expect("retry receipt");
+        let receipt = receipt.as_node_ref();
+        assert_eq!(
+            receipt.attrs().optional_string("type").as_deref(),
+            Some("enc_rekey_retry")
+        );
+        assert_eq!(
+            receipt.attrs().optional_string("id").as_deref(),
+            Some("ENC-REKEY-RETRY-STANZA")
+        );
+        let child = receipt.get_optional_child("enc_rekey").expect("enc_rekey");
+        assert_eq!(child.attrs().optional_string("count").as_deref(), Some("2"));
+        assert!(receipt.get_optional_child("registration").is_some());
+    }
+
+    // An enc_rekey dropped before its decrypt is still confirmed with the plain receipt.
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn rejected_enc_rekey_is_confirmed_with_a_receipt_not_an_ack() {
+        let client = make_sending_client().await;
+        let call_id = "ENC-REKEY-OUTSIDER";
+        let creator = enc_rekey_group(&client, call_id);
+        let outsider = Jid::new("999999999999999", Server::Lid).with_device(9);
+        let stanza = enc_rekey_stanza(&outsider, "ENC-REKEY-OUTSIDER-STANZA", call_id, &creator);
+        let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("receipt"));
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&stanza), &mut cancelled)
+                .await
+        );
+        assert!(
+            cancelled,
+            "enc_rekey must not receive the router's generic ACK"
+        );
+        let receipt = waiter.await.expect("receipt");
+        let receipt = receipt.as_node_ref();
+        assert!(receipt.attrs().optional_string("type").is_none());
+        let child = receipt.get_optional_child("enc_rekey").expect("enc_rekey");
+        assert_eq!(
+            child.attrs().optional_string("call-id").as_deref(),
+            Some(call_id)
+        );
+        assert!(child.attrs().optional_string("count").is_none());
+    }
+
+    // WA Web returns NO_ACK for a call stanza it cannot parse, and never acks an enc_rekey, so a
+    // malformed enc_rekey must get neither the router's generic ACK nor a receipt.
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn malformed_enc_rekey_gets_no_ack() {
+        let client = make_sending_client().await;
+        let call_id = "ENC-REKEY-MALFORMED";
+        let creator = enc_rekey_group(&client, call_id);
+        let stanza = NodeBuilder::new("call")
+            .attr("from", creator.clone().with_device(1))
+            .attr("id", "ENC-REKEY-MALFORMED-STANZA")
+            .children([NodeBuilder::new("enc_rekey")
+                .attr("call-id", call_id)
+                .attr("call-creator", creator)
+                .attr("transaction-id", "2")
+                .build()])
+            .build();
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&stanza), &mut cancelled)
+                .await
+        );
+        assert!(
+            cancelled,
+            "a malformed enc_rekey must not receive the router's generic ACK"
+        );
+    }
+
+    // A rekey-requesting group_update without a routable id cannot be acked, so it must stay
+    // uncommitted like any other typed control without an id.
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn rekey_group_update_without_id_is_left_uncommitted() {
+        let client = make_sending_client().await;
+        let call_id = "GROUP-UPDATE-NO-ID";
+        let creator = enc_rekey_group(&client, call_id);
+        let stanza = NodeBuilder::new("call")
+            .attr("from", creator.clone())
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("group_update")
+                .attr("call-id", call_id)
+                .attr("call-creator", creator)
+                .children([NodeBuilder::new("group_info")
+                    .attr("transaction-id", "2")
+                    .attr("connected-limit", "32")
+                    .attr("media", "audio")
+                    .attr("joinable", "1")
+                    .attr("rekey", "1")
+                    .build()])
+                .build()])
+            .build();
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&stanza), &mut cancelled)
+                .await
+        );
+        assert!(cancelled);
+        let transaction = client
+            .call_registry()
+            .group_state(call_id)
+            .and_then(|state| state.snapshot().map(|update| update.transaction_id));
+        assert_eq!(
+            transaction,
+            Some(1),
+            "an unacknowledgeable group_update must not commit"
+        );
+    }
+
+    // WA Web acks a non-receipt call action with type=<action tag> (WAWebHandleVoipCall).
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn group_update_gets_a_typed_ack() {
+        let client = make_sending_client().await;
+        let call_id = "GROUP-UPDATE-TYPED-ACK";
+        let creator = enc_rekey_group(&client, call_id);
+        let stanza = NodeBuilder::new("call")
+            .attr("from", creator.clone())
+            .attr("id", "GROUP-UPDATE-TYPED-ACK-STANZA")
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("group_update")
+                .attr("call-id", call_id)
+                .attr("call-creator", creator)
+                .children([NodeBuilder::new("group_info")
+                    .attr("transaction-id", "2")
+                    .attr("connected-limit", "32")
+                    .attr("media", "audio")
+                    .attr("joinable", "1")
+                    .build()])
+                .build()])
+            .build();
+        let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("ack"));
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&stanza), &mut cancelled)
+                .await
+        );
+        assert!(cancelled, "the router must not add an untyped ACK");
+        let ack = waiter.await.expect("typed ACK");
+        assert_eq!(
+            ack.as_node_ref().attrs().optional_string("type").as_deref(),
+            Some("group_update")
         );
     }
 
@@ -2821,6 +1939,14 @@ mod tests {
 
     #[cfg(feature = "voip-control")]
     fn active_group_update_stanza(transaction_id: u32) -> wacore_binary::Node {
+        active_group_update_stanza_with_rekey(transaction_id, false)
+    }
+
+    #[cfg(feature = "voip-control")]
+    fn active_group_update_stanza_with_rekey(
+        transaction_id: u32,
+        rekey: bool,
+    ) -> wacore_binary::Node {
         let caller = fake_caller_lid();
         NodeBuilder::new("call")
             .attr("from", &caller)
@@ -2834,7 +1960,7 @@ mod tests {
                     .attr("connected-limit", "32")
                     .attr("media", "audio")
                     .attr("joinable", "1")
-                    .attr("rekey", "0")
+                    .attr("rekey", if rekey { "1" } else { "0" })
                     .children([NodeBuilder::new("user")
                         .attr("jid", &caller)
                         .attr("state", "connected")
@@ -3155,6 +2281,50 @@ mod tests {
 
     #[cfg(feature = "voip-control")]
     #[tokio::test]
+    async fn an_offer_whose_buffered_rekey_ends_the_call_does_not_ring() {
+        let client = make_sending_client().await;
+        let (handler, events) = ChannelEventHandler::new();
+        let _subscription = client.subscribe_handler(handler);
+        let mut cancelled = false;
+        // A rekey-requesting roster that overtakes its offer. This client holds no Signal
+        // session for the roster, so the epoch fan-out it asks for fails and ends the call.
+        let rekey_update = active_group_update_stanza_with_rekey(8, true);
+        assert!(
+            CallHandler
+                .handle(
+                    client.clone(),
+                    node_to_owned_ref(&rekey_update),
+                    &mut cancelled
+                )
+                .await
+        );
+        while events.try_recv().is_ok() {}
+        assert!(
+            CallHandler
+                .handle(
+                    client.clone(),
+                    node_to_owned_ref(&active_group_offer_stanza()),
+                    &mut cancelled,
+                )
+                .await
+        );
+        assert!(
+            client.call_registry().generation_of("GROUP-CALL").is_none(),
+            "the failed fan-out tears the call down"
+        );
+        assert!(
+            !client.call_registry().is_ringing("GROUP-CALL"),
+            "nor may its ringing marker outlive it"
+        );
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(&*event, Event::IncomingCall(_))),
+            "a call that ended during replay must not ring"
+        );
+    }
+
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
     async fn group_updated_event_carries_the_committed_inherited_snapshot() {
         let client = make_sending_client().await;
         let registry = client.call_registry();
@@ -3244,6 +2414,63 @@ mod tests {
         assert_eq!(committed.group_jid, Some(group_jid));
         assert_eq!(committed.relay, Some(relay));
         registry.remove_if_current(call_id, generation);
+    }
+
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn video_group_promotion_announces_and_enables_pending_direct_video() {
+        let client = make_sending_client().await;
+        let registry = client.call_registry();
+        let call_id = "PROMOTED-VIDEO";
+        let creator = fake_caller_lid();
+        let generation = registry.insert(wacore::voip_control::CallSession::new_outgoing(
+            call_id,
+            creator.clone(),
+            creator.clone(),
+        ));
+        let (group_tx, _group_rx) = async_channel::bounded(1);
+        assert!(registry.set_group_control_sender(call_id, generation, Some(4), group_tx));
+        let (event_tx, _event_rx) = async_channel::unbounded();
+        let (video_tx, video_rx) = video_control_channel();
+        registry.set_video_channels(call_id, generation, event_tx, video_tx, Box::new(|| {}));
+        let epoch = registry
+            .begin_local_video_request(call_id, generation)
+            .unwrap();
+        let update = GroupCallUpdate::builder()
+            .call_id(call_id.to_string())
+            .call_creator(creator.clone())
+            .transaction_id(1)
+            .media("video".to_string())
+            .connected_limit(32)
+            .joinable(true)
+            .av_upgradable(true)
+            .rekey_requested(false)
+            .participants(Vec::new())
+            .build();
+        let call = IncomingCall::new_for_test(
+            creator,
+            "PROMOTED-VIDEO-STANZA".to_string(),
+            wacore::time::from_secs(1).unwrap(),
+            CallAction::GroupUpdate {
+                update: Box::new(update),
+            },
+        );
+        let sent = client.wait_for_sent_node(crate::client::NodeFilter::tag("call"));
+        assert!(apply_group_control(&client, &call, generation).await);
+        let node = sent.await.expect("video announcement");
+        let node = node.as_node_ref();
+        assert_eq!(
+            node.attrs().optional_string("to").as_deref(),
+            Some("PROMOTED-VIDEO@call")
+        );
+        let video = node.children().unwrap().first().unwrap();
+        assert_eq!(video.tag, "video");
+        assert_eq!(video.attrs().optional_string("state").as_deref(), Some("1"));
+        assert_eq!(
+            video_rx.try_recv(),
+            Ok(wacore::voip_control::control::VideoControl::Enable)
+        );
+        assert!(!registry.end_local_video_request(call_id, generation, epoch));
     }
 
     async fn make_client() -> Arc<Client> {
@@ -3882,6 +3109,79 @@ mod tests {
             r.attrs().optional_string("id").as_deref(),
             Some("STANZA-ID-0002")
         );
+    }
+
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    /// The answered direct peer's `<mute_v2>` surfaces as its mute state; nobody else's does.
+    async fn a_one_to_one_peer_mute_state_reaches_the_call_events() {
+        use wacore::voip_control::CallEvent;
+
+        let client = make_sending_client().await;
+        let registry = client.call_registry();
+        let session = wacore::voip_control::CallSession::new_incoming(
+            "CALL-ID-0001",
+            fake_caller_lid(),
+            fake_caller_lid(),
+        );
+        let generation = registry.insert(session);
+        let (event_tx, event_rx) = async_channel::unbounded::<CallEvent>();
+        let (control_tx, _control_rx) = video_control_channel();
+        registry.set_video_channels(
+            "CALL-ID-0001",
+            generation,
+            event_tx,
+            control_tx,
+            Box::new(|| {}),
+        );
+        let mute = |from: Jid, id: &str, state: &str| {
+            NodeBuilder::new("call")
+                .attr("from", from)
+                .attr("id", id.to_string())
+                .attr("t", "1766847151")
+                .children([NodeBuilder::new("mute_v2")
+                    .attr("call-id", "CALL-ID-0001")
+                    .attr("call-creator", fake_caller_lid())
+                    .attr("mute-state", state)
+                    .build()])
+                .build()
+        };
+        assert!(registry.transition_if_current(
+            "CALL-ID-0001",
+            generation,
+            wacore::voip_control::CallPhase::Active,
+        ));
+        let outsider = Jid::new("333333333333333", Server::Lid);
+        for (from, id, state) in [
+            (outsider, "STANZA-ID-0003", "1"),
+            (fake_caller_lid(), "STANZA-ID-0004", "1"),
+            (fake_caller_lid(), "STANZA-ID-0005", "0"),
+        ] {
+            let mut cancelled = false;
+            assert!(
+                CallHandler
+                    .handle(
+                        client.clone(),
+                        node_to_owned_ref(&mute(from, id, state)),
+                        &mut cancelled,
+                    )
+                    .await
+            );
+        }
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(CallEvent::PeerMuteChanged { participant, muted: true })
+                if participant == fake_caller_lid()
+        ));
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(CallEvent::PeerMuteChanged { muted: false, .. })
+        ));
+        assert!(
+            event_rx.try_recv().is_err(),
+            "the outsider's state is dropped"
+        );
+        registry.remove_if_current("CALL-ID-0001", generation);
     }
 
     #[cfg(feature = "voip-control")]
@@ -5249,6 +4549,97 @@ mod tests {
         );
     }
 
+    // On an incoming call a <reject> comes from another device of this account declining for
+    // itself: a sibling (`unavailable`) or, on a coexistence number, the hosted Cloud API device,
+    // which rejects every offer with `uncallable` within ~200 ms. WA Web keeps ringing and can
+    // still answer; the caller's <terminate> is what ends the call.
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn sibling_reject_keeps_an_incoming_call_ringing() {
+        let client = make_client().await;
+        let caller = Jid::new("222222222222222", Server::Lid);
+        let own = Jid::new("111111111111111", Server::Lid);
+        client
+            .persistence_manager()
+            .process_command(crate::store::commands::DeviceCommand::SetLid(Some(
+                own.clone(),
+            )))
+            .await;
+        let sibling = own.with_device(5);
+
+        let session = wacore::voip_control::CallSession::new_incoming(
+            "CALL-ID-0001",
+            caller.with_device(1),
+            caller.clone(),
+        );
+        client.call_registry().insert(session);
+        client
+            .call_registry()
+            .admit_incoming_offer("CALL-ID-0001")
+            .expect("offer rings");
+
+        let reject = NodeBuilder::new("call")
+            .attr("from", sibling)
+            .attr("id", "STANZA-UNAVAILABLE")
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("reject")
+                .attr("call-creator", caller.clone())
+                .attr("call-id", "CALL-ID-0001")
+                .attr("reason", "unavailable")
+                .build()])
+            .build();
+
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&reject), &mut cancelled)
+                .await
+        );
+
+        assert!(
+            client
+                .call_registry()
+                .generation_of("CALL-ID-0001")
+                .is_some(),
+            "another device's reject must not end an incoming call"
+        );
+        assert!(
+            client.call_registry().is_ringing("CALL-ID-0001"),
+            "the call must still be answerable after a sibling reject"
+        );
+
+        let terminate = NodeBuilder::new("call")
+            .attr("from", caller.with_device(1))
+            .attr("id", "STANZA-TERMINATE")
+            .attr("t", "1766847152")
+            .children([NodeBuilder::new("terminate")
+                .attr("call-creator", caller.clone())
+                .attr("call-id", "CALL-ID-0001")
+                .attr("reason", "rejected_elsewhere")
+                .build()])
+            .build();
+        assert!(
+            CallHandler
+                .handle(
+                    client.clone(),
+                    node_to_owned_ref(&terminate),
+                    &mut cancelled
+                )
+                .await
+        );
+        assert!(
+            !client.call_registry().is_ringing("CALL-ID-0001"),
+            "the caller's terminate ends the ringing"
+        );
+        assert!(
+            client
+                .call_registry()
+                .generation_of("CALL-ID-0001")
+                .is_none(),
+            "the caller's terminate ends the call"
+        );
+    }
+
     #[cfg(feature = "voip-control")]
     #[tokio::test]
     async fn participant_reject_keeps_the_active_group_call() {
@@ -5547,6 +4938,123 @@ mod tests {
             1,
             "an unanswered incoming <terminate> must surface exactly one MissedCall(Remote)"
         );
+    }
+
+    // An offer that arrives already marked `is_call_ended="1"` (e.g. `terminate_reason=
+    // "accepted_elsewhere"`) never rings: it surfaces as MissedCall(Ended) and is not registered, so
+    // a consumer cannot answer a call that is over (an accept to it is refused).
+    #[tokio::test]
+    async fn ended_offer_is_not_rung() {
+        let client = make_client().await;
+        let (handler, rx) = ChannelEventHandler::new();
+        client.subscribe_handler(handler).detach();
+
+        let ended = NodeBuilder::new("call")
+            .attr("from", fake_caller_lid())
+            .attr("id", "STANZA-ID-0001")
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("offer")
+                .attr("call-creator", fake_caller_lid())
+                .attr("call-id", "CALL-ID-0001")
+                .attr("is_call_ended", "1")
+                .attr("terminate_reason", "accepted_elsewhere")
+                .children([NodeBuilder::new("audio")
+                    .attr("enc", "opus")
+                    .attr("rate", "16000")
+                    .build()])
+                .build()])
+            .build();
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&ended), &mut cancelled)
+                .await
+        );
+
+        let mut ended_missed = 0;
+        while let Ok(ev) = rx.try_recv() {
+            match &*ev {
+                Event::MissedCall(m) if m.call_id == "CALL-ID-0001" => {
+                    assert!(matches!(m.reason, MissedReason::Ended));
+                    ended_missed += 1;
+                }
+                Event::IncomingCall(call) if call.action.call_id() == "CALL-ID-0001" => {
+                    panic!("an ended offer must not be dispatched as a ringing call")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(ended_missed, 1);
+        #[cfg(feature = "voip-control")]
+        assert!(
+            client
+                .call_registry()
+                .generation_of("CALL-ID-0001")
+                .is_none(),
+            "an ended offer must not register a call"
+        );
+    }
+
+    // The `<call>` `e` attribute is seconds spent in the offline queue. WA Web rings an offer iff
+    // it waited under 30 s, whatever the `offline` flag says
+    // (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer, WAWebVoipCallOfferStanzaParser).
+    #[cfg(feature = "voip-control")]
+    #[tokio::test]
+    async fn offline_offer_rings_only_while_fresh() {
+        let client = make_client().await;
+        let (handler, rx) = ChannelEventHandler::new();
+        client.subscribe_handler(handler).detach();
+
+        let offer = |stanza_id: &str, call_id: &str, queued: &str| {
+            NodeBuilder::new("call")
+                .attr("from", fake_caller_lid())
+                .attr("id", stanza_id)
+                .attr("t", "1766847151")
+                .attr("offline", "0")
+                .attr("e", queued)
+                .children([NodeBuilder::new("offer")
+                    .attr("call-creator", fake_caller_lid())
+                    .attr("call-id", call_id)
+                    .children([NodeBuilder::new("audio")
+                        .attr("enc", "opus")
+                        .attr("rate", "16000")
+                        .build()])
+                    .build()])
+                .build()
+        };
+        for node in [
+            offer("STANZA-ID-0001", "CALL-ID-FRESH", "2"),
+            offer("STANZA-ID-0002", "CALL-ID-STALE", "45"),
+        ] {
+            let mut cancelled = false;
+            assert!(
+                CallHandler
+                    .handle(client.clone(), node_to_owned_ref(&node), &mut cancelled)
+                    .await
+            );
+        }
+
+        let (mut fresh_rang, mut stale_missed) = (false, false);
+        while let Ok(ev) = rx.try_recv() {
+            match &*ev {
+                Event::IncomingCall(call) if call.action.call_id() == "CALL-ID-FRESH" => {
+                    fresh_rang = true;
+                }
+                Event::IncomingCall(call) if call.action.call_id() == "CALL-ID-STALE" => {
+                    panic!("an offer queued for 45 s must not ring")
+                }
+                Event::MissedCall(m) if m.call_id == "CALL-ID-STALE" => {
+                    assert!(matches!(m.reason, MissedReason::Offline));
+                    stale_missed = true;
+                }
+                Event::MissedCall(m) if m.call_id == "CALL-ID-FRESH" => {
+                    panic!("an offer queued for 2 s must ring, not surface as missed")
+                }
+                _ => {}
+            }
+        }
+        assert!(fresh_rang, "a fresh offline-flagged offer must ring");
+        assert!(stale_missed);
     }
 
     // A duplicate <terminate> for the same unanswered call must NOT re-fire a missed call: the ringing

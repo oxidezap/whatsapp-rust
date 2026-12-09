@@ -280,11 +280,29 @@ async fn hosted_adv_does_not_borrow_paired_trust_from_the_other_addressing_famil
             .children([wacore_binary::builder::NodeBuilder::new("list").build()])
             .build();
         crate::test_utils::answer_iq(&client, &id, &response).await;
+        // The empty bundle answer spends the identity-query fallback; it
+        // must ask the same untrusted family and also come back empty.
+        let fallback = crate::test_utils::decode_sent_iq(&transport, 1).await;
+        let fallback_node = fallback.get();
+        assert_eq!(
+            fallback_node
+                .get_optional_child("identity")
+                .unwrap()
+                .get_optional_child("user")
+                .unwrap()
+                .attrs()
+                .optional_jid("jid")
+                .unwrap(),
+            other,
+            "the fallback must not borrow the paired family's anchor either"
+        );
+        let fallback_id = fallback_node.attrs().optional_string("id").unwrap();
+        crate::test_utils::answer_iq(&client, &fallback_id, &response).await;
         assert!(operation.await.unwrap().is_err());
         assert_eq!(
             transport.sent_count(),
-            1,
-            "no ACK for an unverified message"
+            2,
+            "only the two anchor queries, no ACK for an unverified message"
         );
         client.signal_shutdown_sync();
     }

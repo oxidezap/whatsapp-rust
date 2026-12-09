@@ -1572,6 +1572,34 @@ mod tests {
         )
         .await;
 
+        // The refused primary spends cold identity recovery (single bundle,
+        // then the identity query) before the fetch verdict lands. Refuse
+        // both so the recovery verdict is the same drop.
+        for index in [1, 2] {
+            let query = crate::test_utils::decode_sent_iq(&transport, index).await;
+            let query_id = query
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            let code = if index == 1 { "406" } else { "404" };
+            let response = NodeBuilder::new("iq")
+                .attr("id", query_id.as_str())
+                .attr("type", "result")
+                .children([NodeBuilder::new("list")
+                    .children([NodeBuilder::new("user")
+                        .attr("jid", NodeValue::Jid(primary.clone()))
+                        .children([NodeBuilder::new("error")
+                            .attr("code", code)
+                            .attr("text", "item-not-found")
+                            .build()])
+                        .build()])
+                    .build()])
+                .build();
+            crate::test_utils::answer_iq(&client, &query_id, &response).await;
+        }
+
         let err = fetch
             .await
             .expect("join")

@@ -48,6 +48,7 @@ pub use sessions::StartupSyncError;
 pub(crate) use sessions::{SessionEnsureError, SessionInstallMode};
 pub(crate) mod subsystem;
 pub(crate) mod voip;
+pub(crate) mod wasa;
 use builder::{ClientAssembly, ClientExtensions};
 pub use builder::{ClientBuild, ClientBuilder, ClientBuilderError, ClientOptions};
 pub(crate) use device_memo_stats::{
@@ -67,6 +68,9 @@ pub use lifecycle::{
     ShutdownReport,
 };
 pub use voip::{CallError, Voip};
+#[cfg(test)]
+pub(crate) use wasa::MUSE_BOT_USER;
+pub(crate) use wasa::is_muse_bot;
 
 use crate::cache::Cache;
 use crate::cache_store::TypedCache;
@@ -730,6 +734,11 @@ pub use wacore::stats::{
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct MemoryReport {
+    /// Cached bot roots, pending updates, retained history entries and lock slots.
+    pub wasa_roots: usize,
+    pub wasa_pending_updates: usize,
+    pub wasa_history_entries: usize,
+    pub wasa_locks: usize,
     // -- TTL/capacity-bounded caches --
     pub group_cache: CollectionStats,
     pub device_registry_cache: CollectionStats,
@@ -1049,6 +1058,10 @@ impl MemoryReport {
     pub fn unbounded_counts(&self) -> Vec<(&'static str, u64)> {
         let n = |v: usize| u64::try_from(v).unwrap_or(u64::MAX);
         vec![
+            ("wasa_roots", n(self.wasa_roots)),
+            ("wasa_pending_updates", n(self.wasa_pending_updates)),
+            ("wasa_history_entries", n(self.wasa_history_entries)),
+            ("wasa_locks", n(self.wasa_locks)),
             ("lid_pn_lid_entries", self.lid_pn_lid_entries.entries),
             ("lid_pn_pn_entries", self.lid_pn_pn_entries.entries),
             (
@@ -1190,6 +1203,10 @@ impl std::fmt::Display for MemoryReport {
         writeln!(f, "  chat_lane_backlog:      {}", self.chat_lane_backlog)?;
         writeln!(f, "  transport_ack_queue:    {}", self.transport_ack_queue)?;
         writeln!(f, "--- Unbounded collections ---")?;
+        writeln!(f, "  wasa_roots:             {}", self.wasa_roots)?;
+        writeln!(f, "  wasa_pending_updates:   {}", self.wasa_pending_updates)?;
+        writeln!(f, "  wasa_history_entries:   {}", self.wasa_history_entries)?;
+        writeln!(f, "  wasa_locks:             {}", self.wasa_locks)?;
         writeln!(
             f,
             "  delivery_receipt_queue: {}",
@@ -1674,11 +1691,17 @@ pub(crate) struct PhashWaiter {
     /// devices a refreshed list holds and this one does not, which is what the
     /// `excludeList` in WA Web's `resendUserMsg` job amounts to.
     pub(crate) dm_devices: Option<Arc<wacore::send::ResolvedDmDevices>>,
-    /// Of those, the ones that produced no `<enc>`. Empty on a complete
-    /// fan-out, so the common send stores nothing: a device the stanza named
-    /// but could not encrypt for holds no copy, and the repair has to resend
-    /// to it rather than count it as already covered.
-    pub(crate) dm_unreached: Vec<Jid>,
+    /// Devices whose state depends on how the server answers. Empty on the
+    /// common send, so it stores nothing.
+    ///
+    /// DM: of `dm_devices`, the ones that produced no `<enc>`. A device the
+    /// stanza named but could not encrypt for holds no copy, and the repair has
+    /// to resend to it rather than count it as already covered.
+    ///
+    /// Group: the SKDM recipients, marked warm right after the write; a
+    /// 420/421 ack un-marks them. Carried here rather than on
+    /// `GroupSendSnapshot` so the waiter map's entry size does not grow.
+    pub(crate) ack_devices: Vec<Jid>,
     /// Sweep epoch this waiter was registered in. Expiry is counted in sweeps
     /// rather than seconds: a wall deadline is subject to clock jumps (see
     /// wacore::time) and would have to be derived from an instant sampled well
@@ -2100,6 +2123,7 @@ pub struct Client {
     /// Write-behind buffer for inbound messageSecret captures; readers check
     /// it before the backend so the durable write can leave the receive lane.
     pub(crate) msg_secret_buffer: Arc<crate::msg_secret_buffer::MsgSecretWriteBuffer>,
+    pub(crate) wasa: std::sync::OnceLock<Box<wasa::WasaRootManager>>,
     /// Accumulates decrypted messages during the offline drain for per-batch
     /// commit (WA Web MessageProcessorCache parity).
     pub(crate) inbound_commit_batch: crate::message::commit_batch::InboundCommitBatcher,
@@ -2306,7 +2330,7 @@ pub struct Client {
     /// payload kind (see [`crate::retry::HistoryPayloadRegistry`}). Lets
     /// retry handling skip sender-key repair for pairwise bundles even on
     /// a recent-message cache miss, without loading message contents.
-    pub(crate) history_payload_ids: Arc<std::sync::Mutex<crate::retry::HistoryPayloadRegistry>>,
+    pub(crate) history_payload_ids: crate::retry::HistoryPayloadRegistryCell,
 
     /// Identities with a `refresh_lid` re-resolve in flight, keyed by
     /// `(connection_generation, PN-side JID)`. A burst of sends to one stale

@@ -39,7 +39,7 @@ const MAX_PENDING_INITIAL_GROUP_CONTROLS: usize = 64;
 const MAX_PENDING_INITIAL_GROUP_CONTROL_BYTES: usize = 1024 * 1024;
 /// Match the call-service offer ACK horizon so abandoned prospective identities cannot reserve the
 /// global buffer indefinitely, while controls from an in-flight offer still survive reordering.
-const PENDING_INITIAL_GROUP_CONTROL_TTL: Duration = Duration::from_secs(10);
+pub const PENDING_INITIAL_GROUP_CONTROL_TTL: Duration = Duration::from_secs(10);
 const MAX_CALL_EVENT_QUEUE_BYTES: usize = 1024 * 1024;
 #[cfg(test)]
 pub(crate) use crate::voip_control::control::MAX_GROUP_CONTROL_QUEUE_BYTES;
@@ -227,6 +227,26 @@ struct CallEntry {
     /// Wakes this call's `wait_ended()` waiter on removal, even before a media task exists. Fires from
     /// `EndedNotify`'s Drop whenever the entry leaves the map.
     on_terminal: Option<EndedNotify>,
+    /// Incoming group-offer deliveries (the first and any redelivery) still deciding whether to
+    /// present this ringing generation. See [`CallRegistry::admit_ringing_group_offer`].
+    offer_attempts: u32,
+    /// An incoming group offer created this generation and no delivery has handed it to the app
+    /// yet. Only such a generation is released when its last delivery gives up.
+    offer_unpresented: bool,
+    /// Deliveries replaying controls buffered ahead of this generation; no delivery presents the
+    /// offer while one is pending, so a replay that ends the call cannot follow a ringing offer.
+    offer_replays_pending: u32,
+}
+
+/// One delivery's admission to a ringing group generation; see
+/// [`CallRegistry::admit_ringing_group_offer`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GroupOfferAdmission {
+    /// The ringing generation the delivery joined or created.
+    pub generation: u64,
+    /// Another delivery of this generation was still in flight. That delivery owns the offer's
+    /// host-side bookkeeping, which this one must not replace.
+    pub joined_in_flight: bool,
 }
 
 /// Record `peer`'s rotation, replacing whatever it announced before.
@@ -607,6 +627,9 @@ pub struct CallRegistry {
     /// Creator-authenticated controls that overtook their initial group offer. A bounded value
     /// queue avoids retaining one task per fabricated call id while preserving the real offer race.
     pending_initial_group_controls: Mutex<VecDeque<PendingInitialGroupControl>>,
+    /// Set while one task owns sweeping expired pre-offer `<enc_rekey>` controls, so a burst of
+    /// buffered rekeys schedules a single sweeper rather than one task each.
+    initial_rekey_sweep: AtomicBool,
     /// Wakes controls that arrived just before the corresponding offer registered its generation.
     registration_event: Arc<event_listener::Event>,
     /// Incoming offers we've rung but not yet answered, keyed by call-id. Mirrors WA Web's
@@ -623,6 +646,7 @@ impl Default for CallRegistry {
             next_gen: AtomicU64::new(0),
             backend: std::sync::OnceLock::new(),
             pending_initial_group_controls: Mutex::new(VecDeque::new()),
+            initial_rekey_sweep: AtomicBool::new(false),
             registration_event: Arc::new(event_listener::Event::new()),
             ringing: Mutex::new(HashMap::new()),
         }
@@ -697,6 +721,61 @@ impl CallRegistry {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Remove expired pre-offer controls. The expired `<enc_rekey>` controls are returned: an
+    /// enc_rekey is answered with a receipt and never acked, so its sender is still owed one.
+    fn expire_pending_controls(
+        pending: &mut VecDeque<PendingInitialGroupControl>,
+        now: crate::time::Instant,
+        discarded: &mut Vec<IncomingCall>,
+    ) {
+        if pending.iter().all(|queued| queued.expires_at > now) {
+            return;
+        }
+        let mut retained = VecDeque::with_capacity(pending.len());
+        for queued in pending.drain(..) {
+            if queued.expires_at > now {
+                retained.push_back(queued);
+            } else {
+                Self::discard_pending_control(queued.call, discarded);
+            }
+        }
+        *pending = retained;
+    }
+
+    fn discard_pending_control(call: IncomingCall, discarded: &mut Vec<IncomingCall>) {
+        if matches!(call.action, CallAction::EncRekey { .. }) {
+            discarded.push(call);
+        }
+    }
+
+    /// Remove every expired pre-offer control and return the `<enc_rekey>` ones among them, so
+    /// the caller can answer each with a receipt.
+    pub fn take_expired_initial_rekeys_with_now(
+        &self,
+        now: impl FnOnce() -> crate::time::Instant,
+    ) -> Vec<IncomingCall> {
+        let mut discarded = Vec::new();
+        Self::expire_pending_controls(&mut self.pending_controls(), now(), &mut discarded);
+        discarded
+    }
+
+    /// Whether a pre-offer `<enc_rekey>` is still buffered.
+    pub fn has_pending_initial_rekeys(&self) -> bool {
+        self.pending_controls()
+            .iter()
+            .any(|queued| matches!(queued.call.action, CallAction::EncRekey { .. }))
+    }
+
+    /// Claim the single expired-rekey sweeper. `false` when another task already owns it.
+    pub fn claim_initial_rekey_sweep(&self) -> bool {
+        !self.initial_rekey_sweep.swap(true, Ordering::AcqRel)
+    }
+
+    /// Give up the expired-rekey sweeper claimed with [`Self::claim_initial_rekey_sweep`].
+    pub fn release_initial_rekey_sweep(&self) {
+        self.initial_rekey_sweep.store(false, Ordering::Release);
+    }
+
     fn ringing_group_update_fits(
         ringing: &HashMap<String, u64>,
         map: &HashMap<String, CallEntry>,
@@ -748,7 +827,7 @@ impl CallRegistry {
 
     pub fn memory_stats_with_now(
         &self,
-        now: impl FnOnce() -> crate::time::Instant,
+        _now: impl FnOnce() -> crate::time::Instant,
     ) -> crate::stats::CollectionStats {
         use crate::stats::HeapSize;
 
@@ -760,10 +839,10 @@ impl CallRegistry {
                 .sum::<usize>();
             (map.len(), bytes)
         };
+        // Expired controls are counted, not dropped: they stay retained until a buffer, drain or
+        // sweep removes them, and an expired rekey must reach a caller that owes its receipt.
         let (pending_entries, pending_bytes) = {
-            let mut pending = self.pending_controls();
-            let now = now();
-            pending.retain(|queued| queued.expires_at > now);
+            let pending = self.pending_controls();
             let bytes = pending
                 .iter()
                 .map(|queued| pending_initial_group_control_retained_bytes(&queued.call))
@@ -805,6 +884,28 @@ impl CallRegistry {
         call: IncomingCall,
         now: impl FnOnce() -> crate::time::Instant,
     ) -> bool {
+        self.buffer_initial_group_control_reporting_discards(call, now)
+            .0
+    }
+
+    /// [`Self::buffer_initial_group_control_with_now`], also returning the buffered `<enc_rekey>`
+    /// controls this call expired or evicted. Each still owes its sender a receipt.
+    pub fn buffer_initial_group_control_reporting_discards(
+        &self,
+        call: IncomingCall,
+        now: impl FnOnce() -> crate::time::Instant,
+    ) -> (bool, Vec<IncomingCall>) {
+        let mut discarded = Vec::new();
+        let buffered = self.buffer_initial_group_control_inner(call, now, &mut discarded);
+        (buffered, discarded)
+    }
+
+    fn buffer_initial_group_control_inner(
+        &self,
+        call: IncomingCall,
+        now: impl FnOnce() -> crate::time::Instant,
+        discarded: &mut Vec<IncomingCall>,
+    ) -> bool {
         if !matches!(
             call.action,
             CallAction::GroupUpdate { .. } | CallAction::EncRekey { .. }
@@ -816,7 +917,7 @@ impl CallRegistry {
 
         let mut pending = self.pending_controls();
         let now = now();
-        pending.retain(|queued| queued.expires_at > now);
+        Self::expire_pending_controls(&mut pending, now, discarded);
         if self.active_calls().contains_key(call.action.call_id()) {
             return false;
         }
@@ -885,11 +986,56 @@ impl CallRegistry {
                 .expect("matching pending control must remain present");
             pending_bytes = pending_bytes
                 .saturating_sub(pending_initial_group_control_retained_bytes(&evicted.call));
+            Self::discard_pending_control(evicted.call, discarded);
         }
         pending.push_back(PendingInitialGroupControl {
             call,
             expires_at: now + PENDING_INITIAL_GROUP_CONTROL_TTL,
         });
+        true
+    }
+
+    /// Put back controls a delivery drained with
+    /// [`take_initial_group_controls_with_deadlines`](Self::take_initial_group_controls_with_deadlines)
+    /// but could not replay (it was cancelled), ahead of anything buffered since, so the next
+    /// delivery of the call drains them in wire order. Each keeps the deadline it was buffered
+    /// with, so a handback never extends a control's life; one that lapsed meanwhile is expired
+    /// by the next drain or sweep like any other. They were within the buffer's bounds when
+    /// taken, so they are restored without being charged against it again.
+    pub fn restore_initial_group_controls(
+        &self,
+        controls: Vec<(IncomingCall, crate::time::Instant)>,
+    ) {
+        let mut pending = self.pending_controls();
+        for (call, expires_at) in controls.into_iter().rev() {
+            pending.push_front(PendingInitialGroupControl { call, expires_at });
+        }
+    }
+
+    /// [`Self::restore_initial_group_controls`] only while `generation` is still this call id's.
+    /// The check runs under the queue lock, and [`Self::abort_all`] removes calls before it
+    /// clears the queue, so controls drained on a connection that is gone never reach the next
+    /// one. Returns whether they were restored.
+    pub fn restore_initial_group_controls_if_current(
+        &self,
+        call_id: &str,
+        generation: u64,
+        controls: Vec<(IncomingCall, crate::time::Instant)>,
+    ) -> bool {
+        // Both locks, queue first as everywhere else: a same-id removal or replacement takes the
+        // calls lock, so it cannot slip between the generation check and the push.
+        let mut pending = self.pending_controls();
+        let calls = self.active_calls();
+        if !calls
+            .get(call_id)
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            return false;
+        }
+        for (call, expires_at) in controls.into_iter().rev() {
+            pending.push_front(PendingInitialGroupControl { call, expires_at });
+        }
+        drop(calls);
         true
     }
 
@@ -908,23 +1054,52 @@ impl CallRegistry {
         call_creator: &Jid,
         now: impl FnOnce() -> crate::time::Instant,
     ) -> Vec<IncomingCall> {
+        self.take_initial_group_controls_reporting_discards(call_id, call_creator, now)
+            .0
+    }
+
+    /// [`Self::take_initial_group_controls_with_now`], also returning the buffered `<enc_rekey>`
+    /// controls that had expired. Each still owes its sender a receipt.
+    pub fn take_initial_group_controls_reporting_discards(
+        &self,
+        call_id: &str,
+        call_creator: &Jid,
+        now: impl FnOnce() -> crate::time::Instant,
+    ) -> (Vec<IncomingCall>, Vec<IncomingCall>) {
+        let (matched, discarded) =
+            self.take_initial_group_controls_with_deadlines(call_id, call_creator, now);
+        (
+            matched.into_iter().map(|(call, _)| call).collect(),
+            discarded,
+        )
+    }
+
+    /// [`Self::take_initial_group_controls_reporting_discards`], keeping each control's buffer
+    /// deadline so a cancelled replay can hand it back unchanged
+    /// ([`Self::restore_initial_group_controls`]).
+    pub fn take_initial_group_controls_with_deadlines(
+        &self,
+        call_id: &str,
+        call_creator: &Jid,
+        now: impl FnOnce() -> crate::time::Instant,
+    ) -> (Vec<(IncomingCall, crate::time::Instant)>, Vec<IncomingCall>) {
+        let mut discarded = Vec::new();
         let creator = call_creator.to_non_ad();
         let mut pending = self.pending_controls();
-        let now = now();
-        pending.retain(|queued| queued.expires_at > now);
+        Self::expire_pending_controls(&mut pending, now(), &mut discarded);
         let mut retained = VecDeque::with_capacity(pending.len());
         let mut matched = Vec::new();
         while let Some(queued) = pending.pop_front() {
             if queued.call.action.call_id() == call_id
                 && queued.call.action.call_creator().to_non_ad() == creator
             {
-                matched.push(queued.call);
+                matched.push((queued.call, queued.expires_at));
             } else {
                 retained.push_back(queued);
             }
         }
         *pending = retained;
-        matched
+        (matched, discarded)
     }
 
     /// Listen for any call registration, then recheck the desired call id.
@@ -984,6 +1159,39 @@ impl CallRegistry {
             .0
     }
 
+    /// Park a same-transaction rekey request until that roster's PIDs are complete; see
+    /// [`GroupCallState::defer_rekey`].
+    pub fn defer_group_rekey_if_current(
+        &self,
+        call_id: &str,
+        generation: u64,
+        transaction_id: u32,
+    ) {
+        if let Some(group) = self
+            .active_calls()
+            .get_mut(call_id)
+            .filter(|entry| entry.generation == generation)
+            .and_then(|entry| entry.group.as_mut())
+        {
+            group.defer_rekey(transaction_id);
+        }
+    }
+
+    /// Take a request parked by [`Self::defer_group_rekey_if_current`] for `transaction_id` or an
+    /// older transaction.
+    pub fn take_deferred_group_rekey_if_current(
+        &self,
+        call_id: &str,
+        generation: u64,
+        transaction_id: u32,
+    ) -> bool {
+        self.active_calls()
+            .get_mut(call_id)
+            .filter(|entry| entry.generation == generation)
+            .and_then(|entry| entry.group.as_mut())
+            .is_some_and(|group| group.take_deferred_rekey(transaction_id))
+    }
+
     /// Take the rekey request an initial `offer` ack left outstanding for this call generation.
     ///
     /// A transaction-zero ack cannot carry a fan-out, so its request is parked when the ack is
@@ -1002,6 +1210,34 @@ impl CallRegistry {
             return false;
         };
         group.take_owed_rekey()
+    }
+
+    /// Claim the fan-out answering a rekey requested at `transaction_id` for this call
+    /// generation. True at most once per transaction; false for a superseded or removed
+    /// generation, or a call that holds no group state.
+    pub fn claim_group_rekey_if_current(
+        &self,
+        call_id: &str,
+        generation: u64,
+        transaction_id: u32,
+    ) -> bool {
+        let mut map = self.active_calls();
+        map.get_mut(call_id)
+            .filter(|entry| entry.generation == generation)
+            .and_then(|entry| entry.group.as_mut())
+            .is_some_and(|group| group.claim_rekey(transaction_id))
+    }
+
+    /// The committed snapshot for one call generation when it is at exactly `transaction_id`.
+    pub fn group_snapshot_at_transaction_if_current(
+        &self,
+        call_id: &str,
+        generation: u64,
+        transaction_id: u32,
+    ) -> Option<GroupCallUpdate> {
+        self.group_state_if_current(call_id, generation)
+            .and_then(|group| group.snapshot().cloned())
+            .filter(|snapshot| snapshot.transaction_id == transaction_id)
     }
 
     /// Apply an update and return its exact committed roster only when the roster advances.
@@ -1193,6 +1429,26 @@ impl CallRegistry {
                 entry.session.is_video = false;
                 entry.video_teardown.take()
             } else {
+                // Group participants cannot answer a direct upgrade. Adopt the video roster
+                // as authorization for our existing endpoints and invalidate the old timeout.
+                if roster.is_some() && entry.video.pending_peer_request.take().is_some() {
+                    entry.video.peer_state = VideoState::Disabled;
+                    entry.session.is_video = entry.video.is_video();
+                }
+                if roster.is_some()
+                    && entry.group.as_ref().is_some_and(|group| {
+                        group
+                            .snapshot()
+                            .is_some_and(|snapshot| snapshot.media == "video")
+                            && !group.waiting_room().is_some_and(|room| {
+                                room.media == crate::types::group_call::CallLinkMedia::Audio
+                            })
+                    })
+                    && entry.video.pending_self_request.take().is_some()
+                {
+                    entry.video.self_state = VideoState::Enabled;
+                    entry.session.is_video = true;
+                }
                 None
             };
             (
@@ -1353,6 +1609,13 @@ impl CallRegistry {
         self.active_calls()
             .get(call_id)
             .is_some_and(|entry| entry.is_group_call)
+    }
+
+    /// Whether the registered call-id is a call this side placed.
+    pub fn is_outgoing_call(&self, call_id: &str) -> bool {
+        self.active_calls().get(call_id).is_some_and(|entry| {
+            entry.session.direction == crate::voip_control::CallDirection::Outgoing
+        })
     }
 
     /// Whether one exact call generation is registered as group media.
@@ -1625,8 +1888,111 @@ impl CallRegistry {
     /// redelivered offer cannot race an acceptance and supersede the accepted generation.
     pub fn insert_ringing_group_if_inactive(
         &self,
-        mut session: CallSession,
+        session: CallSession,
     ) -> Result<Option<u64>, GroupStateApply> {
+        self.insert_ringing_group_inner(session, false)
+            .map(|admitted| admitted.map(|admitted| admitted.generation))
+    }
+
+    /// [`insert_ringing_group_if_inactive`](Self::insert_ringing_group_if_inactive) for one
+    /// delivery of an incoming group offer, counting it as an attempt on the generation it rang
+    /// in the same registry claim. Each `Ok(Some(_))` must be paired with exactly one
+    /// [`finish_ringing_group_offer`](Self::finish_ringing_group_offer).
+    pub fn admit_ringing_group_offer(
+        &self,
+        session: CallSession,
+    ) -> Result<Option<GroupOfferAdmission>, GroupStateApply> {
+        self.insert_ringing_group_inner(session, true)
+    }
+
+    /// Mark one delivery of `generation` as replaying controls buffered ahead of it. Returns
+    /// false when the generation is no longer this call id's ringing group entry.
+    pub fn begin_ringing_group_offer_replay(&self, call_id: &str, generation: u64) -> bool {
+        let mut map = self.active_calls();
+        let Some(entry) = map.get_mut(call_id).filter(|entry| {
+            entry.generation == generation && entry.session.phase() == CallPhase::Ringing
+        }) else {
+            return false;
+        };
+        entry.offer_replays_pending = entry.offer_replays_pending.saturating_add(1);
+        true
+    }
+
+    /// End a replay begun with
+    /// [`begin_ringing_group_offer_replay`](Self::begin_ringing_group_offer_replay).
+    pub fn end_ringing_group_offer_replay(&self, call_id: &str, generation: u64) {
+        if let Some(entry) = self
+            .active_calls()
+            .get_mut(call_id)
+            .filter(|entry| entry.generation == generation)
+        {
+            entry.offer_replays_pending = entry.offer_replays_pending.saturating_sub(1);
+        }
+    }
+
+    /// Whether a delivery of `generation` may present the offer now: the generation still rings
+    /// for this creator and no delivery is replaying controls buffered ahead of it.
+    pub fn ringing_group_offer_presentable(
+        &self,
+        call_id: &str,
+        call_creator: &Jid,
+        generation: u64,
+    ) -> bool {
+        self.active_calls().get(call_id).is_some_and(|entry| {
+            entry.generation == generation
+                && entry.is_group_call
+                && entry.session.phase() == CallPhase::Ringing
+                && entry.session.call_creator == *call_creator
+                && entry.offer_replays_pending == 0
+        })
+    }
+
+    /// Finish one delivery admitted by [`admit_ringing_group_offer`](Self::admit_ringing_group_offer).
+    /// When the last delivery of a generation an offer created, and that no delivery presented,
+    /// finishes while the generation still rings, the entry and its ringing marker are released:
+    /// nothing reached the app, so nothing else would end it. Returns whether that release happened.
+    pub fn finish_ringing_group_offer(
+        &self,
+        call_id: &str,
+        generation: u64,
+        presented: bool,
+    ) -> bool {
+        let removed = {
+            let mut ringing = self.ringing_calls();
+            let mut map = self.active_calls();
+            let Some(entry) = map
+                .get_mut(call_id)
+                .filter(|entry| entry.generation == generation)
+            else {
+                // The generation already ended (a buffered rekey whose fan-out failed tears it
+                // down, say) without consuming its marker: release that marker too, so a later
+                // terminate does not report a missed call nobody was shown.
+                if !map.contains_key(call_id) && ringing.get(call_id) == Some(&generation) {
+                    ringing.remove(call_id);
+                }
+                return false;
+            };
+            entry.offer_attempts = entry.offer_attempts.saturating_sub(1);
+            entry.offer_unpresented &= !presented;
+            if entry.offer_attempts != 0
+                || !entry.offer_unpresented
+                || entry.session.phase() != CallPhase::Ringing
+                || ringing.get(call_id) != Some(&generation)
+            {
+                return false;
+            }
+            ringing.remove(call_id);
+            map.remove(call_id)
+        };
+        // Dropped off-lock, like every other removal.
+        removed.is_some()
+    }
+
+    fn insert_ringing_group_inner(
+        &self,
+        mut session: CallSession,
+        count_attempt: bool,
+    ) -> Result<Option<GroupOfferAdmission>, GroupStateApply> {
         let Some(initial_update) = session.group.as_ref() else {
             return Err(GroupStateApply::InvalidSnapshot);
         };
@@ -1691,8 +2057,15 @@ impl CallRegistry {
                     .cloned();
                 entry.video = VideoNegotiation::new(session.is_video);
                 entry.adopt_session(session);
+                let joined_in_flight = entry.offer_attempts != 0;
+                if count_attempt {
+                    entry.offer_attempts = entry.offer_attempts.saturating_add(1);
+                }
                 ringing.insert(call_id, entry.generation);
-                entry.generation
+                GroupOfferAdmission {
+                    generation: entry.generation,
+                    joined_in_flight,
+                }
             } else {
                 if !Self::ringing_admits(&ringing, &call_id) {
                     return Err(GroupStateApply::InvalidSnapshot);
@@ -1713,7 +2086,9 @@ impl CallRegistry {
                         )
                     });
                 let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
-                let entry = Self::new_entry(&self.backend(), session, generation, true, false);
+                let mut entry = Self::new_entry(&self.backend(), session, generation, true, false);
+                entry.offer_attempts = u32::from(count_attempt);
+                entry.offer_unpresented = count_attempt;
                 if ringing_group_entries >= MAX_RINGING_GROUP_CALLS
                     || ringing_group_bytes.saturating_add(entry.retained_bytes(&call_id))
                         > MAX_RINGING_GROUP_CALL_BYTES
@@ -1722,7 +2097,10 @@ impl CallRegistry {
                 }
                 ringing.insert(call_id.clone(), generation);
                 map.insert(call_id, entry);
-                generation
+                GroupOfferAdmission {
+                    generation,
+                    joined_in_flight: false,
+                }
             }
         };
         self.registration_event.notify(usize::MAX);
@@ -1879,6 +2257,9 @@ impl CallRegistry {
             group_invite_peer_selected: false,
             peer_announced_capability: Vec::new(),
             on_terminal: None,
+            offer_attempts: 0,
+            offer_unpresented: false,
+            offer_replays_pending: 0,
         };
         if let Some((announcer, orientation)) = announced {
             entry.retain_peer_orientation(announcer, orientation);
@@ -2916,6 +3297,10 @@ impl CallRegistry {
     /// on, so one predicate owns both paths and no negotiation refuses both.
     /// A fresh upgrade belongs on begin, and a pending peer request belongs
     /// on [`Self::complete_peer_video_request`], which answers it explicitly.
+    ///
+    /// A group entry needs no active peer: participant `<video>` states never
+    /// feed this negotiation, so `peer_state` says nothing about the call.
+    /// Whether the roster allows video is the caller's check.
     pub fn resume_local_video(&self, call_id: &str, generation: u64) -> Option<VideoState> {
         let mut map = self.active_calls();
         let entry = map
@@ -2927,7 +3312,7 @@ impl CallRegistry {
         }
         let resumable = entry.video.self_state == VideoState::Stopped
             || (entry.video.self_state.is_inactive_for_call_mode()
-                && !entry.video.peer_state.is_inactive_for_call_mode());
+                && (entry.group.is_some() || !entry.video.peer_state.is_inactive_for_call_mode()));
         if !resumable {
             return None;
         }
@@ -3381,6 +3766,21 @@ impl CallRegistry {
         self.ringing_calls().get(call_id).copied() == Some(token)
     }
 
+    /// The token of the offer ringing under `call_id` right now, so a later consumer can take
+    /// that offer without taking a same-ID one that started ringing meanwhile.
+    #[must_use]
+    pub fn ringing_token(&self, call_id: &str) -> Option<u64> {
+        self.ringing_calls().get(call_id).copied()
+    }
+
+    /// Whether `generation` is current and was registered by a call-link join.
+    #[must_use]
+    pub fn is_call_link_if_current(&self, call_id: &str, generation: u64) -> bool {
+        self.active_calls()
+            .get(call_id)
+            .is_some_and(|entry| entry.generation == generation && entry.is_call_link)
+    }
+
     /// Cancel an asynchronous offer attempt without removing a newer same-ID redelivery.
     pub fn take_current_ringing_offer(&self, call_id: &str, token: u64) -> bool {
         let mut ringing = self.ringing_calls();
@@ -3421,6 +3821,35 @@ impl CallRegistry {
             .is_some()
     }
 
+    /// Publish `event` and remove the call, both only while `generation` still owns this call-id
+    /// in `phase`. One registry claim covers the check, the event and the removal, so a phase
+    /// change committed just before (an admission out of the waiting room, say) wins over a
+    /// terminal decision taken against the old phase. Returns whether the call was removed.
+    pub fn end_if_current_in_phase(
+        &self,
+        call_id: &str,
+        generation: u64,
+        phase: CallPhase,
+        event: CallEvent,
+    ) -> bool {
+        let removed = {
+            let mut map = self.active_calls();
+            if !map.get(call_id).is_some_and(|entry| {
+                entry.generation == generation && entry.session.phase() == phase
+            }) {
+                return false;
+            }
+            map.remove(call_id)
+        };
+        // Claimed and removed under the lock; published off it, through the removed entry and
+        // before that entry drops and closes its stream, so a media session whose `publish` reads
+        // the registry cannot deadlock here.
+        if let Some(media) = removed.as_ref().and_then(|entry| entry.media.clone()) {
+            media.publish(event);
+        }
+        removed.is_some()
+    }
+
     /// Remove exactly one call generation and return the phase it had at the atomic claim.
     ///
     /// Call-link setup uses the returned phase to distinguish local waiting-room cancellation from
@@ -3447,7 +3876,6 @@ impl CallRegistry {
     /// Call this from your own disconnect/reconnect teardown; it is not wired into the client.
     pub fn abort_all(&self) -> usize {
         self.ringing_calls().clear();
-        self.pending_controls().clear();
         let drained: Vec<CallEntry> = {
             let mut map = self.active_calls();
             // The relay is gone, so every session ends for the same reason. Set before the entries
@@ -3457,6 +3885,10 @@ impl CallRegistry {
             }
             map.drain().map(|(_, entry)| entry).collect()
         };
+        // The connection is gone, so a buffered rekey has no sender left to answer. Cleared after
+        // the calls are removed: a cancelled replay restores its controls only under this lock
+        // and only for a generation that still exists, so none survive into the next connection.
+        self.pending_controls().clear();
         let n = drained.len();
         // `drained` drops here, off-lock: every entry closes its media, aborts its media task and
         // fires on_terminal.
@@ -3465,6 +3897,33 @@ impl CallRegistry {
 
     /// Record why a call generation's media is ending, so the entry's `Drop` hands the reason to
     /// [`VoipMediaSession::close`]. Generation-guarded and ignored for an unknown call.
+    /// Where the terminates for this generation go, and the call's creator, chosen as hangup
+    /// chooses them: the `@call` JID of a group or call-link call (including a 1:1 call promoted
+    /// to one); otherwise the device that answered; before an answer, every device the offer
+    /// rang, since the server does not fan a terminate out; else the peer the offer named.
+    /// `None` once the generation is gone.
+    pub fn terminate_targets_if_current(
+        &self,
+        call_id: &str,
+        generation: u64,
+    ) -> Option<(Vec<Jid>, Jid)> {
+        self.active_calls()
+            .get(call_id)
+            .filter(|entry| entry.generation == generation)
+            .map(|entry| {
+                let targets = if entry.is_group_call || entry.group.is_some() {
+                    vec![Jid::new(call_id, wacore_binary::Server::Call)]
+                } else if let Some(device) = entry.session.answering_device.clone() {
+                    vec![device]
+                } else if !entry.session.ring_devices.is_empty() {
+                    entry.session.ring_devices.clone()
+                } else {
+                    vec![entry.session.peer_jid.clone()]
+                };
+                (targets, entry.session.call_creator.clone())
+            })
+    }
+
     pub fn set_close_reason(
         &self,
         call_id: &str,
@@ -4029,6 +4488,139 @@ mod tests {
         );
     }
 
+    // An enc_rekey is answered with a receipt, never acked, so a buffered one that expires or is
+    // replaced before its offer registers must be handed back for its receipt, and it stays in the
+    // memory report until then.
+    #[test]
+    fn a_handed_back_control_keeps_its_original_deadline() {
+        let reg = CallRegistry::new();
+        let creator = Jid::new("111111111111111", Server::Lid);
+        assert!(reg.buffer_initial_group_control(initial_group_rekey(
+            "HANDBACK-GROUP",
+            "HANDBACK-EPOCH",
+            creator.clone().with_device(1),
+            32,
+        )));
+        let (drained, discarded) = reg.take_initial_group_controls_with_deadlines(
+            "HANDBACK-GROUP",
+            &creator,
+            crate::time::Instant::now,
+        );
+        assert!(discarded.is_empty());
+        let deadline = drained[0].1;
+        reg.restore_initial_group_controls(drained);
+        assert_eq!(
+            reg.pending_controls()
+                .iter()
+                .map(|queued| queued.expires_at)
+                .collect::<Vec<_>>(),
+            [deadline],
+            "a cancelled replay must not extend the control's life"
+        );
+        let swept = reg.take_expired_initial_rekeys_with_now(|| deadline);
+        assert_eq!(
+            swept
+                .iter()
+                .map(|call| call.stanza_id.as_str())
+                .collect::<Vec<_>>(),
+            ["HANDBACK-EPOCH"],
+            "past its first deadline the returned rekey is answered, not replayed"
+        );
+    }
+
+    #[test]
+    fn expired_or_replaced_pre_offer_rekeys_are_handed_back_for_a_receipt() {
+        let reg = CallRegistry::new();
+        let creator = Jid::new("111111111111111", Server::Lid);
+        assert!(reg.buffer_initial_group_control(initial_group_rekey(
+            "EXPIRED-GROUP",
+            "EXPIRED-EPOCH",
+            creator.clone().with_device(1),
+            32,
+        )));
+        assert!(reg.buffer_initial_group_control(initial_group_update(
+            "EXPIRED-GROUP",
+            "EXPIRED-UPDATE",
+            creator.clone().with_device(1),
+        )));
+        assert!(reg.has_pending_initial_rekeys());
+        for queued in reg.pending_controls().iter_mut() {
+            queued.expires_at = crate::time::Instant::ZERO;
+        }
+        assert_eq!(
+            reg.memory_stats().entries,
+            2,
+            "expired controls are still retained until they are handed back"
+        );
+        let (matched, discarded) = reg.take_initial_group_controls_reporting_discards(
+            "EXPIRED-GROUP",
+            &creator,
+            crate::time::Instant::now,
+        );
+        assert!(matched.is_empty());
+        assert_eq!(
+            discarded
+                .iter()
+                .map(|call| call.stanza_id.as_str())
+                .collect::<Vec<_>>(),
+            ["EXPIRED-EPOCH"],
+            "only the expired enc_rekey owes a receipt"
+        );
+        assert!(!reg.has_pending_initial_rekeys());
+        assert_eq!(reg.memory_stats().entries, 0);
+
+        // The sweeper hands back an expired rekey that no later stanza touches.
+        assert!(reg.buffer_initial_group_control(initial_group_rekey(
+            "SWEPT-GROUP",
+            "SWEPT-EPOCH",
+            creator.clone().with_device(1),
+            32,
+        )));
+        assert!(
+            reg.take_expired_initial_rekeys_with_now(crate::time::Instant::now)
+                .is_empty()
+        );
+        for queued in reg.pending_controls().iter_mut() {
+            queued.expires_at = crate::time::Instant::ZERO;
+        }
+        let swept = reg.take_expired_initial_rekeys_with_now(crate::time::Instant::now);
+        assert_eq!(swept.len(), 1);
+        assert_eq!(swept[0].stanza_id, "SWEPT-EPOCH");
+        assert!(reg.claim_initial_rekey_sweep());
+        assert!(!reg.claim_initial_rekey_sweep(), "one sweeper at a time");
+        reg.release_initial_rekey_sweep();
+        assert!(reg.claim_initial_rekey_sweep());
+
+        // A same-identity control that needs the room evicts the older epoch.
+        let big = MAX_PENDING_INITIAL_GROUP_CONTROL_BYTES / 2 + 1;
+        assert!(
+            pending_initial_group_control_retained_bytes(&initial_group_rekey(
+                "EVICTED-GROUP",
+                "PROBE",
+                creator.clone().with_device(1),
+                big,
+            )) <= MAX_PENDING_INITIAL_GROUP_CONTROL_BYTES
+        );
+        assert!(reg.buffer_initial_group_control(initial_group_rekey(
+            "EVICTED-GROUP",
+            "OLD-EPOCH",
+            creator.clone().with_device(1),
+            big,
+        )));
+        let (buffered, evicted) = reg.buffer_initial_group_control_reporting_discards(
+            initial_group_rekey(
+                "EVICTED-GROUP",
+                "NEW-EPOCH",
+                creator.clone().with_device(1),
+                big,
+            ),
+            crate::time::Instant::now,
+        );
+        assert!(buffered);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].stanza_id, "OLD-EPOCH");
+    }
+
     fn group_relay(transaction_id: u32) -> GroupCallRelay {
         GroupCallRelay::builder()
             .transaction_id(transaction_id)
@@ -4052,6 +4644,26 @@ mod tests {
                 port: Some(3478),
             }])
             .build()
+    }
+
+    #[test]
+    fn relay_only_adoption_preserves_pending_direct_video_request() {
+        let reg = CallRegistry::new();
+        let mut initial = group_update(15);
+        initial.media = "video".to_string();
+        let mut session = session("GROUP-CALL");
+        session.group = Some(initial);
+        let generation = reg.insert_group_checked(session).expect("group");
+        let epoch = reg
+            .begin_local_video_request("GROUP-CALL", generation)
+            .unwrap();
+
+        let mut older = group_update(13);
+        older.relay = Some(group_relay(1));
+        let (applied, roster) = reg.apply_group_update_if_current_with_roster(older, generation);
+        assert_eq!(applied, GroupStateApply::Applied);
+        assert!(roster.is_none());
+        assert!(reg.end_local_video_request("GROUP-CALL", generation, epoch));
     }
 
     #[test]
@@ -4114,6 +4726,82 @@ mod tests {
             Jid::new("100001", Server::Lid).with_device(1),
             "crypto namespace stays authoritative"
         );
+    }
+
+    #[test]
+    fn an_unpresented_group_offer_is_released_by_its_last_delivery_only() {
+        let reg = CallRegistry::new();
+        let creator = Jid::new("111111111111111", Server::Lid);
+        let incoming = || {
+            let mut session =
+                CallSession::new_incoming("GROUP-CALL", creator.clone(), creator.clone());
+            session.group = Some(group_update(1));
+            session
+        };
+        let first = reg
+            .admit_ringing_group_offer(incoming())
+            .expect("valid group snapshot")
+            .expect("first delivery registers");
+        assert!(!first.joined_in_flight);
+        let redelivery = reg
+            .admit_ringing_group_offer(incoming())
+            .expect("valid group snapshot")
+            .expect("a redelivery joins the ringing generation");
+        assert_eq!(first.generation, redelivery.generation);
+        assert!(redelivery.joined_in_flight);
+        let first = first.generation;
+
+        // A replay pending on one delivery keeps every delivery from presenting the offer.
+        assert!(reg.begin_ringing_group_offer_replay("GROUP-CALL", first));
+        assert!(!reg.ringing_group_offer_presentable("GROUP-CALL", &creator, first));
+        reg.end_ringing_group_offer_replay("GROUP-CALL", first);
+        assert!(reg.ringing_group_offer_presentable("GROUP-CALL", &creator, first));
+
+        assert!(
+            !reg.finish_ringing_group_offer("GROUP-CALL", first, false),
+            "another delivery may still present the offer"
+        );
+        assert!(reg.is_ringing("GROUP-CALL"));
+        assert!(
+            reg.finish_ringing_group_offer("GROUP-CALL", first, false),
+            "the last delivery releases an offer nobody presented"
+        );
+        assert!(!reg.is_ringing("GROUP-CALL"));
+        assert_eq!(reg.generation_of("GROUP-CALL"), None);
+
+        let presented = reg
+            .admit_ringing_group_offer(incoming())
+            .expect("valid group snapshot")
+            .expect("a fresh delivery registers");
+        let presented = presented.generation;
+        assert!(!reg.finish_ringing_group_offer("GROUP-CALL", presented, true));
+        let late = reg
+            .admit_ringing_group_offer(incoming())
+            .expect("valid group snapshot")
+            .expect("a redelivery joins the ringing generation");
+        assert!(
+            !late.joined_in_flight,
+            "the earlier delivery already finished"
+        );
+        let late = late.generation;
+        assert!(
+            !reg.finish_ringing_group_offer("GROUP-CALL", late, false),
+            "a presented offer is the app's to answer or let time out"
+        );
+        assert_eq!(reg.generation_of("GROUP-CALL"), Some(presented));
+
+        // A generation another path registered is never released by an offer delivery.
+        reg.remove("GROUP-CALL");
+        reg.take_ringing("GROUP-CALL");
+        let invited = reg.insert_ringing_group(incoming());
+        let delivery = reg
+            .admit_ringing_group_offer(incoming())
+            .expect("valid group snapshot")
+            .expect("the offer joins the ringing generation");
+        let delivery = delivery.generation;
+        assert_eq!(invited, delivery);
+        assert!(!reg.finish_ringing_group_offer("GROUP-CALL", delivery, false));
+        assert_eq!(reg.generation_of("GROUP-CALL"), Some(invited));
     }
 
     #[test]
@@ -4780,6 +5468,38 @@ mod tests {
             listener.now_or_never().is_some(),
             "admission wakes the media attachment waiter"
         );
+    }
+
+    #[test]
+    fn a_terminal_waiting_room_decision_spares_an_admitted_call() {
+        let reg = CallRegistry::new();
+        let mut waiting = session("GROUP-CALL");
+        assert!(waiting.transition_to(CallPhase::Calling));
+        assert!(waiting.transition_to(CallPhase::WaitingRoom));
+        let generation = reg.insert_call_link_checked(waiting).expect("call-link");
+        // Admission committed after the heartbeat decided against the waiting room.
+        assert!(reg.transition_if_current("GROUP-CALL", generation, CallPhase::Connecting));
+        assert!(!reg.end_if_current_in_phase(
+            "GROUP-CALL",
+            generation,
+            CallPhase::WaitingRoom,
+            CallEvent::WaitingRoomHeartbeatFailed,
+        ));
+        assert_eq!(reg.phase("GROUP-CALL"), Some(CallPhase::Connecting));
+
+        let mut still_waiting = session("WAITING-CALL");
+        assert!(still_waiting.transition_to(CallPhase::Calling));
+        assert!(still_waiting.transition_to(CallPhase::WaitingRoom));
+        let waiting_generation = reg
+            .insert_call_link_checked(still_waiting)
+            .expect("call-link");
+        assert!(reg.end_if_current_in_phase(
+            "WAITING-CALL",
+            waiting_generation,
+            CallPhase::WaitingRoom,
+            CallEvent::WaitingRoomHeartbeatFailed,
+        ));
+        assert!(reg.generation_of("WAITING-CALL").is_none());
     }
 
     #[test]
@@ -5902,6 +6622,44 @@ mod tests {
     }
 
     #[test]
+    fn media_loss_terminate_targets_the_current_signaling_destination() {
+        let reg = CallRegistry::new();
+        let peer = Jid::new("222222222222222", Server::Lid);
+        let creator = Jid::new("111111111111111", Server::Lid);
+        let g = reg.insert(session("CID"));
+        assert_eq!(
+            reg.terminate_targets_if_current("CID", g),
+            Some((vec![peer.clone()], creator.clone())),
+            "with nothing rung yet the offer's peer is the target"
+        );
+        let rung = vec![peer.clone().with_device(1), peer.clone().with_device(2)];
+        reg.active_calls()
+            .get_mut("CID")
+            .unwrap()
+            .session
+            .ring_devices = rung.clone();
+        assert_eq!(
+            reg.terminate_targets_if_current("CID", g),
+            Some((rung, creator.clone())),
+            "before an answer every rung device is told"
+        );
+        let dev = peer.clone().with_device(2);
+        reg.set_answering_device("CID", dev.clone());
+        assert_eq!(
+            reg.terminate_targets_if_current("CID", g),
+            Some((vec![dev], creator.clone())),
+            "an answered call terminates the device that answered"
+        );
+        reg.active_calls().get_mut("CID").unwrap().is_group_call = true;
+        assert_eq!(
+            reg.terminate_targets_if_current("CID", g),
+            Some((vec![Jid::new("CID", Server::Call)], creator)),
+            "a group call terminates through its call address"
+        );
+        assert_eq!(reg.terminate_targets_if_current("CID", g + 1), None);
+    }
+
+    #[test]
     fn media_readiness_hook_is_weak_and_generation_scoped() {
         let registry = Arc::new(CallRegistry::new());
         let stale = registry.insert(session("READY"));
@@ -6497,6 +7255,52 @@ mod tests {
                 Some((VideoState::Enabled, peer))
             );
         }
+    }
+
+    // No participant state feeds a group's negotiation, so its peer direction
+    // reads disabled in a video group and cannot be what the re-add requires.
+    #[test]
+    fn group_promotion_retires_a_pending_direct_peer_request() {
+        let reg = CallRegistry::new();
+        let generation = reg.insert(session("GROUP-CALL"));
+        let PeerVideoTransition::UpgradeRequested(token) =
+            reg.apply_peer_video_state("GROUP-CALL", generation, VideoState::UpgradeRequestV2)
+        else {
+            panic!("expected a direct peer request");
+        };
+        let mut roster = group_update(1);
+        roster.media = "video".to_string();
+        assert_eq!(
+            reg.apply_group_update_if_current(roster, generation),
+            GroupStateApply::Applied
+        );
+        assert!(!reg.peer_video_request_is_current("GROUP-CALL", token));
+        assert_eq!(
+            reg.resume_local_video("GROUP-CALL", generation),
+            Some(VideoState::Disabled)
+        );
+    }
+
+    #[test]
+    fn resume_enables_a_group_direction_without_an_active_peer() {
+        let reg = CallRegistry::new();
+        let generation = reg.insert_group(session("GROUP-CALL"));
+        let mut video = group_update(1);
+        video.media = "video".to_string();
+        assert_eq!(
+            reg.apply_group_update_if_current(video, generation),
+            GroupStateApply::Applied
+        );
+
+        assert_eq!(
+            reg.resume_local_video("GROUP-CALL", generation),
+            Some(VideoState::Disabled)
+        );
+        assert_eq!(
+            reg.video_states("GROUP-CALL", generation),
+            Some((VideoState::Enabled, VideoState::Disabled))
+        );
+        assert_eq!(reg.resume_local_video("GROUP-CALL", generation), None);
     }
 
     // Resume is only the re-add: a fresh upgrade belongs on the begin path,

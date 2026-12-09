@@ -3801,7 +3801,7 @@ fn client_size_pins_runtime_cache_config_saving() {
     let mut expected = (base - 1032)
         + size_of::<subsystem::Subsystems>()
         + size_of::<crate::handlers::call::pending_offers::PendingOffers>()
-        + size_of::<Arc<std::sync::Mutex<crate::retry::HistoryPayloadRegistry>>>()
+        + size_of::<crate::retry::HistoryPayloadRegistryCell>()
         + size_of::<Option<Arc<dyn crate::ConnectAdmission>>>();
     // Coalesced reuploads add a 56 B map on x86_64. Moving the two waiter
     // mutex/Vec registries behind Arcs removes 48 inline bytes; their counters
@@ -3917,6 +3917,7 @@ fn client_size_pins_runtime_cache_config_saving() {
     // Pool coordination lives behind an Arc; only the resolved width adds
     // a word to Client compared with the original single-permit design.
     expected += size_of::<usize>();
+    expected += size_of::<std::sync::OnceLock<Box<wasa::WasaRootManager>>>();
     // This checkpoint exists only in test builds and must not raise the production base.
     expected += size_of::<std::sync::Mutex<Option<oneshot::Sender<()>>>>();
     eprintln!(
@@ -6328,7 +6329,7 @@ fn phash_waiter_sweep_drops_only_entries_that_lived_through_a_sweep() {
             jid: "13135550100@s.whatsapp.net".parse().expect("valid jid"),
             invalidate_group_cache: false,
             dm_devices: None,
-            dm_unreached: Vec::new(),
+            ack_devices: Vec::new(),
             registered_epoch,
         })
     };

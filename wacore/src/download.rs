@@ -153,6 +153,11 @@ pub enum MediaType {
     Ptt,
     /// Animated video: Video crypto context; Web routes to video, native profiles may select gif.
     Gif,
+    /// Custom shared-chat-theme wallpaper image. WA Web does not implement
+    /// shared themes, so the wire values (`WhatsApp Chat Wallpaper Keys` HKDF
+    /// info, `chat-wallpaper-image` MMS type) come from the mobile behavior as
+    /// implemented by Baileys forks, not from a WA Web capture.
+    ChatWallpaperImage,
 }
 
 impl MediaType {
@@ -174,6 +179,7 @@ impl MediaType {
             MediaType::MusicArtwork | MediaType::NewsletterMusicArtwork => {
                 "WhatsApp Music Artwork Keys"
             }
+            MediaType::ChatWallpaperImage => "WhatsApp Chat Wallpaper Keys",
         }
     }
 
@@ -194,6 +200,7 @@ impl MediaType {
             MediaType::ProductCatalogImage => "product-catalog-image",
             MediaType::MusicArtwork => "music-artwork",
             MediaType::NewsletterMusicArtwork => "newsletter-music-artwork",
+            MediaType::ChatWallpaperImage => "chat-wallpaper-image",
         }
     }
 
@@ -213,6 +220,7 @@ impl MediaType {
             MediaType::ProductCatalogImage => "/product/image",
             MediaType::MusicArtwork => "/mms/music-artwork",
             MediaType::NewsletterMusicArtwork => "/mms/newsletter-music-artwork",
+            MediaType::ChatWallpaperImage => "/mms/chat-wallpaper-image",
         }
     }
 
@@ -474,6 +482,27 @@ impl Downloadable for wa::message::MessageHistoryBundle {
 
     fn app_info(&self) -> MediaType {
         MediaType::GroupHistory
+    }
+}
+
+impl Downloadable for wa::message::ChatCustomImageWallpaper {
+    fn direct_path(&self) -> Option<&str> {
+        self.direct_path.as_deref()
+    }
+    fn media_key(&self) -> Option<&[u8]> {
+        self.media_key.as_deref()
+    }
+    fn file_enc_sha256(&self) -> Option<&[u8]> {
+        self.file_enc_sha256.as_deref()
+    }
+    fn file_sha256(&self) -> Option<&[u8]> {
+        self.file_sha256.as_deref()
+    }
+    fn file_length(&self) -> Option<u64> {
+        None
+    }
+    fn app_info(&self) -> MediaType {
+        MediaType::ChatWallpaperImage
     }
 }
 
@@ -1722,6 +1751,53 @@ mod tests {
     }
 
     #[test]
+    fn chat_wallpaper_image_uses_its_own_media_path_and_key_derivation_context() {
+        assert_eq!(
+            MediaType::ChatWallpaperImage.app_info(),
+            "WhatsApp Chat Wallpaper Keys"
+        );
+        assert_eq!(
+            MediaType::ChatWallpaperImage.mms_type(),
+            "chat-wallpaper-image"
+        );
+        assert_eq!(
+            MediaType::ChatWallpaperImage.upload_path(),
+            "/mms/chat-wallpaper-image"
+        );
+        assert!(MediaType::ChatWallpaperImage.is_encrypted());
+    }
+
+    #[test]
+    fn custom_chat_wallpaper_downloads_through_the_typed_media_path() {
+        let plaintext = b"synthetic chat wallpaper bytes";
+        let enc = crate::upload::encrypt_media(plaintext, MediaType::ChatWallpaperImage)
+            .expect("encrypt chat wallpaper fixture");
+        let mut wallpaper = wa::message::ChatCustomImageWallpaper::default();
+        wallpaper.direct_path = Some("/v/t62.7118-24/example.enc".into());
+        wallpaper.media_key = Some(enc.media_key.to_vec());
+        wallpaper.file_enc_sha256 = Some(enc.file_enc_sha256.to_vec());
+        wallpaper.file_sha256 = Some(enc.file_sha256.to_vec());
+        assert!(wallpaper.file_length().is_none());
+        assert_eq!(wallpaper.app_info(), MediaType::ChatWallpaperImage);
+
+        let requests = DownloadUtils::prepare_download_requests(&wallpaper, &mock_route())
+            .expect("wallpaper download requests");
+        assert!(!requests.is_empty());
+        let MediaDecryption::Encrypted {
+            media_key,
+            media_type,
+        } = &requests[0].decryption
+        else {
+            panic!("chat wallpaper must decrypt as E2E media");
+        };
+        assert_eq!(*media_type, MediaType::ChatWallpaperImage);
+        let decrypted =
+            DownloadUtils::verify_and_decrypt(&enc.data_to_upload, media_key, *media_type)
+                .expect("decrypt chat wallpaper fixture");
+        assert_eq!(decrypted, plaintext);
+    }
+
+    #[test]
     fn group_history_uses_its_own_media_path_and_key_derivation_context() {
         assert_eq!(MediaType::GroupHistory.app_info(), "Group History");
         assert_eq!(MediaType::GroupHistory.mms_type(), "group-history");
@@ -1744,6 +1820,23 @@ mod tests {
             [
                 0x71, 0xba, 0xe6, 0x97, 0x44, 0x61, 0xbf, 0x53, 0xab, 0xc8, 0x9a, 0xcd, 0xf9, 0xca,
                 0xbe, 0x19
+            ]
+        );
+    }
+
+    #[test]
+    fn chat_wallpaper_uses_mobile_hkdf_context() {
+        let keys = DownloadUtils::get_media_keys(&[0x5A; 32], MediaType::ChatWallpaperImage)
+            .expect("chat wallpaper media keys");
+        // Independent HKDF-SHA256 (empty salt, 112 bytes) over
+        // `WhatsApp Chat Wallpaper Keys`, the info string the Baileys forks
+        // that implement shared themes derive from. Only the IV is pinned:
+        // the cipher and MAC keys follow from the same expansion.
+        assert_eq!(
+            keys.0,
+            [
+                0xF3, 0x66, 0x11, 0x59, 0xEB, 0x9D, 0x7F, 0x60, 0x37, 0x56, 0x78, 0x4D, 0x6E, 0x0D,
+                0x29, 0xDC
             ]
         );
     }
@@ -2078,7 +2171,7 @@ mod tests {
     /// Every variant. The exhaustive match in
     /// `every_media_type_builds_download_urls` is what forces a new
     /// one to be named here instead of silently skipping the URL assertions.
-    const ALL_MEDIA_TYPES: [MediaType; 16] = [
+    const ALL_MEDIA_TYPES: [MediaType; 17] = [
         MediaType::Image,
         MediaType::Video,
         MediaType::Audio,
@@ -2095,6 +2188,7 @@ mod tests {
         MediaType::NewsletterMusicArtwork,
         MediaType::Ptt,
         MediaType::Gif,
+        MediaType::ChatWallpaperImage,
     ];
 
     fn encrypted_media_fixture(
@@ -2692,7 +2786,8 @@ mod tests {
                 | MediaType::MusicArtwork
                 | MediaType::NewsletterMusicArtwork
                 | MediaType::Ptt
-                | MediaType::Gif => {}
+                | MediaType::Gif
+                | MediaType::ChatWallpaperImage => {}
             }
 
             let d = MockDownloadable {

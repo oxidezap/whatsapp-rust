@@ -742,7 +742,13 @@ fn parse_group_relay_endpoint(
 ) -> Result<GroupCallRelayEndpoint, GroupCallParseError> {
     let mut attrs = node.attrs();
     let relay_id = required_u32(&mut attrs, "relay_id")?;
-    let token_id = required_u32(&mut attrs, "token_id")?;
+    // A cross-region relay names its token with `xtoken_id` instead; rejecting it would drop
+    // the whole update, relay included. Falls back like the direct path (#1912); a malformed
+    // token_id is still rejected, as every integer here is.
+    let token_id = match optional_u32(&mut attrs, "token_id")? {
+        Some(token_id) => token_id,
+        None => required_u32(&mut attrs, "xtoken_id")?,
+    };
     let auth_token_id = required_u32(&mut attrs, "auth_token_id")?;
     let relay_name = required_string(&mut attrs, "relay_name")?;
     let domain_name = attrs
@@ -883,6 +889,12 @@ pub fn parse_group_enc_rekey(node: &NodeRef<'_>) -> Result<GroupCallEncRekey, Gr
     let mut enc_attrs = enc.attrs();
     let encryption_type = required_string(&mut enc_attrs, "type")?;
     let encryption_version = required_u32(&mut enc_attrs, "v")?;
+    // WA Web reads `count` leniently: absent or unparsable is zero
+    // (WAWebVoipValidateAndDecryptEnc).
+    let retry_count = optional_u32(&mut enc_attrs, "count")
+        .ok()
+        .flatten()
+        .unwrap_or(0);
     if key_generation != 2
         || encryption_version != 2
         || !matches!(encryption_type.as_str(), "msg" | "pkmsg")
@@ -902,7 +914,53 @@ pub fn parse_group_enc_rekey(node: &NodeRef<'_>) -> Result<GroupCallEncRekey, Gr
         .encryption_type(encryption_type)
         .encryption_version(encryption_version)
         .ciphertext(ciphertext)
+        .retry_count(retry_count)
         .build())
+}
+
+/// The receipt that confirms an `<enc_rekey>` was decrypted. WA Web answers
+/// this action with a receipt, never an `<ack>`:
+/// `<receipt to id><enc_rekey call-id call-creator/></receipt>`
+/// (`WAWebHandleVoipCall`, receipt builder for `TYPE.ENC_REKEY`).
+pub fn build_enc_rekey_receipt(to: &Jid, stanza_id: &str, rekey: &GroupCallEncRekey) -> Node {
+    NodeBuilder::new("receipt")
+        .attr("to", to.clone())
+        .attr("id", stanza_id)
+        .children([NodeBuilder::new(CallActionTag::EncRekey.as_str())
+            .attr("call-id", rekey.call_id.as_str())
+            .attr("call-creator", rekey.call_creator.clone())
+            .build()])
+        .build()
+}
+
+/// The receipt that asks the sender to re-encrypt an `<enc_rekey>` this
+/// device could not decrypt (`WAWebVoipSendGroupCallRekeyRetryReceiptJob`):
+/// `type="enc_rekey_retry"`, an `<enc_rekey>` with `count` one past the one
+/// received, and our Signal registration id.
+pub fn build_enc_rekey_retry_receipt(
+    to: &Jid,
+    stanza_id: &str,
+    rekey: &GroupCallEncRekey,
+    registration_id: u32,
+) -> Node {
+    NodeBuilder::new("receipt")
+        .attr("to", to.clone())
+        .attr("id", stanza_id)
+        .attr(
+            "type",
+            crate::types::presence::ReceiptType::EncRekeyRetry.as_wire_str(),
+        )
+        .children([
+            NodeBuilder::new(CallActionTag::EncRekey.as_str())
+                .attr("call-creator", rekey.call_creator.clone())
+                .attr("call-id", rekey.call_id.as_str())
+                .attr("count", (u64::from(rekey.retry_count) + 1).to_string())
+                .build(),
+            NodeBuilder::new("registration")
+                .bytes(registration_id.to_be_bytes().to_vec())
+                .build(),
+        ])
+        .build()
 }
 
 /// Build a call-link creation request.
@@ -2452,6 +2510,110 @@ mod tests {
     }
 
     #[test]
+    fn enc_rekey_receipts_match_wa_web_shape() {
+        // WAWebHandleVoipCall receipt builder (TYPE.ENC_REKEY) and
+        // WAWebVoipSendGroupCallRekeyRetryReceiptJob.
+        let creator = jid("100001", 1);
+        let sender = jid("200002", 2);
+        let rekey = GroupCallEncRekey::builder()
+            .call_id("CID".to_string())
+            .call_creator(creator.clone())
+            .transaction_id(3)
+            .key_generation(2)
+            .encryption_type("msg".to_string())
+            .encryption_version(2)
+            .ciphertext(vec![1])
+            .retry_count(1)
+            .build();
+
+        let ok = build_enc_rekey_receipt(&sender, "STANZA", &rekey);
+        let ok = ok.as_node_ref();
+        assert_eq!(ok.tag.as_ref(), "receipt");
+        assert_eq!(
+            ok.get_attr("to").map(|v| v.as_str().into_owned()),
+            Some(sender.to_string())
+        );
+        assert_eq!(
+            ok.get_attr("id").map(|v| v.as_str().into_owned()),
+            Some("STANZA".into())
+        );
+        assert!(ok.get_attr("type").is_none());
+        let child = ok.get_optional_child("enc_rekey").expect("enc_rekey child");
+        assert_eq!(
+            child.get_attr("call-id").map(|v| v.as_str().into_owned()),
+            Some("CID".into())
+        );
+        assert_eq!(
+            child
+                .get_attr("call-creator")
+                .map(|v| v.as_str().into_owned()),
+            Some(creator.to_string())
+        );
+        assert!(child.get_attr("count").is_none());
+
+        let retry = build_enc_rekey_retry_receipt(&sender, "STANZA", &rekey, 0x0102_0304);
+        let retry = retry.as_node_ref();
+        assert_eq!(
+            retry.get_attr("type").map(|v| v.as_str().into_owned()),
+            Some("enc_rekey_retry".into())
+        );
+        let child = retry
+            .get_optional_child("enc_rekey")
+            .expect("enc_rekey child");
+        assert_eq!(
+            child.get_attr("count").map(|v| v.as_str().into_owned()),
+            Some("2".into())
+        );
+        let registration = retry
+            .get_optional_child("registration")
+            .expect("registration");
+        assert_eq!(registration.content_bytes(), Some(&[1u8, 2, 3, 4][..]));
+
+        // The count is one past the received one even at the u32 limit.
+        let max = GroupCallEncRekey::builder()
+            .call_id("CID".to_string())
+            .call_creator(creator.clone())
+            .transaction_id(3)
+            .key_generation(2)
+            .encryption_type("msg".to_string())
+            .encryption_version(2)
+            .ciphertext(vec![1])
+            .retry_count(u32::MAX)
+            .build();
+        let retry = build_enc_rekey_retry_receipt(&sender, "STANZA", &max, 1);
+        let count = retry
+            .as_node_ref()
+            .get_optional_child("enc_rekey")
+            .and_then(|child| child.get_attr("count").map(|v| v.as_str().into_owned()));
+        assert_eq!(count.as_deref(), Some("4294967296"));
+    }
+
+    #[test]
+    fn enc_rekey_reads_the_retry_count() {
+        let creator = jid("100001", 1);
+        let node = NodeBuilder::new("enc_rekey")
+            .attr("call-id", "CID")
+            .attr("call-creator", creator)
+            .attr("transaction-id", "4")
+            .children([
+                NodeBuilder::new("encopt").attr("keygen", "2").build(),
+                NodeBuilder::new("enc")
+                    .attr("type", "msg")
+                    .attr("v", "2")
+                    .attr("count", "2")
+                    .bytes(vec![9])
+                    .build(),
+            ])
+            .build();
+        assert_eq!(
+            parse_group_enc_rekey(&node.as_node_ref())
+                .unwrap()
+                .retry_count,
+            2
+        );
+    }
+
+    #[test]
     fn primary_group_epoch_identity_profiles_are_explicit_and_unknown_fails_closed() {
         use crate::send::{
             PrimaryDeviceIdentityPolicy::{AttachWhenAvailable, Omit},
@@ -2670,6 +2832,22 @@ mod tests {
             parse_indexed_tokens(&refs, "token"),
             [b"zero".to_vec(), Vec::new(), b"two".to_vec()]
         );
+    }
+
+    #[test]
+    fn cross_region_relay_endpoint_takes_its_xtoken_id() {
+        // As a `group_update` delivered it: one `<te2>` names its token with `xtoken_id` and
+        // carries no `token_id`.
+        let endpoint = NodeBuilder::new("te2")
+            .attr("relay_id", "0")
+            .attr("relay_name", "bsb1c01")
+            .attr("auth_token_id", "0")
+            .attr("c2r_rtt", "7")
+            .attr("xtoken_id", "2")
+            .bytes(vec![1, 2, 3, 4, 0x1f, 0x90])
+            .build();
+        let parsed = parse_group_relay_endpoint(&endpoint.as_node_ref()).expect("endpoint");
+        assert_eq!((parsed.token_id, parsed.auth_token_id), (2, 0));
     }
 
     #[test]
