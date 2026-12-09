@@ -366,6 +366,56 @@ async fn pn_recipient_lid_user_error_keeps_the_pn_fallback() {
     );
 }
 
+/// Own companions in the fan-out resolve to LID from the pairing-time
+/// mapping and must not bypass the gate: only the recipient's devices
+/// decide whether a PN prekey fetch would be spent.
+#[tokio::test]
+async fn pn_recipient_answered_no_lid_with_own_lid_companion_still_fails_typed() {
+    let (client, transport, peer_pn) = pn_recipient_client(false).await;
+    // Own companion device, LID-addressed through the pairing-time mapping.
+    client
+        .add_lid_pn_mapping(OWN_LID, OWN_PN, crate::lid_pn_cache::LearningSource::Usync)
+        .await
+        .unwrap();
+    client
+        .update_device_list(wacore::store::traits::DeviceListRecord {
+            user: Arc::from(OWN_PN),
+            devices: [
+                wacore::store::traits::DeviceInfo::new(0, None),
+                wacore::store::traits::DeviceInfo::new(1, None),
+            ]
+            .into(),
+            timestamp: wacore::time::now_secs(),
+            phash: None,
+            raw_id: None,
+        })
+        .await
+        .unwrap();
+
+    let send = spawn_send(&client, peer_pn.clone(), "PN_NO_LID_OWN_COMPANION");
+    let request_id = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &request_id,
+        &lid_answer(&request_id, &peer_pn, None),
+    )
+    .await;
+
+    let err = send
+        .await
+        .expect("send task")
+        .expect_err("the recipient still has no session and no LID");
+    assert!(
+        matches!(err, SendError::RecipientNoLid(ref jid) if *jid == peer_pn),
+        "expected RecipientNoLid, got {err:?}"
+    );
+    assert_eq!(
+        transport.sent_count(),
+        1,
+        "only the LID lookup IQ may be on the wire; no encrypt IQ was issued"
+    );
+}
+
 /// The gate covers the whole fan-out: a session for the primary alone does
 /// not stop the companion's PN prekey fetch, so the typed failure fires.
 #[tokio::test]

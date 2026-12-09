@@ -4519,16 +4519,21 @@ impl Client {
             // in the PN namespace. Fail typed here instead of spending
             // that IQ. The lookup answer is re-checked against the cache
             // because device resolution (or a concurrent send) may have
-            // learned the mapping since, and the gate covers the whole
-            // fan-out: one sessionless device is enough to spend the fetch.
+            // learned the mapping since. Only the recipient's own devices
+            // count: own companions ride the same fan-out and resolve to
+            // LID from the pairing-time mapping, which says nothing about
+            // the recipient namespace. One sessionless recipient device
+            // (PN or hosted, both PN-family) is enough to spend the fetch.
             // A failed lookup keeps the fallback below, and sessions for
-            // every fan-out device make the ensure a no-op either way.
+            // every recipient device make the ensure a no-op either way.
             if cold_lid_outcome == Some(ColdLidOutcome::AnsweredNoLid)
                 && self.lid_pn_cache.get_current_lid(&to.user).await.is_none()
-                && addressing.encryption().iter().all(|j| j.is_pn())
             {
                 let mut needs_session = false;
                 for device in addressing.encryption() {
+                    if device.user != to.user || device.is_lid() {
+                        continue;
+                    }
                     if matches!(
                         self.signal_cache
                             .has_session(&device.to_protocol_address(), &*device_snapshot.backend,)
