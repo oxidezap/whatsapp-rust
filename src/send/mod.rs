@@ -4534,12 +4534,15 @@ impl Client {
                     if device.user != to.user || device.is_lid() {
                         continue;
                     }
-                    if matches!(
-                        self.signal_cache
-                            .has_session(&device.to_protocol_address(), &*device_snapshot.backend,)
-                            .await,
-                        Ok(false)
-                    ) {
+                    // A failed probe propagates instead of reading as
+                    // "session present": the store error is the more
+                    // truthful failure, and skipping the gate here would
+                    // spend the refused PN fetch anyway.
+                    if !self
+                        .signal_cache
+                        .has_session(&device.to_protocol_address(), &*device_snapshot.backend)
+                        .await?
+                    {
                         needs_session = true;
                         break;
                     }
