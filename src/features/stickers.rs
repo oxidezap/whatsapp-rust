@@ -12,9 +12,9 @@
 
 use crate::appstate_sync::Mutation;
 use crate::client::AppStateDispatchOutcome;
+use crate::features::chat_actions::{IndexedSetClaim, claim_indexed_set_mutation};
 use wacore::appstate::schemas;
 use wacore::types::events::{Event, FavoriteStickerUpdate, RemoveRecentStickerUpdate};
-use waproto::whatsapp as wa;
 
 /// Dispatch inbound sticker mutations synced from a linked device, returning
 /// the [`crate::client::AppStateDispatchOutcome`] for the semantic
@@ -39,28 +39,28 @@ pub(crate) fn dispatch_sticker_mutation_outcome_with_clock(
     m: &mut Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
-    if m.operation != wa::syncd_mutation::SyncdOperation::Set {
-        return AppStateDispatchOutcome::Unclaimed;
-    }
-    let command = m.index.first().map(String::as_str);
-    let is_favorite = command == Some(schemas::FAVORITE_STICKER.name);
-    if !is_favorite && command != Some(schemas::REMOVE_RECENT_STICKER.name) {
-        return AppStateDispatchOutcome::Unclaimed;
-    }
-
     // The filehash is the sticker's identity; without one (or with an empty
     // one, which WA Web's favorite handler also rejects) nothing is addressed.
-    let Some(filehash) = m.index.get(1).filter(|h| !h.is_empty()).cloned() else {
-        log::warn!("Skipping sticker mutation: missing filehash in index");
-        return AppStateDispatchOutcome::Skipped("missing-filehash");
+    let (command, filehash, time) = match claim_indexed_set_mutation(
+        m,
+        &[
+            schemas::FAVORITE_STICKER.name,
+            schemas::REMOVE_RECENT_STICKER.name,
+        ],
+        "missing-filehash",
+        "Skipping sticker mutation: missing filehash in index",
+        now,
+    ) {
+        IndexedSetClaim::Unclaimed => return AppStateDispatchOutcome::Unclaimed,
+        IndexedSetClaim::Skipped(reason) => return AppStateDispatchOutcome::Skipped(reason),
+        IndexedSetClaim::Claimed {
+            command,
+            id,
+            timestamp,
+            ..
+        } => (command, id, timestamp),
     };
-
-    let ts = m
-        .action_value
-        .as_ref()
-        .and_then(|v| v.timestamp)
-        .unwrap_or(0);
-    let time = wacore::time::from_millis(ts).unwrap_or_else(now);
+    let is_favorite = command == schemas::FAVORITE_STICKER.name;
 
     if is_favorite {
         // `isFavorite` is what says which way the mutation goes, so WA Web
@@ -112,6 +112,7 @@ mod tests {
     use crate::features::chat_actions::build_action_index;
     use std::sync::{Arc, Mutex};
     use wacore::types::events::{CoreEventBus, EventHandler, EventInterest};
+    use waproto::whatsapp as wa;
 
     const FILEHASH: &str = "n4bQgYhMfWWaL+qgxVrQFaO/TxsrC4Is0V1sFbDwCgg=";
 
