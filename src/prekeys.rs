@@ -843,6 +843,12 @@ impl Client {
             for (primary, result) in recovered {
                 match result {
                     Ok(key) => {
+                        // A conflict with an already-stored alias is local
+                        // to this primary: its companions stay unkeyed this
+                        // round, but independent recipients in the batch
+                        // keep their bundles. The hard error stays reserved
+                        // for fetched bundles below, where the identity
+                        // changed under a bundle we were about to trust.
                         if !self
                             .persist_adv_bootstrap_identity_in_epoch(
                                 &primary,
@@ -851,7 +857,12 @@ impl Client {
                             )
                             .await?
                         {
-                            return Err(PreKeyFetchError::PrimaryIdentityChanged);
+                            log::debug!(
+                                "cold primary identity recovery for {} conflicts with a \
+                                 stored alias; its companions stay unkeyed this round",
+                                primary.observe()
+                            );
+                            continue;
                         }
                         recovered_identities.insert(primary, key);
                     }
@@ -935,12 +946,12 @@ impl Client {
                         }
                     }
                     for rejected in refetched.rejected {
-                        if missing_companions.contains(&rejected.jid)
-                            && !outcome
-                                .rejected
-                                .iter()
-                                .any(|entry| entry.jid == rejected.jid)
-                        {
+                        if missing_companions.contains(&rejected.jid) {
+                            // The refetch verdict replaces the first batch's
+                            // for this device, code included: keeping the
+                            // stale entry would hide a 406 behind an earlier
+                            // 404 (or the reverse) from downstream handling.
+                            outcome.rejected.retain(|entry| entry.jid != rejected.jid);
                             outcome.rejected.push(rejected);
                         }
                     }
