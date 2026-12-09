@@ -100,3 +100,73 @@ async fn cold_group_registry_progress_preserves_current_devices_and_strict_refre
         }
     }
 }
+
+/// A cold participant whose identity bootstrap is refused on both the
+/// bundle and identity queries contributes no devices to the registry, but
+/// the group fanout still attempts its primary instead of dropping the
+/// member until a retry receipt arrives.
+#[tokio::test]
+async fn group_resolution_falls_back_to_the_primary_of_a_refused_participant() {
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550143");
+    let accepted = Jid::pn("12025550144");
+    seed_adv_primary(&client, &accepted).await;
+    let running = client.clone();
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut operation =
+        tokio::spawn(async move { running.get_group_user_devices_owned(users).await });
+    let mut requests = 0;
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                result = &mut operation => break result.unwrap(),
+                iq = decode_sent_iq(&transport, requests) => {
+                    let node = iq.get();
+                    let id = node.attrs().optional_string("id").unwrap().into_owned();
+                    let response = if let Some(usync) = node.get_optional_child("usync") {
+                        let requested: Vec<_> = usync.get_optional_child("list").unwrap()
+                            .children().unwrap().iter()
+                            .map(|user| user.attrs().optional_jid("jid").unwrap()).collect();
+                        let rows: Vec<_> = requested.iter().map(|user| {
+                            adv_wire_response(user, signed_key_index_bytes(vec![1], 1))
+                                .get_optional_child("usync").unwrap().get_optional_child("list").unwrap()
+                                .children().unwrap()[0].clone()
+                        }).collect();
+                        NodeBuilder::new("iq").attr("type", "result")
+                            .children([NodeBuilder::new("usync")
+                                .children([NodeBuilder::new("list").children(rows).build()]).build()]).build()
+                    } else if node.get_optional_child("key").is_some() {
+                        NodeBuilder::new("iq").attr("id", id.as_str()).attr("type", "error")
+                            .attr("from", "s.whatsapp.net")
+                            .children([NodeBuilder::new("error").attr("code", "400")
+                                .attr("text", "bad-request").build()]).build()
+                    } else if let Some(identity) = node.get_optional_child("identity") {
+                        let user = identity.get_optional_child("user").unwrap()
+                            .attrs().optional_jid("jid").unwrap();
+                        NodeBuilder::new("iq").attr("id", id.as_str()).attr("type", "result")
+                            .children([NodeBuilder::new("list").children([
+                                NodeBuilder::new("user").attr("jid", &user)
+                                    .children([NodeBuilder::new("error").attr("code", "404")
+                                        .attr("text", "item-not-found").build()]).build(),
+                            ]).build()]).build()
+                    } else {
+                        panic!("unexpected IQ while resolving group devices");
+                    };
+                    requests += 1;
+                    answer_iq(&client, &id, &response).await;
+                }
+            }
+        }
+    })
+    .await
+    .expect("group resolution must finish");
+    let (devices, complete) = result.unwrap();
+    assert!(!complete, "a primary fallback is still a partial view");
+    assert!(
+        devices.contains(&refused.to_non_ad()),
+        "refused participant contributes its primary: {devices:?}"
+    );
+    assert!(!devices.contains(&refused.with_device(2)));
+    assert!(devices.contains(&accepted.with_device(2)));
+    client.signal_shutdown_sync();
+}
