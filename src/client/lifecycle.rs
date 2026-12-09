@@ -611,6 +611,7 @@ impl Client {
                 persistence_manager.backend_lease(),
                 runtime.clone(),
             ),
+            wasa: std::sync::OnceLock::new(),
             persistence_manager: persistence_manager.clone(),
             media_conn: RwLock::new(None),
             media_conn_flight: Arc::new(std::sync::Mutex::new(None)),

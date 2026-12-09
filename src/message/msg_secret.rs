@@ -25,6 +25,109 @@ pub(super) fn msmsg_failure_reason(
     }
 }
 
+pub(super) const WASA_RECEIVE_COMMIT: &str = "WASA root publication";
+
+#[cfg(not(target_arch = "wasm32"))]
+type WasaReceiveClient = Arc<Client>;
+#[cfg(target_arch = "wasm32")]
+type WasaReceiveClient = send_wrapper::SendWrapper<Arc<Client>>;
+
+pub(super) struct WasaReceiveCommit {
+    client: WasaReceiveClient,
+    info: Arc<MessageInfo>,
+    padding_version: u8,
+}
+
+impl WasaReceiveCommit {
+    pub(super) fn new(client: &Arc<Client>, info: &Arc<MessageInfo>, padding_version: u8) -> Self {
+        let client = Arc::clone(client);
+        // The WASM executor polls the receive commit on the client's owning thread.
+        #[cfg(target_arch = "wasm32")]
+        let client = send_wrapper::SendWrapper::new(client);
+        Self {
+            client,
+            info: Arc::clone(info),
+            padding_version,
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl wacore::libsignal::protocol::ReceivePlaintextCommit for WasaReceiveCommit {
+    async fn commit_plaintext(&self, plaintext: &[u8]) -> Result<(), SignalProtocolError> {
+        let Ok(unpadded) =
+            wacore::messages::MessageUtils::unpad_message_ref(plaintext, self.padding_version)
+        else {
+            return Ok(());
+        };
+        if !wacore::messages::contains_wasa_root_distribution(unpadded) {
+            return Ok(());
+        }
+        let Ok(message) = waproto::codec::message_decode(unpadded) else {
+            return Ok(());
+        };
+        let message = wacore::messages::unwrap_device_sent(message);
+        let Some((target, secret)) = live_wasa_root(&message, &self.info) else {
+            return Ok(());
+        };
+        let info = &self.info;
+        let persistence = &self.client.persistence_manager;
+        let own_sender = persistence
+            .get_device_snapshot()
+            .lid
+            .as_ref()
+            .map(|jid| jid.to_non_ad())
+            .unwrap_or_else(|| info.source.sender.to_non_ad());
+        let timestamp = info.timestamp.as_secs();
+        let update = wacore::store::traits::WasaRootUpdate::Live {
+            root_id: info.id.to_string(),
+            sender_jid: own_sender.to_string(),
+            secret,
+            live_ts: timestamp,
+        };
+        self.client
+            .wasa()
+            .apply_update(
+                persistence.backend().as_ref(),
+                &target.to_string(),
+                update,
+                timestamp,
+            )
+            .await
+            .map_err(|error| {
+                SignalProtocolError::ApplicationCallbackError(WASA_RECEIVE_COMMIT, Box::new(error))
+            })
+    }
+}
+
+fn live_wasa_root(
+    message: &wa::Message,
+    info: &MessageInfo,
+) -> Option<(Jid, wacore::store::traits::MessageSecret)> {
+    use wacore::proto_helpers::MessageExt;
+
+    if !info.source.is_from_me || info.id.is_empty() || message.is_forwarded() {
+        return None;
+    }
+    let target = message
+        .root_secret_distribute_message
+        .as_option()?
+        .chat_jid
+        .as_deref()?;
+    let target: Jid = target.parse().ok()?;
+    if target.server != wacore_binary::Server::Bot || target.user.is_empty() {
+        return None;
+    }
+    let bytes = message
+        .message_context_info
+        .as_option()?
+        .message_secret
+        .as_deref()?;
+    let secret = wacore::store::traits::MessageSecret::try_from(bytes).ok()?;
+    Some((target.to_non_ad(), secret))
+}
+
 impl Client {
     /// Capture embedded `MessageContextInfo.message_secret` for add-on
     /// decrypts. Bot DMs keep the legacy LID key as a second entry.
@@ -36,7 +139,12 @@ impl Client {
     ) {
         use wacore::proto_helpers::MessageExt;
 
-        let mci = msg.message_context_info.as_option();
+        let mci = msg.message_context_info.as_option().or_else(|| {
+            msg.device_sent_message
+                .as_option()
+                .and_then(|d| d.message.as_option())
+                .and_then(|inner| inner.message_context_info.as_option())
+        });
         let Some(secret_bytes) = mci.and_then(|m| m.message_secret.as_deref()) else {
             return;
         };
@@ -46,6 +154,11 @@ impl Client {
 
         let policy = self.cache_config.msg_secret_policy;
         if !policy.persists() {
+            return;
+        }
+
+        // The Signal receive commit owns live WASA distributions.
+        if live_wasa_root(msg, info).is_some() {
             return;
         }
         let chat_is_bot = info.source.chat.is_bot();
@@ -1153,5 +1266,318 @@ impl Client {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod wasa_live_root_tests {
+    use super::*;
+    use crate::store::commands::DeviceCommand;
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wacore::time::Timestamp;
+    use wacore::types::message::{MessageInfo, MessageSource};
+
+    fn make_distribute_msg(
+        bot_jid: &str,
+        id: &str,
+        ts_secs: i64,
+        secret_byte: u8,
+        wrap_dsm: bool,
+    ) -> (wa::Message, Arc<MessageInfo>) {
+        let mut dist = wa::message::RootSecretDistributeMessage::default();
+        dist.chat_jid = Some(bot_jid.to_owned());
+        let mut mci = wa::MessageContextInfo::default();
+        mci.message_secret = Some(vec![secret_byte; 32]);
+        let mut inner = wa::Message::default();
+        inner.root_secret_distribute_message = waproto::protobuf::MessageField::some(dist);
+        inner.message_context_info = waproto::protobuf::MessageField::some(mci);
+
+        let msg = if wrap_dsm {
+            let mut dsm = wa::message::DeviceSentMessage::default();
+            dsm.destination_jid = Some(bot_jid.to_owned());
+            dsm.message = waproto::protobuf::MessageField::some(inner);
+            let mut wrapper = wa::Message::default();
+            wrapper.message_context_info =
+                waproto::protobuf::MessageField::some(wa::MessageContextInfo::default());
+            wrapper.device_sent_message = waproto::protobuf::MessageField::some(dsm);
+            wrapper
+        } else {
+            inner
+        };
+
+        let info = Arc::new(MessageInfo {
+            id: id.into(),
+            timestamp: Timestamp::from_secs(ts_secs).unwrap(),
+            source: MessageSource {
+                chat: "100000010@lid".parse().unwrap(),
+                sender: "100000010@lid".parse().unwrap(),
+                is_from_me: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        (msg, info)
+    }
+
+    async fn commit_test_wasa_distribution(
+        client: &Arc<Client>,
+        msg: &wa::Message,
+        info: &Arc<MessageInfo>,
+    ) -> Result<(), SignalProtocolError> {
+        use wacore::libsignal::protocol::ReceivePlaintextCommit as _;
+        let padded = wacore::messages::MessageUtils::encode_and_pad(msg);
+        WasaReceiveCommit::new(client, info, 2)
+            .commit_plaintext(&padded)
+            .await
+    }
+
+    #[tokio::test]
+    async fn live_wasa_root_rejects_older_resend_and_survives_write_failures() {
+        let bot_jid = format!("{}@bot", crate::client::MUSE_BOT_USER);
+
+        // Part 1: Newer distribution (including DeviceSentMessage wrapper) must not be
+        // overwritten by an older resend.
+        let client = crate::test_utils::create_test_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000010"))))
+            .await;
+
+        let (msg_new, info_new) = make_distribute_msg(&bot_jid, "LIVE-NEW", 200, 0x22, true);
+        commit_test_wasa_distribution(&client, &msg_new, &info_new)
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .wasa()
+                .cached(&bot_jid)
+                .and_then(|h| h.state.active.map(|a| a.root_id)),
+            Some("LIVE-NEW".into())
+        );
+
+        let (msg_old, info_old) = make_distribute_msg(&bot_jid, "LIVE-OLD", 100, 0x11, false);
+        commit_test_wasa_distribution(&client, &msg_old, &info_old)
+            .await
+            .unwrap();
+        assert_eq!(
+            client
+                .wasa()
+                .cached(&bot_jid)
+                .and_then(|h| h.state.active.map(|a| a.root_id)),
+            Some("LIVE-NEW".into())
+        );
+        assert_eq!(
+            client
+                .persistence_manager
+                .backend()
+                .get_wasa_active_root_with_secret(&bot_jid)
+                .await
+                .unwrap()
+                .and_then(|h| h.state.active.map(|a| a.root_id)),
+            Some("LIVE-NEW".into())
+        );
+
+        // Part 2: DB write failure records failure, does not advance storage, and does not revive stale cache.
+        let fail_update = Arc::new(AtomicBool::new(false));
+        let (mut probe, _) = ProbeBackend::new();
+        probe.fail_before_method = Some(("apply_wasa_root_update", fail_update.clone()));
+        let secret_fail_client =
+            crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        secret_fail_client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000010"))))
+            .await;
+
+        let (msg_prev, info_prev) = make_distribute_msg(&bot_jid, "ROOT-PREV", 150, 0x21, false);
+        commit_test_wasa_distribution(&secret_fail_client, &msg_prev, &info_prev)
+            .await
+            .unwrap();
+        assert_eq!(secret_fail_client.wasa().db_failure_count(), 0);
+
+        fail_update.store(true, Ordering::SeqCst);
+        let (msg_fail, info_fail) = make_distribute_msg(&bot_jid, "ROOT-FAIL", 300, 0x33, false);
+        assert!(
+            commit_test_wasa_distribution(&secret_fail_client, &msg_fail, &info_fail)
+                .await
+                .is_err()
+        );
+        assert_eq!(secret_fail_client.wasa().db_failure_count(), 1);
+        let (msg_newest, info_newest) =
+            make_distribute_msg(&bot_jid, "ROOT-NEWEST", 400, 0x44, false);
+        assert!(
+            commit_test_wasa_distribution(&secret_fail_client, &msg_newest, &info_newest)
+                .await
+                .is_err()
+        );
+        assert_eq!(secret_fail_client.wasa().db_failure_count(), 2);
+        assert_eq!(
+            secret_fail_client
+                .persistence_manager
+                .backend()
+                .get_wasa_active_root_with_secret(&bot_jid)
+                .await
+                .unwrap()
+                .and_then(|h| h.state.active.map(|a| a.root_id)),
+            Some("ROOT-PREV".into())
+        );
+        let bot = bot_jid.parse().unwrap();
+        let mut prompt = wa::Message::default();
+        prompt.conversation = Some("prompt".into());
+        assert!(
+            secret_fail_client
+                .encrypt_wasa_message(&bot, "M-PENDING", &prompt, None)
+                .await
+                .is_err()
+        );
+        fail_update.store(false, Ordering::SeqCst);
+        commit_test_wasa_distribution(&secret_fail_client, &msg_newest, &info_newest)
+            .await
+            .unwrap();
+        let wrapped = secret_fail_client
+            .encrypt_wasa_message(&bot, "M-RECOVERED", &prompt, None)
+            .await
+            .unwrap();
+        let wrapped = waproto::codec::message_decode(&wrapped).unwrap();
+        assert_eq!(
+            wrapped
+                .secret_encrypted_message
+                .as_option()
+                .and_then(|s| s.target_message_key.as_option())
+                .and_then(|key| key.id.as_deref()),
+            Some("ROOT-NEWEST")
+        );
+
+        // Part 3: Fallback PN write when LID is initially unset must still hydrate on later LID read.
+        let pn_client = crate::test_utils::create_test_client().await;
+        let (msg_pn, info_pn) = make_distribute_msg(&bot_jid, "ROOT-PN", 250, 0x55, false);
+        commit_test_wasa_distribution(&pn_client, &msg_pn, &info_pn)
+            .await
+            .unwrap();
+        pn_client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000010"))))
+            .await;
+        pn_client.wasa().clear_cache(&bot_jid);
+        let mut out_msg = wa::Message::default();
+        out_msg.conversation = Some("after lid".into());
+        let wrapped = pn_client
+            .encrypt_wasa_message(&bot_jid.parse().unwrap(), "M-PN-LID", &out_msg, None)
+            .await
+            .expect("stored sender_jid must hydrate even after LID is set");
+        let wrapped = waproto::codec::message_decode(&wrapped).unwrap();
+        assert_eq!(
+            wrapped
+                .secret_encrypted_message
+                .as_option()
+                .and_then(|s| s.target_message_key.as_option())
+                .and_then(|k| k.id.as_deref()),
+            Some("ROOT-PN")
+        );
+    }
+
+    #[tokio::test]
+    async fn serialized_app_state_and_live_updates_converge_cache_with_storage() {
+        let client = crate::test_utils::create_test_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000010"))))
+            .await;
+        let bot_jid = format!("{}@bot", crate::client::MUSE_BOT_USER);
+
+        // Fire concurrent live distributions and AppState root updates for the same bot.
+        let mut tasks = Vec::new();
+        for i in 1..=8_i64 {
+            let c_live = Arc::clone(&client);
+            let bot = bot_jid.clone();
+            tasks.push(tokio::spawn(async move {
+                let (msg, info) =
+                    make_distribute_msg(&bot, &format!("LIVE-{i}"), 100 + i, i as u8, false);
+                commit_test_wasa_distribution(&c_live, &msg, &info)
+                    .await
+                    .unwrap();
+            }));
+
+            let c_app = Arc::clone(&client);
+            let bot2 = bot_jid.clone();
+            tasks.push(tokio::spawn(async move {
+                let update = wacore::store::traits::WasaRootUpdate::AppState {
+                    revision: wacore::store::traits::WasaAppStateRevision::complete(i as u64),
+                    sender_jid: "100000010@lid".into(),
+                    entries: vec![wacore::store::traits::WasaAppStateRootEntry {
+                        id: format!("APP-{i}"),
+                        secret: wacore::store::traits::MessageSecret::from_bytes(
+                            [0x80 + i as u8; 32],
+                        ),
+                        epoch: i,
+                        is_active: true,
+                    }],
+                };
+                c_app
+                    .wasa()
+                    .apply_update(
+                        c_app.persistence_manager.backend().as_ref(),
+                        &bot2,
+                        update,
+                        100 + i,
+                    )
+                    .await
+                    .unwrap();
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+
+        let stored = client
+            .persistence_manager
+            .backend()
+            .get_wasa_active_root_with_secret(&bot_jid)
+            .await
+            .unwrap();
+        let cached = client.wasa().cached(&bot_jid);
+        assert_eq!(cached, stored);
+    }
+
+    #[tokio::test]
+    async fn bot_request_welcome_exempt_without_root_while_ordinary_prompt_requires_key() {
+        let client = crate::test_utils::create_test_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000010"))))
+            .await;
+        let muse_bot: Jid = format!("{}@bot", crate::client::MUSE_BOT_USER)
+            .parse()
+            .unwrap();
+
+        let mut direct_welcome = wa::Message::default();
+        direct_welcome
+            .protocol_message
+            .get_or_insert_default()
+            .r#type = Some(wa::message::protocol_message::Type::RequestWelcomeMessage);
+        assert!(wacore::send::is_bot_request_welcome_message(
+            &direct_welcome
+        ));
+
+        let mut wrapped_welcome = wa::Message::default();
+        wrapped_welcome
+            .bot_invoke_message
+            .get_or_insert_default()
+            .message = waproto::protobuf::MessageField::some(direct_welcome.clone());
+        assert!(wacore::send::is_bot_request_welcome_message(
+            &wrapped_welcome
+        ));
+
+        // Sending without a root secret: welcome is exempt, ordinary prompt is rejected.
+        let mut ordinary_prompt = wa::Message::default();
+        ordinary_prompt.conversation = Some("hello muse".into());
+        assert!(!wacore::send::is_bot_request_welcome_message(
+            &ordinary_prompt
+        ));
+
+        let prompt_err = client
+            .encrypt_wasa_message(&muse_bot, "M-PROMPT", &ordinary_prompt, None)
+            .await;
+        assert!(prompt_err.is_err());
     }
 }

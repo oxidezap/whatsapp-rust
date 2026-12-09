@@ -135,6 +135,7 @@ pub struct SessionAdapter(
     SharedDevice,
     // Cloned fanout stores keep the caller's locks until their task stops.
     #[allow(dead_code)] Option<Arc<Vec<async_lock::MutexGuardArc<()>>>>,
+    pub(crate) Option<Arc<dyn wacore::libsignal::protocol::ReceivePlaintextCommit>>,
 );
 #[derive(Clone)]
 pub struct IdentityAdapter(SharedDevice);
@@ -180,7 +181,7 @@ impl SignalProtocolStoreAdapter {
             cache,
         };
         Self {
-            session_store: SessionAdapter(shared.clone(), None),
+            session_store: SessionAdapter(shared.clone(), None, None),
             identity_store: IdentityAdapter(shared.clone()),
             pre_key_store: PreKeyAdapter(shared.clone()),
             signed_pre_key_store: SignedPreKeyAdapter(shared.clone()),
@@ -208,6 +209,12 @@ impl SignalProtocolStoreAdapter {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl SessionStore for SessionAdapter {
+    fn receive_plaintext_commit(
+        &self,
+    ) -> Option<&dyn wacore::libsignal::protocol::ReceivePlaintextCommit> {
+        self.2.as_deref()
+    }
+
     async fn load_session(
         &self,
         address: &ProtocolAddress,

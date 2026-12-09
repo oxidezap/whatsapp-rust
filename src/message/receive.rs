@@ -166,6 +166,13 @@ async fn decrypt_session_message(
     }
 }
 
+fn wasa_receive_commit_failed(error: &SignalProtocolError) -> bool {
+    matches!(
+        error,
+        SignalProtocolError::ApplicationCallbackError(msg_secret::WASA_RECEIVE_COMMIT, _)
+    )
+}
+
 pub(super) struct PlaintextSlot<'a> {
     pub index: usize,
     pub annotations: EncNodeAnnotations<'a>,
@@ -1984,6 +1991,36 @@ impl Client {
         outcome
     }
 
+    fn defer_wasa_root_receive(
+        &self,
+        info: &Arc<MessageInfo>,
+        outcome: &mut SessionBatchOutcome,
+        enc_index: usize,
+        enc_type: &'static str,
+        error: SignalProtocolError,
+        remaining: &[EncPayload],
+    ) {
+        self.report_enc_decrypt_failure(
+            info,
+            enc_index,
+            enc_type,
+            EncDecryptFailureReason::StorageFailure,
+        );
+        warn!("Deferring receive after failed WASA root persistence: {error}");
+        self.defer_wasa_root_receive_tail(info, outcome, remaining);
+    }
+
+    fn defer_wasa_root_receive_tail(
+        &self,
+        info: &Arc<MessageInfo>,
+        outcome: &mut SessionBatchOutcome,
+        remaining: &[EncPayload],
+    ) {
+        outcome.had_failure = true;
+        outcome.recovery_deferred = true;
+        self.report_stanza_not_attempted(info, remaining, &[], &[]);
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn decrypt_session_enc_batch_with_origin(
         self: Arc<Self>,
@@ -2143,6 +2180,16 @@ impl Client {
             };
 
             let decrypt_res = {
+                adapter.session_store.2 = (info.source.is_from_me
+                    && self.cache_config.msg_secret_policy.persists())
+                .then(|| {
+                    Arc::new(msg_secret::WasaReceiveCommit::new(
+                        &self,
+                        info,
+                        padding_version,
+                    ))
+                        as Arc<dyn wacore::libsignal::protocol::ReceivePlaintextCommit>
+                });
                 let decrypt_res = decrypt_session_message(
                     &mut parsed_message,
                     &signal_address,
@@ -2203,6 +2250,17 @@ impl Client {
                             session_type: session_type.as_deref(),
                         },
                     );
+                }
+                Err(e) if wasa_receive_commit_failed(&e) => {
+                    self.defer_wasa_root_receive(
+                        info,
+                        &mut outcome,
+                        enc_index,
+                        enc_type,
+                        e,
+                        payloads_iter.as_slice(),
+                    );
+                    break;
                 }
                 Err(e) => {
                     // Handle DuplicatedMessage: This is expected when messages are redelivered during reconnection
@@ -2455,6 +2513,17 @@ impl Client {
                                     },
                                 );
                             }
+                            Err(retry_err) if wasa_receive_commit_failed(&retry_err) => {
+                                self.defer_wasa_root_receive(
+                                    info,
+                                    &mut outcome,
+                                    enc_index,
+                                    enc_type,
+                                    retry_err,
+                                    payloads_iter.as_slice(),
+                                );
+                                break;
+                            }
                             Err(retry_err) => {
                                 // Handle DuplicatedMessage in retry path: This commonly happens during reconnection
                                 // when the same message is redelivered by the server after we already processed it.
@@ -2507,6 +2576,14 @@ impl Client {
                                         }
                                         MigrationDecryptResult::Duplicate => {
                                             outcome.duplicate = true;
+                                        }
+                                        MigrationDecryptResult::Deferred => {
+                                            self.defer_wasa_root_receive_tail(
+                                                info,
+                                                &mut outcome,
+                                                payloads_iter.as_slice(),
+                                            );
+                                            break;
                                         }
                                         MigrationDecryptResult::NotDecrypted(
                                             terminal,
@@ -2641,6 +2718,14 @@ impl Client {
                                 outcome.duplicate = true;
                                 continue;
                             }
+                            MigrationDecryptResult::Deferred => {
+                                self.defer_wasa_root_receive_tail(
+                                    info,
+                                    &mut outcome,
+                                    payloads_iter.as_slice(),
+                                );
+                                break;
+                            }
                             MigrationDecryptResult::NotDecrypted(reason, retry) => (reason, retry),
                         };
 
@@ -2706,6 +2791,14 @@ impl Client {
                             MigrationDecryptResult::Duplicate => {
                                 outcome.duplicate = true;
                                 continue;
+                            }
+                            MigrationDecryptResult::Deferred => {
+                                self.defer_wasa_root_receive_tail(
+                                    info,
+                                    &mut outcome,
+                                    payloads_iter.as_slice(),
+                                );
+                                break;
                             }
                             MigrationDecryptResult::NotDecrypted(reason, retry) => (reason, retry),
                         };
@@ -2790,6 +2883,14 @@ impl Client {
                             MigrationDecryptResult::Duplicate => {
                                 outcome.duplicate = true;
                                 continue;
+                            }
+                            MigrationDecryptResult::Deferred => {
+                                self.defer_wasa_root_receive_tail(
+                                    info,
+                                    &mut outcome,
+                                    payloads_iter.as_slice(),
+                                );
+                                break;
                             }
                             MigrationDecryptResult::NotDecrypted(reason, retry) => (reason, retry),
                         };
@@ -3907,6 +4008,16 @@ impl Client {
                     ObservedId::new(info.id.as_str())
                 );
                 MigrationDecryptResult::Duplicate
+            }
+            Err(error) if wasa_receive_commit_failed(&error) => {
+                self.report_enc_decrypt_failure(
+                    info,
+                    enc_index,
+                    enc_type,
+                    EncDecryptFailureReason::StorageFailure,
+                );
+                warn!("Deferring receive after failed WASA root persistence: {error}");
+                MigrationDecryptResult::Deferred
             }
             Err(retry_err) => {
                 log::warn!(

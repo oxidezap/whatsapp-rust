@@ -189,12 +189,17 @@ macro_rules! forward_domains {
             }
         }
         impl MsgSecretStore for $owner {
+            fn supports_wasa_active_root(&self) -> bool {
+                self.backend.supports_wasa_active_root()
+            }
             forward_methods! {
                 fn put_msg_secret<'s, 'a, 'b, 'c, 'd>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str, secret: &'d MessageSecretBytes) -> Result<()>;
                 fn put_msg_secrets<'s>(this: &'s Self, entries: Vec<MsgSecretEntry>) -> Result<usize>;
                 fn get_msg_secret<'s, 'a, 'b, 'c>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str) -> Result<Option<Vec<u8>>>;
                 fn get_stored_msg_secret<'s, 'a, 'b, 'c>(this: &'s Self, chat: &'a str, sender: &'b str, msg_id: &'c str) -> Result<Option<StoredMessageSecret>>;
                 fn delete_expired_msg_secrets<'s>(this: &'s Self, cutoff_timestamp: i64) -> Result<u32>;
+                fn get_wasa_active_root_with_secret<'s, 'a>(this: &'s Self, bot_jid: &'a str) -> Result<Option<WasaHydratedRoot>>;
+                fn apply_wasa_root_update<'s, 'a, 'b>(this: &'s Self, bot_jid: &'a str, update: &'b WasaRootUpdate, now: i64) -> Result<WasaApplyResult>;
             }
         }
     };

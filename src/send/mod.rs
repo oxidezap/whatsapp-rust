@@ -138,6 +138,12 @@ pub(crate) enum SendInternalError {
     HistoryDeviceResolutionIncomplete,
     #[error("group repair could not encrypt for any missed device")]
     GroupRepairNoEncryptedDevices,
+    #[error("missing active WASA root secret for {0}")]
+    MissingWasaRootSecret(String),
+    #[error("missing active WASA root secret for {0}: no root state has been synced")]
+    WasaRootNotSynced(String),
+    #[error("WASA root secret {root_id} not found in storage for {bot}")]
+    WasaRootSecretNotFound { root_id: String, bot: String },
     #[cfg(test)]
     #[error("injected app-state key-share preparation failure")]
     AppStateKeySharePrepareFailed,
@@ -246,6 +252,12 @@ impl From<crate::client::SessionEnsureError> for SendError {
             ) => Self::Iq(iq),
             other => Self::Internal(Box::new(other)),
         }
+    }
+}
+
+impl From<wacore::bot_message::BotMessageError> for SendError {
+    fn from(error: wacore::bot_message::BotMessageError) -> Self {
+        Self::Internal(Box::new(error))
     }
 }
 
@@ -4294,11 +4306,34 @@ impl Client {
             // Per-device locking to match decrypt path (message.rs:684),
             // preventing ratchet desync on concurrent send/receive.
 
+            let is_muse = crate::client::is_muse_bot(to);
+            let muse_message = is_muse.then(|| {
+                let mut owned = Box::new(message.clone());
+                let mci = owned.message_context_info.get_or_insert_default();
+                if mci
+                    .message_secret
+                    .as_deref()
+                    .is_none_or(|s| s.len() != wacore::reporting_token::MESSAGE_SECRET_SIZE)
+                {
+                    mci.message_secret =
+                        Some(wacore::reporting_token::generate_message_secret().to_vec());
+                }
+                if mci.bot_metadata.is_unset() {
+                    let mut meta = wa::BotMetadata::default();
+                    meta.persona_id = Some("1807055946647697$1".to_owned());
+                    meta.capability_metadata =
+                        waproto::protobuf::MessageField::some(wa::BotCapabilityMetadata::default());
+                    mci.bot_metadata = waproto::protobuf::MessageField::some(meta);
+                }
+                owned
+            });
+            let effective_message = muse_message.as_deref().unwrap_or(message);
+
             // One encode feeds retry cache and wire; mci-hoist re-encodes (folded context).
-            let shared_content = message
+            let shared_content = effective_message
                 .message_context_info
                 .is_unset()
-                .then(|| std::sync::Arc::new(waproto::codec::message_to_vec(message)));
+                .then(|| std::sync::Arc::new(waproto::codec::message_to_vec(effective_message)));
             // Status reaction retries arrive with `from=status@broadcast`;
             // cache under the broadcast chat so take_recent_message hits. Skip
             // for a borrowed id: it would replace the original message's
@@ -4308,13 +4343,18 @@ impl Client {
                     self.add_recent_message(
                         &Jid::status_broadcast(),
                         request_id,
-                        message,
+                        effective_message,
                         shared_content.clone(),
                     )
                     .await;
                 } else {
-                    self.add_recent_message(to, request_id, message, shared_content.clone())
-                        .await;
+                    self.add_recent_message(
+                        to,
+                        request_id,
+                        effective_message,
+                        shared_content.clone(),
+                    )
+                    .await;
                 }
             }
 
@@ -4424,29 +4464,46 @@ impl Client {
                 debug!(target: "Client/TcToken", "Scheduled tc token issuance after send for {}", to.observe());
             }
 
+            let wasa_recipient_plaintext =
+                if is_muse && !wacore::send::is_bot_request_welcome_message(effective_message) {
+                    Some(
+                        self.encrypt_wasa_message_recovering(
+                            to,
+                            request_id,
+                            effective_message,
+                            shared_content.as_deref().map(Vec::as_slice),
+                        )
+                        .await?,
+                    )
+                } else {
+                    None
+                };
+
             let session_guards = self.session_guards_for(addressing.lock_keys()).await;
 
             let mut store_adapter = self.signal_adapter().with_session_fence(session_guards);
 
             let mut stores = store_adapter.as_signal_stores();
 
-            let prepared = Box::pin(wacore::send::prepare_dm_stanza(
+            let dm_request = wacore::send::DmStanzaRequest {
+                own_jid,
+                own_lid: device_snapshot.lid.as_ref(),
+                account: device_snapshot.account.as_deref(),
+                to: &stanza_to,
+                peer_recipient_pn: peer_recipient_pn.as_ref(),
+                message: effective_message,
+                message_id: request_id,
+                edit: edit.as_ref(),
+                extra_nodes: &extra_stanza_nodes,
+                devices: &dm_devices,
+                pre_encoded: shared_content.as_deref().map(Vec::as_slice),
+            };
+            let prepared = Box::pin(wacore::send::prepare_dm_stanza_with_recipient_plaintext(
                 &*self.runtime,
                 &mut stores,
                 self,
-                wacore::send::DmStanzaRequest {
-                    own_jid,
-                    own_lid: device_snapshot.lid.as_ref(),
-                    account: device_snapshot.account.as_deref(),
-                    to: &stanza_to,
-                    peer_recipient_pn: peer_recipient_pn.as_ref(),
-                    message,
-                    message_id: request_id,
-                    edit: edit.as_ref(),
-                    extra_nodes: &extra_stanza_nodes,
-                    devices: &dm_devices,
-                    pre_encoded: shared_content.as_deref().map(Vec::as_slice),
-                },
+                dm_request,
+                wasa_recipient_plaintext,
             ))
             .await
             .map_err(SendError::from)?;
@@ -4719,6 +4776,121 @@ impl Client {
         } else {
             self.pn()
         }
+    }
+
+    /// [`Self::encrypt_wasa_message`], replaying `regular_high` once when no
+    /// root state was ever synced for the bot.
+    ///
+    /// The root arrives only as a `wasa_root_secret` AppState mutation. A store
+    /// that consumed that mutation before it persisted roots (or lost the row)
+    /// is already past its version, so an incremental sync never repeats it and
+    /// every send would fail. Only absent state triggers this: a revoked root
+    /// keeps its row and stays a plain failure.
+    pub(crate) async fn encrypt_wasa_message_recovering(
+        &self,
+        bot: &Jid,
+        msg_id: &str,
+        message: &wa::Message,
+        pre_encoded: Option<&[u8]>,
+    ) -> Result<Vec<u8>, SendError> {
+        let first = self
+            .encrypt_wasa_message(bot, msg_id, message, pre_encoded)
+            .await;
+        let Err(error) = first else {
+            return first;
+        };
+        let not_synced = matches!(
+            &error,
+            SendError::Internal(inner)
+                if matches!(
+                    inner.downcast_ref::<SendInternalError>(),
+                    Some(SendInternalError::WasaRootNotSynced(_))
+                )
+        );
+        if !not_synced || !self.wasa().claim_resync() {
+            return Err(error);
+        }
+        log::warn!(
+            "No WASA root state for {}; replaying regular_high to recover it",
+            bot.observe()
+        );
+        match self
+            .resync_app_state_collection(crate::WAPatchName::RegularHigh)
+            .await
+        {
+            Ok(report) if report.all_synced() => {}
+            Ok(report) if !report.fatal.is_empty() => {
+                // Permanent refusal: repeating the snapshot would only
+                // re-ask. Keep the claim spent.
+                log::warn!("regular_high replay refused; WASA root still missing");
+                return Err(error);
+            }
+            Ok(_) => {
+                // Incomplete but retryable (offline, partial): the snapshot
+                // proved nothing, so release the claim for the next send
+                // instead of disabling recovery for this client's life.
+                self.wasa().release_resync();
+                log::warn!("regular_high replay did not complete; WASA root still missing");
+                return Err(error);
+            }
+            Err(resync_error) => {
+                self.wasa().release_resync();
+                log::warn!("regular_high replay failed: {resync_error}");
+                return Err(error);
+            }
+        }
+        self.encrypt_wasa_message(bot, msg_id, message, pre_encoded)
+            .await
+    }
+
+    pub(crate) async fn encrypt_wasa_message(
+        &self,
+        bot: &Jid,
+        msg_id: &str,
+        message: &wa::Message,
+        pre_encoded: Option<&[u8]>,
+    ) -> Result<Vec<u8>, SendError> {
+        let bot_non_ad = bot.to_non_ad();
+        let bot_str = bot_non_ad.to_string();
+        let own_lid = self.lid().ok_or(ClientError::NotLoggedIn)?.to_non_ad();
+        let own_lid_str = own_lid.to_string();
+        let (_root_guard, active, secret) = self
+            .wasa()
+            .resolve_active_for_send(
+                self.persistence_manager.backend().as_ref(),
+                &bot_non_ad,
+                &bot_str,
+            )
+            .await?;
+        let owned_plaintext;
+        let plaintext = match pre_encoded {
+            Some(bytes) => bytes,
+            None => {
+                owned_plaintext = waproto::codec::message_to_vec(message);
+                &owned_plaintext
+            }
+        };
+        let (enc_payload, enc_iv) = wacore::bot_message::encrypt_wasa_message(
+            plaintext,
+            secret.as_bytes(),
+            msg_id,
+            &own_lid_str,
+            &bot_str,
+        )?;
+
+        let mut target_key = wa::MessageKey::default();
+        target_key.remote_jid = Some(bot_str);
+        target_key.from_me = Some(true);
+        target_key.id = Some(active.root_id);
+
+        let mut secret_msg = wa::message::SecretEncryptedMessage::default();
+        secret_msg.target_message_key = waproto::protobuf::MessageField::some(target_key);
+        secret_msg.enc_payload = Some(enc_payload);
+        secret_msg.enc_iv = Some(enc_iv.to_vec());
+
+        let mut out = wa::Message::default();
+        out.secret_encrypted_message = waproto::protobuf::MessageField::some(secret_msg);
+        Ok(waproto::codec::message_to_vec(&out))
     }
 
     /// Build sorted, deduplicated per-device session lock keys.
@@ -13035,6 +13207,33 @@ mod jid_into_convention {
 
 #[cfg(test)]
 mod future_size_tests {
+    #[cfg(target_pointer_width = "64")]
+    #[tokio::test]
+    async fn dm_send_branch_keeps_muse_payloads_out_of_the_future_frame() {
+        use super::*;
+
+        let client = crate::test_utils::create_test_client().await;
+        let to = "5511999990000@s.whatsapp.net".parse().unwrap();
+        let message = wa::Message::default();
+        let future = client.send_dm_branch(DmBranchRequest {
+            to: &to,
+            message: &message,
+            request_id: "layout",
+            sent_at: SendInstant::from_runtime(&client.runtime),
+            edit: None,
+            extra_stanza_nodes: Vec::new(),
+            is_status_addon: false,
+            device_freshness: crate::cache::Freshness::CachePreferred,
+            borrowed_message_id: false,
+            creation_sender: None,
+        });
+        assert!(
+            size_of_val(&future) <= 2304,
+            "DM send branch future grew to {} B (budget 2304)",
+            size_of_val(&future)
+        );
+    }
+
     /// The public send futures embed in every event-handler and spawned-task
     /// frame, so their size is a per-event heap cost. Keep them pointer-scale
     /// (measured 64-128 B; the bound leaves slack only for layout drift).

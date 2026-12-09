@@ -29,6 +29,13 @@ pub enum SessionCheckoutStoreResult {
     Rejected,
     Unhandled(SessionRecord),
 }
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+pub trait ReceivePlaintextCommit: Send + Sync {
+    async fn commit_plaintext(&self, plaintext: &[u8]) -> Result<()>;
+}
+
 #[cfg_attr(target_arch="wasm32",async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait SessionStore: ThreadSafe {
@@ -40,6 +47,11 @@ pub trait SessionStore: ThreadSafe {
     ) -> Result<()>;
     async fn prefetch_sessions(&self, _addresses: &[ProtocolAddress]) -> Result<()> {
         Ok(())
+    }
+    /// A host can persist authenticated plaintext effects before the ratchet
+    /// advances. A failed commit leaves the checked-out session retryable.
+    fn receive_plaintext_commit(&self) -> Option<&dyn ReceivePlaintextCommit> {
+        None
     }
     async fn load_session_for_update(
         &self,
@@ -273,6 +285,10 @@ impl<'a, S: SessionStore + ?Sized> SessionCheckout<'a, S> {
         }
         self.checkout = None;
         Ok(())
+    }
+
+    pub(super) fn receive_plaintext_commit(&self) -> Option<&dyn ReceivePlaintextCommit> {
+        self.store.receive_plaintext_commit()
     }
 }
 impl<S: SessionStore + ?Sized> Drop for SessionCheckout<'_, S> {

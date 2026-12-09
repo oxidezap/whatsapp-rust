@@ -426,6 +426,7 @@ const ACCOUNT_SCOPED_TABLES: &[&str] = &[
     "sessions",
     "signed_prekeys",
     "tc_tokens",
+    "wasa_active_roots",
 ];
 
 const LABEL_ENTRIES_TABLE: &str = "chat_label_entries";
@@ -5865,48 +5866,17 @@ impl MsgSecretStore for SqliteStore {
                         // transient cost before processing these same chunks.
                         let records: Vec<_> = chunk
                             .iter()
-                            .map(|entry| {
-                                (
-                                    msg_secrets::chat.eq(entry.chat.as_ref()),
-                                    msg_secrets::sender.eq(entry.sender.as_ref()),
-                                    msg_secrets::msg_id.eq(entry.msg_id.as_ref()),
-                                    msg_secrets::secret.eq(entry.secret.as_ref()),
-                                    msg_secrets::device_id.eq(device_id),
-                                    msg_secrets::expires_at.eq(entry.expires_at),
-                                    msg_secrets::message_ts.eq(entry.message_ts),
-                                )
+                            .map(|entry| MsgSecretBatchRow {
+                                chat: entry.chat.as_ref(),
+                                sender: entry.sender.as_ref(),
+                                msg_id: entry.msg_id.as_ref(),
+                                secret: entry.secret.as_ref(),
+                                device_id,
+                                expires_at: entry.expires_at,
+                                message_ts: entry.message_ts,
                             })
                             .collect();
-                        stored += diesel::insert_into(msg_secrets::table)
-                            .values(&records)
-                            .on_conflict((
-                                msg_secrets::chat,
-                                msg_secrets::sender,
-                                msg_secrets::msg_id,
-                                msg_secrets::device_id,
-                            ))
-                            .do_update()
-                            .set((
-                                msg_secrets::secret.eq(excluded(msg_secrets::secret)),
-                                // Keep the later deadline; 0 (never) wins. Mirrors
-                                // merge_msg_secret_expiry so a redelivery or edit
-                                // re-persist never shortens an existing window.
-                                msg_secrets::expires_at.eq(diesel::dsl::sql::<
-                                    diesel::sql_types::BigInt,
-                                >(
-                                    "CASE WHEN msg_secrets.expires_at = 0 \
-                                     OR excluded.expires_at = 0 THEN 0 \
-                                     ELSE MAX(msg_secrets.expires_at, excluded.expires_at) END",
-                                )),
-                                // Parent event time is immutable; keep the known
-                                // (non-zero / later) value across redeliveries.
-                                msg_secrets::message_ts.eq(diesel::dsl::sql::<
-                                    diesel::sql_types::BigInt,
-                                >(
-                                    "MAX(msg_secrets.message_ts, excluded.message_ts)",
-                                )),
-                            ))
-                            .execute(conn)?;
+                        stored += upsert_msg_secret_rows(conn, &records)?;
                     }
                     Ok(stored)
                 })
@@ -5932,14 +5902,7 @@ impl MsgSecretStore for SqliteStore {
         let msg_id = msg_id.to_string();
         self.with_semaphore(move || -> Result<Option<StoredMessageSecret>> {
             let mut conn = pool.get().map_err(connection_error)?;
-            let row: Option<(Vec<u8>, i64)> = msg_secrets::table
-                .select((msg_secrets::secret, msg_secrets::message_ts))
-                .filter(msg_secrets::chat.eq(&chat))
-                .filter(msg_secrets::sender.eq(&sender))
-                .filter(msg_secrets::msg_id.eq(&msg_id))
-                .filter(msg_secrets::device_id.eq(device_id))
-                .first(&mut *conn)
-                .optional()
+            let row = load_msg_secret_row(&mut conn, device_id, &chat, &sender, &msg_id)
                 .map_err(database_error)?;
             row.map(|(secret, message_ts)| {
                 StoredMessageSecret::from_stored_bytes(&secret, message_ts)
@@ -5966,6 +5929,287 @@ impl MsgSecretStore for SqliteStore {
         })
         .await
     }
+
+    fn supports_wasa_active_root(&self) -> bool {
+        true
+    }
+
+    async fn get_wasa_active_root_with_secret(
+        &self,
+        bot_jid: &str,
+    ) -> Result<Option<WasaHydratedRoot>> {
+        let device_id = self.device_id;
+        let bot_jid = bot_jid.to_string();
+        self.read_query(move |conn| -> Result<Option<WasaHydratedRoot>> {
+            let row = load_wasa_root_row(conn, device_id, &bot_jid).map_err(database_error)?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let state = decode_wasa_root_row(row)?;
+            let active_secret = load_wasa_active_secret(conn, device_id, &bot_jid, &state)?;
+            Ok(Some(WasaHydratedRoot {
+                state,
+                active_secret,
+            }))
+        })
+        .await
+    }
+
+    async fn apply_wasa_root_update(
+        &self,
+        bot_jid: &str,
+        update: &WasaRootUpdate,
+        now: i64,
+    ) -> Result<WasaApplyResult> {
+        let device_id = self.device_id;
+        let bot_jid = bot_jid.to_string();
+        let update = update.clone();
+        self.with_retry("apply_wasa_root_update", || {
+            let bot_jid = bot_jid.clone();
+            let update = update.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                conn.immediate_transaction(
+                    |conn| -> std::result::Result<WasaApplyResult, DieselError> {
+                        let existing_row = load_wasa_root_row(conn, device_id, &bot_jid)?;
+                        let existing = existing_row
+                            .map(decode_wasa_root_row)
+                            .transpose()
+                            .map_err(|e| DieselError::DeserializationError(Box::new(e)))?;
+
+                        let outcome = WasaRootState::apply_transition(existing.as_ref(), &update);
+                        if !outcome.accepted {
+                            let state = existing.unwrap_or_default();
+                            let active_secret =
+                                load_wasa_active_secret_diesel(conn, device_id, &bot_jid, &state)?;
+                            return Ok(WasaApplyResult {
+                                accepted: false,
+                                hydrated: WasaHydratedRoot {
+                                    state,
+                                    active_secret,
+                                },
+                            });
+                        }
+
+                        let new_state = outcome.new_state.unwrap_or_default();
+                        for (sender, root_id) in &outcome.retire_secrets {
+                            crate::upsert_queries::DeleteMsgSecret {
+                                device_id,
+                                chat: &bot_jid,
+                                sender,
+                                msg_id: root_id,
+                            }
+                            .execute(conn)?;
+                        }
+
+                        for chunk in outcome.upsert_secrets.chunks(120) {
+                            let records: Vec<_> = chunk
+                                .iter()
+                                .map(|(sender, root_id, secret)| MsgSecretBatchRow {
+                                    chat: &bot_jid,
+                                    sender,
+                                    msg_id: root_id,
+                                    secret: secret.as_bytes(),
+                                    device_id,
+                                    expires_at: 0,
+                                    message_ts: now,
+                                })
+                                .collect();
+                            upsert_msg_secret_rows(conn, &records)?;
+                        }
+
+                        let history_json = serde_json::to_string(&new_state.history)
+                            .map_err(|e| DieselError::SerializationError(Box::new(e)))?;
+                        let (root_id, sender_jid) =
+                            new_state.active.as_ref().map_or((None, None), |active| {
+                                (
+                                    Some(active.root_id.as_str()),
+                                    Some(active.sender_jid.as_str()),
+                                )
+                            });
+
+                        crate::upsert_queries::UpsertWasaRoot {
+                            device_id,
+                            bot_jid: &bot_jid,
+                            root_id,
+                            sender_jid,
+                            epoch: new_state.epoch,
+                            live_ts: new_state.live_ts,
+                            history: &history_json,
+                        }
+                        .execute(conn)?;
+
+                        Ok(WasaApplyResult {
+                            accepted: true,
+                            hydrated: WasaHydratedRoot {
+                                state: new_state,
+                                active_secret: outcome.active_secret,
+                            },
+                        })
+                    },
+                )
+            })
+        })
+        .await
+    }
+}
+
+#[derive(diesel::Insertable)]
+#[diesel(table_name = msg_secrets, treat_none_as_default_value = false)]
+struct MsgSecretBatchRow<'a> {
+    chat: &'a str,
+    sender: &'a str,
+    msg_id: &'a str,
+    secret: &'a [u8],
+    device_id: i32,
+    expires_at: i64,
+    message_ts: i64,
+}
+
+#[inline(never)]
+fn upsert_msg_secret_rows(
+    conn: &mut SqliteConnection,
+    records: &[MsgSecretBatchRow<'_>],
+) -> QueryResult<usize> {
+    diesel::insert_into(msg_secrets::table)
+        .values(records)
+        .on_conflict((
+            msg_secrets::chat,
+            msg_secrets::sender,
+            msg_secrets::msg_id,
+            msg_secrets::device_id,
+        ))
+        .do_update()
+        .set((
+            msg_secrets::secret.eq(excluded(msg_secrets::secret)),
+            // Keep the later deadline; 0 (never) wins. Mirrors
+            // merge_msg_secret_expiry so a redelivery or edit
+            // re-persist never shortens an existing window.
+            msg_secrets::expires_at.eq(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                "CASE WHEN msg_secrets.expires_at = 0 \
+                                     OR excluded.expires_at = 0 THEN 0 \
+                                     ELSE MAX(msg_secrets.expires_at, excluded.expires_at) END",
+            )),
+            // Parent event time is immutable; keep the known
+            // (non-zero / later) value across redeliveries.
+            msg_secrets::message_ts.eq(diesel::dsl::sql::<diesel::sql_types::BigInt>(
+                "MAX(msg_secrets.message_ts, excluded.message_ts)",
+            )),
+        ))
+        .execute(conn)
+}
+
+type WasaRootRow = (
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    String,
+);
+
+#[inline(never)]
+fn load_wasa_root_row(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    bot_jid: &str,
+) -> QueryResult<Option<WasaRootRow>> {
+    crate::upsert_queries::LoadWasaRoot { device_id, bot_jid }
+        .get_result(conn)
+        .optional()
+}
+
+fn decode_wasa_root_row(row: WasaRootRow) -> Result<WasaRootState> {
+    let (root_id, sender_jid, epoch, live_ts, history_json) = row;
+    let history = serde_json::from_str(&history_json).map_err(|e| {
+        StoreError::Serialization(
+            format!("invalid wasa_active_roots.root_history JSON: {e}").into(),
+        )
+    })?;
+    let active = match (root_id, sender_jid) {
+        (Some(root_id), Some(sender_jid)) => Some(WasaSelectedRoot {
+            root_id,
+            sender_jid,
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(StoreError::Serialization(
+                "inconsistent partial active root columns in wasa_active_roots"
+                    .to_string()
+                    .into(),
+            ));
+        }
+    };
+    Ok(WasaRootState {
+        active,
+        epoch,
+        live_ts,
+        history,
+    })
+}
+
+#[inline(never)]
+fn load_msg_secret_row(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+    sender: &str,
+    msg_id: &str,
+) -> QueryResult<Option<(Vec<u8>, i64)>> {
+    msg_secrets::table
+        .select((msg_secrets::secret, msg_secrets::message_ts))
+        .filter(msg_secrets::chat.eq(chat))
+        .filter(msg_secrets::sender.eq(sender))
+        .filter(msg_secrets::msg_id.eq(msg_id))
+        .filter(msg_secrets::device_id.eq(device_id))
+        .get_result(conn)
+        .optional()
+}
+
+fn load_wasa_active_secret(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    bot_jid: &str,
+    state: &WasaRootState,
+) -> Result<Option<MessageSecret>> {
+    let Some(active) = state.active.as_ref() else {
+        return Ok(None);
+    };
+    let row = load_msg_secret_row(
+        conn,
+        device_id,
+        bot_jid,
+        &active.sender_jid,
+        &active.root_id,
+    )
+    .map_err(database_error)?;
+    row.map(|(bytes, _)| {
+        MessageSecret::try_from(bytes.as_slice()).map_err(|e| {
+            StoreError::Serialization(format!("invalid stored WASA messageSecret: {e}").into())
+        })
+    })
+    .transpose()
+}
+
+fn load_wasa_active_secret_diesel(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    bot_jid: &str,
+    state: &WasaRootState,
+) -> std::result::Result<Option<MessageSecret>, DieselError> {
+    let Some(active) = state.active.as_ref() else {
+        return Ok(None);
+    };
+    let row = load_msg_secret_row(
+        conn,
+        device_id,
+        bot_jid,
+        &active.sender_jid,
+        &active.root_id,
+    )?;
+    row.map(|(bytes, _)| {
+        MessageSecret::try_from(bytes.as_slice())
+            .map_err(|e| DieselError::DeserializationError(Box::new(e)))
+    })
+    .transpose()
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -10694,6 +10938,246 @@ mod tests {
                 .await
                 .unwrap(),
             None
+        );
+    }
+
+    #[tokio::test]
+    async fn wasa_app_state_replay_preserves_live_root_after_sqlite_reopen() {
+        use wacore::store::traits::WasaAppStateRevision;
+
+        let db = read_routing_tests::TempDb::new("wasa-replay");
+        let url = db.url();
+        let store = SqliteStore::open(&url).await.unwrap();
+        store.create_new_device().await.unwrap();
+        let bot = "1807055946647697@bot";
+        let sender = "100000010@lid";
+        let app_state = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(12),
+            sender_jid: sender.into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "root-a".into(),
+                secret: MessageSecret::from_bytes([1; 32]),
+                epoch: 1,
+                is_active: true,
+            }],
+        };
+        assert!(
+            store
+                .apply_wasa_root_update(bot, &app_state, 100)
+                .await
+                .unwrap()
+                .accepted
+        );
+        let live = WasaRootUpdate::Live {
+            root_id: "root-b".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([2; 32]),
+            live_ts: 200,
+        };
+        assert!(
+            store
+                .apply_wasa_root_update(bot, &live, 200)
+                .await
+                .unwrap()
+                .accepted
+        );
+        drop(store);
+
+        let store = SqliteStore::open(&url).await.unwrap();
+        let replay = store
+            .apply_wasa_root_update(bot, &app_state, 300)
+            .await
+            .unwrap();
+        assert!(!replay.accepted);
+        assert_eq!(replay.hydrated.state.active.unwrap().root_id, "root-b");
+        assert_eq!(
+            replay
+                .hydrated
+                .active_secret
+                .as_ref()
+                .map(MessageSecret::as_bytes),
+            Some(&[2; 32])
+        );
+        assert!(
+            store
+                .get_msg_secret(bot, sender, "root-b")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn wasa_active_root_round_trip_sqlite() {
+        let store = create_test_store().await;
+        assert!(store.supports_wasa_active_root());
+        store.create_new_device().await.expect("device row");
+        let bot = "1807055946647697@bot";
+        let fallback_pn = "5511999999999@s.whatsapp.net";
+        let lid = "100000010@lid";
+        assert_eq!(
+            store.get_wasa_active_root_with_secret(bot).await.unwrap(),
+            None
+        );
+
+        // Unrelated prompt secret for the same bot must survive WASA reconciliation.
+        store
+            .put_msg_secrets(vec![MsgSecretEntry::new(
+                &bot.parse().unwrap(),
+                &lid.parse().unwrap(),
+                "PROMPT-SQLITE-1",
+                [0x88; 32],
+                1_900_000_000,
+                100,
+            )])
+            .await
+            .unwrap();
+
+        // Fallback PN write from live distribution must hydrate cleanly later.
+        let live_100 = WasaRootUpdate::Live {
+            root_id: "root-live-100".into(),
+            sender_jid: fallback_pn.into(),
+            secret: MessageSecret::from_bytes([0x11; 32]),
+            live_ts: 100,
+        };
+        let res = store
+            .apply_wasa_root_update(bot, &live_100, 100)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        let hydrated = store
+            .get_wasa_active_root_with_secret(bot)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            hydrated
+                .state
+                .active
+                .as_ref()
+                .map(|a| (a.root_id.as_str(), a.sender_jid.as_str())),
+            Some(("root-live-100", fallback_pn))
+        );
+        assert_eq!(
+            hydrated.active_secret.as_ref().map(|s| s.as_bytes()),
+            Some(&[0x11; 32])
+        );
+
+        // Older/equal live resend must not overwrite.
+        let live_old = WasaRootUpdate::Live {
+            root_id: "root-live-90".into(),
+            sender_jid: lid.into(),
+            secret: MessageSecret::from_bytes([0x12; 32]),
+            live_ts: 90,
+        };
+        assert!(
+            !store
+                .apply_wasa_root_update(bot, &live_old, 101)
+                .await
+                .unwrap()
+                .accepted
+        );
+
+        // AppState epoch=42 supersedes live and preserves live_ts=100.
+        let app_42 = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(42),
+            sender_jid: lid.into(),
+            entries: vec![
+                WasaAppStateRootEntry {
+                    id: "root-app-42".into(),
+                    secret: MessageSecret::from_bytes([0x42; 32]),
+                    epoch: 42,
+                    is_active: true,
+                },
+                WasaAppStateRootEntry {
+                    id: "root-app-inactive".into(),
+                    secret: MessageSecret::from_bytes([0x41; 32]),
+                    epoch: 41,
+                    is_active: false,
+                },
+            ],
+        };
+        let res = store
+            .apply_wasa_root_update(bot, &app_42, 200)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(res.hydrated.state.epoch, Some(42));
+        assert_eq!(res.hydrated.state.live_ts, Some(100));
+        assert!(
+            store
+                .get_msg_secret(bot, fallback_pn, "root-live-100")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Revocation (all inactive) clears active selection while retaining epoch & live_ts,
+        // retires omitted WASA IDs, and leaves unrelated prompt secrets untouched.
+        let revoke = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(43),
+            sender_jid: lid.into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "root-app-42".into(),
+                secret: MessageSecret::from_bytes([0x42; 32]),
+                epoch: 43,
+                is_active: false,
+            }],
+        };
+        let res = store
+            .apply_wasa_root_update(bot, &revoke, 300)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(res.hydrated.state.active, None);
+        assert_eq!(res.hydrated.active_secret, None);
+        assert_eq!(res.hydrated.state.epoch, Some(43));
+        assert_eq!(res.hydrated.state.live_ts, Some(100));
+        assert!(
+            store
+                .get_msg_secret(bot, lid, "root-app-inactive")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_msg_secret(bot, lid, "PROMPT-SQLITE-1")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // After restart (fresh hydration), replayed old live (ts=90) or old AppState (epoch=42)
+        // must be rejected and cannot restore revoked root.
+        let hydrated_after_revoke = store
+            .get_wasa_active_root_with_secret(bot)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hydrated_after_revoke.state.active, None);
+        assert_eq!(hydrated_after_revoke.state.epoch, Some(43));
+        assert_eq!(hydrated_after_revoke.state.live_ts, Some(100));
+        assert!(
+            hydrated_after_revoke
+                .state
+                .history
+                .retired
+                .contains("root-live-100")
+        );
+        assert!(
+            !store
+                .apply_wasa_root_update(bot, &live_old, 301)
+                .await
+                .unwrap()
+                .accepted
+        );
+        assert!(
+            !store
+                .apply_wasa_root_update(bot, &app_42, 302)
+                .await
+                .unwrap()
+                .accepted
         );
     }
 

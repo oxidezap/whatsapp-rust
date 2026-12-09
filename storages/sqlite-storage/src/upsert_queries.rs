@@ -642,6 +642,103 @@ impl QueryFragment<Sqlite> for UpsertMsgSecret<'_> {
 }
 
 #[derive(QueryId)]
+pub(crate) struct LoadWasaRoot<'a> {
+    pub device_id: i32,
+    pub bot_jid: &'a str,
+}
+
+impl Query for LoadWasaRoot<'_> {
+    type SqlType = (
+        Nullable<Text>,
+        Nullable<Text>,
+        Nullable<BigInt>,
+        Nullable<BigInt>,
+        Text,
+    );
+}
+
+impl<Conn> RunQueryDsl<Conn> for LoadWasaRoot<'_> {}
+
+impl QueryFragment<Sqlite> for LoadWasaRoot<'_> {
+    fn walk_ast<'a>(&'a self, mut out: AstPass<'_, 'a, Sqlite>) -> QueryResult<()> {
+        out.push_sql(
+            "SELECT root_id, sender_jid, epoch, live_ts, root_history \
+             FROM wasa_active_roots WHERE device_id = ",
+        );
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(" AND bot_jid = ");
+        out.push_bind_param::<Text, _>(self.bot_jid)?;
+        Ok(())
+    }
+}
+
+#[derive(QueryId)]
+pub(crate) struct UpsertWasaRoot<'a> {
+    pub device_id: i32,
+    pub bot_jid: &'a str,
+    pub root_id: Option<&'a str>,
+    pub sender_jid: Option<&'a str>,
+    pub epoch: Option<i64>,
+    pub live_ts: Option<i64>,
+    pub history: &'a str,
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertWasaRoot<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertWasaRoot<'_> {
+    fn walk_ast<'a>(&'a self, mut out: AstPass<'_, 'a, Sqlite>) -> QueryResult<()> {
+        out.push_sql(
+            "INSERT INTO wasa_active_roots \
+             (device_id, bot_jid, root_id, sender_jid, epoch, live_ts, root_history) VALUES (",
+        );
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(self.bot_jid)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Text>, _>(&self.root_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Text>, _>(&self.sender_jid)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<BigInt>, _>(&self.epoch)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<BigInt>, _>(&self.live_ts)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(self.history)?;
+        out.push_sql(
+            ") ON CONFLICT (device_id, bot_jid) DO UPDATE SET \
+             root_id = excluded.root_id, sender_jid = excluded.sender_jid, \
+             epoch = excluded.epoch, live_ts = excluded.live_ts, \
+             root_history = excluded.root_history",
+        );
+        Ok(())
+    }
+}
+
+#[derive(QueryId)]
+pub(crate) struct DeleteMsgSecret<'a> {
+    pub device_id: i32,
+    pub chat: &'a str,
+    pub sender: &'a str,
+    pub msg_id: &'a str,
+}
+
+impl<Conn> RunQueryDsl<Conn> for DeleteMsgSecret<'_> {}
+
+impl QueryFragment<Sqlite> for DeleteMsgSecret<'_> {
+    fn walk_ast<'a>(&'a self, mut out: AstPass<'_, 'a, Sqlite>) -> QueryResult<()> {
+        out.push_sql("DELETE FROM msg_secrets WHERE device_id = ");
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(" AND chat = ");
+        out.push_bind_param::<Text, _>(self.chat)?;
+        out.push_sql(" AND sender = ");
+        out.push_bind_param::<Text, _>(self.sender)?;
+        out.push_sql(" AND msg_id = ");
+        out.push_bind_param::<Text, _>(self.msg_id)?;
+        Ok(())
+    }
+}
+
+#[derive(QueryId)]
 pub(crate) struct UpsertAppStateMacBatch<'a> {
     pub name: &'a str,
     pub version: i64,
