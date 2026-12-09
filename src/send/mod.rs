@@ -3592,45 +3592,50 @@ impl Client {
                     to.is_group().then_some(&to),
                     device.pn.as_ref(),
                 );
-                if let Some(expected) = &ack_phash {
-                    let group =
-                        group_devices
-                            .clone()
-                            .map(|devices| group_repair::GroupSendSnapshot {
-                                connection_generation: send_generation,
-                                identity: group_identity,
-                                devices,
-                                message_secret: outbound_msg_secret,
-                                addressing_mode: if outbound_group_sender_identity
-                                    .as_ref()
-                                    .is_some_and(Jid::is_lid)
-                                {
-                                    AddressingMode::Lid
-                                } else {
-                                    AddressingMode::Pn
-                                },
-                            });
-                    context.repair = Some(ScheduledAckRepair {
-                        generation: send_generation,
+            }
+            // A cancel carries no `ScheduledWire` but is still a group stanza
+            // that can distribute an SKDM, so a 420/421 must roll it back too.
+            // Its phash repair stays off (`send_scheduled` only repairs
+            // publishes).
+            if (context.scheduled.is_some() || to.is_group())
+                && let Some(expected) = &ack_phash
+            {
+                let group = group_devices
+                    .clone()
+                    .map(|devices| group_repair::GroupSendSnapshot {
+                        connection_generation: send_generation,
                         identity: group_identity,
-                        waiter: crate::client::PhashWaiter {
-                            expected: expected.clone(),
-                            jid: to.clone(),
-                            invalidate_group_cache: to.is_group(),
-                            dm_devices: covered_dm_devices.clone(),
-                            ack_devices: if to.is_group() {
-                                skdm_update
-                                    .as_ref()
-                                    .map(|update| update.devices.clone())
-                                    .unwrap_or_default()
-                            } else {
-                                dm_unreached.clone()
-                            },
-                            registered_epoch: 0,
+                        devices,
+                        message_secret: outbound_msg_secret,
+                        addressing_mode: if outbound_group_sender_identity
+                            .as_ref()
+                            .is_some_and(Jid::is_lid)
+                        {
+                            AddressingMode::Lid
+                        } else {
+                            AddressingMode::Pn
                         },
-                        group,
                     });
-                }
+                context.repair = Some(ScheduledAckRepair {
+                    generation: send_generation,
+                    identity: group_identity,
+                    waiter: crate::client::PhashWaiter {
+                        expected: expected.clone(),
+                        jid: to.clone(),
+                        invalidate_group_cache: to.is_group(),
+                        dm_devices: covered_dm_devices.clone(),
+                        ack_devices: if to.is_group() {
+                            skdm_update
+                                .as_ref()
+                                .map(|update| update.devices.clone())
+                                .unwrap_or_default()
+                        } else {
+                            dm_unreached.clone()
+                        },
+                        registered_epoch: 0,
+                    },
+                    group,
+                });
             }
         }
         let ack_message_id = if !borrowed_message_id
@@ -5879,11 +5884,15 @@ mod tests {
 
         /// The server rejecting the stanza: an `<ack>` carrying `error`.
         fn deliver_nack(&self, message_id: &str, code: &str) -> bool {
+            self.deliver_nack_in(message_id, "error", code)
+        }
+
+        fn deliver_nack_in(&self, message_id: &str, attr: &'static str, code: &str) -> bool {
             let node = NodeBuilder::new("ack")
                 .attr("class", "message")
                 .attr("id", message_id)
                 .attr("from", &self.group)
-                .attr("error", code)
+                .attr(attr, code)
                 .build();
             self.client
                 .handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&node))
@@ -12297,6 +12306,96 @@ mod tests {
                 .is_none(),
             "a stale addressing mode must force a full group re-query"
         );
+    }
+
+    /// #2244: a cancel owns its ack and carries no `ScheduledWire`, so it used
+    /// to get no repair context. A cold cancel that distributes an SKDM and is
+    /// rejected with 421 must still un-mark its recipients.
+    #[tokio::test]
+    async fn a_rejected_unschedule_unmarks_its_skdm_recipients() {
+        use crate::ScheduledAcknowledgement;
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let fixture = GroupSendFixture::new().await;
+        let client = &fixture.client;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        let target = crate::MessageRef::new(
+            &fixture.group,
+            crate::MessageId::new("SCHEDULED-ORIGINAL").unwrap(),
+            None,
+            true,
+        )
+        .unwrap();
+        let scheduled = client.scheduled();
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("edit", "7"));
+        let (cancelled, ()) = tokio::join!(scheduled.unschedule(&target, "test-key"), async {
+            let stanza = tokio::time::timeout(Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                stanza.get_optional_child("participants").is_some(),
+                "the cold cancel distributes the sender key"
+            );
+            // The epilogue marks after the write; the real ack can only
+            // follow it, so wait for the marking before rejecting.
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while fixture.member_has_sender_key().await != Some(true) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the cold cancel marks its SKDM recipients"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let id = stanza.attrs().optional_string("id").unwrap();
+            assert!(fixture.deliver_nack(&id, "421"));
+        });
+        assert_eq!(
+            cancelled.unwrap().acknowledgement,
+            ScheduledAcknowledgement::Rejected { code: "421".into() }
+        );
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while fixture.member_has_sender_key().await == Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a 421-rejected cancel must not leave its SKDM recipients marked"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            client.get_group_cache().get(&fixture.group).await.is_none(),
+            "a stale addressing mode must force a full group re-query"
+        );
+    }
+
+    /// `parse_ack` reads the rejection from `code` before `error`; the group
+    /// rollback must accept the same shapes.
+    #[tokio::test]
+    async fn a_code_only_rejection_also_unmarks() {
+        let fixture = GroupSendFixture::new().await;
+        let message_id = "GROUPSKDMNACKCODE";
+        fixture.send_with_id(message_id).await;
+        assert_eq!(fixture.member_has_sender_key().await, Some(true));
+
+        assert!(fixture.deliver_nack_in(message_id, "code", "420"));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while fixture.member_has_sender_key().await == Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a code-only 420 must un-mark too"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     /// A 420/421 for a stanza written on a previous connection says nothing
