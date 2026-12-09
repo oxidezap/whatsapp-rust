@@ -2480,7 +2480,7 @@ impl Client {
         node: &wacore_binary::NodeRef<'_>,
         waiter: PhashWaiter,
         group_devices: Option<crate::send::group_repair::GroupSendSnapshot>,
-        resend_payload: Option<std::sync::Arc<Vec<u8>>>,
+        resend_payload: Option<Arc<Vec<u8>>>,
     ) {
         // Same precedence as the scheduled path's `parse_ack`.
         if let Some(sent) = group_devices.as_ref()
