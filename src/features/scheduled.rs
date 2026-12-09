@@ -323,6 +323,8 @@ impl<'a> Scheduled<'a> {
         };
         let mut author = None;
         let capture_author = to.is_group() && wire.is_some();
+        // A cancel's phash repair would resend the revoke; only publishes repair.
+        let publishes = wire.is_some();
         let mut ack_context = SendAckContext {
             expected_phash: None,
             scheduled: wire,
@@ -379,7 +381,8 @@ impl<'a> Scheduled<'a> {
             {
                 client.check_scheduled_phash(ack, repair, None);
             }
-            if matches!(result, ScheduledAcknowledgement::Accepted)
+            if publishes
+                && matches!(result, ScheduledAcknowledgement::Accepted)
                 && let Some(phash) = ack.attrs().optional_string("phash")
                 && ack_context
                     .expected_phash
