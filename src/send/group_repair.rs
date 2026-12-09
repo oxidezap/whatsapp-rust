@@ -354,6 +354,7 @@ impl Client {
         group: &Jid,
         message_id: &str,
         sent: GroupSendSnapshot,
+        resend_payload: Option<Arc<Vec<u8>>>,
         generation: u64,
         reservation: Option<&Arc<futures::future::AbortHandle>>,
     ) -> Result<(), crate::send::SendError> {
@@ -403,7 +404,11 @@ impl Client {
         if delta.is_empty() {
             return Ok(());
         }
-        let Some(bytes) = self.recent_message_bytes(group, message_id).await else {
+        let Some(bytes) = self
+            .recent_message_bytes(group, message_id)
+            .await
+            .or(resend_payload)
+        else {
             return Ok(());
         };
         // WA Web leaves schedule metadata off group phash repairs. The
@@ -593,7 +598,7 @@ mod tests {
             message_secret: None,
             addressing_mode: AddressingMode::Pn,
         };
-        let repair = client.repair_group_message(&group, "NOHISTORY", sent, generation, None);
+        let repair = client.repair_group_message(&group, "NOHISTORY", sent, None, generation, None);
         futures::pin_mut!(repair);
         assert!(poll_fn(|cx| Poll::Ready(repair.as_mut().poll(cx).is_pending())).await);
         *result = Some(true);
@@ -897,7 +902,8 @@ mod tests {
             } else {
                 None
             };
-            let repair = client.repair_group_message(&group, "CONTINUITY", sent, generation, None);
+            let repair =
+                client.repair_group_message(&group, "CONTINUITY", sent, None, generation, None);
             futures::pin_mut!(repair);
             if during_repair {
                 assert!(futures::poll!(repair.as_mut()).is_pending());
