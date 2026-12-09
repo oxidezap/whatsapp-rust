@@ -71,10 +71,6 @@ pub(crate) struct GroupSendSnapshot {
     pub(crate) devices: Arc<wacore::send::ResolvedGroupDevices>,
     pub(crate) message_secret: Option<[u8; 32]>,
     pub(crate) addressing_mode: AddressingMode,
-    /// Encoded send payload retained by the caller-owned ack path, used only
-    /// when the retry-cache row is absent (a DB-only store failure lets the
-    /// stanza reach the wire without a row the repair could read back).
-    pub(crate) resend_payload: Option<Arc<Vec<u8>>>,
 }
 
 pub(super) struct RepairPublication(pub Arc<futures::future::AbortHandle>);
@@ -358,6 +354,7 @@ impl Client {
         group: &Jid,
         message_id: &str,
         sent: GroupSendSnapshot,
+        resend_payload: Option<Arc<Vec<u8>>>,
         generation: u64,
         reservation: Option<&Arc<futures::future::AbortHandle>>,
     ) -> Result<(), crate::send::SendError> {
@@ -410,7 +407,7 @@ impl Client {
         let Some(bytes) = self
             .recent_message_bytes(group, message_id)
             .await
-            .or_else(|| sent.resend_payload.clone())
+            .or(resend_payload)
         else {
             return Ok(());
         };
@@ -600,9 +597,8 @@ mod tests {
             devices: Arc::new(wacore::send::ResolvedGroupDevices::new(Vec::new())),
             message_secret: None,
             addressing_mode: AddressingMode::Pn,
-            resend_payload: None,
         };
-        let repair = client.repair_group_message(&group, "NOHISTORY", sent, generation, None);
+        let repair = client.repair_group_message(&group, "NOHISTORY", sent, None, generation, None);
         futures::pin_mut!(repair);
         assert!(poll_fn(|cx| Poll::Ready(repair.as_mut().poll(cx).is_pending())).await);
         *result = Some(true);
@@ -906,7 +902,7 @@ mod tests {
             } else {
                 None
             };
-            let repair = client.repair_group_message(&group, "CONTINUITY", sent, generation, None);
+            let repair = client.repair_group_message(&group, "CONTINUITY", sent, None, generation, None);
             futures::pin_mut!(repair);
             if during_repair {
                 assert!(futures::poll!(repair.as_mut()).is_pending());

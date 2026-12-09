@@ -1154,6 +1154,13 @@ pub(crate) struct ScheduledAckRepair {
     pub(crate) identity: group_repair::GroupIdentitySnapshot,
     pub(crate) waiter: crate::client::PhashWaiter,
     pub(crate) group: Option<group_repair::GroupSendSnapshot>,
+    /// Encoded send payload retained by the caller-owned ack path, used only
+    /// when the retry-cache row is absent (a DB-only store failure lets the
+    /// stanza reach the wire without a row the repair could read back). It
+    /// lives here rather than on `GroupSendSnapshot`: that snapshot also sits
+    /// in every `ResponseWaiter::GroupPhash` entry of the retained waiter
+    /// map, where a field only this path sets would grow every bucket.
+    pub(crate) resend_payload: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 pub(crate) struct ScheduledDmRepair {
@@ -3630,7 +3637,6 @@ impl Client {
                         } else {
                             AddressingMode::Pn
                         },
-                        resend_payload: resend_payload.clone(),
                     });
                 context.repair = Some(ScheduledAckRepair {
                     generation: send_generation,
@@ -3651,6 +3657,7 @@ impl Client {
                         registered_epoch: 0,
                     },
                     group,
+                    resend_payload,
                 });
             }
         }
@@ -3690,7 +3697,6 @@ impl Client {
                             } else {
                                 AddressingMode::Pn
                             },
-                            resend_payload: None,
                         },
                     ),
                 );
@@ -7775,7 +7781,7 @@ mod tests {
             let group = group.clone();
             async move {
                 client
-                    .repair_group_message(&group, "LIDREPAIR1", snapshot, generation, None)
+                    .repair_group_message(&group, "LIDREPAIR1", snapshot, None, generation, None)
                     .await
             }
         });
@@ -13262,6 +13268,7 @@ mod tests {
                 &fixture.group,
                 ids[0],
                 snapshots[0].clone(),
+                None,
                 generation,
                 None,
             ),
@@ -13269,6 +13276,7 @@ mod tests {
                 &fixture.group,
                 ids[1],
                 snapshots[1].clone(),
+                None,
                 generation,
                 None,
             ),

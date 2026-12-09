@@ -2365,9 +2365,9 @@ impl Client {
                     Self::warn_ack_waiter_dropped(&rejected);
                 }
             }
-            ResponseWaiter::Phash(waiter) => self.check_phash_against_ack(node.get(), waiter, None),
+            ResponseWaiter::Phash(waiter) => self.check_phash_against_ack(node.get(), waiter, None, None),
             ResponseWaiter::GroupPhash(waiter, devices) => {
-                self.check_phash_against_ack(node.get(), waiter, Some(devices))
+                self.check_phash_against_ack(node.get(), waiter, Some(devices), None)
             }
             ResponseWaiter::Stream(_) => Self::warn_ack_for_stream_waiter(),
         }
@@ -2392,9 +2392,9 @@ impl Client {
                     Self::warn_ack_waiter_dropped(&rejected);
                 }
             }
-            ResponseWaiter::Phash(waiter) => self.check_phash_against_ack(node.get(), waiter, None),
+            ResponseWaiter::Phash(waiter) => self.check_phash_against_ack(node.get(), waiter, None, None),
             ResponseWaiter::GroupPhash(waiter, devices) => {
-                self.check_phash_against_ack(node.get(), waiter, Some(devices))
+                self.check_phash_against_ack(node.get(), waiter, Some(devices), None)
             }
             ResponseWaiter::Stream(_) => Self::warn_ack_for_stream_waiter(),
         }
@@ -2464,7 +2464,7 @@ impl Client {
                 );
             }
         } else {
-            self.check_phash_against_ack(node, repair.waiter, repair.group);
+            self.check_phash_against_ack(node, repair.waiter, repair.group, repair.resend_payload);
         }
     }
 
@@ -2476,6 +2476,7 @@ impl Client {
         node: &wacore_binary::NodeRef<'_>,
         waiter: PhashWaiter,
         group_devices: Option<crate::send::group_repair::GroupSendSnapshot>,
+        resend_payload: Option<std::sync::Arc<Vec<u8>>>,
     ) {
         // Same precedence as the scheduled path's `parse_ack`.
         if let Some(sent) = group_devices.as_ref()
@@ -2552,6 +2553,7 @@ impl Client {
                         &waiter.jid,
                         id,
                         devices,
+                        resend_payload,
                         generation,
                         group_handle.as_ref(),
                     );
@@ -3873,14 +3875,13 @@ mod tests {
             devices: Arc::new(wacore::send::ResolvedGroupDevices::new(Vec::new())),
             message_secret: None,
             addressing_mode: wacore::types::message::AddressingMode::Pn,
-            resend_payload: None,
         };
         client.set_generation_for_test(2, Ordering::Release);
         let ack = NodeBuilder::new("ack")
             .attr("id", "OLDGROUPACK")
             .attr("phash", "2:new")
             .build();
-        client.check_phash_against_ack(&ack.as_node_ref(), waiter, Some(sent));
+        client.check_phash_against_ack(&ack.as_node_ref(), waiter, Some(sent), None);
         assert_eq!(
             client.pending_group_device_resync.retained_message_count(),
             0
