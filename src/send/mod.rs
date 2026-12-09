@@ -88,6 +88,12 @@ pub enum SendError {
     /// immediate retry resolves them again rather than repeating the question.
     #[error("{0}")]
     PrimaryDeviceRejected(#[source] wacore::send::PrimaryDeviceRejected),
+    /// A PN recipient with no known LID and no existing PN session. The LID
+    /// lookup was answered with no mapping, so establishing a new session
+    /// would need a prekey fetch in the PN namespace, which the server
+    /// refuses. Nothing was sent and no prekey IQ was issued.
+    #[error("no LID known for recipient {0} and no existing PN session")]
+    RecipientNoLid(Jid),
     #[error("{0}")]
     Reaction(#[from] wacore::reaction::ReactionError),
     #[error("{0}")]
@@ -1713,6 +1719,20 @@ pub(crate) fn build_edit_message(
         });
         proto_
     }
+}
+
+/// What a cold PN-to-LID lookup established. The distinction that matters
+/// downstream is `AnsweredNoLid` against `Failed`: an answered query with
+/// no mapping is server truth, a failed one is a transient and keeps the
+/// historical PN fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColdLidOutcome {
+    /// The answer carried a LID for the queried number.
+    Resolved,
+    /// The server answered and returned no LID for the queried number.
+    AnsweredNoLid,
+    /// The query itself failed, so nothing is known.
+    Failed,
 }
 
 impl Client {
@@ -4279,12 +4299,16 @@ impl Client {
         })
     }
 
-    async fn cold_query_lid_for_pn(&self, to: &Jid) {
+    async fn cold_query_lid_for_pn(&self, to: &Jid) -> ColdLidOutcome {
         let sid = self.generate_request_id();
         let spec = wacore::iq::usync::LidQuerySpec::new(vec![to.to_non_ad()], sid);
         // Best-effort: WA Web also catches and warns on failure
         match self.execute(spec).await {
             Ok(resp) => {
+                let resolved = resp
+                    .lid_mappings
+                    .iter()
+                    .any(|mapping| mapping.phone_number == to.user);
                 for mapping in &resp.lid_mappings {
                     if let Err(e) = self
                         .add_lid_pn_mapping(
@@ -4301,12 +4325,18 @@ impl Client {
                         );
                     }
                 }
+                if resolved {
+                    ColdLidOutcome::Resolved
+                } else {
+                    ColdLidOutcome::AnsweredNoLid
+                }
             }
             Err(e) => {
                 log::warn!(
                     "LID query failed for {}, falling back to PN: {e:?}",
                     to.observe()
                 );
+                ColdLidOutcome::Failed
             }
         }
     }
@@ -4405,8 +4435,9 @@ impl Client {
             }
 
             // PN→LID mapping (WA Web: ManagePhoneNumberMappingJob)
+            let mut cold_lid_outcome = None;
             if to.is_pn() && self.lid_pn_cache.get_current_lid(&to.user).await.is_none() {
-                Box::pin(self.cold_query_lid_for_pn(to)).await;
+                cold_lid_outcome = Some(Box::pin(self.cold_query_lid_for_pn(to)).await);
             }
 
             // The LID-vs-PN wire namespace is an account-level decision: the
@@ -4477,6 +4508,22 @@ impl Client {
                     }
                 }
             };
+            // An answered LID lookup with no mapping leaves only a PN
+            // session to establish, and the server refuses a prekey fetch
+            // in the PN namespace. Fail typed here instead of spending
+            // that IQ. A failed lookup keeps the fallback below, and an
+            // existing PN session makes the ensure a no-op either way.
+            if cold_lid_outcome == Some(ColdLidOutcome::AnsweredNoLid)
+                && let Ok(false) = self
+                    .signal_cache
+                    .has_session(
+                        &to.to_non_ad().to_protocol_address(),
+                        &*device_snapshot.backend,
+                    )
+                    .await
+            {
+                return Err(SendError::RecipientNoLid(to.to_non_ad()));
+            }
             self.ensure_e2e_sessions_resolved(addressing.encryption())
                 .await?;
 
@@ -5062,6 +5109,7 @@ mod tests {
     mod creation_tests;
     mod dm_peer_identity_tests;
     mod message_reference_tests;
+    mod pn_no_lid_tests;
     mod privacy_tokens;
     mod request_tests;
 
