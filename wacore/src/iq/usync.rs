@@ -1216,6 +1216,11 @@ fn lid_query(spec: &LidQuerySpec) -> UsyncQuery {
 #[non_exhaustive]
 pub struct LidQueryResponse {
     pub lid_mappings: Vec<UsyncLidMapping>,
+    /// Queried users whose `<lid>` result carried an error. An errored user
+    /// is not an answered-empty mapping: the server did not say whether a
+    /// LID exists, so callers must not read the absence of a mapping for
+    /// these jids as a final answer.
+    pub errored_jids: Vec<Jid>,
 }
 
 impl IqSpec for LidQuerySpec {
@@ -1231,6 +1236,7 @@ impl IqSpec for LidQuerySpec {
         reject_result_errors(&response, LEGACY_RESULT_PROTOCOLS)?;
 
         let mut lid_mappings = Vec::with_capacity(response.users.len());
+        let mut errored_jids = Vec::new();
         for user in response.users {
             let Some(user_jid) = user.id.as_ref() else {
                 continue;
@@ -1242,6 +1248,7 @@ impl IqSpec for LidQuerySpec {
                         "{} for {user_jid}; skipping user",
                         usync_subprotocol_error_message("lid", error)
                     );
+                    errored_jids.push(user_jid.clone());
                 }
                 _ => {
                     if let Some(mapping) = project_lid_mapping(&user) {
@@ -1250,7 +1257,10 @@ impl IqSpec for LidQuerySpec {
                 }
             }
         }
-        Ok(LidQueryResponse { lid_mappings })
+        Ok(LidQueryResponse {
+            lid_mappings,
+            errored_jids,
+        })
     }
 }
 
