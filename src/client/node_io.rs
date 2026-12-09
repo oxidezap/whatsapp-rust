@@ -2482,7 +2482,11 @@ impl Client {
             && matches!(code.as_str().as_ref(), "420" | "421")
         {
             if self.connection_generation.load(Ordering::Acquire) == sent.connection_generation {
-                self.spawn_group_send_rejected(waiter.jid, waiter.ack_devices);
+                self.spawn_group_send_rejected(
+                    waiter.jid,
+                    waiter.ack_devices,
+                    sent.connection_generation,
+                );
             }
             return;
         }
@@ -2595,13 +2599,23 @@ impl Client {
     /// epilogue has already marked the SKDM recipients warm, so un-mark them
     /// and drop the cached metadata: the next send then re-queries in full
     /// and redistributes to the devices this stanza never reached.
-    fn spawn_group_send_rejected(self: &Arc<Self>, group: Jid, skdm_devices: Vec<Jid>) {
+    fn spawn_group_send_rejected(
+        self: &Arc<Self>,
+        group: Jid,
+        skdm_devices: Vec<Jid>,
+        generation: u64,
+    ) {
         let client = Arc::clone(self);
         self.runtime.spawn_detached(Box::pin(async move {
             // One distribution guard for both steps: the epilogue marks under
             // it and the ack can only follow the write, so the un-marking lands
             // after the marking, and no send runs between the two steps.
             let metadata = client.lock_group_metadata(&group).await;
+            // A reconnect while waiting for the guard: the marks are the new
+            // connection's now.
+            if client.connection_generation.load(Ordering::Acquire) != generation {
+                return;
+            }
             metadata.invalidate().await;
             if skdm_devices.is_empty() {
                 return;
