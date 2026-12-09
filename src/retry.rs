@@ -1945,6 +1945,17 @@ impl Client {
         } else {
             None
         };
+        let pre_encoded = if matches!(route, RetransmissionRoute::Direct)
+            && crate::client::is_muse_bot(&wire_requester)
+            && !wacore::send::is_bot_request_welcome_message(&message)
+        {
+            let wrapped = self
+                .encrypt_wasa_message(&wire_requester.to_non_ad(), &message_id, &message, None)
+                .await?;
+            Some(Arc::new(wrapped))
+        } else {
+            pre_encoded
+        };
         let signal_address = encryption_jid.to_protocol_address();
         let account_guard = self.lock_companion_account(&encryption_jid).await;
         let session_mutex = self.session_lock_for(signal_address.as_str()).await;

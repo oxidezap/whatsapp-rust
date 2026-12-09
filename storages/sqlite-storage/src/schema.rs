@@ -176,6 +176,18 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    wasa_active_roots (device_id, bot_jid) {
+        device_id -> Integer,
+        bot_jid -> Text,
+        root_id -> Nullable<Text>,
+        sender_jid -> Nullable<Text>,
+        epoch -> Nullable<BigInt>,
+        live_ts -> Nullable<BigInt>,
+        root_history -> Text,
+    }
+}
+
 diesel::allow_tables_to_appear_in_same_query!(
     app_state_keys,
     app_state_mutation_macs,
@@ -195,4 +207,5 @@ diesel::allow_tables_to_appear_in_same_query!(
     sessions,
     signed_prekeys,
     tc_tokens,
+    wasa_active_roots,
 );

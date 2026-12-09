@@ -13,6 +13,7 @@ use crate::types::labels::{ChatLabelsView, LabelCommit};
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use wacore_appstate::processor::AppStateMutationMAC;
 use wacore_binary::Jid;
@@ -1853,6 +1854,35 @@ pub trait MsgSecretStore: Send + Sync {
     /// with `expires_at = 0` (never) are kept. Returns the number removed so
     /// the keepalive cleanup can log/throttle.
     async fn delete_expired_msg_secrets(&self, cutoff_timestamp: i64) -> Result<u32>;
+
+    /// Whether this backend persists active WASA root pointers.
+    /// Backends that do not override the WASA active-root methods return
+    /// `false` so unrelated AppState syncs are not blocked while direct calls
+    /// to the WASA methods still fail closed.
+    fn supports_wasa_active_root(&self) -> bool {
+        false
+    }
+
+    /// Hydrate the persisted WASA root state together with the validated active
+    /// `MessageSecret` (if an active root is selected) for a `@bot` JID.
+    async fn get_wasa_active_root_with_secret(
+        &self,
+        _bot_jid: &str,
+    ) -> Result<Option<WasaHydratedRoot>> {
+        Err(unsupported_wasa_active_root())
+    }
+
+    /// Atomically apply a WASA root state transition (AppState sync or live
+    /// distribution), upserting listed secrets, retiring removed historical
+    /// WASA roots, and updating the persisted selection/ordering state.
+    async fn apply_wasa_root_update(
+        &self,
+        _bot_jid: &str,
+        _update: &WasaRootUpdate,
+        _now: i64,
+    ) -> Result<WasaApplyResult> {
+        Err(unsupported_wasa_active_root())
+    }
 }
 
 /// Merge two `expires_at` deadlines on key conflict: `0` ("never") wins,
@@ -1870,6 +1900,293 @@ pub fn merge_msg_secret_expiry(existing: i64, incoming: i64) -> i64 {
 /// time. `max` already yields this because every real timestamp is `> 0`.
 pub fn merge_msg_secret_message_ts(existing: i64, incoming: i64) -> i64 {
     existing.max(incoming)
+}
+
+/// Currently selected active WASA root and the `msg_secrets` sender key it was
+/// stored under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaSelectedRoot {
+    pub root_id: String,
+    pub sender_jid: String,
+}
+
+/// Persisted WASA root selection and ordering state per `(device_id, bot_jid)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WasaRootState {
+    pub active: Option<WasaSelectedRoot>,
+    /// Authoritative AppState epoch, if any AppState sync has been applied.
+    pub epoch: Option<i64>,
+    /// Server timestamp (unix seconds) of the newest accepted live
+    /// `RootSecretDistributeMessage`, kept separate from AppState epoch.
+    pub live_ts: Option<i64>,
+    pub history: WasaRootHistory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WasaRootHistory {
+    /// Root IDs and the sender keys of their retained secret rows.
+    pub known: BTreeMap<String, String>,
+    /// Omitted root IDs remain revoked even after the secret is pruned.
+    pub retired: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_app_state: Option<WasaAppStateRevision>,
+}
+
+/// The verified AppState collection version and the progress for one bot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WasaAppStateRevision {
+    version: u64,
+    progress: WasaAppStateProgress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+enum WasaAppStateProgress {
+    Mutation(u64),
+    Complete,
+}
+
+impl WasaAppStateRevision {
+    pub fn mutation(version: u64, index: u64) -> Self {
+        Self {
+            version,
+            progress: WasaAppStateProgress::Mutation(index),
+        }
+    }
+
+    pub fn complete(version: u64) -> Self {
+        Self {
+            version,
+            progress: WasaAppStateProgress::Complete,
+        }
+    }
+}
+
+/// One validated entry from an AppState `WASARootSecretAction`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaAppStateRootEntry {
+    pub id: String,
+    pub secret: MessageSecret,
+    pub epoch: i64,
+    pub is_active: bool,
+}
+
+/// Input to [`WasaRootState::apply_transition`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WasaRootUpdate {
+    AppState {
+        revision: WasaAppStateRevision,
+        sender_jid: String,
+        entries: Vec<WasaAppStateRootEntry>,
+    },
+    Live {
+        root_id: String,
+        sender_jid: String,
+        secret: MessageSecret,
+        live_ts: i64,
+    },
+}
+
+/// Pure result of [`WasaRootState::apply_transition`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaTransitionOutcome {
+    pub accepted: bool,
+    pub new_state: Option<WasaRootState>,
+    pub upsert_secrets: Vec<(String, String, MessageSecret)>,
+    pub retire_secrets: Vec<(String, String)>,
+    pub active_secret: Option<MessageSecret>,
+}
+
+/// Hydrated WASA root state together with the validated active secret (if any).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaHydratedRoot {
+    pub state: WasaRootState,
+    pub active_secret: Option<MessageSecret>,
+}
+
+/// Result of [`MsgSecretStore::apply_wasa_root_update`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaApplyResult {
+    pub accepted: bool,
+    pub hydrated: WasaHydratedRoot,
+}
+
+impl WasaRootState {
+    fn rejected() -> WasaTransitionOutcome {
+        WasaTransitionOutcome {
+            accepted: false,
+            new_state: None,
+            upsert_secrets: Vec::new(),
+            retire_secrets: Vec::new(),
+            active_secret: None,
+        }
+    }
+
+    /// Single shared transition for AppState sync and live `RootSecretDistributeMessage`.
+    ///
+    /// - AppState selects only explicit `is_active` (`Status::ACTIVE`) entries,
+    ///   rejects empty IDs, chooses the first entry on equal epoch (`>`),
+    ///   retains inactive entries still listed, and retires IDs omitted from
+    ///   the previous authoritative list.
+    /// - Removing active selection retains ordering state and retired IDs.
+    /// - AppState `epoch` and live `live_ts` are ordered independently.
+    pub fn apply_transition(
+        existing: Option<&Self>,
+        update: &WasaRootUpdate,
+    ) -> WasaTransitionOutcome {
+        match update {
+            WasaRootUpdate::AppState {
+                revision,
+                sender_jid,
+                entries,
+            } => {
+                let action_max_epoch = entries
+                    .iter()
+                    .filter(|e| !e.id.is_empty())
+                    .map(|e| e.epoch)
+                    .max();
+                let replayed = existing
+                    .and_then(|state| state.history.last_app_state)
+                    .is_some_and(|applied| *revision <= applied);
+                let stale_epoch = existing
+                    .and_then(|s| s.epoch)
+                    .zip(action_max_epoch)
+                    .is_some_and(|(current, incoming)| incoming < current);
+                if replayed || stale_epoch {
+                    return Self::rejected();
+                }
+
+                let mut selected: Option<(&str, i64, &MessageSecret)> = None;
+                let mut upsert_secrets = Vec::with_capacity(entries.len());
+                let mut history = WasaRootHistory {
+                    known: BTreeMap::new(),
+                    retired: existing.map_or_else(BTreeSet::new, |cur| cur.history.retired.clone()),
+                    last_app_state: Some(*revision),
+                };
+
+                for entry in entries {
+                    if entry.id.is_empty() || history.known.contains_key(&entry.id) {
+                        continue;
+                    }
+                    history.known.insert(entry.id.clone(), sender_jid.clone());
+                    history.retired.remove(&entry.id);
+                    upsert_secrets.push((
+                        sender_jid.clone(),
+                        entry.id.clone(),
+                        entry.secret.clone(),
+                    ));
+                    if entry.is_active
+                        && selected
+                            .as_ref()
+                            .is_none_or(|(_, best_epoch, _)| entry.epoch > *best_epoch)
+                    {
+                        selected = Some((&entry.id, entry.epoch, &entry.secret));
+                    }
+                }
+
+                let mut retire_secrets = Vec::new();
+                if let Some(cur) = existing {
+                    for (id, sender) in &cur.history.known {
+                        match history.known.get(id) {
+                            None => {
+                                history.retired.insert(id.clone());
+                                retire_secrets.push((sender.clone(), id.clone()));
+                            }
+                            Some(current_sender) if current_sender != sender => {
+                                retire_secrets.push((sender.clone(), id.clone()));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+
+                let next_epoch = match (existing.and_then(|s| s.epoch), action_max_epoch) {
+                    (Some(cur), Some(new)) => Some(cur.max(new)),
+                    (None, Some(new)) => Some(new),
+                    (cur, None) => cur,
+                };
+
+                let (active, active_secret) = match selected {
+                    Some((id, _, secret)) => (
+                        Some(WasaSelectedRoot {
+                            root_id: id.to_owned(),
+                            sender_jid: sender_jid.clone(),
+                        }),
+                        Some(secret.clone()),
+                    ),
+                    None => (None, None),
+                };
+
+                let new_state = Self {
+                    active,
+                    epoch: next_epoch,
+                    live_ts: existing.and_then(|s| s.live_ts),
+                    history,
+                };
+
+                WasaTransitionOutcome {
+                    accepted: true,
+                    new_state: Some(new_state),
+                    upsert_secrets,
+                    retire_secrets,
+                    active_secret,
+                }
+            }
+            WasaRootUpdate::Live {
+                root_id,
+                sender_jid,
+                secret,
+                live_ts,
+            } => {
+                if root_id.is_empty() {
+                    return Self::rejected();
+                }
+                if let Some(cur) = existing {
+                    if cur.live_ts.is_some_and(|cur_ts| *live_ts <= cur_ts) {
+                        return Self::rejected();
+                    }
+                    if cur.history.retired.contains(root_id)
+                        || (cur.history.known.contains_key(root_id)
+                            && cur.active.as_ref().is_none_or(|a| a.root_id != *root_id))
+                    {
+                        return Self::rejected();
+                    }
+                }
+
+                let mut history =
+                    existing.map_or_else(WasaRootHistory::default, |s| s.history.clone());
+                let retire_secrets = history
+                    .known
+                    .insert(root_id.clone(), sender_jid.clone())
+                    .filter(|previous_sender| previous_sender != sender_jid)
+                    .map_or_else(Vec::new, |sender| vec![(sender, root_id.clone())]);
+                let new_state = Self {
+                    active: Some(WasaSelectedRoot {
+                        root_id: root_id.clone(),
+                        sender_jid: sender_jid.clone(),
+                    }),
+                    epoch: existing.and_then(|s| s.epoch),
+                    live_ts: Some(*live_ts),
+                    history,
+                };
+
+                WasaTransitionOutcome {
+                    accepted: true,
+                    new_state: Some(new_state),
+                    upsert_secrets: vec![(sender_jid.clone(), root_id.clone(), secret.clone())],
+                    retire_secrets,
+                    active_secret: Some(secret.clone()),
+                }
+            }
+        }
+    }
+}
+
+/// Error returned by the default WASA active-root methods so a backend that
+/// does not override them fails closed instead of silently losing roots.
+fn unsupported_wasa_active_root() -> crate::store::error::StoreError {
+    crate::store::error::StoreError::Validation(
+        "backend does not support persisting active WASA root secrets".to_string(),
+    )
 }
 
 /// Combined storage backend trait.
@@ -1928,5 +2245,102 @@ mod pending_group_metadata_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod wasa_replay_regression {
+    use super::*;
+
+    #[test]
+    fn replayed_app_state_does_not_replace_newer_live_root() {
+        let app = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(1),
+            sender_jid: "100000010@lid".into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "root-a".into(),
+                secret: MessageSecret::from_bytes([1; 32]),
+                epoch: 1,
+                is_active: true,
+            }],
+        };
+        let state = WasaRootState::apply_transition(None, &app)
+            .new_state
+            .unwrap();
+        let live = WasaRootUpdate::Live {
+            root_id: "root-b".into(),
+            sender_jid: "100000010@lid".into(),
+            secret: MessageSecret::from_bytes([2; 32]),
+            live_ts: 100,
+        };
+        let state = WasaRootState::apply_transition(Some(&state), &live)
+            .new_state
+            .unwrap();
+        let replay = WasaRootState::apply_transition(Some(&state), &app);
+        assert!(!replay.accepted);
+    }
+
+    #[test]
+    fn completed_app_state_version_rejects_patch_and_snapshot_replays() {
+        let update = |revision, id: &str| WasaRootUpdate::AppState {
+            revision,
+            sender_jid: "100000010@lid".into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: id.into(),
+                secret: MessageSecret::from_bytes([1; 32]),
+                epoch: 1,
+                is_active: true,
+            }],
+        };
+        let apply = |state: Option<&WasaRootState>, update| {
+            WasaRootState::apply_transition(state, &update)
+                .new_state
+                .unwrap()
+        };
+        let first = update(WasaAppStateRevision::mutation(5, 0), "first");
+        let complete = update(WasaAppStateRevision::complete(5), "final");
+        let state = apply(None, first.clone());
+        assert!(!WasaRootState::apply_transition(Some(&state), &first).accepted);
+        let state = apply(Some(&state), complete.clone());
+        let state = apply(
+            Some(&state),
+            WasaRootUpdate::Live {
+                root_id: "live".into(),
+                sender_jid: "100000010@lid".into(),
+                secret: MessageSecret::from_bytes([2; 32]),
+                live_ts: 100,
+            },
+        );
+        assert!(!WasaRootState::apply_transition(Some(&state), &first).accepted);
+        assert!(!WasaRootState::apply_transition(Some(&state), &complete).accepted);
+        let later = apply(
+            Some(&state),
+            update(WasaAppStateRevision::complete(6), "later"),
+        );
+        assert_eq!(later.active.unwrap().root_id, "later");
+    }
+
+    #[test]
+    fn revoked_live_root_cannot_be_reactivated_by_later_delivery() {
+        let live = |ts| WasaRootUpdate::Live {
+            root_id: "old-live".into(),
+            sender_jid: "100000010@lid".into(),
+            secret: MessageSecret::from_bytes([1; 32]),
+            live_ts: ts,
+        };
+        let state = WasaRootState::apply_transition(None, &live(100))
+            .new_state
+            .unwrap();
+        let revoked = WasaRootState::apply_transition(
+            Some(&state),
+            &WasaRootUpdate::AppState {
+                revision: WasaAppStateRevision::complete(1),
+                sender_jid: "100000010@lid".into(),
+                entries: vec![],
+            },
+        )
+        .new_state
+        .unwrap();
+        assert!(!WasaRootState::apply_transition(Some(&revoked), &live(200)).accepted);
     }
 }

@@ -449,6 +449,29 @@ struct InMemoryLabelProjection {
     sync_state: Option<(u64, bool)>,
 }
 
+#[derive(Default)]
+struct InMemoryMessageSecrets {
+    rows: MsgSecretMap,
+    // Next length at which an eviction scan can find enough expiring rows.
+    rescan_at: usize,
+    // Ordinary secret writes should never allocate the WASA table header.
+    #[allow(clippy::box_collection)]
+    wasa_roots: Option<Box<HashMap<String, WasaRootState>>>,
+}
+
+impl InMemoryMessageSecrets {
+    fn active_wasa_secret(&self, bot_jid: &str, state: &WasaRootState) -> Option<MessageSecret> {
+        let active = state.active.as_ref()?;
+        self.rows
+            .get(&MsgSecretKeyRef {
+                chat: bot_jid,
+                sender: &active.sender_jid,
+                msg_id: &active.root_id,
+            })
+            .map(|(bytes, _, _)| MessageSecret::from_bytes(*bytes))
+    }
+}
+
 /// Inner state protected by the mutex.
 #[derive(Default)]
 struct InMemoryState {
@@ -490,14 +513,17 @@ struct InMemoryState {
     // --- MsgSecret ---
     /// `expires_at = 0` means never expire; `message_ts = 0` means the parent
     /// event time is unknown. The keepalive cleanup prunes expired rows.
-    msg_secrets: MsgSecretMap,
-    /// Map length at which `trim_msg_secrets` is next allowed to do its O(n)
-    /// evictable-row scan. Purely an optimisation: a stale value can only cause
-    /// an extra scan, never a missed eviction.
-    msg_secrets_rescan_at: usize,
+    message_secrets: Option<Box<InMemoryMessageSecrets>>,
 
     // --- Device ---
     device: Option<Device>,
+}
+
+#[cfg(test)]
+impl InMemoryState {
+    fn msg_secrets(&self) -> &MsgSecretMap {
+        &self.message_secrets.as_deref().unwrap().rows
+    }
 }
 
 /// Hard cap on retained sent messages, bounding memory regardless of the
@@ -1955,6 +1981,9 @@ impl MsgSecretStore for InMemoryBackend {
     async fn put_msg_secrets(&self, mut entries: Vec<MsgSecretEntry>) -> Result<usize> {
         use crate::store::traits::{merge_msg_secret_expiry, merge_msg_secret_message_ts};
         let stored = entries.len();
+        if stored == 0 {
+            return Ok(0);
+        }
         // Only a batch long enough to be chunked below can have a chunk boundary
         // fall inside a message, and only then does the order matter. Sorting
         // groups a message's sender alias rows together so the boundary check
@@ -1969,13 +1998,14 @@ impl MsgSecretStore for InMemoryBackend {
             });
         }
         let mut state = self.state.lock().await;
+        let secrets = state.message_secrets.get_or_insert_with(Box::default);
         // Initial history batches are overwhelmingly new rows, so reserve
         // once. Once populated, a batch may be mostly overwrites; reserving its
         // full length then would grow the table without adding any rows.
         // Clamped to the cap: a seed batch larger than it would otherwise size
         // the table for rows this store is about to evict anyway.
-        if state.msg_secrets.is_empty() {
-            state.msg_secrets.reserve(stored.min(MAX_MSG_SECRETS));
+        if secrets.rows.is_empty() {
+            secrets.rows.reserve(stored.min(MAX_MSG_SECRETS));
         }
         // Evict between chunks rather than once at the end. A batch bigger than
         // the cap -- a history-sync seed goes straight to the backend, skipping
@@ -2012,7 +2042,7 @@ impl MsgSecretStore for InMemoryBackend {
                     #[cfg(not(target_pointer_width = "64"))]
                     msg_id: entry.msg_id,
                 };
-                match state.msg_secrets.entry(key) {
+                match secrets.rows.entry(key) {
                     Entry::Occupied(mut occupied) => {
                         let (secret, expires_at, message_ts) = occupied.get_mut();
                         *secret = entry.secret;
@@ -2034,8 +2064,7 @@ impl MsgSecretStore for InMemoryBackend {
             if inserted == 0 {
                 break;
             }
-            let state = &mut *state;
-            trim_msg_secrets(&mut state.msg_secrets, &mut state.msg_secrets_rescan_at);
+            trim_msg_secrets(&mut secrets.rows, &mut secrets.rescan_at);
         }
         Ok(stored)
     }
@@ -2046,11 +2075,12 @@ impl MsgSecretStore for InMemoryBackend {
         sender: &str,
         msg_id: &str,
     ) -> Result<Option<StoredMessageSecret>> {
-        Ok(self
-            .state
-            .lock()
-            .await
-            .msg_secrets
+        let state = self.state.lock().await;
+        let Some(secrets) = state.message_secrets.as_deref() else {
+            return Ok(None);
+        };
+        Ok(secrets
+            .rows
             .get(&MsgSecretKeyRef {
                 chat,
                 sender,
@@ -2063,12 +2093,102 @@ impl MsgSecretStore for InMemoryBackend {
 
     async fn delete_expired_msg_secrets(&self, cutoff_timestamp: i64) -> Result<u32> {
         let mut state = self.state.lock().await;
-        let before = state.msg_secrets.len();
+        let Some(secrets) = state.message_secrets.as_deref_mut() else {
+            return Ok(0);
+        };
+        let before = secrets.rows.len();
         // Keep rows with no deadline (0 = never) or a deadline still in the future.
-        state
-            .msg_secrets
+        secrets
+            .rows
             .retain(|_, (_, expires_at, _)| *expires_at == 0 || *expires_at > cutoff_timestamp);
-        Ok((before - state.msg_secrets.len()) as u32)
+        Ok((before - secrets.rows.len()) as u32)
+    }
+
+    fn supports_wasa_active_root(&self) -> bool {
+        true
+    }
+
+    async fn get_wasa_active_root_with_secret(
+        &self,
+        bot_jid: &str,
+    ) -> Result<Option<WasaHydratedRoot>> {
+        let state = self.state.lock().await;
+        let Some(secrets) = state.message_secrets.as_deref() else {
+            return Ok(None);
+        };
+        let Some(root_state) = secrets
+            .wasa_roots
+            .as_deref()
+            .and_then(|roots| roots.get(bot_jid))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let active_secret = secrets.active_wasa_secret(bot_jid, &root_state);
+        Ok(Some(WasaHydratedRoot {
+            state: root_state,
+            active_secret,
+        }))
+    }
+
+    async fn apply_wasa_root_update(
+        &self,
+        bot_jid: &str,
+        update: &WasaRootUpdate,
+        now: i64,
+    ) -> Result<WasaApplyResult> {
+        let mut state = self.state.lock().await;
+        let secrets = state.message_secrets.as_deref();
+        let existing = secrets
+            .and_then(|secrets| secrets.wasa_roots.as_deref())
+            .and_then(|roots| roots.get(bot_jid));
+        let outcome = WasaRootState::apply_transition(existing, update);
+        if !outcome.accepted {
+            let root_state = existing.cloned().unwrap_or_default();
+            let active_secret =
+                secrets.and_then(|secrets| secrets.active_wasa_secret(bot_jid, &root_state));
+            return Ok(WasaApplyResult {
+                accepted: false,
+                hydrated: WasaHydratedRoot {
+                    state: root_state,
+                    active_secret,
+                },
+            });
+        }
+
+        let secrets = state.message_secrets.get_or_insert_with(Box::default);
+        for (sender, root_id) in &outcome.retire_secrets {
+            secrets.rows.remove(&MsgSecretKeyRef {
+                chat: bot_jid,
+                sender,
+                msg_id: root_id,
+            });
+        }
+        for (sender, root_id, secret) in &outcome.upsert_secrets {
+            let key = MsgSecretKey {
+                chat: Arc::from(bot_jid),
+                sender: Arc::from(sender.as_str()),
+                msg_id: root_id.as_str().into(),
+            };
+            let next = secrets.rows.get(&key).map_or(now, |(_, _, existing_ts)| {
+                merge_msg_secret_message_ts(*existing_ts, now)
+            });
+            secrets.rows.insert(key, (*secret.as_bytes(), 0, next));
+        }
+
+        let new_state = outcome.new_state.unwrap_or_default();
+        secrets
+            .wasa_roots
+            .get_or_insert_with(Box::default)
+            .insert(bot_jid.to_owned(), new_state.clone());
+
+        Ok(WasaApplyResult {
+            accepted: true,
+            hydrated: WasaHydratedRoot {
+                state: new_state,
+                active_secret: outcome.active_secret,
+            },
+        })
     }
 }
 
@@ -2109,7 +2229,13 @@ impl DeviceStore for InMemoryBackend {
             || !state.tc_tokens.is_empty()
             || !state.sent_messages.is_empty()
             || !state.pending_inbound.is_empty()
-            || !state.msg_secrets.is_empty()
+            || state.message_secrets.as_deref().is_some_and(|secrets| {
+                !secrets.rows.is_empty()
+                    || secrets
+                        .wasa_roots
+                        .as_deref()
+                        .is_some_and(|roots| !roots.is_empty())
+            })
         {
             return Err(crate::store::error::StoreError::InvalidConfig(
                 "mobile initialization requires an empty namespace".into(),
@@ -2260,23 +2386,42 @@ impl DeviceStore for InMemoryBackend {
         // a per-row sum would bill one allocation once per message. Dedup those
         // two by data pointer; the set grows with distinct conversations, not
         // with rows. `msg_id` names one message, so it is counted where found.
-        bytes += hb_table_bytes(&state.msg_secrets);
-        rows += state.msg_secrets.len() as u64;
-        let mut conversations: std::collections::HashSet<*const u8> =
-            std::collections::HashSet::new();
-        for key in state.msg_secrets.keys() {
-            #[cfg(target_pointer_width = "64")]
-            if key.msg_id.is_heap_allocated() {
-                bytes += key.msg_id.capacity();
-            }
-            #[cfg(not(target_pointer_width = "64"))]
-            {
-                bytes += key.msg_id.len();
-            }
-            for shared in [&key.chat, &key.sender] {
-                if conversations.insert(shared.as_ptr()) {
-                    bytes += shared.len();
+        if let Some(secrets) = state.message_secrets.as_deref() {
+            bytes += size_of::<InMemoryMessageSecrets>() + hb_table_bytes(&secrets.rows);
+            rows += secrets.rows.len() as u64;
+            let mut conversations: std::collections::HashSet<*const u8> =
+                std::collections::HashSet::new();
+            for key in secrets.rows.keys() {
+                #[cfg(target_pointer_width = "64")]
+                if key.msg_id.is_heap_allocated() {
+                    bytes += key.msg_id.capacity();
                 }
+                #[cfg(not(target_pointer_width = "64"))]
+                {
+                    bytes += key.msg_id.len();
+                }
+                for shared in [&key.chat, &key.sender] {
+                    if conversations.insert(shared.as_ptr()) {
+                        bytes += shared.len();
+                    }
+                }
+            }
+
+            if let Some(roots) = secrets.wasa_roots.as_deref() {
+                bytes += size_of_val(roots);
+                account!(roots, |k: &String, v: &WasaRootState| k.capacity()
+                    + v.active.as_ref().map_or(0, |a| a.root_id.capacity()
+                        + a.sender_jid.capacity())
+                    + v.history
+                        .known
+                        .iter()
+                        .map(|(id, sender)| id.capacity() + sender.capacity())
+                        .sum::<usize>()
+                    + v.history
+                        .retired
+                        .iter()
+                        .map(|id| id.capacity())
+                        .sum::<usize>());
             }
         }
 
@@ -3784,6 +3929,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_message_secret_operations_leave_storage_uninitialized() {
+        let backend = InMemoryBackend::new();
+        assert_eq!(backend.put_msg_secrets(Vec::new()).await.unwrap(), 0);
+        assert_eq!(backend.delete_expired_msg_secrets(100).await.unwrap(), 0);
+        assert!(
+            backend
+                .get_stored_msg_secret("c", "s", "m")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .get_wasa_active_root_with_secret("1@bot")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(backend.state.lock().await.message_secrets.is_none());
+    }
+
+    #[tokio::test]
     async fn delete_expired_msg_secrets_removes_only_old_rows() {
         let backend = InMemoryBackend::new();
         backend
@@ -3794,7 +3961,10 @@ mod tests {
         {
             let mut state = backend.state.lock().await;
             let entry = state
-                .msg_secrets
+                .message_secrets
+                .as_deref_mut()
+                .unwrap()
+                .rows
                 .get_mut(&MsgSecretKeyRef {
                     chat: "c",
                     sender: "s",
@@ -3853,13 +4023,13 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                backend.state.lock().await.msg_secrets.len() <= MAX_MSG_SECRETS,
+                backend.state.lock().await.msg_secrets().len() <= MAX_MSG_SECRETS,
                 "msg_secrets exceeded the cap at insert {i}"
             );
         }
 
         // The survivors are the latest deadlines, i.e. the most recent sends.
-        let len = backend.state.lock().await.msg_secrets.len();
+        let len = backend.state.lock().await.msg_secrets().len();
         assert!(len > MAX_MSG_SECRETS * 3 / 4 - 1 && len <= MAX_MSG_SECRETS);
         assert!(
             backend
@@ -3914,7 +4084,7 @@ mod tests {
         let trickled = InMemoryBackend::new();
         for i in 0..total {
             trickled.put_msg_secrets(vec![row(i)]).await.unwrap();
-            let len = trickled.state.lock().await.msg_secrets.len();
+            let len = trickled.state.lock().await.msg_secrets().len();
             assert!(
                 len <= MAX_MSG_SECRETS,
                 "trickled secrets exceeded the cap at insert {i}"
@@ -3927,7 +4097,7 @@ mod tests {
 
         for (strategy, backend) in [("batched", &batched), ("trickled", &trickled)] {
             let state = backend.state.lock().await;
-            let len = state.msg_secrets.len();
+            let len = state.msg_secrets().len();
             assert!(
                 len <= MAX_MSG_SECRETS,
                 "{strategy} secrets exceeded the cap"
@@ -3937,7 +4107,7 @@ mod tests {
                 "{strategy} eviction removed more than its low-water target"
             );
             let mut retained: Vec<_> = state
-                .msg_secrets
+                .msg_secrets()
                 .keys()
                 .map(|key| key.msg_id.as_str())
                 .collect();
@@ -3991,7 +4161,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let len = backend.state.lock().await.msg_secrets.len();
+            let len = backend.state.lock().await.msg_secrets().len();
             assert!(
                 len <= MAX_MSG_SECRETS,
                 "msg_secrets exceeded the cap after message {i}"
@@ -4096,7 +4266,7 @@ mod tests {
         }
         assert!(survivors > 0, "eviction removed every paired message");
         assert!(
-            backend.state.lock().await.msg_secrets.len() <= MAX_MSG_SECRETS,
+            backend.state.lock().await.msg_secrets().len() <= MAX_MSG_SECRETS,
             "the oversized batch escaped the cap"
         );
     }
@@ -4145,7 +4315,7 @@ mod tests {
         }
         assert!(survivors > 0, "eviction removed every message");
         assert!(
-            backend.state.lock().await.msg_secrets.len() <= MAX_MSG_SECRETS,
+            backend.state.lock().await.msg_secrets().len() <= MAX_MSG_SECRETS,
             "the scattered batch escaped the cap"
         );
     }
@@ -4217,7 +4387,7 @@ mod tests {
                 .unwrap();
         }
 
-        assert_eq!(backend.state.lock().await.msg_secrets.len(), total);
+        assert_eq!(backend.state.lock().await.msg_secrets().len(), total);
         assert!(
             backend
                 .get_msg_secret(&c, &c, "m0000000")
@@ -4647,6 +4817,261 @@ mod tests {
             populated.memory_bytes.unwrap() - cleared.memory_bytes.unwrap()
                 >= size_of::<InMemoryLabelProjection>() as u64
         );
+    }
+
+    #[tokio::test]
+    async fn wasa_active_root_merge_and_mobile_guard_in_memory() {
+        let backend = InMemoryBackend::new();
+        assert!(backend.supports_wasa_active_root());
+        let bot = "1807055946647697@bot";
+        let sender = "100000010@lid";
+
+        // Unrelated prompt msg_secret for the same bot must never be deleted by WASA reconciliation.
+        backend
+            .put_msg_secrets(vec![MsgSecretEntry::new(
+                &bot.parse().unwrap(),
+                &sender.parse().unwrap(),
+                "PROMPT-MSG-1",
+                [0x99; 32],
+                1_900_000_000,
+                100,
+            )])
+            .await
+            .unwrap();
+
+        let live_200 = WasaRootUpdate::Live {
+            root_id: "live-200".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([0x11; 32]),
+            live_ts: 200,
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &live_200, 200)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(
+            res.hydrated
+                .state
+                .active
+                .as_ref()
+                .map(|a| a.root_id.as_str()),
+            Some("live-200")
+        );
+
+        // Older and equal live resends must be rejected.
+        for ts in [100, 200] {
+            let stale_live = WasaRootUpdate::Live {
+                root_id: format!("live-{ts}"),
+                sender_jid: sender.into(),
+                secret: MessageSecret::from_bytes([0x12; 32]),
+                live_ts: ts,
+            };
+            let res = backend
+                .apply_wasa_root_update(bot, &stale_live, ts)
+                .await
+                .unwrap();
+            assert!(!res.accepted);
+            assert_eq!(
+                res.hydrated
+                    .state
+                    .active
+                    .as_ref()
+                    .map(|a| a.root_id.as_str()),
+                Some("live-200")
+            );
+        }
+
+        // AppState selects only explicit ACTIVE, chooses first on equal epoch (>),
+        // preserves inactive roots still listed, and retains live_ts.
+        let app_5 = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(5),
+            sender_jid: sender.into(),
+            entries: vec![
+                WasaAppStateRootEntry {
+                    id: "".into(),
+                    secret: MessageSecret::from_bytes([0x01; 32]),
+                    epoch: 99,
+                    is_active: true,
+                },
+                WasaAppStateRootEntry {
+                    id: "app-unspec".into(),
+                    secret: MessageSecret::from_bytes([0x02; 32]),
+                    epoch: 99,
+                    is_active: false,
+                },
+                WasaAppStateRootEntry {
+                    id: "app-5-first".into(),
+                    secret: MessageSecret::from_bytes([0x21; 32]),
+                    epoch: 5,
+                    is_active: true,
+                },
+                WasaAppStateRootEntry {
+                    id: "app-5-second".into(),
+                    secret: MessageSecret::from_bytes([0x22; 32]),
+                    epoch: 5,
+                    is_active: true,
+                },
+                WasaAppStateRootEntry {
+                    id: "app-inactive-kept".into(),
+                    secret: MessageSecret::from_bytes([0x23; 32]),
+                    epoch: 4,
+                    is_active: false,
+                },
+            ],
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &app_5, 500)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(
+            res.hydrated
+                .state
+                .active
+                .as_ref()
+                .map(|a| a.root_id.as_str()),
+            Some("app-5-first")
+        );
+        assert_eq!(res.hydrated.state.epoch, Some(99));
+        assert_eq!(res.hydrated.state.live_ts, Some(200));
+        assert!(
+            backend
+                .get_msg_secret(bot, sender, "app-inactive-kept")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Older AppState epoch=3 must be rejected.
+        let app_3 = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(6),
+            sender_jid: sender.into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "app-3".into(),
+                secret: MessageSecret::from_bytes([0x30; 32]),
+                epoch: 3,
+                is_active: true,
+            }],
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &app_3, 501)
+            .await
+            .unwrap();
+        assert!(!res.accepted);
+
+        // Active -> Revoked (all inactive) retains ordering state and retires omitted IDs.
+        let revoke = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(7),
+            sender_jid: sender.into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "app-5-first".into(),
+                secret: MessageSecret::from_bytes([0x21; 32]),
+                epoch: 100,
+                is_active: false,
+            }],
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &revoke, 600)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(res.hydrated.state.active, None);
+        assert_eq!(res.hydrated.state.epoch, Some(100));
+        assert_eq!(res.hydrated.state.live_ts, Some(200));
+        // Omitted WASA IDs were retired, while unrelated prompt secret remains intact!
+        assert!(
+            backend
+                .get_msg_secret(bot, sender, "app-5-second")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .get_msg_secret(bot, sender, "app-inactive-kept")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .get_msg_secret(bot, sender, "PROMPT-MSG-1")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Replaying old live (ts=150 <= 200) or old AppState (epoch=5 < 6) or known-inactive
+        // root cannot restore revoked selection.
+        let replay_live = WasaRootUpdate::Live {
+            root_id: "live-old".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([0x40; 32]),
+            live_ts: 150,
+        };
+        assert!(
+            !backend
+                .apply_wasa_root_update(bot, &replay_live, 601)
+                .await
+                .unwrap()
+                .accepted
+        );
+        let replay_known_inactive = WasaRootUpdate::Live {
+            root_id: "app-5-first".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([0x21; 32]),
+            live_ts: 999,
+        };
+        assert!(
+            !backend
+                .apply_wasa_root_update(bot, &replay_known_inactive, 602)
+                .await
+                .unwrap()
+                .accepted
+        );
+
+        // Valid new rotation succeeds.
+        let valid_new = WasaRootUpdate::Live {
+            root_id: "live-300".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([0x55; 32]),
+            live_ts: 300,
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &valid_new, 700)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(
+            res.hydrated
+                .state
+                .active
+                .as_ref()
+                .map(|a| a.root_id.as_str()),
+            Some("live-300")
+        );
+
+        // Mobile init must reject non-empty wasa_active_roots.
+        use crate::store::commands::{DeviceCommand, apply_command_to_device};
+        use crate::store::{MobileSessionBinding, StoredMobilePlatform};
+        let mut device = Device::new();
+        let binding = MobileSessionBinding::new(
+            [1; 32],
+            device.mobile_identity_hash(),
+            StoredMobilePlatform::Android,
+            vec![1],
+            Some(vec![2]),
+        )
+        .unwrap();
+        apply_command_to_device(&mut device, DeviceCommand::SetMobileSessionBinding(binding));
+        assert!(backend.initialize_mobile_device(&device).await.is_err());
+
+        {
+            let mut state = backend.state.lock().await;
+            state.message_secrets = None;
+        }
+        backend.initialize_mobile_device(&device).await.unwrap();
     }
 
     #[tokio::test]

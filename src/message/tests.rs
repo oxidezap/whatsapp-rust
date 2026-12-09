@@ -11031,6 +11031,94 @@ fn enc_payload_from_ciphertext(ct: &CiphertextMessage) -> EncPayload {
     EncPayload::from_node_ref(&enc.as_node_ref(), 0).expect("ciphertext payload")
 }
 
+#[tokio::test]
+async fn wasa_root_storage_failure_keeps_the_signal_carrier_retryable() {
+    use crate::store::release::tests::ProbeBackend;
+    use wacore::libsignal::protocol::SessionStore;
+
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (mut backend, _) = ProbeBackend::new();
+    backend.fail_before_method = Some(("apply_wasa_root_update", Arc::clone(&failed)));
+    let client = crate::test_utils::create_test_client_with_backend(Arc::new(backend)).await;
+    let (bundle, bob) = bobs_prekey_bundle(&client).await;
+    let bob_addr = bob.to_protocol_address();
+    let mut sender = AlicePeer::new("100000000000002:1@lid").await;
+    sender.install_bob_session(&bob_addr, &bundle).await;
+
+    let bot = format!("{}@bot", crate::client::MUSE_BOT_USER);
+    let mut root = wa::message::RootSecretDistributeMessage::default();
+    root.chat_jid = Some(bot.clone());
+    let mut context = wa::MessageContextInfo::default();
+    context.message_secret = Some(vec![7; 32]);
+    let mut msg = wa::Message::default();
+    msg.root_secret_distribute_message = waproto::protobuf::MessageField::some(root);
+    msg.message_context_info = waproto::protobuf::MessageField::some(context);
+    let info = Arc::new(MessageInfo {
+        id: "ROOT-REPLAY".into(),
+        timestamp: wacore::time::Timestamp::from_secs(100).unwrap(),
+        source: crate::types::message::MessageSource {
+            is_from_me: true,
+            chat: sender.jid.to_non_ad(),
+            sender: sender.jid.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let ciphertext = sender
+        .encrypt(&bob_addr, &MessageUtils::encode_and_pad(&msg))
+        .await;
+    let (recorder, _leases) = watch_enc_outcomes(&client);
+    let receive = |payloads| {
+        client.clone().process_session_enc_batch(
+            payloads,
+            &info,
+            &sender.jid,
+            DecryptFailMode::Show,
+        )
+    };
+    let rejected = receive(vec![
+        enc_payload_from_ciphertext(&ciphertext),
+        enc_payload_at("msg", vec![0; 40], 1),
+    ])
+    .await;
+    assert!(rejected.recovery_deferred);
+    assert!(!rejected.decrypted);
+    assert_eq!(
+        recorder.failures(),
+        vec![
+            (
+                0,
+                Some("pkmsg".into()),
+                EncDecryptFailureReason::StorageFailure
+            ),
+            (1, Some("msg".into()), EncDecryptFailureReason::NotAttempted),
+        ]
+    );
+    assert!(
+        !client
+            .signal_adapter()
+            .session_store
+            .has_session(&sender.address)
+            .await
+            .unwrap()
+    );
+    assert!(client.wasa().cached(&bot).is_none());
+
+    client.wasa().clear_cache(&bot);
+    failed.store(false, Ordering::SeqCst);
+    let replayed = receive(vec![enc_payload_from_ciphertext(&ciphertext)]).await;
+    assert!(replayed.decrypted);
+    assert!(!replayed.duplicate);
+    let stored = client
+        .persistence_manager
+        .backend()
+        .get_wasa_active_root_with_secret(&bot)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.state.active.unwrap().root_id, "ROOT-REPLAY");
+}
+
 fn skmsg_payload_from_bytes(bytes: Vec<u8>) -> EncPayload {
     let enc = NodeBuilder::new("enc")
         .attr("type", "skmsg")

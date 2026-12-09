@@ -35,8 +35,12 @@ async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore +
     address: &ProtocolAddress,
     identities: &mut I,
     consumed_prekey: Option<PreKeyId>,
+    plaintext: &[u8],
 ) -> Result<IdentityChange> {
     let change = accept_received_identity(&candidate, address, identities).await?;
+    if let Some(commit) = checkout.receive_plaintext_commit() {
+        commit.commit_plaintext(plaintext).await?;
+    }
     // The original session remains recoverable until the identity step succeeds.
     *checkout.record_mut() = candidate;
     checkout.commit_received_in_place(consumed_prekey).await?;
@@ -823,6 +827,9 @@ async fn message_decrypt_signal_using<
         SignalReceiveUpdate::Archived(candidate) => candidate,
     };
     accept_received_identity(selected, address, identities).await?;
+    if let Some(commit) = checkout.receive_plaintext_commit() {
+        commit.commit_plaintext(&plaintext).await?;
+    }
     match update {
         SignalReceiveUpdate::Current(update) => {
             checkout.record_mut().commit_current_receive(update)
@@ -1004,6 +1011,7 @@ async fn message_decrypt_prekey_using<
         address,
         identities,
         consumed_prekey_id,
+        &plaintext,
     )
     .await?;
     Ok(DecryptionResult {
