@@ -1507,6 +1507,11 @@ impl GroupMetadataGuard<'_> {
         if let Some(info) = self.client.get_group_cache().get(self.jid).await {
             return Ok(Some(info));
         }
+        // Patching a blob an invalidation meant to drop and publishing the
+        // result would resurrect it and clear the mark; treat it as absent.
+        if undeleted_blob::contains(self.client, self.jid) {
+            return Ok(None);
+        }
         let jid_str = self.jid.to_string();
         let backend = self.client.persistence_manager.backend();
         match backend.get_group_metadata(&jid_str).await {
@@ -1580,7 +1585,7 @@ impl GroupMetadataGuard<'_> {
             .put_group_metadata(&jid, &blob)
             .await;
         if res.is_ok() {
-            undeleted_blob::forget(self.jid);
+            undeleted_blob::forget(self.client, self.jid);
         }
 
         // Once storage starts, finish cache publication under the same lock.
@@ -1619,13 +1624,13 @@ impl GroupMetadataGuard<'_> {
             .delete_group_metadata(&self.jid.to_string())
             .await
         {
-            Ok(()) => undeleted_blob::forget(self.jid),
+            Ok(()) => undeleted_blob::forget(self.client, self.jid),
             Err(error) => {
                 log::warn!(
                     "Failed to invalidate persisted group metadata for {}: {error}",
                     self.jid
                 );
-                undeleted_blob::remember(self.jid);
+                undeleted_blob::remember(self.client, self.jid);
             }
         }
     }
@@ -1647,25 +1652,35 @@ impl GroupMetadataGuard<'_> {
 /// fails. Another client in the same process sharing the group only pays one
 /// unconditional query.
 mod undeleted_blob {
+    use crate::client::Client;
     use std::collections::HashSet;
-    use std::sync::{Mutex, PoisonError};
+    use std::sync::{Arc, Mutex, PoisonError};
     use wacore_binary::Jid;
 
     /// `None` until the first failure, so it holds no allocation otherwise.
-    static GROUPS: Mutex<Option<HashSet<Jid>>> = Mutex::new(None);
+    /// Keyed by the storage the blob lives in as well as the group: clients
+    /// in one process can each have their own backend, and one's successful
+    /// write says nothing about another's surviving blob.
+    static GROUPS: Mutex<Option<HashSet<(usize, Jid)>>> = Mutex::new(None);
 
-    fn with<R>(f: impl FnOnce(&mut Option<HashSet<Jid>>) -> R) -> R {
+    fn key(client: &Client, jid: &Jid) -> (usize, Jid) {
+        let store = Arc::as_ptr(&client.persistence_manager.backend()).cast::<()>() as usize;
+        (store, jid.clone())
+    }
+
+    fn with<R>(f: impl FnOnce(&mut Option<HashSet<(usize, Jid)>>) -> R) -> R {
         f(&mut GROUPS.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
-    pub(super) fn remember(jid: &Jid) {
-        with(|groups| groups.get_or_insert_default().insert(jid.clone()));
+    pub(super) fn remember(client: &Client, jid: &Jid) {
+        let key = key(client, jid);
+        with(|groups| groups.get_or_insert_default().insert(key));
     }
 
-    pub(super) fn forget(jid: &Jid) {
+    pub(super) fn forget(client: &Client, jid: &Jid) {
         with(|groups| {
             if let Some(set) = groups {
-                set.remove(jid);
+                set.remove(&key(client, jid));
                 if set.is_empty() {
                     *groups = None;
                 }
@@ -1673,8 +1688,12 @@ mod undeleted_blob {
         });
     }
 
-    pub(super) fn contains(jid: &Jid) -> bool {
-        with(|groups| groups.as_ref().is_some_and(|set| set.contains(jid)))
+    pub(super) fn contains(client: &Client, jid: &Jid) -> bool {
+        with(|groups| {
+            groups
+                .as_ref()
+                .is_some_and(|set| set.contains(&key(client, jid)))
+        })
     }
 }
 
@@ -1765,7 +1784,7 @@ impl<'a> Groups<'a> {
                     // A blob an invalidation failed to delete must not feed
                     // the phash: the server would answer not-modified and
                     // the stale snapshot would come back.
-                    let persisted = if undeleted_blob::contains(jid) {
+                    let persisted = if undeleted_blob::contains(self.client, jid) {
                         None
                     } else {
                         match backend.get_group_metadata(&jid_str).await {
@@ -4793,7 +4812,7 @@ mod tests {
             .put_group_metadata(&group.to_string(), &serde_json::to_vec(&persisted).unwrap())
             .await
             .unwrap();
-        undeleted_blob::remember(&group);
+        undeleted_blob::remember(&client, &group);
 
         let query = {
             let client = client.clone();
@@ -4819,9 +4838,44 @@ mod tests {
         .await;
         query.await.unwrap().unwrap();
         assert!(
-            !undeleted_blob::contains(&group),
+            !undeleted_blob::contains(&client, &group),
             "publishing the full answer overwrites the blob"
         );
+    }
+
+    /// Patchers read through `current_or_persisted`; patching the surviving
+    /// blob and publishing it would resurrect it and clear the mark.
+    #[tokio::test]
+    async fn a_marked_blob_is_not_served_to_patchers() {
+        let client = crate::test_utils::create_test_client().await;
+        let group: Jid = "120363000000000979@g.us".parse().unwrap();
+        let persisted =
+            GroupRoutingInfo::new(vec![Jid::lid("100000000000101")], AddressingMode::Pn);
+        client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&persisted).unwrap())
+            .await
+            .unwrap();
+        let metadata = client.lock_group_metadata(&group).await;
+        assert!(metadata.current_or_persisted().await.unwrap().is_some());
+        undeleted_blob::remember(&client, &group);
+        assert!(metadata.current_or_persisted().await.unwrap().is_none());
+        undeleted_blob::forget(&client, &group);
+    }
+
+    /// Clients in one process can have separate stores: one's successful write
+    /// must not clear another's mark.
+    #[tokio::test]
+    async fn the_mark_belongs_to_one_store() {
+        let a = crate::test_utils::create_test_client().await;
+        let b = crate::test_utils::create_test_client().await;
+        let group: Jid = "120363000000000980@g.us".parse().unwrap();
+        undeleted_blob::remember(&a, &group);
+        assert!(!undeleted_blob::contains(&b, &group));
+        undeleted_blob::forget(&b, &group);
+        assert!(undeleted_blob::contains(&a, &group));
+        undeleted_blob::forget(&a, &group);
     }
 
     #[tokio::test]
@@ -4836,11 +4890,11 @@ mod tests {
         let group: Jid = "120363000000000978@g.us".parse().unwrap();
 
         client.lock_group_metadata(&group).await.invalidate().await;
-        assert!(undeleted_blob::contains(&group));
+        assert!(undeleted_blob::contains(&client, &group));
 
         failing.store(false, Ordering::Relaxed);
         client.lock_group_metadata(&group).await.invalidate().await;
-        assert!(!undeleted_blob::contains(&group));
+        assert!(!undeleted_blob::contains(&client, &group));
     }
 
     /// A warm snapshot can predate mappings learned since it was published.
