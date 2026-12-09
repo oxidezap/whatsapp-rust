@@ -2365,7 +2365,9 @@ impl Client {
                     Self::warn_ack_waiter_dropped(&rejected);
                 }
             }
-            ResponseWaiter::Phash(waiter) => self.check_phash_against_ack(node.get(), waiter, None, None),
+            ResponseWaiter::Phash(waiter) => {
+                self.check_phash_against_ack(node.get(), waiter, None, None)
+            }
             ResponseWaiter::GroupPhash(waiter, devices) => {
                 self.check_phash_against_ack(node.get(), waiter, Some(devices), None)
             }
@@ -2392,7 +2394,9 @@ impl Client {
                     Self::warn_ack_waiter_dropped(&rejected);
                 }
             }
-            ResponseWaiter::Phash(waiter) => self.check_phash_against_ack(node.get(), waiter, None, None),
+            ResponseWaiter::Phash(waiter) => {
+                self.check_phash_against_ack(node.get(), waiter, None, None)
+            }
             ResponseWaiter::GroupPhash(waiter, devices) => {
                 self.check_phash_against_ack(node.get(), waiter, Some(devices), None)
             }
