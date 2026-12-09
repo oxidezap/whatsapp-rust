@@ -786,6 +786,21 @@ impl Client {
     /// The unresolved requested users worth a primary fallback: a user
     /// namespace with devices in this addressing form, and none resolved yet.
     fn group_primary_fallback_candidates(requested: &[Jid], devices: &[Jid]) -> Vec<Jid> {
+        // Same account means same user in the same namespace family: a PN
+        // participant and a LID participant can carry the same digit string
+        // under different servers, and neither resolves the other.
+        fn same_account(a: &Jid, b: &Jid) -> bool {
+            use wacore_binary::Server;
+            a.user == b.user
+                && matches!(
+                    (a.server, b.server),
+                    (Server::Pn | Server::Hosted, Server::Pn | Server::Hosted)
+                        | (
+                            Server::Lid | Server::HostedLid,
+                            Server::Lid | Server::HostedLid
+                        )
+                )
+        }
         requested
             .iter()
             .filter(|user| {
@@ -795,7 +810,7 @@ impl Client {
                         | wacore_binary::Server::Lid
                         | wacore_binary::Server::Hosted
                         | wacore_binary::Server::HostedLid
-                ) && !devices.iter().any(|device| device.user == user.user)
+                ) && !devices.iter().any(|device| same_account(device, user))
             })
             .cloned()
             .collect()

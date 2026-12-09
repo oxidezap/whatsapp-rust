@@ -810,9 +810,15 @@ impl Client {
         let missing_primaries: Vec<Jid> = bootstrap_primaries
             .iter()
             .filter(|primary| {
+                // Only verdict codes spend recovery round trips: throttling
+                // and server faults keep the prompt drop, exactly as the
+                // identity-query fallback in `query_adv_account_identity`
+                // already distinguishes them.
                 !outcome.bundles.contains_key(*primary)
                     && outcome.rejected.iter().any(|entry| {
-                        entry.jid.device == 0 && entry.jid.to_non_ad() == primary.to_non_ad()
+                        entry.jid.device == 0
+                            && entry.jid.to_non_ad() == primary.to_non_ad()
+                            && matches!(entry.code, 400 | 403 | 404 | 406)
                     })
             })
             .cloned()
@@ -824,6 +830,10 @@ impl Client {
             let recovered: Vec<(Jid, Result<[u8; 32], AdvIdentityQueryError>)> =
                 futures::stream::iter(missing_primaries)
                     .map(|primary| async move {
+                        // The shared bootstrap permit bounds recovery across
+                        // concurrent sends, not just within this call; the
+                        // per-call buffer below only caps this call's fan-in.
+                        let _query = self.adv_bootstrap().queries.acquire().await;
                         let result = self.query_account_identity_key(&primary).await;
                         (primary, result)
                     })
@@ -916,6 +926,11 @@ impl Client {
                 Ok(refetched) => {
                     for (jid, bundle) in refetched.bundles {
                         if missing_companions.contains(&jid) {
+                            // A working bundle supersedes the first batch's
+                            // refusal for this device; leaving the stale
+                            // rejection would read as unregistered downstream
+                            // and cost the user their cached device list.
+                            outcome.rejected.retain(|entry| entry.jid != jid);
                             outcome.bundles.insert(jid, bundle);
                         }
                     }

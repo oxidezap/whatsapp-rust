@@ -962,7 +962,7 @@ async fn cold_batch_fetch_recovers_a_refused_primary_through_the_identity_query(
         &client,
         &iq_id(&batch),
         vec![
-            companion_user(&account, &device, &companion, false),
+            refused_user(&companion, "406"),
             refused_user(&primary, "400"),
         ],
     )
@@ -1016,6 +1016,10 @@ async fn cold_batch_fetch_recovers_a_refused_primary_through_the_identity_query(
     assert_eq!(
         client.cached_adv_account_identity(&primary).await.unwrap(),
         Some(*account.public_key.public_key_bytes())
+    );
+    assert!(
+        !outcome.rejected.iter().any(|entry| entry.jid == companion),
+        "the recovered bundle supersedes the first batch's 406 for the companion"
     );
     assert_eq!(transport.sent_count(), 4);
     client.signal_shutdown_sync();
@@ -1204,5 +1208,42 @@ async fn cold_batch_recovery_caps_queries_at_the_bootstrap_bound() {
     }
     assert_eq!(transport.sent_count(), 22);
     assert!(client.response_waiters_guard().is_empty());
+    client.signal_shutdown_sync();
+}
+
+/// A throttling refusal on the primary is not a verdict on the contact:
+/// recovery round trips stay unspent and the batch answer stands as-is.
+#[tokio::test]
+async fn cold_batch_fetch_does_not_recover_a_throttled_primary() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000196");
+    let companion = primary.with_device(7);
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let fetch = {
+        let client = client.clone();
+        let companion = companion.clone();
+        tokio::spawn(async move { client.fetch_pre_keys(&[companion], None).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    answer_list(
+        &client,
+        &iq_id(&batch),
+        vec![
+            companion_user(&account, &device, &companion, false),
+            refused_user(&primary, "429"),
+        ],
+    )
+    .await;
+    let outcome = tokio::time::timeout(Duration::from_secs(5), fetch)
+        .await
+        .expect("a throttled primary must not spend recovery round trips")
+        .unwrap()
+        .unwrap();
+    assert!(
+        !outcome.bundles.contains_key(&companion),
+        "without an anchor the companion stays unkeyed this round"
+    );
+    assert_eq!(transport.sent_count(), 1);
     client.signal_shutdown_sync();
 }
