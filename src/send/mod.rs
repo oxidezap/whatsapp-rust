@@ -3431,7 +3431,14 @@ impl Client {
         let is_scheduled = caller_ack
             .as_ref()
             .is_some_and(|context| context.scheduled.is_some());
-        let group_identity = if to.is_group() || is_scheduled {
+        // A DM cancel carries no publish wire, but its phash repair still
+        // gates the resend on identity continuity, so it needs the same
+        // captured snapshot a publish gets; the default's absent tokens
+        // would make the repair exit before sending.
+        let is_scheduled_cancel = caller_ack
+            .as_ref()
+            .is_some_and(|context| context.scheduled_cancel_rkid.is_some());
+        let group_identity = if to.is_group() || is_scheduled || is_scheduled_cancel {
             group_repair::GroupIdentitySnapshot::capture(self)
         } else {
             group_repair::GroupIdentitySnapshot::default()
