@@ -88,7 +88,8 @@ fn disposition(kind: EventKind) -> Option<bool> {
         | UnarchiveChatsSettingUpdate
         | ScheduledMessageRevealed
         | ScheduledMessagePosted
-        | ChatThemeUpdate => Some(false),
+        | ChatThemeUpdate
+        | NoteEditUpdate => Some(false),
         _ => None,
     }
 }
