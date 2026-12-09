@@ -511,7 +511,7 @@ impl Client {
                 jid,
                 invalidate_group_cache,
                 dm_devices,
-                dm_unreached,
+                ack_devices: dm_unreached,
                 registered_epoch,
             }),
         );

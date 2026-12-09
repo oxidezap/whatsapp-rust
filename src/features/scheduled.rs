@@ -370,6 +370,15 @@ impl<'a> Scheduled<'a> {
         let acknowledgement = ack.map_or(ScheduledAcknowledgement::Indeterminate, |ack| {
             let ack = ack.get();
             let result = parse_ack(ack, message_id.as_str());
+            // 420/421 rejections share the non-scheduled rollback, which
+            // `check_phash_against_ack` runs before its phash comparison.
+            if to.is_group()
+                && matches!(&result, ScheduledAcknowledgement::Rejected { code } if matches!(code.as_str(), "420" | "421"))
+                && let Some(repair) = ack_context.repair.take()
+                && let Some(client) = client.self_weak.get().and_then(|weak| weak.upgrade())
+            {
+                client.check_scheduled_phash(ack, repair, None);
+            }
             if matches!(result, ScheduledAcknowledgement::Accepted)
                 && let Some(phash) = ack.attrs().optional_string("phash")
                 && ack_context
