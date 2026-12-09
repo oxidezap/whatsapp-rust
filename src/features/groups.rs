@@ -1507,6 +1507,11 @@ impl GroupMetadataGuard<'_> {
         if let Some(info) = self.client.get_group_cache().get(self.jid).await {
             return Ok(Some(info));
         }
+        // Patching a blob an invalidation meant to drop and publishing the
+        // result would resurrect it and clear the mark; treat it as absent.
+        if undeleted_blob::contains(self.client, self.jid) {
+            return Ok(None);
+        }
         let jid_str = self.jid.to_string();
         let backend = self.client.persistence_manager.backend();
         match backend.get_group_metadata(&jid_str).await {
@@ -1579,6 +1584,9 @@ impl GroupMetadataGuard<'_> {
             .backend()
             .put_group_metadata(&jid, &blob)
             .await;
+        if res.is_ok() {
+            undeleted_blob::forget(self.client, self.jid);
+        }
 
         // Once storage starts, finish cache publication under the same lock.
         // Retirement cannot undo a storage commit.
@@ -1609,18 +1617,83 @@ impl GroupMetadataGuard<'_> {
             return;
         }
         self.client.get_group_cache().invalidate(self.jid).await;
-        if let Err(error) = self
+        match self
             .client
             .persistence_manager
             .backend()
             .delete_group_metadata(&self.jid.to_string())
             .await
         {
-            log::warn!(
-                "Failed to invalidate persisted group metadata for {}: {error}",
-                self.jid
-            );
+            Ok(()) => undeleted_blob::forget(self.client, self.jid),
+            Err(error) => {
+                log::warn!(
+                    "Failed to invalidate persisted group metadata for {}: {error}",
+                    self.jid
+                );
+                undeleted_blob::remember(self.client, self.jid);
+            }
         }
+    }
+}
+
+/// Groups whose persisted snapshot an invalidation failed to delete.
+///
+/// The invalidation exists to make the next routing query a full one, and it
+/// does that by deleting the blob whose participant phash the query would
+/// otherwise send. When the delete fails, the blob survives and the next cold
+/// lookup sends its phash again; on an unchanged participant set the server
+/// answers not-modified and the snapshot the caller meant to drop (an old
+/// addressing mode after a 421, say) comes back. Remembering the failure keeps
+/// that blob out of the query until a publish overwrites it or a later delete
+/// succeeds.
+///
+/// Process-wide rather than per client: a client field would grow every
+/// connected client's retained heap, and this set is empty unless storage
+/// fails. Another client in the same process sharing the group only pays one
+/// unconditional query.
+mod undeleted_blob {
+    use crate::client::Client;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex, PoisonError};
+    use wacore_binary::Jid;
+
+    /// `None` until the first failure, so it holds no allocation otherwise.
+    /// Keyed by the storage the blob lives in as well as the group: clients
+    /// in one process can each have their own backend, and one's successful
+    /// write says nothing about another's surviving blob.
+    static GROUPS: Mutex<Option<HashSet<(usize, Jid)>>> = Mutex::new(None);
+
+    fn key(client: &Client, jid: &Jid) -> (usize, Jid) {
+        let store = Arc::as_ptr(&client.persistence_manager.backend()).cast::<()>() as usize;
+        (store, jid.clone())
+    }
+
+    fn with<R>(f: impl FnOnce(&mut Option<HashSet<(usize, Jid)>>) -> R) -> R {
+        f(&mut GROUPS.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub(super) fn remember(client: &Client, jid: &Jid) {
+        let key = key(client, jid);
+        with(|groups| groups.get_or_insert_default().insert(key));
+    }
+
+    pub(super) fn forget(client: &Client, jid: &Jid) {
+        with(|groups| {
+            if let Some(set) = groups {
+                set.remove(&key(client, jid));
+                if set.is_empty() {
+                    *groups = None;
+                }
+            }
+        });
+    }
+
+    pub(super) fn contains(client: &Client, jid: &Jid) -> bool {
+        with(|groups| {
+            groups
+                .as_ref()
+                .is_some_and(|set| set.contains(&key(client, jid)))
+        })
     }
 }
 
@@ -1708,9 +1781,16 @@ impl<'a> Groups<'a> {
                         drop(metadata);
                         continue;
                     }
-                    let persisted = match backend.get_group_metadata(&jid_str).await {
-                        Ok(Some(blob)) => serde_json::from_slice(&blob).ok(),
-                        _ => None,
+                    // A blob an invalidation failed to delete must not feed
+                    // the phash: the server would answer not-modified and
+                    // the stale snapshot would come back.
+                    let persisted = if undeleted_blob::contains(self.client, jid) {
+                        None
+                    } else {
+                        match backend.get_group_metadata(&jid_str).await {
+                            Ok(Some(blob)) => serde_json::from_slice(&blob).ok(),
+                            _ => None,
+                        }
                     };
                     (persisted, Some(metadata))
                 };
@@ -4716,6 +4796,105 @@ mod tests {
             &client.groups().routing_info(&group).await.unwrap()
         ));
         assert_eq!(transport.sent().len(), 1);
+    }
+
+    /// A failed delete leaves the blob behind; its phash must not go out, or a
+    /// not-modified answer brings back the snapshot the invalidation dropped.
+    #[tokio::test]
+    async fn an_undeleted_blob_does_not_feed_the_phash() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let group: Jid = "120363000000000977@g.us".parse().unwrap();
+        let persisted =
+            GroupRoutingInfo::new(vec![Jid::lid("100000000000101")], AddressingMode::Pn);
+        client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&persisted).unwrap())
+            .await
+            .unwrap();
+        undeleted_blob::remember(&client, &group);
+
+        let query = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move { client.groups().routing_info(&group).await })
+        };
+        let id = pending_group_query(&transport, 0).await;
+        let sent = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        assert!(
+            sent.get()
+                .get_optional_child("query")
+                .unwrap()
+                .attrs()
+                .optional_string("phash")
+                .is_none(),
+            "the surviving blob's phash must not be sent"
+        );
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &group_result_with_description(&id, &group, None),
+        )
+        .await;
+        query.await.unwrap().unwrap();
+        assert!(
+            !undeleted_blob::contains(&client, &group),
+            "publishing the full answer overwrites the blob"
+        );
+    }
+
+    /// Patchers read through `current_or_persisted`; patching the surviving
+    /// blob and publishing it would resurrect it and clear the mark.
+    #[tokio::test]
+    async fn a_marked_blob_is_not_served_to_patchers() {
+        let client = crate::test_utils::create_test_client().await;
+        let group: Jid = "120363000000000979@g.us".parse().unwrap();
+        let persisted =
+            GroupRoutingInfo::new(vec![Jid::lid("100000000000101")], AddressingMode::Pn);
+        client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&persisted).unwrap())
+            .await
+            .unwrap();
+        let metadata = client.lock_group_metadata(&group).await;
+        assert!(metadata.current_or_persisted().await.unwrap().is_some());
+        undeleted_blob::remember(&client, &group);
+        assert!(metadata.current_or_persisted().await.unwrap().is_none());
+        undeleted_blob::forget(&client, &group);
+    }
+
+    /// Clients in one process can have separate stores: one's successful write
+    /// must not clear another's mark.
+    #[tokio::test]
+    async fn the_mark_belongs_to_one_store() {
+        let a = crate::test_utils::create_test_client().await;
+        let b = crate::test_utils::create_test_client().await;
+        let group: Jid = "120363000000000980@g.us".parse().unwrap();
+        undeleted_blob::remember(&a, &group);
+        assert!(!undeleted_blob::contains(&b, &group));
+        undeleted_blob::forget(&b, &group);
+        assert!(undeleted_blob::contains(&a, &group));
+        undeleted_blob::forget(&a, &group);
+    }
+
+    #[tokio::test]
+    async fn a_failed_invalidation_delete_is_remembered_until_one_succeeds() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut probe, _) = ProbeBackend::new();
+        let failing = Arc::new(AtomicBool::new(true));
+        probe.fail_before_method = Some(("delete_group_metadata", failing.clone()));
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        let group: Jid = "120363000000000978@g.us".parse().unwrap();
+
+        client.lock_group_metadata(&group).await.invalidate().await;
+        assert!(undeleted_blob::contains(&client, &group));
+
+        failing.store(false, Ordering::Relaxed);
+        client.lock_group_metadata(&group).await.invalidate().await;
+        assert!(!undeleted_blob::contains(&client, &group));
     }
 
     /// A warm snapshot can predate mappings learned since it was published.
