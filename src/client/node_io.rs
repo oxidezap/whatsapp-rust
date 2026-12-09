@@ -2477,6 +2477,13 @@ impl Client {
         waiter: PhashWaiter,
         group_devices: Option<crate::send::group_repair::GroupSendSnapshot>,
     ) {
+        if let Some(sent) = group_devices.as_ref()
+            && let Some(code) = node.get_attr("error")
+            && matches!(code.as_str().as_ref(), "420" | "421")
+        {
+            self.spawn_group_send_rejected(waiter.jid, sent.skdm_devices.clone());
+            return;
+        }
         let Some(server) = node.get_attr("phash") else {
             return;
         };
@@ -2575,6 +2582,37 @@ impl Client {
                 let _ = futures::future::Abortable::new(scoped, abort).await;
             } else {
                 let _ = scoped.await;
+            }
+        }));
+    }
+
+    /// A group stanza acked with 420 (MessageNotAllowed) or 421
+    /// (StaleGroupAddressingMode). WA Web's `WAWebSendGroupSkmsgJob` returns
+    /// before `markHasSenderKey` on these codes and re-queries the group
+    /// (`sendQueryGroup`, a full query with no participant phash). The send
+    /// epilogue has already marked the SKDM recipients warm, so un-mark them
+    /// and drop the cached metadata: the next send then re-queries in full
+    /// and redistributes to the devices this stanza never reached.
+    fn spawn_group_send_rejected(self: &Arc<Self>, group: Jid, skdm_devices: Vec<Jid>) {
+        let client = Arc::clone(self);
+        self.runtime.spawn_detached(Box::pin(async move {
+            client.lock_group_metadata(&group).await.invalidate().await;
+            if skdm_devices.is_empty() {
+                return;
+            }
+            // The epilogue marks under this guard and the ack can only follow
+            // the write, so taking it orders the un-marking after the marking.
+            let _guard = client.group_distribution_lock(&group).await;
+            let group_str = group.to_string();
+            if let Err(e) = client
+                .set_sender_key_status_for_devices(&group_str, &skdm_devices, false, true)
+                .await
+            {
+                warn!(
+                    "Failed to un-mark sender key devices after a rejected send to {}: {e:?}",
+                    group.observe()
+                );
+                client.sender_key_device_cache.invalidate(&group_str).await;
             }
         }));
     }
@@ -3809,6 +3847,7 @@ mod tests {
             devices: Arc::new(wacore::send::ResolvedGroupDevices::new(Vec::new())),
             message_secret: None,
             addressing_mode: wacore::types::message::AddressingMode::Pn,
+            skdm_devices: Vec::new(),
         };
         client.set_generation_for_test(2, Ordering::Release);
         let ack = NodeBuilder::new("ack")

@@ -71,6 +71,9 @@ pub(crate) struct GroupSendSnapshot {
     pub(crate) devices: Arc<wacore::send::ResolvedGroupDevices>,
     pub(crate) message_secret: Option<[u8; 32]>,
     pub(crate) addressing_mode: AddressingMode,
+    /// Devices this stanza carried an SKDM to, marked warm right after the
+    /// write; a 420/421 ack un-marks them.
+    pub(crate) skdm_devices: Vec<Jid>,
 }
 
 pub(super) struct RepairPublication(pub Arc<futures::future::AbortHandle>);
@@ -592,6 +595,7 @@ mod tests {
             devices: Arc::new(wacore::send::ResolvedGroupDevices::new(Vec::new())),
             message_secret: None,
             addressing_mode: AddressingMode::Pn,
+            skdm_devices: Vec::new(),
         };
         let repair = client.repair_group_message(&group, "NOHISTORY", sent, generation, None);
         futures::pin_mut!(repair);

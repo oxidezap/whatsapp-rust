@@ -394,9 +394,10 @@ pub(crate) fn skdm_memo_entry_stale_term(
     None
 }
 
-/// SKDM update data — only populated for group sends, deferred until after
-/// send_node(). This matches WhatsApp Web which only calls markHasSenderKey()
-/// after server ACK.
+/// SKDM update data — only populated for group sends, applied right after
+/// send_node() returns, i.e. after the socket write and before the server ack.
+/// WA Web marks only after the ack and skips it on a 420/421 nack; here the
+/// marking is optimistic and the nack undoes it (`check_phash_against_ack`).
 struct SkdmUpdate {
     topology_generation: u64,
     group_info: std::sync::Arc<wacore::client::context::GroupRoutingInfo>,
@@ -2562,7 +2563,8 @@ impl Client {
 
     /// Update sender key device tracking after a successful group/status send.
     ///
-    /// Called AFTER `send_node()` succeeds (WA Web: `markHasSenderKey` after server ACK).
+    /// Called after `send_node()` writes the stanza, before its ack: a 420/421
+    /// nack undoes the marking (WA Web never marks on those acks).
     /// On full distribution, clears old state and marks the provided device list.
     /// On partial, marks only the specific SKDM recipients.
     ///
@@ -3595,6 +3597,10 @@ impl Client {
                                 } else {
                                     AddressingMode::Pn
                                 },
+                                skdm_devices: skdm_update
+                                    .as_ref()
+                                    .map(|update| update.devices.clone())
+                                    .unwrap_or_default(),
                             });
                     context.repair = Some(ScheduledAckRepair {
                         generation: send_generation,
@@ -3645,6 +3651,10 @@ impl Client {
                             } else {
                                 AddressingMode::Pn
                             },
+                            skdm_devices: skdm_update
+                                .as_ref()
+                                .map(|update| update.devices.clone())
+                                .unwrap_or_default(),
                         },
                     ),
                 );
@@ -5680,6 +5690,29 @@ mod tests {
             )
             .expect("valid node");
             self.client.handle_ack_response_arc(&Arc::new(node))
+        }
+
+        /// The server rejecting the stanza: an `<ack>` carrying `error`.
+        fn deliver_nack(&self, message_id: &str, code: &str) -> bool {
+            let node = NodeBuilder::new("ack")
+                .attr("class", "message")
+                .attr("id", message_id)
+                .attr("from", &self.group)
+                .attr("error", code)
+                .build();
+            self.client
+                .handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&node))
+        }
+
+        async fn member_has_sender_key(&self) -> Option<bool> {
+            let rows = self
+                .client
+                .persistence_manager
+                .get_sender_key_devices(&self.group.to_string())
+                .await
+                .unwrap();
+            crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&rows)
+                .device_has_key(&self.member.user, 0)
         }
 
         async fn send_text(&self, text: &str) {
@@ -12044,6 +12077,41 @@ mod tests {
             "a group send must not carry a DM exclude list"
         );
         assert!(!devices.devices.devices().is_empty());
+    }
+
+    /// WA Web (`WAWebSendGroupSkmsgJob`) returns before `markHasSenderKey`
+    /// when the ack carries 420 or 421: the stanza, SKDM included, was
+    /// rejected, so its recipients must be re-targeted by the next send.
+    #[tokio::test]
+    async fn a_rejected_group_send_unmarks_its_skdm_recipients() {
+        let fixture = GroupSendFixture::new().await;
+        let message_id = "GROUPSKDMNACK421";
+        fixture.send_with_id(message_id).await;
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "the cold send distributed and marked the member"
+        );
+
+        assert!(fixture.deliver_nack(message_id, "421"));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while fixture.member_has_sender_key().await == Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a 421-rejected SKDM must not leave its recipients marked"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            fixture
+                .client
+                .get_group_cache()
+                .get(&fixture.group)
+                .await
+                .is_none(),
+            "a stale addressing mode must force a full group re-query"
+        );
     }
 
     #[tokio::test]
