@@ -5884,11 +5884,15 @@ mod tests {
 
         /// The server rejecting the stanza: an `<ack>` carrying `error`.
         fn deliver_nack(&self, message_id: &str, code: &str) -> bool {
+            self.deliver_nack_in(message_id, "error", code)
+        }
+
+        fn deliver_nack_in(&self, message_id: &str, attr: &'static str, code: &str) -> bool {
             let node = NodeBuilder::new("ack")
                 .attr("class", "message")
                 .attr("id", message_id)
                 .attr("from", &self.group)
-                .attr("error", code)
+                .attr(attr, code)
                 .build();
             self.client
                 .handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&node))
@@ -12371,6 +12375,27 @@ mod tests {
             client.get_group_cache().get(&fixture.group).await.is_none(),
             "a stale addressing mode must force a full group re-query"
         );
+    }
+
+    /// `parse_ack` reads the rejection from `code` before `error`; the group
+    /// rollback must accept the same shapes.
+    #[tokio::test]
+    async fn a_code_only_rejection_also_unmarks() {
+        let fixture = GroupSendFixture::new().await;
+        let message_id = "GROUPSKDMNACKCODE";
+        fixture.send_with_id(message_id).await;
+        assert_eq!(fixture.member_has_sender_key().await, Some(true));
+
+        assert!(fixture.deliver_nack_in(message_id, "code", "420"));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while fixture.member_has_sender_key().await == Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a code-only 420 must un-mark too"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     /// A 420/421 for a stanza written on a previous connection says nothing

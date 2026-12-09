@@ -2477,8 +2477,9 @@ impl Client {
         waiter: PhashWaiter,
         group_devices: Option<crate::send::group_repair::GroupSendSnapshot>,
     ) {
+        // Same precedence as the scheduled path's `parse_ack`.
         if let Some(sent) = group_devices.as_ref()
-            && let Some(code) = node.get_attr("error")
+            && let Some(code) = node.get_attr("code").or_else(|| node.get_attr("error"))
             && matches!(code.as_str().as_ref(), "420" | "421")
         {
             if self.connection_generation.load(Ordering::Acquire) == sent.connection_generation {
