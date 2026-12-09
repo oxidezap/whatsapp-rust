@@ -93,6 +93,30 @@ fn lid_answer(request_id: &str, peer: &Jid, lid: Option<&str>) -> Node {
         .build()
 }
 
+/// A usync answer carrying a per-user `<lid>` error for `peer`: the server
+/// answered the IQ but refused this user, which is a failed lookup for the
+/// number, not an answered-empty mapping.
+fn lid_error_answer(request_id: &str, peer: &Jid) -> Node {
+    let lid_node = NodeBuilder::new("lid")
+        .children([NodeBuilder::new("error")
+            .attr("code", "500")
+            .attr("text", "server")
+            .build()])
+        .build();
+    NodeBuilder::new("iq")
+        .attr("id", request_id)
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list")
+                .children([NodeBuilder::new("user")
+                    .attr("jid", peer.to_string())
+                    .children([lid_node])
+                    .build()])
+                .build()])
+            .build()])
+        .build()
+}
+
 fn iq_error_answer(request_id: &str, code: &str, text: &str) -> Node {
     NodeBuilder::new("iq")
         .attr("id", request_id)
@@ -174,6 +198,23 @@ async fn cold_lid_query_reports_whether_the_server_answered() {
         &client,
         &request_id,
         &iq_error_answer(&request_id, "500", "server"),
+    )
+    .await;
+    assert_eq!(query.await.expect("query task"), ColdLidOutcome::Failed);
+
+    // Answered with a per-user error: still a failed lookup, never the
+    // answered-empty outcome the typed gate keys on.
+    let (client, transport, peer_pn) = pn_recipient_client(false).await;
+    let query = {
+        let client = client.clone();
+        let peer = peer_pn.clone();
+        tokio::spawn(async move { client.cold_query_lid_for_pn(&peer).await })
+    };
+    let request_id = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &request_id,
+        &lid_error_answer(&request_id, &peer_pn),
     )
     .await;
     assert_eq!(query.await.expect("query task"), ColdLidOutcome::Failed);
@@ -277,5 +318,96 @@ async fn pn_recipient_answered_no_lid_with_existing_session_proceeds() {
     assert!(
         result.is_ok(),
         "an existing PN session must keep the send working: {result:?}"
+    );
+}
+
+/// A per-user `<lid>` error is a failed lookup, so the sender keeps the PN
+/// fallback exactly like a whole-IQ failure instead of failing typed.
+#[tokio::test]
+async fn pn_recipient_lid_user_error_keeps_the_pn_fallback() {
+    let (client, transport, peer_pn) = pn_recipient_client(false).await;
+    let send = spawn_send(&client, peer_pn.clone(), "PN_LID_USER_ERROR");
+
+    let request_id = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &request_id,
+        &lid_error_answer(&request_id, &peer_pn),
+    )
+    .await;
+
+    // The fallback issues the prekey fetch in the PN namespace.
+    let fetch_iq = crate::test_utils::decode_sent_iq(&transport, 1).await;
+    assert_eq!(
+        fetch_iq.get().attrs().optional_string("xmlns").as_deref(),
+        Some("encrypt"),
+        "a per-user lookup error must still reach the prekey fetch"
+    );
+    let fetch_id = fetch_iq
+        .get()
+        .attrs()
+        .optional_string("id")
+        .expect("the prekey fetch carries an id")
+        .into_owned();
+    crate::test_utils::answer_iq(
+        &client,
+        &fetch_id,
+        &iq_error_answer(&fetch_id, "400", "bad-request"),
+    )
+    .await;
+
+    let err = send
+        .await
+        .expect("send task")
+        .expect_err("the fetch was refused");
+    assert!(
+        matches!(err, SendError::Iq(IqError::ServerError { code: 400, .. })),
+        "the fallback failure stays an IQ error, not RecipientNoLid: {err:?}"
+    );
+}
+
+/// The gate covers the whole fan-out: a session for the primary alone does
+/// not stop the companion's PN prekey fetch, so the typed failure fires.
+#[tokio::test]
+async fn pn_recipient_answered_no_lid_with_sessionless_companion_fails_typed() {
+    let (client, transport, peer_pn) = pn_recipient_client(false).await;
+    client
+        .update_device_list(wacore::store::traits::DeviceListRecord {
+            user: Arc::from(PEER_PN),
+            devices: [
+                wacore::store::traits::DeviceInfo::new(0, None),
+                wacore::store::traits::DeviceInfo::new(1, None),
+            ]
+            .into(),
+            timestamp: wacore::time::now_secs(),
+            phash: None,
+            raw_id: None,
+        })
+        .await
+        .unwrap();
+    crate::test_utils::seed_peer_session(&client, &peer_pn).await;
+
+    let send = spawn_send(&client, peer_pn.clone(), "PN_NO_LID_COMPANION");
+
+    let request_id = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &request_id,
+        &lid_answer(&request_id, &peer_pn, None),
+    )
+    .await;
+
+    let err = send
+        .await
+        .expect("send task")
+        .expect_err("a sessionless companion still needs the refused PN fetch");
+    assert!(
+        matches!(err, SendError::RecipientNoLid(ref jid) if *jid == peer_pn),
+        "expected RecipientNoLid, got {err:?}"
+    );
+    assert_eq!(
+        transport.sent_count(),
+        1,
+        "only the LID lookup IQ may be on the wire; no encrypt IQ was issued"
     );
 }

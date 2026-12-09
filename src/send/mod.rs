@@ -4305,6 +4305,12 @@ impl Client {
         // Best-effort: WA Web also catches and warns on failure
         match self.execute(spec).await {
             Ok(resp) => {
+                // A per-user `<lid>` error is a failed lookup for this
+                // number, not an answered-empty mapping: the parser returns
+                // it as an empty success unless the caller checks.
+                if resp.errored_jids.iter().any(|j| j.user == to.user) {
+                    return ColdLidOutcome::Failed;
+                }
                 let resolved = resp
                     .lid_mappings
                     .iter()
@@ -4511,18 +4517,31 @@ impl Client {
             // An answered LID lookup with no mapping leaves only a PN
             // session to establish, and the server refuses a prekey fetch
             // in the PN namespace. Fail typed here instead of spending
-            // that IQ. A failed lookup keeps the fallback below, and an
-            // existing PN session makes the ensure a no-op either way.
+            // that IQ. The lookup answer is re-checked against the cache
+            // because device resolution (or a concurrent send) may have
+            // learned the mapping since, and the gate covers the whole
+            // fan-out: one sessionless device is enough to spend the fetch.
+            // A failed lookup keeps the fallback below, and sessions for
+            // every fan-out device make the ensure a no-op either way.
             if cold_lid_outcome == Some(ColdLidOutcome::AnsweredNoLid)
-                && let Ok(false) = self
-                    .signal_cache
-                    .has_session(
-                        &to.to_non_ad().to_protocol_address(),
-                        &*device_snapshot.backend,
-                    )
-                    .await
+                && self.lid_pn_cache.get_current_lid(&to.user).await.is_none()
+                && addressing.encryption().iter().all(|j| j.is_pn())
             {
-                return Err(SendError::RecipientNoLid(to.to_non_ad()));
+                let mut needs_session = false;
+                for device in addressing.encryption() {
+                    if matches!(
+                        self.signal_cache
+                            .has_session(&device.to_protocol_address(), &*device_snapshot.backend,)
+                            .await,
+                        Ok(false)
+                    ) {
+                        needs_session = true;
+                        break;
+                    }
+                }
+                if needs_session {
+                    return Err(SendError::RecipientNoLid(to.to_non_ad()));
+                }
             }
             self.ensure_e2e_sessions_resolved(addressing.encryption())
                 .await?;
