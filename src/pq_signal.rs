@@ -201,7 +201,7 @@ impl Client {
             // yet): fetch now, full because the seed was invalidated, so
             // the reads below see the server's PQ values instead of the
             // registry defaults forever.
-            if let Err(error) = self.fetch_props().await {
+            if let Err(error) = self.fetch_initial_props().await {
                 log::warn!("PQ gate props fetch failed, treating PQ as off: {error}");
             }
         }

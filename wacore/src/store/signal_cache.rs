@@ -3927,11 +3927,15 @@ impl SignalStoreCache {
 
     /// The discard itself, under the flush lock so an in-flight flush
     /// snapshot lands before it and a stalled durable write stays ordered
-    /// ahead of any successor.
+    /// ahead of any successor. The sessions discard runs last: it is the
+    /// step that re-aligns the checkout generation, so a cancellation at
+    /// any earlier store still reads as owed and the next checkout
+    /// completes the whole discard instead of leaving identities or
+    /// sender keys resident behind a supposedly finished reset.
     async fn finish_discard(&self, incarnation: StoreIncarnation) {
         let _flush_guard = self.flush_gate().lock_arc().await;
         {
-            let mut sessions = self.sessions.lock().await;
+            let sessions = self.lock_sessions().await;
             let generation = self.session_recovery_generation.load(Ordering::Acquire);
             if sessions.checkout_generation == generation {
                 // Already discarded: a concurrent completer or the clear
@@ -3940,16 +3944,18 @@ impl SignalStoreCache {
                 // identities installed since.
                 return;
             }
-            let mut pending = self.pending_session_restores();
-            pending.clear();
-            self.has_pending_session_restores
-                .store(false, Ordering::Release);
-            sessions.discard(incarnation, generation);
         }
         self.identities.lock().await.clear();
         self.sender_keys.lock().await.discard(incarnation);
         self.has_pending_sender_key_distributions
             .store(false, Ordering::Release);
+        let mut sessions = self.lock_sessions().await;
+        let mut pending = self.pending_session_restores();
+        let generation = self.session_recovery_generation.load(Ordering::Acquire);
+        pending.clear();
+        self.has_pending_session_restores
+            .store(false, Ordering::Release);
+        sessions.discard(incarnation, generation);
     }
 
     /// Complete a discard a cancelled clear left pending, under the same
