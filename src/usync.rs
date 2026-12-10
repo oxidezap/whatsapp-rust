@@ -712,10 +712,15 @@ fn device_response_users(
 /// together. A LID mapping binds its two users into one unit, so a touch on
 /// either namespace drops the mapping and both users' device lists: the
 /// canonical record a list would publish under depends on the binding.
-/// Lists with no mapping in the response are single-user units. This is a
-/// partition of the same identifiers [`device_response_users`] unions, so
-/// per-unit checks cover exactly what the whole-response check covered.
-fn device_response_units<'a>(response: &'a DeviceListResponse) -> Vec<Vec<&'a str>> {
+/// `known_edges` carries bindings the local cache already knows but this
+/// response did not echo, so the same account is still guarded as one unit
+/// in the other namespace too. Lists with no echoed or known mapping are
+/// single-user units. With no `known_edges` this partitions exactly the
+/// identifiers [`device_response_users`] unions.
+fn device_response_units<'a>(
+    response: &'a DeviceListResponse,
+    known_edges: &'a [(String, String)],
+) -> Vec<Vec<&'a str>> {
     use std::collections::HashMap;
 
     fn find(parent: &mut [usize], mut node: usize) -> usize {
@@ -746,11 +751,16 @@ fn device_response_units<'a>(response: &'a DeviceListResponse) -> Vec<Vec<&'a st
     for list in &response.device_lists {
         intern(&mut index_of, &mut users, list.user.user.as_str());
     }
-    let mut mapping_indexes = Vec::with_capacity(response.lid_mappings.len());
+    let mut mapping_indexes = Vec::with_capacity(response.lid_mappings.len() + known_edges.len());
     for mapping in &response.lid_mappings {
         let phone = intern(&mut index_of, &mut users, mapping.phone_number.as_str());
         let lid = intern(&mut index_of, &mut users, mapping.lid.as_str());
         mapping_indexes.push((phone, lid));
+    }
+    for (user, alias) in known_edges {
+        let user = intern(&mut index_of, &mut users, user.as_str());
+        let alias = intern(&mut index_of, &mut users, alias.as_str());
+        mapping_indexes.push((user, alias));
     }
     let mut parent: Vec<usize> = (0..users.len()).collect();
     for (phone, lid) in mapping_indexes {
@@ -1009,6 +1019,11 @@ impl Client {
                 }
                 pending = Some(missing);
             }
+            // Refresh falls through with no `pending` subset: the next
+            // attempt re-queries every user, so a member published by an
+            // earlier attempt but invalidated during this flight is in the
+            // new response and subject to the same dropped-unit proof,
+            // instead of reading as an excused omission.
         }
         Err(DeviceSyncErrorKind::GroupRegistryRefreshConflict.into())
     }
@@ -1908,64 +1923,138 @@ impl Client {
             }
             // Group refresh publishes per account unit. A unit the topology
             // touched since the request started keeps whatever the concurrent
-            // publication wrote (the closing registry read below serves it),
-            // while untouched units publish from this answer. Dropping the
-            // touched units instead of the whole batch keeps a busy group
-            // from discarding every member's progress for one mover. Log
-            // overflow proves nothing about who moved, and a batch with no
-            // untouched unit has no progress to keep, so both still fail the
-            // CAS and the caller retries the query. Other modes keep the
-            // whole-response fence: an authoritative refresh must not serve
-            // a partial answer as complete.
+            // publication wrote, while untouched units publish from this
+            // answer. Dropping the touched units instead of the whole batch
+            // keeps a busy group from discarding every member's progress for
+            // one mover. Log overflow proves nothing about who moved, and a
+            // batch with no untouched unit has no progress to keep, so both
+            // still fail the CAS and the caller retries the query. Other
+            // modes keep the whole-response fence: an authoritative refresh
+            // must not serve a partial answer as complete.
+            //
+            // A touch alone does not prove the concurrent write left a
+            // record: an invalidation touches the member and leaves it
+            // absent. The closing registry read therefore re-proves every
+            // dropped unit that the caller asked for (see
+            // `dropped_group_users` below); a dropped unit still absent
+            // fails this attempt after the untouched units have committed,
+            // so the fetch loop retries it against a fresh authoritative
+            // answer instead of serving the partial view as complete.
+            // Users the server omitted, and users staging rejected, are not
+            // dropped units: they keep the pre-existing omitted/refused
+            // handling (previous record, then primary fallback) and never
+            // fail this gate.
+            //
+            // The mapping and registry guards held here serialize the
+            // generation read, the topology-log probe, the alias probes and
+            // the commit below against every registry and mapping writer,
+            // so no write can land between the fast check and publication.
             let mut filtered_response: Option<DeviceListResponse> = None;
             let mut filtered_prepared: Option<PreparedDeviceListIdentities> = None;
+            let mut dropped_group_users: Vec<Jid> = Vec::new();
             if let Some(generation) = topology_generation {
                 if mode == DeviceListApplyMode::GroupRefresh {
-                    let units = device_response_units(response);
-                    let candidates: Vec<_> = units
-                        .iter()
-                        .map(|unit| {
-                            crate::client::member_index::MemberIndex::from_users(
-                                unit.iter().copied(),
-                            )
-                        })
-                        .collect();
-                    let Some(touched) = self.device_topology.touched_since(generation, &candidates)
-                    else {
-                        return Ok(None);
-                    };
-                    if !touched.is_empty() && touched.iter().all(|&is_touched| is_touched) {
-                        return Ok(None);
-                    }
-                    if touched.iter().any(|&is_touched| is_touched) {
-                        let dropped: std::collections::HashSet<&str> = units
-                            .iter()
-                            .zip(&touched)
-                            .filter(|(_, is_touched)| **is_touched)
-                            .flat_map(|(unit, _)| unit.iter().copied())
-                            .collect();
-                        let mut filtered = response.clone();
-                        filtered
+                    // Fast path first: on the uncontended path the current
+                    // generation still equals the request stamp, so neither
+                    // the per-unit partition nor any per-member index is
+                    // built. A changed generation only earns the aggregate
+                    // check, which still publishes the whole batch when
+                    // every change missed this response (and its known
+                    // aliases). Per-unit state is built only for a batch a
+                    // change provably touched.
+                    if self.device_topology.current() != generation {
+                        let mut probe_users: Vec<&str> = response
                             .device_lists
-                            .retain(|list| !dropped.contains(list.user.user.as_str()));
-                        filtered.lid_mappings.retain(|mapping| {
-                            !dropped.contains(mapping.phone_number.as_str())
-                                && !dropped.contains(mapping.lid.as_str())
-                        });
-                        debug!(
-                            "group device-list refresh publishing {} of {} lists after a concurrent change",
-                            filtered.device_lists.len(),
-                            response.device_lists.len()
+                            .iter()
+                            .map(|list| list.user.user.as_str())
+                            .chain(response.lid_mappings.iter().flat_map(|mapping| {
+                                [mapping.phone_number.as_str(), mapping.lid.as_str()]
+                            }))
+                            .collect();
+                        probe_users.sort_unstable();
+                        probe_users.dedup();
+                        // Probe both directions rather than trusting each
+                        // identifier's namespace, matching the memo member
+                        // walk: a mapping missed here is a touch the
+                        // aggregate check could not prove unrelated.
+                        let mut known_edges: Vec<(String, String)> = Vec::new();
+                        let mut aggregate = crate::client::member_index::MemberIndex::builder(
+                            probe_users.len() * 2,
                         );
-                        filtered_prepared = Some(
-                            identities
-                                .prepared
+                        for user in &probe_users {
+                            aggregate.insert(user);
+                        }
+                        for user in &probe_users {
+                            if let Some(phone) =
+                                self.lid_pn_cache.get_phone_number_compact(user).await
+                            {
+                                aggregate.insert(&phone);
+                                known_edges.push(((*user).to_string(), phone.to_string()));
+                            }
+                            if let Some(lid) = self.lid_pn_cache.get_current_lid(user).await {
+                                aggregate.insert(&lid);
+                                known_edges.push(((*user).to_string(), lid.to_string()));
+                            }
+                        }
+                        if !self
+                            .device_topology
+                            .unchanged_for(generation, &aggregate.build())
+                        {
+                            let units = device_response_units(response, &known_edges);
+                            let candidates: Vec<_> = units
                                 .iter()
-                                .filter(|(user, _)| !dropped.contains(user.user.as_str()))
-                                .cloned()
-                                .collect(),
-                        );
-                        filtered_response = Some(filtered);
+                                .map(|unit| {
+                                    crate::client::member_index::MemberIndex::from_users(
+                                        unit.iter().copied(),
+                                    )
+                                })
+                                .collect();
+                            let Some(touched) =
+                                self.device_topology.touched_since(generation, &candidates)
+                            else {
+                                return Ok(None);
+                            };
+                            if !touched.is_empty() && touched.iter().all(|&is_touched| is_touched) {
+                                return Ok(None);
+                            }
+                            if touched.iter().any(|&is_touched| is_touched) {
+                                let dropped: std::collections::HashSet<&str> = units
+                                    .iter()
+                                    .zip(&touched)
+                                    .filter(|(_, is_touched)| **is_touched)
+                                    .flat_map(|(unit, _)| unit.iter().copied())
+                                    .collect();
+                                if let Some(users) = group_users {
+                                    dropped_group_users = users
+                                        .iter()
+                                        .filter(|user| dropped.contains(user.user.as_str()))
+                                        .cloned()
+                                        .collect();
+                                }
+                                let mut filtered = response.clone();
+                                filtered
+                                    .device_lists
+                                    .retain(|list| !dropped.contains(list.user.user.as_str()));
+                                filtered.lid_mappings.retain(|mapping| {
+                                    !dropped.contains(mapping.phone_number.as_str())
+                                        && !dropped.contains(mapping.lid.as_str())
+                                });
+                                debug!(
+                                    "group device-list refresh publishing {} of {} lists after a concurrent change",
+                                    filtered.device_lists.len(),
+                                    response.device_lists.len()
+                                );
+                                filtered_prepared = Some(
+                                    identities
+                                        .prepared
+                                        .iter()
+                                        .filter(|(user, _)| !dropped.contains(user.user.as_str()))
+                                        .cloned()
+                                        .collect(),
+                                );
+                                filtered_response = Some(filtered);
+                            }
+                        }
                     }
                 } else if !self
                     .device_topology
@@ -2209,9 +2298,30 @@ impl Client {
             drop(session_guards);
             if let Some(users) = group_users {
                 // Include omitted group users under the same publication guards.
-                let (devices, _) = self
+                let (devices, missing) = self
                     .get_devices_from_registry_batch_guarded(users.to_vec(), &registry_guard)
                     .await;
+                // A dropped unit is proven only by a record in this read:
+                // the concurrent publication wrote one, or an untouched
+                // unit's own publication did. An invalidation touched the
+                // unit and left nothing, so the attempt fails here, after
+                // the untouched units committed, and the fetch loop makes
+                // a fresh authoritative attempt for the missing users.
+                // Omitted and staging-rejected users are never in
+                // `dropped_group_users`, so their previous-record and
+                // primary-fallback handling below this read is unchanged.
+                if mode == DeviceListApplyMode::GroupRefresh
+                    && dropped_group_users.iter().any(|dropped| {
+                        missing.iter().any(|absent| {
+                            absent.user == dropped.user && absent.server == dropped.server
+                        })
+                    })
+                {
+                    debug!(
+                        "group device-list refresh retrying after a dropped member stayed absent"
+                    );
+                    return Ok(None);
+                }
                 Ok(Some(devices))
             } else {
                 Ok(Some(devices))
@@ -3828,7 +3938,7 @@ mod tests {
     }
 
     /// Build a signed-list fixture with one chosen companion device.
-    fn adv_wire_response_with_device(
+    pub(super) fn adv_wire_response_with_device(
         user: &Jid,
         signature: Vec<u8>,
         companion: u16,

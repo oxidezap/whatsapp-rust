@@ -2689,6 +2689,11 @@ impl Client {
                 {
                     members.insert(&pn.user);
                 }
+                if let Some(lid) =
+                    group_info.and_then(|info| info.lid_user_for_phone_user(&device.user))
+                {
+                    members.insert(lid);
+                }
                 if device.is_lid()
                     && let Some(alias) = self.lid_pn_cache.get_phone_number(&device.user).await
                 {
