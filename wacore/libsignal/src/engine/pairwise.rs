@@ -7,6 +7,7 @@
 //! appended to the X3DH transcript and the HKDF info becomes
 //! [`PQXDH_INFO`]. The resulting session is version 4. Everything after
 //! session setup is the classic Double Ratchet.
+use crate::curve::montgomery::PreKeyBaseKey;
 use crate::engine::{
     CryptoProvider, Engine, Error, RandomSource, Result,
     crypto::{authenticate, root_step},
@@ -405,13 +406,13 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
         input: &[u8],
         base_key: [u8; 32],
     ) -> Result<Vec<u8>> {
-        self.decrypt_selected(record, input, Some(base_key))
+        self.decrypt_selected(record, input, Some(&PreKeyBaseKey::new(&base_key)))
     }
     fn decrypt_selected(
         &mut self,
         record: &mut SessionRecord,
         input: &[u8],
-        selection: Option<[u8; 32]>,
+        selection: Option<&PreKeyBaseKey<'_>>,
     ) -> Result<Vec<u8>> {
         let message = SignalMessageView::decode(input)?;
         let mut failure = Error::MissingKey;
@@ -436,7 +437,7 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
         &mut self,
         record: &mut SessionRecord,
         message: &SignalMessageView<'_>,
-        selection: Option<[u8; 32]>,
+        selection: Option<&PreKeyBaseKey<'_>>,
         mut failure: Error,
     ) -> Result<Vec<u8>> {
         for index in 0..record.previous.len() {
@@ -535,13 +536,15 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
         // WASignalCipher.findMatchingSession matches on the base key alone:
         // a PQXDH session is version 4, but a sender with its PQ gate off
         // frames the same session's messages as version 3.
+        let base_key = PreKeyBaseKey::new(&wrapper.base_key);
         let mut existing = record.current.as_ref().is_some_and(|s| {
-            s.remote_identity == wrapper.identity && s.matches_prekey_base(&wrapper.base_key)
+            s.remote_identity == wrapper.identity && base_key.matches(s.alice_base_key.as_ref())
         });
         if !existing {
             for archive in &record.previous {
                 let s = archive.decode()?;
-                if s.remote_identity == wrapper.identity && s.matches_prekey_base(&wrapper.base_key)
+                if s.remote_identity == wrapper.identity
+                    && base_key.matches(s.alice_base_key.as_ref())
                 {
                     existing = true;
                     break;
@@ -636,8 +639,8 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
     }
 }
 
-fn matches_selection(session: &SessionState, selection: Option<[u8; 32]>) -> bool {
-    selection.is_none_or(|base| session.matches_prekey_base(&base))
+fn matches_selection(session: &SessionState, selection: Option<&PreKeyBaseKey<'_>>) -> bool {
+    selection.is_none_or(|base| base.matches(session.alice_base_key.as_ref()))
 }
 
 #[cfg(test)]

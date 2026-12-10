@@ -345,20 +345,20 @@ fn canonical_check_accepts_prime_order_points_only() {
 }
 #[test]
 fn prekey_base_key_comparison_preserves_nonzero_field_equivalence() {
-    use super::montgomery::MontgomeryPoint;
+    use super::montgomery::PreKeyBaseKey;
 
     let mut base = [0; 32];
     base[0] = 9;
     let mut equivalent = [0xff; 32];
     equivalent[0] = 0xf6;
     equivalent[31] = 0x7f;
-    assert!(MontgomeryPoint::same_prekey_base_key(&base, &equivalent));
-    assert!(!MontgomeryPoint::same_prekey_base_key(
-        &base,
-        &MontgomeryPoint::mul_base_clamped([42; 32]).to_bytes(),
-    ));
+    let selected = PreKeyBaseKey::new(&base);
+    assert!(selected.matches(Some(&equivalent)));
+    assert!(!selected.matches(Some(
+        &MontgomeryPoint::mul_base_clamped([42; 32]).to_bytes()
+    )));
 
     let mut low_order = [0; 32];
     low_order[0] = 1;
-    assert!(!MontgomeryPoint::same_prekey_base_key(&[0; 32], &low_order));
+    assert!(!PreKeyBaseKey::new(&[0; 32]).matches(Some(&low_order)));
 }
