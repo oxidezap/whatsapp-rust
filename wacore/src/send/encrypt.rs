@@ -125,6 +125,9 @@ pub struct EncryptedDevice {
     /// `pkmsg` or `msg`.
     pub enc_type: &'static str,
     pub is_prekey: bool,
+    /// The session scope selected for this device was its PQ session; the
+    /// `<enc>` carries `session_type="pq"` only then.
+    pub pq_session: bool,
     pub ciphertext: Vec<u8>,
 }
 
@@ -285,6 +288,7 @@ enum SessionOutcome {
 struct EncryptOneResult {
     enc_type: &'static str,
     is_prekey: bool,
+    pq_session: bool,
     ciphertext: Vec<u8>,
 }
 
@@ -434,6 +438,7 @@ async fn encrypt_one_device(
                 Ok(Some(EncryptOneResult {
                     enc_type,
                     is_prekey,
+                    pq_session: crate::types::jid::is_pq_session_address(addr),
                     ciphertext: encrypted_payload.into_serialized(),
                 })),
             )
@@ -469,6 +474,7 @@ fn push_raw_result(
                 device_jid,
                 enc_type: one.enc_type,
                 is_prekey: one.is_prekey,
+                pq_session: one.pq_session,
                 ciphertext: one.ciphertext,
             });
         }
@@ -504,8 +510,9 @@ fn encrypted_device_to_participant_node(
     // decrypt failures, so the builder's empty default spilled to the heap
     // mid-insert; the count is known here, so the one allocation that case
     // still needs is made once, at the right size.
+    let pq = one.pq_session;
     let mut enc_attrs = AttrsVec::with_capacity(
-        2 + usize::from(mediatype.is_some()) + usize::from(hide_decrypt_fail),
+        2 + usize::from(mediatype.is_some()) + usize::from(hide_decrypt_fail) + usize::from(pq),
     );
     enc_attrs.push((Cow::Borrowed("v"), stanza::ENC_VERSION.into()));
     enc_attrs.push((Cow::Borrowed("type"), one.enc_type.into()));
@@ -516,6 +523,12 @@ fn encrypted_device_to_participant_node(
     }
     if hide_decrypt_fail {
         enc_attrs.push((Cow::Borrowed("decrypt-fail"), "hide".into()));
+    }
+    if pq {
+        enc_attrs.push((
+            Cow::Borrowed("session_type"),
+            stanza::PQ_SESSION_TYPE.into(),
+        ));
     }
     let enc_node = Node {
         tag: Cow::Borrowed("enc"),
@@ -634,10 +647,18 @@ pub async fn encrypt_for_devices_into(
     mediatype: Option<&str>,
     participant_nodes: &mut Vec<Node>,
     signal_addresses: Option<&[Jid]>,
+    pq_fanout: bool,
 ) -> Result<EncryptFanoutSummary, SessionSetupError> {
-    let plan =
-        ensure_sessions_for_devices_resolved(runtime, stores, resolver, devices, signal_addresses)
-            .await?;
+    let plan = ensure_sessions_for_devices_scoped(
+        runtime,
+        stores,
+        resolver,
+        devices,
+        signal_addresses,
+        crate::client::context::SessionLockGuard::none(),
+        pq_fanout,
+    )
+    .await?;
     let RawEncryptAttempt {
         result: raw,
         first_error,
@@ -890,6 +911,32 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
     signal_addresses: Option<&[Jid]>,
     session_guard: crate::client::context::SessionLockGuard,
 ) -> Result<SessionPlan, SessionSetupError> {
+    ensure_sessions_for_devices_scoped(
+        runtime,
+        stores,
+        resolver,
+        devices,
+        signal_addresses,
+        session_guard,
+        false,
+    )
+    .await
+}
+
+/// [`ensure_sessions_for_devices_guarded`] for a 1:1 fan-out that may use
+/// PQ sessions. With `pq_fanout`, a device's existing PQ session wins over
+/// its classic one (`WAWebPQSessionScope.resolvePqSendScope`). Sessions this
+/// fan-out creates itself stay classic: the host builds PQ sessions before
+/// the fan-out, from bundles fetched with `pqsupport`.
+async fn ensure_sessions_for_devices_scoped(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    devices: &[Jid],
+    signal_addresses: Option<&[Jid]>,
+    session_guard: crate::client::context::SessionLockGuard,
+    pq_fanout: bool,
+) -> Result<SessionPlan, SessionSetupError> {
     // A list that is not parallel to `devices` cannot be indexed by device;
     // resolving per device is always correct, so that is the fallback in
     // every build rather than a debug-only assertion that would make a
@@ -969,6 +1016,25 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
     let mut effective_addresses = SmallVec::with_capacity(devices.len());
 
     for (idx, device_jid) in devices.iter().enumerate() {
+        if pq_fanout {
+            let encryption_jid = lid_upgrades[idx].as_deref().unwrap_or(device_jid);
+            if let Some(pq_address) = crate::types::jid::pq_send_address(encryption_jid)
+                && has_session_or_report(stores.session_store, &pq_address, resolver, devices)
+                    .await?
+            {
+                if let Some(lid_jid) = lid_upgrades[idx].as_deref() {
+                    record_encryption_override(
+                        &mut encryption_overrides,
+                        devices.len(),
+                        idx,
+                        lid_jid.clone(),
+                    );
+                }
+                effective_addresses.push(pq_address);
+                continue;
+            }
+        }
+
         // WhatsApp Web's SignalAddress.toString() normalizes PN → LID before
         // creating signal addresses. We do the same: check LID session FIRST.
         // This prevents using stale PN sessions when a newer LID session exists.
@@ -1189,6 +1255,16 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
                             error: None,
                         });
                         continue;
+                    };
+
+                    // These sessions are classic; a Kyber key the server sent
+                    // anyway must not turn one into a PQXDH session.
+                    let classic;
+                    let bundle = if bundle.has_kyber_pre_key() {
+                        classic = bundle.clone().without_kyber_pre_key();
+                        &classic
+                    } else {
+                        bundle
                     };
 
                     // No UntrustedIdentity recovery: WA Web's isTrustedIdentity is
@@ -1582,6 +1658,35 @@ mod participant_node_tests {
     use wacore_binary::Jid;
     use wacore_binary::node::NodeContent;
 
+    /// The marker follows the session scope selected for the send: a
+    /// version-4 ciphertext from a classic session at the ordinary address
+    /// carries none, and a PQ-scoped send carries it.
+    #[test]
+    fn pq_scope_marks_the_enc_node_not_the_version_byte() {
+        let session_type = |pq_session: bool, ciphertext: Vec<u8>| {
+            let one = EncryptedDevice {
+                device_jid: Jid::lid_device("100000000000001".to_owned(), 3),
+                enc_type: "pkmsg",
+                is_prekey: true,
+                pq_session,
+                ciphertext,
+            };
+            let to_node = encrypted_device_to_participant_node(one, Some("image"), true);
+            let Some(NodeContent::Nodes(children)) = to_node.content else {
+                panic!("a `<to>` node carries its `<enc>` child");
+            };
+            children[0]
+                .as_node_ref()
+                .attrs()
+                .optional_string("session_type")
+                .map(|value| value.into_owned())
+        };
+        assert_eq!(session_type(true, vec![0x44, 1, 2]).as_deref(), Some("pq"));
+        assert_eq!(session_type(false, vec![0x44, 1, 2]), None);
+        assert_eq!(session_type(false, vec![0x33, 1, 2]), None);
+        assert_eq!(session_type(false, vec![]), None);
+    }
+
     /// The per-device ciphertext is the largest buffer the fan-out touches, and
     /// it is handed straight to the `<enc>` node. `NodeBuilder::bytes` takes an
     /// `impl Into<Vec<u8>>`, which is a no-op for the `Vec<u8>` it is given.
@@ -1595,6 +1700,7 @@ mod participant_node_tests {
             device_jid: Jid::lid_device("100000000000001".to_owned(), 3),
             enc_type: "msg",
             is_prekey: false,
+            pq_session: false,
             ciphertext,
         };
 

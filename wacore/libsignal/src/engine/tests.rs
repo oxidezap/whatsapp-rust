@@ -87,7 +87,7 @@ fn malformed_selected_cbc_lengths_do_not_advance_pairwise_or_group_state() {
 fn prekey_wrapper_errors_follow_provider_errors_and_never_publish_state() {
     let mut random = Deterministic(1859);
     let (session, _, _) = peers(&mut Engine::new(&RustCrypto, &mut random), true);
-    for unsupported in [false, true] {
+    for half_kyber in [false, true] {
         let mut invalid = session.clone();
         let pending = invalid
             .current
@@ -97,9 +97,13 @@ fn prekey_wrapper_errors_follow_provider_errors_and_never_publish_state() {
             .as_mut()
             .unwrap();
         let pending = std::sync::Arc::make_mut(pending);
-        pending.signed_pre_key_id = None;
-        if unsupported {
+        if half_kyber {
+            // A Kyber ID without its ciphertext cannot form a PQXDH wrapper,
+            // even with the signed prekey ID in place.
+            assert!(pending.signed_pre_key_id.is_some());
             pending.kyber_pre_key_id = Some(1);
+        } else {
+            pending.signed_pre_key_id = None;
         }
         let before = encode_session_record(&invalid);
         let provider = FailingMac::new(3);
@@ -111,11 +115,7 @@ fn prekey_wrapper_errors_follow_provider_errors_and_never_publish_state() {
         assert_eq!(encode_session_record(&invalid), before);
         assert_eq!(
             Engine::new(&RustCrypto, &mut random).encrypt(&mut invalid, b"synthetic"),
-            Err(if unsupported {
-                Error::Version
-            } else {
-                Error::MissingKey
-            })
+            Err(Error::MissingKey)
         );
         assert_eq!(encode_session_record(&invalid), before);
     }
@@ -349,6 +349,7 @@ fn peers(
         remote_signed_pre_key_id: 3,
         remote_signed_pre_key_signature: signature,
         remote_one_time_pre_key: otp.as_ref().map(|key| (4, key.public)),
+        remote_kyber_pre_key: None,
         base_key: ephemeral.clone(),
     };
     let responder = ResponderParameters {
@@ -359,6 +360,7 @@ fn peers(
         remote_identity: alice.public,
         remote_base_key: ephemeral.public,
         remote_registration: 11,
+        local_kyber_pre_key: None,
     };
     let mut outgoing = SessionRecord::default();
     outgoing.install(engine.initialize_initiator(&initiator).unwrap());
@@ -695,4 +697,140 @@ fn fresh_dh_cannot_publish_with_the_previous_chain_commitment() {
     assert_eq!(encode_session_record(&alice), snapshot);
     alice.reservation.mark_committed();
     assert!(engine.encrypt(&mut alice, b"durable private key").is_ok());
+}
+
+/// Alice's PQXDH session with Bob, and the parameters Bob needs for the
+/// first prekey message.
+fn pq_peers(
+    engine: &mut Engine<'_, RustCrypto, Deterministic>,
+) -> (SessionRecord, Vec<u8>, ResponderParameters) {
+    let alice = engine.generate_key_pair().unwrap();
+    let bob = engine.generate_key_pair().unwrap();
+    let signed = engine.generate_key_pair().unwrap();
+    let ephemeral = engine.generate_key_pair().unwrap();
+    let signature = engine
+        .crypto
+        .sign(&bob.private, &tagged_key(&signed.public), engine.random)
+        .unwrap();
+    let seed = kem::generate_seed(engine.random).unwrap();
+    let kyber_public = kem::public_key(&seed).to_vec();
+    let kyber_signature = engine
+        .crypto
+        .sign(&bob.private, &kyber_public, engine.random)
+        .unwrap();
+    let initiator = InitiatorParameters {
+        local_identity: alice.clone(),
+        local_registration: 11,
+        remote_identity: bob.public,
+        remote_registration: 22,
+        remote_signed_pre_key: signed.public,
+        remote_signed_pre_key_id: 3,
+        remote_signed_pre_key_signature: signature,
+        remote_one_time_pre_key: None,
+        remote_kyber_pre_key: Some(RemoteKyberPreKey {
+            id: 5,
+            public: kyber_public,
+            signature: kyber_signature,
+        }),
+        base_key: ephemeral.clone(),
+    };
+    let mut outgoing = SessionRecord::default();
+    outgoing.install(engine.initialize_initiator(&initiator).unwrap());
+    reserve(&mut outgoing);
+    assert_eq!(outgoing.current.as_ref().unwrap().version, 4);
+    let first = engine.encrypt(&mut outgoing, b"first").unwrap();
+    let ciphertext = PreKeySignalMessageView::decode(&first)
+        .unwrap()
+        .kyber_ciphertext
+        .unwrap()
+        .to_vec();
+    let responder = ResponderParameters {
+        local_identity: bob,
+        local_registration: 22,
+        local_signed_pre_key: signed,
+        local_one_time_pre_key: None,
+        remote_identity: alice.public,
+        remote_base_key: ephemeral.public,
+        remote_registration: 11,
+        local_kyber_pre_key: Some(LocalKyberPreKey { seed, ciphertext }),
+    };
+    (outgoing, first, responder)
+}
+
+/// WA Web frames a v4 session's messages as 0x33, without Kyber fields, when
+/// its PQ gate is off (`WASignalCipher`). The receiver matches the session by
+/// base key and accepts either version byte, because the MAC covers it.
+#[test]
+fn v4_session_accepts_messages_framed_as_version_3() {
+    let mut rng = Deterministic(0x5051);
+    let mut e = Engine::new(&RustCrypto, &mut rng);
+    let (mut alice, first, mut p) = pq_peers(&mut e);
+    let mut bob = SessionRecord::default();
+    assert_eq!(e.decrypt_pre_key(&mut bob, &first, &p).unwrap(), b"first");
+    assert_eq!(bob.current.as_ref().unwrap().version, 4);
+
+    // A second prekey message framed as v3 needs no Kyber key: it matches
+    // the stored session by base key.
+    p.local_kyber_pre_key = None;
+    {
+        let state = alice.current.as_mut().unwrap();
+        state.version = 3;
+        let pending = std::sync::Arc::make_mut(state.pending_pre_key.as_mut().unwrap());
+        pending.kyber_pre_key_id = None;
+        pending.kyber_ciphertext = None;
+    }
+    let second = e.encrypt(&mut alice, b"second").unwrap();
+    assert_eq!(second[0], 0x33);
+    assert_eq!(
+        PreKeySignalMessageView::decode(&second)
+            .unwrap()
+            .kyber_ciphertext,
+        None
+    );
+    assert_eq!(e.decrypt_pre_key(&mut bob, &second, &p).unwrap(), b"second");
+    assert_eq!(bob.current.as_ref().unwrap().version, 4);
+
+    // Bob replies as v4; Alice, still on her v3-framed copy, accepts it.
+    reserve(&mut bob);
+    let reply = e.encrypt(&mut bob, b"reply").unwrap();
+    assert_eq!(reply[0], 0x44);
+    assert_eq!(e.decrypt(&mut alice, &reply).unwrap(), b"reply");
+    reserve(&mut alice);
+    let legacy = e.encrypt(&mut alice, b"legacy").unwrap();
+    assert_eq!(legacy[0], 0x33);
+    assert_eq!(e.decrypt(&mut bob, &legacy).unwrap(), b"legacy");
+}
+
+/// A first prekey message whose Kyber ciphertext differs from the one the
+/// caller loaded the key for, or that lacks one, never builds a session.
+#[test]
+fn kyber_fields_must_match_the_loaded_key() {
+    let mut rng = Deterministic(0x5052);
+    let mut e = Engine::new(&RustCrypto, &mut rng);
+    let (_, first, p) = pq_peers(&mut e);
+    let mut without = p.clone();
+    without.local_kyber_pre_key = None;
+    let mut bob = SessionRecord::default();
+    assert_eq!(
+        e.decrypt_pre_key(&mut bob, &first, &without),
+        Err(Error::MissingKey)
+    );
+    let mut other = p.clone();
+    other.local_kyber_pre_key.as_mut().unwrap().ciphertext[0] ^= 1;
+    assert_eq!(
+        e.decrypt_pre_key(&mut bob, &first, &other),
+        Err(Error::MissingKey)
+    );
+    assert!(bob.current.is_none());
+    // A forged ciphertext that reaches decapsulation yields another secret
+    // (implicit rejection), which then fails the MAC.
+    let mut forged = first.clone();
+    let view = PreKeySignalMessageView::decode(&first).unwrap();
+    let offset = view.kyber_ciphertext.unwrap().as_ptr() as usize - first.as_ptr() as usize;
+    forged[offset] ^= 1;
+    let mut forged_p = p.clone();
+    forged_p.local_kyber_pre_key.as_mut().unwrap().ciphertext[0] ^= 1;
+    assert!(e.decrypt_pre_key(&mut bob, &forged, &forged_p).is_err());
+    assert!(bob.current.is_none());
+    assert_eq!(e.decrypt_pre_key(&mut bob, &first, &p).unwrap(), b"first");
 }

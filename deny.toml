@@ -9,7 +9,16 @@ version = 2
 # Vulnerabilities are fixed by upgrading. A vulnerability exception requires
 # the affected operation is structurally unreachable in this workspace and no
 # fixed dependency exists; the exact boundary must be recorded beside it.
-ignore = []
+ignore = [
+    # proc-macro-error2 is unmaintained, not vulnerable. Its only path is
+    # libcrux-intrinsics -> core-models -> hax-lib-macros 0.3.7, and
+    # libcrux-intrinsics declares core-models under `cfg(hax)`, the cfg set
+    # only by libcrux's own formal-verification toolchain. No build of this
+    # workspace compiles it: `cargo tree -i proc-macro-error2` prints nothing,
+    # only `--target all` shows it. Drop this when core-models moves off
+    # hax-lib 0.3.
+    { id = "RUSTSEC-2026-0173", reason = "only reachable through libcrux-intrinsics' cfg(hax) dependency, which no build compiles" },
+]
 
 [licenses]
 version = 2
@@ -111,6 +120,24 @@ skip = [
     { name = "cpufeatures", version = "=0.2.17" },
     { name = "windows-sys", version = "=0.52.0" },
 
+    # libcrux-ml-kem 0.0.12 (ML-KEM-1024 for PQXDH) is on hax-lib 0.4. The
+    # 0.3 line comes from core-models 0.0.7, which libcrux-intrinsics 0.0.10
+    # declares only under `cfg(hax)`, libcrux's formal-verification build.
+    # No build of this workspace compiles it (`cargo tree -i hax-lib@0.3.7`
+    # prints nothing without `--target all`), and no libcrux release has a
+    # core-models on hax-lib 0.4 yet. Older libcrux-ml-kem 0.0.10 unifies on
+    # hax-lib 0.3.7 instead but splits shlex the same way through a
+    # `cfg(valgrind_ct_test)` dependency, so it trades one cfg-only duplicate
+    # for another. Collapses when core-models upgrades.
+    { name = "hax-lib", version = "=0.3.7" },
+    { name = "hax-lib-macros", version = "=0.3.7" },
+    { name = "hax-lib-macros-types", version = "=0.3.7" },
+
+    # Host-oracle tooling and pinned Wasmtime/unwasm use different wasm-tools
+    # lines. Only the host-tooling audit sees both; the shipped graph links
+    # neither duplicate. Collapses when Wasmtime and unwasm move up.
+    { name = "wasm-encoder", version = "=0.254.2" },
+    { name = "wasmparser", version = "=0.254.2" },
 ]
 
 [sources]

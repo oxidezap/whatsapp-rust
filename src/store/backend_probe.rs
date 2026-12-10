@@ -91,6 +91,7 @@ macro_rules! forward_domains {
                 fn get_session<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<Bytes>>;
                 fn put_session<'s, 'a, 'b>(this: &'s Self, address: &'a str, session: &'b [u8]) -> Result<()>;
                 fn put_sessions_batch<'s, 'a>(this: &'s Self, sessions: &'a [(Arc<str>, Bytes)]) -> Result<()>;
+                fn put_sessions_and_retire_kyber_prekeys<'s, 'a, 'b>(this: &'s Self, sessions: &'a [(Arc<str>, Bytes)], consumed: &'b [u32]) -> Result<()>;
                 fn get_sessions_batch<'s, 'a>(this: &'s Self, addresses: &'a [Arc<str>]) -> Result<Vec<(Arc<str>, Bytes)>>;
                 fn delete_session<'s, 'a>(this: &'s Self, address: &'a str) -> Result<()>;
                 fn delete_sessions_batch<'s, 'a>(this: &'s Self, addresses: &'a [Arc<str>]) -> Result<()>;
@@ -114,6 +115,22 @@ macro_rules! forward_domains {
                 fn get_sender_key<'s, 'a>(this: &'s Self, address: &'a str) -> Result<Option<Vec<u8>>>;
                 fn delete_sender_key<'s, 'a>(this: &'s Self, address: &'a str) -> Result<()>;
                 fn delete_sender_keys_batch<'s, 'a>(this: &'s Self, addresses: &'a [Arc<str>]) -> Result<()>;
+                fn store_kyber_prekeys<'s, 'a>(this: &'s Self, keys: &'a [KyberPreKeyRow]) -> Result<()>;
+                fn load_kyber_prekey<'s>(this: &'s Self, id: u32) -> Result<Option<KyberPreKeyRow>>;
+                fn mark_kyber_prekeys_uploaded<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<()>;
+                fn remove_kyber_prekeys<'s, 'a>(this: &'s Self, ids: &'a [u32]) -> Result<()>;
+                fn load_latest_kyber_last_resort<'s>(this: &'s Self, uploaded: bool) -> Result<Option<KyberPreKeyRow>>;
+                fn reserve_kyber_prekey_ids<'s>(this: &'s Self, count: u32) -> Result<u32>;
+                fn load_kyber_set_plan<'s>(this: &'s Self) -> Result<Option<wacore::store::traits::KyberSetPlan>>;
+                fn set_kyber_set_plan<'s>(this: &'s Self, plan: Option<wacore::store::traits::KyberSetPlan>) -> Result<()>;
+                fn load_pq_migrated<'s>(this: &'s Self) -> Result<bool>;
+                fn set_pq_migrated<'s>(this: &'s Self, migrated: bool) -> Result<()>;
+            }
+            fn supports_atomic_kyber_retirement(&self) -> bool {
+                self.backend.supports_atomic_kyber_retirement()
+            }
+            fn supports_kyber_prekeys(&self) -> bool {
+                self.backend.supports_kyber_prekeys()
             }
         }
         impl AppSyncStore for $owner {

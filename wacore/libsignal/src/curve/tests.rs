@@ -273,3 +273,73 @@ fn fixed_base_selection_preserves_every_signed_digit() {
         }
     }
 }
+
+/// `WACryptoCurveKeyCanonicalCheck`: a PQXDH base key must be a field
+/// element below p whose point has prime order L.
+#[test]
+fn canonical_check_accepts_prime_order_points_only() {
+    use super::is_canonical_public_key;
+    let mut base = [0u8; 32];
+    base[0] = 9;
+    assert!(is_canonical_public_key(&base));
+    for seed in 0u8..32 {
+        let public = MontgomeryPoint::mul_base_clamped([seed; 32]).to_bytes();
+        assert!(is_canonical_public_key(&public), "seed {seed}");
+    }
+
+    // Low-order points from the libsodium blocklist, and field encodings at
+    // or above p = 2^255 - 19.
+    let order_eight: [[u8; 32]; 2] = [
+        [
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ],
+        [
+            0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83,
+            0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd,
+            0xd0, 0x9f, 0x11, 0x57,
+        ],
+    ];
+    let zero = [0u8; 32];
+    let mut one = [0u8; 32];
+    one[0] = 1;
+    let mut p = [0xffu8; 32];
+    p[0] = 0xed;
+    p[31] = 0x7f;
+    let mut p_plus_one = p;
+    p_plus_one[0] = 0xee;
+    let mut nine_plus_p = p;
+    nine_plus_p[0] = 0xed + 9;
+    let mut high_bit = base;
+    high_bit[31] |= 0x80;
+    for bad in [
+        zero,
+        one,
+        order_eight[0],
+        order_eight[1],
+        p,
+        p_plus_one,
+        nine_plus_p,
+        high_bit,
+        [0xff; 32],
+    ] {
+        assert!(!is_canonical_public_key(&bad), "{bad:02x?}");
+    }
+
+    // A prime-order point plus an order-8 point has mixed order.
+    let torsion = MontgomeryPoint(order_eight[0]).to_edwards(0).unwrap();
+    assert!(torsion.is_small_order());
+    let mixed = EdwardsPoint::vartime_double_scalar_mul_basepoint(
+        &Scalar::from_bytes_mod_order(one),
+        &torsion,
+        &Scalar::from_bytes_mod_order([5; 32]),
+    )
+    .to_montgomery()
+    .to_bytes();
+    assert!(!is_canonical_public_key(&mixed));
+    let prime = EdwardsPoint::mul_base(&Scalar::from_bytes_mod_order([5; 32]))
+        .to_montgomery()
+        .to_bytes();
+    assert!(is_canonical_public_key(&prime));
+}

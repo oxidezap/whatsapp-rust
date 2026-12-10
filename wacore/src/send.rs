@@ -34,6 +34,11 @@ pub(crate) mod stanza {
     pub const ENC_TYPE_PKMSG: &str = "pkmsg";
     pub const ENC_TYPE_SKMSG: &str = "skmsg";
     pub const MSG_TYPE_PAY: &str = "pay";
+    /// `<enc session_type>` of a message encrypted in a PQ session. The
+    /// marker follows the session scope selected for the send, not the
+    /// ciphertext version byte: a classic session stored at the ordinary
+    /// address also produces version-4 ciphertexts and must not be marked.
+    pub const PQ_SESSION_TYPE: &str = "pq";
 }
 
 /// Type-safe `<message type="...">` value for the send-time override.

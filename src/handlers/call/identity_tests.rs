@@ -395,7 +395,12 @@ async fn reconnect_and_disabled_fetch_respect_cached_privacy() {
     assert!(
         client
             .ab_props
-            .apply_props_for_generation(1, true, std::iter::empty())
+            .apply_props_for_generation(
+                1,
+                client.ab_props.interest_revision(),
+                true,
+                std::iter::empty()
+            )
             .await
             .is_some()
     );
