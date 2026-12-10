@@ -508,6 +508,7 @@ pub use client::{
 pub use client::{MappingLearningError, MappingStoreError};
 pub use client::{NodeFilter, NodeWaiter};
 pub use history_sync::HistorySyncError;
+pub use inbound_queue::AckQueueLimits;
 pub use pdo::PdoError;
 pub use types::connect_admission::ConnectAdmission;
 pub use types::decrypt_failure_admission::{

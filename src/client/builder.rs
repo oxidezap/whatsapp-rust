@@ -103,6 +103,8 @@ pub enum ClientBuilderError {
     MissingHttpClient,
     #[error("background saver interval must be greater than zero")]
     InvalidBackgroundSaverInterval,
+    #[error("ack queue limits must be at least the defaults and at most 65536 items")]
+    InvalidAckQueueLimits,
     #[cfg(feature = "plugins")]
     #[cfg_attr(docsrs, doc(cfg(feature = "plugins")))]
     #[error("plugin install timeout must be greater than zero")]
@@ -178,6 +180,8 @@ pub struct ClientOptions {
     pub wanted_pre_key_count: Option<usize>,
     /// Optional `(burst, refill_per_minute)` override for outbound retry resends.
     pub resend_rate_limit: Option<(u32, u32)>,
+    /// Limits of the deferred transport ACK queue.
+    pub ack_queue_limits: crate::AckQueueLimits,
     /// `None` disables periodic persistence; zero is rejected during build.
     pub background_saver_interval: Option<Duration>,
     /// Stanzas processed concurrently while the offline backlog drains.
@@ -203,6 +207,7 @@ impl Default for ClientOptions {
             additional_static_media_hosts: Vec::new(),
             wanted_pre_key_count: None,
             resend_rate_limit: None,
+            ack_queue_limits: crate::AckQueueLimits::default(),
             background_saver_interval: None,
             offline_drain_permits: 0,
             pq_signal_policy: crate::pq_signal::PqSignalPolicy::default(),
@@ -687,6 +692,14 @@ impl ClientBuilder {
         self
     }
 
+    /// Size the deferred transport ACK queue, for accounts that receive large
+    /// bursts of receipts. See [`crate::AckQueueLimits`].
+    pub fn with_ack_queue_limits(mut self, items: usize, bytes: usize) -> Self {
+        self.options.ack_queue_limits.items = items;
+        self.options.ack_queue_limits.bytes = bytes;
+        self
+    }
+
     /// Instrument every task spawned through the configured runtime.
     pub fn with_task_instrument(
         mut self,
@@ -841,6 +854,14 @@ impl ClientBuilder {
                 .cloned()
                 .ok_or(ClientBuilderError::MissingHttpClient)?;
 
+            let (ack, min) = (
+                self.options.ack_queue_limits,
+                crate::AckQueueLimits::default(),
+            );
+            let items = min.items..=crate::inbound_queue::MAX_ACK_QUEUE_ITEMS;
+            if !items.contains(&ack.items) || ack.bytes < min.bytes {
+                return Err(ClientBuilderError::InvalidAckQueueLimits);
+            }
             if self.options.background_saver_interval == Some(Duration::ZERO) {
                 return Err(ClientBuilderError::InvalidBackgroundSaverInterval);
             }
@@ -984,6 +1005,12 @@ impl ClientBuilder {
         }
         if let Some((burst, refill_per_min)) = options.resend_rate_limit {
             client.set_resend_rate_limit(burst, refill_per_min);
+        }
+        if options.ack_queue_limits != crate::AckQueueLimits::default() {
+            let queues =
+                crate::inbound_queue::QueueBudgets::with_ack_limits(options.ack_queue_limits);
+            let installed = client.inbound_queues.set(Box::new(queues)).is_ok();
+            debug_assert!(installed, "ACK limits must be set before the first stanza");
         }
         if let Some(meter) = self.alloc_meter {
             let _ = client.alloc_meter.set(meter);
@@ -2317,6 +2344,47 @@ mod tests {
         assert_eq!(spawns.load(Ordering::SeqCst), before + 1);
         assert!(!client.major_sync_task_sender.is_closed());
         client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn ack_queue_limits_reach_the_budget_and_the_worker() {
+        let client = complete_builder()
+            .await
+            .with_ack_queue_limits(4096, 1024 * 1024)
+            .build()
+            .await
+            .expect("custom ACK limits")
+            .into_client();
+        assert_eq!(client.inbound_queues().ack.available(), 1024 * 1024);
+        assert_eq!(client.inbound_queues().ack_limits().items, 4096);
+
+        let min = crate::AckQueueLimits::default();
+        let max_items = crate::inbound_queue::MAX_ACK_QUEUE_ITEMS;
+        for (items, bytes) in [
+            (min.items - 1, min.bytes),
+            (min.items, min.bytes - 1),
+            (max_items + 1, min.bytes),
+            (usize::MAX, min.bytes),
+        ] {
+            let result = complete_builder()
+                .await
+                .with_ack_queue_limits(items, bytes)
+                .build()
+                .await;
+            assert!(
+                matches!(result, Err(ClientBuilderError::InvalidAckQueueLimits)),
+                "items={items} bytes={bytes}"
+            );
+        }
+
+        let client = complete_builder()
+            .await
+            .with_ack_queue_limits(max_items, min.bytes)
+            .build()
+            .await
+            .expect("largest item limit")
+            .into_client();
+        assert_eq!(client.inbound_queues().ack_limits().items, max_items);
     }
 
     #[tokio::test]

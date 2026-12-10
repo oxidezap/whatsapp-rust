@@ -1257,7 +1257,7 @@ impl Client {
         self: &Arc<Self>,
     ) -> async_channel::Sender<Box<crate::inbound_queue::QueuedAck>> {
         let (tx, rx) = async_channel::bounded::<Box<crate::inbound_queue::QueuedAck>>(
-            crate::inbound_queue::ACK_QUEUE_ITEMS,
+            self.inbound_queues().ack_limits().items,
         );
         let rx = crate::inbound_queue::DrainingReceiver(rx);
         let client = Arc::downgrade(self);
@@ -3768,6 +3768,21 @@ mod tests {
         assert!(!client.inbound_queues().draining.load(Ordering::Acquire));
         assert!(client.outbound_flush.try_track().is_some());
         assert_eq!(client.inbound_queues().ack.available(), 256 * 1024);
+    }
+
+    #[tokio::test]
+    async fn configured_ack_limit_sizes_the_worker_channel() {
+        let client = crate::test_utils::create_test_client().await;
+        let queues = crate::inbound_queue::QueueBudgets::with_ack_limits(
+            crate::inbound_queue::AckQueueLimits {
+                items: 4096,
+                bytes: 1024 * 1024,
+            },
+        );
+        assert!(client.inbound_queues.set(Box::new(queues)).is_ok());
+        let tx = client.start_transport_ack_worker();
+        assert_eq!(tx.capacity(), Some(4096));
+        tx.close();
     }
 
     #[tokio::test]
