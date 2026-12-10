@@ -1547,6 +1547,9 @@ impl SignalStoreCache {
         ) {
             Ok(_) => tracker,
             Err(existing) => {
+                // Reclaim our leaked strong reference; the winner stays
+                // published for the cache Drop to reclaim.
+                drop(unsafe { Arc::from_raw(raw) });
                 // SAFETY: `existing` was published by a racing initializer
                 // the same way ours was, and outlives the cache.
                 let winner = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(existing) });
@@ -2485,6 +2488,24 @@ impl SignalStoreCache {
                 "PQ identity publication",
                 "identity cache was discarded".into(),
             ));
+        }
+        // The prelude released the flush lock before this write reacquired
+        // it. A classic save (and its flush) in that gap installs a newer
+        // anchor clean; writing the captured identity over it would leave
+        // storage permanently behind the cache. Abort instead: the newer
+        // anchor stands and a retry re-reads it as previous.
+        {
+            let state = self.identities.lock().await;
+            let still_pinned = state
+                .cache
+                .get(address.as_str())
+                .is_some_and(|current| current.as_deref() == previous.as_deref());
+            if !still_pinned {
+                return Err(SignalProtocolError::InvalidState(
+                    "PQ identity publication",
+                    "identity superseded by a newer save".into(),
+                ));
+            }
         }
         let key = address.as_str();
         // Retain the change under the publication address before the write
@@ -6201,6 +6222,60 @@ mod durable_identity_tests {
         let state = cache.identities.lock().await;
         assert!(!state.deleted.contains(absent.as_str()));
         assert!(!state.pinned_absent_contains(absent.as_str()));
+    }
+
+    /// A write captured against an older anchor must abort when a newer
+    /// classic save already replaced and flushed it in the hand-off gap,
+    /// instead of overwriting storage with the captured key.
+    #[tokio::test]
+    async fn superseded_anchor_write_aborts_before_backend_put() {
+        let (cache, backend, address, generation, _entered, _release) = seeded_cache().await;
+        cache
+            .save_identity(&address, &identity_key(33), &*backend)
+            .await
+            .unwrap();
+        cache.flush(&*backend).await.unwrap();
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([33; 32])
+        );
+
+        let tracker = cache.pq_identity_changes();
+        let result = cache
+            .write_pinned_identity(
+                tracker.detached_gate().lock_arc().await,
+                PinnedIdentityWrite {
+                    backend: backend.clone() as Arc<dyn SignalStore>,
+                    address: address.clone(),
+                    identity: identity_key(22),
+                    publication_address: address.clone(),
+                    generation,
+                    bytes: *identity_key(22).public_key().public_key_bytes(),
+                    previous: Some(Arc::from([11u8; 32].as_slice())),
+                    change: IdentityChange::ReplacedExistingWithKeys {
+                        previous: identity_key(11),
+                        current: identity_key(22),
+                    },
+                },
+            )
+            .await;
+        assert!(
+            result.is_err(),
+            "superseded writes abort instead of overwriting"
+        );
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([33; 32]),
+            "storage keeps the newer anchor"
+        );
+        assert_eq!(
+            cache
+                .get_identity(&address, &*backend)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some([33; 32].as_slice())
+        );
     }
 
     /// An explicit identity deletion recorded while a first-contact write
