@@ -413,6 +413,44 @@ fn x3dh_double_ratchet_roundtrip_and_reordering() {
     }
 }
 #[test]
+fn existing_prekey_selector_matches_equivalent_base_keys_in_current_and_archived_states() {
+    let mut rng = Deterministic(42);
+    let mut engine = Engine::new(&RustCrypto, &mut rng);
+    let (mut alice, mut bob, parameters) = peers(&mut engine, false);
+    let first = engine.encrypt(&mut alice, b"first").unwrap();
+    engine
+        .decrypt_pre_key(&mut bob, &first, &parameters)
+        .unwrap();
+    reserve(&mut bob);
+    let reply = engine.encrypt(&mut bob, b"reply").unwrap();
+    engine.decrypt(&mut alice, &reply).unwrap();
+    reserve(&mut alice);
+    let message = engine.encrypt(&mut alice, b"next").unwrap();
+
+    let mut canonical = [0; 32];
+    canonical[0] = 9;
+    let mut equivalent = [0xff; 32];
+    equivalent[0] = 0xf6;
+    equivalent[31] = 0x7f;
+    bob.current.as_mut().unwrap().alice_base_key = Some(canonical);
+
+    let mut archived = bob.clone();
+    let (_, _, other) = peers(&mut engine, false);
+    archived.install(engine.initialize_responder(&other).unwrap());
+    assert_eq!(archived.previous.len(), 1);
+
+    for mut record in [bob, archived] {
+        assert_eq!(
+            engine
+                .decrypt_existing_pre_key(&mut record, &message, equivalent)
+                .unwrap(),
+            b"next"
+        );
+        assert_eq!(record.current.unwrap().alice_base_key, Some(canonical));
+    }
+}
+
+#[test]
 fn forged_pairwise_message_never_consumes_state() {
     let mut rng = Deterministic(123);
     let mut e = Engine::new(&RustCrypto, &mut rng);
