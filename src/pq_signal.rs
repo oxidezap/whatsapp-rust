@@ -9,8 +9,8 @@ use crate::request::IqError;
 use wacore::iq::abprops::web as abprops;
 use wacore::iq::prekeys::{KyberPreKeyNode, PqPreKeyAddSpec, PqPreKeySetSpec};
 use wacore::libsignal::protocol::{
-    IdentityKeyPair, KYBER_PRE_KEY_ID_LIMIT, KyberPreKeyRecord, ProtocolAddress, SessionRecord,
-    SignalProtocolError, Timestamp,
+    IdentityKey, IdentityKeyPair, KYBER_PRE_KEY_ID_LIMIT, KyberPreKeyRecord, ProtocolAddress,
+    SessionRecord, SignalProtocolError, Timestamp,
 };
 use wacore::store::error::StoreError;
 use wacore::store::traits::{KyberPreKeyRow, KyberSetPlan};
@@ -231,6 +231,17 @@ impl Client {
         if backend.load_pq_migrated().await? {
             return Ok(());
         }
+        // Retire consumed keys durably before reconstructing a pending SET,
+        // then hold the Kyber receive lock across reconstruction and the
+        // SET publication itself: a peer consuming a key from the lost
+        // first SET can neither slip between the eligibility check and the
+        // send nor be re-offered by a SET built from a stale snapshot.
+        if backend.load_kyber_set_plan().await?.is_some()
+            && let Err(error) = self.flush_signal_cache_batch_safe().await
+        {
+            log::warn!("Failed to flush consumed Kyber keys before PQ SET resume: {error}");
+        }
+        let _kyber_guard = self.signal_cache.lock_kyber_receive().await;
         let (set, resumed) = match self.pending_pq_set(gates).await? {
             Some(set) => (set, true),
             None => (self.prepare_pq_set(gates).await?, false),
@@ -262,6 +273,9 @@ impl Client {
         // whose last-resort key a retry receipt cannot find.
         backend.mark_kyber_prekeys_uploaded(&sent).await?;
         backend.set_pq_migrated(true).await?;
+        // The SET is published and marked; later ADD batches carry fresh
+        // ids nobody can consume yet, so receives may proceed again.
+        drop(_kyber_guard);
 
         let mut offset = uploaded;
         while offset < max_keys {
@@ -348,14 +362,9 @@ impl Client {
         {
             return Ok(None);
         }
-        // Retire consumed keys durably before reading rows, and exclude any
-        // the cache has consumed but not yet retired: a lost SET response
-        // must not re-offer a key a peer already used. The receive lock
-        // serializes the reconstruction against inbound Kyber consumption.
-        if let Err(error) = self.flush_signal_cache_batch_safe().await {
-            log::warn!("Failed to flush consumed Kyber keys before PQ SET resume: {error}");
-        }
-        let _kyber_guard = self.signal_cache.lock_kyber_receive().await;
+        // The upload path flushes consumed keys and holds the receive lock
+        // across reconstruction and publication; direct callers still get
+        // the consumed-id exclusion below.
         let last_id = kyber_id_at(plan.start, plan.max_keys);
         if self.signal_cache.kyber_prekey_consumed(last_id).await {
             return Ok(None);
@@ -486,6 +495,22 @@ impl Client {
 
 use wacore::types::jid::pq_send_address as pq_eligible_address;
 
+/// Whether a 1:1 destination may take part in PQ fan-out. Bot
+/// classification is checked on the original destination as well as the
+/// LID-normalized wire destination: `is_bot` recognizes legacy PN bots by
+/// their PN form, which LID normalization erases, so checking only the
+/// wire JID would silently reclassify a bot as an ordinary LID user.
+pub(crate) fn pq_destination_allows(
+    original: &wacore_binary::Jid,
+    wire: &wacore_binary::Jid,
+) -> bool {
+    matches!(
+        wire.server,
+        wacore_binary::Server::Pn | wacore_binary::Server::Lid
+    ) && !original.is_bot()
+        && !wire.is_bot()
+}
+
 impl Client {
     /// `WAWebSendRetryReceiptJob`'s is1on1 for a receipt's sender: a user
     /// that is neither a bot nor this account. Group and status receipts
@@ -609,6 +634,37 @@ impl Client {
             self.signal_cache.delete_session(address).await;
         }
         Ok(())
+    }
+
+    /// Retire the primary PQ session after an authenticated classic receive
+    /// replaced the ordinary identity. The PQ session is deleted unless it
+    /// already belongs to `current`. The caller holds the ordinary session
+    /// lock; the PQ lock is taken second, the ordinary-before-PQ order.
+    pub(crate) async fn retire_stale_pq_primary_session(
+        &self,
+        ordinary: &ProtocolAddress,
+        current: &IdentityKey,
+    ) {
+        let Some(pq_address) = wacore::types::jid::pq_session_address(ordinary) else {
+            return;
+        };
+        let lock = self.session_lock_for(pq_address.as_str()).await;
+        let _guard = lock.lock().await;
+        match self.peek_pq_retry_session(&pq_address).await {
+            Ok(Some(record)) => {
+                let remote = record
+                    .session_state()
+                    .and_then(|state| state.remote_identity_key().ok())
+                    .flatten();
+                if remote.as_ref() != Some(current) {
+                    self.signal_cache.delete_session(&pq_address).await;
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log::warn!("Failed to read the PQ primary session for stale retirement: {error}");
+            }
+        }
     }
 
     /// Create PQ sessions for the devices of a 1:1 fan-out that have no
@@ -1355,19 +1411,9 @@ mod tests {
         ));
     }
 
-    /// A resumed SET must not re-offer a Kyber key a peer already consumed
-    /// from the lost first SET: the consumed row is retired on flush and
-    /// the pending SET is rebuilt with fresh ids.
-    #[tokio::test]
-    async fn a_consumed_kyber_key_is_not_reoffered_on_resume() {
-        let (client, transport) = pq_client().await;
-        let upload = spawn_upload(&client);
-        let (id, set) = sent(&transport, 0).await;
-        let (_, first) = set_keys(&set);
-        answer_iq(&client, &id, &error(&id, 500)).await;
-        assert!(upload.await.unwrap().is_err());
-
-        let consumed = first[0].id;
+    /// Mark one uploaded Kyber key consumed the way an inbound PQ receive
+    /// would: checkout, restore with the consumed intent buffered.
+    async fn mark_kyber_consumed(client: &Client, consumed: u32) {
         let peer = ProtocolAddress::new("100000000000089@lid_pq", 0.into());
         let backend = client.persistence_manager.backend_ref();
         let (_, checkout) = client
@@ -1388,6 +1434,22 @@ mod tests {
             wacore::libsignal::protocol::SessionCheckoutStoreResult::Stored
         ));
         assert!(client.signal_cache.kyber_prekey_consumed(consumed).await);
+    }
+
+    /// A resumed SET must not re-offer a Kyber key a peer already consumed
+    /// from the lost first SET: the consumed row is retired on flush and
+    /// the pending SET is rebuilt with fresh ids.
+    #[tokio::test]
+    async fn a_consumed_kyber_key_is_not_reoffered_on_resume() {
+        let (client, transport) = pq_client().await;
+        let upload = spawn_upload(&client);
+        let (id, set) = sent(&transport, 0).await;
+        let (_, first) = set_keys(&set);
+        answer_iq(&client, &id, &error(&id, 500)).await;
+        assert!(upload.await.unwrap().is_err());
+
+        let consumed = first[0].id;
+        mark_kyber_consumed(&client, consumed).await;
 
         assert!(
             client
@@ -1407,6 +1469,53 @@ mod tests {
         let (id, _) = sent(&transport, 2).await;
         answer_iq(&client, &id, &result(&id)).await;
         upload.await.unwrap().unwrap();
+    }
+
+    /// The reverse ordering: a peer consumption that starts while the
+    /// resumed SET is in flight is serialized after the SET publication,
+    /// so the check and the send cannot straddle it.
+    #[tokio::test]
+    async fn consumption_during_resumed_set_waits_for_publication() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (client, transport) = pq_client().await;
+        let upload = spawn_upload(&client);
+        let (id, set) = sent(&transport, 0).await;
+        let (_, first) = set_keys(&set);
+        answer_iq(&client, &id, &error(&id, 500)).await;
+        assert!(upload.await.unwrap().is_err());
+
+        let upload = spawn_upload(&client);
+        let (id, resumed_set) = sent(&transport, 1).await;
+        let (_, resumed_first) = set_keys(&resumed_set);
+        assert_eq!(resumed_first[0].id, first[0].id);
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let consumed_id = first[0].id;
+        let consume = tokio::spawn({
+            let client = client.clone();
+            let entered = entered.clone();
+            async move {
+                let _guard = client.signal_cache.lock_kyber_receive().await;
+                entered.store(true, Ordering::SeqCst);
+                mark_kyber_consumed(&client, consumed_id).await;
+            }
+        });
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !entered.load(Ordering::SeqCst),
+            "consumption must wait while the resumed SET is unpublished"
+        );
+
+        answer_iq(&client, &id, &result(&id)).await;
+        let (id, _) = sent(&transport, 2).await;
+        answer_iq(&client, &id, &result(&id)).await;
+        upload.await.unwrap().unwrap();
+        consume.await.unwrap();
+        assert!(entered.load(Ordering::SeqCst));
+        assert!(client.signal_cache.kyber_prekey_consumed(first[0].id).await);
     }
 
     /// The retry peek runs under the per-address session lock: while an
@@ -1441,6 +1550,78 @@ mod tests {
             outcome,
             PqRetryRefresh::RetireAfterClassic { address: ref retired, .. } if *retired == address
         ));
+    }
+
+    /// A classic-receive identity replacement retires a PQ primary session
+    /// still bound to the previous identity, and keeps one already
+    /// established for the new identity.
+    #[tokio::test]
+    async fn stale_pq_primary_session_retires_only_for_the_previous_identity() {
+        let (client, _) = pq_client().await;
+        let peer = wacore_binary::Jid::lid("100000000000089");
+        let pq_address = pq_eligible_address(&peer).unwrap();
+        let ordinary = peer.to_protocol_address();
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let mut adapter = client.signal_adapter();
+        let previous_bundle = test_pq_bundle(&mut rng);
+        let previous_identity = *previous_bundle.identity_key().unwrap();
+        client
+            .install_prekey_bundle_at(
+                &peer,
+                &pq_address,
+                &previous_bundle,
+                &mut adapter,
+                &mut rng,
+                SessionInstallMode::Replace,
+            )
+            .await
+            .unwrap();
+        let backend = client.persistence_manager.backend_ref();
+        assert!(
+            client
+                .signal_cache
+                .has_session(&pq_address, backend)
+                .await
+                .unwrap()
+        );
+
+        let current_bundle = test_pq_bundle(&mut rng);
+        let current_identity = *current_bundle.identity_key().unwrap();
+        client
+            .retire_stale_pq_primary_session(&ordinary, &current_identity)
+            .await;
+        assert!(
+            !client
+                .signal_cache
+                .has_session(&pq_address, backend)
+                .await
+                .unwrap(),
+            "the previous identity's PQ session is retired"
+        );
+
+        client
+            .install_prekey_bundle_at(
+                &peer,
+                &pq_address,
+                &current_bundle,
+                &mut adapter,
+                &mut rng,
+                SessionInstallMode::Replace,
+            )
+            .await
+            .unwrap();
+        client
+            .retire_stale_pq_primary_session(&ordinary, &current_identity)
+            .await;
+        assert!(
+            client
+                .signal_cache
+                .has_session(&pq_address, backend)
+                .await
+                .unwrap(),
+            "the new identity's PQ session is preserved"
+        );
+        let _ = previous_identity;
     }
 
     #[tokio::test]
@@ -1507,6 +1688,22 @@ mod tests {
         backend.set_pq_migrated(true).await.unwrap();
         client.reset_pq_migration().await.unwrap();
         assert!(!backend.load_pq_migrated().await.unwrap());
+    }
+
+    #[test]
+    fn pq_destination_allows_checks_bot_before_lid_normalization() {
+        let bot_pn = wacore_binary::Jid::pn("13135550000");
+        let lid = wacore_binary::Jid::lid("100000000000089");
+        assert!(
+            !pq_destination_allows(&bot_pn, &lid),
+            "a legacy PN bot stays excluded after LID normalization"
+        );
+        assert!(pq_destination_allows(&lid, &lid));
+        assert!(pq_destination_allows(
+            &wacore_binary::Jid::pn("15551234567"),
+            &lid
+        ));
+        assert!(!pq_destination_allows(&lid, &bot_pn));
     }
 
     #[test]

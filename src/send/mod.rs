@@ -3100,8 +3100,7 @@ impl Client {
         // The repair reaches devices the original fan-out missed, so it
         // decides PQ the same way a fresh 1:1 send does.
         let pq_fanout = !chat.is_status_broadcast()
-            && matches!(to.server, Server::Pn | Server::Lid)
-            && !to.is_bot()
+            && crate::pq_signal::pq_destination_allows(chat, &to)
             && self.pq_gates().await.one_to_one;
         if pq_fanout {
             let classic = Box::pin(self.ensure_pq_sessions(&encryption)).await;
@@ -4639,8 +4638,7 @@ impl Client {
             // PQ sessions; status reactions borrow this branch and stay
             // classic.
             let pq_fanout = !is_status_addon
-                && matches!(stanza_to.server, Server::Pn | Server::Lid)
-                && !stanza_to.is_bot()
+                && crate::pq_signal::pq_destination_allows(to, &stanza_to)
                 && self.pq_gates().await.one_to_one;
             if pq_fanout {
                 // Boxed: its fetch and install state would otherwise sit in

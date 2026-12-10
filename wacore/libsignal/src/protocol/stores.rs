@@ -77,7 +77,7 @@ impl PqIdentityChanges {
 
     /// Take the retained change for `identity` at `address`, when it is still
     /// the change this generation recorded.
-    pub(super) fn take_pending(
+    pub fn take_pending(
         &self,
         generation: u64,
         address: &ProtocolAddress,
@@ -353,6 +353,12 @@ pub trait IdentityKeyStore: ThreadSafe {
     /// operations for the same session address through checkout completion.
     fn pq_identity_changes(&self) -> Option<Arc<PqIdentityChanges>> {
         None
+    }
+    /// The tracker only if one already exists. Read-only surfacing paths
+    /// use this so ordinary traffic never allocates recovery state for
+    /// peers that have never shown a PQ identity change.
+    fn pq_identity_changes_existing(&self) -> Option<Arc<PqIdentityChanges>> {
+        self.pq_identity_changes()
     }
     async fn is_trusted_identity(
         &self,

@@ -810,17 +810,31 @@ fn failed_kyber_retirement_rolls_back_and_allows_message_retry() {
 }
 
 /// A classic and a PQ session with the same peer share one record on the
-/// receiving side, and each prekey message finds its own by base key: a late
-/// message from the older classic session still decrypts after the PQ
-/// session, and the PQ session then still decrypts from the archive.
+/// receiving side, and each prekey message finds its own by base key. Both
+/// sessions are established first; a second prekey message from each then
+/// decrypts through the archive without establishing anything new.
 #[test]
 fn prekey_messages_match_sessions_by_base_key_across_versions() {
     let mut alice = Peer::new("alice", 80);
     let mut bob = Peer::new("bob", 81);
     let key = bob.add_kyber(4242, true);
+    // The classic session goes through bob's one-time prekey; the PQ
+    // bundle omits it so the two bundles never compete for one key.
     alice.start(&bob.address, &bob.bundle(None)).unwrap();
-    let classic = alice.send(&bob.address, b"classic");
-    alice.start(&bob.address, &bob.bundle(Some(&key))).unwrap();
+    let classic_first = alice.send(&bob.address, b"classic first");
+    let classic_second = alice.send(&bob.address, b"classic second");
+    let established = bob.receive(&alice.address, &classic_first).unwrap();
+    assert_eq!(established.plaintext, b"classic first");
+    assert_eq!(established.used_kyber_prekey_id, None);
+    assert_eq!(bob.session_version(&alice.address), 3);
+
+    let pq_bundle = {
+        let one_time = bob.one_time.take();
+        let bundle = bob.bundle(Some(&key));
+        bob.one_time = one_time;
+        bundle
+    };
+    alice.start(&bob.address, &pq_bundle).unwrap();
     let pq_first = alice.send(&bob.address, b"pq first");
     let pq_second = alice.send(&bob.address, b"pq second");
 
@@ -829,15 +843,17 @@ fn prekey_messages_match_sessions_by_base_key_across_versions() {
     assert_eq!(first.used_kyber_prekey_id, Some(key.id()));
     assert_eq!(bob.session_version(&alice.address), 4);
 
-    let late = bob.receive(&alice.address, &classic).unwrap();
-    assert_eq!(late.plaintext, b"classic");
+    let late = bob.receive(&alice.address, &classic_second).unwrap();
+    assert_eq!(late.plaintext, b"classic second");
     assert_eq!(late.used_kyber_prekey_id, None);
+    assert_eq!(late.consumed_prekey_id, None);
     assert_eq!(bob.session_version(&alice.address), 3);
 
     let second = bob.receive(&alice.address, &pq_second).unwrap();
     assert_eq!(second.plaintext, b"pq second");
     // Found in the stored v4 state, so no prekey is consumed again.
     assert_eq!(second.used_kyber_prekey_id, None);
+    assert_eq!(second.consumed_prekey_id, None);
     assert_eq!(bob.session_version(&alice.address), 4);
 }
 

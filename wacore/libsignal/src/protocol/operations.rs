@@ -138,6 +138,17 @@ impl PqIdentityAttempt {
         })
     }
 
+    /// Surface-only capture: never initializes a tracker that existing
+    /// traffic has no pending change in.
+    fn capture_existing<I: IdentityKeyStore + ?Sized>(identities: &I) -> Option<Self> {
+        let pending = identities.pq_identity_changes_existing()?;
+        let generation = pending.generation();
+        Some(Self {
+            pending,
+            generation,
+        })
+    }
+
     fn unsupported() -> SignalProtocolError {
         SignalProtocolError::InvalidState(
             "PQ identity publication",
@@ -949,7 +960,7 @@ async fn message_decrypt_signal_using<
         SignalReceiveUpdate::Archived(candidate) => *checkout.record_mut() = candidate,
     }
     checkout.commit_received_in_place(None).await?;
-    let attempt = PqIdentityAttempt::capture(identities);
+    let attempt = PqIdentityAttempt::capture_existing(identities);
     let identity_change = if change.is_changed() {
         if let Some(attempt) = &attempt {
             attempt.discard_pending(address);

@@ -950,7 +950,8 @@ impl Client {
                 }
                 None => PreKeyFetchSpec::new(missing_companions.clone()),
             }
-            .with_account_identities(anchors);
+            .with_account_identities(anchors)
+            .with_pq_support(pq_support);
             match self.execute(spec).await {
                 Ok(refetched) => {
                     for (jid, bundle) in refetched.bundles {
@@ -1708,11 +1709,6 @@ impl Client {
             pre_key_pairs,
         );
 
-        // WAWebUploadPreKeysJob clears the PQ migration before every classic
-        // SET, so the Kyber keys are uploaded again after it. A failed reset
-        // stops the SET before any key is abandoned.
-        self.reset_pq_migration().await?;
-
         // Mark the window uploaded BEFORE the send, like WA Web's
         // markKeyAsUploaded (PreKeysJob.js runs it ahead of the IQ). On a
         // mid-flight failure the server state is unknown, so the keys are
@@ -1733,6 +1729,14 @@ impl Client {
             PreKeyUploadError::new(PreKeyUploadErrorKind::FlushAbandonWatermark(error))
         })?;
 
+        // WAWebUploadPreKeysJob clears the PQ migration before every classic
+        // SET, so the Kyber keys are uploaded again after it. The reset sits
+        // on the send boundary, after every fallible local preparation: a
+        // failed flush or a cancellation before this point leaves the
+        // migration intact for the next upload trigger to recover, while a
+        // SET that might have reached the server (reset landed, outcome
+        // attempted) still schedules PQ recovery.
+        self.reset_pq_migration().await?;
         *outcome = ClassicPreKeyUpload::SetAttempted;
         self.execute(spec).await?;
 
@@ -2044,6 +2048,10 @@ impl Client {
                 log::warn!("digestKey: missing local prekey {id}, skipping");
                 return Ok(());
             }
+            Err(PrekeyDigestError::Storage(id)) => {
+                log::warn!("digestKey: failed to load Kyber prekey {id} from storage, skipping");
+                return Ok(());
+            }
             Err(PrekeyDigestError::Invalid(id)) => {
                 log::warn!("digestKey: prekey {id} has no public key, skipping");
                 return Ok(());
@@ -2068,6 +2076,8 @@ impl Client {
 enum PrekeyDigestError {
     Missing(u32),
     Invalid(u32),
+    /// The Kyber lookup itself failed; absence was not established.
+    Storage(u32),
 }
 
 /// The 32-byte digest `WARequestPreKeyDigestProtocol` compares when the
@@ -2093,8 +2103,7 @@ async fn pq_digest_prekey_records(
         let row = backend
             .load_kyber_prekey(id)
             .await
-            .ok()
-            .flatten()
+            .map_err(|_| PrekeyDigestError::Storage(id))?
             .filter(|row| row.last_resort == last_resort)
             .ok_or(PrekeyDigestError::Missing(id))?;
         KyberPreKeyRecord::deserialize(&row.record).map_err(|_| PrekeyDigestError::Invalid(id))
@@ -2283,6 +2292,60 @@ mod digest_record_tests {
             )
             .await,
             Err(PrekeyDigestError::Missing(9))
+        );
+    }
+
+    /// A storage failure during the Kyber lookup is distinct from a
+    /// confirmed-missing key: digest validation stays best-effort either
+    /// way, but the log and the error name must not claim absence.
+    #[tokio::test]
+    async fn a_failed_kyber_lookup_is_not_reported_as_missing() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut probe, _) = ProbeBackend::new();
+        let fail = Arc::new(AtomicBool::new(true));
+        probe.fail_before_method = Some(("load_kyber_prekey", fail.clone()));
+        let backend: Arc<dyn crate::store::Backend> = Arc::new(probe);
+        let response = wacore::iq::prekeys::DigestKeyBundleResponse {
+            reg_id: 1,
+            identity: vec![1; 32],
+            skey_id: 1,
+            skey_pubkey: vec![2; 32],
+            skey_signature: vec![3; 64],
+            prekey_ids: vec![2, 1],
+            pq_prekey_ids: vec![7],
+            pq_last_resort_id: None,
+            hash: vec![0; 32],
+        };
+        let loaded = vec![(1, record(1)), (2, record(2))];
+        assert_eq!(
+            pq_digest_prekey_records(
+                &crate::runtime_impl::TokioRuntime,
+                &[1; 32],
+                &[2; 32],
+                &[3; 64],
+                &response,
+                loaded.clone(),
+                &*backend,
+            )
+            .await,
+            Err(PrekeyDigestError::Storage(7))
+        );
+
+        fail.store(false, Ordering::SeqCst);
+        assert_eq!(
+            pq_digest_prekey_records(
+                &crate::runtime_impl::TokioRuntime,
+                &[1; 32],
+                &[2; 32],
+                &[3; 64],
+                &response,
+                loaded,
+                &*backend,
+            )
+            .await,
+            Err(PrekeyDigestError::Missing(7))
         );
     }
 
@@ -2772,6 +2835,73 @@ mod window_tests {
             super::PreKeyUploadErrorKind::FlushWatermarks(_)
         ));
         assert!(format!("{error:?}").contains("synthetic save failure"));
+        assert_eq!(transport.sent_count(), 0);
+    }
+
+    /// The PQ migration reset sits on the send boundary: when the abandon
+    /// watermark flush (the last fallible local step) fails, the SET never
+    /// starts and the migration flag stays set for the next trigger.
+    #[tokio::test]
+    async fn failed_abandon_watermark_flush_keeps_pq_migration() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let (mut backend, _) = ProbeBackend::new();
+        let fail_save = Arc::new(AtomicBool::new(false));
+        backend.fail_before_method = Some(("save", fail_save.clone()));
+        let (entered_tx, entered_rx) = async_channel::unbounded();
+        let (release_tx, release_rx) = async_channel::unbounded();
+        let gate_enabled = Arc::new(AtomicBool::new(false));
+        // Park before every device save executes. The first park is the
+        // generation-watermark flush; fail-save is armed at the second, so
+        // the abandon-watermark flush (always a later save) is the one
+        // that fails, whichever task (upload or background saver) drives it.
+        backend.gate_method = "save";
+        backend.entered = Some(entered_tx);
+        backend.gate = Some(release_rx);
+        backend.gate_enabled = Some(gate_enabled.clone());
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+        let backend = client.persistence_manager.backend();
+        backend.set_pq_migrated(true).await.unwrap();
+
+        gate_enabled.store(true, Ordering::Release);
+        let mut upload = tokio::spawn({
+            let client = client.clone();
+            async move {
+                let _guard = client.prekey_upload_lock.lock().await;
+                client
+                    .upload_pre_keys_inner_with_count(5, &mut ClassicPreKeyUpload::Skipped)
+                    .await
+            }
+        });
+        let mut parks = 0;
+        let error = loop {
+            tokio::select! {
+                entered = entered_rx.recv() => {
+                    entered.expect("gate channel open");
+                    parks += 1;
+                    if parks >= 2 {
+                        fail_save.store(true, Ordering::Release);
+                    }
+                    release_tx.send(()).await.unwrap();
+                }
+                result = &mut upload => {
+                    break result.unwrap().unwrap_err();
+                }
+            }
+        };
+        assert!(matches!(
+            error.kind(),
+            super::PreKeyUploadErrorKind::FlushAbandonWatermark(_)
+        ));
+        assert!(
+            backend.load_pq_migrated().await.unwrap(),
+            "the SET never started, so PQ migration must stay intact"
+        );
         assert_eq!(transport.sent_count(), 0);
     }
 

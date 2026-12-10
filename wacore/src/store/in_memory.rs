@@ -2407,7 +2407,15 @@ impl DeviceStore for InMemoryBackend {
             || !state.sessions.is_empty()
             || !state.prekeys.is_empty()
             || !state.signed_prekeys.is_empty()
-            || state.kyber.is_some()
+            // A key-only box emptied again (stored then removed, with no
+            // reservation, plan, or migration) holds no Kyber state, the
+            // same answer the SQLite namespace gives for that sequence.
+            || state.kyber.as_ref().is_some_and(|kyber| {
+                !kyber.keys.is_empty()
+                    || kyber.next_id != 0
+                    || kyber.migrated
+                    || kyber.set_plan.is_some()
+            })
             || !state.sender_keys.is_empty()
             || !state.sync_keys.is_empty()
             || !state.versions.is_empty()
@@ -5390,6 +5398,43 @@ mod tests {
             state.message_secrets = None;
         }
         backend.initialize_mobile_device(&device).await.unwrap();
+    }
+
+    /// A Kyber box that only ever held keys, all since removed, is an
+    /// empty namespace for mobile init; a remaining key or a reserved
+    /// counter is not.
+    #[tokio::test]
+    async fn mobile_init_treats_an_emptied_kyber_key_box_as_empty() {
+        use crate::store::commands::{DeviceCommand, apply_command_to_device};
+        use crate::store::{MobileSessionBinding, StoredMobilePlatform};
+
+        let mut device = Device::new();
+        let binding = MobileSessionBinding::new(
+            [1; 32],
+            device.mobile_identity_hash(),
+            StoredMobilePlatform::Android,
+            vec![1],
+            Some(vec![2]),
+        )
+        .unwrap();
+        apply_command_to_device(&mut device, DeviceCommand::SetMobileSessionBinding(binding));
+
+        let backend = InMemoryBackend::new();
+        let row = KyberPreKeyRow {
+            id: 7,
+            record: Bytes::from_static(b"kyber-row"),
+            last_resort: false,
+            uploaded: false,
+            created_at_ms: 1,
+        };
+        backend.store_kyber_prekeys(&[row]).await.unwrap();
+        assert!(backend.initialize_mobile_device(&device).await.is_err());
+        backend.remove_kyber_prekeys(&[7]).await.unwrap();
+        backend.initialize_mobile_device(&device).await.unwrap();
+
+        let reserved = InMemoryBackend::new();
+        reserved.reserve_kyber_prekey_ids(2).await.unwrap();
+        assert!(reserved.initialize_mobile_device(&device).await.is_err());
     }
 
     #[tokio::test]

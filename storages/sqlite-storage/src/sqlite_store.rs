@@ -6937,7 +6937,7 @@ mod tests {
         let backend: Arc<dyn SignalStore> = store.clone();
         assert!(
             cache
-                .save_identity_durable(&anchor, &identity, backend.clone(), generation)
+                .save_identity_durable(&anchor, &identity, backend.clone(), generation, &anchor)
                 .await
                 .is_err()
         );
@@ -6958,7 +6958,7 @@ mod tests {
         }
         assert!(
             cache
-                .save_identity_durable(&anchor, &identity, backend, generation)
+                .save_identity_durable(&anchor, &identity, backend, generation, &anchor)
                 .await
                 .unwrap()
                 .is_changed()
@@ -7119,9 +7119,26 @@ mod tests {
 
     #[tokio::test]
     async fn clearing_the_pq_migration_writes_no_state_row() {
+        #[derive(diesel::QueryableByName)]
+        struct RowCount {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            n: i64,
+        }
+
         let store = create_test_store().await;
         store.set_pq_migrated(false).await.unwrap();
         assert!(!store.load_pq_migrated().await.unwrap());
+        // Clearing on a classic-only account must not insert a state row:
+        // a migrated=false row would answer the loads above identically.
+        {
+            let mut conn = store.pool.get().unwrap();
+            let count: RowCount =
+                diesel::sql_query("SELECT COUNT(*) AS n FROM kyber_state WHERE device_id = ?")
+                    .bind::<diesel::sql_types::Integer, _>(store.device_id)
+                    .get_result(&mut *conn)
+                    .unwrap();
+            assert_eq!(count.n, 0);
+        }
         // The ID counter starts at 1 only when no state row exists yet.
         assert_eq!(store.reserve_kyber_prekey_ids(3).await.unwrap(), 1);
         store.set_pq_migrated(true).await.unwrap();

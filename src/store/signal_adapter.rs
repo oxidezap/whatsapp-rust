@@ -459,14 +459,21 @@ impl IdentityKeyStore for IdentityAdapter {
         // A failed scoped lookup must leave the old anchor for the retry to replace.
         self.save_identity(address, identity).await?;
         let backend: Arc<dyn wacore::store::traits::SignalStore> = self.0.device().backend.clone();
+        // Storage targets the ordinary anchor, but a cancelled caller's
+        // retained replacement is keyed by the scoped publication address
+        // the retry's publication reserves and completes under.
         self.0
             .cache
-            .save_identity_durable(&anchor, identity, backend, pq_generation)
+            .save_identity_durable(&anchor, identity, backend, pq_generation, address)
             .await
     }
 
     fn pq_identity_changes(&self) -> Option<Arc<PqIdentityChanges>> {
         Some(self.0.cache.pq_identity_changes())
+    }
+
+    fn pq_identity_changes_existing(&self) -> Option<Arc<PqIdentityChanges>> {
+        self.0.cache.pq_identity_changes_if_initialized()
     }
 
     // Boxing a future whose whole body is `Ok(true)` costs an allocation per

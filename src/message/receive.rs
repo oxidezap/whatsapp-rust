@@ -182,6 +182,16 @@ fn wasa_receive_commit_failed(error: &SignalProtocolError) -> bool {
     )
 }
 
+/// A durable anchor failure leaves the receive uncommitted and the
+/// ciphertext unjudged, so the stanza must stay recoverable instead of
+/// taking the terminal catch-all NACK.
+fn pq_anchor_write_failed(error: &SignalProtocolError) -> bool {
+    matches!(
+        error,
+        SignalProtocolError::BackendError("load account anchor" | "store account anchor", _)
+    )
+}
+
 pub(super) struct PlaintextSlot<'a> {
     pub index: usize,
     pub annotations: EncNodeAnnotations<'a>,
@@ -2028,10 +2038,10 @@ impl Client {
             EncDecryptFailureReason::StorageFailure,
         );
         warn!("Deferring receive after failed WASA root persistence: {error}");
-        self.defer_wasa_root_receive_tail(info, outcome, remaining);
+        self.defer_receive_tail(info, outcome, remaining);
     }
 
-    fn defer_wasa_root_receive_tail(
+    fn defer_receive_tail(
         &self,
         info: &Arc<MessageInfo>,
         outcome: &mut SessionBatchOutcome,
@@ -2275,6 +2285,42 @@ impl Client {
                         && decrypted.identity_change.is_changed()
                     {
                         self.signal_cache.delete_session(anchor).await;
+                    } else if pq_primary_anchor.is_none()
+                        && sender_encryption_jid.device == 0
+                        && decrypted.identity_change.is_changed()
+                    {
+                        // The mirror image: an authenticated classic
+                        // replacement retires a PQ primary session still
+                        // bound to the previous identity, while one already
+                        // established for the new identity stays.
+                        let current = match decrypted.identity_change.keys() {
+                            Some((_, current)) => Some(current),
+                            None => {
+                                let backend = self
+                                    .persistence_manager
+                                    .get_device_snapshot()
+                                    .backend
+                                    .clone();
+                                match self
+                                    .signal_cache
+                                    .get_identity(&signal_address, &*backend)
+                                    .await
+                                {
+                                    Ok(Some(bytes)) => {
+                                        wacore::libsignal::protocol::PublicKey::from_djb_public_key_bytes(
+                                            &bytes,
+                                        )
+                                        .ok()
+                                        .map(wacore::libsignal::protocol::IdentityKey::new)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        };
+                        if let Some(current) = current {
+                            self.retire_stale_pq_primary_session(&signal_address, &current)
+                                .await;
+                        }
                     }
                     #[cfg(test)]
                     self.inbound_commit_batch
@@ -2317,6 +2363,17 @@ impl Client {
                         e,
                         payloads_iter.as_slice(),
                     );
+                    break;
+                }
+                Err(e) if pq_primary_anchor.is_some() && pq_anchor_write_failed(&e) => {
+                    self.report_enc_decrypt_failure(
+                        info,
+                        enc_index,
+                        enc_type,
+                        EncDecryptFailureReason::StorageFailure,
+                    );
+                    log::warn!("Deferring primary PQ receive after anchor store failure: {e}");
+                    self.defer_receive_tail(info, &mut outcome, payloads_iter.as_slice());
                     break;
                 }
                 Err(e) => {
@@ -2645,7 +2702,7 @@ impl Client {
                                             outcome.duplicate = true;
                                         }
                                         MigrationDecryptResult::Deferred => {
-                                            self.defer_wasa_root_receive_tail(
+                                            self.defer_receive_tail(
                                                 info,
                                                 &mut outcome,
                                                 payloads_iter.as_slice(),
@@ -2786,7 +2843,7 @@ impl Client {
                                 continue;
                             }
                             MigrationDecryptResult::Deferred => {
-                                self.defer_wasa_root_receive_tail(
+                                self.defer_receive_tail(
                                     info,
                                     &mut outcome,
                                     payloads_iter.as_slice(),
@@ -2860,7 +2917,7 @@ impl Client {
                                 continue;
                             }
                             MigrationDecryptResult::Deferred => {
-                                self.defer_wasa_root_receive_tail(
+                                self.defer_receive_tail(
                                     info,
                                     &mut outcome,
                                     payloads_iter.as_slice(),
@@ -2952,7 +3009,7 @@ impl Client {
                                 continue;
                             }
                             MigrationDecryptResult::Deferred => {
-                                self.defer_wasa_root_receive_tail(
+                                self.defer_receive_tail(
                                     info,
                                     &mut outcome,
                                     payloads_iter.as_slice(),

@@ -666,6 +666,7 @@ struct MemIdentityStore {
     kp: IdentityKeyPair,
     reg_id: u32,
     known: HashMap<ProtocolAddress, IdentityKey>,
+    pq_changes: Option<Arc<wacore::libsignal::protocol::PqIdentityChanges>>,
 }
 
 #[async_trait]
@@ -701,6 +702,9 @@ impl SigIdentityKeyStore for MemIdentityStore {
         a: &ProtocolAddress,
     ) -> Result<Option<IdentityKey>, SignalProtocolError> {
         Ok(self.known.get(a).copied())
+    }
+    fn pq_identity_changes(&self) -> Option<Arc<wacore::libsignal::protocol::PqIdentityChanges>> {
+        self.pq_changes.clone()
     }
 }
 
@@ -3441,6 +3445,11 @@ impl AlicePeer {
                 kp,
                 reg_id: 12345,
                 known: HashMap::new(),
+                pq_changes: Some(Arc::new(
+                    wacore::libsignal::protocol::PqIdentityChanges::new(
+                        16.try_into().expect("nonzero capacity"),
+                    ),
+                )),
             },
             sessions: MemSessionStore::default(),
             sender_keys: MemSenderKeyStore::default(),
@@ -11117,6 +11126,106 @@ async fn wasa_root_storage_failure_keeps_the_signal_carrier_retryable() {
         .unwrap()
         .unwrap();
     assert_eq!(stored.state.active.unwrap().root_id, "ROOT-REPLAY");
+}
+
+/// A durable anchor failure on a primary PQ receive defers the stanza
+/// without a terminal NACK, and the same ciphertext decrypts on replay
+/// once storage recovers.
+#[tokio::test]
+async fn pq_anchor_store_failure_defers_the_receive_without_a_nack() {
+    use crate::store::release::tests::ProbeBackend;
+
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (mut backend, _) = ProbeBackend::new();
+    backend.fail_before_method = Some(("put_identity", Arc::clone(&failed)));
+    let client = crate::test_utils::create_test_client_with_backend(Arc::new(backend)).await;
+    let (bundle, bob) = bobs_prekey_bundle(&client).await;
+    let bob_addr = bob.to_protocol_address();
+
+    let snapshot = client.persistence_manager.get_device_snapshot();
+    let identity_pair: IdentityKeyPair = snapshot.identity_key.clone().into();
+    let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+    let kyber = wacore::libsignal::protocol::KyberPreKeyRecord::generate(
+        4242.into(),
+        &identity_pair,
+        wacore::libsignal::protocol::Timestamp::from_epoch_millis(1),
+        false,
+        &mut rng,
+    )
+    .unwrap();
+    let backend = client.persistence_manager.backend();
+    backend
+        .store_kyber_prekeys(&[wacore::store::traits::KyberPreKeyRow {
+            id: kyber.id().into(),
+            record: kyber.serialize().into(),
+            last_resort: false,
+            uploaded: true,
+            created_at_ms: 1,
+        }])
+        .await
+        .unwrap();
+    let bundle = bundle
+        .with_kyber_pre_key(kyber.id(), kyber.public_key(), kyber.signature())
+        .unwrap();
+
+    let mut sender = AlicePeer::new("100000000000002@lid").await;
+    sender.install_bob_session(&bob_addr, &bundle).await;
+    let mut msg = wa::Message::default();
+    msg.conversation = Some("pq anchor".into());
+    let ciphertext = sender
+        .encrypt(&bob_addr, &MessageUtils::encode_and_pad(&msg))
+        .await;
+    let pq_address = wacore::types::jid::pq_session_address(&sender.address).unwrap();
+    let info = Arc::new(MessageInfo {
+        id: "PQ-ANCHOR-REPLAY".into(),
+        timestamp: wacore::time::Timestamp::from_secs(100).unwrap(),
+        source: crate::types::message::MessageSource {
+            is_from_me: false,
+            chat: sender.jid.to_non_ad(),
+            sender: sender.jid.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let (recorder, _leases) = watch_enc_outcomes(&client);
+    let receive = |payloads| {
+        client.clone().process_session_enc_batch(
+            payloads,
+            &info,
+            &sender.jid,
+            DecryptFailMode::Show,
+        )
+    };
+    let mut payload = enc_payload_from_ciphertext(&ciphertext);
+    payload.session_type = Some("pq".into());
+
+    failed.store(true, Ordering::SeqCst);
+    let rejected = receive(vec![payload]).await;
+    assert!(rejected.recovery_deferred);
+    assert!(!rejected.decrypted);
+    assert_eq!(
+        recorder.failures(),
+        vec![(
+            0,
+            Some("pkmsg".into()),
+            EncDecryptFailureReason::StorageFailure
+        )]
+    );
+    assert!(
+        !client
+            .signal_adapter()
+            .session_store
+            .has_session(&pq_address)
+            .await
+            .unwrap()
+    );
+
+    failed.store(false, Ordering::SeqCst);
+    let mut replay = enc_payload_from_ciphertext(&ciphertext);
+    replay.session_type = Some("pq".into());
+    let replayed = receive(vec![replay]).await;
+    assert!(replayed.decrypted);
+    assert!(!replayed.duplicate);
 }
 
 fn skmsg_payload_from_bytes(bytes: Vec<u8>) -> EncPayload {
