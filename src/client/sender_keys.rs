@@ -360,10 +360,14 @@ impl Client {
             .await
     }
 
-    /// Retire only these outbound chains. A global flush would take the drain's
-    /// message permit while this caller holds the group lock, which a message
-    /// holder can itself need. It would also flush unrelated inbound state.
-    async fn rotate_own_sender_key_state(&self, group_id: &str) -> Result<(), SenderKeyResetError> {
+    /// Caller holds `group_distribution_lock`. Retire only these outbound
+    /// chains: a global flush would take the drain's message permit while this
+    /// caller holds the group lock, which a message holder can itself need. It
+    /// would also flush unrelated inbound state.
+    pub(crate) async fn rotate_own_sender_key_state(
+        &self,
+        group_id: &str,
+    ) -> Result<(), SenderKeyResetError> {
         use wacore::libsignal::store::sender_key_name::SenderKeyName;
         use wacore::types::jid::JidExt;
         let snapshot = self.persistence_manager.get_device_snapshot();

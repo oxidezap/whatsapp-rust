@@ -2702,8 +2702,19 @@ impl Client {
             );
             // A failed write may still have partially landed (backend
             // implementations are not required to be atomic), so drop the
-            // cached map rather than risk serving pre-write state.
+            // cached map rather than risk serving pre-write state if rotation
+            // below also fails.
             self.sender_key_device_cache.invalidate(group_jid).await;
+            // Release the registry lock before sender-key storage cleanup;
+            // callers still hold group_distribution_lock. Without a durable
+            // delivery mark, a later participant removal would skip rotation.
+            drop(_registry);
+            if let Err(rotate_err) = self.rotate_own_sender_key_state(group_jid).await {
+                log::warn!(
+                    "Failed to retire group sender keys for {} after delivery-mark failure: {rotate_err}",
+                    ObservedJid::from(group_jid)
+                );
+            }
         }
     }
 
@@ -13955,6 +13966,190 @@ mod tests {
             Some(true),
             "a PN registry change must invalidate a LID distribution even without a global alias cache entry"
         );
+    }
+
+    #[tokio::test]
+    async fn sender_key_mark_write_failure_rotates_own_sender_keys() {
+        use crate::sender_key_device_cache::SenderKeyDeviceMap;
+        use wacore::libsignal::protocol::SenderKeyRecord;
+        use wacore::libsignal::store::sender_key_name::SenderKeyName;
+
+        let client = crate::test_utils::create_test_client().await;
+        let own_pn = Jid::from_str("155500000101@s.whatsapp.net").unwrap();
+        let own_lid = Jid::from_str("100000000000101@lid").unwrap();
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(Some(own_pn.clone())))
+            .await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(own_lid.clone())))
+            .await;
+
+        let group: Jid = "120363000000000011@g.us".parse().unwrap();
+        let group_str = group.to_string();
+        let existing_member = Jid::from_str("100000000000102:0@lid").unwrap();
+        let new_member = Jid::from_str("100000000000103:0@lid").unwrap();
+
+        let backend = client.persistence_manager.backend();
+        let mut names = Vec::new();
+        for own in [&own_lid, &own_pn] {
+            let name = SenderKeyName::from_parts(&group_str, own.to_protocol_address().as_str());
+            let record = SenderKeyRecord::new_empty();
+            backend
+                .put_sender_key(name.cache_key(), &record.serialize().unwrap())
+                .await
+                .unwrap();
+            client.signal_cache.put_sender_key(&name, record).await;
+            names.push(name);
+        }
+        client
+            .set_sender_key_status_for_devices(
+                &group_str,
+                std::slice::from_ref(&existing_member),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        client
+            .sender_key_device_cache
+            .get_or_init(&group_str, async {
+                Arc::new(SenderKeyDeviceMap::from_db_rows(&[(
+                    existing_member.to_string(),
+                    true,
+                )]))
+            })
+            .await;
+
+        client
+            .persistence_manager
+            .fail_sender_key_device_status_writes_for_tests(true);
+        let _distribution = client.group_distribution_lock(&group).await;
+        client
+            .update_sender_key_devices(
+                &group_str,
+                std::slice::from_ref(&new_member),
+                client.device_topology.current(),
+                None,
+            )
+            .await;
+
+        for name in &names {
+            assert!(
+                client
+                    .signal_cache
+                    .get_sender_key(name, backend.as_ref())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "sender key {} must be retired after a delivery-mark write failure",
+                name.cache_key()
+            );
+            assert!(
+                backend
+                    .get_sender_key(name.cache_key())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert!(
+            client
+                .persistence_manager
+                .get_sender_key_devices(&group_str)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let mut rebuilt = false;
+        client
+            .sender_key_device_cache
+            .get_or_init(&group_str, async {
+                rebuilt = true;
+                Arc::new(SenderKeyDeviceMap::from_db_rows(&[]))
+            })
+            .await;
+        assert!(rebuilt);
+    }
+
+    #[tokio::test]
+    async fn sender_key_mark_and_clear_failure_still_retires_keys_and_drops_cache() {
+        use crate::sender_key_device_cache::SenderKeyDeviceMap;
+        use wacore::libsignal::protocol::SenderKeyRecord;
+        use wacore::libsignal::store::sender_key_name::SenderKeyName;
+
+        let client = crate::test_utils::create_test_client().await;
+        let own_lid = Jid::from_str("100000000000104@lid").unwrap();
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(own_lid.clone())))
+            .await;
+
+        let group: Jid = "120363000000000012@g.us".parse().unwrap();
+        let group_str = group.to_string();
+        let existing_member = Jid::from_str("100000000000105:0@lid").unwrap();
+        let new_member = Jid::from_str("100000000000106:0@lid").unwrap();
+        let backend = client.persistence_manager.backend();
+        let name = SenderKeyName::from_parts(&group_str, own_lid.to_protocol_address().as_str());
+        let record = SenderKeyRecord::new_empty();
+        backend
+            .put_sender_key(name.cache_key(), &record.serialize().unwrap())
+            .await
+            .unwrap();
+        client.signal_cache.put_sender_key(&name, record).await;
+        client
+            .set_sender_key_status_for_devices(
+                &group_str,
+                std::slice::from_ref(&existing_member),
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        client
+            .sender_key_device_cache
+            .get_or_init(&group_str, async {
+                Arc::new(SenderKeyDeviceMap::from_db_rows(&[(
+                    existing_member.to_string(),
+                    true,
+                )]))
+            })
+            .await;
+
+        client
+            .persistence_manager
+            .fail_sender_key_device_status_writes_for_tests(true);
+        client
+            .persistence_manager
+            .fail_sender_key_device_clears_for_tests(true);
+        let _distribution = client.group_distribution_lock(&group).await;
+        client
+            .update_sender_key_devices(
+                &group_str,
+                std::slice::from_ref(&new_member),
+                client.device_topology.current(),
+                None,
+            )
+            .await;
+
+        assert!(
+            client
+                .signal_cache
+                .get_sender_key(&name, backend.as_ref())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut rebuilt = false;
+        client
+            .sender_key_device_cache
+            .get_or_init(&group_str, async {
+                rebuilt = true;
+                Arc::new(SenderKeyDeviceMap::from_db_rows(&[]))
+            })
+            .await;
+        assert!(rebuilt);
     }
 
     #[tokio::test(start_paused = true)]
