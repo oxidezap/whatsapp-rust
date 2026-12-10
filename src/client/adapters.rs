@@ -160,6 +160,7 @@ impl Client {
             device_store,
             self.signal_cache.clone(),
         )
+        .with_runtime(self.runtime.clone())
     }
 
     /// Get the per-address session mutex from the lock cache.

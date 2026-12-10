@@ -122,9 +122,23 @@ use std::future::{Future, ready};
 struct SharedDevice {
     persistence_manager: Arc<PersistenceManager>,
     cache: Arc<SignalStoreCache>,
+    // Wasm runtimes are not Send/Sync, so the adapter cannot hold one
+    // there; durable writes stay inline on wasm, as before.
+    #[cfg(not(target_arch = "wasm32"))]
+    runtime: Option<Arc<dyn wacore::runtime::Runtime>>,
 }
 
 impl SharedDevice {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn runtime(&self) -> Option<Arc<dyn wacore::runtime::Runtime>> {
+        self.runtime.clone()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn runtime(&self) -> Option<Arc<dyn wacore::runtime::Runtime>> {
+        None
+    }
+
     fn device(&self) -> Arc<Device> {
         self.persistence_manager.get_device_snapshot()
     }
@@ -155,6 +169,8 @@ impl SenderKeyAdapter {
         Self(SharedDevice {
             persistence_manager,
             cache,
+            #[cfg(not(target_arch = "wasm32"))]
+            runtime: None,
         })
     }
 }
@@ -179,6 +195,8 @@ impl SignalProtocolStoreAdapter {
         let shared = SharedDevice {
             persistence_manager,
             cache,
+            #[cfg(not(target_arch = "wasm32"))]
+            runtime: None,
         };
         Self {
             session_store: SessionAdapter(shared.clone(), None, None),
@@ -187,6 +205,19 @@ impl SignalProtocolStoreAdapter {
             signed_pre_key_store: SignedPreKeyAdapter(shared.clone()),
             sender_key_store: SenderKeyAdapter(shared),
         }
+    }
+
+    /// Attach the client runtime durable identity writes detach onto, so a
+    /// cancelled caller cannot release the flush ordering while its backend
+    /// write is still in flight. Only the identity store detaches writes.
+    pub fn with_runtime(mut self, runtime: Arc<dyn wacore::runtime::Runtime>) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.identity_store.0.runtime = Some(runtime);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = runtime;
+        self
     }
 
     /// Share session ownership with cloned stores handed to fanout workers.
@@ -464,7 +495,14 @@ impl IdentityKeyStore for IdentityAdapter {
         // the retry's publication reserves and completes under.
         self.0
             .cache
-            .save_identity_durable(&anchor, identity, backend, pq_generation, address)
+            .save_identity_durable(
+                &anchor,
+                identity,
+                backend,
+                pq_generation,
+                address,
+                self.0.runtime(),
+            )
             .await
     }
 

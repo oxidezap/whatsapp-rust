@@ -31,6 +31,10 @@ impl SessionCheckoutKey {
 pub struct PqIdentityChanges {
     max_entries: NonZeroUsize,
     state: Mutex<PqIdentityChangeState>,
+    /// Serializes Kyber prekey consumption device-wide; different sender
+    /// session locks cannot. Lives here so a classic-only cache, which
+    /// never initializes this tracker, never allocates it.
+    kyber_receive_lock: Arc<async_lock::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -50,7 +54,12 @@ impl PqIdentityChanges {
         Self {
             max_entries,
             state: Mutex::new(PqIdentityChangeState::default()),
+            kyber_receive_lock: Arc::new(async_lock::Mutex::new(())),
         }
+    }
+
+    pub fn kyber_receive_lock(&self) -> Arc<async_lock::Mutex<()>> {
+        Arc::clone(&self.kyber_receive_lock)
     }
 
     /// Invalidate incomplete publications when the host discards its store cache.

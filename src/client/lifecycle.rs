@@ -665,7 +665,6 @@ impl Client {
                         crate::store::signal_cache::SignalStoreCache::new,
                         crate::store::signal_cache::SignalStoreCache::with_max_entries,
                     ));
-                signal_cache.set_spawn_runtime(runtime.clone());
                 signal_cache
             },
             message_processing_semaphore: std::sync::Mutex::new(MessagePermitSemaphore::drain(

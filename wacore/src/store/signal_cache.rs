@@ -135,6 +135,7 @@ struct IdentityChanges {
     active: usize,
     active_since: u64,
     users: VecDeque<(u64, u64)>,
+    pq_identity_changes: Option<Arc<PqIdentityChanges>>,
 }
 
 // Zero tags are journal compaction metadata, never account fingerprints.
@@ -205,6 +206,26 @@ impl IdentityContinuity {
                 ..Default::default()
             }),
         }
+    }
+
+    pub(crate) fn pq_identity_changes_if_initialized(&self) -> Option<Arc<PqIdentityChanges>> {
+        let state = self.state.lock().ok()?;
+        state.pq_identity_changes.clone()
+    }
+
+    pub(crate) fn pq_identity_changes(&self, max_entries: usize) -> Arc<PqIdentityChanges> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(tracker) = &state.pq_identity_changes {
+            return Arc::clone(tracker);
+        }
+        // The eviction target is soft, including zero. Pending identity
+        // changes need recovery capacity independently of clean cache entries.
+        let limit = max_entries.max(DEFAULT_MAX_CACHE_ENTRIES);
+        let tracker = Arc::new(PqIdentityChanges::new(
+            NonZeroUsize::new(limit).expect("cache limit is nonzero"),
+        ));
+        state.pq_identity_changes = Some(Arc::clone(&tracker));
+        tracker
     }
 
     pub fn snapshot(&self) -> Option<u64> {
@@ -898,13 +919,7 @@ impl<V> UserIndexedCache<V> {
 /// back to `max_entries` (amortized O(1) thanks to the slack early-out).
 pub struct SignalStoreCache {
     /// Orders persistence and teardown. Cache get/put methods do not acquire it.
-    flush_lock: OnceLock<Arc<Mutex<()>>>,
-    // The wasm runtime is not Send/Sync, so holding it here would break
-    // this cache's Sync impl there; durable writes stay inline on wasm,
-    // where the single-threaded executor already commits them in order.
-    #[cfg(not(target_arch = "wasm32"))]
-    spawn_runtime: OnceLock<Arc<dyn crate::runtime::Runtime>>,
-    kyber_receive_lock: Mutex<()>,
+    flush_lock: Mutex<()>,
     sessions: Mutex<SessionStoreState>,
     /// The gates' own flags (see `PendingWireGate`), so a send answers
     /// `needs_pre_wire_flush` without queueing behind cache mutations or snapshot
@@ -915,7 +930,6 @@ pub struct SignalStoreCache {
     pending_session_restores: SyncMutex<Vec<PendingSessionRestore>>,
     identities: Mutex<ByteStoreState>,
     pub identity_continuity: IdentityContinuity,
-    pq_identity_changes: OnceLock<Arc<PqIdentityChanges>>,
     sender_keys: Mutex<SenderKeyStoreState>,
     /// Fast-path guard for the normally-empty pending distribution map. Warm
     /// group encrypts avoid a second sender-key mutex acquisition.
@@ -1352,12 +1366,12 @@ struct ByteStoreState {
     /// Cached entries. `None` value = known-absent (negative cache).
     cache: UserIndexedCache<Option<Arc<[u8]>>>,
     dirty: HashSet<Arc<str>>,
+    /// Pending deletions. An absent anchor pinned by an in-flight durable
+    /// write also sits here, marked in `dirty`: the one combination a plain
+    /// deletion never leaves (`delete` clears dirty), so the writer tells
+    /// its rollback tombstone from a later explicit deletion, and the
+    /// flush's deleted cleanup clears the marker with the tombstone.
     deleted: HashSet<Arc<str>>,
-    /// Absent anchors pinned by an in-flight durable write, represented in
-    /// `deleted` so a flush can roll the backend back. A plain deletion
-    /// recorded after the pin clears the marker, which is how the writer
-    /// tells its own rollback tombstone from a later explicit deletion.
-    pinned_absent: HashSet<Arc<str>>,
 }
 
 impl ByteStoreState {
@@ -1389,7 +1403,6 @@ impl ByteStoreState {
             cache: UserIndexedCache::new(),
             dirty: HashSet::new(),
             deleted: HashSet::new(),
-            pinned_absent: HashSet::new(),
         }
     }
 
@@ -1419,7 +1432,6 @@ impl ByteStoreState {
         self.cache.insert(addr.clone(), Some(Arc::from(data)));
         self.dirty.insert(addr.clone());
         self.deleted.remove(&addr);
-        self.pinned_absent.remove(&addr);
     }
 
     /// Mark an entry as deleted (negative-cached).
@@ -1428,14 +1440,22 @@ impl ByteStoreState {
         self.cache.insert(addr.clone(), None);
         self.deleted.insert(addr.clone());
         self.dirty.remove(&addr);
-        self.pinned_absent.remove(&addr);
     }
 
     fn clear(&mut self) {
         self.cache.clear();
         self.dirty.clear();
         self.deleted.clear();
-        self.pinned_absent.clear();
+    }
+
+    fn pinned_absent_contains(&self, address: &str) -> bool {
+        self.deleted.contains(address)
+            && self.dirty.contains(address)
+            && self.cache.get(address).is_some_and(|value| value.is_none())
+    }
+
+    fn pin_absent(&mut self, addr: Arc<str>) {
+        self.dirty.insert(addr);
     }
 
     fn evict_if_needed(&mut self, max_entries: usize) {
@@ -1480,10 +1500,7 @@ impl SignalStoreCache {
         let sessions = SessionStoreState::new(incarnation, wire_gates.clone());
         let sender_keys = SenderKeyStoreState::new(incarnation, wire_gates.clone());
         Self {
-            flush_lock: OnceLock::new(),
-            #[cfg(not(target_arch = "wasm32"))]
-            spawn_runtime: OnceLock::new(),
-            kyber_receive_lock: Mutex::new(()),
+            flush_lock: Mutex::new(()),
             wire_gates,
             sessions: Mutex::new(sessions),
             session_recovery_generation: AtomicU64::new(0),
@@ -1491,7 +1508,6 @@ impl SignalStoreCache {
             pending_session_restores: SyncMutex::new(Vec::new()),
             identities: Mutex::new(ByteStoreState::new()),
             identity_continuity: IdentityContinuity::default(),
-            pq_identity_changes: OnceLock::new(),
             sender_keys: Mutex::new(sender_keys),
             has_pending_sender_key_distributions: AtomicBool::new(false),
             sender_key_locks: Mutex::new(HashMap::new()),
@@ -1499,48 +1515,14 @@ impl SignalStoreCache {
         }
     }
 
-    /// Register the runtime durable identity writes detach onto, so a
-    /// cancelled caller cannot release the flush ordering while its backend
-    /// write is still in flight. Wired by the client at construction; caches
-    /// without one write inline.
-    pub fn set_spawn_runtime(&self, runtime: Arc<dyn crate::runtime::Runtime>) {
-        #[cfg(not(target_arch = "wasm32"))]
-        let _ = self.spawn_runtime.set(runtime);
-        #[cfg(target_arch = "wasm32")]
-        let _ = runtime;
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    fn durable_spawn_runtime(&self) -> Option<Arc<dyn crate::runtime::Runtime>> {
-        self.spawn_runtime.get().cloned()
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn durable_spawn_runtime(&self) -> Option<Arc<dyn crate::runtime::Runtime>> {
-        None
-    }
-
-    /// The flush gate, allocated on first durable use so a cache that
-    /// never writes durably never pays the Arc allocation.
-    fn flush_gate(&self) -> Arc<Mutex<()>> {
-        self.flush_lock
-            .get_or_init(|| Arc::new(Mutex::new(())))
-            .clone()
-    }
-
     pub fn pq_identity_changes_if_initialized(&self) -> Option<Arc<PqIdentityChanges>> {
-        self.pq_identity_changes.get().cloned()
+        self.identity_continuity
+            .pq_identity_changes_if_initialized()
     }
 
     pub fn pq_identity_changes(&self) -> Arc<PqIdentityChanges> {
-        Arc::clone(self.pq_identity_changes.get_or_init(|| {
-            // The eviction target is soft, including zero. Pending identity
-            // changes need recovery capacity independently of clean cache entries.
-            let limit = self.max_entries.max(DEFAULT_MAX_CACHE_ENTRIES);
-            Arc::new(PqIdentityChanges::new(
-                NonZeroUsize::new(limit).expect("cache limit is nonzero"),
-            ))
-        }))
+        self.identity_continuity
+            .pq_identity_changes(self.max_entries)
     }
 
     /// Sizes the session table so that, even at the eviction high watermark,
@@ -2321,6 +2303,10 @@ impl SignalStoreCache {
     /// it bumps the generation, so a clear that finished after the caller
     /// captured its generation cannot leave a durable anchor behind a
     /// discarded session.
+    ///
+    /// `runtime` detaches the backend write so a cancelled caller cannot
+    /// release the flush ordering while the write is still in flight;
+    /// without one the write runs inline on the caller.
     pub async fn save_identity_durable(
         self: &Arc<Self>,
         address: &ProtocolAddress,
@@ -2328,8 +2314,57 @@ impl SignalStoreCache {
         backend: Arc<dyn SignalStore>,
         expected_pq_generation: u64,
         publication_address: &ProtocolAddress,
+        runtime: Option<Arc<dyn crate::runtime::Runtime>>,
     ) -> Result<IdentityChange, SignalProtocolError> {
-        let flush_guard = self.flush_gate().lock_arc().await;
+        if let Some(runtime) = runtime {
+            let (tx, rx) = async_channel::bounded(1);
+            let cache = Arc::clone(self);
+            let address = address.clone();
+            let publication_address = publication_address.clone();
+            let identity = *identity;
+            runtime.spawn_detached(Box::pin(async move {
+                let result = cache
+                    .save_identity_durable_locked(
+                        &address,
+                        &identity,
+                        backend,
+                        expected_pq_generation,
+                        &publication_address,
+                    )
+                    .await;
+                let _ = tx.send(result).await;
+            }));
+            rx.recv().await.map_err(|_| {
+                SignalProtocolError::InvalidState(
+                    "store account anchor",
+                    "detached identity write was dropped".into(),
+                )
+            })?
+        } else {
+            self.save_identity_durable_locked(
+                address,
+                identity,
+                backend,
+                expected_pq_generation,
+                publication_address,
+            )
+            .await
+        }
+    }
+
+    /// The whole durable save under the flush lock, so the generation
+    /// fence, the previous-anchor read, and the pin are atomic against a
+    /// concurrent durable write and a clear. The detached spawn runs this
+    /// same flow, so a cancelled caller still commits in order.
+    async fn save_identity_durable_locked(
+        &self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+        backend: Arc<dyn SignalStore>,
+        expected_pq_generation: u64,
+        publication_address: &ProtocolAddress,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        let _flush_guard = self.flush_lock.lock().await;
         if self.pq_identity_changes().generation() != expected_pq_generation {
             return Err(SignalProtocolError::InvalidState(
                 "PQ identity publication",
@@ -2352,7 +2387,7 @@ impl SignalStoreCache {
         }
         // Pin the previous anchor until the backend acknowledges the write.
         // A present anchor pins dirty; an absent one pins as a rollback
-        // deletion (marked in `pinned_absent`) so a flush can process the
+        // deletion (marked in `dirty`) so a flush can process the
         // recovery and `clear_after_flush` can proceed once it lands. A
         // write that committed but reported an error, or a caller cancelled
         // mid-write, then leaves the retry comparing against the old anchor
@@ -2370,70 +2405,33 @@ impl SignalStoreCache {
                         state.cache.insert(addr.clone(), Some(old.clone()));
                         state.dirty.insert(addr.clone());
                         state.deleted.remove(&addr);
-                        state.pinned_absent.remove(&addr);
                     }
                     None => {
                         state.delete(key);
                         let addr = state.key_for(key);
-                        state.pinned_absent.insert(addr);
+                        state.pin_absent(addr);
                     }
                 }
             }
         }
-        let address = address.clone();
-        let publication_address = publication_address.clone();
-        let identity = *identity;
-        if let Some(runtime) = self.durable_spawn_runtime() {
-            let (tx, rx) = async_channel::bounded(1);
-            let cache = Arc::clone(self);
-            runtime.spawn_detached(Box::pin(async move {
-                let result = cache
-                    .write_pinned_identity(
-                        flush_guard,
-                        PinnedIdentityWrite {
-                            backend,
-                            address,
-                            identity,
-                            publication_address,
-                            generation: expected_pq_generation,
-                            bytes,
-                            previous,
-                            change,
-                        },
-                    )
-                    .await;
-                let _ = tx.send(result).await;
-            }));
-            rx.recv().await.map_err(|_| {
-                SignalProtocolError::InvalidState(
-                    "store account anchor",
-                    "detached identity write was dropped".into(),
-                )
-            })?
-        } else {
-            self.write_pinned_identity(
-                flush_guard,
-                PinnedIdentityWrite {
-                    backend,
-                    address,
-                    identity,
-                    publication_address,
-                    generation: expected_pq_generation,
-                    bytes,
-                    previous,
-                    change,
-                },
-            )
-            .await
-        }
+        self.write_pinned_identity(PinnedIdentityWrite {
+            backend,
+            address: address.clone(),
+            identity: *identity,
+            publication_address: publication_address.clone(),
+            generation: expected_pq_generation,
+            bytes,
+            previous,
+            change,
+        })
+        .await
     }
 
-    /// The backend write behind [`Self::save_identity_durable`], owning the
-    /// flush guard for its whole duration so durable writes for an address
-    /// commit in order even when the requesting caller is cancelled.
+    /// The backend write behind [`Self::save_identity_durable_locked`],
+    /// run under the flush guard its caller holds, so durable writes for an
+    /// address commit in order even when the requesting caller is cancelled.
     async fn write_pinned_identity(
         &self,
-        _flush_guard: async_lock::MutexGuardArc<()>,
         write: PinnedIdentityWrite,
     ) -> Result<IdentityChange, SignalProtocolError> {
         let PinnedIdentityWrite {
@@ -2446,6 +2444,12 @@ impl SignalStoreCache {
             previous,
             change,
         } = write;
+        if self.pq_identity_changes().generation() != generation {
+            return Err(SignalProtocolError::InvalidState(
+                "PQ identity publication",
+                "identity cache was discarded".into(),
+            ));
+        }
         let key = address.as_str();
         // Retain the change under the publication address before the write
         // starts, so a caller cancelled at any later point (during the
@@ -2472,7 +2476,7 @@ impl SignalStoreCache {
         // deletion tombstone recorded after this write pinned its absent
         // anchor is not the pin: the explicit deletion wins and the flush
         // removes the just-written backend row.
-        let tombstone = state.deleted.contains(key) && !state.pinned_absent.contains(key);
+        let tombstone = state.deleted.contains(key) && !state.pinned_absent_contains(key);
         let still_pinned = !tombstone
             && match state.cache.get(key) {
                 Some(current) => {
@@ -2485,7 +2489,6 @@ impl SignalStoreCache {
             state.put_dedup(key, &bytes);
             state.dirty.remove(key);
             state.deleted.remove(key);
-            state.pinned_absent.remove(key);
             state.evict_if_needed(self.max_entries);
         }
         drop(state);
@@ -2691,8 +2694,7 @@ impl SignalStoreCache {
         // Serialize with full flushes so an older snapshot cannot overwrite
         // this write. Persist only this identity: session ratchets may belong
         // to an offline batch whose plaintext is not durable yet.
-        let gate = self.flush_gate();
-        let _flush = gate.lock().await;
+        let _flush = self.flush_lock.lock().await;
         let mut state = self.identities.lock().await;
         let mut matches = true;
         let mut observed = Vec::with_capacity(2);
@@ -2827,7 +2829,6 @@ impl SignalStoreCache {
         authentication_epoch: Option<Option<u64>>,
     ) -> Result<bool, IdentityPersistenceError> {
         let mut reloads = 0;
-        let gate = self.flush_gate();
         let (_flush, mut state) = loop {
             // Preloads can be evicted while waiting for an earlier writer.
             // A missing cache entry is not evidence of a trust change.
@@ -2836,7 +2837,7 @@ impl SignalStoreCache {
             }
             // Retain durable ordering through acknowledgement, including
             // detached adapter writes. Cache readers/saves do not use this.
-            let flush = gate.lock().await;
+            let flush = self.flush_lock.lock().await;
             let mut state = self.identities.lock().await;
             if identities
                 .iter()
@@ -3019,7 +3020,7 @@ impl SignalStoreCache {
     pub async fn delete_pairwise_state(&self, address: &ProtocolAddress) {
         self.delete_session(address).await;
         self.delete_identity(address).await;
-        if let Some(pending) = self.pq_identity_changes.get() {
+        if let Some(pending) = self.pq_identity_changes_if_initialized() {
             pending.discard(address);
         }
     }
@@ -3272,8 +3273,7 @@ impl SignalStoreCache {
     ) -> crate::store::error::Result<()> {
         let lock = self.sender_key_lock(name).await;
         let _guard = lock.lock().await;
-        let gate = self.flush_gate();
-        let _flush_guard = gate.lock().await;
+        let _flush_guard = self.flush_lock.lock().await;
         let cache_key = name.cache_key();
         {
             let mut state = self.sender_keys.lock().await;
@@ -3312,8 +3312,7 @@ impl SignalStoreCache {
     ) -> Result<(), SenderKeyCacheError> {
         let lock = self.sender_key_lock(name).await;
         let _guard = lock.lock().await;
-        let gate = self.flush_gate();
-        let _flush_guard = gate.lock().await;
+        let _flush_guard = self.flush_lock.lock().await;
         let key = name.cache_key();
         let (bytes, version) = {
             let mut state = self.sender_keys.lock().await;
@@ -3365,8 +3364,11 @@ impl SignalStoreCache {
     /// A Kyber prekey belongs to the device, so different sender session
     /// locks cannot serialize its use. Hold through session promotion and
     /// recording the consumption intent.
-    pub async fn lock_kyber_receive(&self) -> async_lock::MutexGuard<'_, ()> {
-        self.kyber_receive_lock.lock().await
+    pub async fn lock_kyber_receive(&self) -> async_lock::MutexGuardArc<()> {
+        self.pq_identity_changes()
+            .kyber_receive_lock()
+            .lock_arc()
+            .await
     }
 
     pub async fn kyber_prekey_consumed(&self, id: u32) -> bool {
@@ -3383,8 +3385,7 @@ impl SignalStoreCache {
     /// additionally excludes session mutations through its destructive I/O.
     /// A concurrent mutation stays dirty unless that exact record was persisted.
     pub async fn flush(&self, backend: &dyn SignalStore) -> Result<(), SignalCacheFlushError> {
-        let gate = self.flush_gate();
-        let _flush_guard = gate.lock().await;
+        let _flush_guard = self.flush_lock.lock().await;
         self.flush_sessions(backend).await?;
         self.flush_identities(backend).await?;
         self.flush_sender_keys(backend).await
@@ -3583,7 +3584,7 @@ impl SignalStoreCache {
             for address in deleted {
                 if matches!(state.cache.get(address.as_ref()), Some(None)) {
                     state.deleted.remove(&address);
-                    state.pinned_absent.remove(&address);
+                    state.dirty.remove(&address);
                 }
             }
             state.evict_if_needed(self.max_entries);
@@ -3851,7 +3852,7 @@ impl SignalStoreCache {
         // this clear waits re-retains its change under the new generation
         // on completion, so the replacement stays recoverable; writes that
         // have not started are fenced by the generation check.
-        if let Some(pending) = self.pq_identity_changes.get() {
+        if let Some(pending) = self.pq_identity_changes_if_initialized() {
             pending.clear();
         }
         // The flush lock itself is still awaited, so an in-flight flush
@@ -3860,8 +3861,7 @@ impl SignalStoreCache {
         // the generation bumps above take effect even when it is dropped,
         // and a stalled durable write keeps owning ordering against any
         // successor behind the same gate.
-        let gate = self.flush_gate();
-        let _flush_guard = gate.lock_arc().await;
+        let _flush_guard = self.flush_lock.lock().await;
         {
             let mut sessions = self.sessions.lock().await;
             let mut pending = self.pending_session_restores();
@@ -3880,8 +3880,7 @@ impl SignalStoreCache {
     /// Only a discard can make a post-flush write's stale snapshot reloadable.
     #[doc(hidden)]
     pub async fn clear_after_flush(&self) {
-        let gate = self.flush_gate();
-        let _flush_guard = gate.lock().await;
+        let _flush_guard = self.flush_lock.lock().await;
         let mut sessions = self.lock_sessions().await;
         if sessions.dirty.is_empty()
             && sessions.deleted.is_empty()
@@ -5770,6 +5769,7 @@ mod durable_identity_tests {
                 backend.clone() as Arc<dyn SignalStore>,
                 generation,
                 &address,
+                None,
             )
             .await;
         assert!(
@@ -5799,6 +5799,7 @@ mod durable_identity_tests {
                 backend.clone() as Arc<dyn SignalStore>,
                 generation,
                 &address,
+                None,
             )
             .await;
         assert!(matches!(
@@ -5828,6 +5829,7 @@ mod durable_identity_tests {
                 backend.clone() as Arc<dyn SignalStore>,
                 generation,
                 &address,
+                None,
             )
             .await
             .unwrap();
@@ -5841,7 +5843,7 @@ mod durable_identity_tests {
     #[tokio::test]
     async fn durable_anchor_write_preserves_concurrent_newer_save() {
         let (cache, backend, address, generation, entered, release) = seeded_cache().await;
-        cache.set_spawn_runtime(Arc::new(IdentityTestRuntime));
+        let runtime: Option<Arc<dyn crate::runtime::Runtime>> = Some(Arc::new(IdentityTestRuntime));
         backend.gate_next_write.store(true, Ordering::SeqCst);
         let write_backend = backend.clone() as Arc<dyn SignalStore>;
         let (write_cache, write_address) = (cache.clone(), address.clone());
@@ -5853,6 +5855,7 @@ mod durable_identity_tests {
                     write_backend,
                     generation,
                     &write_address,
+                    runtime.clone(),
                 )
                 .await
         });
@@ -5882,13 +5885,14 @@ mod durable_identity_tests {
     #[tokio::test]
     async fn cancelled_durable_anchor_write_still_orders_the_next_write() {
         let (cache, backend, address, generation, entered, release) = seeded_cache().await;
-        cache.set_spawn_runtime(Arc::new(IdentityTestRuntime));
+        let runtime: Option<Arc<dyn crate::runtime::Runtime>> = Some(Arc::new(IdentityTestRuntime));
         backend.gate_next_write.store(true, Ordering::SeqCst);
         let (first_cache, first_backend, first_address) = (
             cache.clone(),
             backend.clone() as Arc<dyn SignalStore>,
             address.clone(),
         );
+        let first_runtime = runtime.clone();
         let first = tokio::spawn(async move {
             first_cache
                 .save_identity_durable(
@@ -5897,6 +5901,7 @@ mod durable_identity_tests {
                     first_backend,
                     generation,
                     &first_address,
+                    first_runtime,
                 )
                 .await
         });
@@ -5915,6 +5920,7 @@ mod durable_identity_tests {
                     second_backend,
                     generation,
                     &second_address,
+                    runtime.clone(),
                 )
                 .await
         });
@@ -5947,6 +5953,7 @@ mod durable_identity_tests {
                 backend.clone() as Arc<dyn SignalStore>,
                 generation,
                 &absent,
+                None,
             )
             .await;
         assert!(result.is_err());
@@ -5966,7 +5973,7 @@ mod durable_identity_tests {
             let state = cache.identities.lock().await;
             assert!(state.dirty.is_empty() || !state.dirty.contains(absent.as_str()));
             assert!(!state.deleted.contains(absent.as_str()));
-            assert!(!state.pinned_absent.contains(absent.as_str()));
+            assert!(!state.pinned_absent_contains(absent.as_str()));
         }
         cache.clear_after_flush().await;
 
@@ -5978,6 +5985,7 @@ mod durable_identity_tests {
                 backend.clone() as Arc<dyn SignalStore>,
                 generation,
                 &absent,
+                None,
             )
             .await
             .unwrap();
@@ -5994,7 +6002,7 @@ mod durable_identity_tests {
     #[tokio::test]
     async fn concurrent_identity_deletion_survives_first_contact_write() {
         let (cache, backend, _address, generation, entered, release) = seeded_cache().await;
-        cache.set_spawn_runtime(Arc::new(IdentityTestRuntime));
+        let runtime: Option<Arc<dyn crate::runtime::Runtime>> = Some(Arc::new(IdentityTestRuntime));
         let absent = ProtocolAddress::new("100000000000010@lid", 0.into());
         backend.gate_next_write.store(true, Ordering::SeqCst);
         let write = tokio::spawn({
@@ -6003,7 +6011,14 @@ mod durable_identity_tests {
             let absent = absent.clone();
             async move {
                 cache
-                    .save_identity_durable(&absent, &identity_key(22), backend, generation, &absent)
+                    .save_identity_durable(
+                        &absent,
+                        &identity_key(22),
+                        backend,
+                        generation,
+                        &absent,
+                        runtime.clone(),
+                    )
                     .await
             }
         });
@@ -6014,7 +6029,7 @@ mod durable_identity_tests {
         {
             let state = cache.identities.lock().await;
             assert!(state.deleted.contains(absent.as_str()));
-            assert!(!state.pinned_absent.contains(absent.as_str()));
+            assert!(!state.pinned_absent_contains(absent.as_str()));
         }
         cache.flush(&*backend).await.unwrap();
         assert_eq!(backend.load_identity(absent.as_str()).await.unwrap(), None);
@@ -6026,7 +6041,7 @@ mod durable_identity_tests {
     #[tokio::test]
     async fn cancelled_durable_write_retains_replacement_under_publication_address() {
         let (cache, backend, address, generation, entered, release) = seeded_cache().await;
-        cache.set_spawn_runtime(Arc::new(IdentityTestRuntime));
+        let runtime: Option<Arc<dyn crate::runtime::Runtime>> = Some(Arc::new(IdentityTestRuntime));
         let publication = ProtocolAddress::new("100000000000007@lid_pq", 0.into());
         backend.gate_next_write.store(true, Ordering::SeqCst);
         let write = tokio::spawn({
@@ -6042,6 +6057,7 @@ mod durable_identity_tests {
                         backend,
                         generation,
                         &publication,
+                        runtime.clone(),
                     )
                     .await
             }
@@ -6076,12 +6092,13 @@ mod durable_identity_tests {
     #[tokio::test]
     async fn clear_fences_generations_before_waiting_on_a_stalled_durable_write() {
         let (cache, backend, address, generation, entered, release) = seeded_cache().await;
-        cache.set_spawn_runtime(Arc::new(IdentityTestRuntime));
+        let runtime: Option<Arc<dyn crate::runtime::Runtime>> = Some(Arc::new(IdentityTestRuntime));
         backend.gate_next_write.store(true, Ordering::SeqCst);
         let first = tokio::spawn({
             let cache = cache.clone();
             let backend = backend.clone() as Arc<dyn SignalStore>;
             let address = address.clone();
+            let runtime = runtime.clone();
             async move {
                 cache
                     .save_identity_durable(
@@ -6090,6 +6107,7 @@ mod durable_identity_tests {
                         backend,
                         generation,
                         &address,
+                        runtime,
                     )
                     .await
             }
@@ -6125,6 +6143,7 @@ mod durable_identity_tests {
                         backend,
                         new_generation,
                         &address,
+                        runtime.clone(),
                     )
                     .await
             }
@@ -6153,7 +6172,7 @@ mod durable_identity_tests {
     #[tokio::test]
     async fn clear_during_durable_write_keeps_the_replacement_recoverable() {
         let (cache, backend, address, generation, entered, release) = seeded_cache().await;
-        cache.set_spawn_runtime(Arc::new(IdentityTestRuntime));
+        let runtime: Option<Arc<dyn crate::runtime::Runtime>> = Some(Arc::new(IdentityTestRuntime));
         backend.gate_next_write.store(true, Ordering::SeqCst);
         let write = tokio::spawn({
             let cache = cache.clone();
@@ -6167,6 +6186,7 @@ mod durable_identity_tests {
                         backend,
                         generation,
                         &address,
+                        runtime.clone(),
                     )
                     .await
             }
@@ -9232,8 +9252,7 @@ mod cold_read_race_tests {
             *backend.identity.lock().unwrap() = previous;
             let cache = Arc::new(SignalStoreCache::new());
             let address = ProtocolAddress::new("12025550186", 0.into());
-            let gate = cache.flush_gate();
-            let flush = gate.lock().await;
+            let flush = cache.flush_lock.lock().await;
             let operation = {
                 let cache = cache.clone();
                 let backend = backend.clone();
@@ -11751,15 +11770,5 @@ mod identity_continuity_tests {
                     .unchanged_for(original, ["15550000002"])
             );
         }
-    }
-}
-
-#[cfg(test)]
-mod size_probe_tests {
-    use super::SignalStoreCache;
-
-    #[test]
-    fn probe_cache_size() {
-        eprintln!("SignalStoreCacheSize={}", size_of::<SignalStoreCache>());
     }
 }

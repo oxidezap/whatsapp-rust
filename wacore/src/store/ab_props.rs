@@ -26,7 +26,18 @@ pub struct AbPropsCache {
     // per-client heap storage. Materialize the complete set only for a fetch.
     extra_interest: RwLock<HashSet<u32>>,
     seeded: AtomicBool,
+    /// Retain the PQ gates' props too. Off by default so a classic-only
+    /// client never materializes them; the PQ policy setter flips it.
+    pq_interest: AtomicBool,
 }
+
+/// Codes of the PQ gate props, retained only under `pq_interest`.
+const PQ_CODES: [u32; 4] = [
+    crate::iq::abprops::web::PQ_KEYS_UPLOAD.code,
+    crate::iq::abprops::web::PQ_1ON1_MESSAGE_ENABLED.code,
+    crate::iq::abprops::web::PQ_BATCH_UPLOAD_SIZE.code,
+    crate::iq::abprops::web::PQ_MAX_KEYS_ON_SERVER.code,
+];
 
 #[derive(Default)]
 struct PropsState {
@@ -115,7 +126,13 @@ impl AbPropsCache {
             state: RwLock::new(PropsState::default()),
             extra_interest: RwLock::new(HashSet::new()),
             seeded: AtomicBool::new(false),
+            pq_interest: AtomicBool::new(false),
         }
+    }
+
+    pub fn set_pq_interest(&self, on: bool) {
+        self.pq_interest
+            .store(on, std::sync::atomic::Ordering::Release);
     }
 
     /// Serialize catalog fetches without holding the cache's state lock.
@@ -157,11 +174,15 @@ impl AbPropsCache {
     /// holding the lock across the read loop.
     pub async fn interest(&self) -> HashSet<u32> {
         let extra = self.extra_interest.read().await;
-        WATCHED
+        let mut codes: HashSet<u32> = WATCHED
             .iter()
             .map(|prop| prop.code)
             .chain(extra.iter().copied())
-            .collect()
+            .collect();
+        if self.pq_interest.load(std::sync::atomic::Ordering::Acquire) {
+            codes.extend(PQ_CODES);
+        }
+        codes
     }
 
     fn is_builtin(code: u32) -> bool {
@@ -231,7 +252,11 @@ impl AbPropsCache {
             state.props.clear();
         }
         for (code, value) in props {
-            if Self::is_builtin(code) || interest.contains(&code) {
+            if Self::is_builtin(code)
+                || interest.contains(&code)
+                || (self.pq_interest.load(std::sync::atomic::Ordering::Acquire)
+                    && PQ_CODES.contains(&code))
+            {
                 state.props.insert(code, value);
             }
         }
@@ -257,7 +282,10 @@ impl AbPropsCache {
     #[cfg(debug_assertions)]
     async fn debug_assert_watched(&self, prop: AbProp) {
         assert!(
-            Self::is_builtin(prop.code) || self.extra_interest.read().await.contains(&prop.code),
+            Self::is_builtin(prop.code)
+                || self.extra_interest.read().await.contains(&prop.code)
+                || (self.pq_interest.load(std::sync::atomic::Ordering::Acquire)
+                    && PQ_CODES.contains(&prop.code)),
             "AB prop {:?} (code {}) was read but is not watched, so the server's \
              value is discarded and this read always yields the registry default. \
              Add it to `WATCHED` in wacore/src/iq/props.rs, or call `watch()` \

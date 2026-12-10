@@ -158,10 +158,10 @@ impl Client {
     /// Choose whether this client takes part in PQXDH sessions; see
     /// [`PqSignalPolicy`]. Applies from the next upload or send.
     pub fn set_pq_signal_policy(&self, policy: PqSignalPolicy) {
-        self.pq_follow_server.store(
-            policy == PqSignalPolicy::FollowServer,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let follow = policy == PqSignalPolicy::FollowServer;
+        self.pq_follow_server
+            .store(follow, std::sync::atomic::Ordering::Relaxed);
+        self.ab_props().set_pq_interest(follow);
     }
 
     /// Returns the configured [`PqSignalPolicy`].
