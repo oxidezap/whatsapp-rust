@@ -483,6 +483,13 @@ pub struct SessionState {
     pub receivers: Vec<Chain>,
     pub pending_pre_key: Option<Arc<PendingPreKey>>,
 }
+impl SessionState {
+    pub(crate) fn matches_prekey_base(&self, base_key: &[u8; 32]) -> bool {
+        self.alice_base_key.as_ref().is_some_and(|stored| {
+            crate::curve::montgomery::MontgomeryPoint::same_prekey_base_key(stored, base_key)
+        })
+    }
+}
 impl Clone for SessionState {
     fn clone(&self) -> Self {
         // Clone a single receiver without the slice clone loop.

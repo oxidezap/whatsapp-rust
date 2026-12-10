@@ -6,6 +6,24 @@ use zeroize::{Zeroize, Zeroizing};
 #[derive(Clone, Copy)]
 pub(crate) struct MontgomeryPoint(pub(crate) [u8; 32]);
 impl MontgomeryPoint {
+    /// Compare prekey base keys by their contribution to clamped X25519.
+    /// Distinct encodings of low-order points never identify a session.
+    pub(crate) fn same_prekey_base_key(left: &[u8; 32], right: &[u8; 32]) -> bool {
+        if left == right {
+            return true;
+        }
+
+        // Clamped X25519 scalars are multiples of eight. Compare after
+        // multiplying by the cofactor, without an affine field inversion.
+        let cofactor = [true, false, false, false];
+        let left = Self(*left).mul_bits_be_generic(cofactor.into_iter());
+        let right = Self(*right).mul_bits_be_generic(cofactor.into_iter());
+        if bool::from(left.U.is_zero() | left.W.is_zero() | right.U.is_zero() | right.W.is_zero()) {
+            return false;
+        }
+        &left.U * &right.W == &right.U * &left.W
+    }
+
     pub(crate) fn to_bytes(self) -> [u8; 32] {
         self.0
     }

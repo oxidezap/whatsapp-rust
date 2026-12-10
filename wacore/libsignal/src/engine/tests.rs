@@ -368,6 +368,20 @@ fn peers(
     (outgoing, SessionRecord::default(), responder)
 }
 #[test]
+fn responder_initialization_requires_a_canonical_prime_order_base_key() {
+    let mut rng = Deterministic(42);
+    let mut engine = Engine::new(&RustCrypto, &mut rng);
+    let (_, _, mut parameters) = peers(&mut engine, false);
+    assert!(engine.initialize_responder(&parameters).is_ok());
+
+    parameters.remote_base_key = [0; 32];
+    assert!(matches!(
+        engine.initialize_responder(&parameters),
+        Err(Error::NonCanonicalBaseKey)
+    ));
+}
+
+#[test]
 fn x3dh_double_ratchet_roundtrip_and_reordering() {
     for one_time in [false, true] {
         let mut rng = Deterministic(42);
