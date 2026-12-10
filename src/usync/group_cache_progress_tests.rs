@@ -85,20 +85,212 @@ async fn cold_group_registry_progress_preserves_current_devices_and_strict_refre
                     } else {
                         2
                     })));
-                    assert_eq!(requests, if complete_fill { 1 } else { 2 });
+                    assert_eq!(requests, 1, "untouched members publish in the first reply");
                 }
                 crate::cache::Freshness::Refresh => {
-                    assert!(
-                        result
-                            .unwrap_err()
-                            .to_string()
-                            .contains("device registry kept changing")
-                    );
-                    assert_eq!(requests, DEVICE_REFRESH_MAX_ATTEMPTS);
+                    if complete_fill {
+                        // Every member moved, so nothing can be kept and the
+                        // strict fence still retries until it gives up.
+                        assert!(
+                            result
+                                .unwrap_err()
+                                .to_string()
+                                .contains("device registry kept changing")
+                        );
+                        assert_eq!(requests, DEVICE_REFRESH_MAX_ATTEMPTS);
+                    } else {
+                        // The untouched member publishes from the reply and
+                        // the touched member serves the registry record the
+                        // concurrent publication wrote during the flight.
+                        let (devices, _) = result.unwrap();
+                        assert!(devices.contains(&first.with_device(7)));
+                        assert!(
+                            !devices.contains(&first.with_device(2)),
+                            "the stale reply must not replace the current registry"
+                        );
+                        assert!(devices.contains(&second.with_device(2)));
+                        assert_eq!(requests, 1);
+                    }
                 }
             }
         }
     }
+}
+
+fn signed_group_response(users: &[Jid]) -> DeviceListResponse {
+    use wacore::usync::{UserDeviceList, UsyncDevice};
+    DeviceListResponse {
+        device_lists: users
+            .iter()
+            .map(|user| UserDeviceList {
+                user: user.clone(),
+                devices: vec![UsyncDevice::new(0, None), UsyncDevice::new(2, Some(1))],
+                phash: None,
+                key_index_bytes: Some(signed_key_index_bytes(vec![1], 1)),
+            })
+            .collect(),
+        lid_mappings: vec![],
+    }
+}
+
+fn registry_record_with_device(user: &Jid, device: u16) -> DeviceListRecord {
+    DeviceListRecord {
+        user: user.user.as_str().into(),
+        devices: [DeviceInfo::new(0, None), DeviceInfo::new(device, Some(1))].into(),
+        raw_id: Some(1),
+        timestamp: 2,
+        phash: None,
+    }
+}
+
+fn record_device_ids(record: &DeviceListRecord) -> Vec<u16> {
+    record
+        .devices
+        .iter()
+        .map(|device| device.device_id())
+        .collect()
+}
+
+/// A concurrent publication for one member wins over the stale answer for
+/// that member, while the untouched member still publishes from the answer.
+#[tokio::test]
+async fn group_refresh_keeps_concurrent_record_for_touched_member_only() {
+    let (client, _) = create_iq_test_client().await;
+    let first = Jid::pn("12025550151");
+    let second = Jid::pn("12025550152");
+    for user in [&first, &second] {
+        seed_adv_primary(&client, user).await;
+    }
+    let generation = client.device_topology.current();
+    client
+        .update_device_list(registry_record_with_device(&first, 7))
+        .await
+        .unwrap();
+
+    let response = signed_group_response(&[first.clone(), second.clone()]);
+    let devices = client
+        .try_process_group_device_list_response(
+            &response,
+            &[first.clone(), second.clone()],
+            generation,
+        )
+        .await
+        .unwrap()
+        .expect("the untouched member keeps the batch publishable");
+
+    assert!(devices.contains(&first.with_device(7)));
+    assert!(
+        !devices.contains(&first.with_device(2)),
+        "the stale answer must not replace the concurrent record"
+    );
+    assert!(devices.contains(&second.with_device(2)));
+    assert_eq!(
+        record_device_ids(&client.load_device_record_for_jid(&first).await.unwrap()),
+        [0, 7]
+    );
+    assert_eq!(
+        record_device_ids(&client.load_device_record_for_jid(&second).await.unwrap()),
+        [0, 2]
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A concurrent invalidation stays invalidated: the stale answer must not
+/// resurrect the member, and the untouched member still publishes.
+#[tokio::test]
+async fn group_refresh_does_not_resurrect_a_concurrently_invalidated_member() {
+    let (client, _) = create_iq_test_client().await;
+    let first = Jid::pn("12025550153");
+    let second = Jid::pn("12025550154");
+    for user in [&first, &second] {
+        seed_adv_primary(&client, user).await;
+        client
+            .update_device_list(registry_record_with_device(user, 9))
+            .await
+            .unwrap();
+    }
+    let generation = client.device_topology.current();
+    client.invalidate_device_cache(&first.user).await;
+
+    let response = signed_group_response(&[first.clone(), second.clone()]);
+    let devices = client
+        .try_process_group_device_list_response(
+            &response,
+            &[first.clone(), second.clone()],
+            generation,
+        )
+        .await
+        .unwrap()
+        .expect("the untouched member keeps the batch publishable");
+
+    assert!(
+        !devices.contains(&first.with_device(2)),
+        "the invalidated member must not come back from the stale answer"
+    );
+    assert!(devices.contains(&second.with_device(2)));
+    assert!(client.load_device_record_for_jid(&first).await.is_none());
+    assert_eq!(
+        record_device_ids(&client.load_device_record_for_jid(&second).await.unwrap()),
+        [0, 2]
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A mapping binds both users into one unit: a touch on the phone namespace
+/// drops the mapping and the LID list with it, while an unrelated member
+/// still publishes.
+#[tokio::test]
+async fn group_refresh_drops_a_touched_mapping_and_both_its_lists() {
+    use wacore::usync::UsyncLidMapping;
+
+    let (client, _) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550155");
+    let lid = Jid::lid("100000000000155");
+    let other = Jid::pn("12025550156");
+    for user in [&phone, &lid, &other] {
+        seed_adv_primary(&client, user).await;
+    }
+    let generation = client.device_topology.current();
+    client
+        .update_device_list(registry_record_with_device(&phone, 7))
+        .await
+        .unwrap();
+
+    let mut response = signed_group_response(&[phone.clone(), lid.clone(), other.clone()]);
+    response.lid_mappings = vec![UsyncLidMapping {
+        phone_number: phone.user.clone(),
+        lid: lid.user.clone(),
+    }];
+    let devices = client
+        .try_process_group_device_list_response(
+            &response,
+            &[phone.clone(), other.clone()],
+            generation,
+        )
+        .await
+        .unwrap()
+        .expect("the untouched member keeps the batch publishable");
+
+    assert!(devices.contains(&other.with_device(2)));
+    assert!(devices.contains(&phone.with_device(7)));
+    assert!(
+        !devices.contains(&lid.with_device(2)),
+        "the touched unit's LID list must not publish"
+    );
+    assert_eq!(
+        record_device_ids(&client.load_device_record_for_jid(&phone).await.unwrap()),
+        [0, 7]
+    );
+    assert!(client.load_device_record_for_jid(&lid).await.is_none());
+    assert!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&phone.user)
+            .await
+            .is_none(),
+        "the touched unit's mapping must not be learned"
+    );
+    client.signal_shutdown_sync();
 }
 
 /// A cold participant whose identity bootstrap is refused on both the

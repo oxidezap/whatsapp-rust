@@ -2660,9 +2660,29 @@ impl Client {
         // Callers retain the distribution lock. Registry cleanup must finish either
         // before this check or after the warm writes, never between them.
         let _registry = self.device_topology.lock_registry().await;
-        if self.device_topology.current() != topology_generation {
-            let mut members = crate::client::member_index::MemberIndex::builder(devices.len() * 3);
+        let kept_devices_storage: Option<Vec<Jid>>;
+        let devices_to_mark: &[Jid] = if self.device_topology.current() != topology_generation {
+            // One candidate per recipient user, carrying every alias the
+            // global check used to union into a single set. A recipient the
+            // topology touched since resolution may have gained a device
+            // that never received this send's SKDM, so its devices stay
+            // unmarked and redistribute next send. Untouched recipients keep
+            // their marks, so one busy member no longer discards a whole
+            // group's distribution record. An unprovable touched set (log
+            // overflow) still skips marking entirely.
+            let mut candidate_users: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            let mut device_candidates: Vec<usize> = Vec::with_capacity(devices.len());
+            let mut builders: Vec<crate::client::member_index::MemberIndexBuilder> = Vec::new();
             for device in devices {
+                let candidate = *candidate_users
+                    .entry(device.user.as_str())
+                    .or_insert_with(|| {
+                        builders.push(crate::client::member_index::MemberIndex::builder(3));
+                        builders.len() - 1
+                    });
+                device_candidates.push(candidate);
+                let members = &mut builders[candidate];
                 members.insert(&device.user);
                 if let Some(pn) =
                     group_info.and_then(|info| info.phone_jid_for_lid_user(&device.user))
@@ -2679,20 +2699,45 @@ impl Client {
                     members.insert(&alias);
                 }
             }
-            if !self
+            let candidates: Vec<_> = builders
+                .into_iter()
+                .map(|builder| builder.build())
+                .collect();
+            let Some(touched) = self
                 .device_topology
-                .unchanged_for(topology_generation, &members.build())
-            {
+                .touched_since(topology_generation, &candidates)
+            else {
+                return;
+            };
+            if touched.iter().all(|&is_touched| is_touched) {
                 return;
             }
-        }
+            let kept: Vec<Jid> = devices
+                .iter()
+                .zip(&device_candidates)
+                .filter(|(_, candidate)| !touched[**candidate])
+                .map(|(device, _)| device.clone())
+                .collect();
+            if kept.len() < devices.len() {
+                log::debug!(
+                    "sender-key marking kept {} of {} devices for {} after a topology change",
+                    kept.len(),
+                    devices.len(),
+                    ObservedJid::from(group_jid)
+                );
+            }
+            kept_devices_storage = Some(kept);
+            kept_devices_storage.as_deref().unwrap_or(devices)
+        } else {
+            devices
+        };
 
         // No invalidation on success: set_sender_key_status_for_devices
         // already drops the cached map when it actually writes new warm marks,
         // and an own-devices-only set (never memoized) writes nothing —
         // invalidating for it would force a DB re-read on every warm send.
         if let Err(e) = self
-            .set_sender_key_status_for_devices(group_jid, devices, true, true)
+            .set_sender_key_status_for_devices(group_jid, devices_to_mark, true, true)
             .await
         {
             log::warn!(
@@ -9006,6 +9051,78 @@ mod tests {
             needs,
             vec![own_companion],
             "own companion redistributes; external member stays warm"
+        );
+    }
+
+    /// One recipient changed since the send resolved its devices, so that
+    /// recipient stays unmarked and redistributes next send. Every untouched
+    /// recipient keeps its mark instead of losing the whole batch.
+    #[tokio::test]
+    async fn sender_key_marking_keeps_untouched_recipients_when_one_member_changed() {
+        let client = crate::test_utils::create_test_client().await;
+        let group = "120363000000000011@g.us";
+        let stable = Jid::from_str("155500000101@s.whatsapp.net").unwrap();
+        let changed = Jid::from_str("155500000102@s.whatsapp.net").unwrap();
+        let devices = [
+            stable.clone(),
+            stable.with_device(7),
+            changed.clone(),
+            changed.with_device(7),
+        ];
+
+        let generation = client.device_topology.current();
+        {
+            let registry = client.device_topology.lock_registry().await;
+            client
+                .device_topology
+                .record_registry(&registry, [changed.user.as_str()]);
+        }
+        client
+            .update_sender_key_devices(group, &devices, generation, None)
+            .await;
+
+        let map = client.skdm_device_map(group).await;
+        assert_eq!(
+            map.device_has_key(&stable.user, 0),
+            Some(true),
+            "untouched recipient keeps its primary mark"
+        );
+        assert_eq!(
+            map.device_has_key(&stable.user, 7),
+            Some(true),
+            "untouched recipient keeps its companion mark"
+        );
+        assert_ne!(
+            map.device_has_key(&changed.user, 0),
+            Some(true),
+            "changed recipient must redistribute, not stay warm"
+        );
+        assert_ne!(
+            map.device_has_key(&changed.user, 7),
+            Some(true),
+            "changed recipient companion must redistribute, not stay warm"
+        );
+
+        // Log overflow proves nothing about who changed, so marking fails
+        // closed for the whole batch as before.
+        let overflow_group = "120363000000000012@g.us";
+        let generation = client.device_topology.current();
+        client.device_topology.record_global();
+        client
+            .update_sender_key_devices(
+                overflow_group,
+                std::slice::from_ref(&stable),
+                generation,
+                None,
+            )
+            .await;
+        assert_ne!(
+            client
+                .skdm_device_map(overflow_group)
+                .await
+                .device_has_key(&stable.user, 0),
+            Some(true),
+            "an unprovable touched set marks nothing"
         );
     }
 

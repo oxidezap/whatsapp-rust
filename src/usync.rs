@@ -708,6 +708,65 @@ fn device_response_users(
     )
 }
 
+/// Partition a response into the account units a topology touch must drop
+/// together. A LID mapping binds its two users into one unit, so a touch on
+/// either namespace drops the mapping and both users' device lists: the
+/// canonical record a list would publish under depends on the binding.
+/// Lists with no mapping in the response are single-user units. This is a
+/// partition of the same identifiers [`device_response_users`] unions, so
+/// per-unit checks cover exactly what the whole-response check covered.
+fn device_response_units<'a>(response: &'a DeviceListResponse) -> Vec<Vec<&'a str>> {
+    use std::collections::HashMap;
+
+    fn find(parent: &mut [usize], mut node: usize) -> usize {
+        while parent[node] != node {
+            let next = parent[node];
+            parent[node] = parent[next];
+            node = next;
+        }
+        node
+    }
+
+    fn intern<'a>(
+        index_of: &mut HashMap<&'a str, usize>,
+        users: &mut Vec<&'a str>,
+        user: &'a str,
+    ) -> usize {
+        if let Some(&index) = index_of.get(user) {
+            return index;
+        }
+        let index = users.len();
+        users.push(user);
+        index_of.insert(user, index);
+        index
+    }
+
+    let mut index_of: HashMap<&'a str, usize> = HashMap::new();
+    let mut users: Vec<&'a str> = Vec::new();
+    for list in &response.device_lists {
+        intern(&mut index_of, &mut users, list.user.user.as_str());
+    }
+    let mut mapping_indexes = Vec::with_capacity(response.lid_mappings.len());
+    for mapping in &response.lid_mappings {
+        let phone = intern(&mut index_of, &mut users, mapping.phone_number.as_str());
+        let lid = intern(&mut index_of, &mut users, mapping.lid.as_str());
+        mapping_indexes.push((phone, lid));
+    }
+    let mut parent: Vec<usize> = (0..users.len()).collect();
+    for (phone, lid) in mapping_indexes {
+        let (phone_root, lid_root) = (find(&mut parent, phone), find(&mut parent, lid));
+        if phone_root != lid_root {
+            parent[lid_root] = phone_root;
+        }
+    }
+    let mut units_by_root: HashMap<usize, Vec<&'a str>> = HashMap::new();
+    for (index, &user) in users.iter().enumerate() {
+        let root = find(&mut parent, index);
+        units_by_root.entry(root).or_default().push(user);
+    }
+    units_by_root.into_values().collect()
+}
+
 pub use wacore::iq::usync::{
     UsyncAddressingMode, UsyncBotCommand, UsyncBotProfessionalType, UsyncBotProfileResult,
     UsyncBotPrompt, UsyncBusinessResult, UsyncContactResult, UsyncContext, UsyncDeviceListResult,
@@ -1847,13 +1906,85 @@ impl Client {
                 // Retain ordering through every ACK despite cancellation.
                 started.store(true, std::sync::atomic::Ordering::Release);
             }
-            if let Some(generation) = topology_generation
-                && !self
+            // Group refresh publishes per account unit. A unit the topology
+            // touched since the request started keeps whatever the concurrent
+            // publication wrote (the closing registry read below serves it),
+            // while untouched units publish from this answer. Dropping the
+            // touched units instead of the whole batch keeps a busy group
+            // from discarding every member's progress for one mover. Log
+            // overflow proves nothing about who moved, and a batch with no
+            // untouched unit has no progress to keep, so both still fail the
+            // CAS and the caller retries the query. Other modes keep the
+            // whole-response fence: an authoritative refresh must not serve
+            // a partial answer as complete.
+            let mut filtered_response: Option<DeviceListResponse> = None;
+            let mut filtered_prepared: Option<PreparedDeviceListIdentities> = None;
+            if let Some(generation) = topology_generation {
+                if mode == DeviceListApplyMode::GroupRefresh {
+                    let units = device_response_units(response);
+                    let candidates: Vec<_> = units
+                        .iter()
+                        .map(|unit| {
+                            crate::client::member_index::MemberIndex::from_users(
+                                unit.iter().copied(),
+                            )
+                        })
+                        .collect();
+                    let Some(touched) = self.device_topology.touched_since(generation, &candidates)
+                    else {
+                        return Ok(None);
+                    };
+                    if !touched.is_empty() && touched.iter().all(|&is_touched| is_touched) {
+                        return Ok(None);
+                    }
+                    if touched.iter().any(|&is_touched| is_touched) {
+                        let dropped: std::collections::HashSet<&str> = units
+                            .iter()
+                            .zip(&touched)
+                            .filter(|(_, is_touched)| **is_touched)
+                            .flat_map(|(unit, _)| unit.iter().copied())
+                            .collect();
+                        let mut filtered = response.clone();
+                        filtered
+                            .device_lists
+                            .retain(|list| !dropped.contains(list.user.user.as_str()));
+                        filtered.lid_mappings.retain(|mapping| {
+                            !dropped.contains(mapping.phone_number.as_str())
+                                && !dropped.contains(mapping.lid.as_str())
+                        });
+                        debug!(
+                            "group device-list refresh publishing {} of {} lists after a concurrent change",
+                            filtered.device_lists.len(),
+                            response.device_lists.len()
+                        );
+                        filtered_prepared = Some(
+                            identities
+                                .prepared
+                                .iter()
+                                .filter(|(user, _)| !dropped.contains(user.user.as_str()))
+                                .cloned()
+                                .collect(),
+                        );
+                        filtered_response = Some(filtered);
+                    }
+                } else if !self
                     .device_topology
                     .unchanged_for(generation, &device_response_users(response))
-            {
-                return Ok(None);
+                {
+                    return Ok(None);
+                }
             }
+            let identities = if let Some(prepared) = filtered_prepared.as_deref() {
+                DeviceListIdentityContext {
+                    prepared,
+                    ..identities
+                }
+            } else {
+                identities
+            };
+            let response = filtered_response
+                .as_ref()
+                .map_or(response, |filtered| filtered);
             let staged = if response.lid_mappings.is_empty()
                 && !response
                     .device_lists
