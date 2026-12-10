@@ -2660,7 +2660,7 @@ impl Client {
         // Callers retain the distribution lock. Registry cleanup must finish either
         // before this check or after the warm writes, never between them.
         let _registry = self.device_topology.lock_registry().await;
-        let kept_devices_storage: Option<Vec<Jid>>;
+        let kept_devices: Vec<Jid>;
         let devices_to_mark: &[Jid] = if self.device_topology.current() != topology_generation {
             // One candidate per recipient user, carrying every alias the
             // global check used to union into a single set. A recipient the
@@ -2714,25 +2714,25 @@ impl Client {
             else {
                 return;
             };
-            if touched.iter().all(|&is_touched| is_touched) {
-                return;
+            match touched.iter().filter(|&&is_touched| is_touched).count() {
+                0 => devices,
+                count if count == touched.len() => return,
+                _ => {
+                    kept_devices = devices
+                        .iter()
+                        .zip(&device_candidates)
+                        .filter(|(_, candidate)| !touched[**candidate])
+                        .map(|(device, _)| device.clone())
+                        .collect();
+                    log::debug!(
+                        "sender-key marking kept {} of {} devices for {} after a topology change",
+                        kept_devices.len(),
+                        devices.len(),
+                        ObservedJid::from(group_jid)
+                    );
+                    &kept_devices
+                }
             }
-            let kept: Vec<Jid> = devices
-                .iter()
-                .zip(&device_candidates)
-                .filter(|(_, candidate)| !touched[**candidate])
-                .map(|(device, _)| device.clone())
-                .collect();
-            if kept.len() < devices.len() {
-                log::debug!(
-                    "sender-key marking kept {} of {} devices for {} after a topology change",
-                    kept.len(),
-                    devices.len(),
-                    ObservedJid::from(group_jid)
-                );
-            }
-            kept_devices_storage = Some(kept);
-            kept_devices_storage.as_deref().unwrap_or(devices)
         } else {
             devices
         };

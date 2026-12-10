@@ -88,29 +88,13 @@ async fn cold_group_registry_progress_preserves_current_devices_and_strict_refre
                     assert_eq!(requests, 1, "untouched members publish in the first reply");
                 }
                 crate::cache::Freshness::Refresh => {
-                    if complete_fill {
-                        // Every member moved, so nothing can be kept and the
-                        // strict fence still retries until it gives up.
-                        assert!(
-                            result
-                                .unwrap_err()
-                                .to_string()
-                                .contains("device registry kept changing")
-                        );
-                        assert_eq!(requests, DEVICE_REFRESH_MAX_ATTEMPTS);
-                    } else {
-                        // The untouched member publishes from the reply and
-                        // the touched member serves the registry record the
-                        // concurrent publication wrote during the flight.
-                        let (devices, _) = result.unwrap();
-                        assert!(devices.contains(&first.with_device(7)));
-                        assert!(
-                            !devices.contains(&first.with_device(2)),
-                            "the stale reply must not replace the current registry"
-                        );
-                        assert!(devices.contains(&second.with_device(2)));
-                        assert_eq!(requests, 1);
-                    }
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("device registry kept changing")
+                    );
+                    assert_eq!(requests, DEVICE_REFRESH_MAX_ATTEMPTS);
                 }
             }
         }
@@ -295,13 +279,17 @@ async fn group_refresh_drops_a_touched_mapping_and_both_its_lists() {
     client.signal_shutdown_sync();
 }
 
-/// The true Refresh entry point: a member invalidated while the first
-/// authoritative reply is in flight is not served from that reply. The
-/// untouched member's publication is kept, the refresh retries against a
-/// second authoritative reply, and only the second reply's companions
-/// reach the fanout.
 #[tokio::test]
 async fn group_refresh_retries_an_invalidated_member_against_a_second_reply() {
+    assert_group_refresh_retries_a_touched_member(true).await;
+}
+
+#[tokio::test]
+async fn group_refresh_retries_when_a_touch_leaves_an_old_record_in_cache() {
+    assert_group_refresh_retries_a_touched_member(false).await;
+}
+
+async fn assert_group_refresh_retries_a_touched_member(invalidate: bool) {
     let (client, transport) = create_iq_test_client().await;
     let first = Jid::pn("12025550157");
     let second = Jid::pn("12025550158");
@@ -331,10 +319,12 @@ async fn group_refresh_retries_an_invalidated_member_against_a_second_reply() {
                         "every refresh attempt re-queries every user: {requested:?}"
                     );
                     let (first_companion, second_companion) = if requests == 0 {
-                        // Invalidate the first member while its reply is in
-                        // flight, then answer with companions neither the
-                        // invalidated record nor the retry may reuse.
-                        client.invalidate_device_cache(&first.user).await;
+                        if invalidate {
+                            client.invalidate_device_cache(&first.user).await;
+                        } else {
+                            let guard = client.device_topology.lock_registry().await;
+                            client.device_topology.record_registry(&guard, [first.user.as_str()]);
+                        }
                         (2u16, 2u16)
                     } else {
                         (3u16, 4u16)
@@ -371,7 +361,7 @@ async fn group_refresh_retries_an_invalidated_member_against_a_second_reply() {
     .expect("refresh must finish");
     client.signal_shutdown_sync();
 
-    assert_eq!(requests, 2, "the invalidated member needs a second reply");
+    assert_eq!(requests, 2, "the touched member needs a second reply");
     assert!(
         devices.contains(&first.with_device(3)),
         "second reply wins: {devices:?}"
@@ -383,7 +373,7 @@ async fn group_refresh_retries_an_invalidated_member_against_a_second_reply() {
     );
     assert!(
         !devices.contains(&first.with_device(9)),
-        "the invalidated record stays invalidated"
+        "the older cache entry must not substitute for the new reply"
     );
     assert!(!devices.contains(&second.with_device(2)));
     assert_eq!(

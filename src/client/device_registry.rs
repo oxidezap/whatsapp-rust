@@ -422,28 +422,10 @@ impl Client {
             crate::cache::Freshness::CachePreferred => {
                 self.get_group_user_devices_owned(jids_to_resolve).await?
             }
-            crate::cache::Freshness::Refresh => {
-                let requested = jids_to_resolve.clone();
-                let devices = self.refresh_group_user_devices(jids_to_resolve).await?;
-                // Not complete by fiat: the fetch loop proves every dropped
-                // unit, but a server-omitted or refused user with a stored
-                // identity and no record contributes no device and no
-                // fallback primary, so the view is still partial.
-                let complete = requested.iter().all(|user| {
-                    devices.iter().any(|device| {
-                        device.user == user.user
-                            && matches!(
-                                (device.server, user.server),
-                                (Server::Pn | Server::Hosted, Server::Pn | Server::Hosted)
-                                    | (
-                                        Server::Lid | Server::HostedLid,
-                                        Server::Lid | Server::HostedLid
-                                    )
-                            )
-                    })
-                });
-                (devices, complete)
-            }
+            crate::cache::Freshness::Refresh => (
+                self.refresh_group_user_devices(jids_to_resolve).await?,
+                true,
+            ),
         };
         if is_lid_mode {
             // WA Web expects LID addressing in SKDM <to> nodes for LID groups.

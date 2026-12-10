@@ -63,6 +63,13 @@ enum DeviceListApplyMode {
     CachePreferred,
     StrictRefresh,
     GroupRefresh,
+    StrictGroupRefresh,
+}
+
+impl DeviceListApplyMode {
+    fn is_group(self) -> bool {
+        matches!(self, Self::GroupRefresh | Self::StrictGroupRefresh)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1005,6 +1012,7 @@ impl Client {
                     &jids,
                     generation,
                     authentication_epoch,
+                    freshness,
                 )
                 .await?
             {
@@ -1019,11 +1027,6 @@ impl Client {
                 }
                 pending = Some(missing);
             }
-            // Refresh falls through with no `pending` subset: the next
-            // attempt re-queries every user, so a member published by an
-            // earlier attempt but invalidated during this flight is in the
-            // new response and subject to the same dropped-unit proof,
-            // instead of reading as an excused omission.
         }
         Err(DeviceSyncErrorKind::GroupRegistryRefreshConflict.into())
     }
@@ -1102,6 +1105,7 @@ impl Client {
             users,
             topology_generation,
             self.signal_cache.identity_continuity.primary_snapshot(),
+            crate::cache::Freshness::CachePreferred,
         )
         .await
     }
@@ -1112,10 +1116,15 @@ impl Client {
         users: &[Jid],
         topology_generation: u64,
         authentication_epoch: Option<u64>,
+        freshness: crate::cache::Freshness,
     ) -> Result<Option<Vec<Jid>>, DeviceSyncError> {
+        let mode = match freshness {
+            crate::cache::Freshness::CachePreferred => DeviceListApplyMode::GroupRefresh,
+            crate::cache::Freshness::Refresh => DeviceListApplyMode::StrictGroupRefresh,
+        };
         self.apply_device_list_response_in_epoch(
             response,
-            DeviceListApplyMode::GroupRefresh,
+            mode,
             Some(topology_generation),
             Some(users),
             authentication_epoch,
@@ -1921,39 +1930,11 @@ impl Client {
                 // Retain ordering through every ACK despite cancellation.
                 started.store(true, std::sync::atomic::Ordering::Release);
             }
-            // Group refresh publishes per account unit. A unit the topology
-            // touched since the request started keeps whatever the concurrent
-            // publication wrote, while untouched units publish from this
-            // answer. Dropping the touched units instead of the whole batch
-            // keeps a busy group from discarding every member's progress for
-            // one mover. Log overflow proves nothing about who moved, and a
-            // batch with no untouched unit has no progress to keep, so both
-            // still fail the CAS and the caller retries the query. Other
-            // modes keep the whole-response fence: an authoritative refresh
-            // must not serve a partial answer as complete.
-            //
-            // A touch alone does not prove the concurrent write left a
-            // record: an invalidation touches the member and leaves it
-            // absent. The closing registry read therefore re-proves every
-            // dropped unit that the caller asked for (see
-            // `dropped_group_users` below); a dropped unit still absent
-            // fails this attempt after the untouched units have committed,
-            // so the fetch loop retries it against a fresh authoritative
-            // answer instead of serving the partial view as complete.
-            // Users the server omitted, and users staging rejected, are not
-            // dropped units: they keep the pre-existing omitted/refused
-            // handling (previous record, then primary fallback) and never
-            // fail this gate.
-            //
-            // The mapping and registry guards held here serialize the
-            // generation read, the topology-log probe, the alias probes and
-            // the commit below against every registry and mapping writer,
-            // so no write can land between the fast check and publication.
             let mut filtered_response: Option<DeviceListResponse> = None;
             let mut filtered_prepared: Option<PreparedDeviceListIdentities> = None;
             let mut dropped_group_users: Vec<Jid> = Vec::new();
             if let Some(generation) = topology_generation {
-                if mode == DeviceListApplyMode::GroupRefresh {
+                if mode.is_group() {
                     // Fast path first: on the uncontended path the current
                     // generation still equals the request stamp, so neither
                     // the per-unit partition nor any per-member index is
@@ -2000,6 +1981,11 @@ impl Client {
                             .device_topology
                             .unchanged_for(generation, &aggregate.build())
                         {
+                            // A topology touch does not date any surviving
+                            // cache entry. Refresh must retry the query.
+                            if mode == DeviceListApplyMode::StrictGroupRefresh {
+                                return Ok(None);
+                            }
                             let units = device_response_units(response, &known_edges);
                             let candidates: Vec<_> = units
                                 .iter()
@@ -2113,7 +2099,7 @@ impl Client {
                     match self.device_list_account_identity(user).await {
                         Ok(current) if current == Some(*identity) => continue,
                         Err(error)
-                            if mode != DeviceListApplyMode::GroupRefresh
+                            if !mode.is_group()
                                 || !matches!(&error, DeviceListIdentityError::Conflict(_)) =>
                         {
                             return Err(error.into());
@@ -2121,7 +2107,7 @@ impl Client {
                         _ => {}
                     }
                 }
-                if mode != DeviceListApplyMode::GroupRefresh {
+                if !mode.is_group() {
                     return Err(DeviceSyncErrorKind::PrimaryIdentityChangedDuringPreparation.into());
                 }
                 rejected.push(user);
@@ -2301,22 +2287,13 @@ impl Client {
                 let (devices, missing) = self
                     .get_devices_from_registry_batch_guarded(users.to_vec(), &registry_guard)
                     .await;
-                // A dropped unit is proven only by a record in this read:
-                // the concurrent publication wrote one, or an untouched
-                // unit's own publication did. An invalidation touched the
-                // unit and left nothing, so the attempt fails here, after
-                // the untouched units committed, and the fetch loop makes
-                // a fresh authoritative attempt for the missing users.
-                // Omitted and staging-rejected users are never in
-                // `dropped_group_users`, so their previous-record and
-                // primary-fallback handling below this read is unchanged.
-                if mode == DeviceListApplyMode::GroupRefresh
-                    && dropped_group_users.iter().any(|dropped| {
-                        missing.iter().any(|absent| {
-                            absent.user == dropped.user && absent.server == dropped.server
-                        })
+                // For cache-preferred calls, retry only accounts whose
+                // response we dropped and whose cache cannot answer.
+                if dropped_group_users.iter().any(|dropped| {
+                    missing.iter().any(|absent| {
+                        absent.user == dropped.user && absent.server == dropped.server
                     })
-                {
+                }) {
                     debug!(
                         "group device-list refresh retrying after a dropped member stayed absent"
                     );
@@ -2535,7 +2512,7 @@ impl Client {
                     );
                 }
                 if list.devices.iter().any(|device| device.device != 0) {
-                    if mode != DeviceListApplyMode::GroupRefresh {
+                    if !mode.is_group() {
                         return Err(
                             DeviceSyncErrorKind::CompanionDeviceListOmitsAdvSignature.into()
                         );
@@ -2571,7 +2548,7 @@ impl Client {
                         .chain(alias_for(&user).map(|alias| alias.user.as_str())),
                 )
             {
-                if mode != DeviceListApplyMode::GroupRefresh {
+                if !mode.is_group() {
                     return Err(DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication.into());
                 }
                 accounts.reject(&user);
@@ -2596,7 +2573,7 @@ impl Client {
                 })
             };
             let Some((decoded, key)) = verified else {
-                if mode == DeviceListApplyMode::GroupRefresh {
+                if mode.is_group() {
                     accounts.reject(&user);
                     continue;
                 }
@@ -2681,7 +2658,7 @@ impl Client {
                 break;
             }
         }
-        if accounts.rejected != 0 && mode != DeviceListApplyMode::GroupRefresh {
+        if accounts.rejected != 0 && !mode.is_group() {
             return Err(DeviceSyncErrorKind::ConflictingAccountIdentitiesInResponse.into());
         }
         let mut accepted = response.clone();
@@ -2980,7 +2957,7 @@ impl Client {
             .collect();
         // Limit queued account work as well as active IQs. Ordered results keep
         // duplicate rows in response order. Strict callers stop at the first error.
-        let concurrency = if mode == DeviceListApplyMode::GroupRefresh {
+        let concurrency = if mode.is_group() {
             crate::prekeys::ADV_BOOTSTRAP_CONCURRENCY
         } else {
             1
@@ -3012,10 +2989,7 @@ impl Client {
         };
         let prepared = match identity {
             Ok(identity) => PreparedAccountIdentity::Trusted(identity),
-            Err(error)
-                if mode == DeviceListApplyMode::GroupRefresh
-                    && is_group_identity_rejection(&error) =>
-            {
+            Err(error) if mode.is_group() && is_group_identity_rejection(&error) => {
                 PreparedAccountIdentity::Rejected
             }
             Err(crate::prekeys::AdvBootstrapError::Conflict(error)) => return Err(error.into()),
@@ -3186,13 +3160,12 @@ impl Client {
     ) -> Result<DeviceListPlan<'a>, DeviceSyncError> {
         let recovered_identity = context.recovered;
         let mut fetched_devices = Vec::new();
-        if mode != DeviceListApplyMode::GroupRefresh {
+        if !mode.is_group() {
             fetched_devices.reserve(response.device_lists.len());
         }
         let mut device_records: Vec<wacore::store::traits::DeviceListRecord> =
             Vec::with_capacity(response.device_lists.len());
-        let track_subjects =
-            mode != DeviceListApplyMode::GroupRefresh && response.device_lists.len() > 1;
+        let track_subjects = !mode.is_group() && response.device_lists.len() > 1;
         let mut accepted_subjects = Vec::new();
         if track_subjects {
             accepted_subjects.reserve(response.device_lists.len());
@@ -3288,7 +3261,7 @@ impl Client {
                     }
                 };
                 if decoded.is_none() {
-                    if mode == DeviceListApplyMode::GroupRefresh {
+                    if mode.is_group() {
                         continue;
                     }
                     return Err(DeviceListAdvError {
@@ -3303,7 +3276,7 @@ impl Client {
                 decoded
             } else {
                 if user_list.devices.iter().any(|device| device.device != 0) {
-                    if mode == DeviceListApplyMode::GroupRefresh {
+                    if mode.is_group() {
                         continue;
                     }
                     return Err(DeviceSyncErrorKind::CompanionDeviceListOmitsAdvSignature.into());
@@ -3319,10 +3292,7 @@ impl Client {
                 let is_self = snapshot.pn.iter().chain(snapshot.lid.iter()).any(|own| {
                     own.is_same_chat_as(&wacore::types::jid::adv_account_jid(&user_list.user))
                 });
-                if is_self
-                    && previous_identity != Some(identity)
-                    && mode == DeviceListApplyMode::GroupRefresh
-                {
+                if is_self && previous_identity != Some(identity) && mode.is_group() {
                     continue;
                 }
                 if is_self && previous_identity != Some(identity) {
@@ -3395,7 +3365,7 @@ impl Client {
                                     match self.recover_device_cleanup_record(&user_list.user).await
                                     {
                                         Ok(record) => record,
-                                        Err(error) if mode == DeviceListApplyMode::GroupRefresh => {
+                                        Err(error) if mode.is_group() => {
                                             warn!(
                                                 "Skipping hosted user after orphan cleanup recovery failed: {error:#}"
                                             );
@@ -3459,7 +3429,7 @@ impl Client {
                     )
                     .into());
                 }
-                if mode == DeviceListApplyMode::GroupRefresh {
+                if mode.is_group() {
                     continue;
                 }
                 if let Some(previous) = pending_identity_reset {
@@ -3521,7 +3491,7 @@ impl Client {
             }
 
             // Convert filtered DeviceInfo list back to JIDs for return
-            if mode != DeviceListApplyMode::GroupRefresh {
+            if !mode.is_group() {
                 let user_jid = &user_list.user;
                 for d in &devices {
                     fetched_devices

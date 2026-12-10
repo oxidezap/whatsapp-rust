@@ -1152,6 +1152,7 @@ async fn adv_review_round7_retired_hosted_epoch_does_not_reject_a_valid_group_pe
                 &[retired.clone(), valid.clone()],
                 client.device_topology.current(),
                 epoch,
+                Freshness::CachePreferred,
             )
             .await
             .unwrap()
@@ -2993,8 +2994,11 @@ async fn check_group_rotation_after_migration(migrate: bool) {
         let iq = decode_sent_iq(&transport, 3).await;
         let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
         answer_iq(&client, &id, &primary_response(&rotated, &account, recover)).await;
-        // When recovery publishes the rotated member during the flight, the
-        // group answer drops that member instead of asking the group again.
+        if recover {
+            let iq = decode_sent_iq(&transport, 4).await;
+            let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+            answer_iq(&client, &id, &group_wire).await;
+        }
         let devices = tokio::time::timeout(Duration::from_secs(5), caller)
             .await
             .unwrap()
@@ -3023,7 +3027,7 @@ async fn check_group_rotation_after_migration(migrate: bool) {
                 }
             );
         }
-        assert_eq!(transport.sent().len(), 4);
+        assert_eq!(transport.sent().len(), if recover { 5 } else { 4 });
         client.signal_shutdown_sync();
     }
 }
