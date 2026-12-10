@@ -2510,7 +2510,35 @@ impl SignalStoreCache {
                     .map_err(|error| {
                         SignalProtocolError::BackendError("load account anchor", Box::new(error))
                     })?;
-                stored.as_ref().map(|v| v.as_slice()) == previous.as_deref()
+                if stored.as_ref().map(|v| v.as_slice()) != previous.as_deref() {
+                    false
+                } else {
+                    // Storage still holds the captured previous anchor, so
+                    // the pin was evicted clean rather than superseded.
+                    // Restore it before writing: a concurrent cold read
+                    // must hit the pin (or the new value on completion),
+                    // never cache the old stored key behind this write.
+                    let mut state = self.identities.lock().await;
+                    match state.cache.get(address.as_str()) {
+                        Some(current) => current.as_deref() == previous.as_deref(),
+                        None => {
+                            match &previous {
+                                Some(old) => {
+                                    let addr = state.key_for(address.as_str());
+                                    state.cache.insert(addr.clone(), Some(old.clone()));
+                                    state.dirty.insert(addr.clone());
+                                    state.deleted.remove(&addr);
+                                }
+                                None => {
+                                    state.delete(address.as_str());
+                                    let addr = state.key_for(address.as_str());
+                                    state.pin_absent(addr);
+                                }
+                            }
+                            true
+                        }
+                    }
+                }
             }
         };
         if !still_pinned {
@@ -6348,6 +6376,14 @@ mod durable_identity_tests {
             backend.load_identity(address.as_str()).await.unwrap(),
             Some([22; 32])
         );
+        {
+            let state = cache.identities.lock().await;
+            assert_eq!(
+                state.cache.get(address.as_str()).and_then(|v| v.as_deref()),
+                Some([22; 32].as_slice()),
+                "the restored pin lets completion publish the new key in cache"
+            );
+        }
     }
 
     /// An explicit identity deletion recorded while a first-contact write
