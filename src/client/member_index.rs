@@ -55,11 +55,32 @@ impl MemberIndex {
         builder.build()
     }
 
+    /// Index fingerprints that were already computed by a caller gathering
+    /// them from several sets, so the union is built without rehashing names.
+    pub(crate) fn from_fingerprints(fingerprints: Vec<u64>) -> Self {
+        let mut fingerprints = fingerprints;
+        sort_fingerprints(&mut fingerprints);
+        dedup_sorted(&mut fingerprints);
+        Self {
+            fingerprints: fingerprints.into_boxed_slice(),
+        }
+    }
+
+    /// The sorted fingerprints, for callers probing many indexes against one
+    /// union with binary searches instead of merge walks.
+    pub(crate) fn fingerprints(&self) -> &[u64] {
+        &self.fingerprints
+    }
+
     /// Whether `user` may be a member. `true` is "possibly", `false` is
     /// definite — see the type's note on which direction is safe.
     #[cfg(test)]
     pub(crate) fn contains(&self, user: &str) -> bool {
-        self.fingerprints.binary_search(&fingerprint(user)).is_ok()
+        self.contains_fingerprint(fingerprint(user))
+    }
+
+    pub(crate) fn contains_fingerprint(&self, fingerprint: u64) -> bool {
+        self.fingerprints.binary_search(&fingerprint).is_ok()
     }
 
     /// Whether the two indexes share a fingerprint, with the same asymmetry
@@ -129,6 +150,13 @@ impl ChangedMembers {
         match self {
             Self::Small(members) => members.len(),
             Self::Large(filtered) => filtered.members.len(),
+        }
+    }
+
+    pub(crate) fn fingerprints(&self) -> &[u64] {
+        match self {
+            Self::Small(members) => members.fingerprints(),
+            Self::Large(filtered) => filtered.members.fingerprints(),
         }
     }
 

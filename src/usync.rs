@@ -63,6 +63,13 @@ enum DeviceListApplyMode {
     CachePreferred,
     StrictRefresh,
     GroupRefresh,
+    StrictGroupRefresh,
+}
+
+impl DeviceListApplyMode {
+    fn is_group(self) -> bool {
+        matches!(self, Self::GroupRefresh | Self::StrictGroupRefresh)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -708,6 +715,75 @@ fn device_response_users(
     )
 }
 
+/// Partition a response into the account units a topology touch must drop
+/// together. A LID mapping binds its two users into one unit, so a touch on
+/// either namespace drops the mapping and both users' device lists: the
+/// canonical record a list would publish under depends on the binding.
+/// `known_edges` carries bindings the local cache already knows but this
+/// response did not echo, so the same account is still guarded as one unit
+/// in the other namespace too. Lists with no echoed or known mapping are
+/// single-user units. With no `known_edges` this partitions exactly the
+/// identifiers [`device_response_users`] unions.
+fn device_response_units<'a>(
+    response: &'a DeviceListResponse,
+    known_edges: &'a [(String, String)],
+) -> Vec<Vec<&'a str>> {
+    use std::collections::HashMap;
+
+    fn find(parent: &mut [usize], mut node: usize) -> usize {
+        while parent[node] != node {
+            let next = parent[node];
+            parent[node] = parent[next];
+            node = next;
+        }
+        node
+    }
+
+    fn intern<'a>(
+        index_of: &mut HashMap<&'a str, usize>,
+        users: &mut Vec<&'a str>,
+        user: &'a str,
+    ) -> usize {
+        if let Some(&index) = index_of.get(user) {
+            return index;
+        }
+        let index = users.len();
+        users.push(user);
+        index_of.insert(user, index);
+        index
+    }
+
+    let mut index_of: HashMap<&'a str, usize> = HashMap::new();
+    let mut users: Vec<&'a str> = Vec::new();
+    for list in &response.device_lists {
+        intern(&mut index_of, &mut users, list.user.user.as_str());
+    }
+    let mut mapping_indexes = Vec::with_capacity(response.lid_mappings.len() + known_edges.len());
+    for mapping in &response.lid_mappings {
+        let phone = intern(&mut index_of, &mut users, mapping.phone_number.as_str());
+        let lid = intern(&mut index_of, &mut users, mapping.lid.as_str());
+        mapping_indexes.push((phone, lid));
+    }
+    for (user, alias) in known_edges {
+        let user = intern(&mut index_of, &mut users, user.as_str());
+        let alias = intern(&mut index_of, &mut users, alias.as_str());
+        mapping_indexes.push((user, alias));
+    }
+    let mut parent: Vec<usize> = (0..users.len()).collect();
+    for (phone, lid) in mapping_indexes {
+        let (phone_root, lid_root) = (find(&mut parent, phone), find(&mut parent, lid));
+        if phone_root != lid_root {
+            parent[lid_root] = phone_root;
+        }
+    }
+    let mut units_by_root: HashMap<usize, Vec<&'a str>> = HashMap::new();
+    for (index, &user) in users.iter().enumerate() {
+        let root = find(&mut parent, index);
+        units_by_root.entry(root).or_default().push(user);
+    }
+    units_by_root.into_values().collect()
+}
+
 pub use wacore::iq::usync::{
     UsyncAddressingMode, UsyncBotCommand, UsyncBotProfessionalType, UsyncBotProfileResult,
     UsyncBotPrompt, UsyncBusinessResult, UsyncContactResult, UsyncContext, UsyncDeviceListResult,
@@ -936,6 +1012,7 @@ impl Client {
                     &jids,
                     generation,
                     authentication_epoch,
+                    freshness,
                 )
                 .await?
             {
@@ -1028,6 +1105,7 @@ impl Client {
             users,
             topology_generation,
             self.signal_cache.identity_continuity.primary_snapshot(),
+            crate::cache::Freshness::CachePreferred,
         )
         .await
     }
@@ -1038,10 +1116,15 @@ impl Client {
         users: &[Jid],
         topology_generation: u64,
         authentication_epoch: Option<u64>,
+        freshness: crate::cache::Freshness,
     ) -> Result<Option<Vec<Jid>>, DeviceSyncError> {
+        let mode = match freshness {
+            crate::cache::Freshness::CachePreferred => DeviceListApplyMode::GroupRefresh,
+            crate::cache::Freshness::Refresh => DeviceListApplyMode::StrictGroupRefresh,
+        };
         self.apply_device_list_response_in_epoch(
             response,
-            DeviceListApplyMode::GroupRefresh,
+            mode,
             Some(topology_generation),
             Some(users),
             authentication_epoch,
@@ -1847,13 +1930,136 @@ impl Client {
                 // Retain ordering through every ACK despite cancellation.
                 started.store(true, std::sync::atomic::Ordering::Release);
             }
-            if let Some(generation) = topology_generation
-                && !self
+            let mut filtered_response: Option<DeviceListResponse> = None;
+            let mut filtered_prepared: Option<PreparedDeviceListIdentities> = None;
+            let mut dropped_group_users: Vec<Jid> = Vec::new();
+            if let Some(generation) = topology_generation {
+                if mode.is_group() {
+                    // Fast path first: on the uncontended path the current
+                    // generation still equals the request stamp, so neither
+                    // the per-unit partition nor any per-member index is
+                    // built. A changed generation only earns the aggregate
+                    // check, which still publishes the whole batch when
+                    // every change missed this response (and its known
+                    // aliases). Per-unit state is built only for a batch a
+                    // change provably touched.
+                    if self.device_topology.current() != generation {
+                        let mut probe_users: Vec<&str> = response
+                            .device_lists
+                            .iter()
+                            .map(|list| list.user.user.as_str())
+                            .chain(response.lid_mappings.iter().flat_map(|mapping| {
+                                [mapping.phone_number.as_str(), mapping.lid.as_str()]
+                            }))
+                            .collect();
+                        probe_users.sort_unstable();
+                        probe_users.dedup();
+                        // Probe both directions rather than trusting each
+                        // identifier's namespace, matching the memo member
+                        // walk: a mapping missed here is a touch the
+                        // aggregate check could not prove unrelated.
+                        let mut known_edges: Vec<(String, String)> = Vec::new();
+                        let mut aggregate = crate::client::member_index::MemberIndex::builder(
+                            probe_users.len() * 2,
+                        );
+                        for user in &probe_users {
+                            aggregate.insert(user);
+                        }
+                        for user in &probe_users {
+                            if let Some(phone) =
+                                self.lid_pn_cache.get_phone_number_compact(user).await
+                            {
+                                aggregate.insert(&phone);
+                                known_edges.push(((*user).to_string(), phone.to_string()));
+                            }
+                            if let Some(lid) = self.lid_pn_cache.get_current_lid(user).await {
+                                aggregate.insert(&lid);
+                                known_edges.push(((*user).to_string(), lid.to_string()));
+                            }
+                        }
+                        if !self
+                            .device_topology
+                            .unchanged_for(generation, &aggregate.build())
+                        {
+                            // A topology touch does not date any surviving
+                            // cache entry. Refresh must retry the query.
+                            if mode == DeviceListApplyMode::StrictGroupRefresh {
+                                return Ok(None);
+                            }
+                            let units = device_response_units(response, &known_edges);
+                            let candidates: Vec<_> = units
+                                .iter()
+                                .map(|unit| {
+                                    crate::client::member_index::MemberIndex::from_users(
+                                        unit.iter().copied(),
+                                    )
+                                })
+                                .collect();
+                            let Some(touched) =
+                                self.device_topology.touched_since(generation, &candidates)
+                            else {
+                                return Ok(None);
+                            };
+                            if !touched.is_empty() && touched.iter().all(|&is_touched| is_touched) {
+                                return Ok(None);
+                            }
+                            if touched.iter().any(|&is_touched| is_touched) {
+                                let dropped: std::collections::HashSet<&str> = units
+                                    .iter()
+                                    .zip(&touched)
+                                    .filter(|(_, is_touched)| **is_touched)
+                                    .flat_map(|(unit, _)| unit.iter().copied())
+                                    .collect();
+                                if let Some(users) = group_users {
+                                    dropped_group_users = users
+                                        .iter()
+                                        .filter(|user| dropped.contains(user.user.as_str()))
+                                        .cloned()
+                                        .collect();
+                                }
+                                let mut filtered = response.clone();
+                                filtered
+                                    .device_lists
+                                    .retain(|list| !dropped.contains(list.user.user.as_str()));
+                                filtered.lid_mappings.retain(|mapping| {
+                                    !dropped.contains(mapping.phone_number.as_str())
+                                        && !dropped.contains(mapping.lid.as_str())
+                                });
+                                debug!(
+                                    "group device-list refresh publishing {} of {} lists after a concurrent change",
+                                    filtered.device_lists.len(),
+                                    response.device_lists.len()
+                                );
+                                filtered_prepared = Some(
+                                    identities
+                                        .prepared
+                                        .iter()
+                                        .filter(|(user, _)| !dropped.contains(user.user.as_str()))
+                                        .cloned()
+                                        .collect(),
+                                );
+                                filtered_response = Some(filtered);
+                            }
+                        }
+                    }
+                } else if !self
                     .device_topology
                     .unchanged_for(generation, &device_response_users(response))
-            {
-                return Ok(None);
+                {
+                    return Ok(None);
+                }
             }
+            let identities = if let Some(prepared) = filtered_prepared.as_deref() {
+                DeviceListIdentityContext {
+                    prepared,
+                    ..identities
+                }
+            } else {
+                identities
+            };
+            let response = filtered_response
+                .as_ref()
+                .map_or(response, |filtered| filtered);
             let staged = if response.lid_mappings.is_empty()
                 && !response
                     .device_lists
@@ -1893,7 +2099,7 @@ impl Client {
                     match self.device_list_account_identity(user).await {
                         Ok(current) if current == Some(*identity) => continue,
                         Err(error)
-                            if mode != DeviceListApplyMode::GroupRefresh
+                            if !mode.is_group()
                                 || !matches!(&error, DeviceListIdentityError::Conflict(_)) =>
                         {
                             return Err(error.into());
@@ -1901,7 +2107,7 @@ impl Client {
                         _ => {}
                     }
                 }
-                if mode != DeviceListApplyMode::GroupRefresh {
+                if !mode.is_group() {
                     return Err(DeviceSyncErrorKind::PrimaryIdentityChangedDuringPreparation.into());
                 }
                 rejected.push(user);
@@ -2078,9 +2284,21 @@ impl Client {
             drop(session_guards);
             if let Some(users) = group_users {
                 // Include omitted group users under the same publication guards.
-                let (devices, _) = self
+                let (devices, missing) = self
                     .get_devices_from_registry_batch_guarded(users.to_vec(), &registry_guard)
                     .await;
+                // For cache-preferred calls, retry only accounts whose
+                // response we dropped and whose cache cannot answer.
+                if dropped_group_users.iter().any(|dropped| {
+                    missing.iter().any(|absent| {
+                        absent.user == dropped.user && absent.server == dropped.server
+                    })
+                }) {
+                    debug!(
+                        "group device-list refresh retrying after a dropped member stayed absent"
+                    );
+                    return Ok(None);
+                }
                 Ok(Some(devices))
             } else {
                 Ok(Some(devices))
@@ -2294,7 +2512,7 @@ impl Client {
                     );
                 }
                 if list.devices.iter().any(|device| device.device != 0) {
-                    if mode != DeviceListApplyMode::GroupRefresh {
+                    if !mode.is_group() {
                         return Err(
                             DeviceSyncErrorKind::CompanionDeviceListOmitsAdvSignature.into()
                         );
@@ -2330,7 +2548,7 @@ impl Client {
                         .chain(alias_for(&user).map(|alias| alias.user.as_str())),
                 )
             {
-                if mode != DeviceListApplyMode::GroupRefresh {
+                if !mode.is_group() {
                     return Err(DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication.into());
                 }
                 accounts.reject(&user);
@@ -2355,7 +2573,7 @@ impl Client {
                 })
             };
             let Some((decoded, key)) = verified else {
-                if mode == DeviceListApplyMode::GroupRefresh {
+                if mode.is_group() {
                     accounts.reject(&user);
                     continue;
                 }
@@ -2440,7 +2658,7 @@ impl Client {
                 break;
             }
         }
-        if accounts.rejected != 0 && mode != DeviceListApplyMode::GroupRefresh {
+        if accounts.rejected != 0 && !mode.is_group() {
             return Err(DeviceSyncErrorKind::ConflictingAccountIdentitiesInResponse.into());
         }
         let mut accepted = response.clone();
@@ -2767,7 +2985,7 @@ impl Client {
             .collect();
         // Limit queued account work as well as active IQs. Ordered results keep
         // duplicate rows in response order. Strict callers stop at the first error.
-        let concurrency = if mode == DeviceListApplyMode::GroupRefresh {
+        let concurrency = if mode.is_group() {
             crate::prekeys::ADV_BOOTSTRAP_CONCURRENCY
         } else {
             1
@@ -2799,10 +3017,7 @@ impl Client {
         };
         let prepared = match identity {
             Ok(identity) => PreparedAccountIdentity::Trusted(identity),
-            Err(error)
-                if mode == DeviceListApplyMode::GroupRefresh
-                    && is_group_identity_rejection(&error) =>
-            {
+            Err(error) if mode.is_group() && is_group_identity_rejection(&error) => {
                 PreparedAccountIdentity::Rejected
             }
             Err(crate::prekeys::AdvBootstrapError::Conflict(error)) => return Err(error.into()),
@@ -2973,13 +3188,12 @@ impl Client {
     ) -> Result<DeviceListPlan<'a>, DeviceSyncError> {
         let recovered_identity = context.recovered;
         let mut fetched_devices = Vec::new();
-        if mode != DeviceListApplyMode::GroupRefresh {
+        if !mode.is_group() {
             fetched_devices.reserve(response.device_lists.len());
         }
         let mut device_records: Vec<wacore::store::traits::DeviceListRecord> =
             Vec::with_capacity(response.device_lists.len());
-        let track_subjects =
-            mode != DeviceListApplyMode::GroupRefresh && response.device_lists.len() > 1;
+        let track_subjects = !mode.is_group() && response.device_lists.len() > 1;
         let mut accepted_subjects = Vec::new();
         if track_subjects {
             accepted_subjects.reserve(response.device_lists.len());
@@ -3075,7 +3289,7 @@ impl Client {
                     }
                 };
                 if decoded.is_none() {
-                    if mode == DeviceListApplyMode::GroupRefresh {
+                    if mode.is_group() {
                         continue;
                     }
                     return Err(DeviceListAdvError {
@@ -3090,7 +3304,7 @@ impl Client {
                 decoded
             } else {
                 if user_list.devices.iter().any(|device| device.device != 0) {
-                    if mode == DeviceListApplyMode::GroupRefresh {
+                    if mode.is_group() {
                         continue;
                     }
                     return Err(DeviceSyncErrorKind::CompanionDeviceListOmitsAdvSignature.into());
@@ -3106,10 +3320,7 @@ impl Client {
                 let is_self = snapshot.pn.iter().chain(snapshot.lid.iter()).any(|own| {
                     own.is_same_chat_as(&wacore::types::jid::adv_account_jid(&user_list.user))
                 });
-                if is_self
-                    && previous_identity != Some(identity)
-                    && mode == DeviceListApplyMode::GroupRefresh
-                {
+                if is_self && previous_identity != Some(identity) && mode.is_group() {
                     continue;
                 }
                 if is_self && previous_identity != Some(identity) {
@@ -3182,7 +3393,7 @@ impl Client {
                                     match self.recover_device_cleanup_record(&user_list.user).await
                                     {
                                         Ok(record) => record,
-                                        Err(error) if mode == DeviceListApplyMode::GroupRefresh => {
+                                        Err(error) if mode.is_group() => {
                                             warn!(
                                                 "Skipping hosted user after orphan cleanup recovery failed: {error:#}"
                                             );
@@ -3246,7 +3457,7 @@ impl Client {
                     )
                     .into());
                 }
-                if mode == DeviceListApplyMode::GroupRefresh {
+                if mode.is_group() {
                     continue;
                 }
                 if let Some(previous) = pending_identity_reset {
@@ -3308,7 +3519,7 @@ impl Client {
             }
 
             // Convert filtered DeviceInfo list back to JIDs for return
-            if mode != DeviceListApplyMode::GroupRefresh {
+            if !mode.is_group() {
                 let user_jid = &user_list.user;
                 for d in &devices {
                     fetched_devices
@@ -3725,7 +3936,7 @@ mod tests {
     }
 
     /// Build a signed-list fixture with one chosen companion device.
-    fn adv_wire_response_with_device(
+    pub(super) fn adv_wire_response_with_device(
         user: &Jid,
         signature: Vec<u8>,
         companion: u16,
