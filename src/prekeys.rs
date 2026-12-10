@@ -45,6 +45,15 @@ impl std::fmt::Debug for AdvPrimaryBundleError {
     }
 }
 
+/// A bootstrapped primary key plus the alias it was queried under, when the
+/// query ran under a phone number's LID alias. Persistence binds the key to
+/// that alias so a mapping change during the lookup cannot pair the answer
+/// with a different owner.
+pub(crate) struct QueriedAccountIdentity {
+    pub key: [u8; 32],
+    pub alias: Option<Jid>,
+}
+
 pub(crate) enum AdvIdentityQueryError {
     Iq(Box<crate::request::IqError>),
     Bundle(Box<AdvPrimaryBundleError>),
@@ -530,6 +539,37 @@ fn clamp_wanted_pre_key_count(n: usize) -> usize {
     n.clamp(MIN_PRE_KEY_COUNT, MAX_PRE_KEY_UPLOAD_BATCH)
 }
 
+/// Whether the query verdict is a definitive missing primary. Refusals and
+/// absent entries land here. Backoff, throttling and faults do not.
+fn is_missing_primary(error: &AdvIdentityQueryError) -> bool {
+    matches!(
+        error,
+        AdvIdentityQueryError::Bundle(bundle)
+            if matches!(**bundle, AdvPrimaryBundleError::Missing)
+    )
+}
+
+/// Whether a refused or malformed single-primary bundle answer may spend
+/// an identity-query fallback. Authentication failures, throttling and
+/// server faults keep their verdict instead.
+fn bundle_query_fallback(error: &AdvIdentityQueryError) -> bool {
+    is_missing_primary(error)
+        || matches!(
+            error,
+            AdvIdentityQueryError::Iq(iq)
+                if matches!(
+                    **iq,
+                    crate::request::IqError::ParseError(_)
+                        | crate::request::IqError::UnexpectedResponseType { .. }
+                        | crate::request::IqError::ServerError {
+                            code: 400 | 403 | 404 | 406,
+                            backoff: None,
+                            ..
+                        }
+                )
+        )
+}
+
 pub(crate) fn authenticated_primary_identity(
     bundle: &PreKeyBundle,
 ) -> Result<IdentityKey, PrimaryIdentityError> {
@@ -643,43 +683,91 @@ impl Client {
     /// authentication does not: its signature verdict stands. Throttling
     /// and faults do not fall back either, and when the identity query
     /// also fails its verdict stands, so a refused contact stays missing.
+    ///
+    /// A phone-number primary also tries its trusted LID alias before the
+    /// phone-number identity query. The server refuses both single-contact
+    /// IQs under the phone-number JID while accepting the identity query for
+    /// the same account under its LID, so a cold member otherwise loses
+    /// every companion device on every group refresh. The alias is only used
+    /// while the cached mapping resolves reciprocally. A key fetched under
+    /// the alias carries it as provenance, and persistence rechecks that
+    /// exact alias under the mapping lock before the key may anchor the
+    /// phone-number account.
     async fn query_account_identity_key(
         &self,
         primary: &Jid,
-    ) -> Result<[u8; 32], AdvIdentityQueryError> {
+    ) -> Result<QueriedAccountIdentity, AdvIdentityQueryError> {
         match self.query_adv_account_identity(primary, None).await {
-            Ok(key) => Ok(key),
-            Err(error)
-                if matches!(
-                    error,
-                    AdvIdentityQueryError::Bundle(ref bundle)
-                        if matches!(**bundle, AdvPrimaryBundleError::Missing)
-                ) || matches!(
-                    error,
-                    AdvIdentityQueryError::Iq(ref iq)
-                        if matches!(
-                            **iq,
-                            crate::request::IqError::ParseError(_)
-                                | crate::request::IqError::UnexpectedResponseType { .. }
-                                | crate::request::IqError::ServerError {
-                                    code: 400 | 403 | 404 | 406,
-                                    backoff: None,
-                                    ..
-                                }
-                        )
-                ) =>
-            {
-                match self.query_identity_key_only(primary).await {
-                    Ok(key) => Ok(key),
-                    Err(fallback) => {
-                        log::debug!(
-                            "identity-query fallback for {} also failed: {fallback:?}; \
-                             returning its verdict over the bundle error {error:?}",
-                            primary.observe()
-                        );
-                        Err(fallback)
-                    }
+            Ok(key) => Ok(QueriedAccountIdentity { key, alias: None }),
+            Err(error) if bundle_query_fallback(&error) => {
+                match self.query_lid_alias_identity(primary).await {
+                    Ok(Some(queried)) => Ok(queried),
+                    Ok(None) => match self.query_identity_key_only(primary).await {
+                        Ok(key) => Ok(QueriedAccountIdentity { key, alias: None }),
+                        Err(fallback) => {
+                            log::debug!(
+                                "identity-query fallback for {} also failed: {fallback:?}; \
+                                 returning its verdict over the bundle error {error:?}",
+                                primary.observe()
+                            );
+                            Err(fallback)
+                        }
+                    },
+                    Err(alias_error) => Err(alias_error),
                 }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The LID alias of a phone-number primary while the mapping cache
+    /// agrees in both directions. A one-way entry names no verified account,
+    /// so it is never queried and never persisted against.
+    async fn trusted_lid_alias(&self, primary: &Jid) -> Option<Jid> {
+        if !primary.is_pn() {
+            return None;
+        }
+        let alias = self.device_list_identity_alias(primary).await?;
+        if !alias.is_lid()
+            || self.device_list_identity_alias(&alias).await.as_ref()
+                != Some(&primary.with_device(0))
+        {
+            log::debug!(
+                "phone-number primary {} has no reciprocal LID alias; not querying one",
+                primary.observe()
+            );
+            return None;
+        }
+        Some(alias)
+    }
+
+    /// Ask for the primary under its trusted LID alias with the identity
+    /// query, the same unauthenticated query WhatsApp Web's
+    /// `getAndStoreIdentityKeys` sends. There is no evidence the server
+    /// accepts a signed bundle fetch under the LID either, so no second
+    /// bundle IQ is spent on the alias. `Ok(None)` means no usable alias
+    /// answered with a definitive missing verdict and the caller keeps its
+    /// phone-number fallback. Backoff and faults propagate instead.
+    async fn query_lid_alias_identity(
+        &self,
+        primary: &Jid,
+    ) -> Result<Option<QueriedAccountIdentity>, AdvIdentityQueryError> {
+        let Some(alias) = self.trusted_lid_alias(primary).await else {
+            return Ok(None);
+        };
+        match self.query_identity_key_only(&alias).await {
+            Ok(key) => Ok(Some(QueriedAccountIdentity {
+                key,
+                alias: Some(alias),
+            })),
+            Err(error) if is_missing_primary(&error) => {
+                log::debug!(
+                    "LID-alias identity query for {} (primary {}) refused; \
+                     trying the phone-number identity query",
+                    alias.observe(),
+                    primary.observe()
+                );
+                Ok(None)
             }
             Err(error) => Err(error),
         }
@@ -845,7 +933,7 @@ impl Client {
             std::collections::HashMap::new();
         if !missing_primaries.is_empty() {
             use futures::StreamExt as _;
-            let recovered: Vec<(Jid, Result<[u8; 32], AdvIdentityQueryError>)> =
+            let recovered: Vec<(Jid, Result<QueriedAccountIdentity, AdvIdentityQueryError>)> =
                 futures::stream::iter(missing_primaries)
                     .map(|primary| async move {
                         // The shared bootstrap permit bounds recovery across
@@ -860,18 +948,23 @@ impl Client {
                     .await;
             for (primary, result) in recovered {
                 match result {
-                    Ok(key) => {
+                    Ok(queried) => {
+                        let key = queried.key;
                         // A conflict with an already-stored alias is local
                         // to this primary: its companions stay unkeyed this
                         // round, but independent recipients in the batch
                         // keep their bundles. The hard error stays reserved
                         // for fetched bundles below, where the identity
                         // changed under a bundle we were about to trust.
+                        // The queried alias travels with the key so the
+                        // mapping guard at persistence can reject a key
+                        // whose alias moved during the lookup.
                         if !self
-                            .persist_adv_bootstrap_identity_in_epoch(
+                            .persist_adv_bootstrap_identity_with_alias_in_epoch(
                                 &primary,
                                 &key,
                                 bootstrap_epoch,
+                                queried.alias,
                             )
                             .await?
                         {
@@ -1153,7 +1246,9 @@ impl Client {
             return Ok(identity);
         }
         let epoch = self.signal_cache.identity_continuity.primary_snapshot();
-        let key = self.query_account_identity_key(primary).await?;
+        let queried = self.query_account_identity_key(primary).await?;
+        let key = queried.key;
+        let queried_alias = queried.alias;
         drop(query);
         let address = primary.to_protocol_address();
         let lock = self.session_lock_for(address.as_str()).await;
@@ -1190,7 +1285,12 @@ impl Client {
             let result = async {
                 ensure_adv_bootstrap_scope(&current_generation, generation, &shutdown)?;
                 let accepted = client
-                    .persist_adv_bootstrap_identity_inner(&primary_owned, &key, epoch)
+                    .persist_adv_bootstrap_identity_inner_with_alias(
+                        &primary_owned,
+                        &key,
+                        epoch,
+                        queried_alias.as_ref(),
+                    )
                     .await?;
                 ensure_adv_bootstrap_scope(&current_generation, generation, &shutdown)?;
                 if !accepted {

@@ -2658,6 +2658,20 @@ impl Client {
         key: &[u8; 32],
         epoch: Option<u64>,
     ) -> Result<bool, AdvBootstrapPersistenceError> {
+        self.persist_adv_bootstrap_identity_with_alias_in_epoch(primary, key, epoch, None)
+            .await
+    }
+
+    /// [`Self::persist_adv_bootstrap_identity_in_epoch`] with the alias the
+    /// key was queried under. The owned worker rechecks that exact alias
+    /// under the mapping lock before writing.
+    pub(crate) async fn persist_adv_bootstrap_identity_with_alias_in_epoch(
+        &self,
+        primary: &Jid,
+        key: &[u8; 32],
+        epoch: Option<u64>,
+        queried_alias: Option<Jid>,
+    ) -> Result<bool, AdvBootstrapPersistenceError> {
         let client = self
             .self_weak
             .get()
@@ -2668,7 +2682,12 @@ impl Client {
         let (send, receive) = futures::channel::oneshot::channel();
         self.runtime.spawn_detached(Box::pin(async move {
             let result = client
-                .persist_adv_bootstrap_identity_inner(&primary, &key, epoch)
+                .persist_adv_bootstrap_identity_inner_with_alias(
+                    &primary,
+                    &key,
+                    epoch,
+                    queried_alias.as_ref(),
+                )
                 .await
                 .map_err(Into::into);
             if let Err(Err(error)) = send.send(result) {
@@ -2680,12 +2699,16 @@ impl Client {
             .map_err(|_| AdvBootstrapPersistenceError::WorkerStopped)?
     }
 
-    /// Persist a first-contact anchor only while reciprocal aliases and the captured identity epoch remain valid.
-    pub(crate) async fn persist_adv_bootstrap_identity_inner(
+    /// Persist a first-contact anchor only while reciprocal aliases and the
+    /// captured identity epoch remain valid. When `queried_alias` is present, the current alias under the mapping
+    /// guard must still be that alias. A moved mapping rejects the write
+    /// with `Ok(false)` so a superseded answer never anchors the primary.
+    pub(crate) async fn persist_adv_bootstrap_identity_inner_with_alias(
         &self,
         primary: &Jid,
         key: &[u8; 32],
         epoch: Option<u64>,
+        queried_alias: Option<&Jid>,
     ) -> Result<bool, AdvIdentityPersistenceError> {
         use wacore::types::jid::JidExt;
         let _mapping = self.lid_pn_cache.lock_mutation().await;
@@ -2704,6 +2727,11 @@ impl Client {
                 != Some(&primary.with_device(0))
         {
             return Err(DeviceListIdentityConflict::Alias.into());
+        }
+        if let Some(queried_alias) = queried_alias
+            && alias.as_ref() != Some(queried_alias)
+        {
+            return Ok(false);
         }
         let alias = alias.map(|alias| alias.to_protocol_address());
         let backend = self.persistence_manager.backend();
