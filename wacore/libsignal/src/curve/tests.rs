@@ -279,6 +279,7 @@ fn fixed_base_selection_preserves_every_signed_digit() {
 #[test]
 fn canonical_check_accepts_prime_order_points_only() {
     use super::is_canonical_public_key;
+    use super::montgomery::PreKeyBaseKey;
     let mut base = [0u8; 32];
     base[0] = 9;
     assert!(is_canonical_public_key(&base));
@@ -342,6 +343,9 @@ fn canonical_check_accepts_prime_order_points_only() {
         .to_montgomery()
         .to_bytes();
     assert!(is_canonical_public_key(&prime));
+    assert_ne!(mixed, prime);
+    assert!(PreKeyBaseKey::new(&prime).matches(Some(&mixed)));
+    assert!(PreKeyBaseKey::new(&mixed).matches(Some(&prime)));
 }
 #[test]
 fn prekey_base_key_comparison_preserves_nonzero_field_equivalence() {
