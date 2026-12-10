@@ -29,8 +29,9 @@ impl<'a> Comments<'a> {
     }
 
     /// Comment on a Community Announcement Group post with a text body.
-    /// Requires the parent's captured `messageSecret`. The caller must supply
-    /// a CAG post; a generic message reference does not attest group subtype.
+    /// Requires the parent's captured `messageSecret` and its author's LID.
+    /// The caller must supply a CAG post; a generic message reference does
+    /// not attest group subtype.
     pub async fn send_text(
         &self,
         parent: &crate::MessageRef<'_>,
