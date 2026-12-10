@@ -256,13 +256,17 @@ pub(crate) const CHAT_BYTES: usize = 16 * 1024 * 1024;
 const GLOBAL_CHAT_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const ACK_QUEUE_ITEMS: usize = crate::client::offline_resume::MAX_PULL_WINDOW;
 pub(crate) const ACK_BYTES: usize = 256 * 1024;
+/// The ACK channel allocates every slot up front, so an unbounded item limit
+/// would panic or exhaust memory when the worker starts.
+pub(crate) const MAX_ACK_QUEUE_ITEMS: usize = 64 * 1024;
 
 /// Limits of the deferred transport ACK queue. Filling either one recycles the
 /// connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AckQueueLimits {
-    /// ACKs queued at once. At least two offline pull batches (400).
+    /// ACKs queued at once. At least two offline pull batches (400), at most
+    /// 65,536.
     pub items: usize,
     /// Byte budget for queued ACKs and their queue records.
     pub bytes: usize,

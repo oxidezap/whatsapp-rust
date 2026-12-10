@@ -103,7 +103,7 @@ pub enum ClientBuilderError {
     MissingHttpClient,
     #[error("background saver interval must be greater than zero")]
     InvalidBackgroundSaverInterval,
-    #[error("ack queue limits must be at least the defaults")]
+    #[error("ack queue limits must be at least the defaults and at most 65536 items")]
     InvalidAckQueueLimits,
     #[cfg(feature = "plugins")]
     #[cfg_attr(docsrs, doc(cfg(feature = "plugins")))]
@@ -848,7 +848,8 @@ impl ClientBuilder {
                 self.options.ack_queue_limits,
                 crate::AckQueueLimits::default(),
             );
-            if ack.items < min.items || ack.bytes < min.bytes {
+            let items = min.items..=crate::inbound_queue::MAX_ACK_QUEUE_ITEMS;
+            if !items.contains(&ack.items) || ack.bytes < min.bytes {
                 return Err(ClientBuilderError::InvalidAckQueueLimits);
             }
             if self.options.background_saver_interval == Some(Duration::ZERO) {
@@ -2346,15 +2347,33 @@ mod tests {
         assert_eq!(client.inbound_queues().ack.available(), 1024 * 1024);
         assert_eq!(client.inbound_queues().ack_limits().items, 4096);
 
-        let result = complete_builder()
+        let min = crate::AckQueueLimits::default();
+        let max_items = crate::inbound_queue::MAX_ACK_QUEUE_ITEMS;
+        for (items, bytes) in [
+            (min.items - 1, min.bytes),
+            (min.items, min.bytes - 1),
+            (max_items + 1, min.bytes),
+            (usize::MAX, min.bytes),
+        ] {
+            let result = complete_builder()
+                .await
+                .with_ack_queue_limits(items, bytes)
+                .build()
+                .await;
+            assert!(
+                matches!(result, Err(ClientBuilderError::InvalidAckQueueLimits)),
+                "items={items} bytes={bytes}"
+            );
+        }
+
+        let client = complete_builder()
             .await
-            .with_ack_queue_limits(1, 1)
+            .with_ack_queue_limits(max_items, min.bytes)
             .build()
-            .await;
-        assert!(matches!(
-            result,
-            Err(ClientBuilderError::InvalidAckQueueLimits)
-        ));
+            .await
+            .expect("largest item limit")
+            .into_client();
+        assert_eq!(client.inbound_queues().ack_limits().items, max_items);
     }
 
     #[tokio::test]
