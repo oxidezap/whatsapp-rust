@@ -6917,8 +6917,9 @@ mod tests {
         use wacore::libsignal::protocol::{IdentityKey, ProtocolAddress, PublicKey};
         use wacore::store::signal_cache::SignalStoreCache;
 
-        let store = create_test_store().await;
-        let cache = SignalStoreCache::new();
+        let store = Arc::new(create_test_store().await);
+        let cache = Arc::new(SignalStoreCache::new());
+        let generation = cache.pq_identity_changes().generation();
         let anchor = ProtocolAddress::new("100000000000007@lid", 1.into());
         let old = [7u8; 32];
         let new = [8u8; 32];
@@ -6933,15 +6934,16 @@ mod tests {
             .unwrap();
         }
         let identity = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&new).unwrap());
+        let backend: Arc<dyn SignalStore> = store.clone();
         assert!(
             cache
-                .save_identity_durable(&anchor, &identity, &store)
+                .save_identity_durable(&anchor, &identity, backend.clone(), generation)
                 .await
                 .is_err()
         );
         assert_eq!(
             cache
-                .get_identity(&anchor, &store)
+                .get_identity(&anchor, &*backend)
                 .await
                 .unwrap()
                 .as_deref(),
@@ -6956,7 +6958,7 @@ mod tests {
         }
         assert!(
             cache
-                .save_identity_durable(&anchor, &identity, &store)
+                .save_identity_durable(&anchor, &identity, backend, generation)
                 .await
                 .unwrap()
                 .is_changed()

@@ -827,7 +827,7 @@ where
     if hide_decrypt_fail {
         enc_builder = enc_builder.attr("decrypt-fail", "hide");
     }
-    if stanza::is_pq_ciphertext(&serialized) {
+    if crate::types::jid::is_pq_session_address(&signal_address) {
         enc_builder = enc_builder.attr("session_type", stanza::PQ_SESSION_TYPE);
     }
     let enc_node = enc_builder.bytes(serialized).build();

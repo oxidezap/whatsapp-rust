@@ -71,8 +71,37 @@ impl PqIdentityChanges {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(super) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.lock().generation
+    }
+
+    /// Take the retained change for `identity` at `address`, when it is still
+    /// the change this generation recorded.
+    pub(super) fn take_pending(
+        &self,
+        generation: u64,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> Option<IdentityChange> {
+        let mut state = self.lock();
+        if state.generation != generation {
+            return None;
+        }
+        match state.pending.get(address) {
+            Some(retained) if retained.identity == *identity => state
+                .pending
+                .remove(address)
+                .map(|retained| retained.change),
+            _ => None,
+        }
+    }
+
+    /// Drop the retained change at `address` for this generation.
+    pub(super) fn discard_pending(&self, generation: u64, address: &ProtocolAddress) {
+        let mut state = self.lock();
+        if state.generation == generation {
+            state.pending.remove(address);
+        }
     }
 
     pub(super) fn reserve<'a>(
@@ -89,16 +118,16 @@ impl PqIdentityChanges {
                     "identity cache was discarded".into(),
                 ));
             }
-            let reserved = !state.pending.contains_key(address);
+            // Reserve before saving an identity so a failed checkout can
+            // retain its change. The cap bounds reservations, not admission:
+            // a full tracker still admits the save (possibly unreserved), so
+            // an abandoned entry for one peer cannot block unrelated peers
+            // after storage recovers. A dropped reserved publication trades
+            // its reservation for the pending entry; an unreserved one may
+            // exceed the cap by its retained entry.
+            let reserved = !state.pending.contains_key(address)
+                && state.reserved + state.pending.len() < self.max_entries.get();
             if reserved {
-                // Reserve before saving an identity so a failed checkout can
-                // retain its change even when the last slot is occupied.
-                if state.reserved + state.pending.len() == self.max_entries.get() {
-                    return Err(SignalProtocolError::InvalidState(
-                        "PQ identity publication",
-                        "identity recovery is full".into(),
-                    ));
-                }
                 state.reserved += 1;
             }
             reserved
@@ -285,11 +314,16 @@ pub trait IdentityKeyStore: ThreadSafe {
         identity: &IdentityKey,
     ) -> Result<IdentityChange>;
     /// Publish the authenticated identity before committing a new PQ session.
+    /// `pq_generation` is the [`PqIdentityChanges`] generation captured for
+    /// this attempt; durable implementations re-check it under their flush
+    /// lock so a cache clear cannot leave a stale anchor behind.
     async fn save_identity_for_new_pq_session(
         &mut self,
         address: &ProtocolAddress,
         identity: &IdentityKey,
+        pq_generation: u64,
     ) -> Result<IdentityChange> {
+        let _ = pq_generation;
         self.save_identity(address, identity).await
     }
     /// Shared recovery state for new PQ sessions. The host serializes
@@ -594,19 +628,43 @@ mod pq_identity_tests {
         let reserve = |address| pending.clone().reserve(generation, address, identity);
 
         let mut unfinished = reserve(&first).unwrap();
-        assert!(reserve(&second).is_err());
+        // A full tracker admits unrelated saves unreserved instead of
+        // failing them, so one stuck peer cannot block the rest.
+        assert_eq!(
+            reserve(&second).unwrap().committed(),
+            IdentityChange::NewOrUnchanged
+        );
         unfinished.record_change(IdentityChange::ReplacedExisting);
         drop(unfinished);
-        assert!(reserve(&second).is_err());
+        assert_eq!(
+            reserve(&second).unwrap().committed(),
+            IdentityChange::NewOrUnchanged
+        );
         assert_eq!(
             reserve(&first).unwrap().committed(),
             IdentityChange::ReplacedExisting
         );
 
-        drop(reserve(&first).unwrap());
+        // An unreserved publication that fails still retains its change
+        // past the cap, and surfaces it on the retry for that address.
+        let other = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[9; 32]).unwrap());
+        let mut stuck = reserve(&first).unwrap();
+        stuck.record_change(IdentityChange::ReplacedExisting);
+        drop(stuck);
+        let mut lost = pending.clone().reserve(generation, &second, other).unwrap();
+        lost.record_change(IdentityChange::ReplacedExisting);
+        drop(lost);
         assert_eq!(
-            reserve(&second).unwrap().committed(),
-            IdentityChange::NewOrUnchanged
+            pending
+                .clone()
+                .reserve(generation, &second, other)
+                .unwrap()
+                .committed(),
+            IdentityChange::ReplacedExisting
+        );
+        assert_eq!(
+            reserve(&first).unwrap().committed(),
+            IdentityChange::ReplacedExisting
         );
 
         let mut deleted = reserve(&first).unwrap();
@@ -617,6 +675,45 @@ mod pq_identity_tests {
             reserve(&first).unwrap().committed(),
             IdentityChange::NewOrUnchanged
         );
+    }
+
+    #[test]
+    fn retained_change_surfaces_only_for_its_identity_and_generation() {
+        let pending = Arc::new(PqIdentityChanges::new(4.try_into().unwrap()));
+        let identity = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[7; 32]).unwrap());
+        let other_identity =
+            IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[9; 32]).unwrap());
+        let generation = pending.generation();
+        let address = ProtocolAddress::new("sender", 0.into());
+        let mut failed = pending
+            .clone()
+            .reserve(generation, &address, identity)
+            .unwrap();
+        failed.record_change(IdentityChange::ReplacedExisting);
+        drop(failed);
+
+        assert_eq!(
+            pending.take_pending(generation, &address, &other_identity),
+            None
+        );
+        assert_eq!(
+            pending.take_pending(generation.wrapping_add(1), &address, &identity),
+            None
+        );
+        assert_eq!(
+            pending.take_pending(generation, &address, &identity),
+            Some(IdentityChange::ReplacedExisting)
+        );
+        assert_eq!(pending.take_pending(generation, &address, &identity), None);
+
+        let mut failed = pending
+            .clone()
+            .reserve(generation, &address, identity)
+            .unwrap();
+        failed.record_change(IdentityChange::ReplacedExisting);
+        drop(failed);
+        pending.discard_pending(generation, &address);
+        assert_eq!(pending.take_pending(generation, &address, &identity), None);
     }
 
     #[test]

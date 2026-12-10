@@ -52,6 +52,15 @@ pub fn pq_send_address(device: &Jid) -> Option<ProtocolAddress> {
     pq_session_address(&device.to_protocol_address())
 }
 
+/// Whether `address` is the PQ session of its ordinary LID address, as
+/// selected by [`pq_send_address`]: the send-side scope that decides the
+/// `session_type="pq"` marker, never the ciphertext version byte.
+pub fn is_pq_session_address(address: &ProtocolAddress) -> bool {
+    address.name().ends_with("_pq")
+        && scoped_session_base_name(address.name())
+            .is_some_and(|ordinary| ordinary.ends_with("@lid"))
+}
+
 /// Recover the ordinary name of a status or PQ session address.
 pub fn scoped_session_base_name(name: &str) -> Option<&str> {
     if let Some(ordinary) = name.strip_suffix("_pq") {

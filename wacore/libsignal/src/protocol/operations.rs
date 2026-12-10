@@ -56,6 +56,9 @@ async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore +
     if let Some(attempt) = pq_identity {
         let remote = check_received_identity(&candidate, address, identities).await?;
         let publication = prepare_pq_identity(identities, attempt, address, remote).await?;
+        if let Some(commit) = checkout.receive_plaintext_commit() {
+            commit.commit_plaintext(plaintext).await?;
+        }
         *checkout.record_mut() = candidate;
         checkout
             .commit_received_with_kyber(consumed_prekey, consumed_kyber)
@@ -104,12 +107,28 @@ async fn check_received_identity<I: IdentityKeyStore + ?Sized>(
     Ok(remote)
 }
 
+#[derive(Clone)]
 struct PqIdentityAttempt {
     pending: Arc<PqIdentityChanges>,
     generation: u64,
 }
 
 impl PqIdentityAttempt {
+    /// Surface a change retained by an earlier failed attempt at this
+    /// address, when this decrypt authenticated the same identity.
+    fn surface_pending(
+        &self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> Option<IdentityChange> {
+        self.pending
+            .take_pending(self.generation, address, identity)
+    }
+
+    fn discard_pending(&self, address: &ProtocolAddress) {
+        self.pending.discard_pending(self.generation, address);
+    }
+
     fn capture<I: IdentityKeyStore + ?Sized>(identities: &I) -> Option<Self> {
         let pending = identities.pq_identity_changes()?;
         let generation = pending.generation();
@@ -137,7 +156,7 @@ async fn prepare_pq_identity<'a, I: IdentityKeyStore + ?Sized>(
         .pending
         .reserve(attempt.generation, address, remote)?;
     let change = identities
-        .save_identity_for_new_pq_session(address, &remote)
+        .save_identity_for_new_pq_session(address, &remote, attempt.generation)
         .await?;
     publication.record_change(change);
     Ok(publication)
@@ -915,7 +934,11 @@ async fn message_decrypt_signal_using<
         SignalReceiveUpdate::Current(_) => checkout.record(),
         SignalReceiveUpdate::Archived(candidate) => candidate,
     };
-    accept_received_identity(selected, address, identities).await?;
+    let change = accept_received_identity(selected, address, identities).await?;
+    let remote_identity = selected
+        .session_state()
+        .and_then(|state| state.remote_identity_key().ok())
+        .flatten();
     if let Some(commit) = checkout.receive_plaintext_commit() {
         commit.commit_plaintext(&plaintext).await?;
     }
@@ -926,11 +949,24 @@ async fn message_decrypt_signal_using<
         SignalReceiveUpdate::Archived(candidate) => *checkout.record_mut() = candidate,
     }
     checkout.commit_received_in_place(None).await?;
+    let attempt = PqIdentityAttempt::capture(identities);
+    let identity_change = if change.is_changed() {
+        if let Some(attempt) = &attempt {
+            attempt.discard_pending(address);
+        }
+        IdentityChange::NewOrUnchanged
+    } else {
+        attempt
+            .as_ref()
+            .zip(remote_identity)
+            .and_then(|(attempt, remote)| attempt.surface_pending(address, &remote))
+            .unwrap_or(IdentityChange::NewOrUnchanged)
+    };
     Ok(DecryptionResult {
         plaintext,
         consumed_prekey_id: None,
         used_kyber_prekey_id: None,
-        identity_change: IdentityChange::NewOrUnchanged,
+        identity_change,
     })
 }
 
@@ -1047,7 +1083,7 @@ async fn message_decrypt_prekey_using<
             "post-quantum ratchet unsupported".into(),
         ));
     }
-    let pq_identity = message
+    let captured_pq_identity = message
         .kyber_pre_key_id()
         .and_then(|_| PqIdentityAttempt::capture(identities));
     let mut checkout = SessionCheckout::load_or_fresh(sessions, address).await?;
@@ -1057,8 +1093,20 @@ async fn message_decrypt_prekey_using<
     let decrypted = decrypt_existing_prekey(&mut candidate, &mut engine, message)?;
     let existing = decrypted.is_some();
     let pq_identity = (!existing && message.kyber_pre_key_id().is_some())
-        .then(|| pq_identity.ok_or_else(PqIdentityAttempt::unsupported))
+        .then(|| {
+            captured_pq_identity
+                .clone()
+                .ok_or_else(PqIdentityAttempt::unsupported)
+        })
         .transpose()?;
+    let existing_remote_identity = existing
+        .then(|| {
+            candidate
+                .session_state()
+                .and_then(|state| state.remote_identity_key().ok())
+                .flatten()
+        })
+        .flatten();
     let mut consumed_kyber = None;
     let plaintext = if let Some(plaintext) = decrypted {
         plaintext
@@ -1144,14 +1192,29 @@ async fn message_decrypt_prekey_using<
         &plaintext,
     )
     .await?;
+    let identity_change = if existing {
+        if stored_change.is_changed() {
+            // An existing-session decrypt updates the identity row without
+            // reporting a fresh rotation; a retained change for an older
+            // identity is superseded by the row now stored.
+            if let Some(attempt) = &captured_pq_identity {
+                attempt.discard_pending(address);
+            }
+            IdentityChange::NewOrUnchanged
+        } else {
+            captured_pq_identity
+                .as_ref()
+                .zip(existing_remote_identity)
+                .and_then(|(attempt, remote)| attempt.surface_pending(address, &remote))
+                .unwrap_or(stored_change)
+        }
+    } else {
+        stored_change
+    };
     Ok(DecryptionResult {
         plaintext,
         consumed_prekey_id,
         used_kyber_prekey_id,
-        identity_change: if existing {
-            IdentityChange::NewOrUnchanged
-        } else {
-            stored_change
-        },
+        identity_change,
     })
 }

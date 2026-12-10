@@ -96,6 +96,26 @@ struct KyberKeys {
     keys: HashMap<KyberPreKeyId, KyberPreKeyRecord>,
     used: Vec<KyberPreKeyId>,
     fail_retirement: bool,
+    restore_rejected_pq: bool,
+}
+
+#[derive(Default)]
+struct PlaintextRecorder {
+    commits: Mutex<Vec<Vec<u8>>>,
+    fail: std::sync::atomic::AtomicBool,
+}
+#[async_trait]
+impl wacore_libsignal::protocol::ReceivePlaintextCommit for PlaintextRecorder {
+    async fn commit_plaintext(&self, plaintext: &[u8]) -> Result<()> {
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(SignalProtocolError::InvalidState(
+                "test plaintext commit",
+                "synthetic failure".into(),
+            ));
+        }
+        self.commits.lock().unwrap().push(plaintext.to_vec());
+        Ok(())
+    }
 }
 #[async_trait]
 impl PreKeyStore for PreKeys {
@@ -155,6 +175,7 @@ impl SignedPreKeyStore for SignedKeys {
 struct Sessions(
     HashMap<ProtocolAddress, SessionRecord>,
     Arc<Mutex<KyberKeys>>,
+    Arc<PlaintextRecorder>,
 );
 #[async_trait]
 impl SessionStore for Sessions {
@@ -175,6 +196,11 @@ impl SessionStore for Sessions {
     fn supports_atomic_kyber_retirement(&self) -> bool {
         true
     }
+    fn receive_plaintext_commit(
+        &self,
+    ) -> Option<&dyn wacore_libsignal::protocol::ReceivePlaintextCommit> {
+        Some(self.2.as_ref())
+    }
     fn try_store_received_pq_session_from_checkout(
         &mut self,
         address: &ProtocolAddress,
@@ -186,6 +212,12 @@ impl SessionStore for Sessions {
     ) -> SessionCheckoutStoreResult {
         let mut kyber = self.1.lock().unwrap();
         if kyber.fail_retirement {
+            if kyber.restore_rejected_pq {
+                // Emulate a queued checkout restore landing after the
+                // receive failed: the candidate record is in the store
+                // even though this attempt reports failure.
+                self.0.insert(address.clone(), record);
+            }
             return SessionCheckoutStoreResult::Rejected;
         }
         self.0.insert(address.clone(), record);
@@ -219,7 +251,11 @@ impl Peer {
             .unwrap()
             .to_vec();
         let prekeys = PreKeys::default();
-        let sessions = Sessions(HashMap::new(), prekeys.kyber.clone());
+        let sessions = Sessions(
+            HashMap::new(),
+            prekeys.kyber.clone(),
+            Arc::new(PlaintextRecorder::default()),
+        );
         let mut peer = Self {
             address: ProtocolAddress::new(name, 1.into()),
             identities: Identities {
@@ -726,14 +762,28 @@ fn failed_kyber_retirement_rolls_back_and_allows_message_retry() {
         .start(&bob.address, &bob.bundle(Some(&other_key)))
         .unwrap();
     let other_message = other.send(&bob.address, b"other");
+    // The one-entry tracker is full, but the unrelated peer is admitted
+    // unreserved: it gets past identity publication and fails only at the
+    // same retirement fault, not on recovery capacity.
     assert!(matches!(
         bob.receive(&other.address, &other_message),
-        Err(SignalProtocolError::InvalidState("PQ identity publication", reason))
-            if reason == "identity recovery is full"
+        Err(SignalProtocolError::InvalidState(
+            "SessionCheckout::commit",
+            _
+        ))
     ));
-    assert_eq!(bob.identities.known[&other.address], old_identity);
+    assert_eq!(
+        bob.identities.known[&other.address],
+        *other.identities.pair.identity_key()
+    );
 
     bob.prekeys.kyber.lock().unwrap().fail_retirement = false;
+    let other_result = bob.receive(&other.address, &other_message).unwrap();
+    assert_eq!(other_result.plaintext, b"other");
+    assert_eq!(
+        other_result.identity_change.keys(),
+        Some((old_identity, *other.identities.pair.identity_key()))
+    );
     let result = bob.receive(&alice.address, &message).unwrap();
     assert_eq!(result.plaintext, b"hi");
     assert_eq!(
@@ -813,4 +863,90 @@ fn a_repeated_pq_prekey_message_reuses_the_stored_session() {
         b"pq second"
     );
     assert_eq!(bob.session_version(&alice.address), 4);
+}
+
+/// The first PQ message runs the store's plaintext commit before its
+/// session advances, like the classic path: a failure leaves no session
+/// and does not retire the Kyber key, and a retry commits the plaintext.
+#[test]
+fn first_pq_message_runs_the_plaintext_commit() {
+    use std::sync::atomic::Ordering;
+    let mut alice = Peer::new("alice", 90);
+    let mut bob = Peer::new("bob", 91);
+    let key = bob.add_kyber(4242, false);
+    bob.sessions.2.fail.store(true, Ordering::SeqCst);
+    alice.start(&bob.address, &bob.bundle(Some(&key))).unwrap();
+    let message = alice.send(&bob.address, b"hi");
+    assert!(matches!(
+        bob.receive(&alice.address, &message),
+        Err(SignalProtocolError::InvalidState(
+            "test plaintext commit",
+            _
+        ))
+    ));
+    assert!(bob.sessions.0.is_empty());
+    assert!(
+        bob.prekeys
+            .kyber
+            .lock()
+            .unwrap()
+            .keys
+            .contains_key(&key.id())
+    );
+    assert!(bob.sessions.2.commits.lock().unwrap().is_empty());
+
+    bob.sessions.2.fail.store(false, Ordering::SeqCst);
+    let result = bob.receive(&alice.address, &message).unwrap();
+    assert_eq!(result.plaintext, b"hi");
+    assert_eq!(result.used_kyber_prekey_id, Some(key.id()));
+    assert_eq!(*bob.sessions.2.commits.lock().unwrap(), [b"hi".to_vec()]);
+    assert_eq!(bob.session_version(&alice.address), 4);
+}
+
+/// A receive that fails after saving the new identity retains the change;
+/// when the candidate session is nevertheless restored, the next message
+/// decrypting on that existing session surfaces it exactly once.
+#[test]
+fn retained_pq_identity_change_surfaces_on_existing_session_retry() {
+    let mut alice = Peer::new("alice", 92);
+    let mut bob = Peer::new("bob", 93);
+    let previous = Peer::new("previous-alice", 94);
+    bob.identities.known.insert(
+        alice.address.clone(),
+        *previous.identities.pair.identity_key(),
+    );
+    let key = bob.add_kyber(4242, false);
+    {
+        let mut kyber = bob.prekeys.kyber.lock().unwrap();
+        kyber.fail_retirement = true;
+        kyber.restore_rejected_pq = true;
+    }
+    alice.start(&bob.address, &bob.bundle(Some(&key))).unwrap();
+    let first = alice.send(&bob.address, b"hi");
+    assert!(matches!(
+        bob.receive(&alice.address, &first),
+        Err(SignalProtocolError::InvalidState(
+            "SessionCheckout::commit",
+            _
+        ))
+    ));
+    assert_eq!(bob.session_version(&alice.address), 4);
+
+    bob.prekeys.kyber.lock().unwrap().fail_retirement = false;
+    let second = alice.send(&bob.address, b"second");
+    let result = bob.receive(&alice.address, &second).unwrap();
+    assert_eq!(result.plaintext, b"second");
+    assert_eq!(result.used_kyber_prekey_id, None);
+    assert_eq!(
+        result.identity_change.keys(),
+        Some((
+            *previous.identities.pair.identity_key(),
+            *alice.identities.pair.identity_key()
+        ))
+    );
+
+    let third = alice.send(&bob.address, b"third");
+    let result = bob.receive(&alice.address, &third).unwrap();
+    assert_eq!(result.plaintext, b"third");
+    assert_eq!(result.identity_change, IdentityChange::NewOrUnchanged);
 }

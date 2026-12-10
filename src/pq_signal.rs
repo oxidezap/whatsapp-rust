@@ -348,7 +348,18 @@ impl Client {
         {
             return Ok(None);
         }
+        // Retire consumed keys durably before reading rows, and exclude any
+        // the cache has consumed but not yet retired: a lost SET response
+        // must not re-offer a key a peer already used. The receive lock
+        // serializes the reconstruction against inbound Kyber consumption.
+        if let Err(error) = self.flush_signal_cache_batch_safe().await {
+            log::warn!("Failed to flush consumed Kyber keys before PQ SET resume: {error}");
+        }
+        let _kyber_guard = self.signal_cache.lock_kyber_receive().await;
         let last_id = kyber_id_at(plan.start, plan.max_keys);
+        if self.signal_cache.kyber_prekey_consumed(last_id).await {
+            return Ok(None);
+        }
         let Some(row) = backend.load_kyber_prekey(last_id).await? else {
             return Ok(None);
         };
@@ -360,10 +371,11 @@ impl Client {
         };
         let mut first = Vec::with_capacity(plan.batch as usize);
         for offset in 0..plan.batch {
-            let Some(key) = backend
-                .load_kyber_prekey(kyber_id_at(plan.start, offset))
-                .await?
-            else {
+            let id = kyber_id_at(plan.start, offset);
+            if self.signal_cache.kyber_prekey_consumed(id).await {
+                return Ok(None);
+            }
+            let Some(key) = backend.load_kyber_prekey(id).await? else {
                 return Ok(None);
             };
             if key.uploaded || key.last_resort || key.created_at_ms != row.created_at_ms {
@@ -521,7 +533,11 @@ impl Client {
             self.signal_cache.delete_session(&address).await;
             return Ok(PqRetryRefresh::Classic);
         };
-        let previous = self.peek_pq_retry_session(&address).await?;
+        let previous = {
+            let session_mutex = self.session_lock_for(address.as_str()).await;
+            let _session_guard = session_mutex.lock().await;
+            self.peek_pq_retry_session(&address).await?
+        };
         let fallback = || match previous {
             Some(previous) => PqRetryRefresh::RetireAfterClassic {
                 address: address.clone(),
@@ -1336,6 +1352,94 @@ mod tests {
                 "load PQ retry session",
                 _
             ))
+        ));
+    }
+
+    /// A resumed SET must not re-offer a Kyber key a peer already consumed
+    /// from the lost first SET: the consumed row is retired on flush and
+    /// the pending SET is rebuilt with fresh ids.
+    #[tokio::test]
+    async fn a_consumed_kyber_key_is_not_reoffered_on_resume() {
+        let (client, transport) = pq_client().await;
+        let upload = spawn_upload(&client);
+        let (id, set) = sent(&transport, 0).await;
+        let (_, first) = set_keys(&set);
+        answer_iq(&client, &id, &error(&id, 500)).await;
+        assert!(upload.await.unwrap().is_err());
+
+        let consumed = first[0].id;
+        let peer = ProtocolAddress::new("100000000000089@lid_pq", 0.into());
+        let backend = client.persistence_manager.backend_ref();
+        let (_, checkout) = client
+            .signal_cache
+            .checkout_session(&peer, backend)
+            .await
+            .unwrap();
+        let restored = client.signal_cache.restore_session_with_consumed_prekeys(
+            &peer,
+            SessionRecord::new_fresh(),
+            checkout,
+            false,
+            None,
+            Some(consumed),
+        );
+        assert!(matches!(
+            restored,
+            wacore::libsignal::protocol::SessionCheckoutStoreResult::Stored
+        ));
+        assert!(client.signal_cache.kyber_prekey_consumed(consumed).await);
+
+        assert!(
+            client
+                .pending_pq_set(client.pq_gates().await)
+                .await
+                .unwrap()
+                .is_none(),
+            "the consumed key's SET must not be rebuilt"
+        );
+
+        let upload = spawn_upload(&client);
+        let (id, set) = sent(&transport, 1).await;
+        let (_, fresh_first) = set_keys(&set);
+        assert_eq!(fresh_first[0].id, 6, "a fresh SET mints new ids");
+        assert_ne!(fresh_first[0].id, consumed);
+        answer_iq(&client, &id, &result(&id)).await;
+        let (id, _) = sent(&transport, 2).await;
+        answer_iq(&client, &id, &result(&id)).await;
+        upload.await.unwrap().unwrap();
+    }
+
+    /// The retry peek runs under the per-address session lock: while an
+    /// encrypt holds the PQ session checked out, the refresh waits instead
+    /// of recording no previous session.
+    #[tokio::test]
+    async fn pq_retry_peek_waits_for_the_session_lock() {
+        let (client, _, peer, address) = test_resend_client().await;
+        let lock = client.session_lock_for(address.as_str()).await;
+        let guard = lock.lock().await;
+        let mut adapter = client.signal_adapter();
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let classic = test_pq_bundle(&mut rng).without_kyber_pre_key();
+        let kyber = KyberPreKeyNode {
+            id: 9,
+            public: vec![7; wacore::libsignal::engine::kem::PUBLIC_KEY_SIZE],
+            signature: [0; 64],
+        };
+        let refresh = client.refresh_pq_session_from_retry(
+            &peer,
+            Some(kyber),
+            &classic,
+            SessionInstallMode::Replace,
+            &mut adapter,
+            &mut rng,
+        );
+        futures::pin_mut!(refresh);
+        assert!(futures::poll!(&mut refresh).is_pending());
+        drop(guard);
+        let outcome = refresh.await.unwrap();
+        assert!(matches!(
+            outcome,
+            PqRetryRefresh::RetireAfterClassic { address: ref retired, .. } if *retired == address
         ));
     }
 

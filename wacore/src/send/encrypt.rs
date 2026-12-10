@@ -125,6 +125,9 @@ pub struct EncryptedDevice {
     /// `pkmsg` or `msg`.
     pub enc_type: &'static str,
     pub is_prekey: bool,
+    /// The session scope selected for this device was its PQ session; the
+    /// `<enc>` carries `session_type="pq"` only then.
+    pub pq_session: bool,
     pub ciphertext: Vec<u8>,
 }
 
@@ -285,6 +288,7 @@ enum SessionOutcome {
 struct EncryptOneResult {
     enc_type: &'static str,
     is_prekey: bool,
+    pq_session: bool,
     ciphertext: Vec<u8>,
 }
 
@@ -434,6 +438,7 @@ async fn encrypt_one_device(
                 Ok(Some(EncryptOneResult {
                     enc_type,
                     is_prekey,
+                    pq_session: crate::types::jid::is_pq_session_address(addr),
                     ciphertext: encrypted_payload.into_serialized(),
                 })),
             )
@@ -469,6 +474,7 @@ fn push_raw_result(
                 device_jid,
                 enc_type: one.enc_type,
                 is_prekey: one.is_prekey,
+                pq_session: one.pq_session,
                 ciphertext: one.ciphertext,
             });
         }
@@ -504,7 +510,7 @@ fn encrypted_device_to_participant_node(
     // decrypt failures, so the builder's empty default spilled to the heap
     // mid-insert; the count is known here, so the one allocation that case
     // still needs is made once, at the right size.
-    let pq = stanza::is_pq_ciphertext(&one.ciphertext);
+    let pq = one.pq_session;
     let mut enc_attrs = AttrsVec::with_capacity(
         2 + usize::from(mediatype.is_some()) + usize::from(hide_decrypt_fail) + usize::from(pq),
     );
@@ -1652,15 +1658,17 @@ mod participant_node_tests {
     use wacore_binary::Jid;
     use wacore_binary::node::NodeContent;
 
-    /// A PQXDH ciphertext (version nibble 4) carries `session_type="pq"`, as
-    /// `WAWebEncryptMsgProtobuf` marks it; a v3 ciphertext carries none.
+    /// The marker follows the session scope selected for the send: a
+    /// version-4 ciphertext from a classic session at the ordinary address
+    /// carries none, and a PQ-scoped send carries it.
     #[test]
-    fn pq_ciphertexts_are_marked_for_the_pq_session() {
-        let session_type = |ciphertext: Vec<u8>| {
+    fn pq_scope_marks_the_enc_node_not_the_version_byte() {
+        let session_type = |pq_session: bool, ciphertext: Vec<u8>| {
             let one = EncryptedDevice {
                 device_jid: Jid::lid_device("100000000000001".to_owned(), 3),
                 enc_type: "pkmsg",
                 is_prekey: true,
+                pq_session,
                 ciphertext,
             };
             let to_node = encrypted_device_to_participant_node(one, Some("image"), true);
@@ -1673,9 +1681,10 @@ mod participant_node_tests {
                 .optional_string("session_type")
                 .map(|value| value.into_owned())
         };
-        assert_eq!(session_type(vec![0x44, 1, 2]).as_deref(), Some("pq"));
-        assert_eq!(session_type(vec![0x33, 1, 2]), None);
-        assert_eq!(session_type(vec![]), None);
+        assert_eq!(session_type(true, vec![0x44, 1, 2]).as_deref(), Some("pq"));
+        assert_eq!(session_type(false, vec![0x44, 1, 2]), None);
+        assert_eq!(session_type(false, vec![0x33, 1, 2]), None);
+        assert_eq!(session_type(false, vec![]), None);
     }
 
     /// The per-device ciphertext is the largest buffer the fan-out touches, and
@@ -1691,6 +1700,7 @@ mod participant_node_tests {
             device_jid: Jid::lid_device("100000000000001".to_owned(), 3),
             enc_type: "msg",
             is_prekey: false,
+            pq_session: false,
             ciphertext,
         };
 

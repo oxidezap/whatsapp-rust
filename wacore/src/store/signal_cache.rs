@@ -898,7 +898,10 @@ impl<V> UserIndexedCache<V> {
 /// back to `max_entries` (amortized O(1) thanks to the slack early-out).
 pub struct SignalStoreCache {
     /// Orders persistence and teardown. Cache get/put methods do not acquire it.
-    flush_lock: Mutex<()>,
+    /// Shared so a durable identity write can move its guard into a detached
+    /// task that outlives a cancelled caller.
+    flush_lock: Arc<Mutex<()>>,
+    spawn_runtime: OnceLock<Arc<dyn crate::runtime::Runtime>>,
     kyber_receive_lock: OnceLock<Box<Mutex<()>>>,
     sessions: Mutex<SessionStoreState>,
     /// The gates' own flags (see `PendingWireGate`), so a send answers
@@ -1447,7 +1450,8 @@ impl SignalStoreCache {
         let sessions = SessionStoreState::new(incarnation, wire_gates.clone());
         let sender_keys = SenderKeyStoreState::new(incarnation, wire_gates.clone());
         Self {
-            flush_lock: Mutex::new(()),
+            flush_lock: Arc::new(Mutex::new(())),
+            spawn_runtime: OnceLock::new(),
             kyber_receive_lock: OnceLock::new(),
             wire_gates,
             sessions: Mutex::new(sessions),
@@ -1462,6 +1466,14 @@ impl SignalStoreCache {
             sender_key_locks: Mutex::new(HashMap::new()),
             max_entries,
         }
+    }
+
+    /// Register the runtime durable identity writes detach onto, so a
+    /// cancelled caller cannot release the flush ordering while its backend
+    /// write is still in flight. Wired by the client at construction; caches
+    /// without one write inline.
+    pub fn set_spawn_runtime(&self, runtime: Arc<dyn crate::runtime::Runtime>) {
+        let _ = self.spawn_runtime.set(runtime);
     }
 
     pub fn pq_identity_changes(&self) -> Arc<PqIdentityChanges> {
@@ -2247,34 +2259,124 @@ impl SignalStoreCache {
 
     /// Store a verified account anchor before publishing its PQ session.
     /// The caller holds the ordinary account lock.
+    ///
+    /// `expected_pq_generation` fences the write against a cache clear: it
+    /// is re-checked under `flush_lock`, which the clear also takes before
+    /// it bumps the generation, so a clear that finished after the caller
+    /// captured its generation cannot leave a durable anchor behind a
+    /// discarded session.
     pub async fn save_identity_durable(
-        &self,
+        self: &Arc<Self>,
         address: &ProtocolAddress,
         identity: &IdentityKey,
-        backend: &dyn SignalStore,
+        backend: Arc<dyn SignalStore>,
+        expected_pq_generation: u64,
     ) -> Result<IdentityChange, SignalProtocolError> {
-        let _flush_guard = self.flush_lock.lock().await;
-        let previous = self.get_identity(address, backend).await.map_err(|error| {
-            SignalProtocolError::BackendError("load account anchor", Box::new(error))
-        })?;
+        let flush_guard = self.flush_lock.lock_arc().await;
+        if self.pq_identity_changes().generation() != expected_pq_generation {
+            return Err(SignalProtocolError::InvalidState(
+                "PQ identity publication",
+                "identity cache was discarded".into(),
+            ));
+        }
+        let previous = self
+            .get_identity(address, &*backend)
+            .await
+            .map_err(|error| {
+                SignalProtocolError::BackendError("load account anchor", Box::new(error))
+            })?;
         let change = Self::identity_change(previous.as_deref(), identity)?;
         let key = address.as_str();
-        let bytes = identity.public_key().public_key_bytes();
+        let bytes = *identity.public_key().public_key_bytes();
         if previous.as_deref() == Some(bytes.as_slice())
             && !self.identities.lock().await.dirty.contains(key)
         {
             return Ok(change);
         }
-        let _change = change
+        // Pin the previous anchor (or its absence) dirty until the backend
+        // acknowledges the write. A write that committed but reported an
+        // error, or a caller cancelled mid-write, then leaves the retry
+        // comparing against the old anchor instead of reloading the new
+        // one as unchanged, and `clear_after_flush` cannot drop the pin.
+        {
+            let mut state = self.identities.lock().await;
+            let pin_matches = match state.cache.get(key) {
+                Some(current) => current.as_deref() == previous.as_deref(),
+                None => true,
+            };
+            if pin_matches {
+                let addr = state.key_for(key);
+                match &previous {
+                    Some(old) => {
+                        state.cache.insert(addr.clone(), Some(old.clone()));
+                    }
+                    None => {
+                        if state.cache.get(key).is_none() {
+                            state.cache.insert(addr.clone(), None);
+                        }
+                    }
+                }
+                state.dirty.insert(addr.clone());
+                state.deleted.remove(&addr);
+            }
+        }
+        let address = address.clone();
+        if let Some(runtime) = self.spawn_runtime.get() {
+            let (tx, rx) = async_channel::bounded(1);
+            let cache = Arc::clone(self);
+            runtime.spawn_detached(Box::pin(async move {
+                let result = cache
+                    .write_pinned_identity(flush_guard, backend, address, bytes, previous, change)
+                    .await;
+                let _ = tx.send(result).await;
+            }));
+            rx.recv().await.map_err(|_| {
+                SignalProtocolError::InvalidState(
+                    "store account anchor",
+                    "detached identity write was dropped".into(),
+                )
+            })?
+        } else {
+            self.write_pinned_identity(flush_guard, backend, address, bytes, previous, change)
+                .await
+        }
+    }
+
+    /// The backend write behind [`Self::save_identity_durable`], owning the
+    /// flush guard for its whole duration so durable writes for an address
+    /// commit in order even when the requesting caller is cancelled.
+    async fn write_pinned_identity(
+        &self,
+        _flush_guard: async_lock::MutexGuardArc<()>,
+        backend: Arc<dyn SignalStore>,
+        address: ProtocolAddress,
+        bytes: [u8; 32],
+        previous: Option<Arc<[u8]>>,
+        change: IdentityChange,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        let key = address.as_str();
+        let _continuity = change
             .is_changed()
-            .then(|| self.identity_address_change(address));
-        backend.put_identity(key, *bytes).await.map_err(|error| {
+            .then(|| self.identity_address_change(&address));
+        backend.put_identity(key, bytes).await.map_err(|error| {
             SignalProtocolError::BackendError("store account anchor", Box::new(error))
         })?;
         let mut state = self.identities.lock().await;
-        state.put_dedup(key, bytes);
-        state.dirty.remove(key);
-        state.evict_if_needed(self.max_entries);
+        // Preserve a newer identity an independent save installed while the
+        // write was in flight, including its dirty marker for the flush.
+        let still_pinned = match state.cache.get(key) {
+            Some(current) => {
+                current.as_deref() == previous.as_deref()
+                    || current.as_deref() == Some(bytes.as_slice())
+            }
+            None => false,
+        };
+        if still_pinned {
+            state.put_dedup(key, &bytes);
+            state.dirty.remove(key);
+            state.deleted.remove(key);
+            state.evict_if_needed(self.max_entries);
+        }
         Ok(change)
     }
 
@@ -5336,6 +5438,315 @@ mod identity_save_error_tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod durable_identity_tests {
+    use super::*;
+    use crate::store::in_memory::InMemoryBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct DurableIdentityBackend {
+        inner: InMemoryBackend,
+        commit_then_error: AtomicBool,
+        gate_next_write: AtomicBool,
+        entered: async_channel::Sender<()>,
+        release: async_channel::Receiver<()>,
+    }
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl SignalStore for DurableIdentityBackend {
+        async fn put_identity(
+            &self,
+            address: &str,
+            key: [u8; 32],
+        ) -> crate::store::error::Result<()> {
+            if self.gate_next_write.swap(false, Ordering::SeqCst) {
+                self.entered.send(()).await.unwrap();
+                self.release.recv().await.unwrap();
+            }
+            self.inner.put_identity(address, key).await?;
+            if self.commit_then_error.load(Ordering::SeqCst) {
+                return Err(crate::store::error::StoreError::Io(std::io::Error::other(
+                    "synthetic failure after commit",
+                )));
+            }
+            Ok(())
+        }
+        async fn load_identity(
+            &self,
+            address: &str,
+        ) -> crate::store::error::Result<Option<[u8; 32]>> {
+            self.inner.load_identity(address).await
+        }
+        async fn delete_identity(&self, address: &str) -> crate::store::error::Result<()> {
+            self.inner.delete_identity(address).await
+        }
+        async fn get_session(
+            &self,
+            address: &str,
+        ) -> crate::store::error::Result<Option<bytes::Bytes>> {
+            self.inner.get_session(address).await
+        }
+        async fn put_session(
+            &self,
+            address: &str,
+            session: &[u8],
+        ) -> crate::store::error::Result<()> {
+            self.inner.put_session(address, session).await
+        }
+        async fn delete_session(&self, address: &str) -> crate::store::error::Result<()> {
+            self.inner.delete_session(address).await
+        }
+        async fn store_prekey(
+            &self,
+            id: u32,
+            record: &[u8],
+            uploaded: bool,
+        ) -> crate::store::error::Result<()> {
+            self.inner.store_prekey(id, record, uploaded).await
+        }
+        async fn load_prekey(&self, id: u32) -> crate::store::error::Result<Option<bytes::Bytes>> {
+            self.inner.load_prekey(id).await
+        }
+        async fn get_max_prekey_id(&self) -> crate::store::error::Result<u32> {
+            self.inner.get_max_prekey_id().await
+        }
+        async fn mark_prekeys_uploaded(&self, ids: &[u32]) -> crate::store::error::Result<()> {
+            self.inner.mark_prekeys_uploaded(ids).await
+        }
+        async fn remove_prekey(&self, id: u32) -> crate::store::error::Result<()> {
+            self.inner.remove_prekey(id).await
+        }
+        async fn store_signed_prekey(
+            &self,
+            id: u32,
+            record: &[u8],
+        ) -> crate::store::error::Result<()> {
+            self.inner.store_signed_prekey(id, record).await
+        }
+        async fn load_signed_prekey(
+            &self,
+            id: u32,
+        ) -> crate::store::error::Result<Option<Vec<u8>>> {
+            self.inner.load_signed_prekey(id).await
+        }
+        async fn load_all_signed_prekeys(
+            &self,
+        ) -> crate::store::error::Result<Vec<(u32, Vec<u8>)>> {
+            self.inner.load_all_signed_prekeys().await
+        }
+        async fn remove_signed_prekey(&self, id: u32) -> crate::store::error::Result<()> {
+            self.inner.remove_signed_prekey(id).await
+        }
+        async fn put_sender_key(
+            &self,
+            address: &str,
+            record: &[u8],
+        ) -> crate::store::error::Result<()> {
+            self.inner.put_sender_key(address, record).await
+        }
+        async fn get_sender_key(
+            &self,
+            address: &str,
+        ) -> crate::store::error::Result<Option<Vec<u8>>> {
+            self.inner.get_sender_key(address).await
+        }
+        async fn delete_sender_key(&self, address: &str) -> crate::store::error::Result<()> {
+            self.inner.delete_sender_key(address).await
+        }
+    }
+
+    fn identity_key(value: u8) -> IdentityKey {
+        IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[value; 32]).unwrap())
+    }
+
+    async fn seeded_cache() -> (
+        Arc<SignalStoreCache>,
+        Arc<DurableIdentityBackend>,
+        ProtocolAddress,
+        u64,
+        async_channel::Receiver<()>,
+        async_channel::Sender<()>,
+    ) {
+        let inner = InMemoryBackend::new();
+        let address = ProtocolAddress::new("100000000000007@lid", 0.into());
+        inner
+            .put_identity(address.as_str(), [11; 32])
+            .await
+            .unwrap();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        let backend = Arc::new(DurableIdentityBackend {
+            inner,
+            commit_then_error: AtomicBool::new(false),
+            gate_next_write: AtomicBool::new(false),
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let cache = Arc::new(SignalStoreCache::new());
+        cache.get_identity(&address, &*backend).await.unwrap();
+        let generation = cache.pq_identity_changes().generation();
+        (cache, backend, address, generation, entered_rx, release_tx)
+    }
+
+    #[tokio::test]
+    async fn durable_anchor_write_is_fenced_against_cache_clear() {
+        let (cache, backend, address, generation, _entered, _release) = seeded_cache().await;
+        cache.clear().await;
+        let result = cache
+            .save_identity_durable(
+                &address,
+                &identity_key(22),
+                backend.clone() as Arc<dyn SignalStore>,
+                generation,
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(SignalProtocolError::InvalidState(
+                    "PQ identity publication",
+                    ref reason
+                )) if reason == "identity cache was discarded"
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([11; 32])
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_then_error_anchor_write_keeps_previous_anchor_pinned() {
+        let (cache, backend, address, generation, _entered, _release) = seeded_cache().await;
+        backend.commit_then_error.store(true, Ordering::SeqCst);
+        let result = cache
+            .save_identity_durable(
+                &address,
+                &identity_key(22),
+                backend.clone() as Arc<dyn SignalStore>,
+                generation,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(SignalProtocolError::BackendError("store account anchor", _))
+        ));
+        // The write committed despite the error.
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([22; 32])
+        );
+        cache.clear_after_flush().await;
+        assert_eq!(
+            cache
+                .get_identity(&address, &*backend)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some([11; 32].as_slice())
+        );
+
+        backend.commit_then_error.store(false, Ordering::SeqCst);
+        let change = cache
+            .save_identity_durable(
+                &address,
+                &identity_key(22),
+                backend.clone() as Arc<dyn SignalStore>,
+                generation,
+            )
+            .await
+            .unwrap();
+        assert_eq!(change.keys(), Some((identity_key(11), identity_key(22))));
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([22; 32])
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_anchor_write_preserves_concurrent_newer_save() {
+        let (cache, backend, address, generation, entered, release) = seeded_cache().await;
+        cache.set_spawn_runtime(Arc::new(IdentityTestRuntime));
+        backend.gate_next_write.store(true, Ordering::SeqCst);
+        let write_backend = backend.clone() as Arc<dyn SignalStore>;
+        let (write_cache, write_address) = (cache.clone(), address.clone());
+        let write = tokio::spawn(async move {
+            write_cache
+                .save_identity_durable(&write_address, &identity_key(22), write_backend, generation)
+                .await
+        });
+        entered.recv().await.unwrap();
+        cache
+            .save_identity(&address, &identity_key(33), &*backend)
+            .await
+            .unwrap();
+        release.send(()).await.unwrap();
+        let change = write.await.unwrap().unwrap();
+        assert_eq!(change.keys(), Some((identity_key(11), identity_key(22))));
+        assert_eq!(
+            cache
+                .get_identity(&address, &*backend)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some([33; 32].as_slice())
+        );
+        cache.flush(&*backend).await.unwrap();
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([33; 32])
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_durable_anchor_write_still_orders_the_next_write() {
+        let (cache, backend, address, generation, entered, release) = seeded_cache().await;
+        cache.set_spawn_runtime(Arc::new(IdentityTestRuntime));
+        backend.gate_next_write.store(true, Ordering::SeqCst);
+        let (first_cache, first_backend, first_address) = (
+            cache.clone(),
+            backend.clone() as Arc<dyn SignalStore>,
+            address.clone(),
+        );
+        let first = tokio::spawn(async move {
+            first_cache
+                .save_identity_durable(&first_address, &identity_key(22), first_backend, generation)
+                .await
+        });
+        entered.recv().await.unwrap();
+        first.abort();
+        let (second_cache, second_backend, second_address) = (
+            cache.clone(),
+            backend.clone() as Arc<dyn SignalStore>,
+            address.clone(),
+        );
+        let mut second = tokio::spawn(async move {
+            second_cache
+                .save_identity_durable(
+                    &second_address,
+                    &identity_key(33),
+                    second_backend,
+                    generation,
+                )
+                .await
+        });
+        assert!(
+            futures::poll!(&mut second).is_pending(),
+            "the next durable write must wait for the cancelled write to terminate"
+        );
+        release.send(()).await.unwrap();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let change = second.await.unwrap().unwrap();
+        assert_eq!(change.keys(), Some((identity_key(22), identity_key(33))));
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([33; 32])
         );
     }
 }

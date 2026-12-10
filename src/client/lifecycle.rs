@@ -659,10 +659,15 @@ impl Client {
             )),
             unified_session: crate::unified_session::UnifiedSessionManager::new(),
 
-            signal_cache: Arc::new(cache_config.signal_cache_max_entries.map_or_else(
-                crate::store::signal_cache::SignalStoreCache::new,
-                crate::store::signal_cache::SignalStoreCache::with_max_entries,
-            )),
+            signal_cache: {
+                let signal_cache: Arc<crate::store::signal_cache::SignalStoreCache> =
+                    Arc::new(cache_config.signal_cache_max_entries.map_or_else(
+                        crate::store::signal_cache::SignalStoreCache::new,
+                        crate::store::signal_cache::SignalStoreCache::with_max_entries,
+                    ));
+                signal_cache.set_spawn_runtime(runtime.clone());
+                signal_cache
+            },
             message_processing_semaphore: std::sync::Mutex::new(MessagePermitSemaphore::drain(
                 offline_drain_permits,
             )),
