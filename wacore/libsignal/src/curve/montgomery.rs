@@ -29,17 +29,20 @@ impl<'a> PreKeyBaseKey<'a> {
             return true;
         }
 
-        let Some(incoming) = self.projected.get_or_init(|| project_prekey(*self.bytes)) else {
+        let Some(incoming) = self.projected.get_or_init(|| {
+            let point = project_prekey(*self.bytes);
+            point.is_nonzero().then_some(point)
+        }) else {
             return false;
         };
-        let Some(stored) = project_prekey(*stored) else {
-            return false;
-        };
-        &incoming.U * &stored.W == &stored.U * &incoming.W
+        let stored = project_prekey(*stored);
+        // Degenerate points can make both products zero. Check the stored
+        // point only when the products match, which is rare in an archive scan.
+        &incoming.U * &stored.W == &stored.U * &incoming.W && stored.is_nonzero()
     }
 }
 
-fn project_prekey(bytes: [u8; 32]) -> Option<ProjectivePoint> {
+fn project_prekey(bytes: [u8; 32]) -> ProjectivePoint {
     // Clamped X25519 scalars are multiples of eight. Three doublings
     // remove the cofactor without a differential addition or inversion.
     let mut point = ProjectivePoint {
@@ -53,8 +56,7 @@ fn project_prekey(bytes: [u8; 32]) -> Option<ProjectivePoint> {
         point.U = sum_squared.mul_ladder(&difference_squared);
         point.W = cross.mul_ladder(&(&difference_squared + &cross.mul121666()));
     }
-    // Distinct encodings of low-order points never identify a session.
-    (!bool::from(point.U.is_zero() | point.W.is_zero())).then_some(point)
+    point
 }
 
 impl MontgomeryPoint {
@@ -304,6 +306,10 @@ impl ConditionallySelectable for ProjectivePoint {
 }
 
 impl ProjectivePoint {
+    fn is_nonzero(&self) -> bool {
+        !bool::from(self.U.is_zero() | self.W.is_zero())
+    }
+
     fn as_affine(&self) -> MontgomeryPoint {
         let u = &self.U * &self.W.invert();
         MontgomeryPoint(u.to_bytes())
@@ -369,8 +375,7 @@ mod tests {
                 .mul_bits_be_generic([true, false, false, false].into_iter())
                 .as_affine()
                 .to_bytes();
-            let actual =
-                project_prekey(bytes).map_or([0; 32], |point| point.as_affine().to_bytes());
+            let actual = project_prekey(bytes).as_affine().to_bytes();
             assert_eq!(actual, expected, "seed {seed}");
         }
     }

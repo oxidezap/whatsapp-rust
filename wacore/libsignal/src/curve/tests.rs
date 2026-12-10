@@ -360,5 +360,7 @@ fn prekey_base_key_comparison_preserves_nonzero_field_equivalence() {
 
     let mut low_order = [0; 32];
     low_order[0] = 1;
+    assert!(!selected.matches(Some(&[0; 32])));
+    assert!(!selected.matches(Some(&low_order)));
     assert!(!PreKeyBaseKey::new(&[0; 32]).matches(Some(&low_order)));
 }
