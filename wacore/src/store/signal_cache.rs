@@ -2324,11 +2324,39 @@ impl SignalStoreCache {
         if let Some(runtime) = self.spawn_runtime.get() {
             let (tx, rx) = async_channel::bounded(1);
             let cache = Arc::clone(self);
+            let retained_identity = *identity;
+            let generation = expected_pq_generation;
             runtime.spawn_detached(Box::pin(async move {
                 let result = cache
-                    .write_pinned_identity(flush_guard, backend, address, bytes, previous, change)
+                    .write_pinned_identity(
+                        flush_guard,
+                        backend,
+                        address.clone(),
+                        bytes,
+                        previous,
+                        change,
+                    )
                     .await;
-                let _ = tx.send(result).await;
+                // A cancelled caller never records the publication, so a
+                // completed write whose result has nowhere to go retains
+                // its change in the tracker itself; the retry's publication
+                // then still reports the replacement instead of reading the
+                // durable key as unchanged.
+                match result {
+                    Ok(change) => {
+                        if tx.send(Ok(change)).await.is_err() {
+                            cache.pq_identity_changes().retain_change(
+                                generation,
+                                &address,
+                                retained_identity,
+                                change,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        let _ = tx.send(Err(error)).await;
+                    }
+                }
             }));
             rx.recv().await.map_err(|_| {
                 SignalProtocolError::InvalidState(

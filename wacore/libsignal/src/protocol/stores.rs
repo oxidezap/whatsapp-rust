@@ -97,6 +97,29 @@ impl PqIdentityChanges {
     }
 
     /// Drop the retained change at `address` for this generation.
+    /// Retain a completed change whose caller was cancelled before it could
+    /// record the publication itself, so the next successful install for
+    /// this address still reports the replacement.
+    pub fn retain_change(
+        &self,
+        generation: u64,
+        address: &ProtocolAddress,
+        identity: IdentityKey,
+        change: IdentityChange,
+    ) {
+        if !change.is_changed() {
+            return;
+        }
+        let mut state = self.lock();
+        if state.generation != generation {
+            return;
+        }
+        state.pending.insert(
+            address.clone(),
+            PendingPqIdentityChange { identity, change },
+        );
+    }
+
     pub(super) fn discard_pending(&self, generation: u64, address: &ProtocolAddress) {
         let mut state = self.lock();
         if state.generation == generation {
@@ -713,6 +736,43 @@ mod pq_identity_tests {
         failed.record_change(IdentityChange::ReplacedExisting);
         drop(failed);
         pending.discard_pending(generation, &address);
+        assert_eq!(pending.take_pending(generation, &address, &identity), None);
+    }
+
+    #[test]
+    fn retained_change_from_a_cancelled_caller_surfaces_on_retry() {
+        let pending = PqIdentityChanges::new(4.try_into().unwrap());
+        let identity = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[7; 32]).unwrap());
+        let generation = pending.generation();
+        let address = ProtocolAddress::new("sender", 0.into());
+
+        // Unchanged results retain nothing, and a stale generation cannot
+        // resurrect a change into a cleared tracker.
+        pending.retain_change(
+            generation,
+            &address,
+            identity,
+            IdentityChange::NewOrUnchanged,
+        );
+        assert_eq!(pending.take_pending(generation, &address, &identity), None);
+        pending.retain_change(
+            generation.wrapping_add(1),
+            &address,
+            identity,
+            IdentityChange::ReplacedExisting,
+        );
+        assert_eq!(pending.take_pending(generation, &address, &identity), None);
+
+        pending.retain_change(
+            generation,
+            &address,
+            identity,
+            IdentityChange::ReplacedExisting,
+        );
+        assert_eq!(
+            pending.take_pending(generation, &address, &identity),
+            Some(IdentityChange::ReplacedExisting)
+        );
         assert_eq!(pending.take_pending(generation, &address, &identity), None);
     }
 
