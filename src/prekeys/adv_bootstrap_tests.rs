@@ -1769,3 +1769,201 @@ async fn cold_batch_fetch_does_not_recover_a_throttled_primary() {
     assert_eq!(transport.sent_count(), 1);
     client.signal_shutdown_sync();
 }
+
+fn identity_user(primary: &Jid, account: &KeyPair) -> wacore_binary::Node {
+    NodeBuilder::new("user")
+        .attr("jid", primary)
+        .children([
+            NodeBuilder::new("type").bytes([5u8]).build(),
+            NodeBuilder::new("identity")
+                .bytes(*account.public_key.public_key_bytes())
+                .build(),
+        ])
+        .build()
+}
+
+fn refused_identity_user(primary: &Jid) -> wacore_binary::Node {
+    NodeBuilder::new("user")
+        .attr("jid", primary)
+        .children([NodeBuilder::new("error")
+            .attr("code", "404")
+            .attr("text", "item-not-found")
+            .build()])
+        .build()
+}
+
+/// Cold group members share one batched identity IQ; each per-account
+/// bootstrap still spends its signed-bundle IQ first and consumes the
+/// parked key instead of sending a second, single identity IQ.
+#[tokio::test]
+async fn batched_cold_identity_keys_are_consumed_by_each_bootstrap() {
+    let (client, transport) = create_iq_test_client().await;
+    let primaries: Vec<Jid> = (0..3)
+        .map(|index| Jid::lid(format!("10000000000030{index}")))
+        .collect();
+    let accounts: Vec<KeyPair> = (0..3)
+        .map(|_| KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>()))
+        .collect();
+    let parking = {
+        let client = client.clone();
+        let primaries = primaries.clone();
+        tokio::spawn(async move { client.park_cold_identity_keys(&primaries).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    let asked: Vec<Jid> = batch
+        .get()
+        .get_optional_child("identity")
+        .unwrap()
+        .get_children_by_tag("user")
+        .map(|user| user.attrs().optional_jid("jid").unwrap())
+        .collect();
+    assert_eq!(asked, primaries, "one IQ asks for every cold member");
+    answer_list(
+        &client,
+        &iq_id(&batch),
+        primaries
+            .iter()
+            .zip(&accounts)
+            .map(|(primary, account)| identity_user(primary, account))
+            .collect(),
+    )
+    .await;
+    parking.await.unwrap();
+
+    for (index, (primary, account)) in primaries.iter().zip(&accounts).enumerate() {
+        let leader = request(&client, primary.with_device(7));
+        let bundle = decode_sent_iq(&transport, 1 + index).await;
+        assert_eq!(request_jid(&bundle, "key"), *primary);
+        answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+        let key = leader.await.unwrap().unwrap();
+        assert_eq!(key, *account.public_key.public_key_bytes());
+        assert_eq!(
+            client.cached_adv_account_identity(primary).await.unwrap(),
+            Some(key)
+        );
+    }
+    assert_eq!(
+        transport.sent_count(),
+        4,
+        "one batch plus one bundle IQ per member; no single identity IQ"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A member the batch refused or omitted keeps the single-lookup path,
+/// verdict included.
+#[tokio::test]
+async fn batched_identity_misses_fall_through_to_the_single_lookup() {
+    let (client, transport) = create_iq_test_client().await;
+    let primaries: Vec<Jid> = (0..3)
+        .map(|index| Jid::lid(format!("10000000000031{index}")))
+        .collect();
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let parking = {
+        let client = client.clone();
+        let primaries = primaries.clone();
+        tokio::spawn(async move { client.park_cold_identity_keys(&primaries).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    // First member answered, second refused per-user, third omitted.
+    answer_list(
+        &client,
+        &iq_id(&batch),
+        vec![
+            identity_user(&primaries[0], &account),
+            refused_identity_user(&primaries[1]),
+        ],
+    )
+    .await;
+    parking.await.unwrap();
+
+    for (offset, primary) in primaries[1..].iter().enumerate() {
+        let leader = request(&client, primary.with_device(7));
+        let bundle = decode_sent_iq(&transport, 1 + offset * 2).await;
+        answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+        let single = decode_sent_iq(&transport, 2 + offset * 2).await;
+        assert_eq!(
+            request_jid(&single, "identity"),
+            *primary,
+            "a batch miss spends its own identity IQ"
+        );
+        answer_list(
+            &client,
+            &iq_id(&single),
+            vec![identity_user(primary, &account)],
+        )
+        .await;
+        assert_eq!(
+            leader.await.unwrap().unwrap(),
+            *account.public_key.public_key_bytes()
+        );
+    }
+    client.signal_shutdown_sync();
+}
+
+/// Phone-number members join the batch only under a trusted reciprocal LID
+/// alias; without one they are not asked at all.
+#[tokio::test]
+async fn batched_identity_keys_ask_phone_numbers_only_under_their_lid_alias() {
+    let (client, transport) = create_iq_test_client().await;
+    let aliased = Jid::pn("12025550320");
+    let alias = Jid::lid("100000000000320");
+    seed_lid_alias(&client, &aliased, &alias).await;
+    let unaliased = Jid::pn("12025550321");
+    let lid_member = Jid::lid("100000000000322");
+    let parking = {
+        let client = client.clone();
+        let members = vec![aliased.clone(), unaliased.clone(), lid_member.clone()];
+        tokio::spawn(async move { client.park_cold_identity_keys(&members).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    let asked: Vec<Jid> = batch
+        .get()
+        .get_optional_child("identity")
+        .unwrap()
+        .get_children_by_tag("user")
+        .map(|user| user.attrs().optional_jid("jid").unwrap())
+        .collect();
+    assert_eq!(asked, vec![alias.clone(), lid_member.clone()]);
+    answer_whole_iq_refusal(&client, &iq_id(&batch)).await;
+    parking.await.unwrap();
+    assert_eq!(transport.sent_count(), 1, "a refused batch parks nothing");
+    assert!(client.adv_bootstrap().parked.lock().unwrap().is_empty());
+    client.signal_shutdown_sync();
+}
+
+/// A parked key is single-use and bound to its identity epoch and TTL.
+#[test]
+fn parked_identity_keys_are_single_use_epoch_bound_and_expiring() {
+    let registry = AdvBootstrapRegistry::default();
+    let primary = Jid::lid("100000000000330");
+    registry.park_identity_keys(Some(7), [(primary.clone(), [1u8; 32])]);
+    assert_eq!(
+        registry.take_parked_identity_key(&primary, Some(8)),
+        None,
+        "an epoch change discards the parked key"
+    );
+    registry.park_identity_keys(Some(7), [(primary.clone(), [1u8; 32])]);
+    assert_eq!(
+        registry.take_parked_identity_key(&primary, Some(7)),
+        Some([1u8; 32])
+    );
+    assert_eq!(
+        registry.take_parked_identity_key(&primary, Some(7)),
+        None,
+        "consumed once"
+    );
+    registry.park_identity_keys(Some(7), [(primary.clone(), [2u8; 32])]);
+    registry
+        .parked
+        .lock()
+        .unwrap()
+        .get_mut(&primary)
+        .unwrap()
+        .expires_at = wacore::time::Instant::ZERO;
+    assert_eq!(
+        registry.take_parked_identity_key(&primary, Some(7)),
+        None,
+        "past the TTL the key is discarded"
+    );
+}

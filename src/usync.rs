@@ -2983,6 +2983,12 @@ impl Client {
             })
             .map(|list| list.user.clone())
             .collect();
+        if mode.is_group() {
+            // One batched identity IQ for the cold members instead of one
+            // fallback IQ each behind the shared admission queue (#2265).
+            // Best effort: every miss keeps the per-member path below.
+            self.park_cold_identity_keys(&users).await;
+        }
         // Limit queued account work as well as active IQs. Ordered results keep
         // duplicate rows in response order. Strict callers stop at the first error.
         let concurrency = if mode.is_group() {
