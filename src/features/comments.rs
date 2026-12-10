@@ -12,11 +12,12 @@
 //! `InboundMessage::comment_target` (and `MessageContext::comment_target` for
 //! a bot handler).
 
-use wacore_binary::{Jid, JidExt};
+use wacore_binary::builder::NodeBuilder;
+use wacore_binary::{Jid, JidExt, Node};
 use waproto::whatsapp as wa;
 
 use crate::client::Client;
-use crate::send::{SendError, SendResult};
+use crate::send::{SendError, SendOptions, SendRequest, SendResult};
 
 pub struct Comments<'a> {
     client: &'a Client,
@@ -121,6 +122,7 @@ impl<'a> Comments<'a> {
         if parent_key.participant.is_none() {
             parent_key.participant = Some(author.to_non_ad_string());
         }
+        let thread_meta = client.comment_thread_meta(&parent_key).await?;
 
         // Fresh secret so the comment can itself receive encrypted add-ons.
         let comment_secret = super::creation::generate_message_secret().into_bytes();
@@ -142,7 +144,10 @@ impl<'a> Comments<'a> {
             proto
         };
         let sent_at = crate::send::SendInstant::from_runtime(&client.runtime);
-        let result = client.send_message(chat, message).await?;
+        let options = SendOptions::default().with_extra_stanza_nodes(vec![thread_meta]);
+        let result = client
+            .send(SendRequest::new(chat, message).with_options(options))
+            .await?;
 
         // The send path only persists reporting-token secrets, so store the
         // comment's own secret here or we could never decrypt add-ons
@@ -164,5 +169,41 @@ impl<'a> Comments<'a> {
 impl Client {
     pub fn comments(&self) -> Comments<'_> {
         Comments::new(self)
+    }
+
+    /// The receiver uses the stanza metadata to find the post before
+    /// decrypting the comment. WAWebSendMsgMetaNode takes the thread author's
+    /// LID even if the encrypted target key still names the original PN.
+    pub(crate) async fn comment_thread_meta(
+        &self,
+        target: &wa::MessageKey,
+    ) -> Result<Node, SendError> {
+        let id = target
+            .id
+            .as_deref()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| SendError::InvalidRequest("comment thread key has no id".into()))?;
+        let author = target
+            .participant
+            .as_deref()
+            .and_then(|participant| participant.parse::<Jid>().ok())
+            .map(|participant| participant.to_non_ad())
+            .ok_or_else(|| SendError::InvalidRequest("comment thread key has no author".into()))?;
+        let lid = if author.is_lid() {
+            Some(author)
+        } else if self.pn().is_some_and(|own| own.to_non_ad() == author) {
+            self.lid().map(|own| own.to_non_ad())
+        } else {
+            self.get_lid_pn_entry(&author)
+                .await?
+                .map(|entry| Jid::lid_device(entry.lid.as_ref(), 0))
+        };
+        let lid = lid.ok_or_else(|| {
+            SendError::InvalidRequest("no LID for the comment thread author".into())
+        })?;
+        Ok(NodeBuilder::new("meta")
+            .attr("thread_msg_id", id)
+            .attr("thread_msg_sender_jid", lid)
+            .build())
     }
 }

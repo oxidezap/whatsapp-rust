@@ -1925,6 +1925,16 @@ impl Client {
 
         // Every remaining route is pairwise, including broadcast-list
         // participants, and shares the normal session recovery path.
+        let comment_meta = if matches!(route, RetransmissionRoute::Group)
+            && let Some(key) = message
+                .enc_comment_message
+                .as_option()
+                .and_then(|comment| comment.target_message_key.as_option())
+        {
+            Some(self.comment_thread_meta(key).await?)
+        } else {
+            None
+        };
         self.ensure_e2e_sessions_resolved(std::slice::from_ref(&encryption_jid))
             .await?;
         let own = self.persistence_manager.get_device_snapshot();
@@ -2030,6 +2040,10 @@ impl Client {
         }
         if let Some(kind) = scheduled {
             kind.apply_retry(&mut node);
+        }
+        if let (Some(meta), Some(NodeContent::Nodes(children))) = (comment_meta, &mut node.content)
+        {
+            children.push(meta);
         }
         let stanza = wacore::session_engine::publication::PreparedSignal::new(node).begin_commit();
 
