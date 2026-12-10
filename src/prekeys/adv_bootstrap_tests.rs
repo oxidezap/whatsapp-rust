@@ -413,6 +413,45 @@ async fn answer_fallback_refusal(
     answer(client, &id, primary, &account, false).await;
 }
 
+/// Answer an IQ with a whole-request 400 refusal.
+async fn answer_whole_iq_refusal(client: &Arc<Client>, id: &str) {
+    client
+        .process_node(node_to_owned_ref(
+            &NodeBuilder::new("iq")
+                .attr("id", id)
+                .attr("type", "error")
+                .attr("from", "s.whatsapp.net")
+                .children([NodeBuilder::new("error")
+                    .attr("code", "400")
+                    .attr("text", "bad-request")
+                    .build()])
+                .build(),
+        ))
+        .await;
+}
+
+fn request_jid(iq: &Arc<wacore_binary::OwnedNodeRef>, child: &str) -> Jid {
+    iq.get()
+        .get_optional_child(child)
+        .unwrap_or_else(|| panic!("IQ should carry a <{child}> request"))
+        .get_optional_child("user")
+        .unwrap()
+        .attrs()
+        .optional_jid("jid")
+        .unwrap()
+}
+
+async fn seed_lid_alias(client: &Arc<Client>, pn: &Jid, lid: &Jid) {
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::new(
+            lid.user.to_string(),
+            pn.user.to_string(),
+            crate::lid_pn_cache::LearningSource::Usync,
+        ))
+        .await;
+}
+
 /// Concurrent callers share both success and a per-user refusal without refetching per caller.
 /// A refusal spends one shared identity-query fallback.
 #[tokio::test]
@@ -824,6 +863,421 @@ async fn cold_bootstrap_falls_back_to_the_identity_query_when_bundle_is_refused(
         Some(key)
     );
     assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+/// The server refuses both single-contact IQs under a phone-number JID and
+/// accepts the same account under its LID. A cold phone-number primary with
+/// a reciprocal LID alias bootstraps through the alias and persists warm.
+#[tokio::test]
+async fn cold_pn_bootstrap_uses_trusted_lid_alias_when_phone_number_queries_are_refused() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::pn("12025550197");
+    let lid = Jid::lid("100000000000197");
+    seed_lid_alias(&client, &primary, &lid).await;
+    let leader = request(&client, primary.with_device(7));
+    let bundle = decode_sent_iq(&transport, 0).await;
+    assert_eq!(request_jid(&bundle, "key"), primary);
+    answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+
+    let alias_identity = decode_sent_iq(&transport, 1).await;
+    assert!(
+        alias_identity
+            .get()
+            .get_optional_child("identity")
+            .is_some()
+    );
+    assert_eq!(request_jid(&alias_identity, "identity"), lid);
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    answer(&client, &iq_id(&alias_identity), &lid, &account, true).await;
+
+    let key = leader.await.unwrap().unwrap();
+    assert_eq!(key, *account.public_key.public_key_bytes());
+    assert_eq!(
+        client.cached_adv_account_identity(&primary).await.unwrap(),
+        Some(key)
+    );
+    let backend = client.persistence_manager.backend();
+    assert_eq!(
+        backend
+            .load_identity(primary.to_protocol_address().as_str())
+            .await
+            .unwrap(),
+        Some(key)
+    );
+    // Warm now. A later cold-looking lookup reads the persisted anchor and
+    // spends no further IQ under either namespace.
+    assert_eq!(
+        client
+            .ensure_adv_account_identity(&primary.with_device(9))
+            .await
+            .unwrap(),
+        key
+    );
+    assert_eq!(transport.sent_count(), 2);
+    assert!(client.adv_bootstrap().flights.lock().unwrap().is_empty());
+    client.signal_shutdown_sync();
+}
+
+/// A phone-number primary with no known LID keeps the previous verdict.
+/// Both phone-number queries are refused and nothing is persisted.
+#[tokio::test]
+async fn cold_pn_bootstrap_without_a_lid_alias_keeps_the_phone_number_verdict() {
+    use crate::error::ErrorChainExt;
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::pn("12025550198");
+    let leader = request(&client, primary.with_device(7));
+    let bundle = decode_sent_iq(&transport, 0).await;
+    assert_eq!(request_jid(&bundle, "key"), primary);
+    answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+
+    let identity = decode_sent_iq(&transport, 1).await;
+    assert_eq!(request_jid(&identity, "identity"), primary);
+    answer_whole_iq_refusal(&client, &iq_id(&identity)).await;
+
+    let error = leader.await.unwrap().unwrap_err();
+    assert!(
+        error
+            .sources()
+            .any(|cause| cause.is::<AdvPrimaryBundleError>()),
+        "{error}"
+    );
+    assert_eq!(transport.sent_count(), 2);
+    assert!(
+        client
+            .cached_adv_account_identity(&primary)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    client.signal_shutdown_sync();
+}
+
+/// One-way mapping state names no verified account. The LID is not queried
+/// at all and the phone-number identity query carries the verdict.
+#[tokio::test]
+async fn cold_pn_bootstrap_never_queries_a_nonreciprocal_lid_alias() {
+    use crate::error::ErrorChainExt;
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::pn("12025550199");
+    let lid = Jid::lid("100000000000199");
+    seed_lid_alias(&client, &primary, &lid).await;
+    client.lid_pn_cache.evict_reverse_for_tests(&lid.user).await;
+    let leader = request(&client, primary.with_device(7));
+    let bundle = decode_sent_iq(&transport, 0).await;
+    assert_eq!(request_jid(&bundle, "key"), primary);
+    answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+
+    let identity = decode_sent_iq(&transport, 1).await;
+    assert_eq!(request_jid(&identity, "identity"), primary);
+    answer_whole_iq_refusal(&client, &iq_id(&identity)).await;
+
+    let error = leader.await.unwrap().unwrap_err();
+    assert!(
+        error
+            .sources()
+            .any(|cause| cause.is::<AdvPrimaryBundleError>()),
+        "{error}"
+    );
+    assert_eq!(transport.sent_count(), 2);
+    assert!(
+        client
+            .cached_adv_account_identity(&primary)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    client.signal_shutdown_sync();
+}
+
+/// When the LID alias refuses too, the phone-number identity query remains
+/// the last resort and its answer anchors the account.
+#[tokio::test]
+async fn cold_pn_bootstrap_falls_back_to_the_phone_identity_when_the_lid_alias_refuses() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::pn("12025550200");
+    let lid = Jid::lid("100000000000200");
+    seed_lid_alias(&client, &primary, &lid).await;
+    let leader = request(&client, primary.with_device(7));
+    let bundle = decode_sent_iq(&transport, 0).await;
+    answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+
+    let alias_identity = decode_sent_iq(&transport, 1).await;
+    assert_eq!(request_jid(&alias_identity, "identity"), lid);
+    let refused = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    answer(&client, &iq_id(&alias_identity), &lid, &refused, false).await;
+
+    let identity = decode_sent_iq(&transport, 2).await;
+    assert_eq!(request_jid(&identity, "identity"), primary);
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    answer(&client, &iq_id(&identity), &primary, &account, true).await;
+
+    let key = leader.await.unwrap().unwrap();
+    assert_eq!(key, *account.public_key.public_key_bytes());
+    assert_eq!(
+        client.cached_adv_account_identity(&primary).await.unwrap(),
+        Some(key)
+    );
+    assert_eq!(transport.sent_count(), 3);
+    client.signal_shutdown_sync();
+}
+
+/// A warm phone-number anchor answers before any alias lookup is considered.
+#[tokio::test]
+async fn warm_pn_identity_short_circuits_the_lid_alias_lookup() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::pn("12025550201");
+    let lid = Jid::lid("100000000000201");
+    seed_lid_alias(&client, &primary, &lid).await;
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    client
+        .signal_cache
+        .put_identity(
+            &primary.to_protocol_address(),
+            account.public_key.public_key_bytes(),
+        )
+        .await;
+    assert_eq!(
+        client
+            .ensure_adv_account_identity(&primary.with_device(7))
+            .await
+            .unwrap(),
+        *account.public_key.public_key_bytes()
+    );
+    assert_eq!(transport.sent_count(), 0);
+    client.signal_shutdown_sync();
+}
+
+/// The batch companion path recovers a refused phone-number primary through
+/// its LID alias, then keys the companion on the re-fetch.
+#[tokio::test]
+async fn cold_pn_batch_fetch_recovers_a_refused_primary_through_the_lid_alias() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::pn("12025550202");
+    let lid = Jid::lid("100000000000202");
+    let companion = primary.with_device(7);
+    seed_lid_alias(&client, &primary, &lid).await;
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let fetch = {
+        let client = client.clone();
+        let companion = companion.clone();
+        tokio::spawn(async move { client.fetch_pre_keys(&[companion], None).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    assert!(batch.get().get_optional_child("key").is_some());
+    answer_list(
+        &client,
+        &iq_id(&batch),
+        vec![
+            companion_user(&account, &device, &companion, false),
+            refused_user(&primary, "400"),
+        ],
+    )
+    .await;
+
+    let bundle = decode_sent_iq(&transport, 1).await;
+    assert_eq!(request_jid(&bundle, "key"), primary);
+    answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+
+    let alias_identity = decode_sent_iq(&transport, 2).await;
+    assert_eq!(request_jid(&alias_identity, "identity"), lid);
+    answer(&client, &iq_id(&alias_identity), &lid, &account, true).await;
+
+    let refetch = decode_sent_iq(&transport, 3).await;
+    assert_eq!(request_jid(&refetch, "key"), companion);
+    answer_list(
+        &client,
+        &iq_id(&refetch),
+        vec![companion_user(&account, &device, &companion, false)],
+    )
+    .await;
+
+    let outcome = fetch.await.unwrap().unwrap();
+    let bundle = outcome.bundles.get(&companion).expect("companion keyed");
+    assert_eq!(
+        bundle
+            .account_identity()
+            .unwrap()
+            .public_key()
+            .public_key_bytes()
+            .as_slice(),
+        account.public_key.public_key_bytes().as_slice()
+    );
+    assert_eq!(
+        client.cached_adv_account_identity(&primary).await.unwrap(),
+        Some(*account.public_key.public_key_bytes())
+    );
+    assert_eq!(transport.sent_count(), 4);
+    client.signal_shutdown_sync();
+}
+
+/// A backoff verdict on the LID identity query is throttling, not a refusal.
+/// It propagates and spends no phone-number identity IQ.
+#[tokio::test]
+async fn cold_pn_bootstrap_propagates_a_lid_alias_backoff_verdict() {
+    use crate::error::ErrorChainExt;
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::pn("12025550203");
+    let lid = Jid::lid("100000000000203");
+    seed_lid_alias(&client, &primary, &lid).await;
+    let leader = request(&client, primary.with_device(7));
+    let bundle = decode_sent_iq(&transport, 0).await;
+    answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+
+    let alias_identity = decode_sent_iq(&transport, 1).await;
+    assert_eq!(request_jid(&alias_identity, "identity"), lid);
+    client
+        .process_node(node_to_owned_ref(
+            &NodeBuilder::new("iq")
+                .attr("id", iq_id(&alias_identity).as_str())
+                .attr("type", "error")
+                .attr("from", "s.whatsapp.net")
+                .children([NodeBuilder::new("error")
+                    .attr("code", "400")
+                    .attr("text", "bad-request")
+                    .attr("backoff", "30")
+                    .build()])
+                .build(),
+        ))
+        .await;
+
+    let error = leader.await.unwrap().unwrap_err();
+    assert!(
+        error
+            .sources()
+            .any(|cause| cause.is::<crate::request::IqError>()),
+        "{error}"
+    );
+    assert_eq!(transport.sent_count(), 2);
+    assert!(
+        client
+            .cached_adv_account_identity(&primary)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    client.signal_shutdown_sync();
+}
+
+/// The mapping moves to a second LID while the first LID identity query is
+/// in flight. The superseded answer is rejected at persistence and never
+/// anchors the phone-number account. The key cached for the new LID stays
+/// untouched trusted state under its own address.
+#[tokio::test]
+async fn cold_pn_bootstrap_rejects_a_key_whose_lid_alias_moved_during_the_query() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::pn("12025550204");
+    let lid = Jid::lid("100000000000204");
+    let moved_lid = Jid::lid("100000000000214");
+    seed_lid_alias(&client, &primary, &lid).await;
+    let leader = request(&client, primary.with_device(7));
+    let bundle = decode_sent_iq(&transport, 0).await;
+    answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+
+    let alias_identity = decode_sent_iq(&transport, 1).await;
+    assert_eq!(request_jid(&alias_identity, "identity"), lid);
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    seed_lid_alias(&client, &primary, &moved_lid).await;
+    client
+        .signal_cache
+        .put_identity(
+            &moved_lid.to_protocol_address(),
+            account.public_key.public_key_bytes(),
+        )
+        .await;
+    answer(&client, &iq_id(&alias_identity), &lid, &account, true).await;
+
+    let error = leader.await.unwrap().unwrap_err();
+    assert!(
+        matches!(
+            error,
+            AdvBootstrapError::Conflict(crate::usync::DeviceListIdentityConflict::Bootstrap)
+        ),
+        "{error}"
+    );
+    assert_eq!(transport.sent_count(), 2);
+    assert!(
+        client
+            .cached_adv_account_identity(&primary)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        client
+            .cached_adv_account_identity(&moved_lid)
+            .await
+            .unwrap(),
+        Some(*account.public_key.public_key_bytes())
+    );
+    client.signal_shutdown_sync();
+}
+
+/// The batch path rejects the same superseded alias answer at persistence.
+/// The companion stays unkeyed this round and no re-fetch is spent.
+#[tokio::test]
+async fn cold_pn_batch_fetch_rejects_a_key_whose_lid_alias_moved_during_the_query() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::pn("12025550205");
+    let lid = Jid::lid("100000000000205");
+    let moved_lid = Jid::lid("100000000000215");
+    let companion = primary.with_device(7);
+    seed_lid_alias(&client, &primary, &lid).await;
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let fetch = {
+        let client = client.clone();
+        let companion = companion.clone();
+        tokio::spawn(async move { client.fetch_pre_keys(&[companion], None).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    answer_list(
+        &client,
+        &iq_id(&batch),
+        vec![
+            companion_user(&account, &device, &companion, false),
+            refused_user(&primary, "400"),
+        ],
+    )
+    .await;
+
+    let bundle = decode_sent_iq(&transport, 1).await;
+    assert_eq!(request_jid(&bundle, "key"), primary);
+    answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+
+    let alias_identity = decode_sent_iq(&transport, 2).await;
+    assert_eq!(request_jid(&alias_identity, "identity"), lid);
+    seed_lid_alias(&client, &primary, &moved_lid).await;
+    client
+        .signal_cache
+        .put_identity(
+            &moved_lid.to_protocol_address(),
+            account.public_key.public_key_bytes(),
+        )
+        .await;
+    answer(&client, &iq_id(&alias_identity), &lid, &account, true).await;
+
+    let outcome = fetch.await.unwrap().unwrap();
+    assert!(
+        !outcome.bundles.contains_key(&companion),
+        "a superseded alias answer must not key the companion"
+    );
+    assert_eq!(transport.sent_count(), 3);
+    assert!(
+        client
+            .cached_adv_account_identity(&primary)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        client
+            .cached_adv_account_identity(&moved_lid)
+            .await
+            .unwrap(),
+        Some(*account.public_key.public_key_bytes())
+    );
     client.signal_shutdown_sync();
 }
 
