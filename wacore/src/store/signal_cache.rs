@@ -1025,6 +1025,8 @@ impl SessionStoreState {
         devices.iter().chain(resolved).any(|jid| {
             jid.reset_protocol_address(&mut address);
             self.reservation_pending.contains(address.as_str())
+                || crate::types::jid::pq_send_address(jid)
+                    .is_some_and(|pq| self.reservation_pending.contains(pq.as_str()))
         })
     }
 
@@ -3960,7 +3962,7 @@ impl SignalStoreCache {
     /// sender keys resident behind a supposedly finished reset.
     async fn finish_discard(&self, incarnation: StoreIncarnation) {
         let _flush_guard = self.flush_lock.lock().await;
-        {
+        let generation = {
             let sessions = self.lock_sessions().await;
             let generation = self.session_recovery_generation.load(Ordering::Acquire);
             if sessions.checkout_generation == generation {
@@ -3970,14 +3972,14 @@ impl SignalStoreCache {
                 // identities installed since.
                 return;
             }
-        }
+            generation
+        };
         self.identities.lock().await.clear();
         self.sender_keys.lock().await.discard(incarnation);
         self.has_pending_sender_key_distributions
             .store(false, Ordering::Release);
         let mut sessions = self.lock_sessions().await;
         let mut pending = self.pending_session_restores();
-        let generation = self.session_recovery_generation.load(Ordering::Acquire);
         pending.clear();
         self.has_pending_session_restores
             .store(false, Ordering::Release);
@@ -8105,6 +8107,16 @@ mod pre_wire_gate_tests {
             .put_session(&lid.to_protocol_address(), leased_record())
             .await;
         assert_eq!(cache.try_needs_pre_wire_flush_for_dm(&devices), Some(true));
+        cache.flush(&InMemoryBackend::new()).await.unwrap();
+
+        let pq_address =
+            crate::types::jid::pq_send_address(&lid).expect("lid device has a PQ send address");
+        cache.put_session(&pq_address, leased_record()).await;
+        assert_eq!(
+            cache.try_needs_pre_wire_flush_for_dm(&devices),
+            Some(true),
+            "a reservation under the PQ address gates the DM send too"
+        );
     }
 
     #[tokio::test]

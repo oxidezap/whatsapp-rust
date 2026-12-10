@@ -658,14 +658,30 @@ impl Client {
     }
 
     /// Clear a pending retirement once a verified replacement session is
-    /// installed for the identity the intent was recorded against. The
-    /// caller holds the PQ session lock.
+    /// installed for the identity the ordinary anchor currently holds. The
+    /// saved intent may name an older identity a later authenticated
+    /// install superseded, so the decision reads the anchor under the
+    /// ordinary lock (the installer holds the PQ lock, taken second).
     async fn resolve_pending_pq_retirement(&self, pq_address: &ProtocolAddress) {
-        let Some(current) = self
-            .signal_cache
-            .pq_identity_changes_if_initialized()
-            .and_then(|tracker| tracker.pending_retirement(pq_address))
+        let Some(ordinary_name) = wacore::types::jid::scoped_session_base_name(pq_address.name())
         else {
+            return;
+        };
+        let ordinary = ProtocolAddress::new(ordinary_name, pq_address.device_id());
+        let ordinary_lock = self.session_lock_for(ordinary.as_str()).await;
+        let _ordinary_guard = ordinary_lock.lock().await;
+        let Some(anchor) = (match self
+            .signal_cache
+            .get_identity(&ordinary, self.persistence_manager.backend_ref())
+            .await
+        {
+            Ok(Some(bytes)) => {
+                wacore::libsignal::protocol::PublicKey::from_djb_public_key_bytes(&bytes)
+                    .ok()
+                    .map(IdentityKey::new)
+            }
+            _ => None,
+        }) else {
             return;
         };
         if let Ok(Some(record)) = self.peek_pq_retry_session(pq_address).await {
@@ -673,7 +689,7 @@ impl Client {
                 .session_state()
                 .and_then(|state| state.remote_identity_key().ok())
                 .flatten();
-            if remote.as_ref() == Some(&current) {
+            if remote.as_ref() == Some(&anchor) {
                 self.clear_pending_pq_retirement(pq_address);
             }
         }
