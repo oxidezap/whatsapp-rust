@@ -70,10 +70,10 @@ pub(crate) mod strict_identity_fixture {
     }
 }
 use wacore::libsignal::protocol::{
-    Direction, IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore, PreKeyId,
-    PreKeyRecord, PreKeyStore, ProtocolAddress, SessionCheckoutKey, SessionCheckoutStoreResult,
-    SessionRecord, SessionStore, SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord,
-    SignedPreKeyStore,
+    Direction, IdentityChange, IdentityKey, IdentityKeyPair, IdentityKeyStore, KyberPreKeyId,
+    KyberPreKeyRecord, KyberPreKeyStore, PqIdentityChanges, PreKeyId, PreKeyRecord, PreKeyStore,
+    ProtocolAddress, SessionCheckoutKey, SessionCheckoutStoreResult, SessionRecord, SessionStore,
+    SignalProtocolError, SignedPreKeyId, SignedPreKeyRecord, SignedPreKeyStore,
 };
 
 use wacore::libsignal::store::record_helpers as wacore_record;
@@ -122,9 +122,23 @@ use std::future::{Future, ready};
 struct SharedDevice {
     persistence_manager: Arc<PersistenceManager>,
     cache: Arc<SignalStoreCache>,
+    // Wasm runtimes are not Send/Sync, so the adapter cannot hold one
+    // there; durable writes stay inline on wasm, as before.
+    #[cfg(not(target_arch = "wasm32"))]
+    runtime: Option<Arc<dyn wacore::runtime::Runtime>>,
 }
 
 impl SharedDevice {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn runtime(&self) -> Option<Arc<dyn wacore::runtime::Runtime>> {
+        self.runtime.clone()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn runtime(&self) -> Option<Arc<dyn wacore::runtime::Runtime>> {
+        None
+    }
+
     fn device(&self) -> Arc<Device> {
         self.persistence_manager.get_device_snapshot()
     }
@@ -155,6 +169,8 @@ impl SenderKeyAdapter {
         Self(SharedDevice {
             persistence_manager,
             cache,
+            #[cfg(not(target_arch = "wasm32"))]
+            runtime: None,
         })
     }
 }
@@ -179,6 +195,8 @@ impl SignalProtocolStoreAdapter {
         let shared = SharedDevice {
             persistence_manager,
             cache,
+            #[cfg(not(target_arch = "wasm32"))]
+            runtime: None,
         };
         Self {
             session_store: SessionAdapter(shared.clone(), None, None),
@@ -187,6 +205,19 @@ impl SignalProtocolStoreAdapter {
             signed_pre_key_store: SignedPreKeyAdapter(shared.clone()),
             sender_key_store: SenderKeyAdapter(shared),
         }
+    }
+
+    /// Attach the client runtime durable identity writes detach onto, so a
+    /// cancelled caller cannot release the flush ordering while its backend
+    /// write is still in flight. Only the identity store detaches writes.
+    pub fn with_runtime(mut self, runtime: Arc<dyn wacore::runtime::Runtime>) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.identity_store.0.runtime = Some(runtime);
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = runtime;
+        self
     }
 
     /// Share session ownership with cloned stores handed to fanout workers.
@@ -315,6 +346,32 @@ impl SessionStore for SessionAdapter {
         )
     }
 
+    fn supports_atomic_kyber_retirement(&self) -> bool {
+        self.0.device().backend.supports_atomic_kyber_retirement()
+    }
+
+    fn try_store_received_pq_session_from_checkout(
+        &mut self,
+        address: &ProtocolAddress,
+        record: SessionRecord,
+        checkout: Option<SessionCheckoutKey>,
+        had_session: bool,
+        consumed_prekey: Option<PreKeyId>,
+        consumed_kyber: KyberPreKeyId,
+    ) -> SessionCheckoutStoreResult {
+        let Some(checkout) = checkout else {
+            return SessionCheckoutStoreResult::Unhandled(record);
+        };
+        self.0.cache.restore_session_with_consumed_prekeys(
+            address,
+            record,
+            checkout,
+            had_session,
+            consumed_prekey.map(Into::into),
+            Some(consumed_kyber.into()),
+        )
+    }
+
     async fn complete_session_checkout(&mut self) {
         self.0.cache.complete_session_checkout().await;
     }
@@ -413,6 +470,48 @@ impl IdentityKeyStore for IdentityAdapter {
                 .save_identity(address, identity, self.0.device().backend.as_ref())
                 .await
         })
+    }
+
+    async fn save_identity_for_new_pq_session(
+        &mut self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+        pq_generation: u64,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        let Some(ordinary) = address.name().strip_suffix("_pq").filter(|name| {
+            name.parse::<wacore_binary::Jid>()
+                .is_ok_and(|jid| jid.server == wacore_binary::Server::Lid && jid.device == 0)
+        }) else {
+            return self.save_identity(address, identity).await;
+        };
+        let anchor = ProtocolAddress::from_writer(address.device_id(), |name| {
+            name.push_str(ordinary);
+        });
+        // A failed scoped lookup must leave the old anchor for the retry to replace.
+        self.save_identity(address, identity).await?;
+        let backend: Arc<dyn wacore::store::traits::SignalStore> = self.0.device().backend.clone();
+        // Storage targets the ordinary anchor, but a cancelled caller's
+        // retained replacement is keyed by the scoped publication address
+        // the retry's publication reserves and completes under.
+        self.0
+            .cache
+            .save_identity_durable(
+                &anchor,
+                identity,
+                backend,
+                pq_generation,
+                address,
+                self.0.runtime(),
+            )
+            .await
+    }
+
+    fn pq_identity_changes(&self) -> Option<Arc<PqIdentityChanges>> {
+        Some(self.0.cache.pq_identity_changes())
+    }
+
+    fn pq_identity_changes_existing(&self) -> Option<Arc<PqIdentityChanges>> {
+        self.0.cache.pq_identity_changes_if_initialized()
     }
 
     // Boxing a future whose whole body is `Ok(true)` costs an allocation per
@@ -539,6 +638,34 @@ impl PreKeyStore for PreKeyAdapter {
             .remove_prekey(prekey_id.into())
             .await
             .map_err(signal_err("backend"))
+    }
+    fn kyber_prekeys(&mut self) -> Option<&mut dyn KyberPreKeyStore> {
+        if self.0.device().backend.supports_kyber_prekeys() {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl KyberPreKeyStore for PreKeyAdapter {
+    async fn get_kyber_pre_key(
+        &self,
+        id: KyberPreKeyId,
+    ) -> Result<KyberPreKeyRecord, SignalProtocolError> {
+        let device = self.0.device();
+        if self.0.cache.kyber_prekey_consumed(id.into()).await {
+            return Err(SignalProtocolError::InvalidKyberPreKeyId);
+        }
+        let row = device
+            .backend
+            .load_kyber_prekey(id.into())
+            .await
+            .map_err(signal_err("backend"))?
+            .ok_or(SignalProtocolError::InvalidKyberPreKeyId)?;
+        KyberPreKeyRecord::deserialize(&row.record).map_err(record_read_err)
     }
 }
 
@@ -973,6 +1100,124 @@ mod tests {
         let backend: Arc<dyn crate::store::Backend> = Arc::new(InMemoryBackend::new());
         let device = test_persistence_manager(backend).await;
         SignalProtocolStoreAdapter::new(device.clone(), Arc::new(SignalStoreCache::new()))
+    }
+
+    #[tokio::test]
+    async fn pq_anchor_change_survives_scoped_identity_load_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let backend = probe.backend.clone();
+        let fail = Arc::new(AtomicBool::new(false));
+        probe.fail_before_method = Some(("load_identity", fail.clone()));
+        let ordinary = ProtocolAddress::new("123456789@lid", 0.into());
+        let scoped = ProtocolAddress::new("123456789@lid_pq", 0.into());
+        let previous = [11; 32];
+        let current = IdentityKey::new(
+            wacore::libsignal::protocol::PublicKey::from_djb_public_key_bytes(&[22; 32]).unwrap(),
+        );
+        backend
+            .put_identity(ordinary.as_str(), previous)
+            .await
+            .unwrap();
+        let pm = test_persistence_manager(Arc::new(probe)).await;
+        let cache = Arc::new(SignalStoreCache::new());
+        let mut identities = SignalProtocolStoreAdapter::new(pm, cache.clone()).identity_store;
+        cache
+            .get_identity(&ordinary, backend.as_ref())
+            .await
+            .unwrap();
+
+        let generation = cache.pq_identity_changes().generation();
+        fail.store(true, Ordering::Relaxed);
+        assert!(
+            identities
+                .save_identity_for_new_pq_session(&scoped, &current, generation)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            backend.load_identity(ordinary.as_str()).await.unwrap(),
+            Some(previous)
+        );
+
+        fail.store(false, Ordering::Relaxed);
+        let change = identities
+            .save_identity_for_new_pq_session(&scoped, &current, generation)
+            .await
+            .unwrap();
+        let (old, new) = change.keys().expect("retry must report the replacement");
+        assert_eq!(old.public_key().public_key_bytes(), &previous);
+        assert_eq!(new, current);
+        assert_eq!(
+            backend.load_identity(ordinary.as_str()).await.unwrap(),
+            Some(*current.public_key().public_key_bytes())
+        );
+    }
+
+    /// The scoped save succeeds before the anchor write, so an anchor
+    /// failure must leave the old anchor pinned for the retry to replace
+    /// and report, even though the scoped cache already holds the new key.
+    #[tokio::test]
+    async fn pq_anchor_change_survives_anchor_write_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let backend = probe.backend.clone();
+        let fail = Arc::new(AtomicBool::new(false));
+        probe.fail_before_method = Some(("put_identity", fail.clone()));
+        let ordinary = ProtocolAddress::new("123456789@lid", 0.into());
+        let scoped = ProtocolAddress::new("123456789@lid_pq", 0.into());
+        let previous = [11; 32];
+        let current = IdentityKey::new(
+            wacore::libsignal::protocol::PublicKey::from_djb_public_key_bytes(&[22; 32]).unwrap(),
+        );
+        backend
+            .put_identity(ordinary.as_str(), previous)
+            .await
+            .unwrap();
+        let pm = test_persistence_manager(Arc::new(probe)).await;
+        let cache = Arc::new(SignalStoreCache::new());
+        let mut identities = SignalProtocolStoreAdapter::new(pm, cache.clone()).identity_store;
+        cache
+            .get_identity(&ordinary, backend.as_ref())
+            .await
+            .unwrap();
+        let generation = cache.pq_identity_changes().generation();
+
+        fail.store(true, Ordering::Relaxed);
+        assert!(
+            identities
+                .save_identity_for_new_pq_session(&scoped, &current, generation)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            backend.load_identity(ordinary.as_str()).await.unwrap(),
+            Some(previous)
+        );
+        assert_eq!(
+            cache
+                .get_identity(&ordinary, backend.as_ref())
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(previous.as_slice())
+        );
+        cache.clear_after_flush().await;
+
+        fail.store(false, Ordering::Relaxed);
+        let change = identities
+            .save_identity_for_new_pq_session(&scoped, &current, generation)
+            .await
+            .unwrap();
+        let (old, new) = change.keys().expect("retry must report the replacement");
+        assert_eq!(old.public_key().public_key_bytes(), &previous);
+        assert_eq!(new, current);
+        assert_eq!(
+            backend.load_identity(ordinary.as_str()).await.unwrap(),
+            Some(*current.public_key().public_key_bytes())
+        );
     }
 
     async fn assert_serialized_identity_writes(

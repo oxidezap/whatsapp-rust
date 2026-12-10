@@ -972,6 +972,7 @@ fn run_dm_fanout(d: &mut DmFanoutData) {
             extra_nodes: &[],
             devices: &d.devices,
             pre_encoded: None,
+            pq_fanout: false,
         },
     ))
     .unwrap();
@@ -1023,6 +1024,7 @@ fn bench_pairwise_retry(bencher: divan::Bencher, view_once: bool) {
                     account: Some(&data.account),
                     edit: None,
                     pre_encoded: None,
+                    pq_session: false,
                 },
             ))
             .expect("synthetic acknowledged session must prepare a retry stanza");

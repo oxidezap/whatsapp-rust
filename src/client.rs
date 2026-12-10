@@ -44,8 +44,8 @@ mod sender_keys;
 pub(crate) use sender_keys::SenderKeyResetError;
 mod session_state;
 mod sessions;
-pub(crate) use sessions::SessionEnsureError;
 pub use sessions::StartupSyncError;
+pub(crate) use sessions::{SessionEnsureError, SessionInstallMode};
 pub(crate) mod subsystem;
 pub(crate) mod voip;
 pub(crate) mod wasa;
@@ -2359,7 +2359,8 @@ pub struct Client {
     /// base-key collision — sessions that diverged without either trigger
     /// stay stuck. This map throttles the fallback so a noisy peer can't
     /// loop us through prekey fetches.
-    pub(crate) session_recreate_history: Cache<Jid, wacore::time::Instant>,
+    pub(crate) session_recreate_history:
+        Cache<wacore::libsignal::protocol::ProtocolAddress, wacore::time::Instant>,
 
     /// Per-chat outbound resend rate limiter: bounds the aggregate resend rate
     /// to a chat (the anti-abuse signal) so a PN to LID fan-out cannot storm into
@@ -2707,6 +2708,11 @@ pub struct Client {
     /// Set via [`BotBuilder::with_presence_policy`] or
     /// [`Client::set_presence_policy`]; explicit presence calls are unaffected.
     pub(crate) automatic_presence: AtomicBool,
+
+    /// [`crate::pq_signal::PqSignalPolicy::FollowServer`] when set. Kyber
+    /// uploads share `prekey_upload_lock` with classic ones, so this flag is
+    /// the only PQ state the client holds.
+    pub(crate) pq_follow_server: AtomicBool,
 
     /// Number of one-time pre-keys generated per upload batch. Defaults to
     /// [`crate::prekeys::DEFAULT_WANTED_PRE_KEY_COUNT`]; set via

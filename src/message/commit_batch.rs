@@ -1636,7 +1636,25 @@ impl Client {
                 log::warn!(
                     "Timed out settling the inbound drain during teardown; dropping the dirty Signal cache so no rowless ratchet advance can persist"
                 );
-                self.signal_cache.clear().await;
+                // Bound the clear itself by the same deadline: a stalled
+                // detached durable anchor write keeps holding the flush
+                // gate after its caller was cancelled, and teardown must
+                // not wait for its acknowledgement. The clear's generation
+                // bumps land before it waits on the gate, so dropping it
+                // still fences stale checkouts, and the stalled write
+                // remains ordered ahead of any successor.
+                match wacore::runtime::timeout(&*self.runtime, limit, self.signal_cache.clear())
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(_) => {
+                        log::error!(
+                            "Signal cache clear did not finish within the teardown deadline; \
+                             its generation fence is in effect and detached durable writes \
+                             remain ordered behind the flush gate"
+                        );
+                    }
+                }
                 DrainOutcome::TimedOut
             }
         }

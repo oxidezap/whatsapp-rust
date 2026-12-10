@@ -1025,6 +1025,74 @@ async fn cold_batch_fetch_recovers_a_refused_primary_through_the_identity_query(
     client.signal_shutdown_sync();
 }
 
+/// The companion re-fetch after primary recovery carries the same
+/// `pqsupport` as the first request, so a PQ-capable companion does not
+/// silently downgrade to a classic-only bundle.
+#[tokio::test]
+async fn cold_batch_refetch_preserves_pq_support() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000196");
+    let companion = primary.with_device(7);
+    let account = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let device = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let fetch = {
+        let client = client.clone();
+        let companion = companion.clone();
+        tokio::spawn(async move { client.fetch_pre_keys_scoped(&[companion], None, true).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    assert_eq!(
+        batch
+            .get()
+            .get_optional_child("key")
+            .unwrap()
+            .attrs()
+            .optional_string("pqsupport")
+            .as_deref(),
+        Some("true")
+    );
+    answer_list(
+        &client,
+        &iq_id(&batch),
+        vec![
+            refused_user(&companion, "406"),
+            refused_user(&primary, "400"),
+        ],
+    )
+    .await;
+    let bundle_query = decode_sent_iq(&transport, 1).await;
+    answer_list(
+        &client,
+        &iq_id(&bundle_query),
+        vec![refused_user(&primary, "400")],
+    )
+    .await;
+    let identity_query = decode_sent_iq(&transport, 2).await;
+    answer(&client, &iq_id(&identity_query), &primary, &account, true).await;
+    let refetch = decode_sent_iq(&transport, 3).await;
+    assert_eq!(
+        refetch
+            .get()
+            .get_optional_child("key")
+            .unwrap()
+            .attrs()
+            .optional_string("pqsupport")
+            .as_deref(),
+        Some("true"),
+        "the companion re-fetch must keep pqsupport"
+    );
+    answer_list(
+        &client,
+        &iq_id(&refetch),
+        vec![companion_user(&account, &device, &companion, false)],
+    )
+    .await;
+    let outcome = fetch.await.unwrap().unwrap();
+    assert!(outcome.bundles.contains_key(&companion));
+    assert_eq!(transport.sent_count(), 4);
+    client.signal_shutdown_sync();
+}
+
 /// A companion whose embedded account key matches the recovered primary
 /// stays keyed without a second fetch; a mismatching embedded key would not.
 #[tokio::test]

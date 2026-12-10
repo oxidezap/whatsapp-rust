@@ -51,5 +51,56 @@ mod traits {
 #[cfg(test)]
 pub(crate) use tables::EIGHT_TORSION;
 
+/// `L - 1` little-endian, where `L` is the prime subgroup order.
+const L_MINUS_ONE: [u8; 32] = [
+    0xec, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
+];
+
+/// WhatsApp's `WACryptoCurveKeyCanonicalCheck.isCanonical` for a prekey
+/// message base key: the little-endian u-coordinate is below `p = 2^255 - 19`
+/// and its Edwards image with the sign bit clear lies in the prime-order
+/// subgroup. X25519 public keys from clamped scalars always pass; low-order
+/// points, twist points and unreduced encodings do not. Variable time, as the
+/// input is a public key.
+pub(crate) fn is_canonical_public_key(u: &[u8; 32]) -> bool {
+    use subtle::ConstantTimeEq as _;
+    if !below_field_prime(u) {
+        return false;
+    }
+    let Some(point) = montgomery::MontgomeryPoint(*u).to_edwards(0) else {
+        return false;
+    };
+    // [L]P = [L-1]P + P is the identity exactly when P has prime order.
+    let multiple = edwards::EdwardsPoint::vartime_double_scalar_mul_basepoint(
+        &scalar::Scalar::from_bytes_mod_order(L_MINUS_ONE),
+        &point,
+        &scalar::Scalar::from_bytes_mod_order([0; 32]),
+    );
+    // Compared projectively: two compressions would each spend a field
+    // inversion, about a tenth of the scalar multiplication above, on every
+    // incoming prekey message.
+    let negated = -point;
+    let same_x = (&multiple.X * &negated.Z).ct_eq(&(&negated.X * &multiple.Z));
+    let same_y = (&multiple.Y * &negated.Z).ct_eq(&(&negated.Y * &multiple.Z));
+    bool::from(same_x & same_y)
+}
+
+fn below_field_prime(u: &[u8; 32]) -> bool {
+    // p = 0x7fff..ffed, little-endian.
+    for (index, &byte) in u.iter().enumerate().rev() {
+        let limit = match index {
+            31 => 0x7f,
+            0 => 0xec,
+            _ => 0xff,
+        };
+        if byte != limit {
+            return byte < limit;
+        }
+    }
+    // u = p - 1 is below p.
+    true
+}
+
 #[cfg(test)]
 mod tests;

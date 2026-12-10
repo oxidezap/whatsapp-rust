@@ -816,9 +816,9 @@ fn session_error_reason(e: &SignalProtocolError) -> EncDecryptFailureReason {
         SignalProtocolError::SessionNotFound(_) => EncDecryptFailureReason::NoSession,
         SignalProtocolError::BadMac(_) => EncDecryptFailureReason::BadMac,
         SignalProtocolError::InvalidMessage(_, _) => EncDecryptFailureReason::InvalidMessage,
-        SignalProtocolError::InvalidPreKeyId | SignalProtocolError::InvalidSignedPreKeyId => {
-            EncDecryptFailureReason::UnknownPreKey
-        }
+        SignalProtocolError::InvalidPreKeyId
+        | SignalProtocolError::InvalidSignedPreKeyId
+        | SignalProtocolError::InvalidKyberPreKeyId => EncDecryptFailureReason::UnknownPreKey,
         SignalProtocolError::UntrustedIdentity(_) => EncDecryptFailureReason::UntrustedIdentity,
         other => signal_error_reason(other),
     }

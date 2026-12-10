@@ -584,6 +584,12 @@ impl HistoryPayloadRegistry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetrySessionPolicy {
+    AllowPq,
+    Classic,
+}
+
 type HistoryRetryWriteResult = Arc<std::sync::OnceLock<Result<(), String>>>;
 
 struct HistoryRetryWrite {
@@ -715,6 +721,7 @@ impl wacore::socket::noise_socket::SendObserver for HistoryRetryObserver {
 pub(crate) struct PreparedRetransmission {
     pub(crate) scheduled: Option<crate::features::scheduled::ScheduledKind>,
     pub(crate) route: RetransmissionRoute,
+    pub(crate) session_policy: RetrySessionPolicy,
     pub(crate) chat: Jid,
     pub(crate) wire_requester: Jid,
     pub(crate) encryption_jid: Jid,
@@ -952,6 +959,14 @@ fn validate_retry_prekey_presence(
 
 // No retry_count in the key: concurrent receipts for the same participant must
 // serialize, otherwise two session-repair calls race on session state.
+fn is_own_account(device: &wacore::store::Device, jid: &Jid) -> bool {
+    device.pn.as_ref().is_some_and(|pn| jid.is_same_user_as(pn))
+        || device
+            .lid
+            .as_ref()
+            .is_some_and(|lid| jid.is_same_user_as(lid))
+}
+
 fn build_retry_processing_key(chat: &Jid, message_id: &str, participant_jid: &Jid) -> String {
     let mut key = String::with_capacity(message_id.len() + 64);
     chat.push_to(&mut key);
@@ -1308,6 +1323,7 @@ impl Client {
         self.retransmit_message_prepared(PreparedRetransmission {
             scheduled,
             route,
+            session_policy: RetrySessionPolicy::AllowPq,
             wire_requester,
             encryption_jid,
             chat,
@@ -1490,9 +1506,10 @@ impl Client {
                 let jid = self
                     .resolve_retransmission_encryption_jid(route, &info.requester)
                     .await?;
-                if !self
+                if self
                     .install_retry_key_bundle(&info, &jid, nr, is_peer)
                     .await
+                    .is_none()
                 {
                     return Ok(());
                 }
@@ -1679,36 +1696,45 @@ impl Client {
         }
 
         // Direct only: every other route installed before the lookup.
-        if repair.install_keys_after_lookup()
-            && !self
+        let mut session_policy = if repair.install_keys_after_lookup() {
+            let Some(policy) = self
                 .install_retry_key_bundle(&info, &resolved_jid, nr, is_peer)
                 .await
-        {
-            return Ok(());
-        }
+            else {
+                return Ok(());
+            };
+            policy
+        } else {
+            RetrySessionPolicy::Classic
+        };
         let reconciliation = repair.keys_ready();
-        // Every route reconciles here, behind the lookup: these steps delete
-        // sessions and write message-keyed rows that only the resend undoes.
-        self.reconcile_retry_session(&resolved_jid, &message_id, retry_count, nr)
+        self.reconcile_retry_session(&resolved_jid, &message_id, retry_count, nr, session_policy)
             .await;
 
-        // Whatsmeow parity (`retry.go:284`). WA Web's regId/base-key check
-        // doesn't catch silently-diverged sessions; this fallback does.
+        // A keyless retry can also retire a ratchet that silently fell out
+        // of sync without a registration mismatch or base-key collision.
         if nr.get_optional_child("keys").is_none() {
-            // Hold the per-peer session lock across the throttle check+stamp AND
-            // the delete so the recreate decision is atomic per peer. The
-            // `session_recreate_history` get+insert is not atomic on its own,
-            // and retry receipts for different message_ids from the same peer
-            // dispatch concurrently (detached spawn in `handle_receipt`), so
-            // without this lock two of them could both pass the throttle and
-            // recreate. Mirrors whatsmeow holding `sessionRecreateHistoryLock`
-            // across its check+stamp (`retry.go:160`). This is the same per-peer
-            // lock the delete already used, so it adds no new lock.
-            let signal_address = resolved_jid.to_protocol_address();
+            let pq_address = if session_policy == RetrySessionPolicy::AllowPq {
+                self.pq_resend_address(&resolved_jid).await
+            } else {
+                None
+            };
+            let ordinary = resolved_jid.to_protocol_address();
+            let classic_guard = if pq_address.is_some() {
+                Some(
+                    self.session_lock_for(ordinary.as_str())
+                        .await
+                        .lock_arc()
+                        .await,
+                )
+            } else {
+                None
+            };
+            let signal_address = pq_address.as_ref().unwrap_or(&ordinary);
             let lock = self.session_lock_for(signal_address.as_str()).await;
             let guard = lock.lock().await;
             if let Some(reason) = self
-                .should_recreate_session(retry_count, &resolved_jid)
+                .should_recreate_session(retry_count, signal_address)
                 .await
             {
                 info!(
@@ -1716,8 +1742,13 @@ impl Client {
                     resolved_jid.observe(),
                     message_id = ObservedId::new(&message_id)
                 );
-                self.signal_cache.delete_session(&signal_address).await;
+                self.signal_cache.delete_session(signal_address).await;
+                if pq_address.is_some() {
+                    self.signal_cache.delete_session(&ordinary).await;
+                    session_policy = RetrySessionPolicy::Classic;
+                }
                 drop(guard);
+                drop(classic_guard);
                 self.flush_signal_cache_batch_safe_logged(
                     "should_recreate_session",
                     Some(&message_id),
@@ -1759,6 +1790,7 @@ impl Client {
         self.retransmit_message_prepared(PreparedRetransmission {
             scheduled,
             route,
+            session_policy,
             chat: info.chat,
             wire_requester,
             encryption_jid: resolved_jid,
@@ -1871,6 +1903,7 @@ impl Client {
         let PreparedRetransmission {
             scheduled,
             route,
+            session_policy,
             chat,
             wire_requester,
             encryption_jid,
@@ -1923,10 +1956,6 @@ impl Client {
                 .await;
         }
 
-        // Every remaining route is pairwise, including broadcast-list
-        // participants, and shares the normal session recovery path.
-        self.ensure_e2e_sessions_resolved(std::slice::from_ref(&encryption_jid))
-            .await?;
         let own = self.persistence_manager.get_device_snapshot();
         // WAWebUserUtils.isMeAccount checks both account and addressing mode.
         let requester_is_own_device = own
@@ -1956,10 +1985,47 @@ impl Client {
         } else {
             pre_encoded
         };
-        let signal_address = encryption_jid.to_protocol_address();
-        let account_guard = self.lock_companion_account(&encryption_jid).await;
-        let session_mutex = self.session_lock_for(signal_address.as_str()).await;
-        let session_guard = session_mutex.lock().await;
+        // A 1:1 resend uses the requester's PQ session when one exists,
+        // including the one just built from the receipt's Kyber key.
+        let pq_address = if session_policy == RetrySessionPolicy::AllowPq
+            && matches!(route, RetransmissionRoute::Direct)
+            && !requester_is_own_device
+            && !chat.is_bot()
+            && !wire_requester.is_bot()
+        {
+            self.pq_resend_address(&encryption_jid).await
+        } else {
+            None
+        };
+        let pq_guards = if let Some(address) = pq_address {
+            let account_guard = self.lock_companion_account(&encryption_jid).await;
+            let session_guard = self
+                .session_lock_for(address.as_str())
+                .await
+                .lock_arc()
+                .await;
+            self.signal_cache
+                .has_session(&address, self.persistence_manager.backend_ref())
+                .await?
+                .then_some((account_guard, session_guard))
+        } else {
+            None
+        };
+        let (account_guard, session_guard, pq_session) = if let Some((account, session)) = pq_guards
+        {
+            (account, session, true)
+        } else {
+            self.ensure_e2e_sessions_resolved(std::slice::from_ref(&encryption_jid))
+                .await?;
+            let address = encryption_jid.to_protocol_address();
+            let account = self.lock_companion_account(&encryption_jid).await;
+            let session = self
+                .session_lock_for(address.as_str())
+                .await
+                .lock_arc()
+                .await;
+            (account, session, false)
+        };
         let mut store_adapter = self.signal_adapter();
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let edit = wacore::types::message::EditAttribute::infer_from_message(&message);
@@ -2020,6 +2086,7 @@ impl Client {
                 account: device_snapshot.account.as_deref(),
                 edit,
                 pre_encoded: pre_encoded.as_deref().map(Vec::as_slice),
+                pq_session,
             },
             self.sending_identity_role(),
             guard,
@@ -2228,14 +2295,15 @@ impl Client {
         resolved_jid: &Jid,
         node: &NodeRef<'_>,
         is_peer: bool,
-    ) -> bool {
+    ) -> Option<RetrySessionPolicy> {
         // Previously gated behind `!is_status_broadcast()`; WA Web (L51) runs it
         // unconditionally.
-        let Err(error) = self
+        let error = match self
             .process_retry_key_bundle(node, resolved_jid, is_peer, info.is_fbid_bot_retry)
             .await
-        else {
-            return true;
+        {
+            Ok(policy) => return Some(policy),
+            Err(error) => error,
         };
 
         if node.get_optional_child("keys").is_none() {
@@ -2245,14 +2313,14 @@ impl Client {
                 "No key bundle in retry receipt for {}: {error}",
                 resolved_jid.observe()
             );
-            return true;
+            return Some(RetrySessionPolicy::AllowPq);
         }
 
         log::warn!(
             "Key bundle present but rejected for {}: {error} — aborting retry resend",
             resolved_jid.observe()
         );
-        false
+        None
     }
 
     /// The rest of WAWebUpdateLocalSignalSession
@@ -2285,6 +2353,7 @@ impl Client {
         message_id: &str,
         retry_count: u8,
         node: &NodeRef<'_>,
+        policy: RetrySessionPolicy,
     ) {
         let signal_address = resolved_jid.to_protocol_address();
 
@@ -2294,11 +2363,50 @@ impl Client {
         // rebuild the session in between and this delete take the new one. Hold
         // the per-peer lock across read, decision and delete. Same shape, and
         // the same lock, as the recreate check in the caller.
+        // WA Web's `deleteRetrySessions` drops the PQ session with the
+        // classic one, since a 1:1 resend may use either. Its lock comes
+        // after the classic one, the order every path takes them in.
+        let pq_address = if policy == RetrySessionPolicy::AllowPq
+            && node
+                .attrs()
+                .optional_jid("from")
+                .is_some_and(|from| self.is_pq_retry_peer(&from))
+            && self.pq_gates().await.one_to_one
+        {
+            wacore::types::jid::pq_send_address(resolved_jid)
+        } else {
+            None
+        };
         let reason = {
             let lock = self.session_lock_for(signal_address.as_str()).await;
             let _guard = lock.lock().await;
-            self.reconcile_under_session_lock(&signal_address, message_id, retry_count, node)
-                .await
+            let pq_lock = match &pq_address {
+                Some(address) => Some(self.session_lock_for(address.as_str()).await),
+                None => None,
+            };
+            let _pq_guard = match &pq_lock {
+                Some(lock) => Some(lock.lock().await),
+                None => None,
+            };
+            let backend = self.persistence_manager.backend_ref();
+            let selected_address = if let Some(address) = &pq_address
+                && matches!(
+                    self.signal_cache.has_session(address, backend).await,
+                    Ok(true)
+                ) {
+                address
+            } else {
+                &signal_address
+            };
+            self.reconcile_under_session_lock(
+                &signal_address,
+                selected_address,
+                pq_address.as_ref(),
+                message_id,
+                retry_count,
+                node,
+            )
+            .await
         };
         // The flush waits for the guard to drop: it can need the processing
         // permit, whose holder may in turn want this session lock.
@@ -2314,6 +2422,8 @@ impl Client {
     async fn reconcile_under_session_lock(
         &self,
         signal_address: &wacore::libsignal::protocol::ProtocolAddress,
+        selected_address: &wacore::libsignal::protocol::ProtocolAddress,
+        pq_address: Option<&wacore::libsignal::protocol::ProtocolAddress>,
         message_id: &str,
         retry_count: u8,
         node: &NodeRef<'_>,
@@ -2330,7 +2440,7 @@ impl Client {
         {
             let session = self
                 .signal_cache
-                .peek_session(signal_address, &*device_snapshot.backend)
+                .peek_session(selected_address, &*device_snapshot.backend)
                 .await
                 .ok()
                 .flatten();
@@ -2347,6 +2457,9 @@ impl Client {
                     received_reg_id
                 );
                 self.signal_cache.delete_session(signal_address).await;
+                if let Some(pq_address) = pq_address {
+                    self.signal_cache.delete_session(pq_address).await;
+                }
                 return Some("reg ID mismatch session deletion");
             }
         }
@@ -2355,7 +2468,7 @@ impl Client {
         //      types now — previously only ran in the DM branch.
         let session = self
             .signal_cache
-            .peek_session(signal_address, &*device_snapshot.backend)
+            .peek_session(selected_address, &*device_snapshot.backend)
             .await
             .ok()
             .flatten();
@@ -2365,7 +2478,7 @@ impl Client {
             return None;
         };
 
-        let addr_str = signal_address.as_str();
+        let addr_str = selected_address.as_str();
         if base_key_action(retry_count) == BaseKeyAction::Save {
             // retry == 2: save base key, do NOT delete (WA Web L66-67).
             match device_snapshot
@@ -2411,6 +2524,9 @@ impl Client {
                         .delete_base_key(addr_str, message_id)
                         .await;
                     self.signal_cache.delete_session(signal_address).await;
+                    if let Some(pq_address) = pq_address {
+                        self.signal_cache.delete_session(pq_address).await;
+                    }
                     return Some("base key collision — forcing fresh session");
                 }
                 Ok(false) => {
@@ -2446,8 +2562,12 @@ impl Client {
     ///
     /// Callers pair this with `signal_cache.delete_session` so the next
     /// `ensure_e2e_sessions_resolved` does the prekey fetch + rebuild.
-    async fn should_recreate_session(&self, retry_count: u8, jid: &Jid) -> Option<&'static str> {
-        self.should_recreate_session_at(retry_count, jid, self.runtime.monotonic_time())
+    async fn should_recreate_session(
+        &self,
+        retry_count: u8,
+        address: &wacore::libsignal::protocol::ProtocolAddress,
+    ) -> Option<&'static str> {
+        self.should_recreate_session_at(retry_count, address, self.runtime.monotonic_time())
             .await
     }
 
@@ -2458,24 +2578,23 @@ impl Client {
     async fn should_recreate_session_at(
         &self,
         retry_count: u8,
-        jid: &Jid,
+        address: &wacore::libsignal::protocol::ProtocolAddress,
         now: wacore::time::Instant,
     ) -> Option<&'static str> {
-        let signal_address = jid.to_protocol_address();
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         // Whatsmeow returns `false` on `ContainsSession` errors so a transient
         // backend read failure doesn't masquerade as "no session" and trigger
         // an unnecessary delete + prekey fetch (`retry.go:161-163`).
         let has_session = match self
             .signal_cache
-            .has_session(&signal_address, &*device_snapshot.backend)
+            .has_session(address, &*device_snapshot.backend)
             .await
         {
             Ok(present) => present,
             Err(e) => {
                 warn!(
                     "should_recreate_session: has_session failed for {}: {} — skipping recreate",
-                    signal_address.observe(),
+                    address.observe(),
                     e
                 );
                 return None;
@@ -2484,12 +2603,12 @@ impl Client {
 
         let history = &self.session_recreate_history;
         let previous = if has_session && retry_count >= MIN_RETRY_FOR_BASE_KEY_CHECK {
-            history.get(jid).await
+            history.get(address).await
         } else {
             None
         };
         let decision = session_recreation(retry_count, has_session, previous, now)?;
-        history.insert(jid.clone(), now).await;
+        history.insert(address.clone(), now).await;
         Some(decision.reason())
     }
 
@@ -2507,7 +2626,7 @@ impl Client {
         requester_jid: &Jid,
         is_peer: bool,
         is_fbid_bot_retry: bool,
-    ) -> Result<(), RetryKeyBundleError> {
+    ) -> Result<RetrySessionPolicy, RetryKeyBundleError> {
         let keys_node = node
             .get_optional_child("keys")
             .ok_or(RetryKeyBundleError::MissingKeysChild)?;
@@ -2655,8 +2774,58 @@ impl Client {
         if let Some(previous) = primary_identity_snapshot {
             bundle.set_identity_snapshot(previous);
         }
-        self.install_prekey_bundle_cached(requester_jid, &bundle, &mut adapter, &mut rng)
-            .await?;
+        let may_use_pq = node
+            .attrs()
+            .optional_jid("from")
+            .is_some_and(|from| self.is_pq_retry_peer(&from));
+        let mut kyber = may_use_pq
+            .then(|| wacore::iq::prekeys::KyberPreKeyNode::from_bundle_node(keys_node))
+            .flatten();
+
+        use crate::pq_signal::PqRetryRefresh;
+
+        // A receipt carries only one X25519 one-time key. If the PQ resend
+        // takes it, a later classic send must fetch its own bundle.
+        let pq_gets_one_time = kyber.is_some() && bundle.pre_key_id()?.is_some();
+        let pq_refresh = if pq_gets_one_time {
+            Box::pin(self.refresh_pq_session_from_retry(
+                requester_jid,
+                kyber.take(),
+                &bundle,
+                crate::client::SessionInstallMode::ReplacePqAndInvalidateClassic,
+                &mut adapter,
+                &mut rng,
+            ))
+            .await?
+        } else {
+            PqRetryRefresh::Classic
+        };
+        if !matches!(pq_refresh, PqRetryRefresh::Installed) {
+            self.install_prekey_bundle_cached(requester_jid, &bundle, &mut adapter, &mut rng)
+                .await?;
+        }
+        let pq_refresh = if may_use_pq && !pq_gets_one_time {
+            Box::pin(self.refresh_pq_session_from_retry(
+                requester_jid,
+                kyber,
+                &bundle,
+                crate::client::SessionInstallMode::Replace,
+                &mut adapter,
+                &mut rng,
+            ))
+            .await?
+        } else {
+            pq_refresh
+        };
+        let policy = match pq_refresh {
+            PqRetryRefresh::Installed => RetrySessionPolicy::AllowPq,
+            PqRetryRefresh::Classic => RetrySessionPolicy::Classic,
+            PqRetryRefresh::RetireAfterClassic { address, previous } => {
+                self.retire_pq_session_after_classic_retry(&address, &previous)
+                    .await?;
+                RetrySessionPolicy::Classic
+            }
+        };
 
         // Logged, not propagated: the session is installed either way, and the
         // caller reads an error from here as "the peer's bundle was rejected",
@@ -2671,7 +2840,7 @@ impl Client {
             signal_address.observe()
         );
 
-        Ok(())
+        Ok(policy)
     }
 
     /// Sends a retry receipt to request the sender to resend a message.
@@ -2766,17 +2935,31 @@ impl Client {
                 .await?;
             drop(prekey_guard);
 
-            Some(
-                wacore::protocol::retry::build_retry_keys_node_with_device_identity(
-                    &device_snapshot.identity_key.public_key,
-                    new_prekey_id,
-                    &new_prekey_public,
-                    device_snapshot.signed_pre_key_id,
-                    &device_snapshot.signed_pre_key.public_key,
-                    device_snapshot.signed_pre_key_signature.to_vec(),
-                    device_identity_bytes,
-                ),
-            )
+            // WAWebSendRetryReceiptJob's is1on1: a user that is neither a bot
+            // nor this account gets the Kyber last-resort key as well.
+            let kyber_pre_key = if !info.source.is_group
+                && matches!(
+                    receipt_to.server,
+                    wacore_binary::Server::Pn | wacore_binary::Server::Lid
+                )
+                && !receipt_to.is_bot()
+                && !is_own_account(&device_snapshot, receipt_to)
+            {
+                self.retry_receipt_kyber_key().await
+            } else {
+                None
+            };
+
+            Some(wacore::protocol::retry::build_retry_keys_node_with_kyber(
+                &device_snapshot.identity_key.public_key,
+                new_prekey_id,
+                &new_prekey_public,
+                device_snapshot.signed_pre_key_id,
+                &device_snapshot.signed_pre_key.public_key,
+                device_snapshot.signed_pre_key_signature.to_vec(),
+                kyber_pre_key.as_ref(),
+                device_identity_bytes,
+            ))
         } else {
             None
         };
@@ -2798,14 +2981,7 @@ impl Client {
         // This means the category/recipient logic ONLY applies to DMs (not groups).
         // For groups, only the participant attribute is set (handled above).
         if !info.source.is_group {
-            let is_from_own_account = device_snapshot
-                .pn
-                .as_ref()
-                .is_some_and(|pn| info.source.sender.is_same_user_as(pn))
-                || device_snapshot
-                    .lid
-                    .as_ref()
-                    .is_some_and(|lid| info.source.sender.is_same_user_as(lid));
+            let is_from_own_account = is_own_account(&device_snapshot, &info.source.sender);
 
             if is_from_own_account {
                 if info.category == MessageCategory::Peer {
@@ -4048,7 +4224,13 @@ mod tests {
         let node = build_retry_receipt_without_keys();
         let node_ref = node.as_node_ref();
         client
-            .reconcile_retry_session(&resolved_jid, "MSG-RETRY-1", 1, &node_ref)
+            .reconcile_retry_session(
+                &resolved_jid,
+                "MSG-RETRY-1",
+                1,
+                &node_ref,
+                RetrySessionPolicy::AllowPq,
+            )
             .await;
         client.flush_signal_cache().await.unwrap();
 
@@ -4094,7 +4276,13 @@ mod tests {
         let node = build_retry_receipt_with_registration(received_regid);
         let node_ref = node.as_node_ref();
         client
-            .reconcile_retry_session(&resolved_jid, "MSG-REGID", 1, &node_ref)
+            .reconcile_retry_session(
+                &resolved_jid,
+                "MSG-REGID",
+                1,
+                &node_ref,
+                RetrySessionPolicy::AllowPq,
+            )
             .await;
         client.flush_signal_cache().await.unwrap();
 
@@ -4128,7 +4316,13 @@ mod tests {
         let node = build_retry_receipt_with_registration(0xDEAD_BEEF);
         let node_ref = node.as_node_ref();
         client
-            .reconcile_retry_session(&resolved_jid, "MSG-REGID", 1, &node_ref)
+            .reconcile_retry_session(
+                &resolved_jid,
+                "MSG-REGID",
+                1,
+                &node_ref,
+                RetrySessionPolicy::AllowPq,
+            )
             .await;
         client.flush_signal_cache().await.unwrap();
 
@@ -4153,7 +4347,13 @@ mod tests {
         let node = build_retry_receipt_without_keys();
         let node_ref = node.as_node_ref();
         client
-            .reconcile_retry_session(&resolved_jid, "MSG-NOSESS", 1, &node_ref)
+            .reconcile_retry_session(
+                &resolved_jid,
+                "MSG-NOSESS",
+                1,
+                &node_ref,
+                RetrySessionPolicy::AllowPq,
+            )
             .await;
     }
 
@@ -4177,7 +4377,13 @@ mod tests {
         let node = build_retry_receipt_without_keys();
         let node_ref = node.as_node_ref();
         client
-            .reconcile_retry_session(&resolved_jid, "MSG-GRP-1", 1, &node_ref)
+            .reconcile_retry_session(
+                &resolved_jid,
+                "MSG-GRP-1",
+                1,
+                &node_ref,
+                RetrySessionPolicy::AllowPq,
+            )
             .await;
         client.flush_signal_cache().await.unwrap();
 
@@ -4312,13 +4518,16 @@ mod tests {
 
         // 1) session present + retry<2 → never recreate, no history stamp.
         assert!(
-            client.should_recreate_session(1, &jid_with).await.is_none(),
+            client
+                .should_recreate_session(1, &jid_with.to_protocol_address())
+                .await
+                .is_none(),
             "retry<2 with session present should not recreate"
         );
         assert!(
             client
                 .session_recreate_history
-                .get(&jid_with)
+                .get(&jid_with.to_protocol_address())
                 .await
                 .is_none(),
             "no-op path must not stamp the history"
@@ -4327,21 +4536,30 @@ mod tests {
         // 2) session present + retry≥2 + cold history → recreate, stamp history.
         assert!(
             client
-                .should_recreate_session(2, &jid_with)
+                .should_recreate_session(2, &jid_with.to_protocol_address())
                 .await
                 .is_some_and(|r| r.contains("retry count > 1")),
             "retry≥2 with cold history should recreate"
         );
-        let after_first = client.session_recreate_history.get(&jid_with).await;
+        let after_first = client
+            .session_recreate_history
+            .get(&jid_with.to_protocol_address())
+            .await;
         assert!(after_first.is_some(), "first recreate must stamp history");
 
         // 3) session present + retry≥2 + recent history → throttled.
         assert!(
-            client.should_recreate_session(3, &jid_with).await.is_none(),
+            client
+                .should_recreate_session(3, &jid_with.to_protocol_address())
+                .await
+                .is_none(),
             "retry≥2 within {}s should be throttled",
             RECREATE_SESSION_TIMEOUT.as_secs()
         );
-        let after_second = client.session_recreate_history.get(&jid_with).await;
+        let after_second = client
+            .session_recreate_history
+            .get(&jid_with.to_protocol_address())
+            .await;
         assert_eq!(
             after_first, after_second,
             "throttled path must not re-stamp the history"
@@ -4353,7 +4571,7 @@ mod tests {
         let well_past = stamp_then + RECREATE_SESSION_TIMEOUT + std::time::Duration::from_secs(1);
         assert!(
             client
-                .should_recreate_session_at(3, &jid_with, well_past)
+                .should_recreate_session_at(3, &jid_with.to_protocol_address(), well_past)
                 .await
                 .is_some_and(|r| r.contains("over an hour")),
             "entry past the throttle window must allow a fresh recreate"
@@ -4362,7 +4580,7 @@ mod tests {
         // 5) no session → recreate regardless of retry count.
         assert!(
             client
-                .should_recreate_session(0, &jid_without)
+                .should_recreate_session(0, &jid_without.to_protocol_address())
                 .await
                 .is_some_and(|r| r.contains("don't have a Signal session")),
             "missing session should recreate"
@@ -4386,7 +4604,10 @@ mod tests {
         // Insert well over the cap of distinct, all-recent peers.
         for i in 0..(cap * 2) {
             let jid = Jid::lid_device(format!("{}", 900_000_000_000_000u64 + i), 3);
-            client.session_recreate_history.insert(jid, now).await;
+            client
+                .session_recreate_history
+                .insert(jid.to_protocol_address(), now)
+                .await;
         }
         client.session_recreate_history.run_pending_tasks().await;
 
@@ -5175,6 +5396,7 @@ mod tests {
             recipient: None,
             group_info: None,
             pre_encoded: None,
+            session_policy: RetrySessionPolicy::Classic,
         }
     }
 
@@ -5988,6 +6210,111 @@ mod tests {
         ]
     }
 
+    #[tokio::test]
+    async fn a_pq_retry_bundle_uses_the_one_time_prekey_in_only_one_session() {
+        use wacore::iq::{abprops::web, prekeys::KyberPreKeyNode};
+        use wacore::libsignal::protocol::{KyberPreKeyRecord, Timestamp};
+        let (client, _) = crate::test_utils::create_iq_test_client().await;
+        client.set_pq_signal_policy(crate::pq_signal::PqSignalPolicy::FollowServer);
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [
+                    (web::PQ_KEYS_UPLOAD.code, "1".into()),
+                    (web::PQ_1ON1_MESSAGE_ENABLED.code, "1".into()),
+                ]
+                .into_iter(),
+            )
+            .await;
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let identity = IdentityKeyPair::generate(&mut rng);
+        let prekey = KeyPair::generate(&mut rng);
+        let signed = KeyPair::generate(&mut rng);
+        let signature = identity
+            .private_key()
+            .calculate_signature(&signed.public_key.serialize(), &mut rng)
+            .unwrap();
+        let kyber = KyberPreKeyRecord::generate(
+            101.into(),
+            &identity,
+            Timestamp::from_epoch_millis(1),
+            true,
+            &mut rng,
+        )
+        .unwrap();
+        let peer = Jid::lid("100000000000089");
+        let classic = peer.to_protocol_address();
+        let backend = client.persistence_manager.backend();
+        backend
+            .put_session(
+                classic.as_str(),
+                &valid_serialized_session(12, vec![0xAA; 32]),
+            )
+            .await
+            .unwrap();
+        let receipt_for = |kyber_node: &KyberPreKeyNode| {
+            let keys = wacore::protocol::retry::build_retry_keys_node_with_kyber(
+                identity.identity_key().public_key(),
+                7,
+                &prekey.public_key,
+                100,
+                &signed.public_key,
+                signature.to_vec(),
+                Some(kyber_node),
+                None,
+            );
+            NodeBuilder::new("receipt")
+                .attr("from", peer.clone())
+                .children([
+                    NodeBuilder::new("registration")
+                        .bytes(4242u32.to_be_bytes().to_vec())
+                        .build(),
+                    keys,
+                ])
+                .build()
+        };
+        let kyber = KyberPreKeyNode::from_record(&kyber);
+        let receipt = receipt_for(&kyber);
+        client
+            .process_retry_key_bundle(&receipt.as_node_ref(), &peer, false, false)
+            .await
+            .unwrap();
+
+        assert!(client.pq_resend_address(&peer).await.is_some());
+        assert!(
+            !client
+                .signal_cache
+                .has_session(&classic, backend.as_ref())
+                .await
+                .unwrap()
+        );
+        assert!(
+            backend
+                .get_session(classic.as_str())
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let mut invalid = kyber;
+        invalid.signature[0] ^= 1;
+        let receipt = receipt_for(&invalid);
+        let policy = client
+            .process_retry_key_bundle(&receipt.as_node_ref(), &peer, false, false)
+            .await
+            .unwrap();
+        assert_eq!(policy, RetrySessionPolicy::Classic);
+        assert!(client.pq_resend_address(&peer).await.is_none());
+        assert!(
+            client
+                .signal_cache
+                .has_session(&classic, backend.as_ref())
+                .await
+                .unwrap()
+        );
+    }
+
     /// A retry already parked on its initial storage read must not treat an
     /// identity published during that wait as the receipt's original anchor.
     #[tokio::test]
@@ -6123,7 +6450,13 @@ mod tests {
             tokio::spawn(async move {
                 let node = build_retry_receipt_with_registration(9999);
                 client
-                    .reconcile_retry_session(&peer, "RECONCILELOCK001", 1, &node.as_node_ref())
+                    .reconcile_retry_session(
+                        &peer,
+                        "RECONCILELOCK001",
+                        1,
+                        &node.as_node_ref(),
+                        RetrySessionPolicy::AllowPq,
+                    )
                     .await;
             })
         };
@@ -6243,7 +6576,8 @@ mod tests {
         assert!(
             client
                 .install_retry_key_bundle(&info, &requester, &keyless.as_node_ref(), false)
-                .await,
+                .await
+                .is_some(),
             "a receipt with no <keys> has nothing to install and must not abort"
         );
 
@@ -6265,7 +6599,8 @@ mod tests {
         assert!(
             !client
                 .install_retry_key_bundle(&info, &requester, &malformed.as_node_ref(), false)
-                .await,
+                .await
+                .is_some(),
             "a present but rejected bundle must abort the retry"
         );
         assert!(
@@ -6918,7 +7253,9 @@ mod tests {
             let addr = j1.to_protocol_address();
             let lock = c1.session_lock_for(addr.as_str()).await;
             let _g = lock.lock().await;
-            c1.should_recreate_session(2, &j1).await.is_some()
+            c1.should_recreate_session(2, &j1.to_protocol_address())
+                .await
+                .is_some()
         };
         let c2 = client.clone();
         let j2 = jid.clone();
@@ -6926,7 +7263,9 @@ mod tests {
             let addr = j2.to_protocol_address();
             let lock = c2.session_lock_for(addr.as_str()).await;
             let _g = lock.lock().await;
-            c2.should_recreate_session(2, &j2).await.is_some()
+            c2.should_recreate_session(2, &j2.to_protocol_address())
+                .await
+                .is_some()
         };
         let (a, b) = tokio::join!(task1, task2);
 

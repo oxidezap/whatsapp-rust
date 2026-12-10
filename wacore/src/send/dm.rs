@@ -228,6 +228,10 @@ pub struct DmStanzaRequest<'a> {
     /// neither the device list nor its phash is rebuilt here.
     pub devices: &'a ResolvedDmDevices,
     pub pre_encoded: Option<&'a [u8]>,
+    /// Encrypt each LID device in its PQ session when it has one. Set only
+    /// for a 1:1 chat with PQ 1:1 messaging on; the host creates the PQ
+    /// sessions before the fan-out.
+    pub pq_fanout: bool,
 }
 
 pub fn prepare_dm_stanza(
@@ -297,6 +301,7 @@ async fn prepare_dm_stanza_inner(
         extra_nodes: extra_stanza_nodes,
         devices: resolved_devices,
         pre_encoded,
+        pq_fanout,
     } = request;
     // Encode the message at most once (reusing the caller's `pre_encoded` bytes when
     // provided) and thread those bytes through both the reporting token
@@ -420,6 +425,7 @@ async fn prepare_dm_stanza_inner(
             mediatype,
             &mut participant_nodes,
             recipient_addresses,
+            pq_fanout,
         )
         .await?;
         includes_prekey_message = includes_prekey_message || summary.includes_prekey_message;
@@ -458,6 +464,7 @@ async fn prepare_dm_stanza_inner(
             mediatype,
             &mut participant_nodes,
             own_addresses,
+            pq_fanout,
         )
         .await?;
         includes_prekey_message = includes_prekey_message || summary.includes_prekey_message;
@@ -614,6 +621,9 @@ pub struct PairwiseRetryRequest<'a> {
     /// encoded it for persistence or another stanza. Reusing them avoids a
     /// second tree walk and allocation before padding.
     pub pre_encoded: Option<&'a [u8]>,
+    /// Encrypt in the device's PQ session (`<enc session_type="pq">`). Only
+    /// a LID device has one; any other device uses its classic session.
+    pub pq_session: bool,
 }
 
 #[derive(thiserror::Error)]
@@ -767,6 +777,7 @@ where
         account,
         edit,
         pre_encoded,
+        pq_session,
     } = request;
     if message_id.is_empty() {
         return Err(PairwiseRetryError::MissingMessageId);
@@ -780,7 +791,11 @@ where
         Some(content) => MessageUtils::pad_with_context_from_encoded(content, None),
         None => MessageUtils::encode_and_pad(message),
     };
-    let signal_address = encryption_jid.to_protocol_address();
+    let classic_address = encryption_jid.to_protocol_address();
+    let signal_address = pq_session
+        .then(|| crate::types::jid::pq_session_address(&classic_address))
+        .flatten()
+        .unwrap_or(classic_address);
 
     if role.requires_account()
         && account.is_none()
@@ -811,6 +826,9 @@ where
     }
     if hide_decrypt_fail {
         enc_builder = enc_builder.attr("decrypt-fail", "hide");
+    }
+    if crate::types::jid::is_pq_session_address(&signal_address) {
+        enc_builder = enc_builder.attr("session_type", stanza::PQ_SESSION_TYPE);
     }
     let enc_node = enc_builder.bytes(serialized).build();
 

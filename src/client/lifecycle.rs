@@ -659,10 +659,14 @@ impl Client {
             )),
             unified_session: crate::unified_session::UnifiedSessionManager::new(),
 
-            signal_cache: Arc::new(cache_config.signal_cache_max_entries.map_or_else(
-                crate::store::signal_cache::SignalStoreCache::new,
-                crate::store::signal_cache::SignalStoreCache::with_max_entries,
-            )),
+            signal_cache: {
+                let signal_cache: Arc<crate::store::signal_cache::SignalStoreCache> =
+                    Arc::new(cache_config.signal_cache_max_entries.map_or_else(
+                        crate::store::signal_cache::SignalStoreCache::new,
+                        crate::store::signal_cache::SignalStoreCache::with_max_entries,
+                    ));
+                signal_cache
+            },
             message_processing_semaphore: std::sync::Mutex::new(MessagePermitSemaphore::drain(
                 offline_drain_permits,
             )),
@@ -868,6 +872,7 @@ impl Client {
             skip_history_sync: AtomicBool::new(false),
             ab_props_fetch: AtomicBool::new(true),
             automatic_presence: AtomicBool::new(true),
+            pq_follow_server: AtomicBool::new(false),
             wanted_pre_key_count: AtomicUsize::new(crate::prekeys::DEFAULT_WANTED_PRE_KEY_COUNT),
             cache_config: runtime_cache_config,
             self_weak: std::sync::OnceLock::new(),

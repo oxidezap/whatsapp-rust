@@ -2868,6 +2868,7 @@ impl Client {
             // group-metadata query would answer a question this cannot ask.
             let outcome = self
                 .retransmit_message_prepared(crate::retry::PreparedRetransmission {
+                    session_policy: crate::retry::RetrySessionPolicy::AllowPq,
                     scheduled: None,
                     route: crate::retry::RetransmissionRoute::Direct,
                     chat: chat.clone(),
@@ -3096,7 +3097,17 @@ impl Client {
         }
         let devices = wacore::send::ResolvedDmDevices::new(eligible, own, device.lid.as_ref());
         let encryption = self.resolve_encryption_jids(devices.devices()).await;
-        self.ensure_e2e_sessions_resolved(&encryption).await?;
+        // The repair reaches devices the original fan-out missed, so it
+        // decides PQ the same way a fresh 1:1 send does.
+        let pq_fanout = !chat.is_status_broadcast()
+            && crate::pq_signal::pq_destination_allows(chat, &to)
+            && self.pq_gates().await.one_to_one;
+        if pq_fanout {
+            let classic = Box::pin(self.ensure_pq_sessions(&encryption)).await;
+            self.ensure_e2e_sessions_resolved(&classic).await?;
+        } else {
+            self.ensure_e2e_sessions_resolved(&encryption).await?;
+        }
         let mut keys = encryption.clone();
         sort_session_lock_keys(&mut keys);
         let built = wacore::send::DmSignalAddressing::new(encryption, keys);
@@ -3118,7 +3129,11 @@ impl Client {
             ),
         };
         let mut prepared = {
-            let guards = self.session_guards_for(addressing.lock_keys()).await;
+            let mut guards = self.session_guards_for(addressing.lock_keys()).await;
+            if pq_fanout {
+                // After every classic lock, as in the 1:1 send.
+                guards.extend(self.pq_session_guards_for(addressing.lock_keys()).await);
+            }
             for target in devices.devices().iter().chain(addressing.encryption()) {
                 if !scheduled.identity.unchanged_for(self, &target.user).await {
                     return Ok(());
@@ -3141,6 +3156,7 @@ impl Client {
                     extra_nodes: &[meta],
                     devices: &devices,
                     pre_encoded: None,
+                    pq_fanout,
                 },
             )
             .await?
@@ -4618,8 +4634,21 @@ impl Client {
                     return Err(SendError::RecipientNoLid(to.to_non_ad()));
                 }
             }
-            self.ensure_e2e_sessions_resolved(addressing.encryption())
-                .await?;
+            // WAWebSendMsgCreateFanoutStanza sends only 1:1 chat fan-outs in
+            // PQ sessions; status reactions borrow this branch and stay
+            // classic.
+            let pq_fanout = !is_status_addon
+                && crate::pq_signal::pq_destination_allows(to, &stanza_to)
+                && self.pq_gates().await.one_to_one;
+            if pq_fanout {
+                // Boxed: its fetch and install state would otherwise sit in
+                // every send future, PQ or not.
+                let classic = Box::pin(self.ensure_pq_sessions(addressing.encryption())).await;
+                self.ensure_e2e_sessions_resolved(&classic).await?;
+            } else {
+                self.ensure_e2e_sessions_resolved(addressing.encryption())
+                    .await?;
+            }
 
             let mut extra_stanza_nodes = extra_stanza_nodes;
             // tctoken applies to 1:1 chats; status reactions share the fanout
@@ -4648,7 +4677,12 @@ impl Client {
                     None
                 };
 
-            let session_guards = self.session_guards_for(addressing.lock_keys()).await;
+            let mut session_guards = self.session_guards_for(addressing.lock_keys()).await;
+            if pq_fanout {
+                // PQ sessions are locked after every classic one; no path
+                // holds a PQ lock while it waits for a classic lock.
+                session_guards.extend(self.pq_session_guards_for(addressing.lock_keys()).await);
+            }
 
             let mut store_adapter = self.signal_adapter().with_session_fence(session_guards);
 
@@ -4666,6 +4700,7 @@ impl Client {
                 extra_nodes: &extra_stanza_nodes,
                 devices: &dm_devices,
                 pre_encoded: shared_content.as_deref().map(Vec::as_slice),
+                pq_fanout,
             };
             let prepared = Box::pin(wacore::send::prepare_dm_stanza_with_recipient_plaintext(
                 &*self.runtime,
@@ -4851,6 +4886,7 @@ impl Client {
                 extra_nodes: &[],
                 devices: &dm_devices,
                 pre_encoded: shared_content.as_deref().map(Vec::as_slice),
+                pq_fanout: false,
             },
         )
         .await

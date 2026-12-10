@@ -50,6 +50,7 @@ impl Client {
         // host for a 34 KB payload; more than a microcontroller's whole heap).
         // `apply_props` filters against the same set again, cheaply, so the
         // cache stays the one place that decides what is kept.
+        let interest_revision = self.ab_props.interest_revision();
         let spec = spec.retaining(self.ab_props.interest().await);
         let response = self.execute_streaming(spec).await?;
 
@@ -70,6 +71,7 @@ impl Client {
             .ab_props
             .apply_props_for_generation(
                 generation,
+                interest_revision,
                 response.delta_update,
                 response.experiment_props.into_iter(),
             )
