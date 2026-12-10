@@ -8,9 +8,11 @@ use crate::runtime::{Runtime, timeout as rt_timeout};
 use crate::store::Device;
 use wacore_binary::consts::WA_CONN_HEADER;
 use wacore_noise::{
-    HandshakeError as CoreHandshakeError, IkHandshakeState, IkServerHelloOutcome, NoiseCertPolicy,
+    HandshakeError as CoreHandshakeError, IkHandshakeState, IkKemFsHandshakeState,
+    IkKemFsServerHelloOutcome, IkServerHelloOutcome, MLKEM512_PUBLIC_KEY_LEN, NoiseCertPolicy,
     NoiseCipher, NoiseError, VerifiedServerCertChain, XxClientFinish, XxFallbackHandshakeState,
-    XxHandshakeState, handshake_header,
+    XxHandshakeState, XxKemFsClientFinish, XxKemFsFallbackHandshakeState, XxKemFsHandshakeState,
+    handshake_header,
 };
 
 pub const NOISE_HANDSHAKE_RESPONSE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -267,6 +269,127 @@ async fn send_xx_client_finish(
         write_cipher: outcome.write_cipher,
         read_cipher: outcome.read_cipher,
         server_cert_chain: outcome.server_cert_chain,
+    })
+}
+
+/// Completed post-quantum Noise handshake (`XXkem-FS`, `IKkem-FS`, or
+/// `XXkem-FSfallback`).
+///
+/// `server_static_pub` and `server_mlkem512_pub` are `Some` after `XXkem-FS`
+/// or `XXkem-FSfallback` so callers can cache them for subsequent `IKkem-FS`
+/// 0-RTT resumptions, and `None` when `IKkem-FS` resumed cleanly.
+pub struct PqHandshakeSuccess {
+    pub write_cipher: NoiseCipher,
+    pub read_cipher: NoiseCipher,
+    pub server_cert_chain: Option<VerifiedServerCertChain>,
+    pub server_static_pub: Option<[u8; 32]>,
+    pub server_mlkem512_pub: Option<[u8; MLKEM512_PUBLIC_KEY_LEN]>,
+}
+
+/// Execute `Noise_XXkem-FS_25519_MLKEM512_AESGCM_SHA256` over `transport`.
+pub async fn run_xxkem_fs_handshake(
+    runtime: &Arc<dyn Runtime>,
+    device: &Device,
+    transport: Arc<dyn Transport>,
+    transport_events: &mut async_channel::Receiver<TransportEvent>,
+    cert_policy: NoiseCertPolicy,
+) -> Result<PqHandshakeSuccess> {
+    if device.mobile_session.is_some() {
+        return Err(HandshakeError::MobileDeviceRequiresProfile);
+    }
+    let client_payload = waproto::codec::client_payload_to_vec(&device.get_client_payload());
+    let handshake_state = XxKemFsHandshakeState::new_with_cert_policy(
+        device.noise_key.clone(),
+        client_payload,
+        &WA_CONN_HEADER,
+        cert_policy,
+    )?;
+    let mut frame_decoder = crate::framing::FrameDecoder::new();
+
+    let client_hello_bytes = handshake_state.build_client_hello()?;
+    send_first_handshake_message(&transport, device, &client_hello_bytes).await?;
+
+    let resp_frame = recv_frame(runtime, transport_events, &mut frame_decoder).await?;
+    let client_finish = handshake_state.into_client_finish(&resp_frame)?;
+    let success = send_pq_xx_client_finish(&transport, client_finish).await?;
+    info!("Handshake complete (XXkem-FS), switching to encrypted communication");
+    Ok(success)
+}
+
+/// Execute `Noise_IKkem-FS+X25519+MLKEM512+AESGCM256+SHA256` over `transport`,
+/// transparently falling back to `Noise_XXkem-FSfallback_25519_MLKEM512_AESGCM_SHA256`
+/// when `ServerHello.static` is present.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ikkem_fs_handshake(
+    runtime: &Arc<dyn Runtime>,
+    device: &Device,
+    server_static_pub: [u8; 32],
+    server_mlkem512_pub: [u8; MLKEM512_PUBLIC_KEY_LEN],
+    transport: Arc<dyn Transport>,
+    transport_events: &mut async_channel::Receiver<TransportEvent>,
+    fallback_taken: &mut bool,
+    cert_policy: NoiseCertPolicy,
+) -> Result<PqHandshakeSuccess> {
+    if device.mobile_session.is_some() {
+        return Err(HandshakeError::MobileDeviceRequiresProfile);
+    }
+    let client_payload = waproto::codec::client_payload_to_vec(&device.get_client_payload());
+    let ik = IkKemFsHandshakeState::new(
+        device.noise_key.clone(),
+        server_static_pub,
+        server_mlkem512_pub,
+        client_payload,
+        &WA_CONN_HEADER,
+    )?;
+    let mut frame_decoder = crate::framing::FrameDecoder::new();
+
+    let awaiting = {
+        let (client_hello, awaiting) = ik.into_client_hello()?;
+        send_first_handshake_message(&transport, device, &client_hello).await?;
+        awaiting
+    };
+
+    let resp_frame = recv_frame(runtime, transport_events, &mut frame_decoder).await?;
+    match awaiting.read_server_hello(&resp_frame)? {
+        IkKemFsServerHelloOutcome::Continue(out) => {
+            info!("Handshake complete (IKkem-FS), switching to encrypted communication");
+            Ok(PqHandshakeSuccess {
+                write_cipher: out.write_cipher,
+                read_cipher: out.read_cipher,
+                server_cert_chain: None,
+                server_static_pub: None,
+                server_mlkem512_pub: None,
+            })
+        }
+        IkKemFsServerHelloOutcome::Fallback(inputs) => {
+            *fallback_taken = true;
+            let fb = XxKemFsFallbackHandshakeState::from_ik_failure_with_cert_policy(
+                *inputs,
+                &WA_CONN_HEADER,
+                cert_policy,
+            )?;
+            let client_finish = fb.into_client_finish()?;
+            let success = send_pq_xx_client_finish(&transport, client_finish).await?;
+            info!("Handshake complete (XXkem-FSfallback), switching to encrypted communication");
+            Ok(success)
+        }
+    }
+}
+
+async fn send_pq_xx_client_finish(
+    transport: &Arc<dyn Transport>,
+    client_finish: XxKemFsClientFinish,
+) -> Result<PqHandshakeSuccess> {
+    let framed = crate::framing::encode_frame(client_finish.message(), None)?;
+    transport.send(bytes::Bytes::from(framed)).await?;
+
+    let outcome = client_finish.finish()?;
+    Ok(PqHandshakeSuccess {
+        write_cipher: outcome.write_cipher,
+        read_cipher: outcome.read_cipher,
+        server_cert_chain: outcome.server_cert_chain,
+        server_static_pub: Some(outcome.server_static_pub),
+        server_mlkem512_pub: Some(outcome.server_mlkem512_pub),
     })
 }
 

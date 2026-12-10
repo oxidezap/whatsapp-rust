@@ -129,7 +129,7 @@ pub struct HandshakeUtils;
 /// the handshake outcome that populates the IK cache; `Untrusted` records
 /// that the leaf was structurally bound to the decrypted static without any
 /// signature check, with nothing to persist.
-enum ChainAcceptance {
+pub(crate) enum ChainAcceptance {
     Trusted(VerifiedServerCertChain),
     Untrusted,
 }
@@ -236,7 +236,7 @@ impl HandshakeUtils {
     /// Structural checks always run; the two XEdDSA steps run per policy.
     /// The verdict tells the caller whether the parsed chain may populate
     /// trusted state.
-    fn verify_chain(
+    pub(crate) fn verify_chain(
         cert_decrypted: &[u8],
         static_decrypted: &[u8; 32],
         cert_policy: NoiseCertPolicy,
