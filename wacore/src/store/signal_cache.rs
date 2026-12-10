@@ -901,6 +901,10 @@ pub struct SignalStoreCache {
     /// Shared so a durable identity write can move its guard into a detached
     /// task that outlives a cancelled caller.
     flush_lock: Arc<Mutex<()>>,
+    // The wasm runtime is not Send/Sync, so holding it here would break
+    // this cache's Sync impl there; durable writes stay inline on wasm,
+    // where the single-threaded executor already commits them in order.
+    #[cfg(not(target_arch = "wasm32"))]
     spawn_runtime: OnceLock<Arc<dyn crate::runtime::Runtime>>,
     kyber_receive_lock: OnceLock<Box<Mutex<()>>>,
     sessions: Mutex<SessionStoreState>,
@@ -1451,6 +1455,7 @@ impl SignalStoreCache {
         let sender_keys = SenderKeyStoreState::new(incarnation, wire_gates.clone());
         Self {
             flush_lock: Arc::new(Mutex::new(())),
+            #[cfg(not(target_arch = "wasm32"))]
             spawn_runtime: OnceLock::new(),
             kyber_receive_lock: OnceLock::new(),
             wire_gates,
@@ -1473,7 +1478,20 @@ impl SignalStoreCache {
     /// write is still in flight. Wired by the client at construction; caches
     /// without one write inline.
     pub fn set_spawn_runtime(&self, runtime: Arc<dyn crate::runtime::Runtime>) {
+        #[cfg(not(target_arch = "wasm32"))]
         let _ = self.spawn_runtime.set(runtime);
+        #[cfg(target_arch = "wasm32")]
+        let _ = runtime;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn durable_spawn_runtime(&self) -> Option<Arc<dyn crate::runtime::Runtime>> {
+        self.spawn_runtime.get().cloned()
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn durable_spawn_runtime(&self) -> Option<Arc<dyn crate::runtime::Runtime>> {
+        None
     }
 
     pub fn pq_identity_changes(&self) -> Arc<PqIdentityChanges> {
@@ -2321,7 +2339,7 @@ impl SignalStoreCache {
             }
         }
         let address = address.clone();
-        if let Some(runtime) = self.spawn_runtime.get() {
+        if let Some(runtime) = self.durable_spawn_runtime() {
             let (tx, rx) = async_channel::bounded(1);
             let cache = Arc::clone(self);
             let retained_identity = *identity;
