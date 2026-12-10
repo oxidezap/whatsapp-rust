@@ -42,6 +42,10 @@ struct PqIdentityChangeState {
     generation: u64,
     reserved: usize,
     pending: HashMap<ProtocolAddress, PendingPqIdentityChange>,
+    /// PQ sessions whose stale retirement failed its inspection and must
+    /// be retried before the scope is selected again, keyed by the PQ
+    /// session address with the identity it must no longer belong to.
+    pending_retirements: HashMap<ProtocolAddress, IdentityKey>,
 }
 
 struct PendingPqIdentityChange {
@@ -60,6 +64,20 @@ impl PqIdentityChanges {
 
     pub fn kyber_receive_lock(&self) -> Arc<async_lock::Mutex<()>> {
         Arc::clone(&self.kyber_receive_lock)
+    }
+
+    pub fn record_pending_retirement(&self, address: &ProtocolAddress, current: IdentityKey) {
+        self.lock()
+            .pending_retirements
+            .insert(address.clone(), current);
+    }
+
+    pub fn pending_retirement(&self, address: &ProtocolAddress) -> Option<IdentityKey> {
+        self.lock().pending_retirements.get(address).copied()
+    }
+
+    pub fn clear_pending_retirement(&self, address: &ProtocolAddress) {
+        self.lock().pending_retirements.remove(address);
     }
 
     /// Invalidate incomplete publications when the host discards its store cache.

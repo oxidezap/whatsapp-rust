@@ -926,6 +926,10 @@ pub struct SignalStoreCache {
     /// capture.
     wire_gates: Arc<WireGateFlags>,
     session_recovery_generation: AtomicU64,
+    /// A discard whose caller was cancelled while waiting on the flush lock
+    /// is still owed before any new checkout token is minted. See
+    /// [`Self::complete_pending_discard`].
+    pending_discard: AtomicBool,
     has_pending_session_restores: AtomicBool,
     pending_session_restores: SyncMutex<Vec<PendingSessionRestore>>,
     identities: Mutex<ByteStoreState>,
@@ -1504,6 +1508,7 @@ impl SignalStoreCache {
             wire_gates,
             sessions: Mutex::new(sessions),
             session_recovery_generation: AtomicU64::new(0),
+            pending_discard: AtomicBool::new(false),
             has_pending_session_restores: AtomicBool::new(false),
             pending_session_restores: SyncMutex::new(Vec::new()),
             identities: Mutex::new(ByteStoreState::new()),
@@ -1926,6 +1931,7 @@ impl SignalStoreCache {
         address: &ProtocolAddress,
         backend: &dyn SignalStore,
     ) -> Result<(Option<SessionRecord>, SessionCheckoutKey), SessionCheckoutError> {
+        self.complete_pending_discard().await;
         let key = address.as_str();
         for _ in 0..UNLOCKED_COLD_READ_ATTEMPTS {
             let (incarnation, since) = {
@@ -2009,6 +2015,9 @@ impl SignalStoreCache {
         &self,
         address: &ProtocolAddress,
     ) -> Option<Result<(Option<SessionRecord>, SessionCheckoutKey), SessionCheckoutError>> {
+        if self.pending_discard.load(Ordering::Acquire) {
+            return None;
+        }
         let mut state = self.try_lock_sessions()?;
         match state.checkout(address.as_str()) {
             CachedSessionCheckout::Present(record, checkout) => Some(Ok((Some(record), checkout))),
@@ -2117,8 +2126,19 @@ impl SignalStoreCache {
     /// knows: `Some` only when the lock is free AND the entry is cached;
     /// `None` sends the caller to the async path (backend consult).
     pub fn try_has_session(&self, address: &ProtocolAddress) -> Option<bool> {
+        if self.pq_retirement_pending(address) {
+            return Some(false);
+        }
         let state = self.try_lock_sessions()?;
         state.cache.get(address.as_str()).map(SessionEntry::exists)
+    }
+
+    /// Whether a stale PQ retirement for `address` is still owed. While it
+    /// is, the session must not be selected for encryption: the retained
+    /// intent is retried by the PQ ensure pass before selection.
+    fn pq_retirement_pending(&self, address: &ProtocolAddress) -> bool {
+        self.pq_identity_changes_if_initialized()
+            .is_some_and(|tracker| tracker.pending_retirement(address).is_some())
     }
 
     pub async fn delete_session(&self, address: &ProtocolAddress) {
@@ -2141,6 +2161,9 @@ impl SignalStoreCache {
         address: &ProtocolAddress,
         backend: &dyn SignalStore,
     ) -> crate::store::error::Result<bool> {
+        if self.pq_retirement_pending(address) {
+            return Ok(false);
+        }
         let key = address.as_str();
         for _ in 0..UNLOCKED_COLD_READ_ATTEMPTS {
             let (incarnation, since) = {
@@ -2407,9 +2430,19 @@ impl SignalStoreCache {
                         state.deleted.remove(&addr);
                     }
                     None => {
+                        // An explicit deletion already pending reads the
+                        // same as the absent anchor we loaded. Only mark
+                        // the rollback pin when the pending deletion is
+                        // not already an explicit one, or the writer would
+                        // relabel that deletion as its own and install the
+                        // new key over it on acknowledgment.
+                        let explicit_delete =
+                            state.deleted.contains(key) && !state.pinned_absent_contains(key);
                         state.delete(key);
-                        let addr = state.key_for(key);
-                        state.pin_absent(addr);
+                        if !explicit_delete {
+                            let addr = state.key_for(key);
+                            state.pin_absent(addr);
+                        }
                     }
                 }
             }
@@ -3463,6 +3496,12 @@ impl SignalStoreCache {
             }
             state.evict_if_needed(self.max_entries);
         }
+        // Deletion acknowledgments whose markers this flush clears. The
+        // prekey phase below still needs the proof for a consumed key
+        // whose session this flush deleted, even when the clean tombstone
+        // is then evicted (a zero-entry cache evicts it ahead of the
+        // probe): a cache miss alone proves nothing.
+        let mut deleted_acked: HashSet<Arc<str>> = HashSet::new();
         if !deleted.is_empty() {
             backend.delete_sessions_batch(&deleted).await?;
             let mut state = self.lock_sessions().await;
@@ -3473,6 +3512,7 @@ impl SignalStoreCache {
                 ) {
                     state.deleted.remove(address);
                     state.reservation_pending.remove(address);
+                    deleted_acked.insert(address.clone());
                 }
             }
             state.evict_if_needed(self.max_entries);
@@ -3499,7 +3539,7 @@ impl SignalStoreCache {
                 // uncached entry with no stored row has no durable session
                 // either, and its key must survive — only the backend row
                 // can prove durability there.
-                let explicitly_absent = {
+                let explicitly_absent = deleted_acked.contains(address.as_ref()) || {
                     let state = self.lock_sessions().await;
                     matches!(
                         state.cache.get(address.as_ref()),
@@ -3537,6 +3577,21 @@ impl SignalStoreCache {
                 match id {
                     ConsumedPrekey::Classic(id) => classic.push(id),
                     ConsumedPrekey::Kyber(id) => kyber.push(id),
+                }
+            } else if deleted_acked.contains(address.as_ref()) {
+                // Retirement deferred after this flush consumed the
+                // deletion proof. Restore the marker so the next flush
+                // re-acknowledges the deletion ahead of the probe
+                // instead of losing the proof with the evicted tombstone.
+                match state.cache.get(address.as_ref()) {
+                    None => {
+                        state.cache.insert(address.clone(), SessionEntry::Absent);
+                        state.deleted.insert(address.clone());
+                    }
+                    Some(SessionEntry::Absent) => {
+                        state.deleted.insert(address.clone());
+                    }
+                    _ => {}
                 }
             }
         }
@@ -3845,6 +3900,7 @@ impl SignalStoreCache {
 
     async fn clear_with_incarnation(&self, incarnation: StoreIncarnation) {
         let _identity_change = self.identity_continuity.changing([]);
+        self.pending_discard.store(true, Ordering::Release);
         self.session_recovery_generation
             .fetch_add(1, Ordering::AcqRel);
         // Advance the PQ generation before touching the flush lock. A
@@ -3860,7 +3916,17 @@ impl SignalStoreCache {
         // bounded teardown race this future against their own deadline;
         // the generation bumps above take effect even when it is dropped,
         // and a stalled durable write keeps owning ordering against any
-        // successor behind the same gate.
+        // successor behind the same gate. A cancelled clear leaves the
+        // discard pending: the next checkout completes it before minting
+        // a token, so a fresh checkout never carries the stale generation.
+        self.finish_discard(incarnation).await;
+        self.pending_discard.swap(false, Ordering::AcqRel);
+    }
+
+    /// The discard itself, under the flush lock so an in-flight flush
+    /// snapshot lands before it and a stalled durable write stays ordered
+    /// ahead of any successor.
+    async fn finish_discard(&self, incarnation: StoreIncarnation) {
         let _flush_guard = self.flush_lock.lock().await;
         {
             let mut sessions = self.sessions.lock().await;
@@ -3875,6 +3941,15 @@ impl SignalStoreCache {
         self.sender_keys.lock().await.discard(incarnation);
         self.has_pending_sender_key_distributions
             .store(false, Ordering::Release);
+    }
+
+    /// Complete a discard a cancelled clear left pending, under the same
+    /// flush gate. The incarnation is fresh: any new one discards the old
+    /// state just as the cancelled clear's would have.
+    async fn complete_pending_discard(&self) {
+        if self.pending_discard.swap(false, Ordering::AcqRel) {
+            self.finish_discard(new_store_incarnation()).await;
+        }
     }
 
     /// Only a discard can make a post-flush write's stale snapshot reloadable.
@@ -5362,6 +5437,29 @@ mod sender_key_lock_tests {
         );
     }
 
+    #[tokio::test]
+    async fn pending_pq_retirement_blocks_session_selection_until_cleared() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let addr = ProtocolAddress::new("15550009998@lid_pq", 0.into());
+        cache.put_session(&addr, SessionRecord::new_fresh()).await;
+        assert_eq!(cache.try_has_session(&addr), Some(true));
+
+        let current = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[22; 32]).unwrap());
+        cache
+            .pq_identity_changes()
+            .record_pending_retirement(&addr, current);
+        assert_eq!(
+            cache.try_has_session(&addr),
+            Some(false),
+            "a pending stale retirement quarantines the PQ scope"
+        );
+        assert!(!cache.has_session(&addr, &backend).await.unwrap());
+
+        cache.pq_identity_changes().clear_pending_retirement(&addr);
+        assert_eq!(cache.try_has_session(&addr), Some(true));
+    }
+
     /// A send faults its whole fan-out with one backend read: hits install as
     /// present, misses as absent, and afterwards every probe and checkout is
     /// served synchronously with no backend consult left to make.
@@ -5997,6 +6095,41 @@ mod durable_identity_tests {
         let _ = address;
     }
 
+    /// An explicit deletion already pending when a first-contact write
+    /// reads the absent anchor must not be relabeled as the write's
+    /// rollback pin: the flush still deletes the written row.
+    #[tokio::test]
+    async fn explicit_deletion_before_first_contact_pin_survives_the_write() {
+        let (cache, backend, _address, generation, _entered, _release) = seeded_cache().await;
+        let absent = ProtocolAddress::new("100000000000011@lid", 0.into());
+        cache.delete_identity(&absent).await;
+        cache
+            .save_identity_durable(
+                &absent,
+                &identity_key(22),
+                backend.clone() as Arc<dyn SignalStore>,
+                generation,
+                &absent,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.load_identity(absent.as_str()).await.unwrap(),
+            Some([22; 32]),
+            "the write itself commits before the flush rolls it back"
+        );
+        cache.flush(&*backend).await.unwrap();
+        assert_eq!(
+            backend.load_identity(absent.as_str()).await.unwrap(),
+            None,
+            "the explicit deletion, not a rollback pin, owns the flush"
+        );
+        let state = cache.identities.lock().await;
+        assert!(!state.deleted.contains(absent.as_str()));
+        assert!(!state.pinned_absent_contains(absent.as_str()));
+    }
+
     /// An explicit identity deletion recorded while a first-contact write
     /// is in flight must survive the worker's completion.
     #[tokio::test]
@@ -6066,6 +6199,11 @@ mod durable_identity_tests {
         write.abort();
         release.send(()).await.unwrap();
         assert!(write.await.unwrap_err().is_cancelled());
+        // Joining the aborted requester does not join the detached writer.
+        // A flush queues behind the writer's flush guard, so awaiting it
+        // proves the worker landed its write and retained the replacement
+        // before either is checked.
+        cache.flush(&*backend).await.unwrap();
         assert_eq!(
             backend.load_identity(address.as_str()).await.unwrap(),
             Some([22; 32])
@@ -6165,6 +6303,21 @@ mod durable_identity_tests {
             backend.load_identity(address.as_str()).await.unwrap(),
             Some([33; 32])
         );
+
+        // The timed-out clear left its discard pending. The next checkout
+        // completes it before minting, so a fresh commit is not rejected
+        // as stale against the generation the cancelled clear advanced.
+        let (record, checkout) = cache.checkout_session(&address, &*backend).await.unwrap();
+        assert!(record.is_none(), "the discard dropped cached sessions");
+        assert!(matches!(
+            cache.restore_session_from_checkout(
+                &address,
+                SessionRecord::new_fresh(),
+                checkout,
+                false,
+            ),
+            SessionCheckoutStoreResult::Stored | SessionCheckoutStoreResult::Pending(_)
+        ));
     }
 
     /// A clear during an in-flight write does not lose the replacement the
@@ -6260,6 +6413,47 @@ mod durable_identity_tests {
 
         cache.flush(&*backend).await.unwrap();
         assert!(backend.load_kyber_prekey(7).await.unwrap().is_none());
+        assert!(!cache.kyber_prekey_consumed(7).await);
+    }
+
+    /// At zero capacity the flush evicts the clean deleted tombstone
+    /// ahead of the prekey probe. The deletion acknowledgment from the
+    /// same flush is the proof that retires the consumed Kyber key; a
+    /// bare cache miss must not defer it forever.
+    #[tokio::test]
+    async fn deleted_session_at_zero_capacity_still_retires_its_kyber_key_on_flush() {
+        use crate::store::traits::KyberPreKeyRow;
+        let backend = InMemoryBackend::new();
+        let cache = Arc::new(SignalStoreCache::with_max_entries(0));
+        let peer = ProtocolAddress::new("100000000000012@lid_pq", 0.into());
+        backend
+            .store_kyber_prekeys(&[KyberPreKeyRow {
+                id: 7,
+                record: bytes::Bytes::from_static(b"kyber-row"),
+                last_resort: false,
+                uploaded: true,
+                created_at_ms: 1,
+            }])
+            .await
+            .unwrap();
+        let (_, checkout) = cache.checkout_session(&peer, &backend).await.unwrap();
+        assert!(matches!(
+            cache.restore_session_with_consumed_prekeys(
+                &peer,
+                SessionRecord::new_fresh(),
+                checkout,
+                false,
+                None,
+                Some(7),
+            ),
+            SessionCheckoutStoreResult::Stored
+        ));
+        cache.delete_pairwise_state(&peer).await;
+        cache.flush(&backend).await.unwrap();
+        assert!(
+            backend.load_kyber_prekey(7).await.unwrap().is_none(),
+            "the acknowledged deletion retires the consumed key in the same flush"
+        );
         assert!(!cache.kyber_prekey_consumed(7).await);
     }
 }

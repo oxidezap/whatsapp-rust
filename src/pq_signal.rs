@@ -636,6 +636,12 @@ impl Client {
         Ok(())
     }
 
+    fn clear_pending_pq_retirement(&self, pq_address: &ProtocolAddress) {
+        if let Some(tracker) = self.signal_cache.pq_identity_changes_if_initialized() {
+            tracker.clear_pending_retirement(pq_address);
+        }
+    }
+
     /// Retire the primary PQ session after an authenticated classic receive
     /// replaced the ordinary identity. The PQ session is deleted unless it
     /// already belongs to `current`. The caller holds the ordinary session
@@ -659,9 +665,18 @@ impl Client {
                 if remote.as_ref() != Some(current) {
                     self.signal_cache.delete_session(&pq_address).await;
                 }
+                self.clear_pending_pq_retirement(&pq_address);
             }
-            Ok(None) => {}
+            Ok(None) => {
+                self.clear_pending_pq_retirement(&pq_address);
+            }
             Err(error) => {
+                // A later receive for the new identity reports no further
+                // change, so nothing would retry this. Retain the intent:
+                // selection stays blocked and the ensure pass retries.
+                self.signal_cache
+                    .pq_identity_changes()
+                    .record_pending_retirement(&pq_address, *current);
                 log::warn!("Failed to read the PQ primary session for stale retirement: {error}");
             }
         }
@@ -691,6 +706,14 @@ impl Client {
                 classic.push(device.clone());
                 continue;
             };
+            if let Some(current) = self
+                .signal_cache
+                .pq_identity_changes_if_initialized()
+                .and_then(|tracker| tracker.pending_retirement(&pq_address))
+            {
+                self.retire_stale_pq_primary_session(&device.to_protocol_address(), &current)
+                    .await;
+            }
             if self.signal_cache.try_has_session(&pq_address) != Some(true) {
                 candidates.push(device.clone());
             }

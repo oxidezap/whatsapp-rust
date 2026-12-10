@@ -479,6 +479,11 @@ struct InMemoryKyberState {
     next_id: u32,
     migrated: bool,
     set_plan: Option<KyberSetPlan>,
+    /// Whether the SQLite kyber_state row would exist. A reservation or
+    /// setting migration creates it (and wrapping next_id back to zero
+    /// does not remove it); storing and removing the only key does not.
+    /// The mobile-init guard reads this instead of the counter value.
+    state_row: bool,
 }
 
 #[derive(Default)]
@@ -1236,6 +1241,7 @@ impl SignalStore for InMemoryBackend {
         }
         let mut state = self.state.lock().await;
         let kyber = state.kyber.get_or_insert_with(Default::default);
+        kyber.state_row = true;
         let start = if kyber.next_id == 0 { 1 } else { kyber.next_id };
         kyber.next_id = (start + count) % limit;
         Ok(start)
@@ -1254,7 +1260,9 @@ impl SignalStore for InMemoryBackend {
     async fn set_kyber_set_plan(&self, plan: Option<KyberSetPlan>) -> Result<()> {
         let mut state = self.state.lock().await;
         if let Some(plan) = plan {
-            state.kyber.get_or_insert_with(Default::default).set_plan = Some(plan);
+            let kyber = state.kyber.get_or_insert_with(Default::default);
+            kyber.set_plan = Some(plan);
+            kyber.state_row = true;
         } else if let Some(kyber) = state.kyber.as_mut() {
             kyber.set_plan = None;
         }
@@ -1274,10 +1282,14 @@ impl SignalStore for InMemoryBackend {
             Some(kyber) => {
                 kyber.migrated = migrated;
                 kyber.set_plan = None;
+                if migrated {
+                    kyber.state_row = true;
+                }
             }
             None if migrated => {
                 state.kyber = Some(Box::new(InMemoryKyberState {
                     migrated,
+                    state_row: true,
                     ..Default::default()
                 }));
             }
@@ -2412,7 +2424,7 @@ impl DeviceStore for InMemoryBackend {
             // same answer the SQLite namespace gives for that sequence.
             || state.kyber.as_ref().is_some_and(|kyber| {
                 !kyber.keys.is_empty()
-                    || kyber.next_id != 0
+                    || kyber.state_row
                     || kyber.migrated
                     || kyber.set_plan.is_some()
             })
@@ -5435,6 +5447,21 @@ mod tests {
         let reserved = InMemoryBackend::new();
         reserved.reserve_kyber_prekey_ids(2).await.unwrap();
         assert!(reserved.initialize_mobile_device(&device).await.is_err());
+
+        // A reservation that wraps the counter back to zero still created
+        // the state row, matching the SQLite namespace answer.
+        let wrapped = InMemoryBackend::new();
+        wrapped
+            .reserve_kyber_prekey_ids(wacore_libsignal::protocol::KYBER_PRE_KEY_ID_LIMIT - 1)
+            .await
+            .unwrap();
+        assert!(wrapped.initialize_mobile_device(&device).await.is_err());
+
+        // Setting migration on and back off leaves the state row behind.
+        let migrated = InMemoryBackend::new();
+        migrated.set_pq_migrated(true).await.unwrap();
+        migrated.set_pq_migrated(false).await.unwrap();
+        assert!(migrated.initialize_mobile_device(&device).await.is_err());
     }
 
     #[tokio::test]
