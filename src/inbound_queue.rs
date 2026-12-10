@@ -1,8 +1,8 @@
 //! Receive queue budgets cover queued and in-flight backing bytes, including
 //! escaped zero-copy slices. Chat payload storage is compacted on admission.
 //! Chat charges are max(1024, encoded node length): 32 MiB across chats and
-//! 16 MiB per chat. ACKs have a separate 256 KiB budget for encoded buffers and
-//! their queue records. Channels also bound item count.
+//! 16 MiB per chat. ACKs have a separate budget, 256 KiB by default, for encoded
+//! buffers and their queue records. Channels also bound item count.
 //! These are payload budgets, not bounds on total RSS: decoded tree containers,
 //! transient frame/decompression buffers, processing outputs, observers and host
 //! storage have separate lifetimes. The per-chat byte limit accommodates the
@@ -255,7 +255,28 @@ pub(crate) const CHAT_QUEUE_ITEMS: usize = 512;
 pub(crate) const CHAT_BYTES: usize = 16 * 1024 * 1024;
 const GLOBAL_CHAT_BYTES: usize = 32 * 1024 * 1024;
 pub(crate) const ACK_QUEUE_ITEMS: usize = crate::client::offline_resume::MAX_PULL_WINDOW;
-const ACK_BYTES: usize = 256 * 1024;
+pub(crate) const ACK_BYTES: usize = 256 * 1024;
+
+/// Limits of the deferred transport ACK queue. Filling either one recycles the
+/// connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AckQueueLimits {
+    /// ACKs queued at once. At least two offline pull batches (400).
+    pub items: usize,
+    /// Byte budget for queued ACKs and their queue records.
+    pub bytes: usize,
+}
+
+impl Default for AckQueueLimits {
+    fn default() -> Self {
+        Self {
+            items: ACK_QUEUE_ITEMS,
+            bytes: ACK_BYTES,
+        }
+    }
+}
+
 // Allow the worker, socket sender and completion wakeups to run. This is a
 // fixed scheduling allowance, never a wait for capacity or a processing result.
 pub(crate) const SATURATION_RETRY_TURNS: usize = 4;
@@ -283,6 +304,7 @@ pub(crate) async fn yield_for_capacity(runtime: &dyn wacore::runtime::Runtime) {
 /// Share their lazy attachment so unused services do not enlarge its controller.
 #[derive(Default)]
 struct QueueTasks {
+    ack_limits: AckQueueLimits,
     ack_queue: std::sync::OnceLock<async_channel::Sender<Box<QueuedAck>>>,
     adv_bootstrap: std::sync::OnceLock<Arc<crate::prekeys::AdvBootstrapRegistry>>,
 }
@@ -308,6 +330,26 @@ impl Default for QueueBudgets {
     }
 }
 impl QueueBudgets {
+    /// Non-default limits live in the lazy sidecar, so the controller keeps its
+    /// size and clients on the defaults allocate nothing extra.
+    pub(crate) fn with_ack_limits(limits: AckQueueLimits) -> Self {
+        let tasks = QueueTasks {
+            ack_limits: limits,
+            ..QueueTasks::default()
+        };
+        Self {
+            tasks: std::sync::OnceLock::from(Box::new(tasks)),
+            ack: Arc::new(ByteBudget::new(limits.bytes)),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn ack_limits(&self) -> AckQueueLimits {
+        self.tasks
+            .get()
+            .map_or_else(AckQueueLimits::default, |tasks| tasks.ack_limits)
+    }
+
     /// Attach the ACK queue only when a stanza actually needs deferred delivery.
     pub(crate) fn ack_queue(&self) -> &std::sync::OnceLock<async_channel::Sender<Box<QueuedAck>>> {
         &self.tasks.get_or_init(Box::default).ack_queue
@@ -357,7 +399,7 @@ impl QueueBudgets {
         (
             wacore::stats::CollectionStats::new(entries.table.len() as u64, registry_bytes as u64),
             GLOBAL_CHAT_BYTES.saturating_sub(self.chat.available()) as u64,
-            ACK_BYTES.saturating_sub(self.ack.available()) as u64,
+            self.ack_limits().bytes.saturating_sub(self.ack.available()) as u64,
         )
     }
 
