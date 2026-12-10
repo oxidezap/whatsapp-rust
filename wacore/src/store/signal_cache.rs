@@ -135,7 +135,6 @@ struct IdentityChanges {
     active: usize,
     active_since: u64,
     users: VecDeque<(u64, u64)>,
-    pq_identity_changes: Option<Arc<PqIdentityChanges>>,
 }
 
 // Zero tags are journal compaction metadata, never account fingerprints.
@@ -206,26 +205,6 @@ impl IdentityContinuity {
                 ..Default::default()
             }),
         }
-    }
-
-    pub(crate) fn pq_identity_changes_if_initialized(&self) -> Option<Arc<PqIdentityChanges>> {
-        let state = self.state.lock().ok()?;
-        state.pq_identity_changes.clone()
-    }
-
-    pub(crate) fn pq_identity_changes(&self, max_entries: usize) -> Arc<PqIdentityChanges> {
-        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(tracker) = &state.pq_identity_changes {
-            return Arc::clone(tracker);
-        }
-        // The eviction target is soft, including zero. Pending identity
-        // changes need recovery capacity independently of clean cache entries.
-        let limit = max_entries.max(DEFAULT_MAX_CACHE_ENTRIES);
-        let tracker = Arc::new(PqIdentityChanges::new(
-            NonZeroUsize::new(limit).expect("cache limit is nonzero"),
-        ));
-        state.pq_identity_changes = Some(Arc::clone(&tracker));
-        tracker
     }
 
     pub fn snapshot(&self) -> Option<u64> {
@@ -919,7 +898,7 @@ impl<V> UserIndexedCache<V> {
 /// back to `max_entries` (amortized O(1) thanks to the slack early-out).
 pub struct SignalStoreCache {
     /// Orders persistence and teardown. Cache get/put methods do not acquire it.
-    flush_lock: OnceLock<Arc<Mutex<()>>>,
+    flush_lock: Mutex<()>,
     sessions: Mutex<SessionStoreState>,
     /// The gates' own flags (see `PendingWireGate`), so a send answers
     /// `needs_pre_wire_flush` without queueing behind cache mutations or snapshot
@@ -930,6 +909,10 @@ pub struct SignalStoreCache {
     pending_session_restores: SyncMutex<Vec<PendingSessionRestore>>,
     identities: Mutex<ByteStoreState>,
     pub identity_continuity: IdentityContinuity,
+    /// The PQ identity tracker, allocated on first PQ use. A raw pointer
+    /// keeps the classic-only cache at one word here instead of a lock or
+    /// OnceLock cell; the strong reference is reclaimed in Drop.
+    pq_identity_changes: std::sync::atomic::AtomicPtr<PqIdentityChanges>,
     sender_keys: Mutex<SenderKeyStoreState>,
     /// Fast-path guard for the normally-empty pending distribution map. Warm
     /// group encrypts avoid a second sender-key mutex acquisition.
@@ -938,6 +921,20 @@ pub struct SignalStoreCache {
     /// Coordination only (like the client session locks): never time-evicted.
     sender_key_locks: Mutex<HashMap<Arc<str>, Arc<Mutex<()>>>>,
     max_entries: usize,
+}
+
+impl Drop for SignalStoreCache {
+    fn drop(&mut self) {
+        let ptr = self.pq_identity_changes.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: reclaims the strong reference leaked by
+            // Arc::into_raw when the tracker was initialized. Clones held
+            // elsewhere keep the allocation alive past this drop.
+            unsafe {
+                drop(Arc::from_raw(ptr));
+            }
+        }
+    }
 }
 
 // === Session object cache (no per-message serialize/deserialize) ===
@@ -1500,7 +1497,7 @@ impl SignalStoreCache {
         let sessions = SessionStoreState::new(incarnation, wire_gates.clone());
         let sender_keys = SenderKeyStoreState::new(incarnation, wire_gates.clone());
         Self {
-            flush_lock: OnceLock::new(),
+            flush_lock: Mutex::new(()),
             wire_gates,
             sessions: Mutex::new(sessions),
             session_recovery_generation: AtomicU64::new(0),
@@ -1508,6 +1505,7 @@ impl SignalStoreCache {
             pending_session_restores: SyncMutex::new(Vec::new()),
             identities: Mutex::new(ByteStoreState::new()),
             identity_continuity: IdentityContinuity::default(),
+            pq_identity_changes: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             sender_keys: Mutex::new(sender_keys),
             has_pending_sender_key_distributions: AtomicBool::new(false),
             sender_key_locks: Mutex::new(HashMap::new()),
@@ -1516,21 +1514,43 @@ impl SignalStoreCache {
     }
 
     pub fn pq_identity_changes_if_initialized(&self) -> Option<Arc<PqIdentityChanges>> {
-        self.identity_continuity
-            .pq_identity_changes_if_initialized()
+        let ptr = self.pq_identity_changes.load(Ordering::Acquire);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: the pointer comes from Arc::into_raw below and stays
+            // valid while the cache lives; the stored strong reference is
+            // reclaimed in Drop, and clones keep the allocation alive past it.
+            let tracker = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(ptr) });
+            Some(Arc::clone(&tracker))
+        }
     }
 
     pub fn pq_identity_changes(&self) -> Arc<PqIdentityChanges> {
-        self.identity_continuity
-            .pq_identity_changes(self.max_entries)
-    }
-
-    /// The flush gate, allocated on first durable use so a cache that
-    /// never writes durably never pays the Arc allocation.
-    fn flush_gate(&self) -> Arc<Mutex<()>> {
-        self.flush_lock
-            .get_or_init(|| Arc::new(Mutex::new(())))
-            .clone()
+        if let Some(tracker) = self.pq_identity_changes_if_initialized() {
+            return tracker;
+        }
+        // The eviction target is soft, including zero. Pending identity
+        // changes need recovery capacity independently of clean cache entries.
+        let limit = self.max_entries.max(DEFAULT_MAX_CACHE_ENTRIES);
+        let tracker = Arc::new(PqIdentityChanges::new(
+            NonZeroUsize::new(limit).expect("cache limit is nonzero"),
+        ));
+        let raw = Arc::into_raw(tracker.clone()) as *mut PqIdentityChanges;
+        match self.pq_identity_changes.compare_exchange(
+            std::ptr::null_mut(),
+            raw,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => tracker,
+            Err(existing) => {
+                // SAFETY: `existing` was published by a racing initializer
+                // the same way ours was, and outlives the cache.
+                let winner = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(existing) });
+                Arc::clone(&winner)
+            }
+        }
     }
 
     /// Sizes the session table so that, even at the eviction high watermark,
@@ -2342,12 +2362,16 @@ impl SignalStoreCache {
         publication_address: &ProtocolAddress,
         runtime: Option<Arc<dyn crate::runtime::Runtime>>,
     ) -> Result<IdentityChange, SignalProtocolError> {
-        // Take the gate before reading the previous anchor or pinning, and
-        // move it into the detached write: a queued writer must never read
-        // a newer anchor saved after its caller was cancelled and replace
-        // it with the older key it observed.
-        let flush_guard = self.flush_gate().lock_arc().await;
-        if self.pq_identity_changes().generation() != expected_pq_generation {
+        // Take the detached gate before reading the previous anchor or
+        // pinning, and move it into the detached write: a queued writer
+        // must never read a newer anchor saved after its caller was
+        // cancelled and replace it with the older key it observed. The
+        // plain flush lock covers the prelude and the write itself; the
+        // detached gate only adds transferable ownership across the spawn.
+        let tracker = self.pq_identity_changes();
+        let detached_guard = tracker.detached_gate().lock_arc().await;
+        let flush_guard = self.flush_lock.lock().await;
+        if tracker.generation() != expected_pq_generation {
             return Err(SignalProtocolError::InvalidState(
                 "PQ identity publication",
                 "identity cache was discarded".into(),
@@ -2406,6 +2430,7 @@ impl SignalStoreCache {
                 }
             }
         }
+        drop(flush_guard);
         let write = PinnedIdentityWrite {
             backend,
             address: address.clone(),
@@ -2420,7 +2445,7 @@ impl SignalStoreCache {
             let (tx, rx) = async_channel::bounded(1);
             let cache = Arc::clone(self);
             runtime.spawn_detached(Box::pin(async move {
-                let result = cache.write_pinned_identity(flush_guard, write).await;
+                let result = cache.write_pinned_identity(detached_guard, write).await;
                 let _ = tx.send(result).await;
             }));
             rx.recv().await.map_err(|_| {
@@ -2430,16 +2455,16 @@ impl SignalStoreCache {
                 )
             })?
         } else {
-            self.write_pinned_identity(flush_guard, write).await
+            self.write_pinned_identity(detached_guard, write).await
         }
     }
 
     /// The backend write behind [`Self::save_identity_durable`], owning
-    /// the flush guard for its whole duration so durable writes for an
+    /// the detached gate for its whole duration so durable writes for an
     /// address commit in order even when the requesting caller is cancelled.
     async fn write_pinned_identity(
         &self,
-        _flush_guard: async_lock::MutexGuardArc<()>,
+        _detached_guard: async_lock::MutexGuardArc<()>,
         write: PinnedIdentityWrite,
     ) -> Result<IdentityChange, SignalProtocolError> {
         let PinnedIdentityWrite {
@@ -2452,6 +2477,7 @@ impl SignalStoreCache {
             previous,
             change,
         } = write;
+        let _flush_guard = self.flush_lock.lock().await;
         if self.pq_identity_changes().generation() != generation {
             return Err(SignalProtocolError::InvalidState(
                 "PQ identity publication",
@@ -2702,7 +2728,7 @@ impl SignalStoreCache {
         // Serialize with full flushes so an older snapshot cannot overwrite
         // this write. Persist only this identity: session ratchets may belong
         // to an offline batch whose plaintext is not durable yet.
-        let _flush = self.flush_gate().lock_arc().await;
+        let _flush = self.flush_lock.lock().await;
         let mut state = self.identities.lock().await;
         let mut matches = true;
         let mut observed = Vec::with_capacity(2);
@@ -2845,7 +2871,7 @@ impl SignalStoreCache {
             }
             // Retain durable ordering through acknowledgement, including
             // detached adapter writes. Cache readers/saves do not use this.
-            let flush = self.flush_gate().lock_arc().await;
+            let flush = self.flush_lock.lock().await;
             let mut state = self.identities.lock().await;
             if identities
                 .iter()
@@ -3281,7 +3307,7 @@ impl SignalStoreCache {
     ) -> crate::store::error::Result<()> {
         let lock = self.sender_key_lock(name).await;
         let _guard = lock.lock().await;
-        let _flush_guard = self.flush_gate().lock_arc().await;
+        let _flush_guard = self.flush_lock.lock().await;
         let cache_key = name.cache_key();
         {
             let mut state = self.sender_keys.lock().await;
@@ -3320,7 +3346,7 @@ impl SignalStoreCache {
     ) -> Result<(), SenderKeyCacheError> {
         let lock = self.sender_key_lock(name).await;
         let _guard = lock.lock().await;
-        let _flush_guard = self.flush_gate().lock_arc().await;
+        let _flush_guard = self.flush_lock.lock().await;
         let key = name.cache_key();
         let (bytes, version) = {
             let mut state = self.sender_keys.lock().await;
@@ -3393,7 +3419,7 @@ impl SignalStoreCache {
     /// additionally excludes session mutations through its destructive I/O.
     /// A concurrent mutation stays dirty unless that exact record was persisted.
     pub async fn flush(&self, backend: &dyn SignalStore) -> Result<(), SignalCacheFlushError> {
-        let _flush_guard = self.flush_gate().lock_arc().await;
+        let _flush_guard = self.flush_lock.lock().await;
         self.flush_sessions(backend).await?;
         self.flush_identities(backend).await?;
         self.flush_sender_keys(backend).await
@@ -3933,7 +3959,7 @@ impl SignalStoreCache {
     /// completes the whole discard instead of leaving identities or
     /// sender keys resident behind a supposedly finished reset.
     async fn finish_discard(&self, incarnation: StoreIncarnation) {
-        let _flush_guard = self.flush_gate().lock_arc().await;
+        let _flush_guard = self.flush_lock.lock().await;
         {
             let sessions = self.lock_sessions().await;
             let generation = self.session_recovery_generation.load(Ordering::Acquire);
@@ -3977,7 +4003,7 @@ impl SignalStoreCache {
     /// Only a discard can make a post-flush write's stale snapshot reloadable.
     #[doc(hidden)]
     pub async fn clear_after_flush(&self) {
-        let _flush_guard = self.flush_gate().lock_arc().await;
+        let _flush_guard = self.flush_lock.lock().await;
         let mut sessions = self.lock_sessions().await;
         if sessions.dirty.is_empty()
             && sessions.deleted.is_empty()
@@ -9506,7 +9532,7 @@ mod cold_read_race_tests {
             *backend.identity.lock().unwrap() = previous;
             let cache = Arc::new(SignalStoreCache::new());
             let address = ProtocolAddress::new("12025550186", 0.into());
-            let flush = cache.flush_gate().lock_arc().await;
+            let flush = cache.flush_lock.lock().await;
             let operation = {
                 let cache = cache.clone();
                 let backend = backend.clone();

@@ -35,6 +35,11 @@ pub struct PqIdentityChanges {
     /// session locks cannot. Lives here so a classic-only cache, which
     /// never initializes this tracker, never allocates it.
     kyber_receive_lock: Arc<async_lock::Mutex<()>>,
+    /// Serializes durable anchor writes across their prelude and backend
+    /// acknowledgement. The guard transfers into the detached write task,
+    /// which is why this lock is Arc-shared; living here keeps its
+    /// allocation off the classic-only cache.
+    detached_gate: Arc<async_lock::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -59,7 +64,12 @@ impl PqIdentityChanges {
             max_entries,
             state: Mutex::new(PqIdentityChangeState::default()),
             kyber_receive_lock: Arc::new(async_lock::Mutex::new(())),
+            detached_gate: Arc::new(async_lock::Mutex::new(())),
         }
+    }
+
+    pub fn detached_gate(&self) -> Arc<async_lock::Mutex<()>> {
+        Arc::clone(&self.detached_gate)
     }
 
     pub fn kyber_receive_lock(&self) -> Arc<async_lock::Mutex<()>> {
