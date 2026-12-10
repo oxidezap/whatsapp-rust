@@ -606,6 +606,7 @@ impl Client {
             .await
         {
             Ok(_) => {
+                self.resolve_pending_pq_retirement(&address).await;
                 log::debug!(
                     "Built a PQXDH session from a retry bundle for {}",
                     requester.observe()
@@ -654,6 +655,28 @@ impl Client {
             self.signal_cache.delete_session(address).await;
         }
         Ok(())
+    }
+
+    /// Clear a pending retirement once a verified replacement session is
+    /// installed for the identity the intent was recorded against. The
+    /// caller holds the PQ session lock.
+    async fn resolve_pending_pq_retirement(&self, pq_address: &ProtocolAddress) {
+        let Some(current) = self
+            .signal_cache
+            .pq_identity_changes_if_initialized()
+            .and_then(|tracker| tracker.pending_retirement(pq_address))
+        else {
+            return;
+        };
+        if let Ok(Some(record)) = self.peek_pq_retry_session(pq_address).await {
+            let remote = record
+                .session_state()
+                .and_then(|state| state.remote_identity_key().ok())
+                .flatten();
+            if remote.as_ref() == Some(&current) {
+                self.clear_pending_pq_retirement(pq_address);
+            }
+        }
     }
 
     fn clear_pending_pq_retirement(&self, pq_address: &ProtocolAddress) {
@@ -726,13 +749,25 @@ impl Client {
                 classic.push(device.clone());
                 continue;
             };
-            if let Some(current) = self
+            if self
                 .signal_cache
                 .pq_identity_changes_if_initialized()
-                .and_then(|tracker| tracker.pending_retirement(&pq_address))
+                .is_some_and(|tracker| tracker.pending_retirement(&pq_address).is_some())
             {
-                self.retire_stale_pq_primary_session(&device.to_protocol_address(), &current)
-                    .await;
+                // Decide from the current ordinary anchor, not the saved
+                // intent: a newer authenticated session may have superseded
+                // it since the failed inspection. If the anchor cannot be
+                // read, keep the intent and the selection block.
+                let ordinary = device.to_protocol_address();
+                let ordinary_lock = self.session_lock_for(ordinary.as_str()).await;
+                let _ordinary_guard = ordinary_lock.lock().await;
+                if let Ok(Some(bytes)) = self.signal_cache.get_identity(&ordinary, &*backend).await
+                    && let Ok(public) =
+                        wacore::libsignal::protocol::PublicKey::from_djb_public_key_bytes(&bytes)
+                {
+                    self.retire_stale_pq_primary_session(&ordinary, &IdentityKey::new(public))
+                        .await;
+                }
             }
             if self.signal_cache.try_has_session(&pq_address) != Some(true) {
                 candidates.push(device.clone());

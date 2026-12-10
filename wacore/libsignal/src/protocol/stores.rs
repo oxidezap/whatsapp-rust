@@ -81,10 +81,15 @@ impl PqIdentityChanges {
     }
 
     /// Invalidate incomplete publications when the host discards its store cache.
+    /// Pending retirements survive: the discard is cache-only, the stored
+    /// PQ session remains selectable from storage, and losing the intent
+    /// would let it be chosen again unchecked.
     pub fn clear(&self) {
         let mut state = self.lock();
+        let pending_retirements = std::mem::take(&mut state.pending_retirements);
         *state = PqIdentityChangeState {
             generation: state.generation.wrapping_add(1),
+            pending_retirements,
             ..PqIdentityChangeState::default()
         };
     }

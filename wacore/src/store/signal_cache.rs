@@ -3496,93 +3496,122 @@ impl SignalStoreCache {
         if prekeys.is_empty() {
             return Ok(());
         }
-        let incarnation = {
-            let state = self.lock_sessions().await;
-            for (id, address, probe) in &mut prekeys {
-                *probe = state.prekey_probe(*id, address);
-            }
-            state.incarnation
-        };
-        // Read-only probes can release the session lock. The outer flush gate keeps
-        // backend writes ordered; the destructive phase rechecks live cache
-        // state and consumption identity before trusting a probe result.
-        for (_, address, probe) in &mut prekeys {
-            if *probe == PrekeyProbe::Needed {
-                // An explicitly absent entry (deleted session) with no
-                // stored row needs no durable session to tie the key to:
-                // its deletion flushed ahead of this phase. A merely
-                // uncached entry with no stored row has no durable session
-                // either, and its key must survive — only the backend row
-                // can prove durability there.
-                let explicitly_absent = deleted_acked.contains(address.as_ref()) || {
-                    let state = self.lock_sessions().await;
-                    matches!(
-                        state.cache.get(address.as_ref()),
-                        Some(SessionEntry::Absent)
-                    )
-                };
-                let row = backend.get_session(address.as_ref()).await?;
-                let durable = row
-                    .as_deref()
-                    .and_then(|bytes| Self::decode_stored_session(address, bytes, &incarnation))
-                    .is_some()
-                    || (row.is_none() && explicitly_absent);
-                *probe = if durable {
-                    PrekeyProbe::Durable
-                } else {
-                    PrekeyProbe::Deferred
-                };
-            }
-        }
-        // Private-key deletion is irreversible: a new checkout could consume
-        // the same key before its newer session becomes durable. Exclude that
-        // window, including the gap between session return and consumption
-        // buffering, rather than merely retaining a newer buffer entry after
-        // its private key has already been destroyed.
-        let mut state = self.lock_sessions().await;
-        let mut classic = Vec::new();
-        let mut kyber = Vec::new();
-        for (id, address, probe) in prekeys {
-            let durable = match state.prekey_probe(id, &address) {
-                PrekeyProbe::Durable => true,
-                PrekeyProbe::Deferred => false,
-                PrekeyProbe::Needed => probe == PrekeyProbe::Durable,
+        let prekey_result: Result<(), crate::store::error::StoreError> = async {
+            let incarnation = {
+                let state = self.lock_sessions().await;
+                for (id, address, probe) in &mut prekeys {
+                    *probe = state.prekey_probe(*id, address);
+                }
+                state.incarnation
             };
-            if durable {
-                match id {
-                    ConsumedPrekey::Classic(id) => classic.push(id),
-                    ConsumedPrekey::Kyber(id) => kyber.push(id),
+            // Read-only probes can release the session lock. The outer flush gate keeps
+            // backend writes ordered; the destructive phase rechecks live cache
+            // state and consumption identity before trusting a probe result.
+            for (_, address, probe) in &mut prekeys {
+                if *probe == PrekeyProbe::Needed {
+                    // An explicitly absent entry (deleted session) with no
+                    // stored row needs no durable session to tie the key to:
+                    // its deletion flushed ahead of this phase. A merely
+                    // uncached entry with no stored row has no durable session
+                    // either, and its key must survive — only the backend row
+                    // can prove durability there.
+                    let explicitly_absent = deleted_acked.contains(address.as_ref()) || {
+                        let state = self.lock_sessions().await;
+                        matches!(
+                            state.cache.get(address.as_ref()),
+                            Some(SessionEntry::Absent)
+                        )
+                    };
+                    let row = backend.get_session(address.as_ref()).await?;
+                    let durable = row
+                        .as_deref()
+                        .and_then(|bytes| Self::decode_stored_session(address, bytes, &incarnation))
+                        .is_some()
+                        || (row.is_none() && explicitly_absent);
+                    *probe = if durable {
+                        PrekeyProbe::Durable
+                    } else {
+                        PrekeyProbe::Deferred
+                    };
                 }
-            } else if deleted_acked.contains(address.as_ref()) {
-                // Retirement deferred after this flush consumed the
-                // deletion proof. Restore the marker so the next flush
-                // re-acknowledges the deletion ahead of the probe
-                // instead of losing the proof with the evicted tombstone.
-                match state.cache.get(address.as_ref()) {
-                    None => {
-                        state.cache.insert(address.clone(), SessionEntry::Absent);
-                        state.deleted.insert(address.clone());
+            }
+            // Private-key deletion is irreversible: a new checkout could consume
+            // the same key before its newer session becomes durable. Exclude that
+            // window, including the gap between session return and consumption
+            // buffering, rather than merely retaining a newer buffer entry after
+            // its private key has already been destroyed.
+            let mut state = self.lock_sessions().await;
+            let mut classic = Vec::new();
+            let mut kyber = Vec::new();
+            for (id, address, probe) in prekeys {
+                let durable = match state.prekey_probe(id, &address) {
+                    PrekeyProbe::Durable => true,
+                    PrekeyProbe::Deferred => false,
+                    PrekeyProbe::Needed => probe == PrekeyProbe::Durable,
+                };
+                if durable {
+                    match id {
+                        ConsumedPrekey::Classic(id) => classic.push(id),
+                        ConsumedPrekey::Kyber(id) => kyber.push(id),
                     }
-                    Some(SessionEntry::Absent) => {
-                        state.deleted.insert(address.clone());
+                } else if deleted_acked.contains(address.as_ref()) {
+                    // Retirement deferred after this flush consumed the
+                    // deletion proof. Restore the marker so the next flush
+                    // re-acknowledges the deletion ahead of the probe
+                    // instead of losing the proof with the evicted tombstone.
+                    match state.cache.get(address.as_ref()) {
+                        None => {
+                            state.cache.insert(address.clone(), SessionEntry::Absent);
+                            state.deleted.insert(address.clone());
+                        }
+                        Some(SessionEntry::Absent) => {
+                            state.deleted.insert(address.clone());
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                }
+            }
+            if !classic.is_empty() {
+                backend.remove_prekeys_batch(&classic).await?;
+                for id in classic {
+                    state.removed_prekeys.remove(&ConsumedPrekey::Classic(id));
+                }
+            }
+            if !kyber.is_empty() {
+                backend.remove_kyber_prekeys(&kyber).await?;
+                for id in kyber {
+                    state.removed_prekeys.remove(&ConsumedPrekey::Kyber(id));
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if prekey_result.is_err() {
+            // A lookup or removal error must not strand the consumption
+            // intent without its deletion proof. Restore the marker for
+            // every acknowledged address whose intent is still recorded,
+            // so the next flush re-acknowledges it ahead of the probe.
+            let mut state = self.lock_sessions().await;
+            for address in &deleted_acked {
+                if state
+                    .removed_prekeys
+                    .values()
+                    .any(|intent| intent.as_ref() == address.as_ref())
+                {
+                    match state.cache.get(address.as_ref()) {
+                        None => {
+                            state.cache.insert(address.clone(), SessionEntry::Absent);
+                            state.deleted.insert(address.clone());
+                        }
+                        Some(SessionEntry::Absent) => {
+                            state.deleted.insert(address.clone());
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
-        if !classic.is_empty() {
-            backend.remove_prekeys_batch(&classic).await?;
-            for id in classic {
-                state.removed_prekeys.remove(&ConsumedPrekey::Classic(id));
-            }
-        }
-        if !kyber.is_empty() {
-            backend.remove_kyber_prekeys(&kyber).await?;
-            for id in kyber {
-                state.removed_prekeys.remove(&ConsumedPrekey::Kyber(id));
-            }
-        }
-        Ok(())
+        prekey_result
     }
 
     async fn flush_identities(
@@ -6429,7 +6458,22 @@ mod durable_identity_tests {
             SessionCheckoutStoreResult::Stored
         ));
         cache.delete_pairwise_state(&peer).await;
+        // A zero-entry cache still has an eviction watermark of 16, so one
+        // tombstone stretches to stay resident. Delete enough other
+        // sessions in this flush to push every clean tombstone out,
+        // including the peer's.
+        for i in 0..17u8 {
+            let dummy = ProtocolAddress::new(&format!("1000000000000{i:02}@lid_pq"), 0.into());
+            cache.delete_pairwise_state(&dummy).await;
+        }
         cache.flush(&backend).await.unwrap();
+        {
+            let state = cache.sessions.lock().await;
+            assert!(
+                state.cache.get(peer.as_str()).is_none(),
+                "the peer tombstone was evicted before the prekey probe"
+            );
+        }
         assert!(
             backend.load_kyber_prekey(7).await.unwrap().is_none(),
             "the acknowledged deletion retires the consumed key in the same flush"

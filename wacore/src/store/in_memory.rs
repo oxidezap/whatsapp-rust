@@ -1259,14 +1259,28 @@ impl SignalStore for InMemoryBackend {
 
     async fn set_kyber_set_plan(&self, plan: Option<KyberSetPlan>) -> Result<()> {
         let mut state = self.state.lock().await;
-        if let Some(plan) = plan {
-            let kyber = state.kyber.get_or_insert_with(Default::default);
-            kyber.set_plan = Some(plan);
-            kyber.state_row = true;
-        } else if let Some(kyber) = state.kyber.as_mut() {
-            kyber.set_plan = None;
+        match plan {
+            Some(plan) => {
+                // The SQLite update requires the reservation's state row
+                // and creates nothing without it. Mirror that here: a
+                // key-only box is not a row either.
+                match state.kyber.as_mut() {
+                    Some(kyber) if kyber.state_row => {
+                        kyber.set_plan = Some(plan);
+                        Ok(())
+                    }
+                    _ => Err(crate::store::error::StoreError::Io(std::io::Error::from(
+                        std::io::ErrorKind::NotFound,
+                    ))),
+                }
+            }
+            None => {
+                if let Some(kyber) = state.kyber.as_mut() {
+                    kyber.set_plan = None;
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     async fn load_pq_migrated(&self) -> Result<bool> {
@@ -2527,8 +2541,11 @@ impl DeviceStore for InMemoryBackend {
         }
         if let Some(kyber) = state.kyber.as_deref() {
             bytes += size_of::<InMemoryKyberState>();
-            // The migration flag and ID counter are one state row.
-            rows += 1;
+            // Only an existing state row counts as a stored row; a
+            // key-only box has none.
+            if kyber.state_row {
+                rows += 1;
+            }
             account!(kyber.keys, |_: &u32, v: &KyberPreKeyRow| v.record.len());
         }
         account!(state.sender_keys, |k: &String, v: &Vec<u8>| k.capacity()
