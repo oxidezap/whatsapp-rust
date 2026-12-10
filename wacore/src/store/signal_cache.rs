@@ -2493,19 +2493,31 @@ impl SignalStoreCache {
         // it. A classic save (and its flush) in that gap installs a newer
         // anchor clean; writing the captured identity over it would leave
         // storage permanently behind the cache. Abort instead: the newer
-        // anchor stands and a retry re-reads it as previous.
-        {
+        // anchor stands and a retry re-reads it as previous. A cache miss
+        // is not supersession by itself: a flush in the gap can persist
+        // the pin and evict it clean, so only a backend value that differs
+        // from the captured previous anchor proves a newer save landed.
+        let cached = {
             let state = self.identities.lock().await;
-            let still_pinned = state
-                .cache
-                .get(address.as_str())
-                .is_some_and(|current| current.as_deref() == previous.as_deref());
-            if !still_pinned {
-                return Err(SignalProtocolError::InvalidState(
-                    "PQ identity publication",
-                    "identity superseded by a newer save".into(),
-                ));
+            state.cache.get(address.as_str()).cloned()
+        };
+        let still_pinned = match cached {
+            Some(current) => current.as_deref() == previous.as_deref(),
+            None => {
+                let stored = backend
+                    .load_identity(address.as_str())
+                    .await
+                    .map_err(|error| {
+                        SignalProtocolError::BackendError("load account anchor", Box::new(error))
+                    })?;
+                stored.as_ref().map(|v| v.as_slice()) == previous.as_deref()
             }
+        };
+        if !still_pinned {
+            return Err(SignalProtocolError::InvalidState(
+                "PQ identity publication",
+                "identity superseded by a newer save".into(),
+            ));
         }
         let key = address.as_str();
         // Retain the change under the publication address before the write
@@ -6275,6 +6287,66 @@ mod durable_identity_tests {
                 .unwrap()
                 .as_deref(),
             Some([33; 32].as_slice())
+        );
+    }
+
+    /// A flush in the hand-off gap can persist the pinned anchor and evict
+    /// it clean. That is not supersession: the write still lands when the
+    /// stored anchor matches the captured previous value.
+    #[tokio::test]
+    async fn anchor_write_proceeds_after_pin_eviction_when_storage_matches() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let cache = Arc::new(SignalStoreCache::with_max_entries(0));
+        let address = ProtocolAddress::new("100000000000014@lid", 0.into());
+        backend
+            .put_identity(address.as_str(), [11; 32])
+            .await
+            .unwrap();
+        cache
+            .save_identity(&address, &identity_key(11), &*backend)
+            .await
+            .unwrap();
+        cache.flush(&*backend).await.unwrap();
+        for i in 0..17u8 {
+            let other = ProtocolAddress::new(&format!("1000000000001{i:02}@lid"), 0.into());
+            cache
+                .save_identity(&other, &identity_key(44), &*backend)
+                .await
+                .unwrap();
+        }
+        cache.flush(&*backend).await.unwrap();
+        {
+            let state = cache.identities.lock().await;
+            assert!(
+                state.cache.get(address.as_str()).is_none(),
+                "the flushed pin was evicted from the zero-capacity cache"
+            );
+        }
+
+        let tracker = cache.pq_identity_changes();
+        let generation = tracker.generation();
+        let result = cache
+            .write_pinned_identity(
+                tracker.detached_gate().lock_arc().await,
+                PinnedIdentityWrite {
+                    backend: backend.clone() as Arc<dyn SignalStore>,
+                    address: address.clone(),
+                    identity: identity_key(22),
+                    publication_address: address.clone(),
+                    generation,
+                    bytes: *identity_key(22).public_key().public_key_bytes(),
+                    previous: Some(Arc::from([11u8; 32].as_slice())),
+                    change: IdentityChange::ReplacedExistingWithKeys {
+                        previous: identity_key(11),
+                        current: identity_key(22),
+                    },
+                },
+            )
+            .await;
+        result.unwrap();
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([22; 32])
         );
     }
 
