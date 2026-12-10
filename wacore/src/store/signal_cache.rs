@@ -3932,8 +3932,15 @@ impl SignalStoreCache {
         let _flush_guard = self.flush_gate().lock_arc().await;
         {
             let mut sessions = self.sessions.lock().await;
-            let mut pending = self.pending_session_restores();
             let generation = self.session_recovery_generation.load(Ordering::Acquire);
+            if sessions.checkout_generation == generation {
+                // Already discarded: a concurrent completer or the clear
+                // itself landed it while this caller waited on the gate.
+                // Running the discard again would erase sessions and
+                // identities installed since.
+                return;
+            }
+            let mut pending = self.pending_session_restores();
             pending.clear();
             self.has_pending_session_restores
                 .store(false, Ordering::Release);
@@ -5258,6 +5265,29 @@ mod sender_key_lock_tests {
 
         drop(sessions);
         clear.await.unwrap();
+    }
+
+    /// A second discard completion after the generations re-aligned must
+    /// not erase sessions installed since the first completion landed.
+    #[tokio::test]
+    async fn aligned_discard_completion_keeps_fresh_sessions() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let addr = ProtocolAddress::new("15550007775", 1.into());
+        cache.put_session(&addr, SessionRecord::new_fresh()).await;
+        cache.clear().await;
+
+        let fresh = ProtocolAddress::new("15550007774", 1.into());
+        cache.put_session(&fresh, SessionRecord::new_fresh()).await;
+        cache.finish_discard([9; 16]).await;
+        assert!(
+            cache
+                .peek_session(&fresh, &backend)
+                .await
+                .unwrap()
+                .is_some(),
+            "an already-aligned discard completion is a no-op"
+        );
     }
 
     #[tokio::test]
