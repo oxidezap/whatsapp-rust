@@ -14,10 +14,8 @@ use wacore::protocol::ProtocolNode;
 use wacore::protocol::retry::{MAX_RETRY_COUNT, MIN_RETRY_FOR_BASE_KEY_CHECK};
 use wacore::types::jid::JidExt;
 use wacore_binary::JidExt as _;
-#[cfg(test)]
-use wacore_binary::NodeContent;
 use wacore_binary::builder::NodeBuilder;
-use wacore_binary::{Jid, Node, OwnedNodeRef};
+use wacore_binary::{Jid, Node, NodeContent, OwnedNodeRef};
 use wacore_binary::{NodeContentRef, NodeRef};
 use waproto::whatsapp as wa;
 
