@@ -7,6 +7,7 @@
 //! appended to the X3DH transcript and the HKDF info becomes
 //! [`PQXDH_INFO`]. The resulting session is version 4. Everything after
 //! session setup is the classic Double Ratchet.
+use crate::curve::montgomery::PreKeyBaseKey;
 use crate::engine::{
     CryptoProvider, Engine, Error, RandomSource, Result,
     crypto::{authenticate, root_step},
@@ -271,6 +272,16 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
         Ok(session)
     }
     pub fn initialize_responder(&mut self, p: &ResponderParameters) -> Result<SessionState> {
+        if !crate::curve::is_canonical_public_key(&p.remote_base_key) {
+            return Err(Error::NonCanonicalBaseKey);
+        }
+        self.initialize_responder_with_validated_base_key(p)
+    }
+
+    fn initialize_responder_with_validated_base_key(
+        &mut self,
+        p: &ResponderParameters,
+    ) -> Result<SessionState> {
         let pairs = [
             (&p.local_signed_pre_key.private, &p.remote_identity),
             (&p.local_identity.private, &p.remote_base_key),
@@ -395,13 +406,13 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
         input: &[u8],
         base_key: [u8; 32],
     ) -> Result<Vec<u8>> {
-        self.decrypt_selected(record, input, Some(base_key))
+        self.decrypt_selected(record, input, Some(&PreKeyBaseKey::new(&base_key)))
     }
     fn decrypt_selected(
         &mut self,
         record: &mut SessionRecord,
         input: &[u8],
-        selection: Option<[u8; 32]>,
+        selection: Option<&PreKeyBaseKey<'_>>,
     ) -> Result<Vec<u8>> {
         let message = SignalMessageView::decode(input)?;
         let mut failure = Error::MissingKey;
@@ -426,7 +437,7 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
         &mut self,
         record: &mut SessionRecord,
         message: &SignalMessageView<'_>,
-        selection: Option<[u8; 32]>,
+        selection: Option<&PreKeyBaseKey<'_>>,
         mut failure: Error,
     ) -> Result<Vec<u8>> {
         for index in 0..record.previous.len() {
@@ -525,14 +536,15 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
         // WASignalCipher.findMatchingSession matches on the base key alone:
         // a PQXDH session is version 4, but a sender with its PQ gate off
         // frames the same session's messages as version 3.
+        let base_key = PreKeyBaseKey::new(&wrapper.base_key);
         let mut existing = record.current.as_ref().is_some_and(|s| {
-            s.alice_base_key == Some(wrapper.base_key) && s.remote_identity == wrapper.identity
+            s.remote_identity == wrapper.identity && base_key.matches(s.alice_base_key.as_ref())
         });
         if !existing {
             for archive in &record.previous {
                 let s = archive.decode()?;
-                if s.alice_base_key == Some(wrapper.base_key)
-                    && s.remote_identity == wrapper.identity
+                if s.remote_identity == wrapper.identity
+                    && base_key.matches(s.alice_base_key.as_ref())
                 {
                     existing = true;
                     break;
@@ -564,7 +576,7 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
         }
         let mut candidate = record.clone();
         candidate.materialize_reservation(self.crypto)?;
-        let mut state = self.initialize_responder(p)?;
+        let mut state = self.initialize_responder_with_validated_base_key(p)?;
         if p.local_kyber_pre_key.is_none() {
             state.version = u32::from(wrapper.bytes[0] >> 4);
         }
@@ -627,8 +639,8 @@ impl<C: CryptoProvider, R: RandomSource> Engine<'_, C, R> {
     }
 }
 
-fn matches_selection(session: &SessionState, selection: Option<[u8; 32]>) -> bool {
-    selection.is_none_or(|base| session.alice_base_key == Some(base))
+fn matches_selection(session: &SessionState, selection: Option<&PreKeyBaseKey<'_>>) -> bool {
+    selection.is_none_or(|base| base.matches(session.alice_base_key.as_ref()))
 }
 
 #[cfg(test)]
