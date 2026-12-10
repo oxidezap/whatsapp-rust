@@ -14,10 +14,8 @@ use wacore::protocol::ProtocolNode;
 use wacore::protocol::retry::{MAX_RETRY_COUNT, MIN_RETRY_FOR_BASE_KEY_CHECK};
 use wacore::types::jid::JidExt;
 use wacore_binary::JidExt as _;
-#[cfg(test)]
-use wacore_binary::NodeContent;
 use wacore_binary::builder::NodeBuilder;
-use wacore_binary::{Jid, Node, OwnedNodeRef};
+use wacore_binary::{Jid, Node, NodeContent, OwnedNodeRef};
 use wacore_binary::{NodeContentRef, NodeRef};
 use waproto::whatsapp as wa;
 
@@ -1956,6 +1954,16 @@ impl Client {
                 .await;
         }
 
+        let comment_meta = if matches!(route, RetransmissionRoute::Group)
+            && let Some(key) = message
+                .enc_comment_message
+                .as_option()
+                .and_then(|comment| comment.target_message_key.as_option())
+        {
+            Some(self.comment_thread_meta(key).await?)
+        } else {
+            None
+        };
         let own = self.persistence_manager.get_device_snapshot();
         // WAWebUserUtils.isMeAccount checks both account and addressing mode.
         let requester_is_own_device = own
@@ -2097,6 +2105,10 @@ impl Client {
         }
         if let Some(kind) = scheduled {
             kind.apply_retry(&mut node);
+        }
+        if let (Some(meta), Some(NodeContent::Nodes(children))) = (comment_meta, &mut node.content)
+        {
+            children.push(meta);
         }
         let stanza = wacore::session_engine::publication::PreparedSignal::new(node).begin_commit();
 

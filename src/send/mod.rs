@@ -6179,6 +6179,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn encrypted_group_comment_and_retry_carry_the_thread_author_lid() {
+        let fixture = GroupSendFixture::new_lid(2).await;
+        let client = &fixture.client;
+        let group = &fixture.group;
+        let author_lid = &fixture.member;
+        let mapping = client.get_lid_pn_entry(author_lid).await.unwrap().unwrap();
+        let author_pn = Jid::pn_device(mapping.phone_number.as_ref(), 0);
+        let parent_id = "CAGPOST";
+        let secret = [0x6b; 32];
+        client
+            .persistence_manager
+            .backend()
+            .put_msg_secrets(vec![wacore::store::traits::MsgSecretEntry {
+                chat: group.to_non_ad_string().into(),
+                sender: author_pn.to_non_ad_string().into(),
+                msg_id: parent_id.into(),
+                secret,
+                expires_at: 0,
+                message_ts: 0,
+            }])
+            .await
+            .unwrap();
+        let parent = crate::MessageRef::new(
+            group,
+            crate::MessageId::new(parent_id).unwrap(),
+            Some(&author_pn),
+            false,
+        )
+        .unwrap();
+        let sent = client
+            .comments()
+            .send_text(&parent, "A reply")
+            .await
+            .unwrap();
+        let key = sent
+            .message
+            .enc_comment_message
+            .as_option()
+            .and_then(|comment| comment.target_message_key.as_option())
+            .unwrap();
+        assert_eq!(
+            key.participant.as_deref(),
+            Some(author_pn.to_string().as_str())
+        );
+
+        let initial = fixture.stanza(0).await;
+        let retry =
+            capture_message_retry(client, group, author_lid, sent.message_id.as_str()).await;
+        let initial_meta = initial.get().get_optional_child("meta").unwrap();
+        let retry_meta = retry.get_optional_child("meta").unwrap();
+        let (mut initial_meta, mut retry_meta) = (initial_meta.attrs(), retry_meta.attrs());
+        for (id, author) in [
+            (
+                initial_meta.optional_string("thread_msg_id"),
+                initial_meta.optional_jid("thread_msg_sender_jid"),
+            ),
+            (
+                retry_meta.optional_string("thread_msg_id"),
+                retry_meta.optional_jid("thread_msg_sender_jid"),
+            ),
+        ] {
+            assert_eq!(id.as_deref(), Some(parent_id));
+            assert_eq!(author.as_ref(), Some(author_lid));
+        }
+    }
+
+    #[tokio::test]
     async fn prepared_schedule_can_retry_after_a_prewrite_failure() {
         use crate::ScheduledAcknowledgement;
         use wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED;
