@@ -159,9 +159,19 @@ impl Client {
     /// [`PqSignalPolicy`]. Applies from the next upload or send.
     pub fn set_pq_signal_policy(&self, policy: PqSignalPolicy) {
         let follow = policy == PqSignalPolicy::FollowServer;
+        let was_following = self
+            .pq_follow_server
+            .load(std::sync::atomic::Ordering::Relaxed);
         self.pq_follow_server
             .store(follow, std::sync::atomic::Ordering::Relaxed);
-        self.ab_props().set_pq_interest(follow);
+        let props = self.ab_props();
+        props.set_pq_interest(follow);
+        if follow && !was_following {
+            // Props fetched while disabled discarded the PQ codes, and a
+            // delta fetch would never re-send them. Drop the seed so the
+            // next fetch, which the gates trigger, is a full one.
+            props.invalidate_seed();
+        }
     }
 
     /// Returns the configured [`PqSignalPolicy`].
@@ -186,6 +196,16 @@ impl Client {
             return PqGates::default();
         }
         let props = self.ab_props();
+        if !props.is_seeded() {
+            // Interest turned on after the seed fetch (or no fetch landed
+            // yet): fetch now, full because the seed was invalidated, so
+            // the reads below see the server's PQ values instead of the
+            // registry defaults forever.
+            if let Err(error) = self.fetch_props().await {
+                log::warn!("PQ gate props fetch failed, treating PQ as off: {error}");
+            }
+        }
+        let _pq_read = props.admit_pq_read();
         let keys_upload = props.is_enabled(abprops::PQ_KEYS_UPLOAD).await;
         if !keys_upload {
             return PqGates::default();

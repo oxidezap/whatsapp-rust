@@ -29,6 +29,21 @@ pub struct AbPropsCache {
     /// Retain the PQ gates' props too. Off by default so a classic-only
     /// client never materializes them; the PQ policy setter flips it.
     pq_interest: AtomicBool,
+    /// Gate reads admitted by the PQ policy check and still in flight. A
+    /// concurrent policy flip must not revoke their watched eligibility
+    /// mid-read (the debug assertion below would panic).
+    pq_reads: std::sync::atomic::AtomicU32,
+}
+
+/// Marks one admitted PQ gate read. Dropping it ends the admission.
+pub struct PqReadGuard<'a>(&'a AbPropsCache);
+
+impl Drop for PqReadGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .pq_reads
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// Codes of the PQ gate props, retained only under `pq_interest`.
@@ -127,12 +142,31 @@ impl AbPropsCache {
             extra_interest: RwLock::new(HashSet::new()),
             seeded: AtomicBool::new(false),
             pq_interest: AtomicBool::new(false),
+            pq_reads: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
     pub fn set_pq_interest(&self, on: bool) {
         self.pq_interest
             .store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Admit one PQ gate read already authorized by the policy check. The
+    /// guard keeps the PQ codes watch-eligible in debug builds until the
+    /// read finishes, even if the policy flips back meanwhile.
+    pub fn admit_pq_read(&self) -> PqReadGuard<'_> {
+        self.pq_reads
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        PqReadGuard(self)
+    }
+
+    /// Forget that a full response seeded the cache, so the next fetch is
+    /// a full one. The PQ setter uses this when interest turns on after
+    /// props were already fetched without the PQ codes: a delta would
+    /// never re-send the unchanged values the seed discarded.
+    pub fn invalidate_seed(&self) {
+        self.seeded
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// Serialize catalog fetches without holding the cache's state lock.
@@ -284,8 +318,9 @@ impl AbPropsCache {
         assert!(
             Self::is_builtin(prop.code)
                 || self.extra_interest.read().await.contains(&prop.code)
-                || (self.pq_interest.load(std::sync::atomic::Ordering::Acquire)
-                    && PQ_CODES.contains(&prop.code)),
+                || (PQ_CODES.contains(&prop.code)
+                    && (self.pq_interest.load(std::sync::atomic::Ordering::Acquire)
+                        || self.pq_reads.load(std::sync::atomic::Ordering::Acquire) > 0)),
             "AB prop {:?} (code {}) was read but is not watched, so the server's \
              value is discarded and this read always yields the registry default. \
              Add it to `WATCHED` in wacore/src/iq/props.rs, or call `watch()` \

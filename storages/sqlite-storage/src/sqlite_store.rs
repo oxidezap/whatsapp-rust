@@ -6937,7 +6937,14 @@ mod tests {
         let backend: Arc<dyn SignalStore> = store.clone();
         assert!(
             cache
-                .save_identity_durable(&anchor, &identity, backend.clone(), generation, &anchor)
+                .save_identity_durable(
+                    &anchor,
+                    &identity,
+                    backend.clone(),
+                    generation,
+                    &anchor,
+                    None
+                )
                 .await
                 .is_err()
         );
@@ -6958,7 +6965,7 @@ mod tests {
         }
         assert!(
             cache
-                .save_identity_durable(&anchor, &identity, backend, generation, &anchor)
+                .save_identity_durable(&anchor, &identity, backend, generation, &anchor, None)
                 .await
                 .unwrap()
                 .is_changed()
