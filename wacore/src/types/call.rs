@@ -333,6 +333,14 @@ pub struct IncomingCall {
     #[builder(default)]
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub call_ended: bool,
+    /// Why the already-ended offer ended: the `<offer>`'s `terminate_reason`, or the one on its
+    /// `<terminate_hint>` child when present (WA Web's offer parser reads the hint first).
+    /// `accepted_elsewhere`/`rejected_elsewhere` mean another of this account's devices dealt
+    /// with the call, so ingress surfaces [`CallEndedElsewhere`] instead of a missed call --
+    /// the same outcome the live `<terminate reason=...>` form produces. `None` on a live
+    /// offer and when the server attached no reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminate_reason: Option<String>,
     /// Seconds the stanza waited in the server's offline queue: the `<call>`
     /// wrapper's `e` attribute. WA Web reads it as a time and names the parsed
     /// value `queuedMs` (`WAWebVoipCallOfferStanzaParser`); it is not a
@@ -433,14 +441,19 @@ pub enum MissedReason {
     /// A `<terminate>` arrived for an incoming call we never answered (the peer gave up). Mirrors WA
     /// Web's "missed" call-log outcome for an unanswered call.
     Remote,
-    /// The offer arrived already marked ended (`is_call_ended="1"`), so it was never live here.
+    /// The offer arrived already marked ended (`is_call_ended="1"`), so it was never live here,
+    /// and its `terminate_reason` did not say another device dealt with it (that is
+    /// [`CallEndedElsewhere`]).
     Ended,
 }
 
-/// An incoming call we were ringing for was resolved on ANOTHER of our devices (multi-device): the
-/// caller dismissed this device with a `<terminate reason="accepted_elsewhere"|"rejected_elsewhere">`.
-/// Distinct from [`MissedCall`] (a genuinely unanswered call) so a consumer can render "answered on
-/// another device" instead of a missed call. Mirrors WA Web's AcceptedElsewhere / Rejected outcomes.
+/// An incoming call was resolved on ANOTHER of our devices (multi-device). Two wire forms carry
+/// the same fact: the caller dismisses a device we were ringing on with a
+/// `<terminate reason="accepted_elsewhere"|"rejected_elsewhere">`, or the offer itself arrives
+/// already ended (`is_call_ended="1"`) with that `terminate_reason` -- the record of a call
+/// another device dealt with while this one was offline. Distinct from [`MissedCall`] (a
+/// genuinely unanswered call) so a consumer can render "answered on another device" instead of
+/// a missed call. Mirrors WA Web's AcceptedElsewhere / Rejected outcomes.
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
 pub struct CallEndedElsewhere {
@@ -470,7 +483,7 @@ impl CallEndedElsewhere {
     }
 }
 
-/// Which terminal outcome another of our devices reached for a call we were ringing for.
+/// Which terminal outcome another of our devices reached for an incoming call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]

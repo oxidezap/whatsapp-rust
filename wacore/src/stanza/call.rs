@@ -10,7 +10,9 @@ use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{Jid, Node, NodeRef};
 
 use crate::time::from_secs;
-use crate::types::call::{CallAction, CallActionTag, CallAudioCodec, IncomingCall, VideoState};
+use crate::types::call::{
+    CallAction, CallActionTag, CallAudioCodec, ElsewhereOutcome, IncomingCall, VideoState,
+};
 
 #[derive(thiserror::Error)]
 #[non_exhaustive]
@@ -132,12 +134,24 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, Cal
 
     let is_offer = action_tag == CallActionTag::Offer;
     // WA Web's offer parser reads `is_call_ended` and its route marks such an offer stale, so it
-    // never rings (`WAWebVoipCallOfferStanzaParser`, `WAWebVoipIncomingOfferRoute`).
+    // never rings (`WAWebVoipCallOfferStanzaParser`, `WAWebVoipIncomingOfferRoute`). The same
+    // parser keeps the `terminate_reason` that says how the call ended -- on the <offer> itself,
+    // or on its <terminate_hint> child when one is present -- and WA Web's stale-offer call log
+    // maps `accepted_elsewhere` / `rejected_elsewhere` to those outcomes rather than missed
+    // (`WAWebVoipStaleOfferMissedCallFieldstats`). Dropping it would report a call another of
+    // this account's devices answered as missed, which the live <terminate> form avoids.
     let call_ended = is_offer
         && child
             .attrs()
             .optional_string("is_call_ended")
             .is_some_and(|value| value == "1");
+    let terminate_reason = call_ended
+        .then(|| match child.get_optional_child("terminate_hint") {
+            Some(hint) => hint.attrs().optional_string("terminate_reason"),
+            None => child.attrs().optional_string("terminate_reason"),
+        })
+        .flatten()
+        .map(|reason| reason.into_owned());
     let caller_username = if is_offer {
         child
             .attrs()
@@ -189,6 +203,7 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, Cal
         .maybe_timestamp(timestamp)
         .offline(offline)
         .call_ended(call_ended)
+        .maybe_terminate_reason(terminate_reason)
         .maybe_queued_secs(queued_secs)
         .action(action)
         .maybe_relay_latency(relay_latency)
@@ -778,6 +793,17 @@ pub const TERMINATE_REASON_ACCEPTED_ELSEWHERE: &str = "accepted_elsewhere";
 pub const TERMINATE_REASON_REJECTED_ELSEWHERE: &str = "rejected_elsewhere";
 pub const TERMINATE_REASON_TIMEOUT: &str = "timeout";
 pub const TERMINATE_REASON_GROUP_CALL_ENDED: &str = "group_call_ended";
+
+/// The elsewhere outcome a terminate reason names, if any. One table for both wire forms of the
+/// same fact -- a live `<terminate reason=...>` dismissing a ringing device and an already-ended
+/// offer's `terminate_reason` -- so the two can never drift into different call-log outcomes.
+pub fn elsewhere_outcome(reason: Option<&str>) -> Option<ElsewhereOutcome> {
+    match reason {
+        Some(TERMINATE_REASON_ACCEPTED_ELSEWHERE) => Some(ElsewhereOutcome::Accepted),
+        Some(TERMINATE_REASON_REJECTED_ELSEWHERE) => Some(ElsewhereOutcome::Rejected),
+        _ => None,
+    }
+}
 
 /// `<reject reason>` wire token for a device that cannot take the call - already in a call, or a
 /// companion that does not do voice at all. It is a statement about ONE DEVICE, not the callee's
@@ -2676,35 +2702,52 @@ mod tests {
     #[test]
     fn ended_offer_flag() {
         // An offer marked `is_call_ended="1"` is the record of a call that already ended. WA Web's
-        // offer parser reads the flag and its route never rings such an offer.
-        let ended_node = NodeBuilder::new("call")
-            .attr("from", fake_caller_lid())
-            .attr("id", "S")
-            .attr("t", "1766847151")
-            .children([offer_builder_base()
+        // offer parser reads the flag and its route never rings such an offer; it also keeps the
+        // `terminate_reason`, from the <offer> or its <terminate_hint> child, so ingress can tell
+        // a call another device answered from a missed one.
+        let parse = |offer: NodeBuilder| {
+            let node = NodeBuilder::new("call")
+                .attr("from", fake_caller_lid())
+                .attr("id", "S")
+                .attr("t", "1766847151")
+                .children([offer.build()])
+                .build();
+            parse_call_stanza(&as_ref(&node)).unwrap().unwrap()
+        };
+
+        let ended = parse(
+            offer_builder_base()
                 .attr("is_call_ended", "1")
-                .attr("terminate_reason", "accepted_elsewhere")
-                .build()])
-            .build();
-        assert!(
-            parse_call_stanza(&as_ref(&ended_node))
-                .unwrap()
-                .unwrap()
-                .call_ended
+                .attr("terminate_reason", "accepted_elsewhere"),
+        );
+        assert!(ended.call_ended);
+        assert_eq!(
+            ended.terminate_reason.as_deref(),
+            Some("accepted_elsewhere")
         );
 
-        let live_node = NodeBuilder::new("call")
-            .attr("from", fake_caller_lid())
-            .attr("id", "S")
-            .attr("t", "1766847151")
-            .children([offer_builder_base().build()])
-            .build();
-        assert!(
-            !parse_call_stanza(&as_ref(&live_node))
-                .unwrap()
-                .unwrap()
-                .call_ended
+        // WA Web reads the reason off <terminate_hint> when one is present, over the offer attr.
+        let hinted = parse(
+            offer_builder_base()
+                .attr("is_call_ended", "1")
+                .attr("terminate_reason", "timeout")
+                .children([NodeBuilder::new("terminate_hint")
+                    .attr("terminate_reason", "rejected_elsewhere")
+                    .build()]),
         );
+        assert_eq!(
+            hinted.terminate_reason.as_deref(),
+            Some("rejected_elsewhere")
+        );
+
+        let reasonless = parse(offer_builder_base().attr("is_call_ended", "1"));
+        assert!(reasonless.call_ended);
+        assert_eq!(reasonless.terminate_reason, None);
+
+        // A live offer carries no terminate reason, whatever attrs it happens to bear.
+        let live = parse(offer_builder_base().attr("terminate_reason", "accepted_elsewhere"));
+        assert!(!live.call_ended);
+        assert_eq!(live.terminate_reason, None);
     }
 
     #[test]
