@@ -1,7 +1,7 @@
 //! Post-quantum Noise handshake state machines (`XXkem-FS`, `IKkem-FS`,
 //! `XXkem-FSfallback`) using X25519 + FIPS 203 ML-KEM-512.
 //!
-//! Wire format matches WhatsApp Android `2.26.48.75`:
+//! Pattern identifiers reported for WhatsApp Android `2.26.48.75`:
 //! - `Noise_XXkem-FS_25519_MLKEM512_AESGCM_SHA256`
 //! - `Noise_IKkem-FS+X25519+MLKEM512+AESGCM256+SHA256`
 //! - `Noise_XXkem-FSfallback_25519_MLKEM512_AESGCM_SHA256`
@@ -12,11 +12,16 @@ use crate::handshake::{
 };
 use crate::state::NoiseCipher;
 use libcrux_ml_kem::mlkem512;
+#[cfg(not(miri))]
+use libcrux_ml_kem::mlkem512 as kem;
+// Miri cannot execute the x86 runtime feature detection in libcrux.
+#[cfg(miri)]
+use libcrux_ml_kem::mlkem512::portable as kem;
 use rand::RngExt;
 use wacore_libsignal::protocol::KeyPair;
 use waproto::protobuf::MessageField;
 use waproto::whatsapp::{self as wa, HandshakeMessage};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// FIPS 203 ML-KEM-512 encapsulation (public) key length in bytes.
 pub const MLKEM512_PUBLIC_KEY_LEN: usize = 800;
@@ -155,16 +160,36 @@ fn encapsulate_mlkem512_with_randomness(
     Zeroizing<[u8; MLKEM512_SHARED_SECRET_LEN]>,
 )> {
     let pk = mlkem512::MlKem512PublicKey::from(raw_public_key);
-    if !mlkem512::validate_public_key(&pk) {
+    if !kem::validate_public_key(&pk) {
         return Err(HandshakeError::Crypto(
             "Invalid ML-KEM-512 encapsulation key".into(),
         ));
     }
-    let (ct, ss) = mlkem512::encapsulate(&pk, randomness);
+    let (ct, ss) = kem::encapsulate(&pk, randomness);
     Ok((*ct.as_slice(), Zeroizing::new(ss)))
 }
 
-fn generate_ephemeral_mlkem512() -> (mlkem512::MlKem512PrivateKey, [u8; MLKEM512_PUBLIC_KEY_LEN]) {
+struct EphemeralKemPrivateKey(mlkem512::MlKem512PrivateKey);
+
+impl EphemeralKemPrivateKey {
+    fn decapsulate(
+        &self,
+        ciphertext: &[u8; MLKEM512_CIPHERTEXT_LEN],
+    ) -> Zeroizing<[u8; MLKEM512_SHARED_SECRET_LEN]> {
+        Zeroizing::new(kem::decapsulate(
+            &self.0,
+            &mlkem512::MlKem512Ciphertext::from(ciphertext),
+        ))
+    }
+}
+
+impl Drop for EphemeralKemPrivateKey {
+    fn drop(&mut self) {
+        self.0[0..mlkem512::MlKem512PrivateKey::len()].zeroize();
+    }
+}
+
+fn generate_ephemeral_mlkem512() -> (EphemeralKemPrivateKey, [u8; MLKEM512_PUBLIC_KEY_LEN]) {
     let mut seed = Zeroizing::new([0u8; 64]);
     rand::rng().fill(&mut *seed);
     generate_ephemeral_mlkem512_from_seed(*seed)
@@ -172,9 +197,9 @@ fn generate_ephemeral_mlkem512() -> (mlkem512::MlKem512PrivateKey, [u8; MLKEM512
 
 fn generate_ephemeral_mlkem512_from_seed(
     seed: [u8; 64],
-) -> (mlkem512::MlKem512PrivateKey, [u8; MLKEM512_PUBLIC_KEY_LEN]) {
-    let (priv_key, pub_key) = mlkem512::generate_key_pair(seed).into_parts();
-    (priv_key, *pub_key.as_slice())
+) -> (EphemeralKemPrivateKey, [u8; MLKEM512_PUBLIC_KEY_LEN]) {
+    let (priv_key, pub_key) = kem::generate_key_pair(seed).into_parts();
+    (EphemeralKemPrivateKey(priv_key), *pub_key.as_slice())
 }
 
 /// Completed PQ `XXkem-FS` or `XXkem-FSfallback` handshake outcome.
@@ -441,7 +466,7 @@ impl IkKemFsAwaitingServerHello {
 pub struct IkKemFsHandshakeState {
     noise: NoiseHandshake,
     ephemeral_kp: KeyPair,
-    ephemeral_kem_priv: Option<mlkem512::MlKem512PrivateKey>,
+    ephemeral_kem_priv: Option<EphemeralKemPrivateKey>,
     static_kp: KeyPair,
     server_static_pub: [u8; 32],
     server_mlkem512_pub: [u8; MLKEM512_PUBLIC_KEY_LEN],
@@ -590,10 +615,7 @@ impl IkKemFsHandshakeState {
 
         // <- kem_fs: decapsulate TLV 0x04 ciphertext with ephemeral ML-KEM-512 key
         let ct2 = decode_pq_ik_server_ciphertext_tlv(&ext_ct_tlv)?;
-        let ss2 = Zeroizing::new(mlkem512::decapsulate(
-            &eph_kem_priv,
-            &mlkem512::MlKem512Ciphertext::from(&ct2),
-        ));
+        let ss2 = eph_kem_priv.decapsulate(&ct2);
         noise.authenticate(&ct2);
         noise.mix_into_key(&ss2[..])?;
         drop(ss2);
@@ -717,7 +739,7 @@ mod tests {
 
     struct PqTestResponder {
         identity_kp: KeyPair,
-        kem_priv: mlkem512::MlKem512PrivateKey,
+        kem_priv: EphemeralKemPrivateKey,
         kem_pub: [u8; MLKEM512_PUBLIC_KEY_LEN],
         cert_chain_bytes: Vec<u8>,
     }
@@ -796,10 +818,7 @@ mod tests {
             let cf = msg.client_finish.into_option().unwrap();
             let ct: [u8; MLKEM512_CIPHERTEXT_LEN] =
                 cf.extended_ciphertext.unwrap().try_into().unwrap();
-            let ss = Zeroizing::new(mlkem512::decapsulate(
-                &self.kem_priv,
-                &mlkem512::MlKem512Ciphertext::from(&ct),
-            ));
+            let ss = self.kem_priv.decapsulate(&ct);
             nh.authenticate(&ct);
             nh.mix_into_key(&ss[..]).unwrap();
             drop(ss);
@@ -852,10 +871,7 @@ mod tests {
             let mut nh = NoiseHandshake::new(NOISE_PATTERN_IKKEM_FS, prologue).unwrap();
             nh.authenticate(self.identity_kp.public_key.public_key_bytes());
             nh.authenticate(&ce_pub);
-            let ss1 = Zeroizing::new(mlkem512::decapsulate(
-                &self.kem_priv,
-                &mlkem512::MlKem512Ciphertext::from(&ct1),
-            ));
+            let ss1 = self.kem_priv.decapsulate(&ct1);
             nh.authenticate(&ct1);
             nh.mix_into_key(&ss1[..]).unwrap();
             drop(ss1);
@@ -928,7 +944,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn xxkem_fs_round_trip_and_encrypted_transport() {
         let server = PqTestResponder::new();
         let client_static = KeyPair::generate(&mut rand::rng());
@@ -963,7 +978,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn ikkem_fs_round_trip_and_encrypted_transport() {
         let server = PqTestResponder::new();
         let client_static = KeyPair::generate(&mut rand::rng());
@@ -997,7 +1011,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn ikkem_fs_falls_back_to_xxkem_fs_fallback_on_rotated_keys() {
         let stale_server = PqTestResponder::new();
         let current_server = PqTestResponder::new();
@@ -1056,7 +1069,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn ikkem_fs_falls_back_when_only_mlkem_key_rotated() {
         let current_server = PqTestResponder::new();
         let (_, stale_kem_pub) = generate_ephemeral_mlkem512();
@@ -1107,7 +1119,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn xxkem_fs_second_read_is_rejected_and_first_finish_still_matches_server() {
         let server = PqTestResponder::new();
         let client_static = KeyPair::generate(&mut rand::rng());
@@ -1148,7 +1159,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn xxkem_fs_failed_read_is_terminal() {
         let server = PqTestResponder::new();
         let client_static = KeyPair::generate(&mut rand::rng());
@@ -1211,7 +1221,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn ikkem_fs_second_client_hello_build_is_rejected() {
         let server = PqTestResponder::new();
         let client_static = KeyPair::generate(&mut rand::rng());
@@ -1233,7 +1242,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn xxkem_fs_fallback_second_build_is_rejected_and_first_finish_still_matches() {
         let current_server = PqTestResponder::new();
         let (_, stale_kem_pub) = generate_ephemeral_mlkem512();
@@ -1294,7 +1302,6 @@ mod tests {
     // embedding either in full. libcrux-platform dispatches SIMD via x86
     // cpuid inline asm, which Miri cannot interpret, hence the ignore.
     #[test]
-    #[cfg_attr(miri, ignore)]
     fn mlkem512_matches_independent_fips203_vectors() {
         use sha2::{Digest, Sha256};
 
