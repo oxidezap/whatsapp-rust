@@ -1937,23 +1937,35 @@ async fn batched_identity_keys_ask_phone_numbers_only_under_their_lid_alias() {
 fn parked_identity_keys_are_single_use_epoch_bound_and_expiring() {
     let registry = AdvBootstrapRegistry::default();
     let primary = Jid::lid("100000000000330");
-    registry.park_identity_keys(Some(7), [(primary.clone(), [1u8; 32])]);
+    registry.park_identity_keys(
+        Some(7),
+        wacore::time::Instant::now(),
+        [(primary.clone(), [1u8; 32])],
+    );
     assert_eq!(
-        registry.take_parked_identity_key(&primary, Some(8)),
+        registry.take_parked_identity_key(&primary, Some(8), wacore::time::Instant::now()),
         None,
         "an epoch change discards the parked key"
     );
-    registry.park_identity_keys(Some(7), [(primary.clone(), [1u8; 32])]);
+    registry.park_identity_keys(
+        Some(7),
+        wacore::time::Instant::now(),
+        [(primary.clone(), [1u8; 32])],
+    );
     assert_eq!(
-        registry.take_parked_identity_key(&primary, Some(7)),
+        registry.take_parked_identity_key(&primary, Some(7), wacore::time::Instant::now()),
         Some([1u8; 32])
     );
     assert_eq!(
-        registry.take_parked_identity_key(&primary, Some(7)),
+        registry.take_parked_identity_key(&primary, Some(7), wacore::time::Instant::now()),
         None,
         "consumed once"
     );
-    registry.park_identity_keys(Some(7), [(primary.clone(), [2u8; 32])]);
+    registry.park_identity_keys(
+        Some(7),
+        wacore::time::Instant::now(),
+        [(primary.clone(), [2u8; 32])],
+    );
     registry
         .parked
         .lock()
@@ -1962,7 +1974,7 @@ fn parked_identity_keys_are_single_use_epoch_bound_and_expiring() {
         .unwrap()
         .expires_at = wacore::time::Instant::ZERO;
     assert_eq!(
-        registry.take_parked_identity_key(&primary, Some(7)),
+        registry.take_parked_identity_key(&primary, Some(7), wacore::time::Instant::now()),
         None,
         "past the TTL the key is discarded"
     );

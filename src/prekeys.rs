@@ -417,9 +417,9 @@ impl AdvBootstrapRegistry {
     fn park_identity_keys(
         &self,
         epoch: Option<u64>,
+        now: wacore::time::Instant,
         keys: impl IntoIterator<Item = (Jid, [u8; 32])>,
     ) {
-        let now = wacore::time::Instant::now();
         let mut parked = self.parked.lock().unwrap_or_else(|p| p.into_inner());
         // Expired entries nobody consumed must not accumulate across refreshes.
         parked.retain(|_, entry| entry.expires_at > now);
@@ -437,26 +437,33 @@ impl AdvBootstrapRegistry {
 
     /// Take a parked key once, only in the identity epoch that fetched it
     /// and inside its TTL. Anything else is discarded, never reused.
-    fn take_parked_identity_key(&self, primary: &Jid, epoch: Option<u64>) -> Option<[u8; 32]> {
+    fn take_parked_identity_key(
+        &self,
+        primary: &Jid,
+        epoch: Option<u64>,
+        now: wacore::time::Instant,
+    ) -> Option<[u8; 32]> {
         let entry = self
             .parked
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(primary)?;
-        (entry.epoch == epoch && entry.expires_at > wacore::time::Instant::now())
-            .then_some(entry.key)
+        (entry.epoch == epoch && entry.expires_at > now).then_some(entry.key)
     }
 
     /// Whether a usable parked answer already covers this primary, so an
     /// overlapping refresh does not spend a second batch on it.
-    fn has_parked_identity_key(&self, primary: &Jid, epoch: Option<u64>) -> bool {
+    fn has_parked_identity_key(
+        &self,
+        primary: &Jid,
+        epoch: Option<u64>,
+        now: wacore::time::Instant,
+    ) -> bool {
         self.parked
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(primary)
-            .is_some_and(|entry| {
-                entry.epoch == epoch && entry.expires_at > wacore::time::Instant::now()
-            })
+            .is_some_and(|entry| entry.epoch == epoch && entry.expires_at > now)
     }
 
     /// Join an account/generation flight, or become its leader until the returned lease drops.
@@ -953,7 +960,13 @@ impl Client {
                 let _query = self.adv_bootstrap().queries.acquire().await;
                 let chunk: Vec<Jid> = chunk
                     .iter()
-                    .filter(|target| !self.adv_bootstrap().has_parked_identity_key(target, epoch))
+                    .filter(|target| {
+                        !self.adv_bootstrap().has_parked_identity_key(
+                            target,
+                            epoch,
+                            self.runtime.monotonic_time(),
+                        )
+                    })
                     .cloned()
                     .collect();
                 if chunk.len() < 2 {
@@ -963,6 +976,7 @@ impl Client {
                     Ok(entries) => {
                         self.adv_bootstrap().park_identity_keys(
                             epoch,
+                            self.runtime.monotonic_time(),
                             entries.into_iter().filter_map(|entry| {
                                 // Only answers to members actually asked for park;
                                 // an unasked entry names no refresh member.
@@ -1005,6 +1019,7 @@ impl Client {
         if let Some(key) = self.adv_bootstrap().take_parked_identity_key(
             &primary.to_non_ad(),
             self.signal_cache.identity_continuity.primary_snapshot(),
+            self.runtime.monotonic_time(),
         ) {
             return Ok(key);
         }
