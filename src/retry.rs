@@ -1067,7 +1067,8 @@ struct PendingRetry {
 #[derive(Default)]
 pub(crate) struct PendingRetries {
     // Boxed lazily and dropped when empty: an idle client retains no table,
-    // only the owner counter.
+    // only the owner counter (the connected-retention gate measures this).
+    #[allow(clippy::box_collection)]
     entries: Option<Box<std::collections::HashMap<String, PendingRetry>>>,
     next_owner: u64,
 }
