@@ -1034,6 +1034,11 @@ impl Client {
     }
 }
 
+struct InboundDrain<F> {
+    work: F,
+    poll: fn(std::pin::Pin<&mut F>, &mut std::task::Context<'_>) -> std::task::Poll<bool>,
+}
+
 impl Client {
     fn enqueue_inbound_commit(
         &self,
@@ -1660,6 +1665,16 @@ impl Client {
         }
     }
 
+    // Bind the poll function here so downstream shutdown callers share the
+    // SDK's Signal flush code while keeping the future in the caller's frame.
+    #[inline(never)]
+    fn inbound_drain(self: &Arc<Self>) -> InboundDrain<impl Future<Output = bool> + '_> {
+        InboundDrain {
+            work: self.flush_inbound_commits_under_permit(false, None, None),
+            poll: Future::poll,
+        }
+    }
+
     /// [`flush_inbound_commits_under_permit`](Self::flush_inbound_commits_under_permit)
     /// with a deadline, for pre-close receipt gating: a stalled permit holder
     /// or a hung hook must not wedge disconnect/reconnect. On timeout (or a
@@ -1670,13 +1685,13 @@ impl Client {
         self: &Arc<Self>,
         limit: std::time::Duration,
     ) -> DrainOutcome {
-        match wacore::runtime::timeout(
-            &*self.runtime,
-            limit,
-            self.flush_inbound_commits_under_permit(false, None, None),
-        )
-        .await
-        {
+        let outcome = {
+            let InboundDrain { work, poll } = self.inbound_drain();
+            let mut work = std::pin::pin!(work);
+            let drain = std::future::poll_fn(move |cx| poll(work.as_mut(), cx));
+            wacore::runtime::timeout(&*self.runtime, limit, drain).await
+        };
+        match outcome {
             Ok(true) => DrainOutcome::Completed,
             Ok(false) => DrainOutcome::Failed,
             Err(_) => {
