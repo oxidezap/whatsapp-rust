@@ -2,7 +2,7 @@
 
 use super::lifecycle::{ConflictKind, ProtocolTerminalReason};
 use super::*;
-use crate::client::{PhashWaiter, ResponseWaiter, StreamedResponse};
+use crate::client::{PhashWaiter, ResponseWaiter, StatusSkdmWaiter, StreamedResponse};
 use wacore::net::DisconnectReason;
 use wacore::stanza::wire_tags::StanzaTag;
 
@@ -950,8 +950,10 @@ impl Client {
                     subsystem::on_response(self, nr);
                     sink(StreamedResponse::Node(&node));
                 }
-                ResponseWaiter::Phash(_) | ResponseWaiter::GroupPhash(_, _) => {
-                    warn!(target: "Client/IQ", "IQ id collided with a pending phash waiter; dropping the phash check");
+                ResponseWaiter::Phash(_)
+                | ResponseWaiter::GroupPhash(_, _)
+                | ResponseWaiter::StatusSkdm(_) => {
+                    warn!(target: "Client/IQ", "IQ id collided with a pending ack waiter; dropping it");
                 }
             }
             return;
@@ -2522,6 +2524,7 @@ impl Client {
             ResponseWaiter::GroupPhash(waiter, devices) => {
                 self.check_phash_against_ack(node.get(), waiter, Some(devices), None)
             }
+            ResponseWaiter::StatusSkdm(waiter) => self.settle_status_skdm_ack(node.get(), waiter),
             ResponseWaiter::Stream(_) => Self::warn_ack_for_stream_waiter(),
         }
         true
@@ -2551,6 +2554,7 @@ impl Client {
             ResponseWaiter::GroupPhash(waiter, devices) => {
                 self.check_phash_against_ack(node.get(), waiter, Some(devices), None)
             }
+            ResponseWaiter::StatusSkdm(waiter) => self.settle_status_skdm_ack(node.get(), waiter),
             ResponseWaiter::Stream(_) => Self::warn_ack_for_stream_waiter(),
         }
         true
@@ -2592,6 +2596,57 @@ impl Client {
             return None;
         }
         node.attrs().optional_jid("from")
+    }
+
+    /// Settle a status SKDM waiter on its ack: a clean ack marks the
+    /// recipients warm, a nack leaves them cold so the next status
+    /// redistributes. The marking runs under the distribution lock the send
+    /// held, so it cannot interleave with a concurrent status send's target
+    /// resolution or another ack's marking.
+    fn settle_status_skdm_ack(
+        self: &Arc<Self>,
+        node: &wacore_binary::NodeRef<'_>,
+        waiter: StatusSkdmWaiter,
+    ) {
+        if node.get_attr("error").is_some() || node.get_attr("code").is_some() {
+            // The nack is already logged by take_ack_waiter; nothing was
+            // marked, so there is nothing to roll back.
+            return;
+        }
+        if self.connection_generation.load(Ordering::Acquire) != waiter.connection_generation {
+            return;
+        }
+        let client = Arc::clone(self);
+        self.runtime.spawn_detached(Box::pin(async move {
+            let status = Jid::status_broadcast();
+            let _distribution_guard = client.group_distribution_lock(&status).await;
+            if client.connection_generation.load(Ordering::Acquire) != waiter.connection_generation
+            {
+                return;
+            }
+            // A rotation since the send replaced the chain these recipients
+            // received; marking them now would hide the missing key.
+            let snapshot = client.persistence_manager.get_device_snapshot();
+            let Some(own_lid) = snapshot.lid.as_ref() else {
+                return;
+            };
+            if client.own_sender_chain(&status.to_string(), own_lid).await != Some(waiter.chain) {
+                return;
+            }
+            // A retry receipt since the write marked a recipient cold for
+            // repair; this older ack must not overwrite that forget.
+            if client.response_waiters_guard().status_forget_epoch() != waiter.forget_epoch {
+                return;
+            }
+            client
+                .update_sender_key_devices(
+                    &status.to_string(),
+                    &waiter.devices,
+                    waiter.topology_generation,
+                    Some(&waiter.group_info),
+                )
+                .await;
+        }));
     }
 
     pub(crate) fn check_scheduled_phash(

@@ -5001,6 +5001,157 @@ mod mark_full_distribution_list {
         );
     }
 
+    /// The send-level half of the primary gate: a primary that cannot
+    /// receive its SKDM fails the whole prepare, typed, instead of the
+    /// stanza going out undecipherable for that user — and it keeps failing
+    /// on the next attempt rather than being quietly treated as warm.
+    #[tokio::test]
+    async fn primary_required_fails_the_send_when_a_primary_gets_no_skdm() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let own_jid: Jid = "559900000000@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "100000000000000@lid".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+        let b_companion: Jid = "559933334444:12@s.whatsapp.net".parse().unwrap();
+
+        let (mut ss, mut is) = established_stores(&a).await;
+        let mut sks = MemSenderKeyStore::default();
+        let mut pks = UnusedPreKeyStore;
+        let spks = UnusedSignedPreKeyStore;
+        let mut stores = SignalStores {
+            sender_key_store: &mut sks,
+            session_store: &mut ss,
+            identity_store: &mut is,
+            prekey_store: &mut pks,
+            signed_prekey_store: &spks,
+        };
+        let resolver = MockSendContextResolver::new();
+        let group_info = GroupRoutingInfo::new(
+            vec![own_jid.to_non_ad(), a.to_non_ad(), b_primary.to_non_ad()],
+            AddressingMode::Pn,
+        );
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+
+        for attempt in 0..2 {
+            let result = prepare_group_stanza(
+                &TokioTestRuntime,
+                &mut stores,
+                &resolver,
+                GroupStanzaRequest {
+                    group: &group_info,
+                    own_jid: &own_jid,
+                    own_lid: &own_lid,
+                    account: None,
+                    to: &group,
+                    message: &msg,
+                    message_id: "PRIMARYREQUIRED",
+                    force_distribution: false,
+                    distribution_targets: Some(vec![
+                        a.clone(),
+                        b_primary.clone(),
+                        b_companion.clone(),
+                    ]),
+                    distribution_policy: SenderKeyDistributionPolicy::PrimaryRequired,
+                    phash_devices: None,
+                    edit: None,
+                    extra_nodes: &[],
+                    pre_encoded: None,
+                },
+            )
+            .await;
+            let Err(error) = result else {
+                panic!("attempt {attempt}: an unkeyed primary must fail the send");
+            };
+            let GroupStanzaError::RequiredDistribution(failure) = &error else {
+                panic!("attempt {attempt}: the failure stays typed for stale-user repair: {error}");
+            };
+            assert!(
+                matches!(
+                    failure.cause(),
+                    RequiredDistributionCause::PrimaryIncomplete {
+                        encrypted: 1,
+                        required: 2
+                    }
+                ),
+                "attempt {attempt}: the cause names the primary shortfall: {}",
+                failure.cause()
+            );
+        }
+    }
+
+    /// The other half: a companion's failure alone does not fail the send,
+    /// and the companion keeps its markHasSenderKey marking.
+    #[tokio::test]
+    async fn primary_required_lets_a_failed_companion_through() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let own_jid: Jid = "559900000000@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "100000000000000@lid".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+        let b_companion: Jid = "559933334444:12@s.whatsapp.net".parse().unwrap();
+
+        let (mut ss, mut is) = established_stores_for(&[&a, &b_primary]).await;
+        let mut sks = MemSenderKeyStore::default();
+        let mut pks = UnusedPreKeyStore;
+        let spks = UnusedSignedPreKeyStore;
+        let mut stores = SignalStores {
+            sender_key_store: &mut sks,
+            session_store: &mut ss,
+            identity_store: &mut is,
+            prekey_store: &mut pks,
+            signed_prekey_store: &spks,
+        };
+        let resolver = MockSendContextResolver::new();
+        let group_info = GroupRoutingInfo::new(
+            vec![own_jid.to_non_ad(), a.to_non_ad(), b_primary.to_non_ad()],
+            AddressingMode::Pn,
+        );
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+
+        let prepared = prepare_group_stanza(
+            &TokioTestRuntime,
+            &mut stores,
+            &resolver,
+            GroupStanzaRequest {
+                group: &group_info,
+                own_jid: &own_jid,
+                own_lid: &own_lid,
+                account: None,
+                to: &group,
+                message: &msg,
+                message_id: "COMPANIONONLY",
+                force_distribution: false,
+                distribution_targets: Some(vec![a.clone(), b_primary.clone(), b_companion.clone()]),
+                distribution_policy: SenderKeyDistributionPolicy::PrimaryRequired,
+                phash_devices: None,
+                edit: None,
+                extra_nodes: &[],
+                pre_encoded: None,
+            },
+        )
+        .await
+        .expect("a companion failure alone must not fail the send");
+
+        let marked: HashSet<String> = prepared
+            .skdm_devices
+            .iter()
+            .map(|j| j.to_string())
+            .collect();
+        assert!(marked.contains(&b_primary.to_string()));
+        assert!(
+            marked.contains(&b_companion.to_string()),
+            "the failed companion keeps its marking, as in WA Web"
+        );
+    }
+
     /// What a device the server returns no bundle for costs, measured on both
     /// halves: it gets no SKDM, and it produces no refresh signal either, since
     /// `stale_users_for` only reports users once a device came back 406. So the
