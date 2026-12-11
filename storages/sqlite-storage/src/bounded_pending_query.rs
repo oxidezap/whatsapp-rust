@@ -1,7 +1,7 @@
 use diesel::query_builder::{AstPass, Query, QueryFragment, QueryId};
 use diesel::query_dsl::RunQueryDsl;
 use diesel::result::QueryResult;
-use diesel::sql_types::{BigInt, Integer, Text, Untyped};
+use diesel::sql_types::{BigInt, Binary, Integer, Nullable, Text};
 use diesel::sqlite::Sqlite;
 
 #[derive(Debug)]
@@ -23,8 +23,10 @@ impl QueryId for BoundedPendingQuery<'_> {
     const HAS_STATIC_QUERY_ID: bool = true;
 }
 
+pub(crate) type PendingPayloadSql = (Nullable<BigInt>, Nullable<Binary>);
+
 impl Query for BoundedPendingQuery<'_> {
-    type SqlType = Untyped;
+    type SqlType = PendingPayloadSql;
 }
 
 impl<Conn> RunQueryDsl<Conn> for BoundedPendingQuery<'_> {}
@@ -66,7 +68,7 @@ impl QueryId for BoundedPendingSenders<'_> {
     const HAS_STATIC_QUERY_ID: bool = true;
 }
 impl Query for BoundedPendingSenders<'_> {
-    type SqlType = Untyped;
+    type SqlType = Nullable<Text>;
 }
 impl<Conn> RunQueryDsl<Conn> for BoundedPendingSenders<'_> {}
 impl QueryFragment<Sqlite> for BoundedPendingSenders<'_> {
