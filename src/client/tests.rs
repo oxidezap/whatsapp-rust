@@ -6428,7 +6428,7 @@ fn phash_waiter_sweep_drops_only_entries_that_lived_through_a_sweep() {
 
     // One sweep is not enough: the waiter registered in the current epoch is
     // still within its window, so an ack in flight is not discarded early.
-    map.drop_expired_phash();
+    map.drop_expired_ack_waiters();
     assert!(
         map.remove("first").is_some(),
         "a waiter must survive the sweep of the epoch it registered in"
@@ -6437,8 +6437,8 @@ fn phash_waiter_sweep_drops_only_entries_that_lived_through_a_sweep() {
     // Registered before a sweep, then swept again: now it is stale.
     let epoch = map.current_epoch();
     map.insert("stale".to_string(), waiter(epoch));
-    map.drop_expired_phash();
-    map.drop_expired_phash();
+    map.drop_expired_ack_waiters();
+    map.drop_expired_ack_waiters();
     assert!(
         map.remove("stale").is_none(),
         "a waiter that lived through a full sweep must be dropped"

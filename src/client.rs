@@ -1676,6 +1676,9 @@ pub(crate) enum ResponseWaiter {
     /// Compare the server's `phash` against ours; act only if they differ.
     Phash(PhashWaiter),
     GroupPhash(PhashWaiter, crate::send::group_repair::GroupSendSnapshot),
+    /// A status stanza carrying an SKDM: the recipients are marked warm only
+    /// once the server acks, never on the write. See [`StatusSkdmWaiter`].
+    StatusSkdm(StatusSkdmWaiter),
     /// Consume the response on the read loop as it is decoded, so a response
     /// larger than the heap can afford as a tree never becomes one. See
     /// [`Client::execute_streaming`].
@@ -1708,6 +1711,27 @@ pub(crate) struct PhashWaiter {
     /// before registration, while reading a fresh clock here is what the send
     /// clock budget forbids. Surviving one full sweep is the trigger, so the
     /// window is one keepalive tick (15 to 30 s) instead of the old fixed 10 s.
+    pub(crate) registered_epoch: u64,
+}
+
+/// The SKDM recipients of one status stanza, held until its ack lands.
+///
+/// Status carries no phash, so there is nothing to compare inline: the ack
+/// itself is the verdict. WA Web's `WAWebEncryptAndSendStatusMsg` awaits it
+/// and only then calls `markStatusHasSenderKey`, throwing
+/// `StatusServerRejectedError` on a nack instead. Marking on the write would
+/// leave a nacked stanza's recipients warm without the key, and no later
+/// status would redistribute to them. Registered only when the stanza
+/// actually distributes, so a warm status send retains nothing; expiry rides
+/// the same sweep as the phash waiters, and an expired entry simply leaves
+/// the recipients cold for the next send to redistribute.
+pub(crate) struct StatusSkdmWaiter {
+    pub(crate) devices: Vec<Jid>,
+    pub(crate) topology_generation: u64,
+    pub(crate) group_info: Arc<GroupRoutingInfo>,
+    /// The connection the stanza went out on: a reconnect before the ack
+    /// means the verdict, if it ever arrives, belongs to a dead socket.
+    pub(crate) connection_generation: u64,
     pub(crate) registered_epoch: u64,
 }
 
@@ -1802,19 +1826,20 @@ impl ResponseWaiterMap {
         self.sweep_epoch
     }
 
-    /// Drop phash waiters that lived through a whole sweep without their ack.
+    /// Drop ack waiters that lived through a whole sweep without their ack.
     ///
     /// Runs on the keepalive tick, before the recent-activity early return: a
     /// connection with steady inbound traffic skips the ping entirely, and
     /// sweeping only inside the ping would let lost acks accumulate for as long
     /// as traffic keeps flowing. The map is also what makes keepalive treat the
     /// connection as "IQs pending", so a stranded waiter silences pings.
-    pub(crate) fn drop_expired_phash(&mut self) {
+    pub(crate) fn drop_expired_ack_waiters(&mut self) {
         let epoch = self.sweep_epoch;
         self.entries.retain(|_, waiter| match waiter {
             ResponseWaiter::Phash(waiter) | ResponseWaiter::GroupPhash(waiter, _) => {
                 waiter.registered_epoch >= epoch
             }
+            ResponseWaiter::StatusSkdm(waiter) => waiter.registered_epoch >= epoch,
             ResponseWaiter::Iq(_) | ResponseWaiter::Stream(_) => true,
         });
         self.sweep_epoch = self.sweep_epoch.wrapping_add(1);

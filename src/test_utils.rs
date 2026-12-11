@@ -1044,7 +1044,9 @@ pub(crate) async fn answer_iq(
         // This fixture already holds a tree, so use the same replay delivery
         // as the receive path does for streaming IQs with a raw observer.
         ResponseWaiter::Stream(sink) => sink(StreamedResponse::Node(&delivered)),
-        ResponseWaiter::Phash(_) | ResponseWaiter::GroupPhash(_, _) => {
+        ResponseWaiter::Phash(_)
+        | ResponseWaiter::GroupPhash(_, _)
+        | ResponseWaiter::StatusSkdm(_) => {
             panic!("answer_iq received a message acknowledgement waiter for {request_id}");
         }
     }

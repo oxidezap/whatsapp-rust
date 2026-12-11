@@ -517,6 +517,31 @@ impl Client {
         );
     }
 
+    /// Register the SKDM recipients of a status stanza until its ack lands.
+    ///
+    /// The read loop marks them warm on a clean ack and drops them on a nack,
+    /// so the send itself never marks. See [`StatusSkdmWaiter`].
+    pub(crate) fn register_status_skdm_waiter(
+        &self,
+        message_id: &str,
+        devices: Vec<Jid>,
+        topology_generation: u64,
+        group_info: Arc<GroupRoutingInfo>,
+    ) {
+        let mut waiters = self.response_waiters_guard();
+        let registered_epoch = waiters.current_epoch();
+        waiters.insert(
+            message_id.to_string(),
+            ResponseWaiter::StatusSkdm(StatusSkdmWaiter {
+                devices,
+                topology_generation,
+                group_info,
+                connection_generation: self.connection_generation.load(Ordering::Acquire),
+                registered_epoch,
+            }),
+        );
+    }
+
     /// Creates a normalized ChatMessageId by resolving PN to LID JIDs.
     pub(crate) async fn make_chat_message_id(&self, chat: &Jid, id: &str) -> ChatMessageId {
         // Resolve chat JID to LID if possible
