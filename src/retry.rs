@@ -966,6 +966,51 @@ fn validate_retry_prekey_presence(
     Ok(())
 }
 
+/// Every bundle rejection that needs no store or network access, checked
+/// before the resend token is spent so a malformed bundle cannot starve a
+/// later valid receipt. Installation re-derives the same parts after
+/// admission; the parse is bounded by the stanza size.
+fn validate_retry_key_bundle_shape(
+    node: &NodeRef<'_>,
+    keys_node: &NodeRef<'_>,
+    requester: &Jid,
+    is_fbid_bot_retry: bool,
+) -> Result<(), RetryKeyBundleError> {
+    validate_retry_prekey_presence(keys_node, is_fbid_bot_retry)?;
+    if wacore::protocol::retry::extract_registration_id_from_node_ref(node).unwrap_or(0) == 0 {
+        return Err(RetryKeyBundleError::InvalidRegistrationId);
+    }
+    let identity_bytes = keys_node
+        .get_optional_child("identity")
+        .and_then(get_bytes_content_ref)
+        .ok_or(RetryKeyBundleError::MissingIdentityKey)?;
+    PublicKey::from_djb_public_key_bytes(identity_bytes)
+        .map_err(wacore::libsignal::protocol::SignalProtocolError::from)?;
+    if requester.device != 0
+        && keys_node
+            .get_optional_child("device-identity")
+            .and_then(get_bytes_content_ref)
+            .is_none()
+    {
+        return Err(RetryKeyBundleError::CompanionOmitsDeviceIdentity);
+    }
+    if let Some(key_ref) = keys_node.get_optional_child("key") {
+        let prekey_node = OneTimePreKeyNode::try_from_node_ref(key_ref)?;
+        PublicKey::from_djb_public_key_bytes(&prekey_node.public_bytes)
+            .map_err(wacore::libsignal::protocol::SignalProtocolError::from)?;
+    }
+    let skey_ref = keys_node
+        .get_optional_child("skey")
+        .ok_or(RetryKeyBundleError::MissingSignedPreKey)?;
+    let signed_prekey = SignedPreKeyNode::try_from_node_ref(skey_ref)?;
+    PublicKey::from_djb_public_key_bytes(&signed_prekey.public_bytes)
+        .map_err(wacore::libsignal::protocol::SignalProtocolError::from)?;
+    if signed_prekey.signature.len() != 64 {
+        return Err(RetryKeyBundleError::InvalidSignatureLength);
+    }
+    Ok(())
+}
+
 // No retry_count in the key: concurrent receipts for the same participant must
 // serialize, otherwise two session-repair calls race on session state.
 fn is_own_account(device: &wacore::store::Device, jid: &Jid) -> bool {
@@ -1847,12 +1892,17 @@ impl Client {
         // without repair; only another eligible receipt recovers it.
         let rate_admission = lookup.found(is_history_bundle);
         // A bundle that will be rejected must not spend the token a later
-        // valid receipt needs; presence is the pure part of that verdict.
+        // valid receipt needs; shape is the pure part of that verdict.
         if let Some(keys_node) = nr.get_optional_child("keys")
-            && validate_retry_prekey_presence(&keys_node, info.is_fbid_bot_retry).is_err()
+            && let Err(error) = validate_retry_key_bundle_shape(
+                nr,
+                &keys_node,
+                &info.requester,
+                info.is_fbid_bot_retry,
+            )
         {
             log::warn!(
-                "Key bundle present but rejected for {}: missing one-time prekey — aborting retry resend",
+                "Key bundle present but rejected for {}: {error} — aborting retry resend",
                 info.requester.observe()
             );
             return Ok(());
@@ -5123,19 +5173,23 @@ mod tests {
             .await;
         client.set_resend_rate_limit(1, 0);
 
-        let malformed = NodeBuilder::new("keys").build();
-        drive_retry(
-            &client,
-            &group,
-            Some(&participant),
-            "MALFORMEDKEYS001",
-            "2",
-            false,
-            [malformed],
-        )
-        .await
-        .unwrap();
-        assert_eq!(client.stats().resends_throttled, 0);
+        // No one-time prekey, then a full bundle without its registration:
+        // both are rejected before the token is spent.
+        let [_, keys] = retry_key_bundle_children();
+        for malformed in [NodeBuilder::new("keys").build(), keys] {
+            drive_retry(
+                &client,
+                &group,
+                Some(&participant),
+                "MALFORMEDKEYS001",
+                "2",
+                false,
+                [malformed],
+            )
+            .await
+            .unwrap();
+            assert_eq!(client.stats().resends_throttled, 0);
+        }
 
         // The token is still there for a valid receipt (its resend has no
         // transport here, but it must not be throttled).
