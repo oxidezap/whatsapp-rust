@@ -3519,6 +3519,50 @@ async fn test_stream_error_503_keeps_reconnect() {
         !client.expected_session_disconnect(Ordering::Relaxed),
         "503 must not mark the disconnect as expected (auto-reconnect path)"
     );
+    assert!(
+        client.connection_shutdown_signal().is_fired(),
+        "503 must close the socket itself (WA Web CLOSE_SOCKET for 500..600), \
+         not wait for a teardown that may never come"
+    );
+}
+
+/// Every 5xx outside 515/516 closes the socket; the penalty for a repeated
+/// 429 on one connection is paid once.
+#[tokio::test]
+async fn test_stream_error_500_closes_and_429_penalty_dedupes_per_generation() {
+    let client = create_offline_sync_test_client().await;
+    client.set_logged_in_for_test(true, Ordering::Relaxed);
+    let node = NodeBuilder::new("stream:error").attr("code", "500").build();
+    client.handle_stream_error(&node.as_node_ref()).await;
+    assert!(
+        client.connection_shutdown_signal().is_fired(),
+        "500 must close the socket"
+    );
+    assert!(
+        !client.expected_session_disconnect(Ordering::Relaxed),
+        "500 reconnect owes its backoff, not the expected-disconnect fast path"
+    );
+
+    let client = create_offline_sync_test_client().await;
+    client.set_logged_in_for_test(true, Ordering::Relaxed);
+    let before = client.reconnect_errors(Ordering::Relaxed);
+    let node = NodeBuilder::new("stream:error").attr("code", "429").build();
+    client.handle_stream_error(&node.as_node_ref()).await;
+    client.handle_stream_error(&node.as_node_ref()).await;
+    client.handle_stream_error(&node.as_node_ref()).await;
+    assert_eq!(
+        client.reconnect_errors(Ordering::Relaxed),
+        before + 5,
+        "repeated 429 on one connection pays the penalty once"
+    );
+    // The next connection re-arms it.
+    client.connection_generation.fetch_add(1, Ordering::Relaxed);
+    client.handle_stream_error(&node.as_node_ref()).await;
+    assert_eq!(
+        client.reconnect_errors(Ordering::Relaxed),
+        before + 10,
+        "a 429 on the next connection pays again"
+    );
 }
 
 /// A desynced read counter fails every frame, ping replies included. One

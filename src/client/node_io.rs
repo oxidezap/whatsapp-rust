@@ -2893,7 +2893,7 @@ impl Client {
     pub(crate) async fn handle_stream_error(&self, node: &wacore_binary::NodeRef<'_>) {
         wacore::telemetry::stream_error();
         // is_logged_in handling: opt-in branches (515/516/401/409/conflict) clear it
-        // in the disconnect block below; 429/503 clear it inline because the server
+        // in the disconnect block below; 429/5xx clear it inline because the server
         // explicitly rejected the session and outgoing sends should bail fast; the
         // unknown/code-less catch-all keeps it true so is_fully_ready()-gated work
         // (notably prekey uploads) survives ack-shaped routing errors.
@@ -3008,7 +3008,19 @@ impl Client {
                         "Got 429 stream error (rate limited). Will auto-reconnect with extended backoff."
                     );
                     self.invalidate_session_authentication();
-                    self.apply_reconnect_penalty(5);
+                    // Once per connection: repeats of the same stanza on a
+                    // dying socket are one rate-limit signal, not five.
+                    let stamp = self
+                        .connection_generation
+                        .load(Ordering::Acquire)
+                        .saturating_add(1);
+                    if self
+                        .rate_limit_penalty_generation
+                        .fetch_max(stamp, Ordering::AcqRel)
+                        < stamp
+                    {
+                        self.apply_reconnect_penalty(5);
+                    }
                     // Not fidelity: WA Web (Handle/StreamError.js) special-cases
                     // only 500..600, so 429 is indistinguishable from any other
                     // reconnect there — survivable because a human watches the UI.
@@ -3023,10 +3035,14 @@ impl Client {
                     ));
                 }
                 "503" => {
-                    // Server is going down/restarting: mark logged-out so sends fail
-                    // fast against the soon-to-die socket. Auto-reconnect handles recovery.
-                    info!("Got 503 service unavailable, will auto-reconnect.");
+                    // Server is going down/restarting: mark logged-out so sends
+                    // fail fast, and close the socket ourselves instead of
+                    // waiting for a teardown that may never come — WA Web
+                    // returns CLOSE_SOCKET for 500..600 outside 515/516. Not
+                    // an expected disconnect: the reconnect owes its backoff.
+                    info!("Got 503 service unavailable, closing socket to auto-reconnect.");
                     self.invalidate_session_authentication();
+                    should_disconnect = true;
                 }
                 _ => {
                     // Server wraps per-stanza routing failures in <stream:error> without a
@@ -3038,7 +3054,19 @@ impl Client {
                     // WA Web (StreamError.js) knows <stream:error><ack/> (type "ack");
                     // name it instead of "Unknown". Root cause is usually an un-acked
                     // offline stanza; the server's <xmlstreamend/> drives the reconnect.
-                    if node.get_optional_child("xml-not-well-formed").is_some() {
+                    if code
+                        .parse::<u32>()
+                        .is_ok_and(|code| (500..600).contains(&code))
+                    {
+                        // 515/516 have their own arms above; every other 5xx
+                        // is WA Web's CLOSE_SOCKET range. Code-less and
+                        // ack-shaped errors below stay informational — closing
+                        // on those is a reconnect-storm trade-off with no
+                        // evidence the server holds the socket open.
+                        warn!("Stream error {code}: closing socket to recycle the stream");
+                        self.invalidate_session_authentication();
+                        should_disconnect = true;
+                    } else if node.get_optional_child("xml-not-well-formed").is_some() {
                         // WA Web (Handle/StreamError.js): "bad xml, closing socket"
                         // → CLOSE_SOCKET. A malformed frame desyncs the stream, so
                         // recycle the socket proactively instead of keeping the
@@ -3070,9 +3098,10 @@ impl Client {
             }
         }
 
-        // Single is_logged_in clear + transport disconnect for every opt-in branch
-        // (515/516/401/409 and conflict). 429/503/unknown fall through so the
-        // socket layer notices a real teardown without us forcing one.
+        // Single is_logged_in clear + transport disconnect for every opt-in
+        // branch (515/516/401/409, conflict, 5xx, xml-not-well-formed). 429
+        // and unknown/ack-shaped errors fall through so the socket layer
+        // notices a real teardown without us forcing one.
         if should_disconnect {
             self.invalidate_session_authentication();
             let transport_opt = self.transport.lock().await.clone();
