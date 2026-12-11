@@ -8569,9 +8569,7 @@ mod tests {
                 retry_count,
                 has_keys,
                 receipt: make_test_receipt("120363000000000001@g.us"),
-                node: crate::test_utils::node_to_owned_ref(
-                    &NodeBuilder::new("receipt").build(),
-                ),
+                node: crate::test_utils::node_to_owned_ref(&NodeBuilder::new("receipt").build()),
             }
         }
         let mut pending = PendingRetries::default();
