@@ -143,6 +143,12 @@ pub fn select_pattern(
     HandshakePattern::Ik(chain.leaf.key)
 }
 
+/// Coalesced bytes are the rare path; boxing keeps every handshake and
+/// read-loop future that carries them at one word instead of a `Bytes`.
+fn boxed_buffered(buffered: bytes::Bytes) -> Option<Box<bytes::Bytes>> {
+    (!buffered.is_empty()).then(|| Box::new(buffered))
+}
+
 /// `server_cert_chain` is `Some` for an XX / XX-fallback chain whose
 /// signatures were actually checked, and `None` for IK Continue (on-disk
 /// cache stays authoritative) or a bypass-accepted chain (nothing trusted
@@ -155,7 +161,7 @@ pub struct HandshakeSuccess {
     /// decoder before processing further transport events: on a byte-stream
     /// transport the first encrypted frame can arrive coalesced with the
     /// ServerHello, and dropping it desyncs the read counter for good.
-    pub buffered_bytes: bytes::Bytes,
+    pub buffered_bytes: Option<Box<bytes::Bytes>>,
 }
 
 #[cfg_attr(
@@ -185,7 +191,7 @@ pub async fn run_xx_handshake(
     send_first_handshake_message(&transport, device, &client_hello_bytes).await?;
 
     let resp_frame = recv_frame(runtime, transport_events, &mut frame_decoder).await?;
-    let buffered_bytes = frame_decoder.take_buffered();
+    let buffered_bytes = boxed_buffered(frame_decoder.take_buffered());
     debug!("[socket] openChatSocket rcv hello");
 
     let client_finish = handshake_state.into_client_finish(&resp_frame)?;
@@ -229,7 +235,7 @@ pub async fn run_ik_handshake(
     };
 
     let resp_frame = recv_frame(runtime, transport_events, &mut frame_decoder).await?;
-    let buffered_bytes = frame_decoder.take_buffered();
+    let buffered_bytes = boxed_buffered(frame_decoder.take_buffered());
     debug!("[socket] resumeNoiseHandshake rcv hello");
 
     match awaiting.read_server_hello(&resp_frame)? {
@@ -268,7 +274,7 @@ pub async fn run_ik_handshake(
 async fn send_xx_client_finish(
     transport: &Arc<dyn Transport>,
     client_finish: XxClientFinish,
-    buffered_bytes: bytes::Bytes,
+    buffered_bytes: Option<Box<bytes::Bytes>>,
 ) -> Result<HandshakeSuccess> {
     let framed = crate::framing::encode_frame(client_finish.message(), None)?;
     transport.send(bytes::Bytes::from(framed)).await?;
@@ -308,7 +314,7 @@ pub struct PqHandshakeSuccess {
     pub resumption_credentials: Option<PqResumptionCredentials>,
     /// Bytes read after ServerHello. Feed these into the transport frame decoder
     /// before processing further transport events.
-    pub buffered_bytes: bytes::Bytes,
+    pub buffered_bytes: Option<Box<bytes::Bytes>>,
 }
 
 /// Execute `Noise_XXkem-FS_25519_MLKEM512_AESGCM_SHA256` over `transport`.
@@ -335,7 +341,7 @@ pub async fn run_xxkem_fs_handshake(
     send_first_handshake_message(&transport, device, &client_hello_bytes).await?;
 
     let resp_frame = recv_frame(runtime, transport_events, &mut frame_decoder).await?;
-    let buffered_bytes = frame_decoder.take_buffered();
+    let buffered_bytes = boxed_buffered(frame_decoder.take_buffered());
     let client_finish = handshake_state.into_client_finish(&resp_frame)?;
     let success = send_pq_xx_client_finish(&transport, client_finish, buffered_bytes).await?;
     info!("Handshake complete (XXkem-FS), switching to encrypted communication");
@@ -386,7 +392,7 @@ pub async fn run_ikkem_fs_handshake(
     };
 
     let resp_frame = recv_frame(runtime, transport_events, &mut frame_decoder).await?;
-    let buffered_bytes = frame_decoder.take_buffered();
+    let buffered_bytes = boxed_buffered(frame_decoder.take_buffered());
     match awaiting.read_server_hello(&resp_frame)? {
         IkKemFsServerHelloOutcome::Continue(out) => {
             info!("Handshake complete (IKkem-FS), switching to encrypted communication");
@@ -416,7 +422,7 @@ pub async fn run_ikkem_fs_handshake(
 async fn send_pq_xx_client_finish(
     transport: &Arc<dyn Transport>,
     client_finish: XxKemFsClientFinish,
-    buffered_bytes: bytes::Bytes,
+    buffered_bytes: Option<Box<bytes::Bytes>>,
 ) -> Result<PqHandshakeSuccess> {
     let framed = crate::framing::encode_frame(client_finish.message(), None)?;
     transport.send(bytes::Bytes::from(framed)).await?;
@@ -923,7 +929,7 @@ mod pq_runner_tests {
             waproto::codec::client_payload_to_vec(&device.get_client_payload())
         );
         assert!(success.resumption_credentials.is_none());
-        assert!(success.buffered_bytes.is_empty());
+        assert!(success.buffered_bytes.is_none());
         assert_cross_decrypt(
             &success.write_cipher,
             &success.read_cipher,
@@ -983,10 +989,13 @@ mod pq_runner_tests {
 
         assert!(!fallback_taken);
         assert!(success.resumption_credentials.is_none());
-        assert_eq!(success.buffered_bytes.as_ref(), transport_frame.as_slice());
+        assert_eq!(
+            success.buffered_bytes.as_deref().map(|b| b.as_ref()),
+            Some(transport_frame.as_slice())
+        );
 
         let mut decoder = crate::framing::FrameDecoder::new();
-        decoder.feed(&success.buffered_bytes);
+        decoder.feed(success.buffered_bytes.as_deref().unwrap());
         let mut frame = decoder.decode_frame().unwrap();
         success
             .read_cipher

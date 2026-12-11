@@ -422,7 +422,7 @@ impl Client {
         let mut pending = noise_socket.take_initial_buffered();
         loop {
             let data = match pending.take() {
-                Some(buffered) => buffered,
+                Some(buffered) => *buffered,
                 None => loop {
                     futures::select_biased! {
                         _ = shutdown_fut => {

@@ -92,7 +92,10 @@ pub(crate) async fn do_mobile_handshake_for_session(
             MobileXxHandshake::MAX_SERVER_HELLO_SIZE,
         )
         .await?;
-        let buffered = decoder.take_buffered();
+        let buffered = {
+            let buffered = decoder.take_buffered();
+            (!buffered.is_empty()).then(|| Box::new(buffered))
+        };
         let outcome = handshake
             .receive_server_hello(&response, read_time()?)
             .map_err(HandshakeError::Mobile)?;
@@ -188,7 +191,7 @@ async fn negotiate(
     transport: &Arc<dyn Transport>,
     transport_events: &mut async_channel::Receiver<TransportEvent>,
     cert_policy: NoiseCertPolicy,
-) -> Result<(NoiseCipher, NoiseCipher, bytes::Bytes)> {
+) -> Result<(NoiseCipher, NoiseCipher, Option<Box<bytes::Bytes>>)> {
     let device_snapshot = persistence_manager.get_device_snapshot();
     let now_secs = runtime.wall_time_secs();
     let pattern = select_pattern(

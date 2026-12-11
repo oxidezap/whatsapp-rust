@@ -250,28 +250,23 @@ impl NoiseSocket {
         }
     }
 
-    /// Attach bytes read past the ServerHello during the handshake. Empty
-    /// input is stored as nothing, so [`Self::take_initial_buffered`] stays
-    /// `None` on the common path.
+    /// Attach bytes read past the ServerHello during the handshake.
     #[must_use]
-    pub fn with_initial_buffered(self, buffered: bytes::Bytes) -> Self {
-        if !buffered.is_empty() {
-            *self
-                .initial_buffered
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(buffered));
-        }
+    pub fn with_initial_buffered(self, buffered: Option<Box<bytes::Bytes>>) -> Self {
+        *self
+            .initial_buffered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = buffered;
         self
     }
 
     /// Take the handshake's coalesced bytes, once. The read loop feeds them
     /// to its frame decoder before the first transport event.
-    pub fn take_initial_buffered(&self) -> Option<bytes::Bytes> {
+    pub fn take_initial_buffered(&self) -> Option<Box<bytes::Bytes>> {
         self.initial_buffered
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
-            .map(|boxed| *boxed)
     }
 
     /// Dedicated sender task that processes send jobs sequentially.
@@ -683,9 +678,12 @@ mod tests {
             NoiseCipher::new(&key).expect("32-byte key"),
             NoiseCipher::new(&key).expect("32-byte key"),
         )
-        .with_initial_buffered(bytes::Bytes::from_static(b"coalesced"));
+        .with_initial_buffered(Some(Box::new(bytes::Bytes::from_static(b"coalesced"))));
         assert_eq!(
-            socket.take_initial_buffered().as_deref(),
+            socket
+                .take_initial_buffered()
+                .as_deref()
+                .map(|b| b.as_ref()),
             Some(b"coalesced".as_slice())
         );
         assert!(socket.take_initial_buffered().is_none());
@@ -696,7 +694,7 @@ mod tests {
             NoiseCipher::new(&key).expect("32-byte key"),
             NoiseCipher::new(&key).expect("32-byte key"),
         )
-        .with_initial_buffered(bytes::Bytes::new());
+        .with_initial_buffered(None);
         assert!(empty.take_initial_buffered().is_none());
     }
 
