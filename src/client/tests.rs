@@ -3644,10 +3644,7 @@ async fn test_consecutive_decrypt_failures_recycle_the_connection() {
         )
         .await;
     assert!(
-        matches!(
-            outcome,
-            Err(node_io::ReadLoopError::DecryptDesync(5))
-        ),
+        matches!(outcome, Err(node_io::ReadLoopError::DecryptDesync(5))),
         "threshold declares desync"
     );
 }
