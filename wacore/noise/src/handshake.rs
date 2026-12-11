@@ -556,13 +556,14 @@ impl XxHandshakeState {
                 "XX ServerHello already processed".into(),
             ));
         }
+        let response = XxServerHello::parse(response_bytes)?;
         self.server_hello_started = true;
         process_xx_server_hello_into(
             &mut self.noise,
             &self.ephemeral_kp,
             &self.static_kp,
             &self.payload,
-            response_bytes,
+            response,
             self.cert_policy,
             &mut self.cert_chain,
         )
@@ -601,6 +602,28 @@ fn finish_xx_outcome(
     })
 }
 
+struct XxServerHello {
+    ephemeral: [u8; 32],
+    static_ciphertext: Vec<u8>,
+    certificate_ciphertext: Vec<u8>,
+}
+
+impl XxServerHello {
+    fn parse(response_bytes: &[u8]) -> Result<Self> {
+        let (ephemeral, static_ciphertext, certificate_ciphertext) =
+            HandshakeUtils::parse_server_hello(response_bytes).map_err(|e| {
+                HandshakeError::CertVerification(format!("Error parsing server hello: {e}"))
+            })?;
+        Ok(Self {
+            ephemeral: ephemeral
+                .try_into()
+                .map_err(|_| HandshakeError::InvalidKeyLength)?,
+            static_ciphertext,
+            certificate_ciphertext,
+        })
+    }
+}
+
 /// Shared XX serverHello -> clientFinish core. Used by both the cold-start
 /// `XxHandshakeState` and the post-IK-rejection `XxFallbackHandshakeState`,
 /// since once the ephemeral is in the transcript both flows look identical.
@@ -609,41 +632,27 @@ fn process_xx_server_hello_into(
     ephemeral_kp: &KeyPair,
     static_kp: &KeyPair,
     payload: &[u8],
-    response_bytes: &[u8],
+    response: XxServerHello,
     cert_policy: NoiseCertPolicy,
     cert_chain_out: &mut Option<ChainAcceptance>,
 ) -> Result<Vec<u8>> {
-    let (server_ephemeral_raw, server_static_ciphertext, certificate_ciphertext) =
-        HandshakeUtils::parse_server_hello(response_bytes).map_err(|e| {
-            HandshakeError::CertVerification(format!("Error parsing server hello: {e}"))
-        })?;
-
-    let server_ephemeral: [u8; 32] = server_ephemeral_raw
-        .try_into()
-        .map_err(|_| HandshakeError::InvalidKeyLength)?;
-
+    let server_ephemeral = response.ephemeral;
     noise.authenticate(&server_ephemeral);
     noise.mix_shared_secret(ephemeral_kp.private_key.serialize(), &server_ephemeral)?;
 
-    let static_decrypted = noise.decrypt(&server_static_ciphertext)?;
+    let static_decrypted = noise.decrypt(&response.static_ciphertext)?;
     let static_decrypted_arr: [u8; 32] = static_decrypted
         .try_into()
         .map_err(|_| HandshakeError::InvalidKeyLength)?;
 
     noise.mix_shared_secret(ephemeral_kp.private_key.serialize(), &static_decrypted_arr)?;
 
-    let cert_decrypted = noise.decrypt(&certificate_ciphertext)?;
+    let cert_decrypted = noise.decrypt(&response.certificate_ciphertext)?;
 
     let chain = HandshakeUtils::verify_chain(&cert_decrypted, &static_decrypted_arr, cert_policy)
         .map_err(|e| {
         HandshakeError::CertVerification(format!("Error verifying server cert: {e}"))
     })?;
-    // The verdict travels with the completion: only a chain whose
-    // signatures were actually checked may populate the outcome the
-    // orchestrator persists. A bypassed chain authenticates this session
-    // and nothing else.
-    *cert_chain_out = Some(chain);
-
     let encrypted_pubkey = noise.encrypt(static_kp.public_key.public_key_bytes())?;
 
     noise.mix_shared_secret(static_kp.private_key.serialize(), &server_ephemeral)?;
@@ -651,6 +660,7 @@ fn process_xx_server_hello_into(
     let encrypted_payload = noise.encrypt(payload)?;
 
     let client_finish = HandshakeUtils::build_client_finish(encrypted_pubkey, encrypted_payload);
+    *cert_chain_out = Some(chain);
     Ok(waproto::codec::handshake_message_to_vec(&client_finish))
 }
 
@@ -881,13 +891,14 @@ impl XxFallbackHandshakeState {
                 "XXfallback ClientFinish already built".into(),
             ));
         }
+        let response = XxServerHello::parse(&self.server_hello_bytes)?;
         self.client_finish_started = true;
         process_xx_server_hello_into(
             &mut self.noise,
             &self.ephemeral_kp,
             &self.static_kp,
             &self.payload,
-            &self.server_hello_bytes,
+            response,
             self.cert_policy,
             &mut self.cert_chain,
         )
@@ -1416,7 +1427,7 @@ mod tests {
     }
 
     #[test]
-    fn xx_second_server_hello_read_is_rejected_without_corrupting_finish() {
+    fn xx_can_retry_a_parse_error_and_rejects_a_duplicate_success() {
         let prologue = WA_CONN_HEADER;
         let (responder, _) = TestResponder::new();
         let client_static = KeyPair::generate(&mut rand::rng());
@@ -1436,6 +1447,11 @@ mod tests {
             &prologue,
         );
 
+        assert!(
+            state
+                .read_server_hello_and_build_client_finish(&[])
+                .is_err()
+        );
         let client_finish = state
             .read_server_hello_and_build_client_finish(&server_hello)
             .unwrap();
@@ -1447,8 +1463,19 @@ mod tests {
             "second read must be rejected before touching the transcript, got: {err:?}"
         );
 
-        let _ = xx_finish_ext(server_noise, server_eph, &client_finish);
-        state.finish().expect("first read must still finish");
+        let (server_write, server_read) = xx_finish_ext(server_noise, server_eph, &client_finish);
+        let client = state
+            .finish()
+            .expect("the successful read must still finish");
+        let plaintext = b"transport after duplicate ServerHello";
+        for (write, read) in [
+            (&client.write_cipher, &server_read),
+            (&server_write, &client.read_cipher),
+        ] {
+            let mut frame = write.encrypt_with_counter(0, plaintext).unwrap();
+            read.decrypt_in_place_with_counter(0, &mut frame).unwrap();
+            assert_eq!(frame.as_slice(), plaintext);
+        }
     }
 
     #[test]

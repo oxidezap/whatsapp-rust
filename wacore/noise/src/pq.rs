@@ -537,7 +537,6 @@ impl IkKemFsHandshakeState {
         eph_payload[..2].copy_from_slice(&CLIENT_KEM_EPHEMERAL_PREFIX);
         eph_payload[2..].copy_from_slice(&eph_kem_pub);
         self.noise.authenticate(&eph_payload);
-        self.ephemeral_kem_priv = Some(eph_kem_priv);
 
         // -> es
         self.noise.mix_shared_secret(
@@ -567,15 +566,17 @@ impl IkKemFsHandshakeState {
 
         let mut msg = HandshakeMessage::default();
         msg.client_hello = MessageField::some(ch);
-        Ok(waproto::codec::handshake_message_to_vec(&msg))
+        let message = waproto::codec::handshake_message_to_vec(&msg);
+        self.ephemeral_kem_priv = Some(eph_kem_priv);
+        Ok(message)
     }
 
     pub fn read_server_hello(self, response_bytes: &[u8]) -> Result<IkKemFsServerHelloOutcome> {
-        if self.ephemeral_kem_priv.is_none() {
+        let Some(eph_kem_priv) = self.ephemeral_kem_priv else {
             return Err(HandshakeError::Crypto(
-                "IKkem-FS read_server_hello called before build_client_hello".into(),
+                "IKkem-FS read_server_hello requires a completed ClientHello".into(),
             ));
-        }
+        };
         let server_hello = HandshakeUtils::parse_server_hello_body(response_bytes)?;
 
         if server_hello.r#static.is_some() {
@@ -601,12 +602,6 @@ impl IkKemFsHandshakeState {
         let server_ephemeral: [u8; 32] = server_ephemeral
             .try_into()
             .map_err(|_| HandshakeError::InvalidKeyLength)?;
-
-        let eph_kem_priv = self.ephemeral_kem_priv.ok_or_else(|| {
-            HandshakeError::Crypto(
-                "IKkem-FS read_server_hello called before build_client_hello".into(),
-            )
-        })?;
 
         let mut noise = self.noise;
 
@@ -1218,6 +1213,26 @@ mod tests {
             matches!(err, HandshakeError::Crypto(_)),
             "read before build must not select fallback, got: {err:?}"
         );
+    }
+
+    #[test]
+    fn ikkem_fs_failed_build_releases_the_ephemeral_kem_key() {
+        let server = PqTestResponder::new();
+        let mut state = IkKemFsHandshakeState::new(
+            KeyPair::generate(&mut rand::rng()),
+            [0; 32],
+            server.kem_pub,
+            b"payload".to_vec(),
+            &WA_CONN_HEADER,
+        )
+        .unwrap();
+
+        assert!(matches!(
+            state.build_client_hello(),
+            Err(HandshakeError::Crypto(_))
+        ));
+        assert!(state.ephemeral_kem_priv.is_none());
+        assert!(state.client_hello_failed);
     }
 
     #[test]

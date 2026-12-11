@@ -875,19 +875,29 @@ mod pq_runner_tests {
             NoiseCertPolicy::DangerSkipCertChainVerify,
         );
         let server_fut = async {
-            let ch = unframe_first(&sent_rx.recv().await.unwrap());
+            let ch = unframe_first(
+                &sent_rx
+                    .recv()
+                    .await
+                    .map_err(|_| HandshakeError::StreamClosed)?,
+            );
             let (sh, nh, se_kp) =
                 server.respond_xx(wacore_binary::consts::NOISE_PATTERN_XXKEM_FS, &ch);
-            let sh_frame = crate::framing::encode_frame(&sh, None).unwrap();
+            let sh_frame = crate::framing::encode_frame(&sh, None)?;
             events_tx
                 .send(TransportEvent::DataReceived(bytes::Bytes::from(sh_frame)))
                 .await
-                .unwrap();
-            let cf = unframe(&sent_rx.recv().await.unwrap());
-            server.finish_xx(nh, &se_kp, &cf)
+                .map_err(|_| HandshakeError::StreamClosed)?;
+            let cf = unframe(
+                &sent_rx
+                    .recv()
+                    .await
+                    .map_err(|_| HandshakeError::StreamClosed)?,
+            );
+            Ok(server.finish_xx(nh, &se_kp, &cf))
         };
-        let (result, (server_write, server_read, payload)) = futures::join!(driver, server_fut);
-        let success = result.unwrap();
+        let (success, (server_write, server_read, payload)) =
+            futures::try_join!(driver, server_fut).unwrap();
 
         assert_eq!(
             payload,
