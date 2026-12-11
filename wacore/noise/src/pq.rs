@@ -16,6 +16,7 @@ use rand::RngExt;
 use wacore_libsignal::protocol::KeyPair;
 use waproto::protobuf::MessageField;
 use waproto::whatsapp::{self as wa, HandshakeMessage};
+use zeroize::Zeroizing;
 
 /// FIPS 203 ML-KEM-512 encapsulation (public) key length in bytes.
 pub const MLKEM512_PUBLIC_KEY_LEN: usize = 800;
@@ -139,7 +140,19 @@ fn encapsulate_mlkem512(
     raw_public_key: &[u8; MLKEM512_PUBLIC_KEY_LEN],
 ) -> Result<(
     [u8; MLKEM512_CIPHERTEXT_LEN],
-    [u8; MLKEM512_SHARED_SECRET_LEN],
+    Zeroizing<[u8; MLKEM512_SHARED_SECRET_LEN]>,
+)> {
+    let mut randomness = Zeroizing::new([0u8; MLKEM512_SHARED_SECRET_LEN]);
+    rand::rng().fill(&mut *randomness);
+    encapsulate_mlkem512_with_randomness(raw_public_key, *randomness)
+}
+
+fn encapsulate_mlkem512_with_randomness(
+    raw_public_key: &[u8; MLKEM512_PUBLIC_KEY_LEN],
+    randomness: [u8; MLKEM512_SHARED_SECRET_LEN],
+) -> Result<(
+    [u8; MLKEM512_CIPHERTEXT_LEN],
+    Zeroizing<[u8; MLKEM512_SHARED_SECRET_LEN]>,
 )> {
     let pk = mlkem512::MlKem512PublicKey::from(raw_public_key);
     if !mlkem512::validate_public_key(&pk) {
@@ -147,15 +160,19 @@ fn encapsulate_mlkem512(
             "Invalid ML-KEM-512 encapsulation key".into(),
         ));
     }
-    let mut randomness = [0u8; 32];
-    rand::rng().fill(&mut randomness);
     let (ct, ss) = mlkem512::encapsulate(&pk, randomness);
-    Ok((*ct.as_slice(), ss))
+    Ok((*ct.as_slice(), Zeroizing::new(ss)))
 }
 
 fn generate_ephemeral_mlkem512() -> (mlkem512::MlKem512PrivateKey, [u8; MLKEM512_PUBLIC_KEY_LEN]) {
-    let mut seed = [0u8; 64];
-    rand::rng().fill(&mut seed);
+    let mut seed = Zeroizing::new([0u8; 64]);
+    rand::rng().fill(&mut *seed);
+    generate_ephemeral_mlkem512_from_seed(*seed)
+}
+
+fn generate_ephemeral_mlkem512_from_seed(
+    seed: [u8; 64],
+) -> (mlkem512::MlKem512PrivateKey, [u8; MLKEM512_PUBLIC_KEY_LEN]) {
     let (priv_key, pub_key) = mlkem512::generate_key_pair(seed).into_parts();
     (priv_key, *pub_key.as_slice())
 }
@@ -261,7 +278,8 @@ fn process_pq_xx_server_hello_into(
     // encrypting ClientFinish.static: mixHash(ct_768) then mixKey(ss_32).
     let (ct_768, ss_32) = encapsulate_mlkem512(&server_mlkem512_pub)?;
     noise.authenticate(&ct_768);
-    noise.mix_into_key(&ss_32)?;
+    noise.mix_into_key(&ss_32[..])?;
+    drop(ss_32);
 
     let encrypted_pubkey = noise.encrypt(static_kp.public_key.public_key_bytes())?;
     noise.mix_shared_secret(static_kp.private_key.serialize(), &server_ephemeral)?;
@@ -480,7 +498,8 @@ impl IkKemFsHandshakeState {
         // -> ekem: encapsulate to server static ML-KEM-512 public key
         let (ct1, ss1) = encapsulate_mlkem512(&self.server_mlkem512_pub)?;
         self.noise.authenticate(&ct1);
-        self.noise.mix_into_key(&ss1)?;
+        self.noise.mix_into_key(&ss1[..])?;
+        drop(ss1);
 
         // -> ekem_eph: generate ephemeral ML-KEM-512 keypair, mix [0x11, 0x00] || pk_800
         let (eph_kem_priv, eph_kem_pub) = generate_ephemeral_mlkem512();
@@ -566,9 +585,13 @@ impl IkKemFsHandshakeState {
 
         // <- kem_fs: decapsulate TLV 0x04 ciphertext with ephemeral ML-KEM-512 key
         let ct2 = decode_pq_ik_server_ciphertext_tlv(&ext_ct_tlv)?;
-        let ss2 = mlkem512::decapsulate(&eph_kem_priv, &mlkem512::MlKem512Ciphertext::from(&ct2));
+        let ss2 = Zeroizing::new(mlkem512::decapsulate(
+            &eph_kem_priv,
+            &mlkem512::MlKem512Ciphertext::from(&ct2),
+        ));
         noise.authenticate(&ct2);
-        noise.mix_into_key(&ss2)?;
+        noise.mix_into_key(&ss2[..])?;
+        drop(ss2);
 
         // <- ee, se
         noise.mix_shared_secret(self.ephemeral_kp.private_key.serialize(), &server_ephemeral)?;
@@ -768,10 +791,13 @@ mod tests {
             let cf = msg.client_finish.into_option().unwrap();
             let ct: [u8; MLKEM512_CIPHERTEXT_LEN] =
                 cf.extended_ciphertext.unwrap().try_into().unwrap();
-            let ss =
-                mlkem512::decapsulate(&self.kem_priv, &mlkem512::MlKem512Ciphertext::from(&ct));
+            let ss = Zeroizing::new(mlkem512::decapsulate(
+                &self.kem_priv,
+                &mlkem512::MlKem512Ciphertext::from(&ct),
+            ));
             nh.authenticate(&ct);
-            nh.mix_into_key(&ss).unwrap();
+            nh.mix_into_key(&ss[..]).unwrap();
+            drop(ss);
 
             let cs: [u8; 32] = nh
                 .decrypt(&cf.r#static.unwrap())
@@ -811,10 +837,13 @@ mod tests {
             let mut nh = NoiseHandshake::new(NOISE_PATTERN_IKKEM_FS, prologue).unwrap();
             nh.authenticate(self.identity_kp.public_key.public_key_bytes());
             nh.authenticate(&ce_pub);
-            let ss1 =
-                mlkem512::decapsulate(&self.kem_priv, &mlkem512::MlKem512Ciphertext::from(&ct1));
+            let ss1 = Zeroizing::new(mlkem512::decapsulate(
+                &self.kem_priv,
+                &mlkem512::MlKem512Ciphertext::from(&ct1),
+            ));
             nh.authenticate(&ct1);
-            nh.mix_into_key(&ss1).unwrap();
+            nh.mix_into_key(&ss1[..]).unwrap();
+            drop(ss1);
             nh.authenticate(eph_payload);
             nh.mix_shared_secret(self.identity_kp.private_key.serialize(), &ce_pub)
                 .unwrap();
@@ -829,7 +858,8 @@ mod tests {
             nh.authenticate(se_kp.public_key.public_key_bytes());
             let (ct2, ss2) = encapsulate_mlkem512(&ckem_eph_pub).unwrap();
             nh.authenticate(&ct2);
-            nh.mix_into_key(&ss2).unwrap();
+            nh.mix_into_key(&ss2[..]).unwrap();
+            drop(ss2);
             nh.mix_shared_secret(se_kp.private_key.serialize(), &ce_pub)
                 .unwrap();
             nh.mix_shared_secret(se_kp.private_key.serialize(), &cs)
@@ -1074,8 +1104,12 @@ mod tests {
         let (sh, server_nh, server_eph) =
             server.respond_xx(NOISE_PATTERN_XXKEM_FS, &ch, &WA_CONN_HEADER);
 
-        let cf_bytes = state.read_server_hello_and_build_client_finish(&sh).unwrap();
-        let err = state.read_server_hello_and_build_client_finish(&sh).unwrap_err();
+        let cf_bytes = state
+            .read_server_hello_and_build_client_finish(&sh)
+            .unwrap();
+        let err = state
+            .read_server_hello_and_build_client_finish(&sh)
+            .unwrap_err();
         assert!(
             matches!(err, HandshakeError::Crypto(_)),
             "second read must be rejected before touching the transcript, got: {err:?}"
@@ -1108,8 +1142,14 @@ mod tests {
         let ch = state.build_client_hello().unwrap();
         let (sh, _, _) = server.respond_xx(NOISE_PATTERN_XXKEM_FS, &ch, &WA_CONN_HEADER);
 
-        assert!(state.read_server_hello_and_build_client_finish(&[0xff]).is_err());
-        let err = state.read_server_hello_and_build_client_finish(&sh).unwrap_err();
+        assert!(
+            state
+                .read_server_hello_and_build_client_finish(&[0xff])
+                .is_err()
+        );
+        let err = state
+            .read_server_hello_and_build_client_finish(&sh)
+            .unwrap_err();
         assert!(
             matches!(err, HandshakeError::Crypto(_)),
             "read after a failed read must be rejected, got: {err:?}"

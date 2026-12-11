@@ -1464,9 +1464,13 @@ mod tests {
         sh.server_hello = waproto::protobuf::MessageField::some(sh_body);
         let sh_bytes = sh.encode_to_vec();
 
-        let state =
-            IkHandshakeState::new(client_static.clone(), server_static_pub, b"x".to_vec(), &prologue)
-                .unwrap();
+        let state = IkHandshakeState::new(
+            client_static.clone(),
+            server_static_pub,
+            b"x".to_vec(),
+            &prologue,
+        )
+        .unwrap();
         let err = match state.read_server_hello(&sh_bytes) {
             Ok(_) => panic!("read before build must fail"),
             Err(err) => err,
