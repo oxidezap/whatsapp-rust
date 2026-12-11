@@ -2155,7 +2155,7 @@ impl Client {
         let to_str = to.to_string();
         let distribution_guard = self.group_distribution_lock(&to).await;
 
-        let force_skdm = {
+        let (force_skdm, expected_chain) = {
             use wacore::libsignal::store::sender_key_name::SenderKeyName;
             // Sender key name tracks the addressing mode of the group stanza.
             // Since status now uses LID addressing (see send_status_message
@@ -2164,17 +2164,20 @@ impl Client {
             let sender_address = own_lid.to_protocol_address();
             let sender_key_name = SenderKeyName::from_parts(&to_str, sender_address.as_str());
 
-            let key_exists = self
+            let record = self
                 .signal_cache
                 .get_sender_key(&sender_key_name, &*device_snapshot.backend)
-                .await?
-                .is_some_and(|record| !record.is_empty());
+                .await?;
+            let key_exists = record.as_ref().is_some_and(|record| !record.is_empty());
 
             if !key_exists {
                 self.reset_sender_key_device_tracking(&to_str).await?;
             }
 
-            !key_exists
+            let chain_identity = record
+                .as_ref()
+                .and_then(|record| wacore::send::SenderChainIdentity::from_record(record));
+            (!key_exists, chain_identity)
         };
 
         let mut store_adapter = self.signal_adapter_from(device_store_arc.clone());
@@ -2222,7 +2225,7 @@ impl Client {
             );
         }
 
-        let prepared = match wacore::send::prepare_group_stanza(
+        let prepared = match wacore::send::prepare_group_stanza_with_expected_chain(
             &*self.runtime,
             &mut stores,
             self,
@@ -2242,6 +2245,7 @@ impl Client {
                 extra_nodes: &extra_stanza_nodes,
                 pre_encoded: shared_content.as_deref().map(Vec::as_slice),
             },
+            (!force_skdm).then_some(expected_chain).flatten(),
         )
         .await
         {
@@ -4116,13 +4120,20 @@ impl Client {
                     .and_then(|state| state.sender_chain_key())
                     .map(|ck| ck.iteration())
                     .is_some_and(|iter| iter >= SENDER_KEY_ROTATION_THRESHOLD);
-                Ok::<(bool, bool), wacore::store::signal_cache::SenderKeyCacheError>((
-                    key_exists,
-                    needs_rotation,
-                ))
+                // The identity ties this send's warm target computation to one
+                // chain generation; prepare revalidates it under the chain
+                // lock so a concurrent rotation cannot swap the chain out
+                // from under a partial distribution.
+                let chain_identity = record
+                    .as_ref()
+                    .and_then(|record| wacore::send::SenderChainIdentity::from_record(record));
+                Ok::<
+                    (bool, bool, Option<wacore::send::SenderChainIdentity>),
+                    wacore::store::signal_cache::SenderKeyCacheError,
+                >((key_exists, needs_rotation, chain_identity))
             };
 
-            let (key_exists, needs_rotation) = read_sender_key_state().await?;
+            let (key_exists, needs_rotation, mut expected_chain) = read_sender_key_state().await?;
             let mut force_skdm = !key_exists || needs_rotation;
             if force_skdm {
                 // Serialize the whole rotation/redistribution under the
@@ -4131,7 +4142,8 @@ impl Client {
                 // fresh record here and downgrades to a warm send instead of
                 // redistributing to every member again.
                 distribution_guard = Some(self.group_distribution_lock(to).await);
-                let (key_exists, needs_rotation) = read_sender_key_state().await?;
+                let (key_exists, needs_rotation, chain_identity) = read_sender_key_state().await?;
+                expected_chain = chain_identity;
                 force_skdm = !key_exists || needs_rotation;
                 if force_skdm {
                     self.reset_sender_key_device_tracking(&to_str).await?;
@@ -4289,7 +4301,7 @@ impl Client {
                     targets
                 }
             };
-            match wacore::send::prepare_group_stanza(
+            match wacore::send::prepare_group_stanza_with_expected_chain(
                 &*self.runtime,
                 &mut stores,
                 self,
@@ -4309,6 +4321,9 @@ impl Client {
                     extra_nodes: extra_stanza_nodes,
                     pre_encoded: shared_content.as_deref().map(Vec::as_slice),
                 },
+                // A warm send's targets assume the chain read above; a forced
+                // send creates or replaces it for the full addressed set.
+                (!force_skdm).then_some(expected_chain).flatten(),
             )
             .await
             {
@@ -4358,7 +4373,7 @@ impl Client {
                         // already recreated the key and marked the devices, in
                         // which case this send retries warm instead of clearing
                         // the tracking and redistributing to every member again.
-                        let (key_recreated, _) = read_sender_key_state().await?;
+                        let (key_recreated, _, recreated_chain) = read_sender_key_state().await?;
                         let warm_targets = if key_recreated {
                             self.sender_key_device_cache.invalidate(&to_str).await;
                             self.resolve_skdm_targets_memoized(
@@ -4385,29 +4400,34 @@ impl Client {
                             self.signal_adapter_from(device_store_arc.clone());
                         let mut stores_retry = store_adapter_retry.as_signal_stores();
 
-                        let retry_prepared = wacore::send::prepare_group_stanza(
-                            &*self.runtime,
-                            &mut stores_retry,
-                            self,
-                            wacore::send::GroupStanzaRequest {
-                                group: &group_info,
-                                own_jid,
-                                own_lid,
-                                account: account_info.as_deref(),
-                                to,
-                                message,
-                                message_id: request_id,
-                                force_distribution: retry_force,
-                                distribution_targets: retry_targets,
-                                distribution_policy:
-                                    wacore::send::SenderKeyDistributionPolicy::BestEffort,
-                                phash_devices: Some(&retry_addressed),
-                                edit: edit.as_ref(),
-                                extra_nodes: extra_stanza_nodes,
-                                pre_encoded: shared_content.as_deref().map(Vec::as_slice),
-                            },
-                        )
-                        .await?;
+                        let retry_prepared =
+                            wacore::send::prepare_group_stanza_with_expected_chain(
+                                &*self.runtime,
+                                &mut stores_retry,
+                                self,
+                                wacore::send::GroupStanzaRequest {
+                                    group: &group_info,
+                                    own_jid,
+                                    own_lid,
+                                    account: account_info.as_deref(),
+                                    to,
+                                    message,
+                                    message_id: request_id,
+                                    force_distribution: retry_force,
+                                    distribution_targets: retry_targets,
+                                    distribution_policy:
+                                        wacore::send::SenderKeyDistributionPolicy::BestEffort,
+                                    phash_devices: Some(&retry_addressed),
+                                    edit: edit.as_ref(),
+                                    extra_nodes: extra_stanza_nodes,
+                                    pre_encoded: shared_content.as_deref().map(Vec::as_slice),
+                                },
+                                // A warm retry encrypts only under the recreated
+                                // chain read under the guard above; a forced retry
+                                // distributes to the full addressed set.
+                                (!retry_force).then_some(recreated_chain).flatten(),
+                            )
+                            .await?;
 
                         skdm_update = Some(SkdmUpdate {
                             topology_generation,
@@ -6793,6 +6813,168 @@ mod tests {
                 fixture.recipient_devices
             );
         }
+    }
+
+    /// A send queued behind the distribution lock on a cold subset must not
+    /// encrypt under a chain recreated for that subset alone. The window is
+    /// the mark-failure retirement: chain deleted, warm rows left behind
+    /// because the tracking reset also failed. Re-resolving targets under
+    /// the lock still trusts the stale warm row, so only the expected-chain
+    /// check can force the redistribution that reaches every member.
+    #[tokio::test]
+    async fn queued_cold_send_redistributes_fully_after_chain_retirement() {
+        use wacore::libsignal::store::sender_key_name::SenderKeyName;
+
+        let fixture = GroupSendFixture::new().await;
+        fixture.send_text("first").await;
+        let group_str = fixture.group.to_string();
+        let member2 = fixture
+            .client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .expect("group metadata")
+            .participants[1]
+            .clone();
+        fixture
+            .client
+            .mark_forget_sender_key(&group_str, std::slice::from_ref(&member2))
+            .await
+            .unwrap();
+
+        let guard = fixture.client.group_distribution_lock(&fixture.group).await;
+        let mutex = fixture
+            .client
+            .group_distribution_locks
+            .get(&fixture.group)
+            .await
+            .unwrap();
+        let owners = Arc::strong_count(&mutex);
+        let client = Arc::clone(&fixture.client);
+        let group = fixture.group.clone();
+        let send = tokio::spawn(async move {
+            client
+                .send_message(group, wa::Message::text("queued"))
+                .await
+        });
+        crate::test_utils::poll_until("the queued send to wait on the distribution lock", || {
+            Arc::strong_count(&mutex) > owners
+        })
+        .await;
+
+        // The retirement the mark-failure path performs when its tracking
+        // reset also fails: chain gone, the other member's warm row stale.
+        let key = SenderKeyName::from_parts(
+            &group_str,
+            fixture.own_sending.to_protocol_address().as_str(),
+        );
+        let backend = fixture.client.persistence_manager.backend();
+        fixture
+            .client
+            .signal_cache
+            .delete_sender_key_durable(&key, backend.as_ref())
+            .await
+            .unwrap();
+        drop(guard);
+        send.await
+            .unwrap()
+            .expect("queued send should reach the wire");
+
+        let owned = fixture.stanza(fixture.transport.sent_count() - 1).await;
+        let node = owned.get();
+        let participants = node
+            .get_optional_child("participants")
+            .expect("full redistribution after the retirement");
+        let targets: Vec<Jid> = participants
+            .children()
+            .unwrap()
+            .iter()
+            .map(|child| child.attrs().optional_jid("jid").unwrap())
+            .collect();
+        assert_eq!(
+            targets.len(),
+            fixture.recipient_devices,
+            "every member must receive the recreated chain, got {targets:?}"
+        );
+        assert!(targets.contains(&fixture.member));
+        assert!(targets.contains(&member2));
+    }
+
+    /// The same queued window with the recovery reset failing too: the send
+    /// must fail closed with no stanza rather than encrypt under a chain
+    /// recreated for the cold subset while warm rows outlive the old chain.
+    #[tokio::test]
+    async fn queued_cold_send_fails_closed_when_retirement_reset_fails() {
+        use wacore::libsignal::store::sender_key_name::SenderKeyName;
+
+        let fixture = GroupSendFixture::new().await;
+        fixture.send_text("first").await;
+        let group_str = fixture.group.to_string();
+        let member2 = fixture
+            .client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .expect("group metadata")
+            .participants[1]
+            .clone();
+        fixture
+            .client
+            .mark_forget_sender_key(&group_str, std::slice::from_ref(&member2))
+            .await
+            .unwrap();
+
+        let guard = fixture.client.group_distribution_lock(&fixture.group).await;
+        let mutex = fixture
+            .client
+            .group_distribution_locks
+            .get(&fixture.group)
+            .await
+            .unwrap();
+        let owners = Arc::strong_count(&mutex);
+        let client = Arc::clone(&fixture.client);
+        let group = fixture.group.clone();
+        let send = tokio::spawn(async move {
+            client
+                .send_message(group, wa::Message::text("queued"))
+                .await
+        });
+        crate::test_utils::poll_until("the queued send to wait on the distribution lock", || {
+            Arc::strong_count(&mutex) > owners
+        })
+        .await;
+
+        let key = SenderKeyName::from_parts(
+            &group_str,
+            fixture.own_sending.to_protocol_address().as_str(),
+        );
+        let backend = fixture.client.persistence_manager.backend();
+        fixture
+            .client
+            .signal_cache
+            .delete_sender_key_durable(&key, backend.as_ref())
+            .await
+            .unwrap();
+        fixture
+            .client
+            .persistence_manager
+            .fail_sender_key_device_status_writes_for_tests(true);
+        fixture
+            .client
+            .persistence_manager
+            .fail_sender_key_device_clears_for_tests(true);
+        drop(guard);
+
+        let result = send.await.unwrap();
+        assert!(
+            result.is_err(),
+            "the send must fail closed when the recovery reset cannot land"
+        );
+        assert_eq!(
+            fixture.transport.sent_count(),
+            1,
+            "only the first send may be on the wire"
+        );
     }
 
     #[tokio::test]
@@ -14365,6 +14547,19 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none()
+        );
+        // The failed reset leaves the warm row behind the retired chain.
+        // Sends must recover from that state (missing chain, not a warm
+        // subset send); see queued_cold_send_redistributes_fully_after_chain_retirement.
+        let rows = client
+            .persistence_manager
+            .get_sender_key_devices(&group_str)
+            .await
+            .unwrap();
+        assert_eq!(
+            SenderKeyDeviceMap::from_db_rows(&rows).device_has_key(&existing_member.user, 0),
+            Some(true),
+            "the clear failure keeps the stale warm row in storage"
         );
         let mut rebuilt = false;
         client

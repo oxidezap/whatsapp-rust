@@ -9037,6 +9037,71 @@ mod pre_wire_gate_tests {
         assert_gate_agrees(&cache, "a failed durable delete").await;
     }
 
+    /// A failed durable delete leaves an in-process dirty tombstone: reads
+    /// in this process see no chain and the next flush retries the backend
+    /// delete, but if the process stops first, a fresh cache over the same
+    /// backend (a restart) resurrects the row. Callers must not treat the
+    /// tombstone as durable retirement.
+    #[tokio::test]
+    async fn a_failed_durable_delete_tombstone_is_in_process_only() {
+        let cache = Arc::new(SignalStoreCache::new());
+        let backend = Arc::new(DeleteBarrierBackend::new(DeleteTarget::SenderKey));
+        let name =
+            SenderKeyName::from_parts("120363000000000098@g.us", "19995551098@s.whatsapp.net:0");
+
+        let record = {
+            use crate::libsignal::protocol::KeyPair;
+            let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+            let kp = KeyPair::generate(&mut rng);
+            let mut record = SenderKeyRecord::new_empty();
+            record
+                .add_sender_key_state(3, 3, 0, &[7u8; 32], kp.public_key, Some(kp.private_key))
+                .expect("valid sender key state");
+            record
+        };
+        cache.put_sender_key(&name, record).await;
+        cache.flush(backend.as_ref()).await.unwrap();
+        assert!(
+            backend
+                .inner
+                .get_sender_key(name.cache_key())
+                .await
+                .unwrap()
+                .is_some(),
+            "the chain is durable before the failed delete"
+        );
+
+        let deletion = tokio::spawn({
+            let cache = cache.clone();
+            let backend = backend.clone();
+            let name = name.clone();
+            async move {
+                cache
+                    .delete_sender_key_durable(&name, backend.as_ref())
+                    .await
+            }
+        });
+        backend.entered.wait().await;
+        backend.release.wait().await;
+        assert!(deletion.await.expect("delete task").is_err());
+
+        assert!(
+            cache
+                .get_sender_key(&name, backend.as_ref())
+                .await
+                .unwrap()
+                .is_none(),
+            "the tombstone hides the chain in this process"
+        );
+        let restarted = SignalStoreCache::new();
+        let revived = restarted
+            .get_sender_key(&name, backend.as_ref())
+            .await
+            .unwrap()
+            .expect("the backend row survives the failed delete across a restart");
+        assert_eq!(revived.sender_key_state().unwrap().chain_id(), 3);
+    }
+
     /// A failed flush must leave the flag raised, not just the set: the flag is
     /// what the send path actually reads.
     #[tokio::test]

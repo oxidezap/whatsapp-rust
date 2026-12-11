@@ -2185,6 +2185,22 @@ impl Client {
 
         let chat_key = chat.to_string();
         let distribution_guard = self.group_distribution_lock(&chat).await;
+        // A targeted retry may create the chain for the requester alone, so
+        // only after tracking is cleared: warm rows left by a retired chain
+        // would otherwise validate against the new one on the next send.
+        {
+            use wacore::libsignal::store::sender_key_name::SenderKeyName;
+            let sender_key_name =
+                SenderKeyName::from_parts(&chat_key, own_lid.to_protocol_address().as_str());
+            let key_exists = self
+                .signal_cache
+                .get_sender_key(&sender_key_name, &*snapshot.backend)
+                .await?
+                .is_some_and(|record| !record.is_empty());
+            if !key_exists {
+                self.reset_sender_key_device_tracking(&chat_key).await?;
+            }
+        }
         let topology_generation = self.device_topology.current();
         let group_info = wacore::client::context::GroupRoutingInfo::new(
             Vec::new(),
@@ -8070,6 +8086,126 @@ mod tests {
         assert!(info.chat.is_group());
         assert!(info.is_bot);
         assert!(info.is_fbid_bot_retry);
+    }
+
+    /// A status retry may create the sender chain for the requester alone,
+    /// but only once tracking is cleared. With the clear and its cold-mark
+    /// fallback both failing, the retry must fail closed instead of leaving
+    /// warm rows from the retired chain to validate against the new one.
+    #[tokio::test]
+    async fn status_retry_fails_closed_when_chain_creation_cannot_clear_tracking() {
+        use std::str::FromStr;
+        use wacore::libsignal::store::sender_key_name::SenderKeyName;
+        use wacore::proto_helpers::MessageBuilderExt;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let own_pn = Jid::from_str("155500000201@s.whatsapp.net").unwrap();
+        let own_lid = Jid::from_str("100000000000201@lid").unwrap();
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetId(Some(
+                own_pn.clone(),
+            )))
+            .await;
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetLid(Some(
+                own_lid.clone(),
+            )))
+            .await;
+        let account = {
+            let mut proto = wa::ADVSignedDeviceIdentity::default();
+            proto.details = Some(vec![0u8; 32]);
+            proto.account_signature_key = Some(vec![0u8; 32]);
+            proto.account_signature = Some(vec![0u8; 64]);
+            proto.device_signature = Some(vec![0u8; 64]);
+            proto
+        };
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetAccount(Some(
+                account,
+            )))
+            .await;
+        let requester = Jid::from_str("100000000000202:5@lid").unwrap();
+        let other = Jid::from_str("100000000000203:0@lid").unwrap();
+        crate::test_utils::seed_peer_session(&client, &requester).await;
+
+        let chat = Jid::status_broadcast();
+        let chat_key = chat.to_string();
+        client
+            .set_sender_key_status_for_devices(&chat_key, std::slice::from_ref(&other), true, false)
+            .await
+            .unwrap();
+        let name = SenderKeyName::from_parts(&chat_key, own_lid.to_protocol_address().as_str());
+        let backend = client.persistence_manager.backend();
+
+        client
+            .persistence_manager
+            .fail_sender_key_device_status_writes_for_tests(true);
+        client
+            .persistence_manager
+            .fail_sender_key_device_clears_for_tests(true);
+        let failed = client
+            .retransmit_status_message(
+                chat.clone(),
+                requester.clone(),
+                wa::Message::text("status retry"),
+                "STATUS-RETRY-CLEAR-1".to_string(),
+                None,
+            )
+            .await;
+        assert!(
+            failed.is_err(),
+            "the retry must fail closed when tracking cannot be cleared"
+        );
+        assert_eq!(
+            transport.sent_count(),
+            0,
+            "no stanza may leave when the clear failed"
+        );
+        assert!(
+            backend
+                .get_sender_key(name.cache_key())
+                .await
+                .unwrap()
+                .is_none(),
+            "no chain may be created for the requester alone"
+        );
+
+        client
+            .persistence_manager
+            .fail_sender_key_device_status_writes_for_tests(false);
+        client
+            .persistence_manager
+            .fail_sender_key_device_clears_for_tests(false);
+        client
+            .retransmit_status_message(
+                chat.clone(),
+                requester.clone(),
+                wa::Message::text("status retry"),
+                "STATUS-RETRY-CLEAR-2".to_string(),
+                None,
+            )
+            .await
+            .expect("the retry redistributes once tracking clears");
+        assert!(transport.sent_count() > 0, "the retry stanza left");
+        let rows = client
+            .persistence_manager
+            .get_sender_key_devices(&chat_key)
+            .await
+            .unwrap();
+        let map = crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&rows);
+        assert_eq!(
+            map.device_has_key(&requester.user, requester.device),
+            Some(true),
+            "the requester holds the recreated chain"
+        );
+        assert_ne!(
+            map.device_has_key(&other.user, other.device),
+            Some(true),
+            "the cleared recipient must redistribute, not stay warm"
+        );
     }
 
     #[test]

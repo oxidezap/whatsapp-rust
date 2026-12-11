@@ -34,6 +34,29 @@ where
     .await
 }
 
+/// [`encrypt_group_message`] with a warm send's chain-identity expectation,
+/// validated against the record the encrypt already loads.
+pub async fn encrypt_group_message_expected<S, R>(
+    sender_key_store: &mut S,
+    sender_key_name: &SenderKeyName,
+    plaintext: &[u8],
+    csprng: &mut R,
+    expected: Option<SenderChainIdentity>,
+) -> Result<SerializedCiphertext, crate::libsignal::protocol::SignalProtocolError>
+where
+    S: SenderKeyStore + ?Sized,
+    R: Rng + CryptoRng,
+{
+    crate::libsignal::protocol::group_encrypt_serialized_expected(
+        sender_key_store,
+        sender_key_name,
+        plaintext,
+        csprng,
+        expected,
+    )
+    .await
+}
+
 /// Object-safe `SessionStore` that can clone itself into an owned box. The
 /// encrypt fan-out hands each spawned task its own owned store handle; erasing
 /// the concrete type here (instead of a generic `S: Clone`) keeps the whole

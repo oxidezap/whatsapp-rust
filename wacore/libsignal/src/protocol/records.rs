@@ -1215,6 +1215,26 @@ impl SenderKeyState<'_> {
         public(&self.0.signing_public)
     }
 }
+
+/// Identity of one sender chain, captured when a send decides from warm
+/// recipient rows that no full distribution is needed. A recreated chain has
+/// a different identity even though it occupies the same store slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SenderChainIdentity {
+    chain_id: u32,
+    signing_public: [u8; 32],
+}
+
+impl SenderChainIdentity {
+    /// The sending chain's identity, or `None` for a missing/empty record.
+    pub fn from_record(record: &SenderKeyRecord) -> Option<Self> {
+        let state = record.sender_key_state().ok()?;
+        Some(Self {
+            chain_id: state.chain_id(),
+            signing_public: *state.signing_key_public().ok()?.public_key_bytes(),
+        })
+    }
+}
 pub struct SenderChainKey {
     iteration: u32,
     seed: [u8; 32],

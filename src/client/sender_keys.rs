@@ -386,6 +386,11 @@ impl Client {
         // Keep warm rows until every deletion is confirmed. Otherwise a
         // redelivered remove would see no recipient with the retired chain
         // and skip retrying a backend deletion that may not have committed.
+        // A failed durable delete still leaves an in-process dirty
+        // tombstone, so sends here see a missing chain and take the force
+        // path, whose tracking reset fails closed while storage is down.
+        // The backend row itself survives a restart until a retry deletes
+        // it, resurrecting chain and warm rows together.
         match failure {
             Some(error) => Err(error.into()),
             None => self.reset_sender_key_device_tracking(group_id).await,
