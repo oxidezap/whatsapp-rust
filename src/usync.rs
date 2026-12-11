@@ -3094,9 +3094,6 @@ impl Client {
             .collect();
         if mode.is_group() {
             self.park_cold_identity_keys(&users).await;
-            // Land the parked anchors in chunked batch writes before the
-            // per-member preparation, which then reads them warm instead
-            // of persisting serially one account at a time.
             self.persist_parked_cold_identities(&users).await?;
         }
         // Limit queued account work as well as active IQs. Ordered results keep
