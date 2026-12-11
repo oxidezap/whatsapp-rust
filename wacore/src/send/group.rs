@@ -83,6 +83,10 @@ pub enum RequiredDistributionCause {
         "sender-key distribution encrypted {encrypted} of {required} primary targets;          a primary without the key cannot decrypt the message"
     )]
     PrimaryIncomplete { encrypted: usize, required: usize },
+    /// Session setup failed batch-wide before any distribution could run,
+    /// so no primary in the target set received the key.
+    #[error("required sender-key session setup failed")]
+    SessionSetup(#[source] crate::error::BoxedErrorSource<SessionSetupError>),
 }
 
 debug_as_display!(RequiredDistributionCause);
@@ -497,11 +501,24 @@ async fn prepare_group_stanza_inner(
             {
                 Ok(plan) => Some(plan),
                 Err(error)
-                    if distribution_policy == SenderKeyDistributionPolicy::Required
-                        || (distribution_policy
-                            == SenderKeyDistributionPolicy::PrimaryRequired
-                            && list.iter().any(|device| device.device == 0)) =>
+                    if distribution_policy == SenderKeyDistributionPolicy::PrimaryRequired
+                        && list.iter().any(|device| device.device == 0) =>
                 {
+                    // Same typed signal as a per-device primary failure: the
+                    // caller keys its stale-user invalidation and reporting
+                    // off RequiredDistribution, not off where setup stopped.
+                    return Err(GroupStanzaError::RequiredDistribution(
+                        crate::error::BoxedErrorSource::new(
+                            RequiredSenderKeyDistributionError::new(
+                                RequiredDistributionCause::SessionSetup(
+                                    crate::error::BoxedErrorSource::new(error),
+                                ),
+                                Vec::new(),
+                            ),
+                        ),
+                    ));
+                }
+                Err(error) if distribution_policy == SenderKeyDistributionPolicy::Required => {
                     return Err(GroupStanzaError::SessionSetup(
                         crate::error::BoxedErrorSource::new(error),
                     ));
