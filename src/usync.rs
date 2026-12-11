@@ -2994,19 +2994,27 @@ impl Client {
             .and_then(|weak| weak.upgrade())
             .ok_or(AdvBootstrapPersistenceError::ClientOwnershipUnavailable)?;
         let (send, receive) = futures::channel::oneshot::channel();
+        let caller_shutdown = shutdown.clone();
         self.runtime.spawn_detached(Box::pin(async move {
             let _work = work;
             let result = client
                 .persist_parked_identities_batch_inner(&entries, generation, &shutdown)
-                .await
-                .map_err(Into::into);
+                .await;
             if let Err(Err(error)) = send.send(result) {
                 warn!("Owned ADV bootstrap batch failed after caller cancellation: {error:#}");
             }
         }));
-        receive
-            .await
-            .map_err(|_| AdvBootstrapPersistenceError::WorkerStopped)?
+        use futures::FutureExt as _;
+        // The admitted worker keeps its ticket and finishes its chunk;
+        // the caller stops waiting at shutdown, as the ordinary
+        // bootstrap does.
+        futures::select_biased! {
+            _ = wacore::runtime::wait_for_shutdown(&caller_shutdown).fuse() => {
+                Err(AdvBootstrapPersistenceError::ScopeChanged)
+            },
+            result = receive.fuse() => result
+                .map_err(|_| AdvBootstrapPersistenceError::WorkerStopped)?,
+        }
     }
 
     #[inline(never)]
