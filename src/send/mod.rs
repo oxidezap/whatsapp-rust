@@ -14589,6 +14589,14 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+        assert!(
+            backend
+                .get_sender_key(name.cache_key())
+                .await
+                .unwrap()
+                .is_none(),
+            "the sender-key row is deleted even when clearing the delivery marks fails"
+        );
         // The failed reset leaves the warm row behind the retired chain.
         // Sends must recover from that state (missing chain, not a warm
         // subset send); see queued_cold_send_redistributes_fully_after_chain_retirement.

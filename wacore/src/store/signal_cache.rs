@@ -9044,6 +9044,8 @@ mod pre_wire_gate_tests {
     /// tombstone as durable retirement.
     #[tokio::test]
     async fn a_failed_durable_delete_tombstone_is_in_process_only() {
+        use std::time::Duration;
+
         let cache = Arc::new(SignalStoreCache::new());
         let backend = Arc::new(DeleteBarrierBackend::new(DeleteTarget::SenderKey));
         let name =
@@ -9081,8 +9083,17 @@ mod pre_wire_gate_tests {
                     .await
             }
         });
-        backend.entered.wait().await;
-        backend.release.wait().await;
+        if tokio::time::timeout(Duration::from_secs(5), async {
+            backend.entered.wait().await;
+            backend.release.wait().await;
+        })
+        .await
+        .is_err()
+        {
+            deletion.abort();
+            let _ = deletion.await;
+            panic!("sender-key deletion did not rendezvous with the backend");
+        }
         assert!(deletion.await.expect("delete task").is_err());
 
         assert!(
