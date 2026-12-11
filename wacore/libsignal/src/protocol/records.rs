@@ -1226,12 +1226,13 @@ pub struct SenderChainIdentity {
 }
 
 impl SenderChainIdentity {
-    /// The sending chain's identity, or `None` for a missing/empty record.
+    /// The active sending chain's identity, or `None` for a receive-only or empty record.
     pub fn from_record(record: &SenderKeyRecord) -> Option<Self> {
-        let state = record.sender_key_state().ok()?;
+        let state = record.inner.states.first()?;
+        state.signing_private.as_ref()?;
         Some(Self {
-            chain_id: state.chain_id(),
-            signing_public: *state.signing_key_public().ok()?.public_key_bytes(),
+            chain_id: state.id,
+            signing_public: state.signing_public,
         })
     }
 }

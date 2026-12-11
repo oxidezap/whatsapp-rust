@@ -872,7 +872,7 @@ pub async fn create_sender_key_distribution_message_for_group(
 
 /// [`create_sender_key_distribution_message_for_group`] with a warm send's
 /// chain-identity expectation, validated against the record creation loads.
-pub async fn create_sender_key_distribution_message_for_group_expected(
+async fn create_sender_key_distribution_message_for_group_expected(
     store: &mut (dyn SenderKeyStore + Send + Sync),
     sender_key_name: &SenderKeyName,
     expected: Option<SenderChainIdentity>,

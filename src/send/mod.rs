@@ -2168,16 +2168,13 @@ impl Client {
                 .signal_cache
                 .get_sender_key(&sender_key_name, &*device_snapshot.backend)
                 .await?;
-            let key_exists = record.as_ref().is_some_and(|record| !record.is_empty());
-
-            if !key_exists {
+            let chain_identity = record
+                .as_deref()
+                .and_then(wacore::send::SenderChainIdentity::from_record);
+            if chain_identity.is_none() {
                 self.reset_sender_key_device_tracking(&to_str).await?;
             }
-
-            let chain_identity = record
-                .as_ref()
-                .and_then(|record| wacore::send::SenderChainIdentity::from_record(record));
-            (!key_exists, chain_identity)
+            (chain_identity.is_none(), chain_identity)
         };
 
         let mut store_adapter = self.signal_adapter_from(device_store_arc.clone());
@@ -4111,22 +4108,18 @@ impl Client {
                     .signal_cache
                     .get_sender_key(&sender_key_name, &*device_snapshot.backend)
                     .await?;
-                let key_exists = record.as_ref().is_some_and(|record| !record.is_empty());
+                let chain_identity = record
+                    .as_deref()
+                    .and_then(wacore::send::SenderChainIdentity::from_record);
+                let key_exists = chain_identity.is_some();
                 // Read the chain iteration through the shared `Arc` without cloning
                 // the record: borrow the current state instead of `*_mut().cloned()`.
-                let needs_rotation = record
-                    .as_ref()
-                    .and_then(|r| r.sender_key_state().ok())
-                    .and_then(|state| state.sender_chain_key())
-                    .map(|ck| ck.iteration())
-                    .is_some_and(|iter| iter >= SENDER_KEY_ROTATION_THRESHOLD);
-                // The identity ties this send's warm target computation to one
-                // chain generation; prepare revalidates it under the chain
-                // lock so a concurrent rotation cannot swap the chain out
-                // from under a partial distribution.
-                let chain_identity = record
-                    .as_ref()
-                    .and_then(|record| wacore::send::SenderChainIdentity::from_record(record));
+                let needs_rotation = key_exists
+                    && record
+                        .as_ref()
+                        .and_then(|record| record.sender_key_state().ok())
+                        .and_then(|state| state.sender_chain_key())
+                        .is_some_and(|chain| chain.iteration() >= SENDER_KEY_ROTATION_THRESHOLD);
                 Ok::<
                     (bool, bool, Option<wacore::send::SenderChainIdentity>),
                     wacore::store::signal_cache::SenderKeyCacheError,
@@ -6813,6 +6806,54 @@ mod tests {
                 fixture.recipient_devices
             );
         }
+    }
+
+    #[tokio::test]
+    async fn receive_only_sender_record_requires_full_distribution() {
+        use wacore::libsignal::protocol::SenderKeyRecord;
+        use wacore::libsignal::store::sender_key_name::SenderKeyName;
+
+        let fixture = GroupSendFixture::new_lid(2).await;
+        fixture.send_text("before restoring sender record").await;
+        let name = SenderKeyName::from_parts(
+            &fixture.group.to_string(),
+            fixture.own_sending.to_protocol_address().as_str(),
+        );
+        let cache = &fixture.client.signal_cache;
+        let backend = fixture.client.persistence_manager.backend();
+        let outgoing = cache
+            .get_sender_key(&name, backend.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        let state = outgoing.sender_key_state().unwrap();
+        let chain = state.sender_chain_key().unwrap();
+        let mut restored = SenderKeyRecord::new_empty();
+        restored
+            .add_sender_key_state(
+                3,
+                state.chain_id(),
+                chain.iteration(),
+                chain.seed(),
+                state.signing_key_public().unwrap(),
+                None,
+            )
+            .unwrap();
+        cache.put_sender_key(&name, restored).await;
+
+        let index = fixture.transport.sent_count();
+        fixture
+            .send_text("after restoring receive-only record")
+            .await;
+        let stanza = fixture.stanza(index).await;
+        let participants = stanza
+            .get()
+            .get_optional_child("participants")
+            .expect("fresh key distribution");
+        assert_eq!(
+            participants.children().unwrap().len(),
+            fixture.recipient_devices
+        );
     }
 
     /// A send queued behind the distribution lock on a cold subset must not

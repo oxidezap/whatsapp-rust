@@ -791,27 +791,6 @@ pub async fn group_encrypt_serialized_with_provider_expected<
     .await
 }
 
-/// [`group_encrypt_serialized`] with the chain-identity expectation above.
-pub async fn group_encrypt_serialized_expected<
-    S: SenderKeyStore + ?Sized,
-    R: rand::Rng + rand::CryptoRng,
->(
-    store: &mut S,
-    name: &SenderKeyName,
-    plaintext: &[u8],
-    rng: &mut R,
-    expected: Option<SenderChainIdentity>,
-) -> Result<SerializedCiphertext> {
-    group_encrypt_serialized_with_provider_expected(
-        &crate::crypto::RustCryptoProvider,
-        store,
-        name,
-        plaintext,
-        rng,
-        expected,
-    )
-    .await
-}
 #[allow(clippy::too_many_arguments)]
 async fn group_encrypt_using<S: SenderKeyStore + ?Sized, R: rand::Rng + rand::CryptoRng, T>(
     provider: &dyn crate::crypto::SymmetricCryptoProvider,

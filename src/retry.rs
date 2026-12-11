@@ -2196,7 +2196,9 @@ impl Client {
                 .signal_cache
                 .get_sender_key(&sender_key_name, &*snapshot.backend)
                 .await?
-                .is_some_and(|record| !record.is_empty());
+                .as_deref()
+                .and_then(wacore::send::SenderChainIdentity::from_record)
+                .is_some();
             if !key_exists {
                 self.reset_sender_key_device_tracking(&chat_key).await?;
             }
