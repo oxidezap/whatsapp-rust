@@ -832,9 +832,19 @@ mod tests {
             let ce_pub: [u8; 32] = ch.ephemeral.unwrap().try_into().unwrap();
             let ext_ct = ch.extended_ciphertext.unwrap();
             assert_eq!(ext_ct[0], TLV_TAG_CLIENT_IK_CIPHERTEXT);
+            assert_eq!(
+                &ext_ct[1..3],
+                &(MLKEM512_CIPHERTEXT_LEN as u16).to_be_bytes()
+            );
+            assert_eq!(ext_ct.len(), IK_CIPHERTEXT_TLV_LEN);
             let ct1: [u8; MLKEM512_CIPHERTEXT_LEN] = ext_ct[3..].try_into().unwrap();
             let ext_eph = ch.extended_ephemeral.unwrap();
             assert_eq!(ext_eph[0], TLV_TAG_CLIENT_IK_EPHEMERAL);
+            assert_eq!(
+                &ext_eph[1..3],
+                &(IK_EPHEMERAL_PAYLOAD_LEN as u16).to_be_bytes()
+            );
+            assert_eq!(ext_eph.len(), IK_EPHEMERAL_TLV_LEN);
             let eph_payload = &ext_eph[3..];
             assert_eq!(&eph_payload[..2], &CLIENT_KEM_EPHEMERAL_PREFIX);
             let ckem_eph_pub: [u8; MLKEM512_PUBLIC_KEY_LEN] = eph_payload[2..].try_into().unwrap();
@@ -918,6 +928,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn xxkem_fs_round_trip_and_encrypted_transport() {
         let server = PqTestResponder::new();
         let client_static = KeyPair::generate(&mut rand::rng());
@@ -952,6 +963,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn ikkem_fs_round_trip_and_encrypted_transport() {
         let server = PqTestResponder::new();
         let client_static = KeyPair::generate(&mut rand::rng());
@@ -985,6 +997,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn ikkem_fs_falls_back_to_xxkem_fs_fallback_on_rotated_keys() {
         let stale_server = PqTestResponder::new();
         let current_server = PqTestResponder::new();
@@ -1043,6 +1056,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn ikkem_fs_falls_back_when_only_mlkem_key_rotated() {
         let current_server = PqTestResponder::new();
         let (_, stale_kem_pub) = generate_ephemeral_mlkem512();
@@ -1093,6 +1107,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn xxkem_fs_second_read_is_rejected_and_first_finish_still_matches_server() {
         let server = PqTestResponder::new();
         let client_static = KeyPair::generate(&mut rand::rng());
@@ -1133,6 +1148,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn xxkem_fs_failed_read_is_terminal() {
         let server = PqTestResponder::new();
         let client_static = KeyPair::generate(&mut rand::rng());
@@ -1167,7 +1183,6 @@ mod tests {
 
     #[test]
     fn ikkem_fs_read_before_client_hello_is_rejected_even_when_server_would_fallback() {
-        let server = PqTestResponder::new();
         let client_static = KeyPair::generate(&mut rand::rng());
 
         let mut sh_body = wa::handshake_message::ServerHello::default();
@@ -1178,9 +1193,9 @@ mod tests {
         let sh_bytes = waproto::codec::handshake_message_to_vec(&sh);
 
         let state = IkKemFsHandshakeState::new(
-            client_static.clone(),
-            server.server_static_pub(),
-            server.kem_pub,
+            client_static,
+            [0x11; 32],
+            [0x22; MLKEM512_PUBLIC_KEY_LEN],
             b"x".to_vec(),
             &WA_CONN_HEADER,
         )
@@ -1193,6 +1208,13 @@ mod tests {
             matches!(err, HandshakeError::Crypto(_)),
             "read before build must not select fallback, got: {err:?}"
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn ikkem_fs_second_client_hello_build_is_rejected() {
+        let server = PqTestResponder::new();
+        let client_static = KeyPair::generate(&mut rand::rng());
 
         let mut state = IkKemFsHandshakeState::new(
             client_static,
@@ -1211,6 +1233,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn xxkem_fs_fallback_second_build_is_rejected_and_first_finish_still_matches() {
         let current_server = PqTestResponder::new();
         let (_, stale_kem_pub) = generate_ephemeral_mlkem512();
@@ -1262,6 +1285,67 @@ mod tests {
             &server_write,
             &server_read,
         );
+    }
+
+    // Independent FIPS 203 known answers: RustCrypto `ml-kem` 0.3.7
+    // (`DecapsulationKey::from_seed`, `encapsulate_deterministic`), generated
+    // with seed bytes 0x00..0x3f and encapsulation randomness [0x07; 32].
+    // Hashes pin the 800-byte public key and 768-byte ciphertext without
+    // embedding either in full. libcrux-platform dispatches SIMD via x86
+    // cpuid inline asm, which Miri cannot interpret, hence the ignore.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn mlkem512_matches_independent_fips203_vectors() {
+        use sha2::{Digest, Sha256};
+
+        let mut seed = [0u8; 64];
+        for (i, v) in seed.iter_mut().enumerate() {
+            *v = u8::try_from(i).unwrap();
+        }
+        let (_sk, pk) = generate_ephemeral_mlkem512_from_seed(seed);
+        assert_eq!(
+            Sha256::digest(pk).as_slice(),
+            &[
+                0x3a, 0xe2, 0x68, 0xdc, 0xcc, 0x54, 0x56, 0xac, 0x0d, 0x0f, 0x9b, 0x39, 0x25, 0x7d,
+                0xc4, 0x8f, 0xe0, 0x81, 0x38, 0x3b, 0x97, 0xc4, 0x00, 0x51, 0x2d, 0x71, 0x2b, 0x73,
+                0x97, 0x62, 0xda, 0xee
+            ][..],
+            "ML-KEM-512 public key for seed 0x00..0x3f must match the independent vector"
+        );
+
+        let (ct, ss) =
+            encapsulate_mlkem512_with_randomness(&pk, [0x07; MLKEM512_SHARED_SECRET_LEN]).unwrap();
+        assert_eq!(
+            Sha256::digest(ct).as_slice(),
+            &[
+                0x94, 0x15, 0x7c, 0xd9, 0xd5, 0x3f, 0xd5, 0xf9, 0x4b, 0xdf, 0x8a, 0x4d, 0xca, 0xa7,
+                0xfa, 0x81, 0x21, 0x63, 0x1d, 0x7d, 0x44, 0x1c, 0xfd, 0x6d, 0x94, 0xba, 0x18, 0x2a,
+                0x2e, 0x57, 0x06, 0x9b
+            ][..],
+            "ML-KEM-512 ciphertext for randomness [0x07; 32] must match the independent vector"
+        );
+        assert_eq!(
+            Sha256::digest(&ss[..]).as_slice(),
+            &[
+                0x15, 0xe5, 0x94, 0x10, 0x4f, 0x75, 0x42, 0xc1, 0x68, 0xbd, 0x72, 0x73, 0xa7, 0x29,
+                0xb6, 0xf2, 0xae, 0x40, 0xcc, 0x7d, 0xe7, 0x20, 0xc0, 0x36, 0xae, 0xde, 0x25, 0x43,
+                0x2e, 0x42, 0x38, 0xe2
+            ][..],
+            "ML-KEM-512 shared secret must match the independent vector"
+        );
+    }
+
+    #[test]
+    fn pq_client_tlvs_have_exact_wire_headers() {
+        let ct_tlv = encode_pq_ik_client_ciphertext_tlv(&[0xAB; MLKEM512_CIPHERTEXT_LEN]);
+        assert_eq!(ct_tlv.len(), IK_CIPHERTEXT_TLV_LEN);
+        assert_eq!(&ct_tlv[..3], &[0x01, 0x03, 0x00]);
+        assert!(ct_tlv[3..].iter().all(|&b| b == 0xAB));
+
+        let eph_tlv = encode_pq_ik_client_ephemeral_tlv(&[0xCD; IK_EPHEMERAL_PAYLOAD_LEN]);
+        assert_eq!(eph_tlv.len(), IK_EPHEMERAL_TLV_LEN);
+        assert_eq!(&eph_tlv[..3], &[0x03, 0x03, 0x22]);
+        assert!(eph_tlv[3..].iter().all(|&b| b == 0xCD));
     }
 
     #[test]
