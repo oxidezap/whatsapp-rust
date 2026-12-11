@@ -41,6 +41,8 @@ pub(crate) enum ReadLoopError {
     Transport(DisconnectReason),
     #[error("transport event channel closed")]
     ChannelClosed,
+    #[error("{0} consecutive frames failed AEAD decryption; read counter desynced")]
+    DecryptDesync(u32),
 }
 
 impl std::fmt::Debug for ReadLoopError {
@@ -56,7 +58,9 @@ impl ReadLoopError {
     pub(crate) fn into_reason(self) -> DisconnectReason {
         match self {
             Self::Transport(reason) => reason,
-            Self::NotStarted(_) | Self::ChannelClosed => DisconnectReason::Unknown,
+            Self::NotStarted(_) | Self::ChannelClosed | Self::DecryptDesync(_) => {
+                DisconnectReason::Unknown
+            }
         }
     }
 }
@@ -70,6 +74,32 @@ enum FrameRoute {
     /// Not for a waiter, and plain: the caller's bytes are the node bytes.
     Untouched,
 }
+
+/// What one inbound frame became, split by whether it authenticated. The
+/// read loop needs the split: only an authenticated frame proves the stream
+/// is alive, and only an unauthenticated one counts toward the desync
+/// threshold.
+pub(crate) enum DecryptOutcome {
+    Node(wacore_binary::OwnedNodeRef),
+    /// Authenticated, but no node to dispatch (streamed to a waiter, or the
+    /// plaintext did not decode). The counter advanced; the stream is in sync.
+    Dropped,
+    /// AEAD failed. The counter deliberately does not advance, so a single
+    /// injected or corrupted frame cannot desync the legitimate stream.
+    Failed,
+}
+
+/// Consecutive AEAD failures that declare the read counter desynced and
+/// recycle the connection. Not one: a lone injected/corrupted frame must not
+/// be a disconnect button, and the counter not advancing on failure means
+/// the next legitimate frame still decrypts. Five in a row with no success
+/// between them is not injection noise — a lost legitimate frame (or a
+/// server-side desync) fails every frame after it, ping replies included, so
+/// a busy account trips this in milliseconds and a quiet one on its next
+/// few stanzas. Without a threshold that state is a zombie: sends keep
+/// working, nothing inbound ever decrypts, and the traffic itself used to
+/// keep resetting the dead-socket watchdog.
+const MAX_CONSECUTIVE_DECRYPT_FAILURES: u32 = 5;
 
 /// Borrows instead of taking `ValueRef::to_jid`'s owned `Jid`: this runs once
 /// per inbound stanza.
@@ -159,7 +189,10 @@ impl Client {
             .stats
             .last_data_received()
             .is_some_and(|last| now.saturating_duration_since(last) >= IDLE_BUFFER_GAP);
-        self.stats.mark_recv_activity_at(now);
+        // No activity stamp here: bytes that never authenticate must not
+        // cancel the dead-socket watchdog. `process_received_data` stamps on
+        // the first frame that decrypts, as WA Web cancels its timer only
+        // once a stanza parses.
         let bytes = data.len();
         if idle {
             decoder.feed_owned_after_idle(data);
@@ -381,105 +414,183 @@ impl Client {
         let shutdown_fut = wacore::runtime::wait_for_shutdown(&shutdown).fuse();
         futures::pin_mut!(shutdown_fut);
 
+        // Bytes that arrived coalesced with the ServerHello were read by the
+        // handshake, before this loop existed. They are the stream's first
+        // frames, ahead of anything the transport delivers next, so they
+        // enter through the same single processing call as every later read.
+        let mut consecutive_decrypt_failures: u32 = 0;
+        let mut pending = noise_socket.take_initial_buffered();
         loop {
-            futures::select_biased! {
-                    _ = shutdown_fut => {
-                        debug!("Shutdown signaled in message loop. Exiting message loop.");
-                        return Ok(ReadLoopExit::Expected);
-                    },
-                    event_result = transport_events.recv().fuse() => {
-                        match event_result {
-                            Ok(crate::transport::TransportEvent::DataReceived(data)) => {
-                                // Update dead-socket timer (WA Web: deadSocketTimer reset)
-                                // Consumed here, before any await below: a read
-                                // the transport still shares is copied and
-                                // released, so the node processed further down
-                                // never keeps a second copy of its bytes alive;
-                                // a read the transport handed over outright is
-                                // adopted without either.
-                                let wire_bytes = self.feed_received_data(&mut frame_decoder, data);
-
-                                // Process all complete frames.
-                                // Frame decryption must be sequential (noise protocol counter),
-                                // but we spawn node processing concurrently after decryption.
-                                let mut frames_in_batch: u32 = 0;
-
-                                while let Some(encrypted_frame) = frame_decoder.decode_frame() {
-                                    // Decrypt the frame synchronously (required for noise counter ordering)
-                                    if let Some(node) = self.decrypt_frame(&noise_socket, encrypted_frame) {
-                                        if self.processes_inline(node.get()) {
-                                            self.process_decrypted_node_scoped(node, &shutdown).await;
-                                        } else {
-                                            let client = self.clone();
-                                            let shutdown = shutdown.clone();
-                                            self.runtime.spawn_detached(Box::pin(async move {
-                                                client.process_decrypted_node_scoped(node, &shutdown).await;
-                                            }));
+            let data = match pending.take() {
+                Some(buffered) => *buffered,
+                None => loop {
+                    futures::select_biased! {
+                        _ = shutdown_fut => {
+                            debug!("Shutdown signaled in message loop. Exiting message loop.");
+                            return Ok(ReadLoopExit::Expected);
+                        },
+                        event_result = transport_events.recv().fuse() => {
+                            match event_result {
+                                Ok(crate::transport::TransportEvent::DataReceived(data)) => {
+                                    break data;
+                                },
+                                Ok(crate::transport::TransportEvent::Disconnected(reason)) => {
+                                    if !self.expected_session_disconnect(Ordering::Relaxed) {
+                                        // A routine server recycle (clean EOF / normal close) is not
+                                        // an error — quiet log, Ok exit. A real transport error stays
+                                        // WARN + Err so it's never hidden behind reconnect noise.
+                                        if reason.is_clean_shutdown() {
+                                            info!("Connection closed by server ({reason}); reconnecting.");
+                                            return Ok(ReadLoopExit::ServerRecycle(reason));
                                         }
-                                    }
-
-                                    // Check if we should exit after processing (e.g., after 515 stream error)
-                                    if shutdown.is_fired() || self.expected_session_disconnect(Ordering::Relaxed) {
-                                        debug!("Expected disconnect signaled during frame processing. Exiting message loop.");
-                                        // The batch (this frame included — its counter
-                                        // increment is below) must not vanish from the
-                                        // wire counters on this exit path.
-                                        self.stats.record_recv_batch_with(wire_bytes, frames_in_batch + 1, || self.runtime.monotonic_time());
+                                        warn!("Transport disconnected: {reason}; reconnecting.");
+                                        return Err(ReadLoopError::Transport(reason));
+                                    } else {
+                                        debug!("Transport disconnected as expected: {reason}");
                                         return Ok(ReadLoopExit::Expected);
                                     }
-
-                                    // Cooperative yield — frequency and behavior are runtime-defined.
-                                    frames_in_batch += 1;
-                                    if frames_in_batch.is_multiple_of(self.runtime.yield_frequency())
-                                        && let Some(yield_fut) = self.runtime.yield_now()
-                                    {
-                                        yield_fut.await;
+                                }
+                                // Event channel closed (no DisconnectReason available) — the
+                                // transport task ended without reporting why. No reason means we
+                                // can't prove it was a clean recycle, so it stays loud (WARN),
+                                // matching the conservative `Unknown` rule in is_clean_shutdown.
+                                Err(_) => {
+                                    if !self.expected_session_disconnect(Ordering::Relaxed) {
+                                        warn!("Transport event channel closed; reconnecting.");
+                                        return Err(ReadLoopError::ChannelClosed);
+                                    } else {
+                                        return Ok(ReadLoopExit::Expected);
                                     }
                                 }
+                                Ok(crate::transport::TransportEvent::Connected) => {
+                                    // Already handled during handshake, but could be useful for logging
+                                    debug!("Transport connected event received");
+                                }
+                            }
+                        }
+                    }
+                },
+            };
+            // Boxed: idle connections retain this loop's future, and only a
+            // live batch needs the processing state inside it.
+            if let Some(exit) = Box::pin(self.process_received_data(
+                &mut frame_decoder,
+                &noise_socket,
+                &shutdown,
+                &mut consecutive_decrypt_failures,
+                data,
+            ))
+            .await?
+            {
+                return Ok(exit);
+            }
+        }
+    }
 
-                                // Count the batch and refresh the timestamp after
-                                // processing so the keepalive loop sees the batch
-                                // completion time, not just the arrival time. Prevents
-                                // stale reads when a large batch (e.g. offline sync)
-                                // takes seconds to drain.
-                                self.stats.record_recv_batch_with(wire_bytes, frames_in_batch, || self.runtime.monotonic_time());
-                            },
-                            Ok(crate::transport::TransportEvent::Disconnected(reason)) => {
-                                if !self.expected_session_disconnect(Ordering::Relaxed) {
-                                    // A routine server recycle (clean EOF / normal close) is not
-                                    // an error — quiet log, Ok exit. A real transport error stays
-                                    // WARN + Err so it's never hidden behind reconnect noise.
-                                    if reason.is_clean_shutdown() {
-                                        info!("Connection closed by server ({reason}); reconnecting.");
-                                        return Ok(ReadLoopExit::ServerRecycle(reason));
-                                    }
-                                    warn!("Transport disconnected: {reason}; reconnecting.");
-                                    return Err(ReadLoopError::Transport(reason));
-                                } else {
-                                    debug!("Transport disconnected as expected: {reason}");
-                                    return Ok(ReadLoopExit::Expected);
-                                }
-                            }
-                            // Event channel closed (no DisconnectReason available) — the
-                            // transport task ended without reporting why. No reason means we
-                            // can't prove it was a clean recycle, so it stays loud (WARN),
-                            // matching the conservative `Unknown` rule in is_clean_shutdown.
-                            Err(_) => {
-                                if !self.expected_session_disconnect(Ordering::Relaxed) {
-                                    warn!("Transport event channel closed; reconnecting.");
-                                    return Err(ReadLoopError::ChannelClosed);
-                                } else {
-                                    return Ok(ReadLoopExit::Expected);
-                                }
-                            }
-                            Ok(crate::transport::TransportEvent::Connected) => {
-                                // Already handled during handshake, but could be useful for logging
-                                debug!("Transport connected event received");
-                            }
+    /// Feed one transport read through the frame decoder and process every
+    /// complete frame in it. Returns the loop exit when processing signalled
+    /// an expected disconnect mid-batch, and an error when consecutive AEAD
+    /// failures declare the read counter desynced.
+    pub(crate) async fn process_received_data(
+        self: &Arc<Self>,
+        frame_decoder: &mut wacore::framing::FrameDecoder,
+        noise_socket: &NoiseSocket,
+        shutdown: &wacore::runtime::ShutdownSignal,
+        consecutive_decrypt_failures: &mut u32,
+        data: bytes::Bytes,
+    ) -> Result<Option<ReadLoopExit>, ReadLoopError> {
+        // Consumed here, before any await below: a read the transport still
+        // shares is copied and released, so the node processed further down
+        // never keeps a second copy of its bytes alive; a read the transport
+        // handed over outright is adopted without either.
+        let wire_bytes = self.feed_received_data(frame_decoder, data);
+
+        // Frame decryption must be sequential (noise protocol counter), but
+        // node processing spawns concurrently after decryption.
+        let mut frames_in_batch: u32 = 0;
+        let mut authenticated = false;
+        while let Some(encrypted_frame) = frame_decoder.decode_frame() {
+            match self.decrypt_frame(noise_socket, encrypted_frame) {
+                DecryptOutcome::Node(node) => {
+                    *consecutive_decrypt_failures = 0;
+                    if !authenticated {
+                        authenticated = true;
+                        self.stats
+                            .mark_recv_activity_at(self.runtime.monotonic_time());
+                    }
+                    if self.processes_inline(node.get()) {
+                        self.process_decrypted_node_scoped(node, shutdown).await;
+                    } else {
+                        let client = self.clone();
+                        let shutdown = shutdown.clone();
+                        self.runtime.spawn_detached(Box::pin(async move {
+                            client.process_decrypted_node_scoped(node, &shutdown).await;
+                        }));
+                    }
+                }
+                DecryptOutcome::Dropped => {
+                    *consecutive_decrypt_failures = 0;
+                    if !authenticated {
+                        authenticated = true;
+                        self.stats
+                            .mark_recv_activity_at(self.runtime.monotonic_time());
+                    }
+                }
+                DecryptOutcome::Failed => {
+                    *consecutive_decrypt_failures += 1;
+                    if *consecutive_decrypt_failures >= MAX_CONSECUTIVE_DECRYPT_FAILURES {
+                        log::error!(
+                            target: "Client/Recv",
+                            "{} consecutive frames failed AEAD decryption; recycling the connection",
+                            consecutive_decrypt_failures,
+                        );
+                        self.stats.record_recv_batch_authenticated_with(
+                            wire_bytes,
+                            frames_in_batch + 1,
+                            authenticated,
+                            || self.runtime.monotonic_time(),
+                        );
+                        return Err(ReadLoopError::DecryptDesync(*consecutive_decrypt_failures));
                     }
                 }
             }
+
+            // Check if we should exit after processing (e.g., after 515 stream error)
+            if shutdown.is_fired() || self.expected_session_disconnect(Ordering::Relaxed) {
+                debug!(
+                    "Expected disconnect signaled during frame processing. Exiting message loop."
+                );
+                // The batch (this frame included — its counter increment is
+                // below) must not vanish from the wire counters on this exit path.
+                self.stats.record_recv_batch_authenticated_with(
+                    wire_bytes,
+                    frames_in_batch + 1,
+                    authenticated,
+                    || self.runtime.monotonic_time(),
+                );
+                return Ok(Some(ReadLoopExit::Expected));
+            }
+
+            // Cooperative yield — frequency and behavior are runtime-defined.
+            frames_in_batch += 1;
+            if frames_in_batch.is_multiple_of(self.runtime.yield_frequency())
+                && let Some(yield_fut) = self.runtime.yield_now()
+            {
+                yield_fut.await;
+            }
         }
+
+        // Count the batch and refresh the timestamp after processing so the
+        // keepalive loop sees the batch completion time, not just the arrival
+        // time. Prevents stale reads when a large batch (e.g. offline sync)
+        // takes seconds to drain.
+        self.stats.record_recv_batch_authenticated_with(
+            wire_bytes,
+            frames_in_batch,
+            authenticated,
+            || self.runtime.monotonic_time(),
+        );
+        Ok(None)
     }
 
     /// Decrypt a frame and return the parsed node as a zero-copy OwnedNodeRef.
@@ -492,12 +603,12 @@ impl Client {
         &self,
         noise_socket: &NoiseSocket,
         encrypted_frame: bytes::BytesMut,
-    ) -> Option<wacore_binary::OwnedNodeRef> {
+    ) -> DecryptOutcome {
         let decrypted_payload = match noise_socket.decrypt_frame(encrypted_frame) {
             Ok(p) => p,
             Err(e) => {
                 log::error!("Failed to decrypt frame: {e}");
-                return None;
+                return DecryptOutcome::Failed;
             }
         };
 
@@ -509,20 +620,20 @@ impl Client {
             && !self.raw_node_forwarding_enabled()
         {
             match self.route_frame_to_stream(&decrypted_payload) {
-                Ok(FrameRoute::Streamed) => return None,
+                Ok(FrameRoute::Streamed) => return DecryptOutcome::Dropped,
                 Ok(FrameRoute::Inflated(node_bytes)) => {
                     return match wacore_binary::OwnedNodeRef::new(node_bytes) {
-                        Ok(owned) => Some(owned),
+                        Ok(owned) => DecryptOutcome::Node(owned),
                         Err(e) => {
                             log::warn!(target: "Client/Recv", "Failed to unmarshal node: {e}");
-                            None
+                            DecryptOutcome::Dropped
                         }
                     };
                 }
                 Ok(FrameRoute::Untouched) => {}
                 Err(e) => {
                     log::warn!(target: "Client/Recv", "Failed to decode frame: {e}");
-                    return None;
+                    return DecryptOutcome::Dropped;
                 }
             }
         }
@@ -531,15 +642,15 @@ impl Client {
             Ok(data) => data,
             Err(e) => {
                 log::warn!(target: "Client/Recv", "Failed to decompress frame: {e}");
-                return None;
+                return DecryptOutcome::Dropped;
             }
         };
 
         match wacore_binary::OwnedNodeRef::new(buffer) {
-            Ok(owned) => Some(owned),
+            Ok(owned) => DecryptOutcome::Node(owned),
             Err(e) => {
                 log::warn!(target: "Client/Recv", "Failed to unmarshal node: {e}");
-                None
+                DecryptOutcome::Dropped
             }
         }
     }
@@ -2777,7 +2888,7 @@ impl Client {
     pub(crate) async fn handle_stream_error(&self, node: &wacore_binary::NodeRef<'_>) {
         wacore::telemetry::stream_error();
         // is_logged_in handling: opt-in branches (515/516/401/409/conflict) clear it
-        // in the disconnect block below; 429/503 clear it inline because the server
+        // in the disconnect block below; 429/5xx clear it inline because the server
         // explicitly rejected the session and outgoing sends should bail fast; the
         // unknown/code-less catch-all keeps it true so is_fully_ready()-gated work
         // (notably prekey uploads) survives ack-shaped routing errors.
@@ -2797,6 +2908,9 @@ impl Client {
 
         // Whether to proactively disconnect the transport after handling.
         let mut should_disconnect = false;
+        // CLOSE_SOCKET closes that are not expected disconnects (5xx,
+        // xml-not-well-formed) still owe the consumer a Disconnected event.
+        let mut close_cause = wacore::session_engine::lifecycle::CloseCause::Unmarked;
 
         if !conflict_type.is_empty() {
             let kind = match conflict_type.as_str() {
@@ -2907,10 +3021,15 @@ impl Client {
                     ));
                 }
                 "503" => {
-                    // Server is going down/restarting: mark logged-out so sends fail
-                    // fast against the soon-to-die socket. Auto-reconnect handles recovery.
-                    info!("Got 503 service unavailable, will auto-reconnect.");
+                    // Server is going down/restarting: mark logged-out so sends
+                    // fail fast, and close the socket ourselves instead of
+                    // waiting for a teardown that may never come — WA Web
+                    // returns CLOSE_SOCKET for 500..600 outside 515/516. Not
+                    // an expected disconnect: the reconnect owes its backoff.
+                    info!("Got 503 service unavailable, closing socket to auto-reconnect.");
                     self.invalidate_session_authentication();
+                    should_disconnect = true;
+                    close_cause = wacore::session_engine::lifecycle::CloseCause::Unexpected;
                 }
                 _ => {
                     // Server wraps per-stanza routing failures in <stream:error> without a
@@ -2922,7 +3041,20 @@ impl Client {
                     // WA Web (StreamError.js) knows <stream:error><ack/> (type "ack");
                     // name it instead of "Unknown". Root cause is usually an un-acked
                     // offline stanza; the server's <xmlstreamend/> drives the reconnect.
-                    if node.get_optional_child("xml-not-well-formed").is_some() {
+                    if code
+                        .parse::<u32>()
+                        .is_ok_and(|code| (500..600).contains(&code))
+                    {
+                        // 515/516 have their own arms above; every other 5xx
+                        // is WA Web's CLOSE_SOCKET range. Code-less and
+                        // ack-shaped errors below stay informational — closing
+                        // on those is a reconnect-storm trade-off with no
+                        // evidence the server holds the socket open.
+                        warn!("Stream error {code}: closing socket to recycle the stream");
+                        self.invalidate_session_authentication();
+                        should_disconnect = true;
+                        close_cause = wacore::session_engine::lifecycle::CloseCause::Unexpected;
+                    } else if node.get_optional_child("xml-not-well-formed").is_some() {
                         // WA Web (Handle/StreamError.js): "bad xml, closing socket"
                         // → CLOSE_SOCKET. A malformed frame desyncs the stream, so
                         // recycle the socket proactively instead of keeping the
@@ -2934,6 +3066,7 @@ impl Client {
                         );
                         self.invalidate_session_authentication();
                         should_disconnect = true;
+                        close_cause = wacore::session_engine::lifecycle::CloseCause::Unexpected;
                     } else if let Some(ack) = node.get_optional_child("ack") {
                         warn!(
                             "Stream error carrying {}: the server is \
@@ -2954,10 +3087,14 @@ impl Client {
             }
         }
 
-        // Single is_logged_in clear + transport disconnect for every opt-in branch
-        // (515/516/401/409 and conflict). 429/503/unknown fall through so the
-        // socket layer notices a real teardown without us forcing one.
+        // Single is_logged_in clear + transport disconnect for every opt-in
+        // branch (515/516/401/409, conflict, 5xx, xml-not-well-formed). 429
+        // and unknown/ack-shaped errors fall through so the socket layer
+        // notices a real teardown without us forcing one.
         if should_disconnect {
+            if close_cause == wacore::session_engine::lifecycle::CloseCause::Unexpected {
+                self.mark_unexpected_close();
+            }
             self.invalidate_session_authentication();
             let transport_opt = self.transport.lock().await.clone();
             if let Some(transport) = transport_opt {

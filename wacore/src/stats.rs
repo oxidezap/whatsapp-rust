@@ -315,11 +315,27 @@ impl SessionStats {
         frames: u32,
         now: impl FnOnce() -> Instant,
     ) {
+        self.record_recv_batch_authenticated_with(wire_bytes, frames, true, now);
+    }
+
+    /// [`Self::record_recv_batch_with`] for a batch whose frames may all have
+    /// failed AEAD authentication. Unauthenticated bytes are counted, but
+    /// they must not refresh the receive timestamp: a desynced stream would
+    /// otherwise keep resetting the dead-socket watchdog with frames nobody
+    /// can read, and stay "connected" forever.
+    #[inline]
+    pub fn record_recv_batch_authenticated_with(
+        &self,
+        wire_bytes: usize,
+        frames: u32,
+        authenticated: bool,
+        now: impl FnOnce() -> Instant,
+    ) {
         self.bytes_received
             .fetch_add(wire_bytes as u64, Ordering::Relaxed);
         self.frames_received
             .fetch_add(frames as u64, Ordering::Relaxed);
-        if frames > 1 {
+        if frames > 1 && authenticated {
             self.last_data_received.store(now());
             // A receive cancels the dead-socket deadline; the next send re-arms it.
             self.first_send_since_recv.clear();

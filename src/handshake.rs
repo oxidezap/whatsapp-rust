@@ -92,23 +92,31 @@ pub(crate) async fn do_mobile_handshake_for_session(
             MobileXxHandshake::MAX_SERVER_HELLO_SIZE,
         )
         .await?;
+        let buffered = {
+            let buffered = decoder.take_buffered();
+            (!buffered.is_empty()).then(|| Box::new(buffered))
+        };
         let outcome = handshake
             .receive_server_hello(&response, read_time()?)
             .map_err(HandshakeError::Mobile)?;
         let finish = wacore::framing::encode_frame(&outcome.client_finish, None)?;
         transport.send(bytes::Bytes::from(finish)).await?;
-        Ok::<_, HandshakeError>(outcome)
+        Ok::<_, HandshakeError>((outcome, buffered))
     };
-    let outcome = wacore::runtime::timeout(&*runtime, NOISE_HANDSHAKE_RESPONSE_TIMEOUT, exchange)
-        .await
-        .map_err(|_| HandshakeError::Timeout)??;
-    Ok(Arc::new(NoiseSocket::with_observers(
-        runtime,
-        transport,
-        outcome.write_cipher,
-        outcome.read_cipher,
-        observers,
-    )))
+    let (outcome, buffered) =
+        wacore::runtime::timeout(&*runtime, NOISE_HANDSHAKE_RESPONSE_TIMEOUT, exchange)
+            .await
+            .map_err(|_| HandshakeError::Timeout)??;
+    Ok(Arc::new(
+        NoiseSocket::with_observers(
+            runtime,
+            transport,
+            outcome.write_cipher,
+            outcome.read_cipher,
+            observers,
+        )
+        .with_initial_buffered(buffered),
+    ))
 }
 
 fn should_persist_cert_chain(device: &wacore::store::Device) -> bool {
@@ -150,7 +158,7 @@ pub async fn do_handshake_with_cert_policy(
     observers: crate::socket::noise_socket::SendObservers,
     cert_policy: NoiseCertPolicy,
 ) -> Result<Arc<NoiseSocket>> {
-    let (write_cipher, read_cipher) = negotiate(
+    let (write_cipher, read_cipher, buffered) = negotiate(
         &runtime,
         persistence_manager,
         ik_handshake_failures,
@@ -163,13 +171,10 @@ pub async fn do_handshake_with_cert_policy(
     // Built outside the handshake span: the socket spawns the connection's
     // sender task, which encrypts every outbound frame until the connection
     // ends. Inside, that per-frame work is rooted at a one-shot span.
-    Ok(Arc::new(NoiseSocket::with_observers(
-        runtime,
-        transport,
-        write_cipher,
-        read_cipher,
-        observers,
-    )))
+    Ok(Arc::new(
+        NoiseSocket::with_observers(runtime, transport, write_cipher, read_cipher, observers)
+            .with_initial_buffered(buffered),
+    ))
 }
 
 /// Runs the Noise handshake and returns the transport cipher pair it derived.
@@ -186,7 +191,7 @@ async fn negotiate(
     transport: &Arc<dyn Transport>,
     transport_events: &mut async_channel::Receiver<TransportEvent>,
     cert_policy: NoiseCertPolicy,
-) -> Result<(NoiseCipher, NoiseCipher)> {
+) -> Result<(NoiseCipher, NoiseCipher, Option<Box<bytes::Bytes>>)> {
     let device_snapshot = persistence_manager.get_device_snapshot();
     let now_secs = runtime.wall_time_secs();
     let pattern = select_pattern(
@@ -237,7 +242,11 @@ async fn negotiate(
                     .await;
             }
             ik_handshake_failures.store(0, Ordering::Release);
-            Ok((success.write_cipher, success.read_cipher))
+            Ok((
+                success.write_cipher,
+                success.read_cipher,
+                success.buffered_bytes,
+            ))
         }
         Err(e) => {
             // Skip invalidation past the XXfallback pivot: by that point the

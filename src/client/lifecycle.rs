@@ -1486,6 +1486,9 @@ impl Client {
         // left it stale for the next connection, misclassifying the next genuine
         // disconnect as intentional and swallowing its Disconnected event.
         let intentional = self.consume_intentional_session_disconnect();
+        // Consumed on every exit, like intentional above: a close cause left
+        // standing would be inherited by the next connection.
+        let close_cause = self.take_close_cause();
         // Some(reason) = unexpected disconnect worth a `Disconnected` event; the
         // reason distinguishes a routine server recycle from a real failure so
         // consumers don't have to.
@@ -1518,8 +1521,18 @@ impl Client {
         } else {
             match loop_result {
                 Ok(node_io::ReadLoopExit::Expected) => {
-                    debug!("Message loop exited gracefully (expected disconnect).");
-                    None
+                    if close_cause == wacore::session_engine::lifecycle::CloseCause::Unexpected
+                        && !self.expected_session_disconnect(Ordering::Relaxed)
+                        && !intentional
+                    {
+                        // The loop exits through the per-connection shutdown
+                        // the stream-error handler fired, but a 5xx close is
+                        // unexpected: report it instead of swallowing it.
+                        Some(DisconnectReason::Unknown)
+                    } else {
+                        debug!("Message loop exited gracefully (expected disconnect).");
+                        None
+                    }
                 }
                 Ok(node_io::ReadLoopExit::ServerRecycle(reason)) => {
                     if self.expected_session_disconnect(Ordering::Relaxed) || intentional {
@@ -2171,6 +2184,31 @@ impl Client {
         // releases one backoff of a redial that already failed, which is
         // still the immediate retry the caller asked for.
         self.immediate_reconnect_notifier.notify(usize::MAX);
+    }
+
+    /// Recycle a connection the watchdog declared dead. Unlike
+    /// [`reconnect_immediately`](Self::reconnect_immediately) this is not an
+    /// expected disconnect: the expected flag stays clear and the immediate
+    /// notifier stays silent, so the run loop serves the reconnect backoff
+    /// instead of clearing it. A server that accepts the handshake and then
+    /// silences would otherwise cycle every watchdog period forever with no
+    /// Fibonacci growth — WA Web returns to its retry loop here.
+    pub(crate) async fn recycle_connection_unexpected(self: &Arc<Self>, generation: u64) {
+        // The probe that declared this connection dead awaited without
+        // observing shutdown, so by now the reader may already have ended
+        // it — or a newer connection may own the client. Either way this
+        // watchdog's verdict names a connection that is gone: marking the
+        // close cause or tearing down would land on the wrong connection.
+        if self.connection_generation.load(Ordering::Acquire) != generation
+            || self.connection_shutdown_signal().is_fired()
+        {
+            return;
+        }
+        // Before the teardown, so the run loop cannot sample the backoff
+        // while this connection still reads as stable.
+        self.forfeit_stable_connection();
+        self.mark_unexpected_close();
+        self.teardown_for_reconnect().await;
     }
 
     async fn teardown_for_reconnect(self: &Arc<Self>) {
@@ -5909,6 +5947,49 @@ mod tests {
     /// and the loop is parked at the cap: a host watchdog or a user's
     /// "Reconnect" lands there after any long outage. With nothing to tear
     /// down, only the backoff racing the request can keep that promise.
+    /// The watchdog's recycle is a failure, not an expected disconnect:
+    /// marking it expected would clear the backoff and let a
+    /// handshake-then-silence server cycle at watchdog period forever.
+    #[tokio::test]
+    async fn watchdog_recycle_does_not_mark_the_disconnect_expected() {
+        let client = crate::test_utils::create_test_client().await;
+        client.set_authenticated_at_for_test(wacore::time::Instant::now());
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        client.recycle_connection_unexpected(generation).await;
+        assert!(
+            !client.expected_session_disconnect(Ordering::Relaxed),
+            "watchdog recycle must leave the reconnect backoff in place"
+        );
+        assert_eq!(
+            client.authenticated_at_for_test(),
+            None,
+            "a silenced connection must not read as stable uptime"
+        );
+        assert_eq!(
+            client.close_cause(),
+            wacore::session_engine::lifecycle::CloseCause::Unexpected,
+            "watchdog recycle must report as an unexpected disconnect"
+        );
+        assert_eq!(
+            client.take_close_cause(),
+            wacore::session_engine::lifecycle::CloseCause::Unexpected
+        );
+        assert_eq!(
+            client.close_cause(),
+            wacore::session_engine::lifecycle::CloseCause::Unmarked,
+            "the close cause is consumed, not inherited by the next connection"
+        );
+        // A watchdog verdict for a retired generation marks nothing.
+        client
+            .recycle_connection_unexpected(generation.wrapping_add(1))
+            .await;
+        assert_eq!(
+            client.close_cause(),
+            wacore::session_engine::lifecycle::CloseCause::Unmarked,
+            "a stale watchdog must not mark the next connection"
+        );
+    }
+
     #[tokio::test]
     async fn reconnect_immediately_interrupts_the_reconnect_backoff() {
         let client = crate::test_utils::create_test_client().await;

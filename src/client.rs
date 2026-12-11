@@ -1871,6 +1871,7 @@ impl SessionState {
     const PAUSE_EXIT: u16 = 1024;
     const PENALTY: u16 = 2048;
     const ORPHANED: u16 = 4096;
+    const UNEXPECTED_CLOSE: u16 = 16384;
     // SDK-local, generation-scoped outcome; all access is under lifecycle_state.
     #[cfg(feature = "mobile-core")]
     const PRIMARY_APP_STATE_FAILURE: u16 = 8192;
@@ -1937,6 +1938,9 @@ impl SessionState {
         }
         if snapshot.needs_cleanup() {
             bits |= Self::ORPHANED;
+        }
+        if snapshot.close_cause() == wacore::session_engine::lifecycle::CloseCause::Unexpected {
+            bits |= Self::UNEXPECTED_CLOSE;
         }
         bits
     }
