@@ -328,25 +328,37 @@ pub(crate) async fn apply_answer(
         // The peer's capability and the answering device land in the same stanza
         // and both have to be applied before the first inbound packet, so they
         // travel as one message rather than racing.
-        let mut peer_mlow_bit = client.call_registry().resolve_peer_capability(
+        let peer_mlow_bit = client.call_registry().resolve_peer_capability(
             call.action.call_id(),
             &sender,
             peer_mlow_bit,
         );
-        if peer_mlow_bit == CapabilityBit::Unknown
+        let peer_mlow_bit = if peer_mlow_bit == CapabilityBit::Unknown
             && let Some(alias) = direct_accept_alias
         {
             // The mapping may have arrived after preaccept. Never borrow another
             // device's rollout bit: this trusted alias preserves the device id.
-            peer_mlow_bit = client.call_registry().resolve_peer_capability(
+            client.call_registry().resolve_peer_capability(
                 call.action.call_id(),
                 alias,
                 CapabilityBit::Unknown,
-            );
-        }
+            )
+        } else {
+            peer_mlow_bit
+        };
+        // A capability that moves us off the negotiated container still wins, so the answer names
+        // the codec this side will receive with either way. Naming only the change left a locally
+        // chosen standard-Opus session answering nothing at all, and a caller that hears no codec
+        // keeps its MLOW default: SplitRed redundancy on PT 121, discarded whole by an Opus
+        // receiver.
         let audio_codec = client
             .call_registry()
-            .peer_selected_audio_codec(call.action.call_id(), peer_mlow_bit);
+            .peer_selected_audio_codec(call.action.call_id(), peer_mlow_bit)
+            .or_else(|| {
+                client
+                    .call_registry()
+                    .answer_audio_codec(call.action.call_id())
+            });
         let answer = wacore::voip_control::control::PeerAnswer::builder()
             .answering_lid(sender.to_string())
             .maybe_audio_codec(audio_codec)
