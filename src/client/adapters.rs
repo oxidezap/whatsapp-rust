@@ -334,13 +334,9 @@ impl Client {
     /// The flush itself stays the batch-safe whole-cache flush, so an active
     /// drain still commits its entries under the permit before anything is
     /// persisted and a failed drain commit still blocks here. What is scoped
-    /// is only the verdict on a storage failure: if the flush failed but
-    /// this chain's lease and every session lease are now durable, the
-    /// failure landed on records this publication does not use (typically
-    /// another group's dirty sender-key tombstone), and the stanza may go
-    /// out. Those records stay dirty, so the coalesced flush scheduled here
-    /// keeps retrying them. If this chain's lease is still not durable, the
-    /// failure propagates and the send aborts.
+    /// is only the verdict on a sender-key deletion failure. Once the
+    /// outgoing chain and session leases are durable, a failed deletion
+    /// stays pending for the coalesced flush.
     pub(crate) async fn confirm_signal_state_pre_wire_for_sender_key(
         &self,
         sender_key_cache_key: &str,
@@ -358,15 +354,18 @@ impl Client {
         match Box::pin(self.flush_signal_cache_batch_safe()).await {
             Ok(()) => Ok(SignalCommitOutcome::CommittedWrite),
             Err(error) => {
-                if matches!(error, SignalMaintenanceError::Storage(_))
-                    && !self
-                        .signal_cache
-                        .needs_pre_wire_flush_for_sender_key(sender_key_cache_key)
-                        .await
+                if matches!(
+                    error,
+                    SignalMaintenanceError::Storage(
+                        wacore::store::signal_cache::SignalCacheFlushError::SenderKeyDeletion(_)
+                    )
+                ) && !self
+                    .signal_cache
+                    .needs_pre_wire_flush_for_sender_key(sender_key_cache_key)
+                    .await
                 {
                     log::warn!(
-                        "Signal flush failed on records this sender-key publication does not use; \
-                         its chain is durable and the failed records stay pending for retry: {error:?}"
+                        "Sender-key deletion stays pending after committing the outgoing chain: {error:?}"
                     );
                     self.schedule_signal_flush(self.connection_generation.load(Ordering::Acquire));
                     Ok(SignalCommitOutcome::CommittedWrite)
@@ -375,6 +374,25 @@ impl Client {
                 }
             }
         }
+    }
+
+    pub(crate) async fn confirm_signal_state_pre_wire_for_group(
+        &self,
+        group: &Jid,
+        sender: &Jid,
+    ) -> Result<wacore::session_engine::publication::SignalCommitOutcome, SignalMaintenanceError>
+    {
+        use wacore::session_engine::publication::SignalCommitOutcome;
+        if self.signal_cache.try_needs_pre_wire_flush() == Some(false) {
+            self.schedule_signal_flush(self.connection_generation.load(Ordering::Acquire));
+            return Ok(SignalCommitOutcome::DurableLease);
+        }
+        Box::pin(async {
+            let sender_key = wacore::types::jid::make_sender_key_name_for_jid(group, sender);
+            self.confirm_signal_state_pre_wire_for_sender_key(sender_key.cache_key())
+                .await
+        })
+        .await
     }
 
     /// [`flush_signal_cache_batch_safe`](Self::flush_signal_cache_batch_safe)
@@ -623,5 +641,55 @@ mod tests {
                 .is_some(),
             "the chain persists once writes succeed again"
         );
+    }
+
+    #[tokio::test]
+    async fn sender_key_pre_wire_propagates_a_write_failure_after_session_persistence() {
+        use wacore::libsignal::protocol::{SenderKeyRecord, SessionRecord};
+        use wacore::libsignal::store::sender_key_name::SenderKeyName;
+        use wacore::types::jid::JidExt;
+
+        let backend = Arc::new(InMemoryBackend::new());
+        let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let sender = "15550001009@s.whatsapp.net:0";
+        let outgoing = SenderKeyName::from_parts("120363000000000009@g.us", sender);
+        let other = SenderKeyName::from_parts("120363000000000010@g.us", sender);
+
+        client
+            .signal_cache
+            .put_sender_key(&outgoing, SenderKeyRecord::new_empty())
+            .await;
+        client.flush_signal_cache().await.unwrap();
+        client
+            .signal_cache
+            .put_sender_key(&other, SenderKeyRecord::new_empty())
+            .await;
+
+        let peer = Jid::new("12025550114", Server::Pn).with_device(1);
+        let mut session = SessionRecord::new_fresh();
+        session.reserve_sender_chain_counters(0);
+        client
+            .signal_cache
+            .put_session(&peer.to_protocol_address(), session)
+            .await;
+        assert!(
+            client
+                .signal_cache
+                .needs_pre_wire_flush_for_sender_key(outgoing.cache_key())
+                .await
+        );
+
+        backend.set_fail_sender_key_writes(true);
+        let result = client
+            .confirm_signal_state_pre_wire_for_sender_key(outgoing.cache_key())
+            .await;
+        assert!(
+            !client
+                .signal_cache
+                .needs_pre_wire_flush_for_sender_key(outgoing.cache_key())
+                .await,
+            "the session lease was persisted before the sender-key write failed"
+        );
+        assert!(matches!(result, Err(SignalMaintenanceError::Storage(_))));
     }
 }

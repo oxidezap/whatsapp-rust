@@ -49,6 +49,7 @@ pub enum IdentityPersistenceError {
 #[non_exhaustive]
 pub enum SignalCacheFlushError {
     Store(crate::error::BoxedErrorSource<crate::store::error::StoreError>),
+    SenderKeyDeletion(crate::error::BoxedErrorSource<crate::store::error::StoreError>),
     InvalidIdentity {
         address: Arc<str>,
         length: usize,
@@ -64,6 +65,10 @@ impl std::fmt::Display for SignalCacheFlushError {
         let source: Option<&(dyn std::error::Error + 'static)> = match self {
             Self::Store(error) => {
                 write!(f, "{error}")?;
+                Some(error.as_ref())
+            }
+            Self::SenderKeyDeletion(error) => {
+                write!(f, "sender-key deletion failed: {error}")?;
                 Some(error.as_ref())
             }
             Self::InvalidIdentity { address, length } => {
@@ -93,7 +98,7 @@ impl std::fmt::Display for SignalCacheFlushError {
 impl std::error::Error for SignalCacheFlushError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Store(error) => Some(error.as_ref()),
+            Self::Store(error) | Self::SenderKeyDeletion(error) => Some(error.as_ref()),
             Self::InvalidIdentity { .. } => None,
             Self::SenderKeySerialization { source, .. } => Some(source.as_ref()),
         }
@@ -3791,7 +3796,9 @@ impl SignalStoreCache {
                 }
                 Err(error) => {
                     if result.is_ok() {
-                        result = Err(error.into());
+                        result = Err(SignalCacheFlushError::SenderKeyDeletion(
+                            crate::error::BoxedErrorSource::new(error),
+                        ));
                     }
                 }
             }
