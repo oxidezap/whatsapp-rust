@@ -3525,7 +3525,7 @@ async fn test_stream_error_503_keeps_reconnect() {
          not wait for a teardown that may never come"
     );
     assert!(
-        client.unexpected_stream_close(),
+        client.unexpected_close(),
         "503 must report as an unexpected disconnect, not swallow the event"
     );
 }

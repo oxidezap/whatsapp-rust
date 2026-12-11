@@ -1487,6 +1487,9 @@ impl Client {
         // left it stale for the next connection, misclassifying the next genuine
         // disconnect as intentional and swallowing its Disconnected event.
         let intentional = self.consume_intentional_session_disconnect();
+        // Consumed on every exit, like intentional above: a close cause left
+        // standing would be inherited by the next connection.
+        let unexpected_close = self.take_unexpected_close();
         // Some(reason) = unexpected disconnect worth a `Disconnected` event; the
         // reason distinguishes a routine server recycle from a real failure so
         // consumers don't have to.
@@ -1519,7 +1522,7 @@ impl Client {
         } else {
             match loop_result {
                 Ok(node_io::ReadLoopExit::Expected) => {
-                    if self.unexpected_stream_close()
+                    if unexpected_close
                         && !self.expected_session_disconnect(Ordering::Relaxed)
                         && !intentional
                     {
@@ -2195,6 +2198,7 @@ impl Client {
         // Before the teardown, so the run loop cannot sample the backoff
         // while this connection still reads as stable.
         self.forfeit_stable_connection();
+        self.mark_unexpected_close();
         self.teardown_for_reconnect().await;
     }
 
@@ -5950,6 +5954,15 @@ mod tests {
             client.authenticated_at_for_test(),
             None,
             "a silenced connection must not read as stable uptime"
+        );
+        assert!(
+            client.unexpected_close(),
+            "watchdog recycle must report as an unexpected disconnect"
+        );
+        assert!(client.take_unexpected_close());
+        assert!(
+            !client.unexpected_close(),
+            "the close cause is consumed, not inherited by the next connection"
         );
     }
 

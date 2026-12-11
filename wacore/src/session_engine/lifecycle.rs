@@ -206,7 +206,7 @@ pub struct LifecycleSnapshot {
     penalty: bool,
     ready_reached: bool,
     orphaned: bool,
-    unexpected_stream_close: bool,
+    unexpected_close: bool,
 }
 
 impl LifecycleSnapshot {
@@ -252,8 +252,8 @@ impl LifecycleSnapshot {
     pub fn needs_cleanup(self) -> bool {
         self.orphaned
     }
-    pub fn unexpected_stream_close(self) -> bool {
-        self.unexpected_stream_close
+    pub fn unexpected_close(self) -> bool {
+        self.unexpected_close
     }
 
     pub fn driving(self) -> bool {
@@ -329,7 +329,7 @@ impl Lifecycle {
                 penalty: false,
                 ready_reached: false,
                 orphaned: false,
-                unexpected_stream_close: false,
+                unexpected_close: false,
             },
             next_operation: 0,
             attempt: None,
@@ -586,7 +586,7 @@ impl Lifecycle {
             return false;
         }
         self.snapshot.authentication = AuthenticationPhase::Admitted(ticket);
-        self.snapshot.unexpected_stream_close = false;
+        self.snapshot.unexpected_close = false;
         self.connected_at = Some(now);
         self.snapshot.penalty = false;
         true
@@ -825,7 +825,7 @@ impl Lifecycle {
     }
 
     pub fn reset_backoff(&mut self) {
-        self.snapshot.unexpected_stream_close = false;
+        self.snapshot.unexpected_close = false;
         self.snapshot.backoff_attempt = 0;
         self.connected_at = None;
         self.backoff = None;
@@ -836,11 +836,18 @@ impl Lifecycle {
     /// window by construction (first ping plus its deadline), and reading it
     /// as stable would pin every retry at the first delay. The attempt count
     /// itself is left standing so the backoff keeps growing.
-    /// A stream:error in WA Web's CLOSE_SOCKET range ended this connection
-    /// without the expected flag: the close is unexpected, and the consumer
-    /// is owed the `Disconnected` event the expected exit would swallow.
-    pub fn mark_unexpected_stream_close(&mut self) {
-        self.snapshot.unexpected_stream_close = true;
+    /// This connection ended unexpectedly through the per-connection
+    /// shutdown (a stream:error in WA Web's CLOSE_SOCKET range, or the
+    /// watchdog recycling a silenced socket), so the consumer is owed the
+    /// `Disconnected` event the expected exit would swallow.
+    pub fn mark_unexpected_close(&mut self) {
+        self.snapshot.unexpected_close = true;
+    }
+
+    /// Consume the mark at classification time: left standing, the next
+    /// connection would inherit this one's close cause.
+    pub fn take_unexpected_close(&mut self) -> bool {
+        std::mem::take(&mut self.snapshot.unexpected_close)
     }
 
     pub fn forfeit_stability_anchor(&mut self) {

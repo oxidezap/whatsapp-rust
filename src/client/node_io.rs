@@ -3110,7 +3110,7 @@ impl Client {
         // notices a real teardown without us forcing one.
         if should_disconnect {
             if unexpected_close {
-                self.mark_unexpected_stream_close();
+                self.mark_unexpected_close();
             }
             self.invalidate_session_authentication();
             let transport_opt = self.transport.lock().await.clone();
