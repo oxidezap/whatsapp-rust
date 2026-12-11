@@ -382,8 +382,12 @@ impl Client {
                 }
             }
         }
-        // Idle connections retain this task, and only the watchdog needs the teardown future.
-        Box::pin(self.reconnect_immediately()).await;
+        // Idle connections retain this task, and only the watchdog needs the
+        // teardown future. Unexpected, not `reconnect_immediately`: a dead
+        // socket is a failure the backoff exists for, and clearing it here
+        // let a handshake-then-silence server cycle at watchdog period
+        // forever.
+        Box::pin(self.recycle_connection_unexpected()).await;
     }
 
     /// Sweep expired entries out of the in-process caches.

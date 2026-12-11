@@ -2174,6 +2174,17 @@ impl Client {
         self.immediate_reconnect_notifier.notify(usize::MAX);
     }
 
+    /// Recycle a connection the watchdog declared dead. Unlike
+    /// [`reconnect_immediately`](Self::reconnect_immediately) this is not an
+    /// expected disconnect: the expected flag stays clear and the immediate
+    /// notifier stays silent, so the run loop serves the reconnect backoff
+    /// instead of clearing it. A server that accepts the handshake and then
+    /// silences would otherwise cycle every watchdog period forever with no
+    /// Fibonacci growth — WA Web returns to its retry loop here.
+    pub(crate) async fn recycle_connection_unexpected(self: &Arc<Self>) {
+        self.teardown_for_reconnect().await;
+    }
+
     async fn teardown_for_reconnect(self: &Arc<Self>) {
         // Preserve durable commits before receipts and bound every flush before
         // closing the transport, even when storage or the socket stalls.
@@ -5910,6 +5921,19 @@ mod tests {
     /// and the loop is parked at the cap: a host watchdog or a user's
     /// "Reconnect" lands there after any long outage. With nothing to tear
     /// down, only the backoff racing the request can keep that promise.
+    /// The watchdog's recycle is a failure, not an expected disconnect:
+    /// marking it expected would clear the backoff and let a
+    /// handshake-then-silence server cycle at watchdog period forever.
+    #[tokio::test]
+    async fn watchdog_recycle_does_not_mark_the_disconnect_expected() {
+        let client = crate::test_utils::create_test_client().await;
+        client.recycle_connection_unexpected().await;
+        assert!(
+            !client.expected_session_disconnect(Ordering::Relaxed),
+            "watchdog recycle must leave the reconnect backoff in place"
+        );
+    }
+
     #[tokio::test]
     async fn reconnect_immediately_interrupts_the_reconnect_backoff() {
         let client = crate::test_utils::create_test_client().await;
