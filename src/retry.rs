@@ -987,6 +987,150 @@ fn build_retry_processing_key(chat: &Jid, message_id: &str, participant_jid: &Ji
     key
 }
 
+/// A retry receipt that arrived while the same (chat, message, requester)
+/// was already being processed, retained for the owner's next iteration.
+pub(crate) struct QueuedRetry {
+    retry_count: u8,
+    has_keys: bool,
+    receipt: Receipt,
+    node: Arc<OwnedNodeRef>,
+}
+
+struct PendingRetry {
+    /// Identifies the processing task that owns this entry. A disconnect
+    /// clears the table; the stale owner's finish must not remove or drain
+    /// an entry a later connection created under the same key.
+    owner: u64,
+    queued: Option<Box<QueuedRetry>>,
+}
+
+/// In-flight retry receipts, keyed by [`build_retry_processing_key`].
+///
+/// WA Web serializes retry requests per chat (`WAWebMessageQueue`) and
+/// dedupes nothing, so a receipt that arrives mid-repair is processed
+/// after it, not dropped. Dropping it here lost exactly the receipts that
+/// matter most: a higher count carrying a fresh `<keys>` bundle. This
+/// coalesces instead — at most one queued receipt per key, keeping the
+/// highest count (a key bundle wins a tie) — so retention is bounded by
+/// the in-flight keys, one node each, and only for the burst's duration.
+#[derive(Default)]
+pub(crate) struct PendingRetries {
+    entries: std::collections::HashMap<String, PendingRetry>,
+    next_owner: u64,
+}
+
+pub(crate) enum RetryClaim {
+    /// This task processes the receipt, then drains any queued successor.
+    Owner(u64),
+    /// A successor is already queued (or this receipt became it); the
+    /// owner will process the highest-count receipt after its current one.
+    Coalesced,
+}
+
+impl PendingRetries {
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn claim(
+        &mut self,
+        key: &str,
+        retry_count: u8,
+        has_keys: bool,
+        queue: impl FnOnce() -> QueuedRetry,
+    ) -> RetryClaim {
+        match self.entries.get_mut(key) {
+            None => {
+                self.next_owner += 1;
+                let owner = self.next_owner;
+                self.entries.insert(
+                    key.to_owned(),
+                    PendingRetry {
+                        owner,
+                        queued: None,
+                    },
+                );
+                RetryClaim::Owner(owner)
+            }
+            Some(pending) => {
+                let wins = pending.queued.as_ref().is_none_or(|queued| {
+                    retry_count > queued.retry_count
+                        || (retry_count == queued.retry_count && has_keys && !queued.has_keys)
+                });
+                if wins {
+                    pending.queued = Some(Box::new(queue()));
+                }
+                RetryClaim::Coalesced
+            }
+        }
+    }
+
+    /// End one processing iteration. Returns the queued successor to run
+    /// next under the same ownership, or `None` when the entry is released
+    /// (including when a disconnect already cleared it).
+    fn finish(&mut self, key: &str, owner: u64) -> Option<Box<QueuedRetry>> {
+        let pending = self.entries.get_mut(key)?;
+        if pending.owner != owner {
+            return None;
+        }
+        match pending.queued.take() {
+            Some(queued) => Some(queued),
+            None => {
+                self.entries.remove(key);
+                crate::client::release_after_burst_map(&mut self.entries);
+                None
+            }
+        }
+    }
+
+    /// Release an entry whose owner was cancelled mid-iteration, dropping
+    /// any queued successor with it.
+    fn abandon(&mut self, key: &str, owner: u64) {
+        if self
+            .entries
+            .get(key)
+            .is_some_and(|pending| pending.owner == owner)
+        {
+            self.entries.remove(key);
+            crate::client::release_after_burst_map(&mut self.entries);
+        }
+    }
+}
+
+/// The admitted head of a retry receipt: everything coalescing and
+/// processing need, parsed once before the claim.
+struct RetryReceiptHead {
+    message_id: String,
+    retry_count: u8,
+    has_keys: bool,
+    info: RetryChatInfo,
+    route: RetransmissionRoute,
+    processing_key: String,
+    device_snapshot: Arc<crate::store::Device>,
+}
+
+struct PendingRetryGuard {
+    pending: Arc<std::sync::Mutex<PendingRetries>>,
+    key: String,
+    owner: u64,
+    armed: bool,
+}
+
+impl Drop for PendingRetryGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pending
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .abandon(&self.key, self.owner);
+        }
+    }
+}
+
 impl Client {
     fn history_payload_registry(&self) -> &HistoryPayloadRegistryHandle {
         self.history_payload_ids
@@ -1363,11 +1507,98 @@ impl Client {
         receipt: &Receipt,
         node: &Arc<OwnedNodeRef>,
     ) -> Result<(), RetryReceiptError> {
+        let Some(head) = self.parse_retry_receipt_head(receipt, node)? else {
+            return Ok(());
+        };
+        let claim = self
+            .pending_retries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .claim(
+                &head.processing_key,
+                head.retry_count,
+                head.has_keys,
+                || QueuedRetry {
+                    retry_count: head.retry_count,
+                    has_keys: head.has_keys,
+                    receipt: receipt.clone(),
+                    node: Arc::clone(node),
+                },
+            );
+        let owner = match claim {
+            RetryClaim::Owner(owner) => owner,
+            RetryClaim::Coalesced => {
+                log::debug!(
+                    "Coalescing retry for message {} in {} from {}: a retry is already in progress, the highest count runs next.",
+                    ObservedId::new(&head.message_id),
+                    head.info.chat.observe(),
+                    head.info.requester.observe()
+                );
+                return Ok(());
+            }
+        };
+        // The guard releases the entry if this task is cancelled
+        // mid-iteration; normal completion disarms it after draining.
+        let mut guard = PendingRetryGuard {
+            pending: Arc::clone(&self.pending_retries),
+            key: head.processing_key.clone(),
+            owner,
+            armed: true,
+        };
+        let mut first_error = None;
+        let mut current: Option<(RetryReceiptHead, Option<Box<QueuedRetry>>)> = Some((head, None));
+        while let Some((head, owned)) = current.take() {
+            let (receipt, node) = match &owned {
+                Some(queued) => (&queued.receipt, &queued.node),
+                None => (receipt, node),
+            };
+            if let Err(error) = self.process_retry_receipt(head, receipt, node).await
+                && first_error.is_none()
+            {
+                first_error = Some(error);
+            }
+            // Drain the coalesced successor, if any, under the same
+            // ownership; a successor that no longer parses still leaves
+            // room for a newer one queued behind it.
+            current = loop {
+                let next = self
+                    .pending_retries
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .finish(&guard.key, owner);
+                match next {
+                    None => break None,
+                    Some(queued) => {
+                        match self.parse_retry_receipt_head(&queued.receipt, &queued.node) {
+                            Ok(Some(head)) => break Some((head, Some(queued))),
+                            Ok(None) => continue,
+                            Err(error) => {
+                                if first_error.is_none() {
+                                    first_error = Some(error);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+            };
+        }
+        guard.armed = false;
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
+    fn parse_retry_receipt_head(
+        &self,
+        receipt: &Receipt,
+        node: &Arc<OwnedNodeRef>,
+    ) -> Result<Option<RetryReceiptHead>, RetryReceiptError> {
         let nr = node.get();
         let retry_child = nr
             .get_optional_child("retry")
             .ok_or(RetryReceiptError::MissingRetryChild)?;
-
         let message_id = retry_child
             .get_attr("id")
             .map(|v| v.as_str())
@@ -1388,7 +1619,7 @@ impl Client {
                     MAX_RETRY_COUNT
                 );
                 wacore::telemetry::retry_refused();
-                return Ok(());
+                return Ok(None);
             }
         };
         // Record the count on the span so retry-storm depth is aggregable per
@@ -1397,13 +1628,13 @@ impl Client {
         tracing::Span::current().record("count", retry_count);
 
         let device_snapshot = self.persistence_manager.get_device_snapshot();
-        let Some(mut info) = resolve_retry_chat_info(
+        let Some(info) = resolve_retry_chat_info(
             receipt,
             nr,
             device_snapshot.pn.as_ref(),
             device_snapshot.lid.as_ref(),
         ) else {
-            return Ok(());
+            return Ok(None);
         };
         let route = match validate_retransmission_route(
             &info.chat,
@@ -1414,36 +1645,37 @@ impl Client {
             Ok(route) => route,
             Err(error) => {
                 debug!("Ignoring malformed retry request: {error}");
-                return Ok(());
+                return Ok(None);
             }
         };
-        // WA Web doesn't dedupe receipts (Message/Queue.js just serializes per-chat);
-        // MAX_RETRY_COUNT covers loop prevention. This lock only guards against
-        // two concurrent receipts racing on session state.
         let processing_key = build_retry_processing_key(&info.chat, &message_id, &info.requester);
+        Ok(Some(RetryReceiptHead {
+            message_id,
+            retry_count,
+            has_keys: nr.get_optional_child("keys").is_some(),
+            info,
+            route,
+            processing_key,
+            device_snapshot,
+        }))
+    }
 
-        if !self
-            .pending_retries
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(processing_key.clone())
-        {
-            log::debug!(
-                "Ignoring retry for message {} in {} from {}: a retry is already in progress.",
-                ObservedId::new(&message_id),
-                info.chat.observe(),
-                info.requester.observe()
-            );
-            return Ok(());
-        }
-        // processing_key isn't needed by name after this point — move it into
-        // the scopeguard instead of cloning again.
-        let pending = Arc::clone(&self.pending_retries);
-        let _guard = scopeguard::guard((), move |()| {
-            let mut pending = pending.lock().unwrap_or_else(|p| p.into_inner());
-            pending.remove(&processing_key);
-            crate::client::release_after_burst(&mut pending);
-        });
+    async fn process_retry_receipt(
+        self: &Arc<Self>,
+        head: RetryReceiptHead,
+        receipt: &Receipt,
+        node: &Arc<OwnedNodeRef>,
+    ) -> Result<(), RetryReceiptError> {
+        let nr = node.get();
+        let RetryReceiptHead {
+            message_id,
+            retry_count,
+            has_keys: keys_node_present,
+            mut info,
+            route,
+            processing_key: _,
+            device_snapshot,
+        } = head;
 
         // A retry from a device missing from our registry signals a stale device
         // list for this user, so refresh it (rate-limited, dedup'd) to learn the
@@ -1466,7 +1698,6 @@ impl Client {
                 .await;
         }
 
-        let keys_node_present = nr.get_optional_child("keys").is_some();
         let Some(admission) = route.device_checked(device_known, keys_node_present) else {
             warn!(
                 "handle_retry_receipt: device not found for device={}, user={}",
@@ -3220,7 +3451,15 @@ mod tests {
             .mark_requester_for_fresh_skdm(&info, &requester)
             .await;
         let key = build_retry_processing_key(&group, id, &requester);
-        client.pending_retries.lock().unwrap().insert(key.clone());
+        let owner = match client
+            .pending_retries
+            .lock()
+            .unwrap()
+            .claim(&key, 1, false, || unreachable!("first claim owns"))
+        {
+            RetryClaim::Owner(owner) => owner,
+            RetryClaim::Coalesced => panic!("first claim must own the key"),
+        };
         let node = NodeBuilder::new("receipt")
             .attr("participant", &requester)
             .children([NodeBuilder::new("retry")
@@ -3244,7 +3483,24 @@ mod tests {
             .handle_retry_receipt(&receipt, &crate::test_utils::node_to_owned_ref(&node))
             .await
             .unwrap();
-        assert!(client.pending_retries.lock().unwrap().remove(&key));
+        // The receipt coalesced behind the manual owner instead of being
+        // dropped: finishing drains it, finishing again releases the key.
+        let queued = client
+            .pending_retries
+            .lock()
+            .unwrap()
+            .finish(&key, owner)
+            .expect("coalesced receipt is queued for the owner");
+        assert_eq!(queued.retry_count, 1);
+        assert!(
+            client
+                .pending_retries
+                .lock()
+                .unwrap()
+                .finish(&key, owner)
+                .is_none()
+        );
+        assert_eq!(client.pending_retries.lock().unwrap().len(), 0);
         let records = capture.records_for("whatsapp_rust::retry");
         assert!(
             records
@@ -8252,6 +8508,63 @@ mod tests {
 
         assert!(info.chat.is_status_broadcast());
         assert!(info.requester.is_status_broadcast());
+    }
+
+    #[test]
+    fn pending_retries_coalesce_to_the_highest_count_across_iterations() {
+        fn queued(retry_count: u8, has_keys: bool) -> QueuedRetry {
+            QueuedRetry {
+                retry_count,
+                has_keys,
+                receipt: make_test_receipt("120363000000000001@g.us"),
+                node: crate::test_utils::node_to_owned_ref(
+                    &wacore_binary::builder::NodeBuilder::new("receipt").build(),
+                ),
+            }
+        }
+        let mut pending = PendingRetries::default();
+        let owner = match pending.claim("k", 1, false, || unreachable!("first claim owns")) {
+            RetryClaim::Owner(owner) => owner,
+            RetryClaim::Coalesced => panic!("first claim must own"),
+        };
+        // A lower count, then the higher count carrying keys, then an equal
+        // count without keys: only the highest-count bundle survives.
+        for (count, has_keys) in [(2, false), (3, true), (3, false), (2, true)] {
+            assert!(matches!(
+                pending.claim("k", count, has_keys, || queued(count, has_keys)),
+                RetryClaim::Coalesced
+            ));
+        }
+        assert_eq!(pending.len(), 1, "coalescing retains one entry per key");
+        let next = pending.finish("k", owner).expect("successor queued");
+        assert_eq!((next.retry_count, next.has_keys), (3, true));
+        // Second iteration: a receipt arriving while the successor runs
+        // coalesces the same way instead of being dropped.
+        assert!(matches!(
+            pending.claim("k", 4, true, || queued(4, true)),
+            RetryClaim::Coalesced
+        ));
+        let next = pending.finish("k", owner).expect("second successor queued");
+        assert_eq!(next.retry_count, 4);
+        assert!(pending.finish("k", owner).is_none());
+        assert_eq!(pending.len(), 0);
+
+        // A disconnect clear retires the owner: its finish must not drain
+        // or release the entry a later connection claimed under the key.
+        let stale = match pending.claim("k", 1, false, || unreachable!()) {
+            RetryClaim::Owner(owner) => owner,
+            RetryClaim::Coalesced => panic!("claim after release must own"),
+        };
+        pending.clear();
+        let fresh = match pending.claim("k", 1, false, || unreachable!()) {
+            RetryClaim::Owner(owner) => owner,
+            RetryClaim::Coalesced => panic!("claim after clear must own"),
+        };
+        assert_ne!(stale, fresh);
+        assert!(pending.finish("k", stale).is_none());
+        assert_eq!(pending.len(), 1, "stale owner left the fresh entry alone");
+        assert!(pending.finish("k", fresh).is_none());
+        assert_eq!(pending.len(), 0);
     }
 
     // Different participants get different keys; same participant keeps the same
