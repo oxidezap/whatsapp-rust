@@ -146,12 +146,12 @@ impl PendingDelivery {
         };
         // The marker established at prepare time rides with the
         // occurrence; replay never re-derives it from the carrier, whose
-        // envelope type cannot prove the secret actually validated. A
-        // row written before the marker existed records none, and an
-        // edit replayed from it claims only the legacy origin.
-        let edit_origin = entry
-            .edit_origin
-            .or_else(|| super::edit_revoke::established_origin(&message, false));
+        // envelope type cannot prove the secret actually validated, nor
+        // from the projection's protocol kind: a row written before the
+        // marker existed may hold an edit saved before the envelope
+        // gate, so its origin stays unknown instead of claiming the
+        // legacy authorization that gate performs.
+        let edit_origin = entry.edit_origin;
         Ok(Self {
             item: InboundMessage::builder()
                 .message(message)
@@ -353,11 +353,11 @@ impl PendingJournal {
                 {
                     return Err(RawPendingError::IdentityConflict);
                 }
-                // A pre-marker row records no edit origin, but replay
-                // establishes Legacy for its edit; adopting that marker
-                // here keeps the saved occurrence identical to the
-                // delivery covering it, instead of leaving coverage
-                // permanently incomplete. A recorded marker never moves:
+                // An unrecorded occurrence adopts only a marker the
+                // covering delivery established at prepare time, so a
+                // live redelivery can complete a pre-marker row without
+                // the row's own replay (which carries no marker)
+                // acquiring a claim. A recorded marker never moves:
                 // neither direction may rewrite what prepare proved.
                 existing.edit_origin = existing.edit_origin.or(occurrence.edit_origin);
                 return Ok(());
@@ -542,7 +542,7 @@ fn edit_origin_byte(origin: Option<wacore::types::message::MessageEditOrigin>) -
         Some(wacore::types::message::MessageEditOrigin::Legacy) => 1,
         Some(wacore::types::message::MessageEditOrigin::SecretValidated) => 2,
         // MessageEditOrigin is non-exhaustive; an unknown future origin
-        // records as unrecorded, so replay claims only Legacy.
+        // records as unrecorded, so replay preserves it as unknown.
         Some(_) => 0,
     }
 }
@@ -1086,8 +1086,9 @@ mod tests {
                 Some(MessageEditOrigin::Legacy),
             ),
             // No recorded origin (a row written before the marker
-            // existed): the same mixed carrier claims only Legacy.
-            (mixed_carrier, None, Some(MessageEditOrigin::Legacy)),
+            // existed): the origin stays unknown — neither Legacy nor
+            // SecretValidated — whatever the carrier or projection say.
+            (mixed_carrier, None, None),
         ];
         for (original, recorded, expected) in cases {
             // Two journal generations: the marker established at prepare
@@ -1115,7 +1116,8 @@ mod tests {
             }
         }
         // A pre-marker \x04 row decodes with no recorded origin, replays
-        // as Legacy, and still backs an unchanged journal verbatim.
+        // with that origin still unknown, and still backs an unchanged
+        // journal verbatim.
         let mut journal = PendingJournal::default();
         journal
             .merge(Occurrence {
@@ -1134,8 +1136,42 @@ mod tests {
         let delivery =
             PendingDelivery::from_occurrence(decoded.occurrences[0].clone(), 0, &info, None, None)
                 .unwrap();
-        assert_eq!(delivery.item.edit_origin, Some(MessageEditOrigin::Legacy));
+        assert_eq!(delivery.item.edit_origin, None);
         assert_eq!(decoded.encode().unwrap().as_ref(), old_row);
+        // Merge adoption: an unrecorded occurrence takes a marker a
+        // covering delivery established, but a recorded marker is
+        // never rewritten by an unrecorded or differently-marked one.
+        let producer = decoded.occurrences[0].producer;
+        for (recorded, covering, expected) in [
+            (
+                None,
+                Some(MessageEditOrigin::Legacy),
+                Some(MessageEditOrigin::Legacy),
+            ),
+            (
+                Some(MessageEditOrigin::Legacy),
+                None,
+                Some(MessageEditOrigin::Legacy),
+            ),
+            (
+                Some(MessageEditOrigin::SecretValidated),
+                Some(MessageEditOrigin::Legacy),
+                Some(MessageEditOrigin::SecretValidated),
+            ),
+            (None, None, None),
+        ] {
+            let occurrence = |edit_origin| Occurrence {
+                producer,
+                index: Some(0),
+                edit_origin,
+                original: projection.clone(),
+                projection: projection.clone(),
+            };
+            let mut journal = PendingJournal::default();
+            journal.merge(occurrence(recorded)).unwrap();
+            journal.merge(occurrence(covering)).unwrap();
+            assert_eq!(journal.occurrences[0].edit_origin, expected);
+        }
         // A non-edit projection with no recorded marker stays unmarked.
         let mut text = waproto::whatsapp::Message::default();
         text.conversation = Some("hi".into());

@@ -17,7 +17,7 @@ fn delivery_receipt_burst_warning(
 /// own other identity. Anything else has no authenticated alias here.
 fn alternate_spelling(info: &MessageInfo, own: [Option<&Jid>; 2], user: &Jid) -> Option<Jid> {
     let sender = &info.source.sender;
-    let alternate = if sender.to_non_ad() == user.to_non_ad() {
+    let stanza = if sender.to_non_ad() == user.to_non_ad() {
         info.source.sender_alt.clone()
     } else if info
         .source
@@ -26,19 +26,28 @@ fn alternate_spelling(info: &MessageInfo, own: [Option<&Jid>; 2], user: &Jid) ->
         .is_some_and(|alt| alt.to_non_ad() == user.to_non_ad())
     {
         Some(sender.clone())
-    } else if own
-        .into_iter()
-        .flatten()
-        .any(|own| own.to_non_ad() == user.to_non_ad())
-    {
-        own.into_iter()
-            .flatten()
-            .find(|own| own.to_non_ad() != user.to_non_ad())
-            .cloned()
     } else {
         None
     };
-    alternate.filter(|alt| alt.to_non_ad() != user.to_non_ad())
+    stanza
+        .filter(|alt| alt.to_non_ad() != user.to_non_ad())
+        .or_else(|| {
+            // A group stanza can name our own account as sender without
+            // carrying sender_alt; the own PN/LID pair is then the only
+            // authenticated alias, and skipping it reads a parent
+            // retained under the other spelling as unknown.
+            if !own
+                .into_iter()
+                .flatten()
+                .any(|own| own.to_non_ad() == user.to_non_ad())
+            {
+                return None;
+            }
+            own.into_iter()
+                .flatten()
+                .find(|own| own.to_non_ad() != user.to_non_ad())
+                .cloned()
+        })
 }
 
 impl Client {

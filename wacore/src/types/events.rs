@@ -1610,7 +1610,10 @@ pub struct InboundMessage {
     pub comment_target: Option<Box<wa::MessageKey>>,
     /// Set when `message` is a message edit: whether it was authenticated
     /// by the parent's message secret or arrived as a legacy protocol edit
-    /// authorized from the envelope. `None` for non-edits.
+    /// authorized from the envelope. `None` for non-edits, and for an edit
+    /// replayed from a journal row written before this marker existed:
+    /// that origin is unknown, not legacy-authorized, so the consumer
+    /// must not apply it on this marker's say-so.
     ///
     /// Legacy edits/revokes are dropped before dispatch when the envelope
     /// proves them unauthorized (wrong author, admin action outside

@@ -15268,9 +15268,96 @@ async fn legacy_edit_window_resolves_retained_parent_across_pn_lid() {
     }
 }
 
-/// A pre-marker (\x04) journal row replays its edit as Legacy; merging
-/// that delivery back must adopt the marker, or coverage never completes
-/// and the row survives every successful hook commit.
+/// A group stanza can name our own account as sender without
+/// sender_alt. The edit then names one own spelling while the parent
+/// row sits under the other; the own PN/LID pair must still alias the
+/// lookup (primary spelling first), or an out-of-window own edit reads
+/// the parent time as unknown and dispatches. No retained row under
+/// either spelling stays permissive.
+#[tokio::test]
+async fn legacy_edit_window_resolves_own_parent_without_sender_alt() {
+    let group = "120000000001@g.us";
+    // capturing_client seeds this own PN; the LID is seeded per case.
+    let own_pn = "5511000000001@s.whatsapp.net";
+    let own_lid = "100000000000001@lid";
+    // (sender/participant, stored (sender, ts offset), edit offset, dispatches)
+    let cases: Vec<(&str, Vec<(&str, i64)>, i64, bool)> = vec![
+        (own_pn, vec![(own_lid, 0)], 1800, false),
+        (own_lid, vec![(own_pn, 0)], 1800, false),
+        (own_pn, vec![(own_lid, 0)], 600, true),
+        (own_pn, vec![], 1800, true),
+        // Primary spelling first: its row decides even when the
+        // alternate row would decide the other way.
+        (own_pn, vec![(own_pn, 0), (own_lid, 1500)], 1800, false),
+        (own_pn, vec![(own_pn, 1500), (own_lid, 0)], 1800, true),
+    ];
+    for (index, (sender, stored, offset, ok)) in cases.into_iter().enumerate() {
+        let (client, _transport) =
+            capturing_client(&format!("legacy_edit_window_own_alias_{index}")).await;
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetLid(Some(
+                own_lid.parse().unwrap(),
+            )))
+            .await;
+        let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+        client.subscribe_handler(collector.clone()).detach();
+        client
+            .persistence_manager
+            .backend()
+            .put_msg_secrets(
+                stored
+                    .into_iter()
+                    .map(
+                        |(sender, ts_offset)| wacore::store::traits::MsgSecretEntry {
+                            chat: group.into(),
+                            sender: sender.into(),
+                            msg_id: "LEGACY_PARENT".into(),
+                            secret: [0x42u8; 32],
+                            expires_at: 0,
+                            message_ts: 1_700_000_000 + ts_offset,
+                        },
+                    )
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        let mut info = legacy_info("EDIT_OWN_ALIAS", group, sender, EditAttribute::MessageEdit);
+        let info_mut = Arc::get_mut(&mut info).unwrap();
+        info_mut.timestamp = wacore::time::Timestamp::from_secs(1_700_000_000 + offset).unwrap();
+        info_mut.source.is_from_me = true;
+        assert!(info_mut.source.sender_alt.is_none());
+        client
+            .dispatch_parsed_message(
+                legacy_protocol_msg(
+                    wa::message::protocol_message::Type::MESSAGE_EDIT,
+                    group,
+                    Some(sender),
+                    true,
+                ),
+                &info,
+                false,
+            )
+            .await;
+        let got = collect_event(
+            &client,
+            collector,
+            |e| e.messages().any(|m| m.info.id == "EDIT_OWN_ALIAS"),
+            500,
+        )
+        .await;
+        assert_eq!(
+            got.is_some(),
+            ok,
+            "case {index}: own-alias edit at +{offset}s dispatch mismatch"
+        );
+    }
+}
+
+/// A pre-marker (\x04) journal row replays its edit with the origin
+/// still unknown (neither Legacy nor SecretValidated: it may predate
+/// the envelope gate), and that delivery still completes coverage and
+/// clears the row instead of buffering forever.
 #[tokio::test]
 async fn legacy_edit_pre_marker_journal_replay_completes_and_clears() {
     use crate::InboundDurabilityHook;
@@ -15341,14 +15428,14 @@ async fn legacy_edit_pre_marker_journal_replay_completes_and_clears() {
             .is_none(),
         "completed replay must clear the pre-marker row"
     );
-    assert_eq!(
-        *hook.0.lock().unwrap(),
-        [Some(wacore::types::message::MessageEditOrigin::Legacy)]
-    );
+    assert_eq!(*hook.0.lock().unwrap(), [None]);
     let got = collect_event(
         &client,
         collector,
-        |e| e.messages().any(|m| m.info.id == "EDIT_PRE_MARKER"),
+        |e| {
+            e.messages()
+                .any(|m| m.info.id == "EDIT_PRE_MARKER" && m.edit_origin.is_none())
+        },
         500,
     )
     .await;
