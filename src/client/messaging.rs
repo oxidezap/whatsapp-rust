@@ -534,13 +534,14 @@ impl Client {
     ) -> bool {
         let mut waiters = self.response_waiters_guard();
         let registered_epoch = waiters.current_epoch();
+        let forget_epoch = waiters.status_forget_epoch();
         waiters
             .try_insert_guarded(
                 message_id.to_string(),
                 ResponseWaiter::StatusSkdm(StatusSkdmWaiter {
                     devices,
                     chain,
-                    forget_epoch: waiters.status_forget_epoch(),
+                    forget_epoch,
                     topology_generation,
                     group_info,
                     connection_generation: self.connection_generation.load(Ordering::Acquire),
