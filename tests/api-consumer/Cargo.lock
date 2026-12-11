@@ -2019,6 +2019,7 @@ version = "0.8.0"
 dependencies = [
  "bytes",
  "hkdf",
+ "libcrux-ml-kem",
  "log",
  "rand",
  "sha2",

@@ -307,6 +307,16 @@ impl FrameDecoder {
         self.buffer.len()
     }
 
+    /// Drains the buffered bytes waiting for more data, leaving the decoder empty.
+    ///
+    /// For handing bytes that arrived behind a consumed frame to the next
+    /// owner of the stream, so a frame coalesced into the same read is not
+    /// lost when this decoder is dropped.
+    pub fn take_buffered(&mut self) -> Bytes {
+        self.grew_oversized = false;
+        std::mem::take(&mut self.buffer).freeze()
+    }
+
     /// Clears the internal buffer.
     pub fn clear(&mut self) {
         self.buffer.clear();
@@ -396,6 +406,26 @@ mod tests {
         assert_eq!(decoder.decode_frame().unwrap().as_ref(), b"suffix");
         decoder.feed(&[0]);
         assert!(decoder.capacity_for_test() <= CHUNK_SIZE);
+    }
+
+    #[test]
+    fn take_buffered_returns_bytes_behind_the_consumed_frame() {
+        let mut decoder = FrameDecoder::new();
+        let second = encode_frame(&[0xCC, 0xDD, 0xEE], None).expect("encode");
+        let mut wire = encode_frame(&[0xAA, 0xBB], None).expect("encode");
+        wire.extend_from_slice(&second);
+
+        decoder.feed(&wire);
+        assert_eq!(decoder.decode_frame().unwrap().as_ref(), &[0xAA, 0xBB]);
+
+        let buffered = decoder.take_buffered();
+        assert_eq!(buffered.as_ref(), second.as_slice());
+        assert_eq!(decoder.buffered_len(), 0);
+
+        // The drained bytes are a whole frame for the next decoder.
+        let mut next = FrameDecoder::new();
+        next.feed(&buffered);
+        assert_eq!(next.decode_frame().unwrap().as_ref(), &[0xCC, 0xDD, 0xEE]);
     }
 
     #[test]
