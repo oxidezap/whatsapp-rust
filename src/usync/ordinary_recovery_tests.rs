@@ -1152,6 +1152,7 @@ async fn adv_review_round7_retired_hosted_epoch_does_not_reject_a_valid_group_pe
                 &[retired.clone(), valid.clone()],
                 client.device_topology.current(),
                 epoch,
+                Freshness::CachePreferred,
             )
             .await
             .unwrap()

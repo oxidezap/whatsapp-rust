@@ -496,6 +496,7 @@ impl Client {
                     media,
                     &mut participants,
                     Some(&eligible_addresses),
+                    false,
                 )
                 .await?;
                 prekey |= summary.includes_prekey_message;

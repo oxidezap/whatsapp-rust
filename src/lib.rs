@@ -508,6 +508,7 @@ pub use client::{
 pub use client::{MappingLearningError, MappingStoreError};
 pub use client::{NodeFilter, NodeWaiter};
 pub use history_sync::HistorySyncError;
+pub use inbound_queue::AckQueueLimits;
 pub use pdo::PdoError;
 pub use types::connect_admission::ConnectAdmission;
 pub use types::decrypt_failure_admission::{
@@ -607,7 +608,9 @@ pub mod voip_control;
 pub use upload::{ClientUploadError, UploadOptions};
 
 pub mod pdo;
+pub mod pq_signal;
 pub mod prekeys;
+pub use pq_signal::{PqPreKeyError, PqSignalPolicy};
 mod receipt;
 mod retry;
 pub(crate) mod unified_session;

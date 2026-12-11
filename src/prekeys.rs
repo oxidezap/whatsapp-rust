@@ -45,6 +45,15 @@ impl std::fmt::Debug for AdvPrimaryBundleError {
     }
 }
 
+/// A bootstrapped primary key plus the alias it was queried under, when the
+/// query ran under a phone number's LID alias. Persistence binds the key to
+/// that alias so a mapping change during the lookup cannot pair the answer
+/// with a different owner.
+pub(crate) struct QueriedAccountIdentity {
+    pub key: [u8; 32],
+    pub alias: Option<Jid>,
+}
+
 pub(crate) enum AdvIdentityQueryError {
     Iq(Box<crate::request::IqError>),
     Bundle(Box<AdvPrimaryBundleError>),
@@ -530,6 +539,37 @@ fn clamp_wanted_pre_key_count(n: usize) -> usize {
     n.clamp(MIN_PRE_KEY_COUNT, MAX_PRE_KEY_UPLOAD_BATCH)
 }
 
+/// Whether the query verdict is a definitive missing primary. Refusals and
+/// absent entries land here. Backoff, throttling and faults do not.
+fn is_missing_primary(error: &AdvIdentityQueryError) -> bool {
+    matches!(
+        error,
+        AdvIdentityQueryError::Bundle(bundle)
+            if matches!(**bundle, AdvPrimaryBundleError::Missing)
+    )
+}
+
+/// Whether a refused or malformed single-primary bundle answer may spend
+/// an identity-query fallback. Authentication failures, throttling and
+/// server faults keep their verdict instead.
+fn bundle_query_fallback(error: &AdvIdentityQueryError) -> bool {
+    is_missing_primary(error)
+        || matches!(
+            error,
+            AdvIdentityQueryError::Iq(iq)
+                if matches!(
+                    **iq,
+                    crate::request::IqError::ParseError(_)
+                        | crate::request::IqError::UnexpectedResponseType { .. }
+                        | crate::request::IqError::ServerError {
+                            code: 400 | 403 | 404 | 406,
+                            backoff: None,
+                            ..
+                        }
+                )
+        )
+}
+
 pub(crate) fn authenticated_primary_identity(
     bundle: &PreKeyBundle,
 ) -> Result<IdentityKey, PrimaryIdentityError> {
@@ -609,6 +649,11 @@ impl std::fmt::Debug for PreKeyFetchError {
     }
 }
 
+enum ClassicPreKeyUpload {
+    SetAttempted,
+    Skipped,
+}
+
 impl Client {
     /// Allocate flight coordination only when an account needs cold ADV discovery.
     fn adv_bootstrap(&self) -> &Arc<AdvBootstrapRegistry> {
@@ -638,43 +683,91 @@ impl Client {
     /// authentication does not: its signature verdict stands. Throttling
     /// and faults do not fall back either, and when the identity query
     /// also fails its verdict stands, so a refused contact stays missing.
+    ///
+    /// A phone-number primary also tries its trusted LID alias before the
+    /// phone-number identity query. The server refuses both single-contact
+    /// IQs under the phone-number JID while accepting the identity query for
+    /// the same account under its LID, so a cold member otherwise loses
+    /// every companion device on every group refresh. The alias is only used
+    /// while the cached mapping resolves reciprocally. A key fetched under
+    /// the alias carries it as provenance, and persistence rechecks that
+    /// exact alias under the mapping lock before the key may anchor the
+    /// phone-number account.
     async fn query_account_identity_key(
         &self,
         primary: &Jid,
-    ) -> Result<[u8; 32], AdvIdentityQueryError> {
+    ) -> Result<QueriedAccountIdentity, AdvIdentityQueryError> {
         match self.query_adv_account_identity(primary, None).await {
-            Ok(key) => Ok(key),
-            Err(error)
-                if matches!(
-                    error,
-                    AdvIdentityQueryError::Bundle(ref bundle)
-                        if matches!(**bundle, AdvPrimaryBundleError::Missing)
-                ) || matches!(
-                    error,
-                    AdvIdentityQueryError::Iq(ref iq)
-                        if matches!(
-                            **iq,
-                            crate::request::IqError::ParseError(_)
-                                | crate::request::IqError::UnexpectedResponseType { .. }
-                                | crate::request::IqError::ServerError {
-                                    code: 400 | 403 | 404 | 406,
-                                    backoff: None,
-                                    ..
-                                }
-                        )
-                ) =>
-            {
-                match self.query_identity_key_only(primary).await {
-                    Ok(key) => Ok(key),
-                    Err(fallback) => {
-                        log::debug!(
-                            "identity-query fallback for {} also failed: {fallback:?}; \
-                             returning its verdict over the bundle error {error:?}",
-                            primary.observe()
-                        );
-                        Err(fallback)
-                    }
+            Ok(key) => Ok(QueriedAccountIdentity { key, alias: None }),
+            Err(error) if bundle_query_fallback(&error) => {
+                match self.query_lid_alias_identity(primary).await {
+                    Ok(Some(queried)) => Ok(queried),
+                    Ok(None) => match self.query_identity_key_only(primary).await {
+                        Ok(key) => Ok(QueriedAccountIdentity { key, alias: None }),
+                        Err(fallback) => {
+                            log::debug!(
+                                "identity-query fallback for {} also failed: {fallback:?}; \
+                                 returning its verdict over the bundle error {error:?}",
+                                primary.observe()
+                            );
+                            Err(fallback)
+                        }
+                    },
+                    Err(alias_error) => Err(alias_error),
                 }
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The LID alias of a phone-number primary while the mapping cache
+    /// agrees in both directions. A one-way entry names no verified account,
+    /// so it is never queried and never persisted against.
+    async fn trusted_lid_alias(&self, primary: &Jid) -> Option<Jid> {
+        if !primary.is_pn() {
+            return None;
+        }
+        let alias = self.device_list_identity_alias(primary).await?;
+        if !alias.is_lid()
+            || self.device_list_identity_alias(&alias).await.as_ref()
+                != Some(&primary.with_device(0))
+        {
+            log::debug!(
+                "phone-number primary {} has no reciprocal LID alias; not querying one",
+                primary.observe()
+            );
+            return None;
+        }
+        Some(alias)
+    }
+
+    /// Ask for the primary under its trusted LID alias with the identity
+    /// query, the same unauthenticated query WhatsApp Web's
+    /// `getAndStoreIdentityKeys` sends. There is no evidence the server
+    /// accepts a signed bundle fetch under the LID either, so no second
+    /// bundle IQ is spent on the alias. `Ok(None)` means no usable alias
+    /// answered with a definitive missing verdict and the caller keeps its
+    /// phone-number fallback. Backoff and faults propagate instead.
+    async fn query_lid_alias_identity(
+        &self,
+        primary: &Jid,
+    ) -> Result<Option<QueriedAccountIdentity>, AdvIdentityQueryError> {
+        let Some(alias) = self.trusted_lid_alias(primary).await else {
+            return Ok(None);
+        };
+        match self.query_identity_key_only(&alias).await {
+            Ok(key) => Ok(Some(QueriedAccountIdentity {
+                key,
+                alias: Some(alias),
+            })),
+            Err(error) if is_missing_primary(&error) => {
+                log::debug!(
+                    "LID-alias identity query for {} (primary {}) refused; \
+                     trying the phone-number identity query",
+                    alias.observe(),
+                    primary.observe()
+                );
+                Ok(None)
             }
             Err(error) => Err(error),
         }
@@ -759,6 +852,17 @@ impl Client {
         jids: &[Jid],
         reason: Option<PreKeyFetchReason>,
     ) -> Result<wacore::prekeys::PreKeyFetchOutcome, PreKeyFetchError> {
+        self.fetch_pre_keys_scoped(jids, reason, false).await
+    }
+
+    /// [`Self::fetch_pre_keys`], also asking for Kyber prekeys when
+    /// `pq_support` is set, for bundles that may build PQXDH sessions.
+    pub(crate) async fn fetch_pre_keys_scoped(
+        &self,
+        jids: &[Jid],
+        reason: Option<PreKeyFetchReason>,
+        pq_support: bool,
+    ) -> Result<wacore::prekeys::PreKeyFetchOutcome, PreKeyFetchError> {
         let bootstrap_epoch = self.signal_cache.identity_continuity.primary_snapshot();
         let account_identities = self.collect_account_identities(jids).await?;
         let mut primary_snapshots = Vec::new();
@@ -793,7 +897,9 @@ impl Client {
         // primary identity the client already stores. Without it we'd reject the
         // bundle and the device would stop receiving (WA Web uses the same stored
         // identity as the fallback in validateADVwithIdentityKey).
-        let spec = spec.with_account_identities(account_identities);
+        let spec = spec
+            .with_account_identities(account_identities)
+            .with_pq_support(pq_support);
 
         let mut outcome = self.execute(spec).await?;
         // A cold primary the batch explicitly refused leaves its companions
@@ -827,7 +933,7 @@ impl Client {
             std::collections::HashMap::new();
         if !missing_primaries.is_empty() {
             use futures::StreamExt as _;
-            let recovered: Vec<(Jid, Result<[u8; 32], AdvIdentityQueryError>)> =
+            let recovered: Vec<(Jid, Result<QueriedAccountIdentity, AdvIdentityQueryError>)> =
                 futures::stream::iter(missing_primaries)
                     .map(|primary| async move {
                         // The shared bootstrap permit bounds recovery across
@@ -842,18 +948,23 @@ impl Client {
                     .await;
             for (primary, result) in recovered {
                 match result {
-                    Ok(key) => {
+                    Ok(queried) => {
+                        let key = queried.key;
                         // A conflict with an already-stored alias is local
                         // to this primary: its companions stay unkeyed this
                         // round, but independent recipients in the batch
                         // keep their bundles. The hard error stays reserved
                         // for fetched bundles below, where the identity
                         // changed under a bundle we were about to trust.
+                        // The queried alias travels with the key so the
+                        // mapping guard at persistence can reject a key
+                        // whose alias moved during the lookup.
                         if !self
-                            .persist_adv_bootstrap_identity_in_epoch(
+                            .persist_adv_bootstrap_identity_with_alias_in_epoch(
                                 &primary,
                                 &key,
                                 bootstrap_epoch,
+                                queried.alias,
                             )
                             .await?
                         {
@@ -932,7 +1043,8 @@ impl Client {
                 }
                 None => PreKeyFetchSpec::new(missing_companions.clone()),
             }
-            .with_account_identities(anchors);
+            .with_account_identities(anchors)
+            .with_pq_support(pq_support);
             match self.execute(spec).await {
                 Ok(refetched) => {
                     for (jid, bundle) in refetched.bundles {
@@ -1134,7 +1246,9 @@ impl Client {
             return Ok(identity);
         }
         let epoch = self.signal_cache.identity_continuity.primary_snapshot();
-        let key = self.query_account_identity_key(primary).await?;
+        let queried = self.query_account_identity_key(primary).await?;
+        let key = queried.key;
+        let queried_alias = queried.alias;
         drop(query);
         let address = primary.to_protocol_address();
         let lock = self.session_lock_for(address.as_str()).await;
@@ -1171,7 +1285,12 @@ impl Client {
             let result = async {
                 ensure_adv_bootstrap_scope(&current_generation, generation, &shutdown)?;
                 let accepted = client
-                    .persist_adv_bootstrap_identity_inner(&primary_owned, &key, epoch)
+                    .persist_adv_bootstrap_identity_inner_with_alias(
+                        &primary_owned,
+                        &key,
+                        epoch,
+                        queried_alias.as_ref(),
+                    )
                     .await?;
                 ensure_adv_bootstrap_scope(&current_generation, generation, &shutdown)?;
                 if !accepted {
@@ -1281,6 +1400,7 @@ impl Client {
         &self,
         force: bool,
         wanted: Option<usize>,
+        outcome: &mut ClassicPreKeyUpload,
     ) -> Result<(), PreKeyUploadError> {
         // Decision is should_upload_pre_keys(force, count), but a forced upload short-circuits
         // and skips the server-count IQ entirely: WA Web's handlePreKeyLow uploads
@@ -1297,10 +1417,8 @@ impl Client {
             log::debug!("Server has {server_count} pre-keys, uploading.");
         }
 
-        match wanted {
-            Some(wanted) => self.upload_pre_keys_inner_with_count(wanted).await,
-            None => self.upload_pre_keys_inner().await,
-        }
+        let wanted = wanted.unwrap_or_else(|| self.wanted_pre_key_count.load(Ordering::Relaxed));
+        self.upload_pre_keys_inner_with_count(wanted, outcome).await
     }
 
     /// Get-or-generate ONE one-time prekey, mirroring WA Web's
@@ -1463,14 +1581,16 @@ impl Client {
     )]
     async fn upload_pre_keys_inner(&self) -> Result<(), PreKeyUploadError> {
         let wanted = self.wanted_pre_key_count.load(Ordering::Relaxed);
-        self.upload_pre_keys_inner_with_count(wanted).await
+        self.upload_pre_keys_inner_with_count(wanted, &mut ClassicPreKeyUpload::Skipped)
+            .await
     }
 
     async fn upload_pre_keys_inner_with_count(
         &self,
         wanted: usize,
+        outcome: &mut ClassicPreKeyUpload,
     ) -> Result<(), PreKeyUploadError> {
-        self.upload_pre_keys_pass(true, wanted).await
+        self.upload_pre_keys_pass(true, wanted, outcome).await
     }
 
     /// One upload pass. `allow_collapse_retry` permits a single inline rerun
@@ -1482,6 +1602,7 @@ impl Client {
         &self,
         allow_collapse_retry: bool,
         configured: usize,
+        outcome: &mut ClassicPreKeyUpload,
     ) -> Result<(), PreKeyUploadError> {
         // INVARIANT: every caller holds `prekey_upload_lock` (login, prekey-low
         // notification, refresh, digest repair), serializing the watermark math
@@ -1634,7 +1755,7 @@ impl Client {
                     plan.window_start,
                     plan.new_next
                 );
-                return Box::pin(self.upload_pre_keys_pass(false, configured)).await;
+                return Box::pin(self.upload_pre_keys_pass(false, configured, outcome)).await;
             }
             return Err(PreKeyUploadError::new(PreKeyUploadErrorKind::NoPrekey));
         }
@@ -1708,6 +1829,15 @@ impl Client {
             PreKeyUploadError::new(PreKeyUploadErrorKind::FlushAbandonWatermark(error))
         })?;
 
+        // WAWebUploadPreKeysJob clears the PQ migration before every classic
+        // SET, so the Kyber keys are uploaded again after it. The reset sits
+        // on the send boundary, after every fallible local preparation: a
+        // failed flush or a cancellation before this point leaves the
+        // migration intact for the next upload trigger to recover, while a
+        // SET that might have reached the server (reset landed, outcome
+        // attempted) still schedules PQ recovery.
+        self.reset_pq_migration().await?;
+        *outcome = ClassicPreKeyUpload::SetAttempted;
         self.execute(spec).await?;
 
         // Mark the uploaded prekeys as server-synced. UPDATE semantics: a
@@ -1752,7 +1882,9 @@ impl Client {
         &self,
         force: bool,
     ) -> Result<(), PreKeyUploadError> {
-        self.upload_pre_keys_with_retry_count(force, None).await
+        self.upload_pre_keys_with_retry_count(force, None)
+            .await
+            .map(drop)
     }
 
     #[cfg_attr(
@@ -1769,19 +1901,22 @@ impl Client {
         &self,
         force: bool,
         wanted: Option<usize>,
-    ) -> Result<(), PreKeyUploadError> {
+    ) -> Result<ClassicPreKeyUpload, PreKeyUploadError> {
         let mut delay_a: u64 = 1;
         let mut delay_b: u64 = 2;
         const MAX_DELAY_SECS: u64 = 610;
+        let mut outcome = ClassicPreKeyUpload::Skipped;
 
         loop {
-            let result = self.upload_pre_keys_with_count(force, wanted).await;
+            let result = self
+                .upload_pre_keys_with_count(force, wanted, &mut outcome)
+                .await;
             match result {
                 Ok(()) => {
                     log::info!("Pre-key upload succeeded");
                     // Operation-level outcome: one emit per logical upload, not per attempt.
                     wacore::telemetry::prekey_upload("ok");
-                    return Ok(());
+                    return Ok(outcome);
                 }
                 Err(e) => {
                     let delay = delay_a.min(MAX_DELAY_SECS);
@@ -1810,6 +1945,31 @@ impl Client {
         }
     }
 
+    async fn upload_pre_keys_and_schedule_pq(
+        &self,
+        guard: async_lock::MutexGuard<'_, ()>,
+        force: bool,
+        wanted: Option<usize>,
+    ) -> Result<(), PreKeyUploadError> {
+        let generation = self.connection_generation.load(Ordering::Acquire);
+        let outcome = self.upload_pre_keys_with_retry_count(force, wanted).await?;
+        drop(guard);
+        if matches!(outcome, ClassicPreKeyUpload::SetAttempted)
+            && self.pq_signal_policy() == crate::pq_signal::PqSignalPolicy::FollowServer
+            && let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade())
+        {
+            self.runtime.spawn_detached(Box::pin(async move {
+                if client.connection_generation.load(Ordering::Acquire) == generation
+                    && !client.is_shutting_down()
+                    && let Err(error) = client.upload_pq_pre_keys().await
+                {
+                    log::warn!("Kyber prekey upload after classic SET failed: {error}");
+                }
+            }));
+        }
+        Ok(())
+    }
+
     /// Force-refresh the server's one-time pre-key pool with a fresh batch.
     ///
     /// Intended for callers that just restored a device from an external source
@@ -1832,8 +1992,9 @@ impl Client {
         )
     )]
     pub async fn refresh_pre_keys(&self) -> Result<(), PreKeyUploadError> {
-        let _guard = self.prekey_upload_lock.lock().await;
-        self.upload_pre_keys_with_retry(true).await
+        let guard = self.prekey_upload_lock.lock().await;
+        self.upload_pre_keys_and_schedule_pq(guard, true, None)
+            .await
     }
 
     /// Force-refresh the server pool using a caller-selected batch size without
@@ -1850,8 +2011,8 @@ impl Client {
         )
     )]
     pub async fn refresh_pre_keys_with_count(&self, count: usize) -> Result<(), PreKeyUploadError> {
-        let _guard = self.prekey_upload_lock.lock().await;
-        self.upload_pre_keys_with_retry_count(true, Some(count))
+        let guard = self.prekey_upload_lock.lock().await;
+        self.upload_pre_keys_and_schedule_pq(guard, true, Some(count))
             .await
     }
 
@@ -1866,8 +2027,9 @@ impl Client {
         )
     )]
     pub async fn ensure_pre_keys(&self) -> Result<(), PreKeyUploadError> {
-        let _guard = self.prekey_upload_lock.lock().await;
-        self.upload_pre_keys_with_retry(false).await
+        let guard = self.prekey_upload_lock.lock().await;
+        self.upload_pre_keys_and_schedule_pq(guard, false, None)
+            .await
     }
 
     /// Validate server key bundle digest, re-uploading only when the server has no record.
@@ -1893,13 +2055,15 @@ impl Client {
         // Hold the lock across the whole pass so the 404 re-upload can't race with
         // `upload_pre_keys_at_login`, `handle_prekey_low`, or `refresh_pre_keys` on
         // `next_pre_key_id` allocation.
-        let _guard = self.prekey_upload_lock.lock().await;
+        let guard = self.prekey_upload_lock.lock().await;
 
         let response = match self.execute(DigestKeyBundleSpec::new()).await {
             Ok(resp) => resp,
             Err(crate::request::IqError::ServerError { code: 404, .. }) => {
                 log::warn!("digestKey: no record found for current user, re-uploading");
-                return self.upload_pre_keys_with_retry(true).await;
+                return self
+                    .upload_pre_keys_and_schedule_pq(guard, true, None)
+                    .await;
             }
             Err(crate::request::IqError::ServerError { code: 406, .. }) => {
                 log::warn!("digestKey: malformed request");
@@ -1956,16 +2120,36 @@ impl Client {
             }
         };
 
-        let local_hash = match digest_prekey_records(
-            identity_bytes,
-            skey_pub_bytes,
-            skey_sig_bytes,
-            &response.prekey_ids,
-            loaded,
-        ) {
+        let local_hash = if response.is_pq_hash() {
+            pq_digest_prekey_records(
+                &*self.runtime,
+                identity_bytes,
+                skey_pub_bytes,
+                skey_sig_bytes,
+                &response,
+                loaded,
+                &*backend,
+            )
+            .await
+            .map(|hash| hash.to_vec())
+        } else {
+            digest_prekey_records(
+                identity_bytes,
+                skey_pub_bytes,
+                skey_sig_bytes,
+                &response.prekey_ids,
+                loaded,
+            )
+            .map(|hash| hash.to_vec())
+        };
+        let local_hash = match local_hash {
             Ok(hash) => hash,
             Err(PrekeyDigestError::Missing(id)) => {
                 log::warn!("digestKey: missing local prekey {id}, skipping");
+                return Ok(());
+            }
+            Err(PrekeyDigestError::Storage(id)) => {
+                log::warn!("digestKey: failed to load Kyber prekey {id} from storage, skipping");
                 return Ok(());
             }
             Err(PrekeyDigestError::Invalid(id)) => {
@@ -1992,6 +2176,74 @@ impl Client {
 enum PrekeyDigestError {
     Missing(u32),
     Invalid(u32),
+    /// The Kyber lookup itself failed; absence was not established.
+    Storage(u32),
+}
+
+/// The 32-byte digest `WARequestPreKeyDigestProtocol` compares when the
+/// server's hash covers Kyber keys. Each listed one-time Kyber key and the
+/// listed last-resort key must be stored, like the classic prekeys, or the
+/// result is `UnknownPreKey` (here [`PrekeyDigestError::Missing`]).
+async fn pq_digest_prekey_records(
+    runtime: &dyn wacore::runtime::Runtime,
+    identity: &[u8; 32],
+    signed: &[u8; 32],
+    signature: &[u8],
+    response: &wacore::iq::prekeys::DigestKeyBundleResponse,
+    loaded: Vec<(u32, bytes::Bytes)>,
+    backend: &dyn wacore::store::traits::Backend,
+) -> Result<[u8; 32], PrekeyDigestError> {
+    use wacore::libsignal::protocol::KyberPreKeyRecord;
+
+    async fn kyber(
+        backend: &dyn wacore::store::traits::Backend,
+        id: u32,
+        last_resort: bool,
+    ) -> Result<KyberPreKeyRecord, PrekeyDigestError> {
+        let row = backend
+            .load_kyber_prekey(id)
+            .await
+            .map_err(|_| PrekeyDigestError::Storage(id))?
+            .filter(|row| row.last_resort == last_resort)
+            .ok_or(PrekeyDigestError::Missing(id))?;
+        KyberPreKeyRecord::deserialize(&row.record).map_err(|_| PrekeyDigestError::Invalid(id))
+    }
+
+    let by_id: std::collections::HashMap<_, _> = loaded.into_iter().collect();
+    let mut classic = Vec::with_capacity(response.prekey_ids.len());
+    for &id in &response.prekey_ids {
+        let record = by_id.get(&id).ok_or(PrekeyDigestError::Missing(id))?;
+        let public = wacore::prekeys::extract_prekey_public_key(record)
+            .ok_or(PrekeyDigestError::Invalid(id))?;
+        classic.push(record.slice_ref(public));
+    }
+    let last_resort = match response.pq_last_resort_id {
+        Some(id) => Some(kyber(backend, id, true).await?),
+        None => None,
+    };
+    let mut one_time = Vec::with_capacity(response.pq_prekey_ids.len());
+    for &id in &response.pq_prekey_ids {
+        one_time.push((id, kyber(backend, id, false).await?));
+    }
+    one_time.sort_unstable_by_key(|(id, _)| *id);
+
+    let (identity, signed, signature) = (*identity, *signed, signature.to_vec());
+    wacore::runtime::blocking(runtime, move || {
+        let last_resort = last_resort.map(|record| (record.public_key(), *record.signature()));
+        wacore::prekeys::try_compute_pq_key_bundle_digest(
+            &identity,
+            &signed,
+            &signature,
+            classic
+                .iter()
+                .map(|public| Ok::<_, PrekeyDigestError>(public.as_ref())),
+            last_resort
+                .as_ref()
+                .map(|(public, signature)| (public.as_slice(), signature.as_slice())),
+            one_time.into_iter().map(|(_, record)| record.public_key()),
+        )
+    })
+    .await
 }
 
 fn digest_prekey_records(
@@ -2036,6 +2288,166 @@ fn digest_prekey_records(
 mod digest_record_tests {
     use super::*;
     use bytes::Bytes;
+    use wacore::libsignal::protocol::{IdentityKeyPair, KyberPreKeyRecord, Timestamp};
+    use wacore::store::InMemoryBackend;
+    use wacore::store::traits::{KyberPreKeyRow, SignalStore as _};
+
+    fn kyber(identity: &IdentityKeyPair, id: u32, last_resort: bool) -> KyberPreKeyRecord {
+        KyberPreKeyRecord::generate(
+            id.into(),
+            identity,
+            Timestamp::from_epoch_millis(1),
+            last_resort,
+            &mut rand::make_rng::<rand::rngs::StdRng>(),
+        )
+        .unwrap()
+    }
+
+    /// `WARequestPreKeyDigestProtocol` hashes the classic keys in server
+    /// order, then the last-resort key and its signature, then the one-time
+    /// Kyber keys sorted by id, whatever order the server listed them in.
+    #[tokio::test]
+    async fn the_pq_digest_sorts_kyber_keys_and_names_unknown_ids() {
+        use sha2::Digest as _;
+        let identity = IdentityKeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+        let backend = InMemoryBackend::new();
+        let keys = [kyber(&identity, 7, false), kyber(&identity, 8, false)];
+        let last_resort = kyber(&identity, 201, true);
+        let rows: Vec<_> = keys
+            .iter()
+            .chain([&last_resort])
+            .map(|record| KyberPreKeyRow {
+                id: record.id().into(),
+                record: record.serialize().into(),
+                last_resort: record.is_last_resort(),
+                uploaded: true,
+                created_at_ms: 1,
+            })
+            .collect();
+        backend.store_kyber_prekeys(&rows).await.unwrap();
+
+        let mut response = wacore::iq::prekeys::DigestKeyBundleResponse {
+            reg_id: 1,
+            identity: vec![1; 32],
+            skey_id: 1,
+            skey_pubkey: vec![2; 32],
+            skey_signature: vec![3; 64],
+            prekey_ids: vec![2, 1],
+            pq_prekey_ids: vec![8, 7],
+            pq_last_resort_id: Some(201),
+            hash: vec![0; 32],
+        };
+        let loaded = vec![(1, record(1)), (2, record(2))];
+        let hash = pq_digest_prekey_records(
+            &crate::runtime_impl::TokioRuntime,
+            &[1; 32],
+            &[2; 32],
+            &[3; 64],
+            &response,
+            loaded.clone(),
+            &backend,
+        )
+        .await
+        .unwrap();
+
+        let mut expected = sha2::Sha256::new();
+        expected.update([1; 32]);
+        expected.update([2; 32]);
+        expected.update([3; 64]);
+        // The classic records in server order: public keys `05 02`, `05 01`.
+        expected.update([0x05, 2]);
+        expected.update([0x05, 1]);
+        expected.update(last_resort.public_key());
+        expected.update(last_resort.signature());
+        expected.update(keys[0].public_key());
+        expected.update(keys[1].public_key());
+        assert_eq!(hash, <[u8; 32]>::from(expected.finalize()));
+
+        // A one-time id that is our last-resort key does not count as found.
+        response.pq_prekey_ids = vec![201];
+        assert_eq!(
+            pq_digest_prekey_records(
+                &crate::runtime_impl::TokioRuntime,
+                &[1; 32],
+                &[2; 32],
+                &[3; 64],
+                &response,
+                loaded.clone(),
+                &backend
+            )
+            .await,
+            Err(PrekeyDigestError::Missing(201))
+        );
+        response.pq_prekey_ids = vec![];
+        response.pq_last_resort_id = Some(9);
+        assert_eq!(
+            pq_digest_prekey_records(
+                &crate::runtime_impl::TokioRuntime,
+                &[1; 32],
+                &[2; 32],
+                &[3; 64],
+                &response,
+                loaded,
+                &backend
+            )
+            .await,
+            Err(PrekeyDigestError::Missing(9))
+        );
+    }
+
+    /// A storage failure during the Kyber lookup is distinct from a
+    /// confirmed-missing key: digest validation stays best-effort either
+    /// way, but the log and the error name must not claim absence.
+    #[tokio::test]
+    async fn a_failed_kyber_lookup_is_not_reported_as_missing() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut probe, _) = ProbeBackend::new();
+        let fail = Arc::new(AtomicBool::new(true));
+        probe.fail_before_method = Some(("load_kyber_prekey", fail.clone()));
+        let backend: Arc<dyn crate::store::Backend> = Arc::new(probe);
+        let response = wacore::iq::prekeys::DigestKeyBundleResponse {
+            reg_id: 1,
+            identity: vec![1; 32],
+            skey_id: 1,
+            skey_pubkey: vec![2; 32],
+            skey_signature: vec![3; 64],
+            prekey_ids: vec![2, 1],
+            pq_prekey_ids: vec![7],
+            pq_last_resort_id: None,
+            hash: vec![0; 32],
+        };
+        let loaded = vec![(1, record(1)), (2, record(2))];
+        assert_eq!(
+            pq_digest_prekey_records(
+                &crate::runtime_impl::TokioRuntime,
+                &[1; 32],
+                &[2; 32],
+                &[3; 64],
+                &response,
+                loaded.clone(),
+                &*backend,
+            )
+            .await,
+            Err(PrekeyDigestError::Storage(7))
+        );
+
+        fail.store(false, Ordering::SeqCst);
+        assert_eq!(
+            pq_digest_prekey_records(
+                &crate::runtime_impl::TokioRuntime,
+                &[1; 32],
+                &[2; 32],
+                &[3; 64],
+                &response,
+                loaded,
+                &*backend,
+            )
+            .await,
+            Err(PrekeyDigestError::Missing(7))
+        );
+    }
 
     fn record(value: u8) -> Bytes {
         Bytes::from(vec![0x12, 2, 0x05, value])
@@ -2496,6 +2908,7 @@ mod tests {
 #[cfg(test)]
 #[allow(clippy::disallowed_methods)]
 mod window_tests {
+    use super::ClassicPreKeyUpload;
     use wacore::libsignal::protocol::PublicKey;
 
     #[tokio::test]
@@ -2514,7 +2927,7 @@ mod window_tests {
         fail_save.store(true, Ordering::Release);
         let _guard = client.prekey_upload_lock.lock().await;
         let error = client
-            .upload_pre_keys_inner_with_count(5)
+            .upload_pre_keys_inner_with_count(5, &mut ClassicPreKeyUpload::Skipped)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -2522,6 +2935,73 @@ mod window_tests {
             super::PreKeyUploadErrorKind::FlushWatermarks(_)
         ));
         assert!(format!("{error:?}").contains("synthetic save failure"));
+        assert_eq!(transport.sent_count(), 0);
+    }
+
+    /// The PQ migration reset sits on the send boundary: when the abandon
+    /// watermark flush (the last fallible local step) fails, the SET never
+    /// starts and the migration flag stays set for the next trigger.
+    #[tokio::test]
+    async fn failed_abandon_watermark_flush_keeps_pq_migration() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let (mut backend, _) = ProbeBackend::new();
+        let fail_save = Arc::new(AtomicBool::new(false));
+        backend.fail_before_method = Some(("save", fail_save.clone()));
+        let (entered_tx, entered_rx) = async_channel::unbounded();
+        let (release_tx, release_rx) = async_channel::unbounded();
+        let gate_enabled = Arc::new(AtomicBool::new(false));
+        // Park before every device save executes. The first park is the
+        // generation-watermark flush; fail-save is armed at the second, so
+        // the abandon-watermark flush (always a later save) is the one
+        // that fails, whichever task (upload or background saver) drives it.
+        backend.gate_method = "save";
+        backend.entered = Some(entered_tx);
+        backend.gate = Some(release_rx);
+        backend.gate_enabled = Some(gate_enabled.clone());
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(backend)).await;
+        let backend = client.persistence_manager.backend();
+        backend.set_pq_migrated(true).await.unwrap();
+
+        gate_enabled.store(true, Ordering::Release);
+        let mut upload = tokio::spawn({
+            let client = client.clone();
+            async move {
+                let _guard = client.prekey_upload_lock.lock().await;
+                client
+                    .upload_pre_keys_inner_with_count(5, &mut ClassicPreKeyUpload::Skipped)
+                    .await
+            }
+        });
+        let mut parks = 0;
+        let error = loop {
+            tokio::select! {
+                entered = entered_rx.recv() => {
+                    entered.expect("gate channel open");
+                    parks += 1;
+                    if parks >= 2 {
+                        fail_save.store(true, Ordering::Release);
+                    }
+                    release_tx.send(()).await.unwrap();
+                }
+                result = &mut upload => {
+                    break result.unwrap().unwrap_err();
+                }
+            }
+        };
+        assert!(matches!(
+            error.kind(),
+            super::PreKeyUploadErrorKind::FlushAbandonWatermark(_)
+        ));
+        assert!(
+            backend.load_pq_migrated().await.unwrap(),
+            "the SET never started, so PQ migration must stay intact"
+        );
         assert_eq!(transport.sent_count(), 0);
     }
 
@@ -2541,7 +3021,9 @@ mod window_tests {
         let client = crate::test_utils::create_test_client_with_name("prekey_explicit_count").await;
         client.set_wanted_pre_key_count(5);
 
-        let _ = client.upload_pre_keys_inner_with_count(7).await;
+        let _ = client
+            .upload_pre_keys_inner_with_count(7, &mut ClassicPreKeyUpload::Skipped)
+            .await;
 
         assert_eq!(client.wanted_pre_key_count(), 5);
         assert_eq!(snapshot(&client), (8, 8));

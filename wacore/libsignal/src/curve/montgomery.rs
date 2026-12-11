@@ -1,10 +1,64 @@
 // Portions derived from curve25519-dalek 5.0.0. See LICENSE.
 #![allow(non_snake_case)]
 use super::{edwards::EdwardsPoint, field::FieldElement, scalar::Scalar, traits::Identity};
+use std::cell::OnceCell;
 use subtle::{Choice, ConditionallyNegatable, ConditionallySelectable};
 use zeroize::{Zeroize, Zeroizing};
 #[derive(Clone, Copy)]
 pub(crate) struct MontgomeryPoint(pub(crate) [u8; 32]);
+/// Prekey session selector. Compute the incoming key's cofactor projection
+/// only on a byte mismatch and reuse it across the archive scan.
+pub(crate) struct PreKeyBaseKey<'a> {
+    bytes: &'a [u8; 32],
+    projected: OnceCell<Option<ProjectivePoint>>,
+}
+
+impl<'a> PreKeyBaseKey<'a> {
+    pub(crate) fn new(bytes: &'a [u8; 32]) -> Self {
+        Self {
+            bytes,
+            projected: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn matches(&self, stored: Option<&[u8; 32]>) -> bool {
+        let Some(stored) = stored else {
+            return false;
+        };
+        if self.bytes == stored {
+            return true;
+        }
+
+        let Some(incoming) = self.projected.get_or_init(|| {
+            let point = project_prekey(*self.bytes);
+            point.is_nonzero().then_some(point)
+        }) else {
+            return false;
+        };
+        let stored = project_prekey(*stored);
+        // Degenerate points can make both products zero. Check the stored
+        // point only when the products match, which is rare in an archive scan.
+        &incoming.U * &stored.W == &stored.U * &incoming.W && stored.is_nonzero()
+    }
+}
+
+fn project_prekey(bytes: [u8; 32]) -> ProjectivePoint {
+    // Clamped X25519 scalars are multiples of eight. Three doublings
+    // remove the cofactor without a differential addition or inversion.
+    let mut point = ProjectivePoint {
+        U: FieldElement::from_bytes(&bytes),
+        W: FieldElement::ONE,
+    };
+    for _ in 0..3 {
+        let sum_squared = (&point.U + &point.W).square();
+        let difference_squared = point.U.sub_ladder(&point.W).square();
+        let cross = sum_squared.sub_ladder(&difference_squared);
+        point.U = sum_squared.mul_ladder(&difference_squared);
+        point.W = cross.mul_ladder(&(&difference_squared + &cross.mul121666()));
+    }
+    point
+}
+
 impl MontgomeryPoint {
     pub(crate) fn to_bytes(self) -> [u8; 32] {
         self.0
@@ -252,6 +306,10 @@ impl ConditionallySelectable for ProjectivePoint {
 }
 
 impl ProjectivePoint {
+    fn is_nonzero(&self) -> bool {
+        !bool::from(self.U.is_zero() | self.W.is_zero())
+    }
+
     fn as_affine(&self) -> MontgomeryPoint {
         let u = &self.U * &self.W.invert();
         MontgomeryPoint(u.to_bytes())
@@ -303,12 +361,27 @@ fn differential_add_and_double(
     Q.W = t17;  // W_{Q'} = U_D * 4 (W_P U_Q - U_P W_Q)^2
 }
 
-#[cfg(all(test, target_arch = "x86_64", target_pointer_width = "64"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use sha2::{Digest, Sha512};
 
     #[test]
+    fn prekey_projection_matches_the_portable_ladder() {
+        for seed in 0u32..256 {
+            let wide: [u8; 64] = Sha512::digest(seed.to_le_bytes()).into();
+            let bytes: [u8; 32] = wide[..32].try_into().unwrap();
+            let expected = MontgomeryPoint(bytes)
+                .mul_bits_be_generic([true, false, false, false].into_iter())
+                .as_affine()
+                .to_bytes();
+            let actual = project_prekey(bytes).as_affine().to_bytes();
+            assert_eq!(actual, expected, "seed {seed}");
+        }
+    }
+
+    #[test]
+    #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
     fn bmi2_ladder_matches_portable_ladder() {
         if !std::is_x86_feature_detected!("bmi2") {
             return;

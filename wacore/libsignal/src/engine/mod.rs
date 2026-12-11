@@ -11,6 +11,7 @@
 pub mod codec;
 pub mod crypto;
 mod encode;
+pub mod kem;
 pub mod pairwise;
 pub mod rustcrypto;
 pub use rustcrypto::RustCrypto;
@@ -18,7 +19,10 @@ pub mod sender;
 pub mod state;
 pub mod wire;
 pub use crypto::{CryptoProvider, RandomSource};
-pub use pairwise::{InitiatorParameters, ResponderParameters};
+pub use pairwise::{
+    InitiatorParameters, LocalKyberPreKey, PQXDH_INFO, PQXDH_VERSION, RemoteKyberPreKey,
+    ResponderParameters,
+};
 pub use state::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -47,6 +51,8 @@ pub enum Error {
     IdentityChanged,
     #[error("durable counter reservation is required")]
     ReservationRequired,
+    #[error("prekey message base key is not a canonical curve25519 point")]
+    NonCanonicalBaseKey,
 }
 pub type Result<T> = core::result::Result<T, Error>;
 
