@@ -14550,27 +14550,39 @@ async fn secret_edit_outside_window_is_dropped() {
     );
 }
 
+/// Build a legacy edit/revoke through the send builders, so fixtures
+/// carry the actor-frame key a peer transmits (`from_me` is the
+/// actor's, a DM key names the receiver).
 fn legacy_protocol_msg(
     kind: wa::message::protocol_message::Type,
     remote: &str,
     participant: Option<&str>,
+    from_me: bool,
 ) -> wa::Message {
-    let mut key = wa::MessageKey::default();
-    key.remote_jid = Some(remote.to_owned());
-    key.from_me = Some(false);
-    key.id = Some("LEGACY_PARENT".to_owned());
-    key.participant = participant.map(str::to_owned);
-    let mut protocol = wa::message::ProtocolMessage::default();
-    protocol.r#type = Some(kind);
-    protocol.key = waproto::protobuf::MessageField::some(key);
+    let remote: Jid = remote.parse().unwrap();
     if kind == wa::message::protocol_message::Type::MESSAGE_EDIT {
         let mut edited = wa::Message::default();
         edited.conversation = Some("edited".to_owned());
-        protocol.edited_message = waproto::protobuf::MessageField::some(edited);
+        let mut msg = crate::send::build_edit_message(
+            &remote,
+            "LEGACY_PARENT".to_owned(),
+            participant.map(str::to_owned),
+            Box::new(edited),
+            1_700_000_600_000,
+        );
+        let protocol = msg.protocol_message.as_option_mut().unwrap();
+        protocol.key.as_option_mut().unwrap().from_me = Some(from_me);
+        // Authored time falls back to the stanza timestamp in fixtures.
+        protocol.timestamp_ms = None;
+        msg
+    } else {
+        crate::send::build_revoke_message(
+            &remote,
+            from_me,
+            "LEGACY_PARENT".to_owned(),
+            participant.map(str::to_owned),
+        )
     }
-    let mut msg = wa::Message::default();
-    msg.protocol_message = waproto::protobuf::MessageField::some(protocol);
-    msg
 }
 
 async fn dispatch_legacy_and_collect(
@@ -14614,7 +14626,7 @@ fn legacy_info(id: &str, chat: &str, sender: &str, edit: EditAttribute) -> Arc<M
 async fn legacy_revoke_authorization_gates_dispatch() {
     use wacore::types::message::EditAttribute;
     let group = "120000000001@g.us";
-    let author = "5511000000001@s.whatsapp.net";
+    let author = "5511000000003@s.whatsapp.net";
     let other = "5511000000002@s.whatsapp.net";
 
     let forged = dispatch_legacy_and_collect(
@@ -14623,6 +14635,7 @@ async fn legacy_revoke_authorization_gates_dispatch() {
             wa::message::protocol_message::Type::REVOKE,
             group,
             Some(author),
+            false,
         ),
         legacy_info("REVOKE_FORGED", group, other, EditAttribute::Empty),
     )
@@ -14634,7 +14647,8 @@ async fn legacy_revoke_authorization_gates_dispatch() {
         legacy_protocol_msg(
             wa::message::protocol_message::Type::REVOKE,
             group,
-            Some(author),
+            None,
+            true,
         ),
         legacy_info("REVOKE_AUTHOR", group, author, EditAttribute::SenderRevoke),
     )
@@ -14647,6 +14661,7 @@ async fn legacy_revoke_authorization_gates_dispatch() {
             wa::message::protocol_message::Type::REVOKE,
             group,
             Some(author),
+            false,
         ),
         legacy_info("REVOKE_ADMIN", group, other, EditAttribute::AdminRevoke),
     )
@@ -14659,6 +14674,7 @@ async fn legacy_revoke_authorization_gates_dispatch() {
             wa::message::protocol_message::Type::MESSAGE_EDIT,
             group,
             Some(author),
+            true,
         ),
         legacy_info("EDIT_LEGACY", group, author, EditAttribute::MessageEdit),
     )
@@ -14669,6 +14685,131 @@ async fn legacy_revoke_authorization_gates_dispatch() {
             .any(|m| { m.edit_origin == Some(wacore::types::message::MessageEditOrigin::Legacy) }),
         "legacy edit must carry its origin"
     );
+
+    // A peer DM revoke names us in the target key (sender frame); it
+    // must dispatch, not drop as a chat mismatch. Our seeded PN is
+    // 5511000000001.
+    let dm = dispatch_legacy_and_collect(
+        "legacy_revoke_dm_peer",
+        legacy_protocol_msg(
+            wa::message::protocol_message::Type::REVOKE,
+            "5511000000001@s.whatsapp.net",
+            None,
+            true,
+        ),
+        legacy_info("REVOKE_DM", author, author, EditAttribute::SenderRevoke),
+    )
+    .await;
+    assert!(dm.is_some(), "peer DM sender revoke must dispatch");
+
+    // The same revoke inside an ephemeral wrapper must not dispatch:
+    // base-message consumers would otherwise act on it unchecked.
+    let mut wrapper = wa::message::FutureProofMessage::default();
+    wrapper.message = waproto::protobuf::MessageField::some(legacy_protocol_msg(
+        wa::message::protocol_message::Type::REVOKE,
+        group,
+        None,
+        true,
+    ));
+    let mut wrapped = wa::Message::default();
+    wrapped.ephemeral_message = waproto::protobuf::MessageField::some(wrapper);
+    let wrapped = dispatch_legacy_and_collect(
+        "legacy_revoke_wrapped",
+        wrapped,
+        legacy_info("REVOKE_WRAPPED", group, author, EditAttribute::SenderRevoke),
+    )
+    .await;
+    assert!(wrapped.is_none(), "wrapped revoke must be dropped");
+}
+
+/// A rejected legacy edit/revoke is terminal protocol-only processing:
+/// its staged raw slot must retire instead of leaking bounded live
+/// retention, on every repetition.
+#[tokio::test]
+async fn rejected_legacy_revoke_retires_its_retained_raw_slot() {
+    use crate::InboundDurabilityHook;
+    use wacore::messages::MessageUtils;
+    struct Hook;
+    #[async_trait::async_trait]
+    impl InboundDurabilityHook for Hook {
+        async fn on_messages(
+            &self,
+            _: Arc<Client>,
+            _: &[wacore::types::events::InboundMessage],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+    }
+    let client = crate::test_utils::create_test_client_with_backend(Arc::new(
+        wacore::store::in_memory::InMemoryBackend::new(),
+    ))
+    .await;
+    client.enter_live_mode_for_tests();
+    client
+        .inbound_durability_hook
+        .set(Arc::new(Hook))
+        .ok()
+        .unwrap();
+    let (handler, rx) = wacore::types::events::ChannelEventHandler::new();
+    client.core.event_bus.subscribe_handler(handler).detach();
+
+    // Forged admin-frame revoke: names another author, no admin stamp.
+    let forged = legacy_protocol_msg(
+        wa::message::protocol_message::Type::REVOKE,
+        "120000000001@g.us",
+        Some("5511000000003@s.whatsapp.net"),
+        false,
+    );
+    for round in 0..2 {
+        let info = Arc::new(create_test_message_info(
+            "120000000001@g.us",
+            &format!("REVOKE_FORGED_{round}"),
+            "5511000000002@s.whatsapp.net",
+        ));
+        let producer = raw_pending::StanzaOrigin::new();
+        let origin = raw_pending::DeliveryOrigin {
+            stanza: producer,
+            position: 0,
+        };
+        let admission = client
+            .inbound_commit_batch
+            .live_retention
+            .reserve(producer, 1024, 1)
+            .unwrap();
+        let plaintext: bytes::Bytes = MessageUtils::encode_and_pad(&forged).into();
+        client.stage_retained_plaintext(&info, producer, (0, "msg", 2), &plaintext);
+        assert!(
+            client
+                .inbound_commit_batch
+                .live_retention
+                .has_raw_origin(origin),
+            "fixture must stage the raw slot"
+        );
+        client
+            .handle_decrypted_plaintext_in_scope(
+                "msg",
+                plaintext,
+                2,
+                receive::PlaintextSlot {
+                    index: 0,
+                    annotations: Default::default(),
+                    producer,
+                    receipt: None,
+                },
+                &info,
+            )
+            .await
+            .unwrap();
+        assert!(
+            !client
+                .inbound_commit_batch
+                .live_retention
+                .has_raw_origin(origin),
+            "rejection must retire the staged slot (round {round})"
+        );
+        drop(admission);
+    }
+    assert!(rx.try_recv().is_err(), "forged revoke must not dispatch");
 }
 
 /// With the parent time retained, a legacy edit authored past the window
@@ -14702,8 +14843,9 @@ async fn legacy_edit_outside_retained_window_is_dropped() {
         .dispatch_parsed_message(
             legacy_protocol_msg(
                 wa::message::protocol_message::Type::MESSAGE_EDIT,
-                chat,
+                "5511000000001@s.whatsapp.net",
                 None,
+                true,
             ),
             &info,
             false,

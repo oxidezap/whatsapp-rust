@@ -37,6 +37,12 @@ pub(super) enum RejectReason {
     AdminOutsideGroupOrNewsletter,
     Forwarded,
     OutsideWindow,
+    /// Edit/revoke anywhere but the bare top level (or beside a wrapper
+    /// whose inner message is what `get_base_message()` consumers see).
+    /// Senders emit it top-level only — `device_sent_message` is already
+    /// unwrapped upstream — so a wrapped one is never a legitimate shape
+    /// to authorize against a second, divergent view of the message.
+    Wrapped,
 }
 
 /// What the envelope alone proves about a legacy edit/revoke target. The
@@ -79,22 +85,80 @@ fn sender_is(info: &MessageInfo, user: &Jid) -> bool {
             .is_some_and(|alt| same_user(alt, user))
 }
 
+pub(super) fn protocol_kind(msg: &wa::Message) -> Option<EditRevokeKind> {
+    match msg.protocol_message.as_option()?.r#type {
+        Some(wa::message::protocol_message::Type::MESSAGE_EDIT) => Some(EditRevokeKind::Edit),
+        Some(wa::message::protocol_message::Type::REVOKE) => Some(EditRevokeKind::Revoke),
+        _ => None,
+    }
+}
+
+/// Origin of a projected edit, for replay paths that rebuild the
+/// [`InboundMessage`](wacore::types::events::InboundMessage) from the
+/// stored projection plus its original carrier. The projection alone
+/// cannot distinguish the two origins — a decrypted secret edit is
+/// re-wrapped into the legacy shape — but the carrier can: it still
+/// holds the `secret_encrypted_message` envelope (possibly under the
+/// `device_sent_message` wrapper the live path unwraps), while a legacy
+/// edit's carrier is the protocol message itself. Every journaled
+/// occurrence retains that carrier, so recovery derives the marker
+/// instead of persisting a second copy of it.
+pub(super) fn edit_origin(
+    projection: &wa::Message,
+    carrier: Option<&wa::Message>,
+) -> Option<wacore::types::message::MessageEditOrigin> {
+    if protocol_kind(projection) != Some(EditRevokeKind::Edit) {
+        return None;
+    }
+    let secret = carrier.is_some_and(|carrier| {
+        carrier
+            .get_base_message()
+            .secret_encrypted_message
+            .as_option()
+            .is_some_and(|envelope| {
+                envelope.secret_enc_type
+                    == Some(wa::message::secret_encrypted_message::SecretEncType::MessageEdit)
+            })
+    });
+    Some(if secret {
+        wacore::types::message::MessageEditOrigin::SecretValidated
+    } else {
+        wacore::types::message::MessageEditOrigin::Legacy
+    })
+}
+
 /// Authorize a legacy (plaintext protocol) edit/revoke from the envelope.
 ///
-/// `own` is every spelling of this account (PN and LID). The stanza `edit`
-/// attribute is server-stamped: `AdminRevoke`/`AdminEdit` are the only
-/// evidence of admin standing available without a roster fetch, so they are
-/// honoured only where WA Web allows admin action at all (group/newsletter)
-/// and never as a substitute for authorship elsewhere.
+/// `own` is every spelling of this account (PN and LID). The target key
+/// is written in the *actor's* frame, not the receiver's: a sender
+/// edit/revoke carries `from_me = true` (group edits also name the actor
+/// in `participant`, sender revokes never do) and, in a DM, names the
+/// receiver in `remote_jid`. Only an admin action names the author
+/// explicitly (`from_me = false` + `participant`). The key is therefore
+/// normalized against the authenticated envelope — who actually sent
+/// this stanza — before any chat or authorship check reads it. The
+/// stanza `edit` attribute is server-stamped: `AdminRevoke`/`AdminEdit`
+/// are the only evidence of admin standing available without a roster
+/// fetch, so they are honoured only where WA Web allows admin action at
+/// all (group/newsletter) and never as a substitute for authorship
+/// elsewhere.
 pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: &[Jid]) -> Verdict {
-    let Some(protocol) = msg.protocol_message.as_option() else {
-        return Verdict::NotApplicable;
+    // A wrapped edit/revoke would dispatch past this gate while
+    // `get_base_message()` consumers still act on it; the legitimate
+    // shape is the bare top-level protocol message.
+    let base = msg.get_base_message();
+    let wrapped = !std::ptr::eq(base, msg);
+    let Some(kind) = protocol_kind(msg) else {
+        return if wrapped && protocol_kind(base).is_some() {
+            Verdict::Reject(RejectReason::Wrapped)
+        } else {
+            Verdict::NotApplicable
+        };
     };
-    let kind = match protocol.r#type {
-        Some(wa::message::protocol_message::Type::MESSAGE_EDIT) => EditRevokeKind::Edit,
-        Some(wa::message::protocol_message::Type::REVOKE) => EditRevokeKind::Revoke,
-        _ => return Verdict::NotApplicable,
-    };
+    if wrapped {
+        return Verdict::Reject(RejectReason::Wrapped);
+    }
+    let protocol = msg.protocol_message.as_option().expect("kind checked");
     let Some(key) = protocol.key.as_option() else {
         return Verdict::Reject(RejectReason::MissingTargetKey);
     };
@@ -102,20 +166,33 @@ pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: &[Jid]) -> V
         return Verdict::Reject(RejectReason::MissingTargetKey);
     };
     let chat = &info.source.chat;
-    // The target must name this chat. A DM key may spell the peer in the
-    // other namespace than the stanza did; group/newsletter keys are exact.
-    let remote_matches = key
+    let peer_chat = !chat.is_group()
+        && !chat.is_newsletter()
+        && !chat.is_status_broadcast()
+        && !chat.is_broadcast_list();
+    let Some(remote) = key
         .remote_jid
         .as_deref()
         .and_then(|jid| jid.parse::<Jid>().ok())
-        .is_some_and(|remote| {
-            same_user(&remote, chat)
-                || info
-                    .source
-                    .sender_alt
-                    .as_ref()
-                    .is_some_and(|alt| same_user(&remote, alt) && sender_is(info, chat))
-        });
+    else {
+        return Verdict::Reject(RejectReason::TargetChatMismatch);
+    };
+    // The target must name this chat. A DM key may spell the peer in the
+    // other namespace than the stanza did (either direction: the peer's
+    // alternate on an incoming stanza, the recipient's on a self-sync),
+    // and a peer's sender-frame DM key names us, the receiver.
+    let remote_matches = same_user(&remote, chat)
+        || info
+            .source
+            .sender_alt
+            .as_ref()
+            .is_some_and(|alt| same_user(&remote, alt) && sender_is(info, chat))
+        || info
+            .source
+            .recipient_alt
+            .as_ref()
+            .is_some_and(|alt| same_user(&remote, alt) && info.source.is_from_me)
+        || (peer_chat && !info.source.is_from_me && own.iter().any(|own| same_user(&remote, own)));
     if !remote_matches {
         return Verdict::Reject(RejectReason::TargetChatMismatch);
     }
@@ -124,33 +201,46 @@ pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: &[Jid]) -> V
         .participant
         .as_deref()
         .and_then(|jid| jid.parse::<Jid>().ok());
-    let author_is_own = key.from_me == Some(true)
-        || participant
-            .as_ref()
-            .is_some_and(|p| own.iter().any(|own| same_user(own, p)));
-    // The author the key claims: the named participant, ourselves for a
-    // from-me key, the newsletter itself, or the DM peer.
-    let author = match participant {
-        Some(participant) => participant,
-        None if author_is_own => match own.first() {
-            Some(own) => own.clone(),
-            None => return Verdict::Reject(RejectReason::AuthorMismatch),
-        },
-        None if chat.is_newsletter() || chat.is_group() || chat.is_status_broadcast() => {
-            // Group/status keys name the author in `participant`; without it
-            // there is nobody to authorize against. A newsletter post's
-            // author is the newsletter.
-            if chat.is_newsletter() {
-                chat.clone()
-            } else {
-                return Verdict::Reject(RejectReason::MissingTargetKey);
+    let author = if key.from_me == Some(true) {
+        // Sender frame: the author is the actor the envelope
+        // authenticated. A participant naming anyone else is a claim
+        // to another author's message, not an admin action.
+        match participant {
+            Some(participant)
+                if sender_is(info, &participant)
+                    || (info.source.is_from_me
+                        && own.iter().any(|own| same_user(own, &participant))) =>
+            {
+                participant
             }
+            Some(_) => return Verdict::Reject(RejectReason::AuthorMismatch),
+            None if info.source.is_from_me => match own.first() {
+                Some(own) => own.clone(),
+                None => return Verdict::Reject(RejectReason::AuthorMismatch),
+            },
+            None => info.source.sender.to_non_ad(),
         }
-        None => chat.clone(),
+    } else {
+        match participant {
+            // Admin frame (or a receiver-frame key): the named author.
+            Some(participant) => participant,
+            None if chat.is_newsletter() => chat.clone(),
+            None if peer_chat => {
+                // A DM key without a participant names the author by
+                // elimination: the peer, unless the key names us as
+                // the target's author in the actor's frame.
+                if !same_user(&remote, chat) && own.iter().any(|own| same_user(own, &remote)) {
+                    remote.clone()
+                } else {
+                    chat.clone()
+                }
+            }
+            // Group/status keys name the author in `participant`;
+            // without it there is nobody to authorize against.
+            None => return Verdict::Reject(RejectReason::MissingTargetKey),
+        }
     };
-    if author_is_own && !own.iter().any(|own| same_user(own, &author)) {
-        return Verdict::Reject(RejectReason::AuthorMismatch);
-    }
+    let author_is_own = own.iter().any(|own| same_user(own, &author));
 
     let admin_attr = matches!(
         info.edit,
@@ -240,6 +330,7 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::send::{build_edit_message, build_revoke_message};
 
     fn jid(s: &str) -> Jid {
         s.parse().unwrap()
@@ -259,116 +350,273 @@ mod tests {
         }
     }
 
-    fn protocol(
-        kind: wa::message::protocol_message::Type,
-        remote: &str,
-        participant: Option<&str>,
-        from_me: Option<bool>,
-    ) -> wa::Message {
-        let mut key = wa::MessageKey::default();
-        key.remote_jid = Some(remote.to_owned());
-        key.id = Some("PARENT".to_owned());
-        key.participant = participant.map(str::to_owned);
-        key.from_me = from_me;
-        let mut protocol = wa::message::ProtocolMessage::default();
-        protocol.r#type = Some(kind);
-        protocol.key = waproto::protobuf::MessageField::some(key);
-        let mut msg = wa::Message::default();
-        msg.protocol_message = waproto::protobuf::MessageField::some(protocol);
-        msg
+    // Fixtures go through the send builders, so the key under test is
+    // the sender-frame shape a peer actually transmits, not a
+    // receiver-frame reconstruction of it.
+    fn sender_revoke(to: &str) -> wa::Message {
+        build_revoke_message(&jid(to), true, "PARENT".to_owned(), None)
+    }
+
+    fn admin_revoke(group: &str, author: &str) -> wa::Message {
+        build_revoke_message(
+            &jid(group),
+            false,
+            "PARENT".to_owned(),
+            Some(author.to_owned()),
+        )
+    }
+
+    fn sender_edit(to: &str, participant: Option<&str>) -> wa::Message {
+        let mut content = wa::Message::default();
+        content.conversation = Some("edited".to_owned());
+        build_edit_message(
+            &jid(to),
+            "PARENT".to_owned(),
+            participant.map(str::to_owned),
+            Box::new(content),
+            1_700_000_000_000,
+        )
     }
 
     const GROUP: &str = "120000000001@g.us";
     const AUTHOR: &str = "5511000000001@s.whatsapp.net";
     const OTHER: &str = "5511000000002@s.whatsapp.net";
     const OWN: &str = "5511000000009@s.whatsapp.net";
+    const OWN_LID: &str = "100000000000009@lid";
+    const AUTHOR_LID: &str = "100000000000001@lid";
 
     fn verdict(msg: &wa::Message, info: &MessageInfo) -> Verdict {
-        authorize(msg, info, &[jid(OWN)])
+        authorize(msg, info, &[jid(OWN), jid(OWN_LID)])
     }
 
-    #[test]
-    fn group_member_cannot_revoke_or_edit_anothers_message() {
-        for kind in [
-            wa::message::protocol_message::Type::REVOKE,
-            wa::message::protocol_message::Type::MESSAGE_EDIT,
-        ] {
-            let msg = protocol(kind, GROUP, Some(AUTHOR), Some(false));
-            assert!(matches!(
-                verdict(&msg, &info(GROUP, OTHER, EditAttribute::Empty)),
-                Verdict::Reject(RejectReason::AuthorMismatch)
-            ));
-            // The author themselves passes.
-            assert!(matches!(
-                verdict(&msg, &info(GROUP, AUTHOR, EditAttribute::Empty)),
-                Verdict::Accept(_)
-            ));
+    fn accepted_author(msg: &wa::Message, info: &MessageInfo) -> Jid {
+        match verdict(msg, info) {
+            Verdict::Accept(target) => target.author,
+            Verdict::Reject(reason) => panic!("expected accept, rejected: {reason:?}"),
+            Verdict::NotApplicable => panic!("expected accept, not applicable"),
         }
     }
 
     #[test]
-    fn admin_revoke_needs_group_or_newsletter_and_matching_stamp() {
-        let msg = protocol(
-            wa::message::protocol_message::Type::REVOKE,
-            GROUP,
-            Some(AUTHOR),
-            Some(false),
+    fn group_sender_revoke_and_edit_authorize_the_actor() {
+        // Sender revoke: from_me=true, no participant, remote=group.
+        let revoke = sender_revoke(GROUP);
+        assert_eq!(
+            accepted_author(&revoke, &info(GROUP, AUTHOR, EditAttribute::SenderRevoke)),
+            jid(AUTHOR)
         );
+        // Group edit names the actor in participant.
+        let edit = sender_edit(GROUP, Some(AUTHOR));
+        assert_eq!(
+            accepted_author(&edit, &info(GROUP, AUTHOR, EditAttribute::MessageEdit)),
+            jid(AUTHOR)
+        );
+        // The same edit stanza from anyone else claims the author's
+        // message: participant no longer matches the envelope actor.
         assert!(matches!(
-            verdict(&msg, &info(GROUP, OTHER, EditAttribute::AdminRevoke)),
+            verdict(&edit, &info(GROUP, OTHER, EditAttribute::MessageEdit)),
+            Verdict::Reject(RejectReason::AuthorMismatch)
+        ));
+        // A receiver/admin-frame key naming the author, sent by a
+        // non-author without the admin stamp, is a forgery.
+        let forged = admin_revoke(GROUP, AUTHOR);
+        assert!(matches!(
+            verdict(&forged, &info(GROUP, OTHER, EditAttribute::Empty)),
+            Verdict::Reject(RejectReason::AuthorMismatch)
+        ));
+        // The author sending that same key shape is still the author.
+        assert!(matches!(
+            verdict(&forged, &info(GROUP, AUTHOR, EditAttribute::SenderRevoke)),
+            Verdict::Accept(_)
+        ));
+    }
+
+    #[test]
+    fn admin_revoke_needs_group_or_newsletter_and_matching_stamp() {
+        let msg = admin_revoke(GROUP, AUTHOR);
+        assert_eq!(
+            accepted_author(&msg, &info(GROUP, OTHER, EditAttribute::AdminRevoke)),
+            jid(AUTHOR)
+        );
+        // An admin may revoke our message too: participant names us.
+        let ours = admin_revoke(GROUP, OWN);
+        assert!(matches!(
+            verdict(&ours, &info(GROUP, OTHER, EditAttribute::AdminRevoke)),
             Verdict::Accept(_)
         ));
         // An admin stamp does not authorize the other kind.
-        let edit = protocol(
-            wa::message::protocol_message::Type::MESSAGE_EDIT,
-            GROUP,
-            Some(AUTHOR),
-            Some(false),
-        );
+        let mut edit = sender_edit(GROUP, Some(AUTHOR));
+        edit.protocol_message
+            .as_option_mut()
+            .unwrap()
+            .key
+            .as_option_mut()
+            .unwrap()
+            .from_me = Some(false);
         assert!(matches!(
             verdict(&edit, &info(GROUP, OTHER, EditAttribute::AdminRevoke)),
             Verdict::Reject(_)
         ));
-        // Admin revoke in a DM is rejected even with the stamp.
-        let dm = protocol(
-            wa::message::protocol_message::Type::REVOKE,
-            AUTHOR,
-            None,
-            Some(false),
-        );
         assert!(matches!(
-            verdict(&dm, &info(AUTHOR, OTHER, EditAttribute::AdminRevoke)),
+            verdict(&edit, &info(GROUP, OTHER, EditAttribute::AdminEdit)),
+            Verdict::Accept(_)
+        ));
+        // Admin revoke in a DM is rejected even with the stamp: the key
+        // names us as the target author in the actor's frame.
+        let dm = build_revoke_message(&jid(OWN), false, "PARENT".to_owned(), None);
+        assert!(matches!(
+            verdict(&dm, &info(AUTHOR, AUTHOR, EditAttribute::AdminRevoke)),
             Verdict::Reject(RejectReason::AdminOutsideGroupOrNewsletter)
+        ));
+        // Without the stamp it is a plain author mismatch.
+        assert!(matches!(
+            verdict(&dm, &info(AUTHOR, AUTHOR, EditAttribute::SenderRevoke)),
+            Verdict::Reject(RejectReason::AuthorMismatch)
         ));
     }
 
     #[test]
-    fn dm_peer_cannot_revoke_our_message_and_we_can() {
-        let ours = protocol(
-            wa::message::protocol_message::Type::REVOKE,
-            AUTHOR,
-            None,
-            Some(true),
-        );
-        assert!(matches!(
-            verdict(&ours, &info(AUTHOR, AUTHOR, EditAttribute::SenderRevoke)),
-            Verdict::Reject(RejectReason::AuthorMismatch)
-        ));
-        let mut self_info = info(AUTHOR, OWN, EditAttribute::SenderRevoke);
+    fn dm_sender_frame_names_the_receiver_and_authorizes_the_peer() {
+        // The peer's key names us (remote=OWN); the chat is the peer.
+        for msg in [sender_revoke(OWN), sender_edit(OWN, None)] {
+            assert_eq!(
+                accepted_author(&msg, &info(AUTHOR, AUTHOR, EditAttribute::SenderRevoke)),
+                jid(AUTHOR)
+            );
+        }
+        // Our own self-synced action names the peer and authorizes us.
+        for msg in [sender_revoke(AUTHOR), sender_edit(AUTHOR, None)] {
+            let mut self_info = info(AUTHOR, OWN, EditAttribute::SenderRevoke);
+            self_info.source.is_from_me = true;
+            assert_eq!(accepted_author(&msg, &self_info), jid(OWN));
+        }
+        // Note-to-self: chat, sender and remote are all us.
+        let mut self_info = info(OWN, OWN, EditAttribute::SenderRevoke);
         self_info.source.is_from_me = true;
-        assert!(matches!(verdict(&ours, &self_info), Verdict::Accept(_)));
+        assert!(matches!(
+            verdict(&sender_revoke(OWN), &self_info),
+            Verdict::Accept(_)
+        ));
+    }
+
+    #[test]
+    fn peer_actions_survive_pn_and_lid_addressing() {
+        // LID-addressed DM: chat/sender are the peer's LID, the key
+        // names our PN (the spelling the peer addressed).
+        let mut lid_info = info(AUTHOR_LID, AUTHOR_LID, EditAttribute::SenderRevoke);
+        lid_info.source.sender_alt = Some(jid(AUTHOR));
+        assert_eq!(
+            accepted_author(&sender_revoke(OWN), &lid_info),
+            jid(AUTHOR_LID)
+        );
+        // PN-addressed DM: the key names our LID instead.
+        let mut pn_info = info(AUTHOR, AUTHOR, EditAttribute::SenderRevoke);
+        pn_info.source.sender_alt = Some(jid(AUTHOR_LID));
+        assert_eq!(
+            accepted_author(&sender_edit(OWN_LID, None), &pn_info),
+            jid(AUTHOR)
+        );
+        // Receiver-frame DM key spelling the peer in the alternate
+        // family still names this chat.
+        let receiver_frame =
+            build_revoke_message(&jid(AUTHOR_LID), false, "PARENT".to_owned(), None);
+        assert!(matches!(
+            verdict(&receiver_frame, &pn_info),
+            Verdict::Accept(_)
+        ));
+        // LID-addressing group edit: participant is the actor's LID
+        // while the stanza sender carries the PN (and vice versa).
+        let mut group_info = info(GROUP, AUTHOR, EditAttribute::MessageEdit);
+        group_info.source.sender_alt = Some(jid(AUTHOR_LID));
+        assert_eq!(
+            accepted_author(&sender_edit(GROUP, Some(AUTHOR_LID)), &group_info),
+            jid(AUTHOR_LID)
+        );
+        let mut group_lid_info = info(GROUP, AUTHOR_LID, EditAttribute::SenderRevoke);
+        group_lid_info.source.sender_alt = Some(jid(AUTHOR));
+        assert_eq!(
+            accepted_author(&sender_revoke(GROUP), &group_lid_info),
+            jid(AUTHOR_LID)
+        );
+        // Admin revoke naming the author in either family.
+        assert!(matches!(
+            verdict(
+                &admin_revoke(GROUP, AUTHOR_LID),
+                &info(GROUP, OTHER, EditAttribute::AdminRevoke)
+            ),
+            Verdict::Accept(_)
+        ));
+    }
+
+    #[test]
+    fn wrapped_edit_revoke_is_rejected_not_skipped() {
+        let wrap = |inner: wa::Message, view_once: bool| {
+            let mut wrapper = wa::message::FutureProofMessage::default();
+            wrapper.message = waproto::protobuf::MessageField::some(inner);
+            let mut msg = wa::Message::default();
+            if view_once {
+                msg.view_once_message = waproto::protobuf::MessageField::some(wrapper);
+            } else {
+                msg.ephemeral_message = waproto::protobuf::MessageField::some(wrapper);
+            }
+            msg
+        };
+        // Even the author's own wrapped revoke: consumers reading the
+        // base message must never see an action this gate skipped.
+        for view_once in [false, true] {
+            let msg = wrap(sender_revoke(GROUP), view_once);
+            assert!(matches!(
+                verdict(&msg, &info(GROUP, AUTHOR, EditAttribute::SenderRevoke)),
+                Verdict::Reject(RejectReason::Wrapped)
+            ));
+            let msg = wrap(sender_edit(OWN, None), view_once);
+            assert!(matches!(
+                verdict(&msg, &info(AUTHOR, AUTHOR, EditAttribute::MessageEdit)),
+                Verdict::Reject(RejectReason::Wrapped)
+            ));
+        }
+        // A top-level edit beside a wrapper is the same ambiguity.
+        let mut ambiguous = wrap(
+            {
+                let mut text = wa::Message::default();
+                text.conversation = Some("hi".to_owned());
+                text
+            },
+            false,
+        );
+        ambiguous.protocol_message = sender_revoke(GROUP).protocol_message;
+        assert!(matches!(
+            verdict(
+                &ambiguous,
+                &info(GROUP, AUTHOR, EditAttribute::SenderRevoke)
+            ),
+            Verdict::Reject(RejectReason::Wrapped)
+        ));
+        // Wrapped ordinary content is not this gate's business.
+        let mut text = wa::Message::default();
+        text.conversation = Some("hi".to_owned());
+        assert!(matches!(
+            verdict(
+                &wrap(text, false),
+                &info(GROUP, AUTHOR, EditAttribute::Empty)
+            ),
+            Verdict::NotApplicable
+        ));
     }
 
     #[test]
     fn target_chat_mismatch_and_missing_key_reject() {
-        let msg = protocol(
-            wa::message::protocol_message::Type::REVOKE,
-            "120000000002@g.us",
-            Some(AUTHOR),
-            Some(false),
-        );
+        let msg = sender_revoke("120000000002@g.us");
         assert!(matches!(
-            verdict(&msg, &info(GROUP, AUTHOR, EditAttribute::Empty)),
+            verdict(&msg, &info(GROUP, AUTHOR, EditAttribute::SenderRevoke)),
+            Verdict::Reject(RejectReason::TargetChatMismatch)
+        ));
+        // A group key naming us instead of the group is not a DM frame.
+        assert!(matches!(
+            verdict(
+                &sender_revoke(OWN),
+                &info(GROUP, AUTHOR, EditAttribute::SenderRevoke)
+            ),
             Verdict::Reject(RejectReason::TargetChatMismatch)
         ));
         let mut bare = wa::Message::default();
@@ -384,13 +632,9 @@ mod tests {
     #[test]
     fn windows_use_authored_time_and_newsletter_lengths() {
         let parent = 1_700_000_000;
-        let edit = protocol(
-            wa::message::protocol_message::Type::MESSAGE_EDIT,
-            AUTHOR,
-            None,
-            Some(false),
-        );
-        let Verdict::Accept(target) = verdict(&edit, &info(AUTHOR, AUTHOR, EditAttribute::Empty))
+        let edit = sender_edit(OWN, None);
+        let Verdict::Accept(target) =
+            verdict(&edit, &info(AUTHOR, AUTHOR, EditAttribute::MessageEdit))
         else {
             panic!("author edit must accept");
         };
@@ -417,12 +661,7 @@ mod tests {
                 .is_ok()
         );
 
-        let revoke = protocol(
-            wa::message::protocol_message::Type::REVOKE,
-            AUTHOR,
-            None,
-            Some(false),
-        );
+        let revoke = sender_revoke(OWN);
         let Verdict::Accept(target) =
             verdict(&revoke, &info(AUTHOR, AUTHOR, EditAttribute::SenderRevoke))
         else {

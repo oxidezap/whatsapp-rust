@@ -3888,12 +3888,17 @@ impl Client {
                             // A consumer claim does not prove that this raw occurrence
                             // is stored. Commit it directly instead of recursively
                             // replaying the raw entry that is currently being prepared.
+                            let edit_origin = edit_revoke::edit_origin(
+                                decrypted.as_deref().unwrap_or(&msg),
+                                Some(&msg),
+                            );
                             let state = self
                                 .commit_or_batch_pending(
                                     raw_pending::PendingDelivery {
                                         item: wacore::types::events::InboundMessage::builder()
                                             .message(decrypted.unwrap_or_else(|| Arc::new(msg)))
                                             .info(Arc::clone(info))
+                                            .maybe_edit_origin(edit_origin)
                                             .build(),
                                         carrier,
                                         origin: Some(raw_pending::DeliveryOrigin {

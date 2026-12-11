@@ -98,6 +98,7 @@ struct RetainedDelivery {
     message: std::sync::Weak<waproto::whatsapp::Message>,
     ephemeral_expiration: Option<u32>,
     comment_target: Option<bytes::Bytes>,
+    edit_origin: Option<wacore::types::message::MessageEditOrigin>,
     carrier: Option<(Option<u32>, bytes::Bytes)>,
     origin: Option<super::raw_pending::DeliveryOrigin>,
     retention: Arc<Charge>,
@@ -116,6 +117,7 @@ impl Clone for RetainedDelivery {
             message: self.message.clone(),
             ephemeral_expiration: self.ephemeral_expiration,
             comment_target: self.comment_target.clone(),
+            edit_origin: self.edit_origin,
             carrier: self.carrier.clone(),
             origin: self.origin,
             retention: Arc::clone(&self.retention),
@@ -150,6 +152,7 @@ impl RetainedDelivery {
                 .comment_target
                 .as_ref()
                 .map(|key| waproto::codec::message_key_to_vec(key).into()),
+            edit_origin: item.edit_origin,
             carrier: item.carrier.clone(),
             origin: item.origin,
             retention: Arc::clone(charge),
@@ -177,6 +180,9 @@ impl RetainedDelivery {
             self.receipt.clone(),
         )?;
         item.item.ephemeral_expiration = self.ephemeral_expiration;
+        // The retained marker wins over the carrier derivation in
+        // `from_occurrence`, which cannot see a carrier-less delivery.
+        item.item.edit_origin = self.edit_origin;
         item.item.comment_target = self
             .comment_target
             .as_ref()
@@ -1033,6 +1039,7 @@ mod tests {
                 .message(Arc::new(message))
                 .ephemeral_expiration(3600)
                 .comment_target(Box::new(target))
+                .edit_origin(wacore::types::message::MessageEditOrigin::SecretValidated)
                 .build(),
         );
         let weak = Arc::downgrade(&item.message);
@@ -1046,6 +1053,10 @@ mod tests {
         assert!(weak.upgrade().is_none());
         let recovered = retention.for_message(&info).unwrap();
         assert_eq!(recovered[0].ephemeral_expiration, Some(3600));
+        assert_eq!(
+            recovered[0].edit_origin,
+            Some(wacore::types::message::MessageEditOrigin::SecretValidated)
+        );
         assert_eq!(
             recovered[0].comment_target.as_ref().unwrap().id.as_deref(),
             Some("RETAINED_PARENT")

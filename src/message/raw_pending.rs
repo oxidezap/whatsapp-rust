@@ -130,10 +130,22 @@ impl PendingDelivery {
             Some(message) => message,
             None => std::sync::Arc::new(waproto::codec::message_decode(&entry.projection)?),
         };
+        // Only an edit projection pays for decoding the carrier; every
+        // other replay keeps the marker absent without touching it.
+        let edit_origin = if super::edit_revoke::protocol_kind(&message)
+            != Some(super::edit_revoke::EditRevokeKind::Edit)
+            || entry.original == entry.projection
+        {
+            super::edit_revoke::edit_origin(&message, None)
+        } else {
+            let carrier = waproto::codec::message_decode(&entry.original).ok();
+            super::edit_revoke::edit_origin(&message, carrier.as_ref())
+        };
         Ok(Self {
             item: InboundMessage::builder()
                 .message(message)
                 .info(std::sync::Arc::clone(info))
+                .maybe_edit_origin(edit_origin)
                 .build(),
             carrier: Some((entry.index, entry.original)),
             origin: entry
@@ -929,5 +941,92 @@ mod tests {
         assert_ne!(replacement.as_ptr(), bytes.as_ptr());
         let restored = PendingJournal::decode(replacement).unwrap();
         assert_eq!(restored.occurrences[0].original.as_ref(), b"edited");
+    }
+
+    #[test]
+    fn raw_pending_replay_derives_edit_origin_from_the_carrier() {
+        use std::sync::Arc;
+        use wacore::types::message::MessageEditOrigin;
+        let info = Arc::new(wacore::types::message::MessageInfo::default());
+        let mut content = waproto::whatsapp::Message::default();
+        content.conversation = Some("edited".into());
+        let projection: Bytes = waproto::codec::message_to_vec(&crate::send::build_edit_message(
+            &"5511000000009@s.whatsapp.net".parse().unwrap(),
+            "PARENT".into(),
+            None,
+            Box::new(content),
+            1_700_000_000_000,
+        ))
+        .into();
+        let secret_carrier = {
+            let mut envelope = waproto::whatsapp::message::SecretEncryptedMessage::default();
+            envelope.secret_enc_type = Some(
+                waproto::whatsapp::message::secret_encrypted_message::SecretEncType::MessageEdit,
+            );
+            let mut msg = waproto::whatsapp::Message::default();
+            msg.secret_encrypted_message = waproto::protobuf::MessageField::some(envelope);
+            msg
+        };
+        // The live carrier may still wear its device-sent wrapper.
+        let wrapped_carrier = {
+            let mut dsm = waproto::whatsapp::message::DeviceSentMessage::default();
+            dsm.message = waproto::protobuf::MessageField::some(secret_carrier.clone());
+            let mut msg = waproto::whatsapp::Message::default();
+            msg.device_sent_message = waproto::protobuf::MessageField::some(dsm);
+            msg
+        };
+        let cases = [
+            // Legacy: carrier and projection are the same protocol edit.
+            (projection.clone(), Some(MessageEditOrigin::Legacy)),
+            (
+                waproto::codec::message_to_vec(&secret_carrier).into(),
+                Some(MessageEditOrigin::SecretValidated),
+            ),
+            (
+                waproto::codec::message_to_vec(&wrapped_carrier).into(),
+                Some(MessageEditOrigin::SecretValidated),
+            ),
+        ];
+        for (original, expected) in cases {
+            // Two journal generations: recovery must derive the same
+            // marker after the row is rewritten, not just on first read.
+            let mut entry = Occurrence {
+                producer: Some(StanzaOrigin::new()),
+                index: Some(0),
+                original,
+                projection: projection.clone(),
+            };
+            for _ in 0..2 {
+                let delivery =
+                    PendingDelivery::from_occurrence(entry.clone(), 0, &info, None, None).unwrap();
+                assert_eq!(delivery.item.edit_origin, expected);
+                let mut journal = PendingJournal::default();
+                journal.merge(entry).unwrap();
+                entry = PendingJournal::decode(journal.encode().unwrap())
+                    .unwrap()
+                    .occurrences
+                    .into_iter()
+                    .next()
+                    .unwrap();
+            }
+        }
+        // A non-edit projection never gains a marker.
+        let mut text = waproto::whatsapp::Message::default();
+        text.conversation = Some("hi".into());
+        let text: Bytes = waproto::codec::message_to_vec(&text).into();
+        let delivery = PendingDelivery::from_occurrence(
+            Occurrence {
+                producer: None,
+                index: Some(0),
+                original: text.clone(),
+                projection: text,
+            },
+            0,
+            &info,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(delivery.item.edit_origin, None);
     }
 }

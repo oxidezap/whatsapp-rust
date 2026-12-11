@@ -393,6 +393,13 @@ impl Client {
             // Unauthorized legacy edit/revoke: dropped before dispatch, as
             // WA Web drops it in its DB processors. The stanza is still
             // acked by the caller path; nothing reaches the consumer.
+            // This is terminal protocol-only processing, so retire the
+            // staged raw slot exactly as the SKDM-only path does —
+            // bypassing the commit path must not leak bounded retention
+            // one rejected stanza at a time.
+            if let Some(origin) = origin {
+                self.finish_retained_raw(origin);
+            }
             return InboundCommitState::Durable;
         };
         // Newsletters were already transport-acked before the processing permit.
