@@ -2182,6 +2182,9 @@ impl Client {
     /// silences would otherwise cycle every watchdog period forever with no
     /// Fibonacci growth — WA Web returns to its retry loop here.
     pub(crate) async fn recycle_connection_unexpected(self: &Arc<Self>) {
+        // Before the teardown, so the run loop cannot sample the backoff
+        // while this connection still reads as stable.
+        self.forfeit_stable_connection();
         self.teardown_for_reconnect().await;
     }
 
@@ -5927,10 +5930,16 @@ mod tests {
     #[tokio::test]
     async fn watchdog_recycle_does_not_mark_the_disconnect_expected() {
         let client = crate::test_utils::create_test_client().await;
+        client.set_authenticated_at_for_test(wacore::time::Instant::now());
         client.recycle_connection_unexpected().await;
         assert!(
             !client.expected_session_disconnect(Ordering::Relaxed),
             "watchdog recycle must leave the reconnect backoff in place"
+        );
+        assert_eq!(
+            client.authenticated_at_for_test(),
+            None,
+            "a silenced connection must not read as stable uptime"
         );
     }
 

@@ -151,6 +151,11 @@ impl Client {
             .transition(Ordering::SeqCst, |state| state.reset_backoff());
     }
 
+    pub(crate) fn forfeit_stable_connection(&self) {
+        self.session_state
+            .transition(Ordering::SeqCst, |state| state.forfeit_stability_anchor());
+    }
+
     pub(crate) fn reconnect_errors(&self, ordering: Ordering) -> u32 {
         self.session_state.reconnect_errors.load(ordering)
     }

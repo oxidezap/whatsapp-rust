@@ -824,6 +824,15 @@ impl Lifecycle {
         self.backoff = None;
     }
 
+    /// The watchdog ended this connection for silence, so its uptime must not
+    /// count as stability: a handshake-then-silence cycle outlasts the reset
+    /// window by construction (first ping plus its deadline), and reading it
+    /// as stable would pin every retry at the first delay. The attempt count
+    /// itself is left standing so the backoff keeps growing.
+    pub fn forfeit_stability_anchor(&mut self) {
+        self.connected_at = None;
+    }
+
     pub fn next_connection(&mut self, now: Instant) -> Result<NextConnection, LifecycleError> {
         if self.snapshot.shut_down() {
             self.reset_backoff();
@@ -1094,6 +1103,21 @@ mod tests {
         assert!(state.ready(auth));
         state.retire_transport();
         assert!(!state.snapshot().ready());
+    }
+
+    #[test]
+    fn a_watchdog_recycle_keeps_the_backoff_growing_past_the_stability_window() {
+        let (mut state, transport, _) = connected();
+        state.snapshot.backoff_attempt = 3;
+        state.forfeit_stability_anchor();
+        state.transport_lost(transport);
+        let NextConnection::SampleBackoff(request) = state
+            .next_connection(Instant::ZERO + Duration::from_secs(40))
+            .unwrap()
+        else {
+            panic!("backoff")
+        };
+        assert_eq!(request.attempt(), 3, "silence is not a stable connection");
     }
 
     #[test]
