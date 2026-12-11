@@ -72,6 +72,12 @@ impl std::fmt::Debug for AdvPrimaryBundleError {
 pub(crate) struct QueriedAccountIdentity {
     pub key: [u8; 32],
     pub alias: Option<Jid>,
+    /// Identity epoch a group-refresh batch fetched this key in, when the
+    /// key came from that batch. Persistence must run in this epoch, not a
+    /// fresh one, so its continuity check covers the whole interval since
+    /// the batch asked. `None` means the key was queried just now and the
+    /// caller's epoch already covers it.
+    pub parked_epoch: Option<Option<u64>>,
 }
 
 pub(crate) enum AdvIdentityQueryError {
@@ -264,7 +270,8 @@ pub(crate) struct AdvBootstrapRegistry {
     queries: async_lock::Semaphore,
     /// Identity keys a group-refresh batch already fetched, by LID primary,
     /// waiting for the per-account bootstrap that verifies and persists
-    /// them. Taken once; an identity-epoch change or the TTL discards them.
+    /// them. Taken once; a primary-identity change for that account (or
+    /// its alias) since the batch, or the TTL, discards them.
     parked: std::sync::Mutex<std::collections::HashMap<Jid, ParkedIdentityKey>>,
 }
 
@@ -435,35 +442,39 @@ impl AdvBootstrapRegistry {
         }
     }
 
-    /// Take a parked key once, only in the identity epoch that fetched it
-    /// and inside its TTL. Anything else is discarded, never reused.
+    /// Take a parked key once, inside its TTL, with the identity epoch
+    /// the batch fetched it in. Whether that epoch still covers this
+    /// account is the caller's per-account continuity check; comparing
+    /// epochs for equality here discarded nearly every key in a cold
+    /// refresh, because the snapshot is the global journal generation
+    /// and every member the same refresh persists advances it (#2265).
     fn take_parked_identity_key(
         &self,
         primary: &Jid,
-        epoch: Option<u64>,
         now: wacore::time::Instant,
-    ) -> Option<[u8; 32]> {
+    ) -> Option<([u8; 32], Option<u64>)> {
         let entry = self
             .parked
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(primary)?;
-        (entry.epoch == epoch && entry.expires_at > now).then_some(entry.key)
+        (entry.expires_at > now).then_some((entry.key, entry.epoch))
     }
 
-    /// Whether a usable parked answer already covers this primary, so an
-    /// overlapping refresh does not spend a second batch on it.
-    fn has_parked_identity_key(
+    /// The epoch of a parked answer still inside its TTL, so an
+    /// overlapping refresh can tell whether it already covers this
+    /// primary instead of spending a second batch on it.
+    fn parked_identity_epoch(
         &self,
         primary: &Jid,
-        epoch: Option<u64>,
         now: wacore::time::Instant,
-    ) -> bool {
+    ) -> Option<Option<u64>> {
         self.parked
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(primary)
-            .is_some_and(|entry| entry.epoch == epoch && entry.expires_at > now)
+            .filter(|entry| entry.expires_at > now)
+            .map(|entry| entry.epoch)
     }
 
     /// Join an account/generation flight, or become its leader until the returned lease drops.
@@ -785,17 +796,40 @@ impl Client {
     /// the alias carries it as provenance, and persistence rechecks that
     /// exact alias under the mapping lock before the key may anchor the
     /// phone-number account.
+    ///
+    /// One scoped exception to bundle-first: a key a group-refresh batch
+    /// already fetched is consumed before the bundle IQ. That is the
+    /// WhatsApp Web path — `getAndStoreIdentityKeys` asks for the missing
+    /// identities in one IQ and persists the answer as the anchor
+    /// directly, with no signed bundle — and spending the bundle IQ first
+    /// only bought a refusal the server has returned since 2026-12-07,
+    /// one round trip per cold member (#2265). The exception is exactly
+    /// the batch: with no parked key, cold bootstrap keeps the signed
+    /// bundle preference above and the single identity query stays a
+    /// fallback. Alias provenance and per-account persistence are the
+    /// same either way; only the order and the persistence epoch differ.
     async fn query_account_identity_key(
         &self,
         primary: &Jid,
     ) -> Result<QueriedAccountIdentity, AdvIdentityQueryError> {
+        if let Some(queried) = self.take_parked_account_identity(primary).await {
+            return Ok(queried);
+        }
         match self.query_adv_account_identity(primary, None).await {
-            Ok(key) => Ok(QueriedAccountIdentity { key, alias: None }),
+            Ok(key) => Ok(QueriedAccountIdentity {
+                key,
+                alias: None,
+                parked_epoch: None,
+            }),
             Err(error) if bundle_query_fallback(&error) => {
                 match self.query_lid_alias_identity(primary).await {
                     Ok(Some(queried)) => Ok(queried),
-                    Ok(None) => match self.query_identity_key_only(primary).await {
-                        Ok(key) => Ok(QueriedAccountIdentity { key, alias: None }),
+                    Ok(None) => match self.query_identity_key_only(primary, None).await {
+                        Ok((key, parked_epoch)) => Ok(QueriedAccountIdentity {
+                            key,
+                            alias: None,
+                            parked_epoch,
+                        }),
                         Err(fallback) => {
                             log::debug!(
                                 "identity-query fallback for {} also failed: {fallback:?}; \
@@ -810,6 +844,50 @@ impl Client {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// Consume the parked batch answer for this primary, if one is still
+    /// usable: under the primary itself for a LID, under its trusted
+    /// reciprocal LID alias (carried as provenance) for a phone number.
+    async fn take_parked_account_identity(&self, primary: &Jid) -> Option<QueriedAccountIdentity> {
+        if primary.is_lid() {
+            let (key, epoch) =
+                self.take_unchanged_parked_identity_key(&primary.to_non_ad(), None)?;
+            return Some(QueriedAccountIdentity {
+                key,
+                alias: None,
+                parked_epoch: Some(epoch),
+            });
+        }
+        let alias = self.trusted_lid_alias(primary).await?;
+        let (key, epoch) = self.take_unchanged_parked_identity_key(&alias, Some(primary))?;
+        Some(QueriedAccountIdentity {
+            key,
+            alias: Some(alias),
+            parked_epoch: Some(epoch),
+        })
+    }
+
+    /// Take a parked key only while this account's primary identity —
+    /// and its alias's, when the key was asked under one — is unchanged
+    /// since the batch fetched it. The question is per-account, not
+    /// global: other members of the same refresh persisting their
+    /// anchors advances the journal generation without touching this
+    /// account, and must not discard its key (#2265). A key that fails
+    /// the check is dropped; the account is asked for on its own.
+    fn take_unchanged_parked_identity_key(
+        &self,
+        target: &Jid,
+        also: Option<&Jid>,
+    ) -> Option<([u8; 32], Option<u64>)> {
+        let (key, epoch) = self
+            .adv_bootstrap()
+            .take_parked_identity_key(&target.to_non_ad(), self.runtime.monotonic_time())?;
+        let users = std::iter::once(target.user.as_str()).chain(also.map(|jid| jid.user.as_str()));
+        self.signal_cache
+            .identity_continuity
+            .unchanged_primary_for(epoch, users)
+            .then_some((key, epoch))
     }
 
     /// The LID alias of a phone-number primary while the mapping cache
@@ -847,10 +925,11 @@ impl Client {
         let Some(alias) = self.trusted_lid_alias(primary).await else {
             return Ok(None);
         };
-        match self.query_identity_key_only(&alias).await {
-            Ok(key) => Ok(Some(QueriedAccountIdentity {
+        match self.query_identity_key_only(&alias, Some(primary)).await {
+            Ok((key, parked_epoch)) => Ok(Some(QueriedAccountIdentity {
                 key,
                 alias: Some(alias),
+                parked_epoch,
             })),
             Err(error) if is_missing_primary(&error) => {
                 log::debug!(
@@ -871,14 +950,13 @@ impl Client {
     /// WhatsApp Web's `WAWebGetIdentityKeysJob.getAndStoreIdentityKeys`
     /// filters to the wids whose identity it does not store and asks for
     /// all of them in one `encrypt`/`identity` IQ, then persists the
-    /// answer as the anchor directly. Two deliberate divergences: the
-    /// batch is chunked at a live-proven size, and the keys are parked
-    /// instead of persisted, because cold bootstrap here prefers the
-    /// signed bundle and only spends the identity query as its fallback
-    /// (see `query_account_identity_key`). A parked key therefore changes
-    /// nothing about trust: it is consumed once, in the identity epoch
-    /// that fetched it, by the same fallback that would have sent its own
-    /// IQ, and verification and persistence stay per-account.
+    /// answer as the anchor directly. Deliberate divergences: the batch
+    /// is chunked at a live-proven size, and the keys are parked instead
+    /// of persisted on the spot, so alias binding and persistence stay
+    /// per-account. Consumption follows Web, though: a parked key is
+    /// taken before any signed-bundle IQ (see
+    /// `query_account_identity_key`), once, while the account's primary
+    /// identity is unchanged since the batch fetched it.
     ///
     /// Only LID addressing is batched. Web asks under the wid as listed,
     /// but the server refuses phone-number identity queries (#2256) and a
@@ -886,8 +964,9 @@ impl Client {
     /// member joins only through its trusted reciprocal LID alias. A
     /// refused or failed batch, a member missing from the answer, a
     /// per-user error entry, and a member with no known LID all fall
-    /// through to the single lookup exactly as before. Best effort
-    /// throughout: this never fails the refresh.
+    /// through to the single lookup exactly as before — Web's parser
+    /// instead throws on any per-user error and drops the whole batch.
+    /// Best effort throughout: this never fails the refresh.
     pub(crate) async fn park_cold_identity_keys(&self, primaries: &[Jid]) {
         use futures::StreamExt as _;
         // Overlap the stored-identity reads at the same bound the
@@ -961,11 +1040,18 @@ impl Client {
                 let chunk: Vec<Jid> = chunk
                     .iter()
                     .filter(|target| {
-                        !self.adv_bootstrap().has_parked_identity_key(
-                            target,
-                            epoch,
-                            self.runtime.monotonic_time(),
-                        )
+                        // A parked answer covers this member only while
+                        // its own primary identity is unchanged since
+                        // that batch; other accounts persisting in the
+                        // meantime do not stale it (#2265).
+                        !self
+                            .adv_bootstrap()
+                            .parked_identity_epoch(target, self.runtime.monotonic_time())
+                            .is_some_and(|parked_epoch| {
+                                self.signal_cache
+                                    .identity_continuity
+                                    .unchanged_primary_for(parked_epoch, [target.user.as_str()])
+                            })
                     })
                     .cloned()
                     .collect();
@@ -1009,19 +1095,17 @@ impl Client {
         }
     }
 
+    /// The identity-only query, with the parked epoch when a batch
+    /// answer that landed during the bundle IQ covers it instead.
+    /// `also` names the phone-number primary when `primary` is its LID
+    /// alias, so the continuity check covers both.
     async fn query_identity_key_only(
         &self,
         primary: &Jid,
-    ) -> Result<[u8; 32], AdvIdentityQueryError> {
-        // A group-refresh batch may already hold this answer. Consuming it
-        // is the same unauthenticated identity verdict the IQ below would
-        // return, under the same epoch and alias checks downstream.
-        if let Some(key) = self.adv_bootstrap().take_parked_identity_key(
-            &primary.to_non_ad(),
-            self.signal_cache.identity_continuity.primary_snapshot(),
-            self.runtime.monotonic_time(),
-        ) {
-            return Ok(key);
+        also: Option<&Jid>,
+    ) -> Result<([u8; 32], Option<Option<u64>>), AdvIdentityQueryError> {
+        if let Some((key, epoch)) = self.take_unchanged_parked_identity_key(primary, also) {
+            return Ok((key, Some(epoch)));
         }
         let entries = match self
             .execute(IdentityKeysSpec::new(vec![primary.clone()]))
@@ -1043,7 +1127,7 @@ impl Client {
             .find(|entry| entry.jid.to_non_ad() == primary.to_non_ad())
             .ok_or(AdvPrimaryBundleError::Missing)?;
         match entry.identity {
-            Ok(identity) => Ok(identity),
+            Ok(identity) => Ok((identity, None)),
             // Group refresh leaves a refused contact out of the fanout; a
             // throttled or faulted lookup must fail the send instead.
             Err(error) if error.is_refusal() => Err(AdvPrimaryBundleError::Missing.into()),
@@ -1209,7 +1293,7 @@ impl Client {
                             .persist_adv_bootstrap_identity_with_alias_in_epoch(
                                 &primary,
                                 &key,
-                                bootstrap_epoch,
+                                queried.parked_epoch.unwrap_or(bootstrap_epoch),
                                 queried.alias,
                             )
                             .await?
@@ -1495,6 +1579,7 @@ impl Client {
         let queried = self.query_account_identity_key(primary).await?;
         let key = queried.key;
         let queried_alias = queried.alias;
+        let epoch = queried.parked_epoch.unwrap_or(epoch);
         drop(query);
         let address = primary.to_protocol_address();
         let lock = self.session_lock_for(address.as_str()).await;

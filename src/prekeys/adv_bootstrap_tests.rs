@@ -1793,8 +1793,12 @@ fn refused_identity_user(primary: &Jid) -> wacore_binary::Node {
 }
 
 /// Cold group members share one batched identity IQ; each per-account
-/// bootstrap still spends its signed-bundle IQ first and consumes the
-/// parked key instead of sending a second, single identity IQ.
+/// bootstrap consumes its parked key with no further IQ at all — no
+/// signed-bundle IQ first (the Web path, #2265) and no single identity
+/// IQ. Bootstraps run sequentially here, so persisting each member
+/// advances the global identity journal before the next member takes
+/// its key: an epoch-equality check would discard the rest of the
+/// batch, which is the regression this pins.
 #[tokio::test]
 async fn batched_cold_identity_keys_are_consumed_by_each_bootstrap() {
     let (client, transport) = create_iq_test_client().await;
@@ -1830,12 +1834,11 @@ async fn batched_cold_identity_keys_are_consumed_by_each_bootstrap() {
     .await;
     parking.await.unwrap();
 
-    for (index, (primary, account)) in primaries.iter().zip(&accounts).enumerate() {
-        let leader = request(&client, primary.with_device(7));
-        let bundle = decode_sent_iq(&transport, 1 + index).await;
-        assert_eq!(request_jid(&bundle, "key"), *primary);
-        answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
-        let key = leader.await.unwrap().unwrap();
+    for (primary, account) in primaries.iter().zip(&accounts) {
+        let key = request(&client, primary.with_device(7))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(key, *account.public_key.public_key_bytes());
         assert_eq!(
             client.cached_adv_account_identity(primary).await.unwrap(),
@@ -1844,8 +1847,8 @@ async fn batched_cold_identity_keys_are_consumed_by_each_bootstrap() {
     }
     assert_eq!(
         transport.sent_count(),
-        4,
-        "one batch plus one bundle IQ per member; no single identity IQ"
+        1,
+        "the batch alone: no bundle IQ and no single identity IQ per member"
     );
     client.signal_shutdown_sync();
 }
@@ -1932,9 +1935,11 @@ async fn batched_identity_keys_ask_phone_numbers_only_under_their_lid_alias() {
     client.signal_shutdown_sync();
 }
 
-/// A parked key is single-use and bound to its identity epoch and TTL.
+/// A parked key is single-use, carries the epoch its batch fetched it
+/// in, and expires with its TTL. Whether that epoch still covers the
+/// account is the per-account check at consumption, not equality here.
 #[test]
-fn parked_identity_keys_are_single_use_epoch_bound_and_expiring() {
+fn parked_identity_keys_are_single_use_epoch_carrying_and_expiring() {
     let registry = AdvBootstrapRegistry::default();
     let primary = Jid::lid("100000000000330");
     registry.park_identity_keys(
@@ -1943,21 +1948,11 @@ fn parked_identity_keys_are_single_use_epoch_bound_and_expiring() {
         [(primary.clone(), [1u8; 32])],
     );
     assert_eq!(
-        registry.take_parked_identity_key(&primary, Some(8), wacore::time::Instant::now()),
-        None,
-        "an epoch change discards the parked key"
-    );
-    registry.park_identity_keys(
-        Some(7),
-        wacore::time::Instant::now(),
-        [(primary.clone(), [1u8; 32])],
+        registry.take_parked_identity_key(&primary, wacore::time::Instant::now()),
+        Some(([1u8; 32], Some(7)))
     );
     assert_eq!(
-        registry.take_parked_identity_key(&primary, Some(7), wacore::time::Instant::now()),
-        Some([1u8; 32])
-    );
-    assert_eq!(
-        registry.take_parked_identity_key(&primary, Some(7), wacore::time::Instant::now()),
+        registry.take_parked_identity_key(&primary, wacore::time::Instant::now()),
         None,
         "consumed once"
     );
@@ -1974,8 +1969,123 @@ fn parked_identity_keys_are_single_use_epoch_bound_and_expiring() {
         .unwrap()
         .expires_at = wacore::time::Instant::ZERO;
     assert_eq!(
-        registry.take_parked_identity_key(&primary, Some(7), wacore::time::Instant::now()),
+        registry.take_parked_identity_key(&primary, wacore::time::Instant::now()),
         None,
         "past the TTL the key is discarded"
     );
+    assert_eq!(
+        registry.parked_identity_epoch(&primary, wacore::time::Instant::now()),
+        None,
+        "an expired answer does not cover an overlapping refresh"
+    );
+}
+
+/// A member whose primary identity changed after the batch loses its
+/// parked key and falls through to the ordinary bundle-first lookup;
+/// the rest of the batch is unaffected.
+#[tokio::test]
+async fn parked_key_is_discarded_when_the_account_identity_changed() {
+    let (client, transport) = create_iq_test_client().await;
+    let primaries: Vec<Jid> = (0..2)
+        .map(|index| Jid::lid(format!("10000000000034{index}")))
+        .collect();
+    let accounts: Vec<KeyPair> = (0..2)
+        .map(|_| KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>()))
+        .collect();
+    let parking = {
+        let client = client.clone();
+        let primaries = primaries.clone();
+        tokio::spawn(async move { client.park_cold_identity_keys(&primaries).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    answer_list(
+        &client,
+        &iq_id(&batch),
+        primaries
+            .iter()
+            .zip(&accounts)
+            .map(|(primary, account)| identity_user(primary, account))
+            .collect(),
+    )
+    .await;
+    parking.await.unwrap();
+    // The first member's primary identity rotates after the batch.
+    drop(
+        client
+            .signal_cache
+            .identity_continuity
+            .changing_primary([primaries[0].user.as_str()]),
+    );
+
+    let leader = request(&client, primaries[0].with_device(7));
+    let bundle = decode_sent_iq(&transport, 1).await;
+    assert_eq!(request_jid(&bundle, "key"), primaries[0]);
+    answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+    let single = decode_sent_iq(&transport, 2).await;
+    assert_eq!(request_jid(&single, "identity"), primaries[0]);
+    answer_list(
+        &client,
+        &iq_id(&single),
+        vec![identity_user(&primaries[0], &accounts[0])],
+    )
+    .await;
+    assert_eq!(
+        leader.await.unwrap().unwrap(),
+        *accounts[0].public_key.public_key_bytes()
+    );
+
+    // The untouched member still consumes its parked key with no IQ.
+    let key = request(&client, primaries[1].with_device(7))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(key, *accounts[1].public_key.public_key_bytes());
+    assert_eq!(transport.sent_count(), 3);
+    client.signal_shutdown_sync();
+}
+
+/// A phone-number member consumes the key parked under its trusted LID
+/// alias, with the alias as provenance and no bundle IQ.
+#[tokio::test]
+async fn parked_key_under_lid_alias_bootstraps_the_phone_number() {
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550340");
+    let alias = Jid::lid("100000000000350");
+    seed_lid_alias(&client, &phone, &alias).await;
+    let lid_member = Jid::lid("100000000000351");
+    let accounts: Vec<KeyPair> = (0..2)
+        .map(|_| KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>()))
+        .collect();
+    let parking = {
+        let client = client.clone();
+        let members = vec![phone.clone(), lid_member.clone()];
+        tokio::spawn(async move { client.park_cold_identity_keys(&members).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    answer_list(
+        &client,
+        &iq_id(&batch),
+        vec![
+            identity_user(&alias, &accounts[0]),
+            identity_user(&lid_member, &accounts[1]),
+        ],
+    )
+    .await;
+    parking.await.unwrap();
+
+    let key = request(&client, phone.with_device(7))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(key, *accounts[0].public_key.public_key_bytes());
+    assert_eq!(
+        client.cached_adv_account_identity(&phone).await.unwrap(),
+        Some(key)
+    );
+    assert_eq!(
+        transport.sent_count(),
+        1,
+        "the batch alone: no bundle IQ for the phone-number member"
+    );
+    client.signal_shutdown_sync();
 }
