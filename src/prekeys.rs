@@ -461,6 +461,16 @@ impl AdvBootstrapRegistry {
         (entry.expires_at > now).then_some((entry.key, entry.epoch))
     }
 
+    /// Whether any batch answer is waiting, so a warm refresh pays one
+    /// lock instead of an alias lookup per member.
+    fn has_parked_identity_keys(&self) -> bool {
+        !self
+            .parked
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+    }
+
     /// The epoch of a parked answer still inside its TTL, so an
     /// overlapping refresh can tell whether it already covers this
     /// primary instead of spending a second batch on it.
@@ -952,8 +962,9 @@ impl Client {
     /// all of them in one `encrypt`/`identity` IQ, then persists the
     /// answer as the anchor directly. Deliberate divergences: the batch
     /// is chunked at a live-proven size, and the keys are parked instead
-    /// of persisted on the spot, so alias binding and persistence stay
-    /// per-account. Consumption follows Web, though: a parked key is
+    /// of persisted on the spot, so alias binding stays per-account and
+    /// persistence batches in `persist_parked_cold_identities` under
+    /// each account's own epoch. Consumption follows Web, though: a parked key is
     /// taken before any signed-bundle IQ (see
     /// `query_account_identity_key`), once, while the account's primary
     /// identity is unchanged since the batch fetched it.
@@ -1092,6 +1103,58 @@ impl Client {
                 "batched identity queries exceeded their budget; \
                  remaining members fall through to single lookups"
             );
+        }
+    }
+
+    /// Persist every parked key covering `primaries` in one batch, so a
+    /// cold group refresh pays chunked storage transactions instead of
+    /// one serialized write per member under the mapping, flush, and
+    /// identity locks (#2265's remaining ~13 ms per account). Taking a
+    /// key here is the same consumption the per-account bootstrap would
+    /// do — single-use, per-account epoch, alias provenance — and an
+    /// entry the batch skips (conflict, moved alias, stale epoch) falls
+    /// through to that bootstrap, which re-asks on its own. Best effort
+    /// per entry; only a storage failure propagates, as it would from
+    /// the first per-account write.
+    pub(crate) async fn persist_parked_cold_identities(
+        &self,
+        primaries: &[Jid],
+    ) -> Result<(), AdvBootstrapError> {
+        if !self.adv_bootstrap().has_parked_identity_keys() {
+            return Ok(());
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+        for primary in primaries {
+            let primary = wacore::types::jid::adv_account_jid(primary);
+            if seen.insert(primary.clone())
+                && let Some(queried) = self.take_parked_account_identity(&primary).await
+            {
+                entries.push((primary, queried));
+            }
+        }
+        match entries.len() {
+            0 => Ok(()),
+            // One key costs the same single write either way; keep the
+            // established per-account path for it.
+            1 => {
+                let Some((primary, queried)) = entries.pop() else {
+                    return Ok(());
+                };
+                self.persist_adv_bootstrap_identity_with_alias_in_epoch(
+                    &primary,
+                    &queried.key,
+                    queried.parked_epoch.unwrap_or(None),
+                    queried.alias,
+                )
+                .await
+                .map(|_| ())
+                .map_err(AdvBootstrapError::from)
+            }
+            _ => self
+                .persist_parked_identities_batch(entries)
+                .await
+                .map_err(AdvBootstrapError::from),
         }
     }
 

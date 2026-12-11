@@ -593,6 +593,13 @@ pub struct InMemoryBackend {
     /// per-call bookkeeping.
     #[cfg(any(test, feature = "test-util"))]
     session_batch_writes: AtomicU32,
+    /// Counts of single vs batch identity writes. Test hook: lets a
+    /// harness prove a cold refresh persists in chunked batch calls
+    /// instead of one write per account.
+    #[cfg(any(test, feature = "test-util"))]
+    identity_single_writes: AtomicU32,
+    #[cfg(any(test, feature = "test-util"))]
+    identity_batch_writes: AtomicU32,
     /// Count of `put_sender_keys_batch` calls. Test hook for sender-key lease
     /// boundaries; absent from normal builds.
     #[cfg(any(test, feature = "test-util"))]
@@ -758,6 +765,10 @@ impl InMemoryBackend {
             #[cfg(any(test, feature = "test-util"))]
             session_batch_writes: AtomicU32::new(0),
             #[cfg(any(test, feature = "test-util"))]
+            identity_single_writes: AtomicU32::new(0),
+            #[cfg(any(test, feature = "test-util"))]
+            identity_batch_writes: AtomicU32::new(0),
+            #[cfg(any(test, feature = "test-util"))]
             sender_key_batch_writes: AtomicU32::new(0),
             #[cfg(any(test, feature = "test-util"))]
             fail_session_writes: AtomicBool::new(false),
@@ -777,6 +788,18 @@ impl InMemoryBackend {
     #[cfg(any(test, feature = "test-util"))]
     pub fn session_batch_write_count(&self) -> u32 {
         self.session_batch_writes.load(Ordering::Relaxed)
+    }
+
+    /// Number of `put_identity` calls since construction.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn identity_single_write_count(&self) -> u32 {
+        self.identity_single_writes.load(Ordering::Relaxed)
+    }
+
+    /// Number of `put_identities_batch` calls since construction.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn identity_batch_write_count(&self) -> u32 {
+        self.identity_batch_writes.load(Ordering::Relaxed)
     }
 
     /// Number of `put_sender_keys_batch` attempts since construction, including
@@ -849,6 +872,8 @@ impl Default for InMemoryBackend {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl SignalStore for InMemoryBackend {
     async fn put_identity(&self, address: &str, key: [u8; 32]) -> Result<()> {
+        #[cfg(any(test, feature = "test-util"))]
+        self.identity_single_writes.fetch_add(1, Ordering::Relaxed);
         self.state
             .lock()
             .await
@@ -857,8 +882,37 @@ impl SignalStore for InMemoryBackend {
         Ok(())
     }
 
+    /// One lock acquisition for the whole batch instead of one per anchor.
+    async fn put_identities_batch(&self, identities: &[(Arc<str>, [u8; 32])]) -> Result<()> {
+        #[cfg(any(test, feature = "test-util"))]
+        self.identity_batch_writes.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.state.lock().await;
+        for (address, key) in identities {
+            state.identities.insert(address.to_string(), *key);
+        }
+        Ok(())
+    }
+
     async fn load_identity(&self, address: &str) -> Result<Option<[u8; 32]>> {
         Ok(self.state.lock().await.identities.get(address).copied())
+    }
+
+    async fn load_identities_batch(
+        &self,
+        addresses: &[Arc<str>],
+    ) -> Result<Option<Vec<(Arc<str>, [u8; 32])>>> {
+        let state = self.state.lock().await;
+        Ok(Some(
+            addresses
+                .iter()
+                .filter_map(|address| {
+                    state
+                        .identities
+                        .get(address.as_ref())
+                        .map(|key| (address.clone(), *key))
+                })
+                .collect(),
+        ))
     }
 
     async fn delete_identity(&self, address: &str) -> Result<()> {
