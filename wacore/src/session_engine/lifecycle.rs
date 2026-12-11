@@ -804,6 +804,12 @@ impl Lifecycle {
     }
 
     pub fn apply_backoff_penalty(&mut self, steps: u32) {
+        // Once per connection: repeats of the same signal on a dying socket
+        // are one penalty, not five. Authentication clears `penalty`, which
+        // is what re-arms it for the next connection.
+        if self.snapshot.penalty {
+            return;
+        }
         self.backoff = None;
         self.snapshot.backoff_attempt = self.snapshot.backoff_attempt.saturating_add(steps);
         self.snapshot.penalty = true;

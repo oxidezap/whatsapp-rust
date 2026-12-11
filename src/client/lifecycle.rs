@@ -780,7 +780,6 @@ impl Client {
             offline_sync_completed: AtomicBool::new(false),
             offline_sync_finish_started: AtomicU64::new(0),
             offline_terminal_reported: AtomicU64::new(0),
-            rate_limit_penalty_generation: AtomicU64::new(0),
             offline_receipt_buffer: std::sync::Mutex::new(Vec::new()),
             inbound_commit_batch: Default::default(),
             history_sync_activity: Arc::new(crate::sync_task::HistorySyncActivity::new()),

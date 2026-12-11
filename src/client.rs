@@ -2478,12 +2478,6 @@ pub struct Client {
     /// reported and for one a *newer* drain has overtaken, and nothing has to
     /// reopen the guard for the next drain: its own higher stamp does that.
     pub(crate) offline_terminal_reported: AtomicU64,
-    /// Highest connection generation that already paid the 429 reconnect
-    /// penalty, held as `generation + 1` so zero reads as "none yet". A
-    /// server repeating the rate-limit stanza on one connection must not
-    /// stack the penalty toward the backoff cap; the next connection's
-    /// higher stamp re-arms it.
-    pub(crate) rate_limit_penalty_generation: AtomicU64,
     /// Delivery receipts buffered during offline sync, flushed as aggregate
     /// `<receipt>` stanzas at completion (WA Web `sendAggregateOfflineReceipts`).
     /// Empty (zero capacity) outside the offline window.

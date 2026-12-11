@@ -3011,19 +3011,7 @@ impl Client {
                         "Got 429 stream error (rate limited). Will auto-reconnect with extended backoff."
                     );
                     self.invalidate_session_authentication();
-                    // Once per connection: repeats of the same stanza on a
-                    // dying socket are one rate-limit signal, not five.
-                    let stamp = self
-                        .connection_generation
-                        .load(Ordering::Acquire)
-                        .saturating_add(1);
-                    if self
-                        .rate_limit_penalty_generation
-                        .fetch_max(stamp, Ordering::AcqRel)
-                        < stamp
-                    {
-                        self.apply_reconnect_penalty(5);
-                    }
+                    self.apply_reconnect_penalty(5);
                     // Not fidelity: WA Web (Handle/StreamError.js) special-cases
                     // only 500..600, so 429 is indistinguishable from any other
                     // reconnect there — survivable because a human watches the UI.
