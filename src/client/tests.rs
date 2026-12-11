@@ -3524,6 +3524,10 @@ async fn test_stream_error_503_keeps_reconnect() {
         "503 must close the socket itself (WA Web CLOSE_SOCKET for 500..600), \
          not wait for a teardown that may never come"
     );
+    assert!(
+        client.unexpected_stream_close(),
+        "503 must report as an unexpected disconnect, not swallow the event"
+    );
 }
 
 /// Every 5xx outside 515/516 closes the socket; the penalty for a repeated

@@ -1519,8 +1519,18 @@ impl Client {
         } else {
             match loop_result {
                 Ok(node_io::ReadLoopExit::Expected) => {
-                    debug!("Message loop exited gracefully (expected disconnect).");
-                    None
+                    if self.unexpected_stream_close()
+                        && !self.expected_session_disconnect(Ordering::Relaxed)
+                        && !intentional
+                    {
+                        // The loop exits through the per-connection shutdown
+                        // the stream-error handler fired, but a 5xx close is
+                        // unexpected: report it instead of swallowing it.
+                        Some(DisconnectReason::Unknown)
+                    } else {
+                        debug!("Message loop exited gracefully (expected disconnect).");
+                        None
+                    }
                 }
                 Ok(node_io::ReadLoopExit::ServerRecycle(reason)) => {
                     if self.expected_session_disconnect(Ordering::Relaxed) || intentional {

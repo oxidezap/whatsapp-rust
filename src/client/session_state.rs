@@ -151,6 +151,17 @@ impl Client {
             .transition(Ordering::SeqCst, |state| state.reset_backoff());
     }
 
+    pub(crate) fn mark_unexpected_stream_close(&self) {
+        self.session_state.transition(Ordering::SeqCst, |state| {
+            state.mark_unexpected_stream_close()
+        });
+    }
+
+    pub(crate) fn unexpected_stream_close(&self) -> bool {
+        self.session_state.status.load(Ordering::Acquire) & SessionState::UNEXPECTED_STREAM_CLOSE
+            != 0
+    }
+
     pub(crate) fn forfeit_stable_connection(&self) {
         self.session_state
             .transition(Ordering::SeqCst, |state| state.forfeit_stability_anchor());

@@ -2913,6 +2913,9 @@ impl Client {
 
         // Whether to proactively disconnect the transport after handling.
         let mut should_disconnect = false;
+        // CLOSE_SOCKET closes that are not expected disconnects (5xx,
+        // xml-not-well-formed) still owe the consumer a Disconnected event.
+        let mut unexpected_close = false;
 
         if !conflict_type.is_empty() {
             let kind = match conflict_type.as_str() {
@@ -3043,6 +3046,7 @@ impl Client {
                     info!("Got 503 service unavailable, closing socket to auto-reconnect.");
                     self.invalidate_session_authentication();
                     should_disconnect = true;
+                    unexpected_close = true;
                 }
                 _ => {
                     // Server wraps per-stanza routing failures in <stream:error> without a
@@ -3066,6 +3070,7 @@ impl Client {
                         warn!("Stream error {code}: closing socket to recycle the stream");
                         self.invalidate_session_authentication();
                         should_disconnect = true;
+                        unexpected_close = true;
                     } else if node.get_optional_child("xml-not-well-formed").is_some() {
                         // WA Web (Handle/StreamError.js): "bad xml, closing socket"
                         // → CLOSE_SOCKET. A malformed frame desyncs the stream, so
@@ -3078,6 +3083,7 @@ impl Client {
                         );
                         self.invalidate_session_authentication();
                         should_disconnect = true;
+                        unexpected_close = true;
                     } else if let Some(ack) = node.get_optional_child("ack") {
                         warn!(
                             "Stream error carrying {}: the server is \
@@ -3103,6 +3109,9 @@ impl Client {
         // and unknown/ack-shaped errors fall through so the socket layer
         // notices a real teardown without us forcing one.
         if should_disconnect {
+            if unexpected_close {
+                self.mark_unexpected_stream_close();
+            }
             self.invalidate_session_authentication();
             let transport_opt = self.transport.lock().await.clone();
             if let Some(transport) = transport_opt {

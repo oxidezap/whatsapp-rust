@@ -44,6 +44,9 @@ async fn receive_burst_compaction_uses_the_instance_clock() {
     let active = bytes::Bytes::from(wacore::framing::encode_frame(b"active", None).unwrap());
     let active_pointer = active.as_ptr();
     client.feed_received_data(&mut decoder, active);
+    // The fixture feeds raw frames, so stamp the activity an authenticated
+    // frame would have stamped in production.
+    client.stats.mark_recv_activity_at(Instant::ZERO);
     let frame = decoder.decode_frame().unwrap();
     assert_ne!(frame.as_ptr(), active_pointer.wrapping_add(3));
     assert!(large_range.contains(&(frame.as_ptr() as usize)));
