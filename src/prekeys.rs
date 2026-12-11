@@ -43,6 +43,13 @@ const COLD_IDENTITY_BATCH_SIZE: usize = 100;
 /// the refresh that asked for it to reach that member.
 const PARKED_IDENTITY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Total time a group refresh may spend on speculative identity batches,
+/// admission included, before falling through to the per-member path. The
+/// batch is an optimization over lookups that still run afterwards, so a
+/// stalled batch must not hold the refresh for the IQ timeout per chunk;
+/// live batches answer in well under a second (#2265).
+const COLD_IDENTITY_BATCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[derive(thiserror::Error)]
 pub(crate) enum AdvPrimaryBundleError {
     #[error("primary identity unavailable for ADV verification")]
@@ -893,10 +900,33 @@ impl Client {
                 {
                     return None;
                 }
+                // A stored reciprocal-alias identity already answers
+                // preparation (device_list_account_identity), so the
+                // member is warm even when its own row is absent.
+                let alias = self.device_list_identity_alias(&primary).await;
+                let alias = match alias {
+                    Some(alias)
+                        if self.device_list_identity_alias(&alias).await.as_ref()
+                            == Some(&primary.with_device(0)) =>
+                    {
+                        Some(alias)
+                    }
+                    _ => None,
+                };
+                if let Some(alias) = &alias
+                    && self
+                        .cached_adv_account_identity(alias)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    return None;
+                }
                 if primary.is_lid() {
                     Some(primary)
                 } else {
-                    self.trusted_lid_alias(&primary).await
+                    alias.filter(|alias| alias.is_lid())
                 }
             })
             .buffered(ADV_BOOTSTRAP_CONCURRENCY)
@@ -914,43 +944,54 @@ impl Client {
             return;
         }
         let epoch = self.signal_cache.identity_continuity.primary_snapshot();
-        for chunk in targets.chunks(COLD_IDENTITY_BATCH_SIZE) {
-            // One shared permit per batch IQ, like a single lookup: active
-            // batches stay inside the bootstrap bound, and a refresh that
-            // waited here rechecks parked answers below instead of
-            // repeating a batch an overlapping refresh already fetched.
-            let _query = self.adv_bootstrap().queries.acquire().await;
-            let chunk: Vec<Jid> = chunk
-                .iter()
-                .filter(|target| !self.adv_bootstrap().has_parked_identity_key(target, epoch))
-                .cloned()
-                .collect();
-            if chunk.len() < 2 {
-                continue;
-            }
-            match self.execute(IdentityKeysSpec::new(chunk.clone())).await {
-                Ok(entries) => {
-                    self.adv_bootstrap().park_identity_keys(
-                        epoch,
-                        entries.into_iter().filter_map(|entry| {
-                            // Only answers to members actually asked for park;
-                            // an unasked entry names no refresh member.
-                            let asked = entry.jid.to_non_ad();
-                            chunk
-                                .contains(&asked)
-                                .then(|| entry.identity.ok().map(|key| (asked, key)))
-                                .flatten()
-                        }),
-                    );
+        let batches = async {
+            for chunk in targets.chunks(COLD_IDENTITY_BATCH_SIZE) {
+                // One shared permit per batch IQ, like a single lookup: active
+                // batches stay inside the bootstrap bound, and a refresh that
+                // waited here rechecks parked answers below instead of
+                // repeating a batch an overlapping refresh already fetched.
+                let _query = self.adv_bootstrap().queries.acquire().await;
+                let chunk: Vec<Jid> = chunk
+                    .iter()
+                    .filter(|target| !self.adv_bootstrap().has_parked_identity_key(target, epoch))
+                    .cloned()
+                    .collect();
+                if chunk.len() < 2 {
+                    continue;
                 }
-                Err(error) => {
-                    log::debug!(
-                        "batched identity query for {} cold members failed: {error:?}; \
+                match self.execute(IdentityKeysSpec::new(chunk.clone())).await {
+                    Ok(entries) => {
+                        self.adv_bootstrap().park_identity_keys(
+                            epoch,
+                            entries.into_iter().filter_map(|entry| {
+                                // Only answers to members actually asked for park;
+                                // an unasked entry names no refresh member.
+                                let asked = entry.jid.to_non_ad();
+                                chunk
+                                    .contains(&asked)
+                                    .then(|| entry.identity.ok().map(|key| (asked, key)))
+                                    .flatten()
+                            }),
+                        );
+                    }
+                    Err(error) => {
+                        log::debug!(
+                            "batched identity query for {} cold members failed: {error:?}; \
                          members fall through to single lookups",
-                        chunk.len()
-                    );
+                            chunk.len()
+                        );
+                    }
                 }
             }
+        };
+        if wacore::runtime::timeout(&*self.runtime, COLD_IDENTITY_BATCH_BUDGET, batches)
+            .await
+            .is_err()
+        {
+            log::debug!(
+                "batched identity queries exceeded their budget; \
+                 remaining members fall through to single lookups"
+            );
         }
     }
 
