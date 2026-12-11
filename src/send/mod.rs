@@ -2236,7 +2236,7 @@ impl Client {
                 message_id: &request_id,
                 force_distribution: force_skdm,
                 distribution_targets: skdm_target_devices,
-                distribution_policy: wacore::send::SenderKeyDistributionPolicy::BestEffort,
+                distribution_policy: wacore::send::SenderKeyDistributionPolicy::PrimaryRequired,
                 phash_devices: None,
                 edit: None,
                 extra_nodes: &extra_stanza_nodes,
@@ -2257,7 +2257,7 @@ impl Client {
                         self.signal_adapter_from(device_store_arc.clone());
                     let mut stores_retry = store_adapter_retry.as_signal_stores();
 
-                    wacore::send::prepare_group_stanza(
+                    match wacore::send::prepare_group_stanza(
                         &*self.runtime,
                         &mut stores_retry,
                         self,
@@ -2272,15 +2272,26 @@ impl Client {
                             force_distribution: true,
                             distribution_targets: None,
                             distribution_policy:
-                                wacore::send::SenderKeyDistributionPolicy::BestEffort,
+                                wacore::send::SenderKeyDistributionPolicy::PrimaryRequired,
                             phash_devices: None,
                             edit: None,
                             extra_nodes: &extra_stanza_nodes,
                             pre_encoded: shared_content.as_deref().map(Vec::as_slice),
                         },
                     )
-                    .await?
+                    .await
+                    {
+                        Ok(prepared) => prepared,
+                        Err(retry_error) => {
+                            drop(distribution_guard);
+                            self.invalidate_stale_after_distribution_failure(&retry_error)
+                                .await;
+                            return Err(retry_error.into());
+                        }
+                    }
                 } else {
+                    drop(distribution_guard);
+                    self.invalidate_stale_after_distribution_failure(&e).await;
                     return Err(e.into());
                 }
             }
@@ -2637,6 +2648,22 @@ impl Client {
     /// The `all_resolved_devices` parameter carries the exact device list resolved
     /// for the stanza, avoiding a redundant `resolve_devices` call and preventing
     /// the clear-then-fail race where a transient resolver failure leaves the map empty.
+    /// A distribution failure that named stale (406) users must still
+    /// invalidate them, or the next send resolves the same dead primary and
+    /// fails the same way. The success path does this from
+    /// `PreparedGroupStanza::stale_device_users`; the typed failure carries
+    /// the same list for exactly this.
+    async fn invalidate_stale_after_distribution_failure(
+        &self,
+        error: &wacore::send::GroupStanzaError,
+    ) {
+        if let wacore::send::GroupStanzaError::RequiredDistribution(failure) = error {
+            for user in failure.stale_device_users() {
+                self.invalidate_device_cache(user).await;
+            }
+        }
+    }
+
     /// Mark devices as `has_key=true` after successful SKDM distribution.
     ///
     /// Excludes our own devices (`exclude_own_devices=true`), mirroring WA Web's
@@ -4290,7 +4317,7 @@ impl Client {
                     message_id: request_id,
                     force_distribution: force_skdm,
                     distribution_targets: Some(skdm_target_devices),
-                    distribution_policy: wacore::send::SenderKeyDistributionPolicy::BestEffort,
+                    distribution_policy: wacore::send::SenderKeyDistributionPolicy::PrimaryRequired,
                     phash_devices: Some(&addressed),
                     edit: edit.as_ref(),
                     extra_nodes: extra_stanza_nodes,
@@ -4391,7 +4418,7 @@ impl Client {
                                     force_distribution: retry_force,
                                     distribution_targets: retry_targets,
                                     distribution_policy:
-                                        wacore::send::SenderKeyDistributionPolicy::BestEffort,
+                                        wacore::send::SenderKeyDistributionPolicy::PrimaryRequired,
                                     phash_devices: Some(&retry_addressed),
                                     edit: edit.as_ref(),
                                     extra_nodes: extra_stanza_nodes,
@@ -4402,7 +4429,16 @@ impl Client {
                                 // distributes to the full addressed set.
                                 (!retry_force).then_some(recreated_chain).flatten(),
                             )
-                            .await?;
+                            .await;
+                        let retry_prepared = match retry_prepared {
+                            Ok(prepared) => prepared,
+                            Err(retry_error) => {
+                                drop(distribution_guard);
+                                self.invalidate_stale_after_distribution_failure(&retry_error)
+                                    .await;
+                                return Err(retry_error.into());
+                            }
+                        };
 
                         skdm_update = Some(SkdmUpdate {
                             topology_generation,
@@ -4417,6 +4453,8 @@ impl Client {
                         group_devices = Some(retry_addressed);
                         retry_prepared.node
                     } else {
+                        drop(distribution_guard);
+                        self.invalidate_stale_after_distribution_failure(&e).await;
                         return Err(e.into());
                     }
                 }
