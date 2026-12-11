@@ -891,75 +891,29 @@ async fn test_wait_for_offline_delivery_end_returns_immediately_when_flag_set() 
     info!("✅ test_wait_for_offline_delivery_end_returns_immediately_when_flag_set passed");
 }
 
-/// Test that wait_for_offline_delivery_end times out when the flag is NOT set.
-/// This verifies the 10-second timeout is working.
+/// The wait's timeout bounds the caller, not the drain: WA Web's
+/// `OFFLINE_STANZA_TIMEOUT_MS` is an inactivity timer, so a healthy drain
+/// outlives any total-duration wait. Timing out must leave the sync
+/// uncompleted — only the end marker or the inactivity watchdog completes
+/// it — or continuations are refused and the backlog is truncated.
 #[tokio::test]
-async fn test_wait_for_offline_delivery_end_times_out_when_flag_not_set() {
-    let backend = Arc::new(
-        crate::store::SqliteStore::open("file:memdb_offline_sync_timeout?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create in-memory backend for test"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("persistence manager should initialize"),
-    );
-    let (client, _rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(Arc::new(crate::transport::mock::MockTransportFactory::new()))
-        .with_http_client_arc(Arc::new(MockHttpClient))
-        .build()
-        .await
-        .expect("test client should build")
-        .into_parts();
+async fn test_wait_for_offline_delivery_end_timeout_leaves_sync_uncompleted() {
+    let client = create_offline_sync_test_client().await;
 
-    // Flag is false by default, so use a short timeout and verify the helper
-    // marks the sync complete on timeout.
     let start = wacore::time::Instant::now();
     client
         .wait_for_offline_delivery_end_with_timeout(Duration::from_millis(50))
         .await;
 
-    let elapsed = start.elapsed();
-    // The drain finisher runs as a spawned task (off the read loop) and flips
-    // the flag BEFORE swapping the semaphore, so neither the flag nor the
-    // notifier alone proves the swap landed. Poll until the 64-permit
-    // semaphore is observable (counting by non-blocking acquire).
-    let mut permits = 0;
-    for _ in 0..100 {
-        let semaphore = match client.message_processing_semaphore.lock() {
-            Ok(guard) => guard.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
-        };
-        let mut guards = Vec::new();
-        while let Some(guard) = semaphore.try_acquire() {
-            guards.push(guard);
-        }
-        permits = guards.len();
-        drop(guards);
-        if permits == 64 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-
     assert!(
-        elapsed.as_millis() >= 45, // Allow small timing variance
-        "Should have waited for the configured timeout duration, took {:?}",
-        elapsed
+        start.elapsed().as_millis() >= 45,
+        "should have waited for the configured timeout, took {:?}",
+        start.elapsed()
     );
     assert!(
-        client.offline_sync_completed.load(Ordering::Relaxed),
-        "wait_for_offline_delivery_end should mark offline sync complete on timeout"
+        !client.offline_sync_completed.load(Ordering::Relaxed),
+        "a timed-out wait must not mark the offline sync complete"
     );
-    assert_eq!(
-        permits, 64,
-        "timeout completion should restore parallel permits"
-    );
-
-    info!("✅ test_wait_for_offline_delivery_end_times_out_when_flag_not_set passed");
 }
 
 /// Test that wait_for_offline_delivery_end returns when notified.
