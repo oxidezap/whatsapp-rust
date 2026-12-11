@@ -291,6 +291,7 @@ pub struct XxKemFsHandshakeState {
     cert_chain: Option<ChainAcceptance>,
     server_static_pub: Option<[u8; 32]>,
     server_mlkem512_pub: Option<[u8; MLKEM512_PUBLIC_KEY_LEN]>,
+    server_hello_started: bool,
 }
 
 impl XxKemFsHandshakeState {
@@ -323,6 +324,7 @@ impl XxKemFsHandshakeState {
             cert_chain: None,
             server_static_pub: None,
             server_mlkem512_pub: None,
+            server_hello_started: false,
         })
     }
 
@@ -340,6 +342,12 @@ impl XxKemFsHandshakeState {
         &mut self,
         response_bytes: &[u8],
     ) -> Result<Vec<u8>> {
+        if self.server_hello_started {
+            return Err(HandshakeError::Crypto(
+                "XXkem-FS ServerHello already processed".into(),
+            ));
+        }
+        self.server_hello_started = true;
         process_pq_xx_server_hello_into(
             &mut self.noise,
             &self.ephemeral_kp,
@@ -415,6 +423,7 @@ pub struct IkKemFsHandshakeState {
     server_static_pub: [u8; 32],
     server_mlkem512_pub: [u8; MLKEM512_PUBLIC_KEY_LEN],
     payload: Vec<u8>,
+    client_hello_failed: bool,
 }
 
 impl IkKemFsHandshakeState {
@@ -436,6 +445,7 @@ impl IkKemFsHandshakeState {
             server_static_pub,
             server_mlkem512_pub,
             payload: client_payload,
+            client_hello_failed: false,
         })
     }
 
@@ -445,6 +455,21 @@ impl IkKemFsHandshakeState {
     }
 
     pub fn build_client_hello(&mut self) -> Result<Vec<u8>> {
+        if self.ephemeral_kem_priv.is_some() || self.client_hello_failed {
+            return Err(HandshakeError::Crypto(
+                "IKkem-FS ClientHello already built".into(),
+            ));
+        }
+        match self.build_client_hello_inner() {
+            Ok(message) => Ok(message),
+            Err(err) => {
+                self.client_hello_failed = true;
+                Err(err)
+            }
+        }
+    }
+
+    fn build_client_hello_inner(&mut self) -> Result<Vec<u8>> {
         // Pre-message `<- s`: X25519 static public key ONLY.
         self.noise.authenticate(&self.server_static_pub);
 
@@ -497,6 +522,11 @@ impl IkKemFsHandshakeState {
     }
 
     pub fn read_server_hello(self, response_bytes: &[u8]) -> Result<IkKemFsServerHelloOutcome> {
+        if self.ephemeral_kem_priv.is_none() {
+            return Err(HandshakeError::Crypto(
+                "IKkem-FS read_server_hello called before build_client_hello".into(),
+            ));
+        }
         let server_hello = HandshakeUtils::parse_server_hello_body(response_bytes)?;
 
         if server_hello.r#static.is_some() {
@@ -568,6 +598,7 @@ pub struct XxKemFsFallbackHandshakeState {
     cert_chain: Option<ChainAcceptance>,
     server_static_pub: Option<[u8; 32]>,
     server_mlkem512_pub: Option<[u8; MLKEM512_PUBLIC_KEY_LEN]>,
+    client_finish_started: bool,
 }
 
 impl XxKemFsFallbackHandshakeState {
@@ -596,10 +627,17 @@ impl XxKemFsFallbackHandshakeState {
             cert_chain: None,
             server_static_pub: None,
             server_mlkem512_pub: None,
+            client_finish_started: false,
         })
     }
 
     pub fn build_client_finish(&mut self) -> Result<Vec<u8>> {
+        if self.client_finish_started {
+            return Err(HandshakeError::Crypto(
+                "XXkem-FSfallback ClientFinish already built".into(),
+            ));
+        }
+        self.client_finish_started = true;
         process_pq_xx_server_hello_into(
             &mut self.noise,
             &self.ephemeral_kp,
@@ -1011,6 +1049,168 @@ mod tests {
         let outcome = cf.finish().unwrap();
         assert_eq!(got_payload, payload);
         assert_eq!(outcome.server_mlkem512_pub, current_server.kem_pub);
+        assert_transport_round_trip(
+            &outcome.write_cipher,
+            &outcome.read_cipher,
+            &server_write,
+            &server_read,
+        );
+    }
+
+    #[test]
+    fn xxkem_fs_second_read_is_rejected_and_first_finish_still_matches_server() {
+        let server = PqTestResponder::new();
+        let client_static = KeyPair::generate(&mut rand::rng());
+        let payload = b"xxkem-fs-login-payload".to_vec();
+
+        let mut state = XxKemFsHandshakeState::new_with_cert_policy(
+            client_static,
+            payload.clone(),
+            &WA_CONN_HEADER,
+            NoiseCertPolicy::DangerSkipCertChainVerify,
+        )
+        .unwrap();
+        let ch = state.build_client_hello().unwrap();
+        let (sh, server_nh, server_eph) =
+            server.respond_xx(NOISE_PATTERN_XXKEM_FS, &ch, &WA_CONN_HEADER);
+
+        let cf_bytes = state.read_server_hello_and_build_client_finish(&sh).unwrap();
+        let err = state.read_server_hello_and_build_client_finish(&sh).unwrap_err();
+        assert!(
+            matches!(err, HandshakeError::Crypto(_)),
+            "second read must be rejected before touching the transcript, got: {err:?}"
+        );
+
+        let (server_write, server_read, got_payload) =
+            server.finish_xx(server_nh, &server_eph, &cf_bytes);
+        assert_eq!(got_payload, payload);
+        let outcome = state.finish().unwrap();
+        assert_transport_round_trip(
+            &outcome.write_cipher,
+            &outcome.read_cipher,
+            &server_write,
+            &server_read,
+        );
+    }
+
+    #[test]
+    fn xxkem_fs_failed_read_is_terminal() {
+        let server = PqTestResponder::new();
+        let client_static = KeyPair::generate(&mut rand::rng());
+
+        let mut state = XxKemFsHandshakeState::new_with_cert_policy(
+            client_static,
+            b"payload".to_vec(),
+            &WA_CONN_HEADER,
+            NoiseCertPolicy::DangerSkipCertChainVerify,
+        )
+        .unwrap();
+        let ch = state.build_client_hello().unwrap();
+        let (sh, _, _) = server.respond_xx(NOISE_PATTERN_XXKEM_FS, &ch, &WA_CONN_HEADER);
+
+        assert!(state.read_server_hello_and_build_client_finish(&[0xff]).is_err());
+        let err = state.read_server_hello_and_build_client_finish(&sh).unwrap_err();
+        assert!(
+            matches!(err, HandshakeError::Crypto(_)),
+            "read after a failed read must be rejected, got: {err:?}"
+        );
+        assert!(matches!(
+            state.finish(),
+            Err(HandshakeError::IncompleteResponse)
+        ));
+    }
+
+    #[test]
+    fn ikkem_fs_read_before_client_hello_is_rejected_even_when_server_would_fallback() {
+        let server = PqTestResponder::new();
+        let client_static = KeyPair::generate(&mut rand::rng());
+
+        let mut sh_body = wa::handshake_message::ServerHello::default();
+        sh_body.ephemeral = Some(vec![0xAA; 32]);
+        sh_body.r#static = Some(vec![0xBB; 48]);
+        let mut sh = HandshakeMessage::default();
+        sh.server_hello = MessageField::some(sh_body);
+        let sh_bytes = waproto::codec::handshake_message_to_vec(&sh);
+
+        let state = IkKemFsHandshakeState::new(
+            client_static.clone(),
+            server.server_static_pub(),
+            server.kem_pub,
+            b"x".to_vec(),
+            &WA_CONN_HEADER,
+        )
+        .unwrap();
+        let err = match state.read_server_hello(&sh_bytes) {
+            Ok(_) => panic!("read before build must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, HandshakeError::Crypto(_)),
+            "read before build must not select fallback, got: {err:?}"
+        );
+
+        let mut state = IkKemFsHandshakeState::new(
+            client_static,
+            server.server_static_pub(),
+            server.kem_pub,
+            b"x".to_vec(),
+            &WA_CONN_HEADER,
+        )
+        .unwrap();
+        state.build_client_hello().unwrap();
+        let err = state.build_client_hello().unwrap_err();
+        assert!(
+            matches!(err, HandshakeError::Crypto(_)),
+            "second build must be rejected, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn xxkem_fs_fallback_second_build_is_rejected_and_first_finish_still_matches() {
+        let current_server = PqTestResponder::new();
+        let (_, stale_kem_pub) = generate_ephemeral_mlkem512();
+        let client_static = KeyPair::generate(&mut rand::rng());
+        let payload = b"kem-rotated-payload".to_vec();
+
+        let ik = IkKemFsHandshakeState::new(
+            client_static,
+            current_server.server_static_pub(),
+            stale_kem_pub,
+            payload.clone(),
+            &WA_CONN_HEADER,
+        )
+        .unwrap();
+        let (ch, awaiting) = ik.into_client_hello().unwrap();
+        assert!(
+            current_server
+                .respond_ikkem_fs(&ch, &WA_CONN_HEADER)
+                .is_err()
+        );
+
+        let (sh, server_nh, server_eph) =
+            current_server.respond_xx(NOISE_PATTERN_XXKEM_FS_FALLBACK, &ch, &WA_CONN_HEADER);
+        let inputs = match awaiting.read_server_hello(&sh).unwrap() {
+            IkKemFsServerHelloOutcome::Fallback(inputs) => *inputs,
+            IkKemFsServerHelloOutcome::Continue(_) => panic!("expected Fallback"),
+        };
+        let mut fb = XxKemFsFallbackHandshakeState::from_ik_failure_with_cert_policy(
+            inputs,
+            &WA_CONN_HEADER,
+            NoiseCertPolicy::DangerSkipCertChainVerify,
+        )
+        .unwrap();
+
+        let cf_bytes = fb.build_client_finish().unwrap();
+        let err = fb.build_client_finish().unwrap_err();
+        assert!(
+            matches!(err, HandshakeError::Crypto(_)),
+            "second build must be rejected before touching the transcript, got: {err:?}"
+        );
+
+        let (server_write, server_read, got_payload) =
+            current_server.finish_xx(server_nh, &server_eph, &cf_bytes);
+        assert_eq!(got_payload, payload);
+        let outcome = fb.finish().unwrap();
         assert_transport_round_trip(
             &outcome.write_cipher,
             &outcome.read_cipher,

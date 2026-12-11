@@ -500,6 +500,7 @@ pub struct XxHandshakeState {
     /// the handshake never completed, which is distinct from a bypassed
     /// completion carrying no trusted chain.
     cert_chain: Option<ChainAcceptance>,
+    server_hello_started: bool,
 }
 
 impl XxHandshakeState {
@@ -536,6 +537,7 @@ impl XxHandshakeState {
             payload: client_payload,
             cert_policy,
             cert_chain: None,
+            server_hello_started: false,
         })
     }
 
@@ -549,6 +551,12 @@ impl XxHandshakeState {
         &mut self,
         response_bytes: &[u8],
     ) -> Result<Vec<u8>> {
+        if self.server_hello_started {
+            return Err(HandshakeError::Crypto(
+                "XX ServerHello already processed".into(),
+            ));
+        }
+        self.server_hello_started = true;
         process_xx_server_hello_into(
             &mut self.noise,
             &self.ephemeral_kp,
@@ -670,6 +678,8 @@ pub struct IkHandshakeState {
     /// pre-message MixHash and for `es` / `ss` derivations.
     server_static_pub: [u8; 32],
     payload: Vec<u8>,
+    client_hello_built: bool,
+    client_hello_failed: bool,
 }
 
 /// An IK transcript after ClientHello construction.
@@ -697,6 +707,8 @@ impl IkHandshakeState {
             static_kp,
             server_static_pub,
             payload: client_payload,
+            client_hello_built: false,
+            client_hello_failed: false,
         })
     }
 
@@ -708,6 +720,24 @@ impl IkHandshakeState {
     /// Builds and serializes the IK ClientHello carrying the encrypted
     /// client static and 0-RTT payload alongside the ephemeral.
     pub fn build_client_hello(&mut self) -> Result<Vec<u8>> {
+        if self.client_hello_built || self.client_hello_failed {
+            return Err(HandshakeError::Crypto(
+                "IK ClientHello already built".into(),
+            ));
+        }
+        match self.build_client_hello_inner() {
+            Ok(message) => {
+                self.client_hello_built = true;
+                Ok(message)
+            }
+            Err(err) => {
+                self.client_hello_failed = true;
+                Err(err)
+            }
+        }
+    }
+
+    fn build_client_hello_inner(&mut self) -> Result<Vec<u8>> {
         // pre-message: <- s
         self.noise.authenticate(&self.server_static_pub);
 
@@ -745,6 +775,11 @@ impl IkHandshakeState {
 
     /// `serverHello.static.is_some()` signals fallback (server rotated static).
     pub fn read_server_hello(self, response_bytes: &[u8]) -> Result<IkServerHelloOutcome> {
+        if !self.client_hello_built {
+            return Err(HandshakeError::Crypto(
+                "IK read_server_hello called before build_client_hello".into(),
+            ));
+        }
         let server_hello = HandshakeUtils::parse_server_hello_body(response_bytes)?;
 
         if server_hello.r#static.is_some() {
@@ -807,6 +842,7 @@ pub struct XxFallbackHandshakeState {
     server_hello_bytes: Vec<u8>,
     cert_policy: NoiseCertPolicy,
     cert_chain: Option<ChainAcceptance>,
+    client_finish_started: bool,
 }
 
 impl XxFallbackHandshakeState {
@@ -835,10 +871,17 @@ impl XxFallbackHandshakeState {
             server_hello_bytes: inputs.server_hello_bytes,
             cert_policy,
             cert_chain: None,
+            client_finish_started: false,
         })
     }
 
     pub fn build_client_finish(&mut self) -> Result<Vec<u8>> {
+        if self.client_finish_started {
+            return Err(HandshakeError::Crypto(
+                "XXfallback ClientFinish already built".into(),
+            ));
+        }
+        self.client_finish_started = true;
         process_xx_server_hello_into(
             &mut self.noise,
             &self.ephemeral_kp,
@@ -1369,6 +1412,78 @@ mod tests {
         assert!(
             server_hello_result.is_err(),
             "responder must reject IK forged with wrong server static"
+        );
+    }
+
+    #[test]
+    fn xx_second_server_hello_read_is_rejected_without_corrupting_finish() {
+        let prologue = WA_CONN_HEADER;
+        let (responder, _) = TestResponder::new();
+        let client_static = KeyPair::generate(&mut rand::rng());
+
+        let mut state = XxHandshakeState::new_with_cert_policy(
+            client_static.clone(),
+            b"login-payload".to_vec(),
+            &prologue,
+            NoiseCertPolicy::DangerSkipCertChainVerify,
+        )
+        .unwrap();
+        let client_hello = state.build_client_hello().unwrap();
+        let (server_hello, server_noise, server_eph, _) = xx_serve_ext(
+            &responder,
+            &client_hello,
+            wacore_binary::consts::NOISE_PATTERN_XX,
+            &prologue,
+        );
+
+        let client_finish = state
+            .read_server_hello_and_build_client_finish(&server_hello)
+            .unwrap();
+        let err = state
+            .read_server_hello_and_build_client_finish(&server_hello)
+            .unwrap_err();
+        assert!(
+            matches!(err, HandshakeError::Crypto(_)),
+            "second read must be rejected before touching the transcript, got: {err:?}"
+        );
+
+        let _ = xx_finish_ext(server_noise, server_eph, &client_finish);
+        state.finish().expect("first read must still finish");
+    }
+
+    #[test]
+    fn ik_read_before_client_hello_is_rejected_even_when_server_would_fallback() {
+        let prologue = WA_CONN_HEADER;
+        let (_, server_static_pub) = TestResponder::new();
+        let client_static = KeyPair::generate(&mut rand::rng());
+
+        let mut sh_body = wa::handshake_message::ServerHello::default();
+        sh_body.ephemeral = Some(vec![0xAA; 32]);
+        sh_body.r#static = Some(vec![0xBB; 48]);
+        let mut sh = HandshakeMessage::default();
+        sh.server_hello = waproto::protobuf::MessageField::some(sh_body);
+        let sh_bytes = sh.encode_to_vec();
+
+        let state =
+            IkHandshakeState::new(client_static.clone(), server_static_pub, b"x".to_vec(), &prologue)
+                .unwrap();
+        let err = match state.read_server_hello(&sh_bytes) {
+            Ok(_) => panic!("read before build must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, HandshakeError::Crypto(_)),
+            "read before build must not select fallback, got: {err:?}"
+        );
+
+        let mut state =
+            IkHandshakeState::new(client_static, server_static_pub, b"x".to_vec(), &prologue)
+                .unwrap();
+        state.build_client_hello().unwrap();
+        let err = state.build_client_hello().unwrap_err();
+        assert!(
+            matches!(err, HandshakeError::Crypto(_)),
+            "second build must be rejected, got: {err:?}"
         );
     }
 }
