@@ -814,7 +814,12 @@ impl Lifecycle {
             self.expect_disconnect();
         } else {
             self.request_intentional_disconnect();
-            self.snapshot.penalty = BackoffPenalty::Preserved;
+            // A rate limit this attempt already paid stays paid: teardown
+            // can still deliver another 429 from the same connection, and
+            // it must not add its steps twice. `begin_attempt` re-arms.
+            if self.snapshot.penalty == BackoffPenalty::None {
+                self.snapshot.penalty = BackoffPenalty::Preserved;
+            }
             self.snapshot.backoff_attempt = Self::MANUAL_RECONNECT_ATTEMPT;
         }
         if self.snapshot.connected() {
@@ -1203,6 +1208,19 @@ mod tests {
         let (mut state, _, _) = connected();
         state.request_reconnect(false);
         let manual = state.snapshot().backoff_attempt();
+        state.apply_backoff_penalty(5);
+        assert_eq!(state.snapshot().backoff_attempt(), manual + 5);
+        // Manual reconnect after a paid 429: a second 429 from the same
+        // connection during teardown does not pay again, but the next
+        // attempt's does.
+        let (mut state, transport, _) = connected();
+        state.apply_backoff_penalty(5);
+        state.request_reconnect(false);
+        let manual = state.snapshot().backoff_attempt();
+        state.apply_backoff_penalty(5);
+        assert_eq!(state.snapshot().backoff_attempt(), manual);
+        state.transport_lost(transport);
+        state.begin_attempt().unwrap();
         state.apply_backoff_penalty(5);
         assert_eq!(state.snapshot().backoff_attempt(), manual + 5);
     }

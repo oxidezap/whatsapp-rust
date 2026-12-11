@@ -192,8 +192,9 @@ pub struct NoiseSocket {
     /// Encrypted bytes that arrived coalesced with the handshake's
     /// ServerHello, before this socket existed. The read loop takes them
     /// once and feeds its frame decoder before any transport event, or the
-    /// first frame is lost and the read counter desyncs.
-    initial_buffered: Mutex<Option<bytes::Bytes>>,
+    /// first frame is lost and the read counter desyncs. Boxed: the common
+    /// path pays one word, not a whole `Bytes`.
+    initial_buffered: Mutex<Option<Box<bytes::Bytes>>>,
 }
 
 impl NoiseSocket {
@@ -258,7 +259,7 @@ impl NoiseSocket {
             *self
                 .initial_buffered
                 .lock()
-                .unwrap_or_else(|p| p.into_inner()) = Some(buffered);
+                .unwrap_or_else(|p| p.into_inner()) = Some(Box::new(buffered));
         }
         self
     }
@@ -270,6 +271,7 @@ impl NoiseSocket {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .take()
+            .map(|boxed| *boxed)
     }
 
     /// Dedicated sender task that processes send jobs sequentially.
