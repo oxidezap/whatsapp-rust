@@ -103,10 +103,11 @@ impl RetryReconciliation {
 
 impl RetryRateAdmission {
     pub fn rate_limit_applies(&self) -> bool {
-        matches!(
-            self.0,
-            RetransmissionRoute::Group | RetransmissionRoute::Direct
-        )
+        // Every route pays the aggregate per-chat cap: status and broadcast
+        // lists fan out to an audience, so exempting them left the widest
+        // resend surface unbounded (status aggregates under its one
+        // `status@broadcast` bucket).
+        true
     }
     pub fn admitted(self) -> RetryPublication {
         RetryPublication(self.0)
@@ -182,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn rotation_is_group_only_and_direct_resends_are_rate_limited() {
+    fn rotation_is_group_only_and_every_route_is_rate_limited() {
         for route in [
             RetransmissionRoute::Direct,
             RetransmissionRoute::Group,
@@ -197,12 +198,9 @@ mod tests {
             assert!(!repair.rotate_sender_key(true, false));
             assert!(!repair.rotate_sender_key(false, true));
             let rate = repair.keys_ready().reconciled();
-            assert_eq!(
+            assert!(
                 rate.rate_limit_applies(),
-                matches!(
-                    route,
-                    RetransmissionRoute::Group | RetransmissionRoute::Direct
-                )
+                "{route:?} pays the aggregate cap"
             );
             assert_eq!(rate.admitted().route(), route);
         }

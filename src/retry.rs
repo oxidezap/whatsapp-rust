@@ -746,6 +746,23 @@ fn validate_retransmission(
     retry_count: u8,
     recipient: Option<&Jid>,
 ) -> Result<RetransmissionRoute, SendError> {
+    if !(1..MAX_RETRY_COUNT).contains(&retry_count) {
+        return Err(SendError::InvalidRequest(format!(
+            "retry count must be in 1..{MAX_RETRY_COUNT}"
+        )));
+    }
+    validate_retransmission_route(chat, requester, message_id, recipient)
+}
+
+/// Route validation without a count check: the receipt path admits its
+/// count through `parse_retry_count` first, where `0` is WA Web's
+/// missing-attribute value and must not be rejected here.
+fn validate_retransmission_route(
+    chat: &Jid,
+    requester: &Jid,
+    message_id: &str,
+    recipient: Option<&Jid>,
+) -> Result<RetransmissionRoute, SendError> {
     if chat.is_empty() || requester.is_empty() {
         return Err(SendError::InvalidRequest(
             "retransmission JIDs must not be empty".into(),
@@ -755,11 +772,6 @@ fn validate_retransmission(
         return Err(SendError::InvalidRequest(
             "retransmission message ID must not be empty".into(),
         ));
-    }
-    if !(1..MAX_RETRY_COUNT).contains(&retry_count) {
-        return Err(SendError::InvalidRequest(format!(
-            "retry count must be in 1..{MAX_RETRY_COUNT}"
-        )));
     }
 
     let requester_is_user = matches!(
@@ -1361,31 +1373,28 @@ impl Client {
             .map(|v| v.as_str())
             .ok_or(RetryReceiptError::MissingRetryId)?
             .into_owned();
-        let retry_count: u8 = retry_child
-            .get_attr("count")
-            .map(|v| v.as_str())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1);
+        let declared_count = retry_child.get_attr("count").map(|v| v.as_str());
+        let retry_count = match wacore::protocol::retry::parse_retry_count(
+            declared_count.as_deref(),
+        ) {
+            wacore::protocol::retry::RetryCount::Admitted(count) => count,
+            wacore::protocol::retry::RetryCount::Refused => {
+                // Logged at debug: remote-driven, expected and fully handled —
+                // WA Web emits this refusal via WALogger.LOG, not WARN.
+                debug!(
+                    "Refusing retry for message {} from {}: declared count at or above max attempts ({})",
+                    ObservedId::new(&message_id),
+                    receipt.source.sender.observe(),
+                    MAX_RETRY_COUNT
+                );
+                wacore::telemetry::retry_refused();
+                return Ok(());
+            }
+        };
         // Record the count on the span so retry-storm depth is aggregable per
-        // sender even when the cap refuses early below.
+        // sender.
         #[cfg(feature = "tracing")]
         tracing::Span::current().record("count", retry_count);
-
-        // Refuse to handle retries that have exceeded the maximum attempts.
-        // This prevents infinite retry loops and matches WhatsApp Web's behavior.
-        // Logged at debug: remote-driven, expected and fully handled — WA Web
-        // emits this refusal via WALogger.LOG (informational), not WARN.
-        if retry_count >= MAX_RETRY_COUNT {
-            debug!(
-                "Refusing retry #{} for message {} from {}: exceeds max attempts ({})",
-                retry_count,
-                ObservedId::new(&message_id),
-                receipt.source.sender.observe(),
-                MAX_RETRY_COUNT
-            );
-            wacore::telemetry::retry_refused();
-            return Ok(());
-        }
 
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let Some(mut info) = resolve_retry_chat_info(
@@ -1396,11 +1405,10 @@ impl Client {
         ) else {
             return Ok(());
         };
-        let route = match validate_retransmission(
+        let route = match validate_retransmission_route(
             &info.chat,
             &info.requester,
             &message_id,
-            retry_count,
             info.recipient.as_ref(),
         ) {
             Ok(route) => route,
@@ -1755,7 +1763,7 @@ impl Client {
             }
         }
 
-        // Bound aggregate group and direct resends per chat, in addition to the
+        // Bound aggregate resends per chat on every route, in addition to the
         // per-message retry count. A new message id must not reset this budget.
         let rate_admission = reconciliation.reconciled();
         if rate_admission.rate_limit_applies()
