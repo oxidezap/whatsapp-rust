@@ -381,6 +381,17 @@ impl Client {
         let shutdown_fut = wacore::runtime::wait_for_shutdown(&shutdown).fuse();
         futures::pin_mut!(shutdown_fut);
 
+        // Bytes that arrived coalesced with the ServerHello were read by the
+        // handshake, before this loop existed. They are the stream's first
+        // frames, ahead of anything the transport delivers next.
+        if let Some(buffered) = noise_socket.take_initial_buffered()
+            && let Some(exit) = self
+                .process_received_data(&mut frame_decoder, &noise_socket, &shutdown, buffered)
+                .await
+        {
+            return Ok(exit);
+        }
+
         loop {
             futures::select_biased! {
                     _ = shutdown_fut => {
@@ -390,59 +401,17 @@ impl Client {
                     event_result = transport_events.recv().fuse() => {
                         match event_result {
                             Ok(crate::transport::TransportEvent::DataReceived(data)) => {
-                                // Update dead-socket timer (WA Web: deadSocketTimer reset)
-                                // Consumed here, before any await below: a read
-                                // the transport still shares is copied and
-                                // released, so the node processed further down
-                                // never keeps a second copy of its bytes alive;
-                                // a read the transport handed over outright is
-                                // adopted without either.
-                                let wire_bytes = self.feed_received_data(&mut frame_decoder, data);
-
-                                // Process all complete frames.
-                                // Frame decryption must be sequential (noise protocol counter),
-                                // but we spawn node processing concurrently after decryption.
-                                let mut frames_in_batch: u32 = 0;
-
-                                while let Some(encrypted_frame) = frame_decoder.decode_frame() {
-                                    // Decrypt the frame synchronously (required for noise counter ordering)
-                                    if let Some(node) = self.decrypt_frame(&noise_socket, encrypted_frame) {
-                                        if self.processes_inline(node.get()) {
-                                            self.process_decrypted_node_scoped(node, &shutdown).await;
-                                        } else {
-                                            let client = self.clone();
-                                            let shutdown = shutdown.clone();
-                                            self.runtime.spawn_detached(Box::pin(async move {
-                                                client.process_decrypted_node_scoped(node, &shutdown).await;
-                                            }));
-                                        }
-                                    }
-
-                                    // Check if we should exit after processing (e.g., after 515 stream error)
-                                    if shutdown.is_fired() || self.expected_session_disconnect(Ordering::Relaxed) {
-                                        debug!("Expected disconnect signaled during frame processing. Exiting message loop.");
-                                        // The batch (this frame included — its counter
-                                        // increment is below) must not vanish from the
-                                        // wire counters on this exit path.
-                                        self.stats.record_recv_batch_with(wire_bytes, frames_in_batch + 1, || self.runtime.monotonic_time());
-                                        return Ok(ReadLoopExit::Expected);
-                                    }
-
-                                    // Cooperative yield — frequency and behavior are runtime-defined.
-                                    frames_in_batch += 1;
-                                    if frames_in_batch.is_multiple_of(self.runtime.yield_frequency())
-                                        && let Some(yield_fut) = self.runtime.yield_now()
-                                    {
-                                        yield_fut.await;
-                                    }
+                                if let Some(exit) = self
+                                    .process_received_data(
+                                        &mut frame_decoder,
+                                        &noise_socket,
+                                        &shutdown,
+                                        data,
+                                    )
+                                    .await
+                                {
+                                    return Ok(exit);
                                 }
-
-                                // Count the batch and refresh the timestamp after
-                                // processing so the keepalive loop sees the batch
-                                // completion time, not just the arrival time. Prevents
-                                // stale reads when a large batch (e.g. offline sync)
-                                // takes seconds to drain.
-                                self.stats.record_recv_batch_with(wire_bytes, frames_in_batch, || self.runtime.monotonic_time());
                             },
                             Ok(crate::transport::TransportEvent::Disconnected(reason)) => {
                                 if !self.expected_session_disconnect(Ordering::Relaxed) {
@@ -480,6 +449,72 @@ impl Client {
                 }
             }
         }
+    }
+
+    /// Feed one transport read through the frame decoder and process every
+    /// complete frame in it. Returns the loop exit when processing signalled
+    /// an expected disconnect mid-batch.
+    pub(crate) async fn process_received_data(
+        self: &Arc<Self>,
+        frame_decoder: &mut wacore::framing::FrameDecoder,
+        noise_socket: &NoiseSocket,
+        shutdown: &wacore::runtime::ShutdownSignal,
+        data: bytes::Bytes,
+    ) -> Option<ReadLoopExit> {
+        // Consumed here, before any await below: a read the transport still
+        // shares is copied and released, so the node processed further down
+        // never keeps a second copy of its bytes alive; a read the transport
+        // handed over outright is adopted without either.
+        let wire_bytes = self.feed_received_data(frame_decoder, data);
+
+        // Frame decryption must be sequential (noise protocol counter), but
+        // node processing spawns concurrently after decryption.
+        let mut frames_in_batch: u32 = 0;
+        while let Some(encrypted_frame) = frame_decoder.decode_frame() {
+            if let Some(node) = self.decrypt_frame(noise_socket, encrypted_frame) {
+                if self.processes_inline(node.get()) {
+                    self.process_decrypted_node_scoped(node, shutdown).await;
+                } else {
+                    let client = self.clone();
+                    let shutdown = shutdown.clone();
+                    self.runtime.spawn_detached(Box::pin(async move {
+                        client.process_decrypted_node_scoped(node, &shutdown).await;
+                    }));
+                }
+            }
+
+            // Check if we should exit after processing (e.g., after 515 stream error)
+            if shutdown.is_fired() || self.expected_session_disconnect(Ordering::Relaxed) {
+                debug!(
+                    "Expected disconnect signaled during frame processing. Exiting message loop."
+                );
+                // The batch (this frame included — its counter increment is
+                // below) must not vanish from the wire counters on this exit path.
+                self.stats
+                    .record_recv_batch_with(wire_bytes, frames_in_batch + 1, || {
+                        self.runtime.monotonic_time()
+                    });
+                return Some(ReadLoopExit::Expected);
+            }
+
+            // Cooperative yield — frequency and behavior are runtime-defined.
+            frames_in_batch += 1;
+            if frames_in_batch.is_multiple_of(self.runtime.yield_frequency())
+                && let Some(yield_fut) = self.runtime.yield_now()
+            {
+                yield_fut.await;
+            }
+        }
+
+        // Count the batch and refresh the timestamp after processing so the
+        // keepalive loop sees the batch completion time, not just the arrival
+        // time. Prevents stale reads when a large batch (e.g. offline sync)
+        // takes seconds to drain.
+        self.stats
+            .record_recv_batch_with(wire_bytes, frames_in_batch, || {
+                self.runtime.monotonic_time()
+            });
+        None
     }
 
     /// Decrypt a frame and return the parsed node as a zero-copy OwnedNodeRef.

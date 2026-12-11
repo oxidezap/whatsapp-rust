@@ -151,6 +151,11 @@ pub struct HandshakeSuccess {
     pub write_cipher: NoiseCipher,
     pub read_cipher: NoiseCipher,
     pub server_cert_chain: Option<VerifiedServerCertChain>,
+    /// Bytes read after ServerHello. Feed these into the transport frame
+    /// decoder before processing further transport events: on a byte-stream
+    /// transport the first encrypted frame can arrive coalesced with the
+    /// ServerHello, and dropping it desyncs the read counter for good.
+    pub buffered_bytes: bytes::Bytes,
 }
 
 #[cfg_attr(
@@ -180,12 +185,13 @@ pub async fn run_xx_handshake(
     send_first_handshake_message(&transport, device, &client_hello_bytes).await?;
 
     let resp_frame = recv_frame(runtime, transport_events, &mut frame_decoder).await?;
+    let buffered_bytes = frame_decoder.take_buffered();
     debug!("[socket] openChatSocket rcv hello");
 
     let client_finish = handshake_state.into_client_finish(&resp_frame)?;
 
     debug!("[socket] continueFullHandshakeCore client finish and deriving secrets");
-    let success = send_xx_client_finish(&transport, client_finish).await?;
+    let success = send_xx_client_finish(&transport, client_finish, buffered_bytes).await?;
     info!("Handshake complete (XX), switching to encrypted communication");
     Ok(success)
 }
@@ -223,6 +229,7 @@ pub async fn run_ik_handshake(
     };
 
     let resp_frame = recv_frame(runtime, transport_events, &mut frame_decoder).await?;
+    let buffered_bytes = frame_decoder.take_buffered();
     debug!("[socket] resumeNoiseHandshake rcv hello");
 
     match awaiting.read_server_hello(&resp_frame)? {
@@ -233,6 +240,7 @@ pub async fn run_ik_handshake(
                 write_cipher: out.write_cipher,
                 read_cipher: out.read_cipher,
                 server_cert_chain: None,
+                buffered_bytes,
             })
         }
         IkServerHelloOutcome::Fallback(inputs) => {
@@ -250,7 +258,7 @@ pub async fn run_ik_handshake(
             debug!(
                 "[socket] continueFullHandshakeCore client finish and deriving secrets (XXfallback)"
             );
-            let success = send_xx_client_finish(&transport, client_finish).await?;
+            let success = send_xx_client_finish(&transport, client_finish, buffered_bytes).await?;
             info!("Handshake complete (XXfallback), switching to encrypted communication");
             Ok(success)
         }
@@ -260,6 +268,7 @@ pub async fn run_ik_handshake(
 async fn send_xx_client_finish(
     transport: &Arc<dyn Transport>,
     client_finish: XxClientFinish,
+    buffered_bytes: bytes::Bytes,
 ) -> Result<HandshakeSuccess> {
     let framed = crate::framing::encode_frame(client_finish.message(), None)?;
     transport.send(bytes::Bytes::from(framed)).await?;
@@ -269,6 +278,7 @@ async fn send_xx_client_finish(
         write_cipher: outcome.write_cipher,
         read_cipher: outcome.read_cipher,
         server_cert_chain: outcome.server_cert_chain,
+        buffered_bytes,
     })
 }
 

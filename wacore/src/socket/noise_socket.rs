@@ -189,6 +189,11 @@ pub struct NoiseSocket {
     /// explicitly by [`NoiseSocket::abort_sender`] when teardown cannot wait
     /// for the last `Arc` to go.
     sender_task_handle: AbortHandle,
+    /// Encrypted bytes that arrived coalesced with the handshake's
+    /// ServerHello, before this socket existed. The read loop takes them
+    /// once and feeds its frame decoder before any transport event, or the
+    /// first frame is lost and the read counter desyncs.
+    initial_buffered: Mutex<Option<bytes::Bytes>>,
 }
 
 impl NoiseSocket {
@@ -240,7 +245,31 @@ impl NoiseSocket {
             read_counter: Mutex::new(0),
             send_job_tx,
             sender_task_handle,
+            initial_buffered: Mutex::new(None),
         }
+    }
+
+    /// Attach bytes read past the ServerHello during the handshake. Empty
+    /// input is stored as nothing, so [`Self::take_initial_buffered`] stays
+    /// `None` on the common path.
+    #[must_use]
+    pub fn with_initial_buffered(self, buffered: bytes::Bytes) -> Self {
+        if !buffered.is_empty() {
+            *self
+                .initial_buffered
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = Some(buffered);
+        }
+        self
+    }
+
+    /// Take the handshake's coalesced bytes, once. The read loop feeds them
+    /// to its frame decoder before the first transport event.
+    pub fn take_initial_buffered(&self) -> Option<bytes::Bytes> {
+        self.initial_buffered
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
     }
 
     /// Dedicated sender task that processes send jobs sequentially.
@@ -641,6 +670,32 @@ mod tests {
         fn yield_now(&self) -> Option<Pin<Box<dyn Future<Output = ()> + Send>>> {
             None
         }
+    }
+
+    #[tokio::test]
+    async fn initial_buffered_bytes_are_taken_once() {
+        let key = [0u8; 32];
+        let socket = NoiseSocket::new(
+            Arc::new(TestRuntime),
+            Arc::new(DummyTransport),
+            NoiseCipher::new(&key).expect("32-byte key"),
+            NoiseCipher::new(&key).expect("32-byte key"),
+        )
+        .with_initial_buffered(bytes::Bytes::from_static(b"coalesced"));
+        assert_eq!(
+            socket.take_initial_buffered().as_deref(),
+            Some(b"coalesced".as_slice())
+        );
+        assert!(socket.take_initial_buffered().is_none());
+
+        let empty = NoiseSocket::new(
+            Arc::new(TestRuntime),
+            Arc::new(DummyTransport),
+            NoiseCipher::new(&key).expect("32-byte key"),
+            NoiseCipher::new(&key).expect("32-byte key"),
+        )
+        .with_initial_buffered(bytes::Bytes::new());
+        assert!(empty.take_initial_buffered().is_none());
     }
 
     #[tokio::test]
