@@ -3521,6 +3521,93 @@ async fn test_stream_error_503_keeps_reconnect() {
     );
 }
 
+/// A desynced read counter fails every frame, ping replies included. One
+/// failure must not disconnect (injected garbage is not a disconnect
+/// button, and the counter not advancing lets the next legitimate frame
+/// through), but a run of them recycles the connection instead of leaving
+/// a zombie that sends fine and decrypts nothing. Unauthenticated bytes
+/// also must not stamp receive activity, or the dead-socket watchdog
+/// never fires.
+#[tokio::test]
+async fn test_consecutive_decrypt_failures_recycle_the_connection() {
+    use crate::socket::NoiseSocket;
+    use wacore::handshake::NoiseCipher;
+
+    let client = create_offline_sync_test_client().await;
+    let key = [0u8; 32];
+    let noise_socket = NoiseSocket::new(
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        Arc::new(crate::transport::mock::MockTransport),
+        NoiseCipher::new(&key).unwrap(),
+        NoiseCipher::new(&key).unwrap(),
+    );
+    let shutdown = client.connection_shutdown_signal();
+    let mut decoder = wacore::framing::FrameDecoder::new();
+    let mut failures = 0u32;
+    let garbage = |count: usize| {
+        let mut wire = Vec::new();
+        for _ in 0..count {
+            wire.extend(wacore::framing::encode_frame(&[0xDE, 0xAD], None).unwrap());
+        }
+        bytes::Bytes::from(wire)
+    };
+
+    // Four in a row: still connected, and no activity was stamped.
+    let outcome = client
+        .process_received_data(
+            &mut decoder,
+            &noise_socket,
+            &shutdown,
+            &mut failures,
+            garbage(4),
+        )
+        .await;
+    assert!(matches!(outcome, Ok(None)), "below the threshold");
+    assert_eq!(failures, 4);
+    assert!(
+        client.stats.last_data_received().is_none(),
+        "unauthenticated bytes must not cancel the dead-socket watchdog"
+    );
+
+    // A legitimate frame resets the run and stamps activity. Its plaintext
+    // need not decode as a node; authentication is the proof of sync.
+    let cipher = NoiseCipher::new(&key).unwrap();
+    let mut packed = vec![0u8; 4];
+    cipher
+        .encrypt_in_place_with_counter(0, &mut packed)
+        .unwrap();
+    let outcome = client
+        .process_received_data(
+            &mut decoder,
+            &noise_socket,
+            &shutdown,
+            &mut failures,
+            bytes::Bytes::from(wacore::framing::encode_frame(&packed, None).unwrap()),
+        )
+        .await;
+    assert!(matches!(outcome, Ok(None)), "legitimate frame");
+    assert_eq!(failures, 0, "a success resets the consecutive run");
+    assert!(client.stats.last_data_received().is_some());
+
+    // Five in a row now declare the desync.
+    let outcome = client
+        .process_received_data(
+            &mut decoder,
+            &noise_socket,
+            &shutdown,
+            &mut failures,
+            garbage(5),
+        )
+        .await;
+    assert!(
+        matches!(
+            outcome,
+            Err(node_io::ReadLoopError::DecryptDesync(5))
+        ),
+        "threshold declares desync"
+    );
+}
+
 #[tokio::test]
 async fn test_stream_error_unknown_keeps_connection_alive() {
     // Unknown stream:error (no `code` attribute) must mirror whatsmeow's

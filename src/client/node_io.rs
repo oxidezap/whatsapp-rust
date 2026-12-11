@@ -41,6 +41,8 @@ pub(crate) enum ReadLoopError {
     Transport(DisconnectReason),
     #[error("transport event channel closed")]
     ChannelClosed,
+    #[error("{0} consecutive frames failed AEAD decryption; read counter desynced")]
+    DecryptDesync(u32),
 }
 
 impl std::fmt::Debug for ReadLoopError {
@@ -56,7 +58,9 @@ impl ReadLoopError {
     pub(crate) fn into_reason(self) -> DisconnectReason {
         match self {
             Self::Transport(reason) => reason,
-            Self::NotStarted(_) | Self::ChannelClosed => DisconnectReason::Unknown,
+            Self::NotStarted(_) | Self::ChannelClosed | Self::DecryptDesync(_) => {
+                DisconnectReason::Unknown
+            }
         }
     }
 }
@@ -70,6 +74,32 @@ enum FrameRoute {
     /// Not for a waiter, and plain: the caller's bytes are the node bytes.
     Untouched,
 }
+
+/// What one inbound frame became, split by whether it authenticated. The
+/// read loop needs the split: only an authenticated frame proves the stream
+/// is alive, and only an unauthenticated one counts toward the desync
+/// threshold.
+pub(crate) enum DecryptOutcome {
+    Node(wacore_binary::OwnedNodeRef),
+    /// Authenticated, but no node to dispatch (streamed to a waiter, or the
+    /// plaintext did not decode). The counter advanced; the stream is in sync.
+    Dropped,
+    /// AEAD failed. The counter deliberately does not advance, so a single
+    /// injected or corrupted frame cannot desync the legitimate stream.
+    Failed,
+}
+
+/// Consecutive AEAD failures that declare the read counter desynced and
+/// recycle the connection. Not one: a lone injected/corrupted frame must not
+/// be a disconnect button, and the counter not advancing on failure means
+/// the next legitimate frame still decrypts. Five in a row with no success
+/// between them is not injection noise — a lost legitimate frame (or a
+/// server-side desync) fails every frame after it, ping replies included, so
+/// a busy account trips this in milliseconds and a quiet one on its next
+/// few stanzas. Without a threshold that state is a zombie: sends keep
+/// working, nothing inbound ever decrypts, and the traffic itself used to
+/// keep resetting the dead-socket watchdog.
+const MAX_CONSECUTIVE_DECRYPT_FAILURES: u32 = 5;
 
 /// Borrows instead of taking `ValueRef::to_jid`'s owned `Jid`: this runs once
 /// per inbound stanza.
@@ -159,7 +189,10 @@ impl Client {
             .stats
             .last_data_received()
             .is_some_and(|last| now.saturating_duration_since(last) >= IDLE_BUFFER_GAP);
-        self.stats.mark_recv_activity_at(now);
+        // No activity stamp here: bytes that never authenticate must not
+        // cancel the dead-socket watchdog. `process_received_data` stamps on
+        // the first frame that decrypts, as WA Web cancels its timer only
+        // once a stanza parses.
         let bytes = data.len();
         if idle {
             decoder.feed_owned_after_idle(data);
@@ -384,10 +417,17 @@ impl Client {
         // Bytes that arrived coalesced with the ServerHello were read by the
         // handshake, before this loop existed. They are the stream's first
         // frames, ahead of anything the transport delivers next.
+        let mut consecutive_decrypt_failures: u32 = 0;
         if let Some(buffered) = noise_socket.take_initial_buffered()
             && let Some(exit) = self
-                .process_received_data(&mut frame_decoder, &noise_socket, &shutdown, buffered)
-                .await
+                .process_received_data(
+                    &mut frame_decoder,
+                    &noise_socket,
+                    &shutdown,
+                    &mut consecutive_decrypt_failures,
+                    buffered,
+                )
+                .await?
         {
             return Ok(exit);
         }
@@ -406,9 +446,10 @@ impl Client {
                                         &mut frame_decoder,
                                         &noise_socket,
                                         &shutdown,
+                                        &mut consecutive_decrypt_failures,
                                         data,
                                     )
-                                    .await
+                                    .await?
                                 {
                                     return Ok(exit);
                                 }
@@ -453,14 +494,16 @@ impl Client {
 
     /// Feed one transport read through the frame decoder and process every
     /// complete frame in it. Returns the loop exit when processing signalled
-    /// an expected disconnect mid-batch.
+    /// an expected disconnect mid-batch, and an error when consecutive AEAD
+    /// failures declare the read counter desynced.
     pub(crate) async fn process_received_data(
         self: &Arc<Self>,
         frame_decoder: &mut wacore::framing::FrameDecoder,
         noise_socket: &NoiseSocket,
         shutdown: &wacore::runtime::ShutdownSignal,
+        consecutive_decrypt_failures: &mut u32,
         data: bytes::Bytes,
-    ) -> Option<ReadLoopExit> {
+    ) -> Result<Option<ReadLoopExit>, ReadLoopError> {
         // Consumed here, before any await below: a read the transport still
         // shares is copied and released, so the node processed further down
         // never keeps a second copy of its bytes alive; a read the transport
@@ -470,16 +513,50 @@ impl Client {
         // Frame decryption must be sequential (noise protocol counter), but
         // node processing spawns concurrently after decryption.
         let mut frames_in_batch: u32 = 0;
+        let mut authenticated = false;
         while let Some(encrypted_frame) = frame_decoder.decode_frame() {
-            if let Some(node) = self.decrypt_frame(noise_socket, encrypted_frame) {
-                if self.processes_inline(node.get()) {
-                    self.process_decrypted_node_scoped(node, shutdown).await;
-                } else {
-                    let client = self.clone();
-                    let shutdown = shutdown.clone();
-                    self.runtime.spawn_detached(Box::pin(async move {
-                        client.process_decrypted_node_scoped(node, &shutdown).await;
-                    }));
+            match self.decrypt_frame(noise_socket, encrypted_frame) {
+                DecryptOutcome::Node(node) => {
+                    *consecutive_decrypt_failures = 0;
+                    if !authenticated {
+                        authenticated = true;
+                        self.stats
+                            .mark_recv_activity_at(self.runtime.monotonic_time());
+                    }
+                    if self.processes_inline(node.get()) {
+                        self.process_decrypted_node_scoped(node, shutdown).await;
+                    } else {
+                        let client = self.clone();
+                        let shutdown = shutdown.clone();
+                        self.runtime.spawn_detached(Box::pin(async move {
+                            client.process_decrypted_node_scoped(node, &shutdown).await;
+                        }));
+                    }
+                }
+                DecryptOutcome::Dropped => {
+                    *consecutive_decrypt_failures = 0;
+                    if !authenticated {
+                        authenticated = true;
+                        self.stats
+                            .mark_recv_activity_at(self.runtime.monotonic_time());
+                    }
+                }
+                DecryptOutcome::Failed => {
+                    *consecutive_decrypt_failures += 1;
+                    if *consecutive_decrypt_failures >= MAX_CONSECUTIVE_DECRYPT_FAILURES {
+                        log::error!(
+                            target: "Client/Recv",
+                            "{} consecutive frames failed AEAD decryption; recycling the connection",
+                            consecutive_decrypt_failures,
+                        );
+                        self.stats.record_recv_batch_authenticated_with(
+                            wire_bytes,
+                            frames_in_batch + 1,
+                            authenticated,
+                            || self.runtime.monotonic_time(),
+                        );
+                        return Err(ReadLoopError::DecryptDesync(*consecutive_decrypt_failures));
+                    }
                 }
             }
 
@@ -490,11 +567,13 @@ impl Client {
                 );
                 // The batch (this frame included — its counter increment is
                 // below) must not vanish from the wire counters on this exit path.
-                self.stats
-                    .record_recv_batch_with(wire_bytes, frames_in_batch + 1, || {
-                        self.runtime.monotonic_time()
-                    });
-                return Some(ReadLoopExit::Expected);
+                self.stats.record_recv_batch_authenticated_with(
+                    wire_bytes,
+                    frames_in_batch + 1,
+                    authenticated,
+                    || self.runtime.monotonic_time(),
+                );
+                return Ok(Some(ReadLoopExit::Expected));
             }
 
             // Cooperative yield — frequency and behavior are runtime-defined.
@@ -510,11 +589,13 @@ impl Client {
         // keepalive loop sees the batch completion time, not just the arrival
         // time. Prevents stale reads when a large batch (e.g. offline sync)
         // takes seconds to drain.
-        self.stats
-            .record_recv_batch_with(wire_bytes, frames_in_batch, || {
-                self.runtime.monotonic_time()
-            });
-        None
+        self.stats.record_recv_batch_authenticated_with(
+            wire_bytes,
+            frames_in_batch,
+            authenticated,
+            || self.runtime.monotonic_time(),
+        );
+        Ok(None)
     }
 
     /// Decrypt a frame and return the parsed node as a zero-copy OwnedNodeRef.
@@ -527,12 +608,12 @@ impl Client {
         &self,
         noise_socket: &NoiseSocket,
         encrypted_frame: bytes::BytesMut,
-    ) -> Option<wacore_binary::OwnedNodeRef> {
+    ) -> DecryptOutcome {
         let decrypted_payload = match noise_socket.decrypt_frame(encrypted_frame) {
             Ok(p) => p,
             Err(e) => {
                 log::error!("Failed to decrypt frame: {e}");
-                return None;
+                return DecryptOutcome::Failed;
             }
         };
 
@@ -544,20 +625,20 @@ impl Client {
             && !self.raw_node_forwarding_enabled()
         {
             match self.route_frame_to_stream(&decrypted_payload) {
-                Ok(FrameRoute::Streamed) => return None,
+                Ok(FrameRoute::Streamed) => return DecryptOutcome::Dropped,
                 Ok(FrameRoute::Inflated(node_bytes)) => {
                     return match wacore_binary::OwnedNodeRef::new(node_bytes) {
-                        Ok(owned) => Some(owned),
+                        Ok(owned) => DecryptOutcome::Node(owned),
                         Err(e) => {
                             log::warn!(target: "Client/Recv", "Failed to unmarshal node: {e}");
-                            None
+                            DecryptOutcome::Dropped
                         }
                     };
                 }
                 Ok(FrameRoute::Untouched) => {}
                 Err(e) => {
                     log::warn!(target: "Client/Recv", "Failed to decode frame: {e}");
-                    return None;
+                    return DecryptOutcome::Dropped;
                 }
             }
         }
@@ -566,15 +647,15 @@ impl Client {
             Ok(data) => data,
             Err(e) => {
                 log::warn!(target: "Client/Recv", "Failed to decompress frame: {e}");
-                return None;
+                return DecryptOutcome::Dropped;
             }
         };
 
         match wacore_binary::OwnedNodeRef::new(buffer) {
-            Ok(owned) => Some(owned),
+            Ok(owned) => DecryptOutcome::Node(owned),
             Err(e) => {
                 log::warn!(target: "Client/Recv", "Failed to unmarshal node: {e}");
-                None
+                DecryptOutcome::Dropped
             }
         }
     }
