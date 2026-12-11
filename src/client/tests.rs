@@ -3560,7 +3560,7 @@ async fn test_stream_error_500_closes_and_429_penalty_dedupes_per_generation() {
         before + 5,
         "repeated 429 on one connection pays the penalty once"
     );
-    // Authentication on the next connection clears the penalty, re-arming it.
+    // The next attempt re-arms the rate-limit steps (begin_attempt).
     client.set_backoff_penalty_for_test(false, Ordering::Relaxed);
     client.handle_stream_error(&node.as_node_ref()).await;
     assert_eq!(
