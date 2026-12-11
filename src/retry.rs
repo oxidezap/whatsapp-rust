@@ -43,7 +43,6 @@ use wacore::protocol::retry::{
 };
 
 pub(crate) use wacore::session_engine::retry::RetransmissionRoute;
-use wacore::session_engine::retry::RetryKeyOrder;
 
 #[derive(thiserror::Error)]
 pub(crate) enum RetryPrepareError {
@@ -1734,25 +1733,10 @@ impl Client {
             return Ok(());
         }
 
-        // Direct is the only route the lookup can still re-address. Install
-        // the retry keys here, but defer sender-key repair until after reading
-        // the cached message: history bundles were sent pairwise.
-        let (lookup, settled_jid) = match admission.admitted() {
-            RetryKeyOrder::AfterLookup(lookup) => (lookup, None),
-            RetryKeyOrder::BeforeLookup(keys) => {
-                let jid = self
-                    .resolve_retransmission_encryption_jid(route, &info.requester)
-                    .await?;
-                if self
-                    .install_retry_key_bundle(&info, &jid, nr, is_peer)
-                    .await
-                    .is_none()
-                {
-                    return Ok(());
-                }
-                (keys.installed(), Some(jid))
-            }
-        };
+        // Lookup before any repair: the aggregate rate cap below must be
+        // spent only on receipts that will actually resend, and it must
+        // gate every destructive repair step after it.
+        let lookup = admission.admitted();
 
         let Some((record, alt_chat)) = self
             .lookup_retry_record(&info.chat, &message_id, false)
@@ -1764,10 +1748,22 @@ impl Client {
             // IDs fail closed toward the ordinary repair path.
             let is_history_bundle = self.history_payload_kind(&info.chat, &message_id)
                 == Some(HistoryPayloadKind::Bundle);
-            if lookup.repair_missing_sender_key(is_history_bundle)
-                && let Some(jid) = settled_jid.as_ref()
-            {
-                self.mark_requester_for_fresh_skdm(&info, jid).await;
+            // No resend follows a miss, so no rate budget is spent; the
+            // bundle install and fresh-SKDM mark are the only repair left.
+            if lookup.install_missing_keys() {
+                let jid = self
+                    .resolve_retransmission_encryption_jid(route, &info.requester)
+                    .await?;
+                if self
+                    .install_retry_key_bundle(&info, &jid, nr, is_peer)
+                    .await
+                    .is_none()
+                {
+                    return Ok(());
+                }
+                if lookup.repair_missing_sender_key(is_history_bundle) {
+                    self.mark_requester_for_fresh_skdm(&info, &jid).await;
+                }
             }
             log::debug!(
                 "Ignoring retry for message {message_id}: already handled or not found in cache.",
@@ -1824,9 +1820,7 @@ impl Client {
         // resolve_encryption_jid (which would map back to the primary namespace).
         // WA Web: `e.from.isBot() ? (p = e.from) : (p = d.isLid() ? toLid(e.from) : toPn(e.from))`
         // Bots skip namespace normalization (WAWebHandleRetryRequest:311-312).
-        let resolved_jid = if let Some(jid) = settled_jid {
-            jid
-        } else if let Some(alt_chat) = alt_chat
+        let resolved_jid = if let Some(alt_chat) = alt_chat
             && !info.is_bot
         {
             let requester = &info.requester;
@@ -1846,8 +1840,43 @@ impl Client {
         let scheduled = record.scheduled.map(|retry| retry.kind);
         let original_msg = record.message;
         let is_history_bundle = !original_msg.message_history_bundle.is_unset();
-        let repair = lookup.found(is_history_bundle);
-        if repair.refresh_sender_key() {
+        // Aggregate per-chat cap on every route, spent only now that the
+        // message is known to exist and before install, the fresh-SKDM
+        // mark, rotation, reconcile or session deletion can mutate state
+        // for a resend that will not happen. A throttled requester retries
+        // with a higher count and is repaired once the bucket refills.
+        let rate_admission = lookup.found(is_history_bundle);
+        if !self
+            .resend_rate_limiter
+            .try_acquire_with_clock(&info.chat, || self.runtime.monotonic_time())
+            .await
+        {
+            debug!(
+                "Throttling resend of {} to {}: per-chat resend rate cap reached",
+                ObservedId::new(&message_id),
+                info.chat.observe()
+            );
+            return Ok(());
+        }
+        let session_repair = rate_admission.admitted();
+
+        // Install only after rate admission, on every route. The installed
+        // policy is honored on direct receipts; group-like routes resend
+        // classic, as they did when they installed before the lookup.
+        let Some(installed_policy) = self
+            .install_retry_key_bundle(&info, &resolved_jid, nr, is_peer)
+            .await
+        else {
+            return Ok(());
+        };
+        let mut session_policy = if matches!(route, RetransmissionRoute::Direct) {
+            installed_policy
+        } else {
+            RetrySessionPolicy::Classic
+        };
+        // Publish cold only once the session can carry the SKDM: the mark
+        // waits on the distribution guard, the install above does not.
+        if session_repair.refresh_sender_key() {
             self.mark_requester_for_fresh_skdm(&info, &resolved_jid)
                 .await;
         }
@@ -1874,7 +1903,7 @@ impl Client {
         // force full sender key rotation by clearing all sender key device tracking.
         // This is separate from updateLocalSignalSession and specific to group retries.
         let mut rotated_sender_key = false;
-        if repair.rotate_sender_key(info.requester.is_lid(), false) {
+        if session_repair.rotate_sender_key(info.requester.is_lid(), false) {
             let group_jid = info.chat.to_string();
             let is_known_participant = cached_group_info
                 .as_ref()
@@ -1932,19 +1961,6 @@ impl Client {
                 .await;
         }
 
-        // Direct only: every other route installed before the lookup.
-        let mut session_policy = if repair.install_keys_after_lookup() {
-            let Some(policy) = self
-                .install_retry_key_bundle(&info, &resolved_jid, nr, is_peer)
-                .await
-            else {
-                return Ok(());
-            };
-            policy
-        } else {
-            RetrySessionPolicy::Classic
-        };
-        let reconciliation = repair.keys_ready();
         self.reconcile_retry_session(&resolved_jid, &message_id, retry_count, nr, session_policy)
             .await;
 
@@ -1994,23 +2010,6 @@ impl Client {
             }
         }
 
-        // Bound aggregate resends per chat on every route, in addition to the
-        // per-message retry count. A new message id must not reset this budget.
-        let rate_admission = reconciliation.reconciled();
-        if rate_admission.rate_limit_applies()
-            && !self
-                .resend_rate_limiter
-                .try_acquire_with_clock(&info.chat, || self.runtime.monotonic_time())
-                .await
-        {
-            debug!(
-                "Throttling resend of {} to {}: per-chat resend rate cap reached",
-                ObservedId::new(&message_id),
-                info.chat.observe()
-            );
-            return Ok(());
-        }
-
         info!(
             "Resending message {} to {} (retry #{})",
             ObservedId::new(&message_id),
@@ -2018,7 +2017,7 @@ impl Client {
             retry_count
         );
 
-        let route = rate_admission.admitted().route();
+        let route = session_repair.reconciled().route();
         let wire_requester = if matches!(route, RetransmissionRoute::Direct) {
             info.original_from
         } else {
@@ -2595,7 +2594,7 @@ impl Client {
     /// The rest of WAWebUpdateLocalSignalSession
     /// (`WAWeb/Update/LocalSignalSession.js`); its leading `markForgetSenderKey`
     /// is hoisted into `mark_requester_for_fresh_skdm`. The routine is split in
-    /// two so only the non-destructive half can precede the message lookup:
+    /// two so the destructive half stays behind the rate cap:
     ///
     ///   1. processKeyBundle if `<keys>` present — [`Self::install_retry_key_bundle`]
     ///   2. If no bundle AND stored regId differs → delete session
@@ -5036,6 +5035,69 @@ mod tests {
         );
     }
 
+    /// Status resends pay the same aggregate cap as group and direct: the
+    /// whole audience shares the one `status@broadcast` bucket.
+    #[tokio::test]
+    async fn handle_retry_receipt_drops_throttled_status_resend() {
+        let client = retry_repair_client("retry_status_throttled").await;
+        let status = Jid::status_broadcast();
+        let participant: Jid = "555000222@lid".parse().unwrap();
+        client
+            .add_recent_message(&status, "STATUSRL001", &hello(), None)
+            .await;
+        drain_resend_limiter(&client, &status).await;
+
+        drive_retry(
+            &client,
+            &status,
+            Some(&participant),
+            "STATUSRL001",
+            "1",
+            false,
+            [],
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.stats().resends_throttled, 1);
+        assert!(
+            client
+                .peek_recent_message(&status, "STATUSRL001")
+                .await
+                .is_some(),
+            "throttling keeps the status cached for the device's re-request"
+        );
+    }
+
+    /// A throttled receipt runs no repair: its key bundle must not install a
+    /// session for a resend that will not happen.
+    #[tokio::test]
+    async fn throttled_retry_installs_no_key_bundle() {
+        let client = retry_repair_client("retry_throttled_no_install").await;
+        let group: Jid = "120363021033254962@g.us".parse().unwrap();
+        let participant: Jid = "555000333@lid".parse().unwrap();
+        client
+            .add_recent_message(&group, "THROTTLEKEYS001", &hello(), None)
+            .await;
+        drain_resend_limiter(&client, &group).await;
+
+        drive_retry(
+            &client,
+            &group,
+            Some(&participant),
+            "THROTTLEKEYS001",
+            "2",
+            false,
+            retry_key_bundle_children(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.stats().resends_throttled, 1);
+        assert!(
+            !has_session(&client, &participant).await,
+            "the rate cap precedes key installation"
+        );
+    }
+
     /// L1 recent-message cache enabled, matching the shape the retry path is
     /// tuned for (the default is DB-only).
     async fn retry_repair_client(name: &str) -> Arc<Client> {
@@ -5105,9 +5167,9 @@ mod tests {
         client.handle_retry_receipt(&receipt, &node_ref).await
     }
 
-    /// Drives one inbound group retry receipt with the per-chat resend limiter
-    /// already drained, so every repair stage runs and the handler returns
-    /// before it reaches the transport.
+    /// Drives one inbound group retry receipt through repair. The resend
+    /// itself has no transport to reach, so its error is ignored; callers
+    /// assert the repair state.
     async fn drive_group_retry(
         client: &Arc<Client>,
         group: &Jid,
@@ -5129,8 +5191,7 @@ mod tests {
         offline: bool,
     ) {
         let participant: Jid = participant.parse().unwrap();
-        drain_resend_limiter(client, group).await;
-        drive_retry(
+        let _ = drive_retry(
             client,
             group,
             Some(&participant),
@@ -5139,8 +5200,7 @@ mod tests {
             offline,
             [],
         )
-        .await
-        .unwrap();
+        .await;
     }
 
     /// The per-chat resend cap, spent, so a group retry returns at the throttle
@@ -6697,8 +6757,7 @@ mod tests {
         participant: &Jid,
         msg_id: &str,
     ) {
-        drain_resend_limiter(client, group).await;
-        drive_retry(
+        let _ = drive_retry(
             client,
             group,
             Some(participant),
@@ -6707,8 +6766,7 @@ mod tests {
             false,
             retry_key_bundle_children(),
         )
-        .await
-        .unwrap();
+        .await;
     }
 
     /// Reading the session outside the per-peer lock let a concurrent resend
@@ -7408,7 +7466,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_participant_rotation_is_durable_before_throttled_return() {
+    async fn unknown_participant_rotation_is_durable_before_the_resend() {
         use wacore::libsignal::protocol::{SENDERKEY_MESSAGE_CURRENT_VERSION, SenderKeyRecord};
         use wacore::libsignal::store::sender_key_name::SenderKeyName;
         use wacore_binary::builder::NodeBuilder;
@@ -7480,9 +7538,6 @@ mod tests {
                 None,
             )
             .await;
-        client.set_resend_rate_limit(1, 0);
-        assert!(client.resend_rate_limiter.try_acquire(&group).await);
-
         let requester: Jid = "15551234002@s.whatsapp.net".parse().unwrap();
         let node = NodeBuilder::new("receipt")
             .attr("participant", &requester)
@@ -7505,17 +7560,14 @@ mod tests {
             .offline(false)
             .build();
 
-        client
-            .handle_retry_receipt(&receipt, &node_ref)
-            .await
-            .unwrap();
+        let _ = client.handle_retry_receipt(&receipt, &node_ref).await;
         assert!(
             backend
                 .get_sender_key(sender_key_name.cache_key())
                 .await
                 .unwrap()
                 .is_none(),
-            "early retry return must not leave the retired key durable"
+            "rotation must not leave the retired key durable"
         );
     }
 

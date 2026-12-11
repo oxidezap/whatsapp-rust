@@ -18,27 +18,33 @@ impl RetransmissionRoute {
     }
 }
 
+/// Stage order for one retry receipt, enforced by construction:
+/// admission → message lookup → aggregate rate cap → session repair
+/// (key install, sender-key mark, rotation, reconcile, delete) → resend.
+///
+/// The rate cap sits before every repair step, so a throttled receipt
+/// leaves the session and the sender-key tracking exactly as it found
+/// them; the lookup sits before the cap, so a receipt for a missing
+/// message spends no budget. Install precedes the fresh-SKDM mark: the
+/// mark publishes the device cold under the distribution guard, and a
+/// send holding that guard must never see a cold device whose session
+/// cannot carry the SKDM yet. A missing message keeps install-then-mark
+/// without the cap, because no resend follows and the bundle is the only
+/// repair available.
 #[must_use]
 pub struct RetryAdmission(RetransmissionRoute);
-
-pub enum RetryKeyOrder {
-    BeforeLookup(InstallBeforeLookup),
-    AfterLookup(RetryLookup),
-}
-
-#[must_use]
-pub struct InstallBeforeLookup(RetransmissionRoute);
 #[must_use]
 pub struct RetryLookup(RetransmissionRoute);
 #[must_use]
-pub struct RetryRepair {
+pub struct RetryRateAdmission {
     route: RetransmissionRoute,
     history_bundle: bool,
 }
 #[must_use]
-pub struct RetryReconciliation(RetransmissionRoute);
-#[must_use]
-pub struct RetryRateAdmission(RetransmissionRoute);
+pub struct RetrySessionRepair {
+    route: RetransmissionRoute,
+    history_bundle: bool,
+}
 #[must_use]
 pub struct RetryPublication(RetransmissionRoute);
 
@@ -47,34 +53,41 @@ impl RetryAdmission {
         self.0.uses_sender_key() && !own_device
     }
 
-    pub fn admitted(self) -> RetryKeyOrder {
-        match self.0 {
-            RetransmissionRoute::Direct => RetryKeyOrder::AfterLookup(RetryLookup(self.0)),
-            _ => RetryKeyOrder::BeforeLookup(InstallBeforeLookup(self.0)),
-        }
-    }
-}
-
-impl InstallBeforeLookup {
-    pub fn installed(self) -> RetryLookup {
+    pub fn admitted(self) -> RetryLookup {
         RetryLookup(self.0)
     }
 }
 
 impl RetryLookup {
-    pub fn repair_missing_sender_key(self, known_history_bundle: bool) -> bool {
+    pub fn repair_missing_sender_key(&self, known_history_bundle: bool) -> bool {
         self.0.uses_sender_key() && !known_history_bundle
     }
 
-    pub fn found(self, history_bundle: bool) -> RetryRepair {
-        RetryRepair {
+    /// Whether a cache miss still installs the retry key bundle. Direct
+    /// receipts never did: their lookup can re-address the chat, and a miss
+    /// has no settled session to repair.
+    pub fn install_missing_keys(&self) -> bool {
+        self.0 != RetransmissionRoute::Direct
+    }
+
+    pub fn found(self, history_bundle: bool) -> RetryRateAdmission {
+        RetryRateAdmission {
             route: self.0,
             history_bundle,
         }
     }
 }
 
-impl RetryRepair {
+impl RetryRateAdmission {
+    pub fn admitted(self) -> RetrySessionRepair {
+        RetrySessionRepair {
+            route: self.route,
+            history_bundle: self.history_bundle,
+        }
+    }
+}
+
+impl RetrySessionRepair {
     pub fn refresh_sender_key(&self) -> bool {
         self.route.uses_sender_key() && !self.history_bundle
     }
@@ -86,31 +99,8 @@ impl RetryRepair {
             && !participant_known
     }
 
-    pub fn install_keys_after_lookup(&self) -> bool {
-        self.route == RetransmissionRoute::Direct
-    }
-
-    pub fn keys_ready(self) -> RetryReconciliation {
-        RetryReconciliation(self.route)
-    }
-}
-
-impl RetryReconciliation {
-    pub fn reconciled(self) -> RetryRateAdmission {
-        RetryRateAdmission(self.0)
-    }
-}
-
-impl RetryRateAdmission {
-    pub fn rate_limit_applies(&self) -> bool {
-        // Every route pays the aggregate per-chat cap: status and broadcast
-        // lists fan out to an audience, so exempting them left the widest
-        // resend surface unbounded (status aggregates under its one
-        // `status@broadcast` bucket).
-        true
-    }
-    pub fn admitted(self) -> RetryPublication {
-        RetryPublication(self.0)
+    pub fn reconciled(self) -> RetryPublication {
+        RetryPublication(self.route)
     }
 }
 
@@ -124,14 +114,16 @@ impl RetryPublication {
 mod tests {
     use super::*;
 
+    const ROUTES: [RetransmissionRoute; 4] = [
+        RetransmissionRoute::Direct,
+        RetransmissionRoute::Group,
+        RetransmissionRoute::Status,
+        RetransmissionRoute::BroadcastList,
+    ];
+
     #[test]
     fn unknown_devices_are_rejected_for_every_route() {
-        for route in [
-            RetransmissionRoute::Direct,
-            RetransmissionRoute::Group,
-            RetransmissionRoute::Status,
-            RetransmissionRoute::BroadcastList,
-        ] {
+        for route in ROUTES {
             assert!(route.device_checked(false, false).is_none());
             assert!(route.device_checked(false, true).is_none());
             assert!(route.device_checked(true, false).is_some());
@@ -139,81 +131,48 @@ mod tests {
     }
 
     fn lookup(route: RetransmissionRoute) -> RetryLookup {
-        match route.device_checked(true, false).unwrap().admitted() {
-            RetryKeyOrder::BeforeLookup(keys) => keys.installed(),
-            RetryKeyOrder::AfterLookup(lookup) => lookup,
-        }
+        route.device_checked(true, false).unwrap().admitted()
     }
 
     #[test]
-    fn direct_keys_follow_lookup_and_other_routes_install_before_it() {
-        assert!(matches!(
-            RetransmissionRoute::Direct
-                .device_checked(true, true)
-                .unwrap()
-                .admitted(),
-            RetryKeyOrder::AfterLookup(_)
-        ));
-        for route in [
-            RetransmissionRoute::Group,
-            RetransmissionRoute::Status,
-            RetransmissionRoute::BroadcastList,
-        ] {
-            assert!(matches!(
-                route.device_checked(true, true).unwrap().admitted(),
-                RetryKeyOrder::BeforeLookup(_)
-            ));
+    fn missing_message_installs_keys_except_on_direct() {
+        for route in ROUTES {
+            assert_eq!(
+                lookup(route).install_missing_keys(),
+                route != RetransmissionRoute::Direct,
+                "{route:?}"
+            );
         }
-        assert!(
-            lookup(RetransmissionRoute::Direct)
-                .found(false)
-                .install_keys_after_lookup()
-        );
     }
 
     #[test]
     fn history_bundles_never_trigger_sender_key_repairs() {
         for route in [RetransmissionRoute::Group, RetransmissionRoute::Status] {
             assert!(!lookup(route).repair_missing_sender_key(true));
-            let repair = lookup(route).found(true);
-            assert!(!repair.refresh_sender_key());
-            assert!(!repair.rotate_sender_key(false, false));
-            assert!(lookup(route).found(false).refresh_sender_key());
+            let session = lookup(route).found(true).admitted();
+            assert!(!session.refresh_sender_key());
+            assert!(!session.rotate_sender_key(false, false));
+            assert!(lookup(route).found(false).admitted().refresh_sender_key());
         }
     }
 
     #[test]
-    fn rotation_is_group_only_and_every_route_is_rate_limited() {
-        for route in [
-            RetransmissionRoute::Direct,
-            RetransmissionRoute::Group,
-            RetransmissionRoute::Status,
-            RetransmissionRoute::BroadcastList,
-        ] {
-            let repair = lookup(route).found(false);
+    fn rotation_is_group_only_after_rate_admission() {
+        for route in ROUTES {
+            let session = lookup(route).found(false).admitted();
             assert_eq!(
-                repair.rotate_sender_key(false, false),
+                session.rotate_sender_key(false, false),
                 route == RetransmissionRoute::Group
             );
-            assert!(!repair.rotate_sender_key(true, false));
-            assert!(!repair.rotate_sender_key(false, true));
-            let rate = repair.keys_ready().reconciled();
-            assert!(
-                rate.rate_limit_applies(),
-                "{route:?} pays the aggregate cap"
-            );
-            assert_eq!(rate.admitted().route(), route);
+            assert!(!session.rotate_sender_key(true, false));
+            assert!(!session.rotate_sender_key(false, true));
+            assert_eq!(session.reconciled().route(), route);
         }
     }
 
     #[test]
     fn own_devices_and_direct_messages_bypass_operator_throttling() {
-        for route in [
-            RetransmissionRoute::Direct,
-            RetransmissionRoute::Group,
-            RetransmissionRoute::Status,
-            RetransmissionRoute::BroadcastList,
-        ] {
+        for route in ROUTES {
             let admission = route.device_checked(true, false).unwrap();
             assert!(!admission.operator_policy_applies(true));
             assert_eq!(

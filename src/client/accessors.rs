@@ -323,8 +323,8 @@ impl Client {
     /// Outbound resends to a chat are bounded by a token bucket: `burst` is the
     /// instantaneous allowance and `refill_per_min` the sustained ceiling per
     /// chat. This caps the aggregate resend rate that WhatsApp's anti-abuse
-    /// penalizes during a PN to LID migration fan-out, while throttled devices
-    /// still recover via the fresh-SKDM mark. A `burst` of 0 disables the limiter.
+    /// penalizes during a PN to LID migration fan-out. A throttled device
+    /// retries with a higher count and is repaired once the bucket refills. A `burst` of 0 disables the limiter.
     ///
     /// Takes effect on each chat's next retry; a lowered `burst` clamps a live
     /// bucket on its next access.
