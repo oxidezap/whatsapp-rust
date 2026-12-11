@@ -3889,10 +3889,24 @@ impl Client {
                             // is stored. Commit it directly instead of recursively
                             // replaying the raw entry that is currently being prepared.
                             // Same establishment as live prepare: only a
-                            // secret edit that actually decrypted claims
-                            // validation, never the carrier's shape.
-                            let secret_validated =
-                                edit_revoke::secret_edit_validated(&msg, decrypted.is_some());
+                            // secret edit whose inner key names the
+                            // authenticated target claims validation, never
+                            // the carrier's shape alone.
+                            let secret_validated = match &decrypted {
+                                Some(inner) => {
+                                    let device = self.persistence_manager.get_device_snapshot();
+                                    matches!(
+                                        edit_revoke::secret_edit_verdict(
+                                            &msg,
+                                            Some(inner),
+                                            info,
+                                            [device.pn.as_ref(), device.lid.as_ref()],
+                                        ),
+                                        edit_revoke::SecretEditVerdict::Validated
+                                    )
+                                }
+                                None => false,
+                            };
                             let edit_origin = edit_revoke::established_origin(
                                 decrypted.as_deref().unwrap_or(&msg),
                                 secret_validated,
@@ -3914,6 +3928,7 @@ impl Client {
                                         receipt: receipt.clone(),
                                         storage_sender: None,
                                         consumer_claimed: true,
+                                        receipt_pending: false,
                                     },
                                     app_state_key_share_job.is_some(),
                                 )

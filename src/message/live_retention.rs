@@ -105,6 +105,7 @@ struct RetainedDelivery {
     receipt: Option<Arc<ReceiptScope>>,
     storage_sender: Option<Arc<str>>,
     consumer_claimed: bool,
+    receipt_pending: bool,
 }
 
 impl Clone for RetainedDelivery {
@@ -124,6 +125,7 @@ impl Clone for RetainedDelivery {
             receipt: self.receipt.clone(),
             storage_sender: self.storage_sender.clone(),
             consumer_claimed: self.consumer_claimed,
+            receipt_pending: self.receipt_pending,
         }
     }
 }
@@ -159,6 +161,7 @@ impl RetainedDelivery {
             receipt: item.receipt.clone(),
             storage_sender: item.storage_sender.clone(),
             consumer_claimed: item.consumer_claimed,
+            receipt_pending: item.receipt_pending,
         }
     }
 
@@ -192,6 +195,7 @@ impl RetainedDelivery {
         item.retention = Some(Arc::clone(&self.retention));
         item.storage_sender = self.storage_sender.clone();
         item.consumer_claimed = self.consumer_claimed;
+        item.receipt_pending = self.receipt_pending;
         Ok(item)
     }
 
@@ -259,6 +263,12 @@ struct ReceiptState {
     failed: bool,
     requested: bool,
     sent: bool,
+    // Consumer deliveries of this stanza whose commit has not landed. A
+    // protocol-only sibling (rejected edit, SKDM) may request the stanza's
+    // ack, but the ack covers the whole stanza: it stays blocked until
+    // every counted delivery commits, or a crash between ack and commit
+    // loses a valid sibling the server will never redeliver.
+    pending: usize,
     // A queued replay may use an older producer origin with this arrival's
     // metadata. Capture its admission in the delivery before the producer
     // releases it; a receipt scope alone does not own resident payload data.
@@ -285,14 +295,53 @@ impl ReceiptScope {
     pub fn admission(&self) -> Option<Arc<Charge>> {
         lock(&self.state).charge.upgrade()
     }
+    /// Claim the stanza's ack for the caller to send now, if every gate
+    /// has cleared: producer finished, a request recorded, no failed or
+    /// still-uncommitted sibling, and not already sent.
+    fn claim_send(state: &mut ReceiptState) -> bool {
+        if state.failed || !state.closed || !state.requested || state.sent || state.pending > 0 {
+            return false;
+        }
+        state.sent = true;
+        true
+    }
+
+    /// Record an ack request that carries no consumer delivery of its own.
+    /// Returns whether the caller must still wait (producer open, sibling
+    /// uncommitted, failed, or already sent); `false` means send now.
     pub fn defer(&self) -> bool {
         let mut state = lock(&self.state);
         state.requested = true;
-        if state.failed || !state.closed || state.sent {
-            return true;
-        }
-        state.sent = true;
-        false
+        !Self::claim_send(&mut state)
+    }
+
+    pub fn delivery_started(&self) {
+        lock(&self.state).pending += 1;
+    }
+
+    /// A counted delivery committed. `acknowledge` records its ack
+    /// request; either way releasing the last pending count may unblock
+    /// an earlier protocol-only request. Returns send-now.
+    pub fn delivery_committed(&self, acknowledge: bool) -> bool {
+        let mut state = lock(&self.state);
+        state.pending = state.pending.saturating_sub(1);
+        state.requested |= acknowledge;
+        Self::claim_send(&mut state)
+    }
+
+    /// A counted delivery merged into an identical queued entry, which
+    /// still holds its own count; only this duplicate's count releases.
+    pub fn delivery_merged(&self) {
+        let mut state = lock(&self.state);
+        state.pending = state.pending.saturating_sub(1);
+    }
+
+    /// A counted delivery was dropped uncommitted (teardown); its stanza
+    /// must stay unacked for redelivery.
+    pub fn delivery_dropped(&self) {
+        let mut state = lock(&self.state);
+        state.pending = state.pending.saturating_sub(1);
+        state.failed = true;
     }
 }
 // The active producer owns its receipt envelope. Detached/resident delivery
@@ -306,11 +355,7 @@ impl ReceiptProducer {
     pub fn finish(&self) -> bool {
         let mut state = lock(&self.0.state);
         state.closed = true;
-        if !state.failed && state.requested && !state.sent {
-            state.sent = true;
-            return true;
-        }
-        false
+        ReceiptScope::claim_send(&mut state)
     }
 }
 impl Drop for ReceiptProducer {
@@ -513,8 +558,23 @@ impl LiveRetention {
             item.retention =
                 origin_charge.or_else(|| item.receipt.as_ref().and_then(|scope| scope.admission()));
         }
+        // Count before retaining so the retained copy carries the flag its
+        // replay releases; a refused admission releases the count here.
+        if !item.receipt_pending
+            && let Some(scope) = &item.receipt
+        {
+            scope.delivery_started();
+            item.receipt_pending = true;
+        }
         if !draining || admitted_origin {
-            return self.retain(item).map(Some);
+            return self.retain(item).map(Some).inspect_err(|_| {
+                if item.receipt_pending
+                    && let Some(scope) = &item.receipt
+                {
+                    scope.delivery_merged();
+                    item.receipt_pending = false;
+                }
+            });
         }
         Ok(None)
     }
@@ -1150,6 +1210,7 @@ mod tests {
             receipt: None,
             storage_sender: None,
             consumer_claimed: false,
+            receipt_pending: false,
         };
         let worker = item.retention.clone().expect("existing live charge");
         assert_eq!(lock(&retention.budget).admissions, 1);
@@ -1249,5 +1310,30 @@ mod tests {
         assert!(!retention.defer_receipt(&info));
         assert!(retention.defer_receipt(&info));
         assert!(lock(&detached_commit.state).sent);
+    }
+    #[test]
+    fn protocol_request_waits_for_uncommitted_sibling_delivery() {
+        let retention = LiveRetention::default();
+        let info = Arc::new(MessageInfo::default());
+        let producer = retention.begin_receipts(&info).unwrap();
+        let scope = retention.receipt_for(&info).unwrap();
+        // A rejected sibling requests the stanza ack while a valid
+        // delivery is still uncommitted: finishing the producer must not
+        // send it, or a crash before the sibling's commit loses it.
+        scope.delivery_started();
+        assert!(scope.defer());
+        assert!(!producer.finish());
+        // The sibling's commit releases the ack exactly once, even though
+        // that commit does not itself acknowledge (replay shape).
+        assert!(scope.delivery_committed(false));
+        assert!(scope.defer());
+        drop(scope);
+        drop(producer);
+
+        // A lone protocol request still acks at producer finish.
+        let producer = retention.begin_receipts(&info).unwrap();
+        let scope = retention.receipt_for(&info).unwrap();
+        assert!(scope.defer());
+        assert!(producer.finish());
     }
 }

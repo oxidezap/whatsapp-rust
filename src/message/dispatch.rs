@@ -459,6 +459,7 @@ impl Client {
                 receipt,
                 storage_sender: None,
                 consumer_claimed: false,
+                receipt_pending: false,
             },
             track_commit,
         )
@@ -498,7 +499,27 @@ impl Client {
         } else {
             None
         };
-        let secret_edit = edit_revoke::secret_edit_validated(&msg, decrypted.is_some());
+        // Only a decrypted secret envelope pays for the own-identity
+        // snapshot its inner-key check normalizes against.
+        let secret_edit = match &decrypted {
+            Some(inner) => {
+                let device = self.persistence_manager.get_device_snapshot();
+                edit_revoke::secret_edit_verdict(
+                    &msg,
+                    Some(inner),
+                    info,
+                    [device.pn.as_ref(), device.lid.as_ref()],
+                )
+            }
+            None => edit_revoke::SecretEditVerdict::NotApplicable,
+        };
+        if matches!(secret_edit, edit_revoke::SecretEditVerdict::Divergent) {
+            log::debug!(
+                "[msg:{}] dropping secret edit whose inner key diverges from the authenticated target",
+                info.id
+            );
+            return None;
+        }
         let dispatch_msg = decrypted.unwrap_or(msg);
 
         // A secret edit was authenticated by the parent secret and window-
@@ -507,7 +528,7 @@ impl Client {
         // rare candidate pays for authorization: the gate is synchronous,
         // and the boxed future keeps the parent lookup and AB-prop state
         // out of every receive lane's frame.
-        let edit_origin = if secret_edit {
+        let edit_origin = if matches!(secret_edit, edit_revoke::SecretEditVerdict::Validated) {
             edit_revoke::established_origin(&dispatch_msg, true)
         } else if edit_revoke::needs_authorization(&dispatch_msg) {
             match Box::pin(self.authorize_legacy_edit_revoke(&dispatch_msg, info)).await {

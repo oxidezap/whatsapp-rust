@@ -14272,19 +14272,16 @@ fn legacy_edit_text(msg: &wa::Message) -> Option<&str> {
         .and_then(|edited| edited.conversation.as_deref())
 }
 
-fn inner_message_edit(text: &str, next_secret: Option<Vec<u8>>) -> wa::Message {
+fn inner_message_edit(
+    key: wa::MessageKey,
+    text: &str,
+    next_secret: Option<Vec<u8>>,
+) -> wa::Message {
     {
         let mut proto_ = wa::Message::default();
         proto_.protocol_message = waproto::protobuf::MessageField::some({
             let mut proto_ = wa::message::ProtocolMessage::default();
-            proto_.key = waproto::protobuf::MessageField::some({
-                let mut proto = wa::MessageKey::default();
-                proto.remote_jid = Some("5511777776666@s.whatsapp.net".to_string());
-                proto.from_me = Some(false);
-                proto.id = Some("PARENT_EDIT".to_string());
-                proto.participant = None;
-                proto
-            });
+            proto_.key = waproto::protobuf::MessageField::some(key);
             proto_.r#type = Some(wa::message::protocol_message::Type::MessageEdit);
             proto_.edited_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::Message::default();
@@ -14314,13 +14311,37 @@ fn encrypted_message_edit(
     text: &str,
     next_secret: Option<Vec<u8>>,
 ) -> wa::Message {
+    // A legitimate sender writes the same key inside and out (editor frame).
+    encrypted_message_edit_with_inner_key(
+        target_key.clone(),
+        target_key,
+        original_sender,
+        editor,
+        parent_id,
+        secret,
+        text,
+        next_secret,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encrypted_message_edit_with_inner_key(
+    inner_key: wa::MessageKey,
+    target_key: wa::MessageKey,
+    original_sender: &str,
+    editor: &str,
+    parent_id: &str,
+    secret: &[u8],
+    text: &str,
+    next_secret: Option<Vec<u8>>,
+) -> wa::Message {
     let ctx = wacore::message_edit::MessageEditContext {
         original_msg_id: parent_id,
         original_sender_jid: original_sender,
         editor_jid: editor,
     };
     let (enc_payload, enc_iv) = wacore::message_edit::encrypt_message_edit(
-        &inner_message_edit(text, next_secret),
+        &inner_message_edit(inner_key, text, next_secret),
         secret,
         &ctx,
     )
@@ -14397,6 +14418,60 @@ async fn secret_encrypted_message_edit_dispatches_legacy_edit() {
     )
     .await;
     assert!(got.is_some(), "encrypted edit must dispatch as legacy edit");
+}
+
+/// Decrypting authenticates the envelope target only; an inner key
+/// naming a different message must not dispatch as a validated edit.
+#[tokio::test]
+async fn secret_edit_with_divergent_inner_key_is_dropped() {
+    let (client, _transport) = capturing_client("secret_edit_divergent_inner").await;
+    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+    let chat = "5511777776666@s.whatsapp.net";
+    let parent_id = "PARENT_EDIT";
+    let secret = [0x42u8; 32];
+    client
+        .persistence_manager
+        .backend()
+        .put_msg_secret(chat, chat, parent_id, &secret)
+        .await
+        .unwrap();
+    let info = Arc::new(MessageInfo {
+        id: "EDIT_DIVERGENT".into(),
+        source: crate::types::message::MessageSource {
+            chat: chat.parse().unwrap(),
+            sender: chat.parse().unwrap(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let key = |id: &str| {
+        let mut proto = wa::MessageKey::default();
+        proto.remote_jid = Some(chat.to_string());
+        proto.from_me = Some(false);
+        proto.id = Some(id.to_string());
+        proto.participant = None;
+        proto
+    };
+    let msg = encrypted_message_edit_with_inner_key(
+        key("OTHER_MESSAGE"),
+        key(parent_id),
+        chat,
+        chat,
+        parent_id,
+        &secret,
+        "edited",
+        None,
+    );
+    client.dispatch_parsed_message(msg, &info, false).await;
+    let got = collect_event(
+        &client,
+        collector,
+        |e| e.messages().any(|m| m.info.id == "EDIT_DIVERGENT"),
+        500,
+    )
+    .await;
+    assert!(got.is_none(), "divergent inner key must not dispatch");
 }
 
 /// Regression for #667: an incoming peer edit writes `target_message_key`
@@ -14989,6 +15064,98 @@ async fn rejected_legacy_revoke_requests_ack_through_receipt_scope() {
         }
     }
     assert!(rx.try_recv().is_err(), "forged revokes must not dispatch");
+}
+
+/// A rejected sibling's ack request covers the whole stanza, so it must
+/// wait for a valid sibling still queued in the commit batch: acking at
+/// producer finish would lose that sibling if the batch never commits.
+#[tokio::test]
+async fn rejected_revoke_ack_waits_for_deferred_sibling_commit() {
+    use crate::InboundDurabilityHook;
+    use wacore::messages::MessageUtils;
+    struct Hook;
+    #[async_trait::async_trait]
+    impl InboundDurabilityHook for Hook {
+        async fn on_messages(
+            &self,
+            _: Arc<Client>,
+            _: &[wacore::types::events::InboundMessage],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+    }
+    let (client, transport) = capturing_client("legacy_revoke_rejected_deferred_sibling").await;
+    client
+        .inbound_durability_hook
+        .set(Arc::new(Hook))
+        .ok()
+        .unwrap();
+    client.enter_drain_mode_for_tests();
+    let group = "120000000001@g.us";
+    let id = "REVOKE_REJECTED_DEFERRED_SIBLING";
+    let info = legacy_info(
+        id,
+        group,
+        "5511000000002@s.whatsapp.net",
+        EditAttribute::Empty,
+    );
+    let producer = client
+        .inbound_commit_batch
+        .live_retention
+        .begin_receipts(&info)
+        .unwrap();
+    let slot = |index| receive::PlaintextSlot {
+        index,
+        annotations: Default::default(),
+        producer: raw_pending::StanzaOrigin::new(),
+        receipt: None,
+    };
+    let forged = legacy_protocol_msg(
+        wa::message::protocol_message::Type::REVOKE,
+        group,
+        Some("5511000000003@s.whatsapp.net"),
+        false,
+    );
+    client
+        .handle_decrypted_plaintext_in_scope(
+            "msg",
+            MessageUtils::encode_and_pad(&forged).into(),
+            2,
+            slot(0),
+            &info,
+        )
+        .await
+        .unwrap();
+    let mut text = wa::Message::default();
+    text.conversation = Some("valid sibling".to_owned());
+    client
+        .handle_decrypted_plaintext_in_scope(
+            "msg",
+            MessageUtils::encode_and_pad(&text).into(),
+            2,
+            slot(1),
+            &info,
+        )
+        .await
+        .unwrap();
+    assert!(
+        client.inbound_commit_batch.has_entries(),
+        "valid sibling must still be deferred in the commit batch"
+    );
+    assert!(
+        !producer.finish(),
+        "rejected sibling must not ack before the deferred sibling commits"
+    );
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(confirmations_for(&transport.sent(), id), 0);
+    client
+        .flush_inbound_commits_under_permit(false, None, None)
+        .await;
+    assert_eq!(
+        wait_for_confirmations(&transport, id, 1).await,
+        1,
+        "the stanza acks once the sibling commit lands"
+    );
 }
 
 /// The retained parent row keeps the addressing family the parent

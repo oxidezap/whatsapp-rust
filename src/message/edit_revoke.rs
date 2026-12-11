@@ -111,13 +111,52 @@ pub(super) fn needs_authorization(msg: &wa::Message) -> bool {
     !std::ptr::eq(base, msg) && protocol_kind(base).is_some()
 }
 
-/// Whether `msg`'s secret envelope is a message edit that actually
-/// decrypted — the only shape allowed to claim secret validation.
-pub(super) fn secret_edit_validated(msg: &wa::Message, decrypted: bool) -> bool {
-    decrypted
-        && crate::features::message_edit::extract_secret_encrypted(msg).is_some_and(|env| {
-            env.kind == crate::features::message_edit::SecretEncKind::MessageEdit
+pub(super) enum SecretEditVerdict {
+    /// Not a decrypted secret edit; dispatch takes its ordinary path.
+    NotApplicable,
+    /// The inner edit names the target the secret authenticated.
+    Validated,
+    /// The inner edit names a different target than the secret
+    /// authenticated; it must not dispatch at all.
+    Divergent,
+}
+
+/// Whether a decrypted secret edit may claim secret validation. Decrypting
+/// authenticates only the envelope target — this stanza's chat, the editor
+/// as parent author, and `target_message_key.id`, the triple the secret
+/// lookup and HKDF bound. The inner `protocol_message.key` is plaintext the
+/// editor chose freely, so it is normalized against the authenticated
+/// envelope exactly as the legacy gate normalizes its key (sender frame,
+/// PN/LID alternates) and must land on that same chat, author and id;
+/// otherwise an author of one message could spend its secret on an edit
+/// naming another.
+pub(super) fn secret_edit_verdict(
+    envelope: &wa::Message,
+    inner: Option<&wa::Message>,
+    info: &MessageInfo,
+    own: [Option<&Jid>; 2],
+) -> SecretEditVerdict {
+    let Some(env) = crate::features::message_edit::extract_secret_encrypted(envelope)
+        .filter(|env| env.kind == crate::features::message_edit::SecretEncKind::MessageEdit)
+    else {
+        return SecretEditVerdict::NotApplicable;
+    };
+    let Some(inner) = inner else {
+        return SecretEditVerdict::NotApplicable;
+    };
+    let validated = env.target_id().is_some_and(|target_id| {
+        normalize_target(inner, info, own).is_ok_and(|target| {
+            target.kind == EditRevokeKind::Edit
+                && target.id == target_id
+                && (sender_is(info, &target.author)
+                    || (info.source.is_from_me && own_is(own, &target.author)))
         })
+    });
+    if validated {
+        SecretEditVerdict::Validated
+    } else {
+        SecretEditVerdict::Divergent
+    }
 }
 
 /// Origin marker for a projected message whose secret validation outcome
@@ -138,7 +177,7 @@ pub(super) fn established_origin(
     })
 }
 
-/// Authorize a legacy (plaintext protocol) edit/revoke from the envelope.
+/// Normalize an edit/revoke target key against the authenticated envelope.
 ///
 /// `own` is every spelling of this account (PN and LID). The target key
 /// is written in the *actor's* frame, not the receiver's: a sender
@@ -146,33 +185,29 @@ pub(super) fn established_origin(
 /// in `participant`, sender revokes never do) and, in a DM, names the
 /// receiver in `remote_jid`. Only an admin action names the author
 /// explicitly (`from_me = false` + `participant`). The key is therefore
-/// normalized against the authenticated envelope — who actually sent
-/// this stanza — before any chat or authorship check reads it. The
-/// stanza `edit` attribute is server-stamped: `AdminRevoke`/`AdminEdit`
-/// are the only evidence of admin standing available without a roster
-/// fetch, so they are honoured only where WA Web allows admin action at
-/// all (group/newsletter) and never as a substitute for authorship
-/// elsewhere.
-pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: [Option<&Jid>; 2]) -> Verdict {
-    if !needs_authorization(msg) {
-        return Verdict::NotApplicable;
-    }
+/// normalized against who actually sent this stanza before any chat or
+/// authorship check reads it.
+fn normalize_target(
+    msg: &wa::Message,
+    info: &MessageInfo,
+    own: [Option<&Jid>; 2],
+) -> Result<Target, RejectReason> {
     // A wrapped edit/revoke would dispatch past this gate while
     // `get_base_message()` consumers still act on it; the legitimate
     // shape is the bare top-level protocol message.
     let wrapped = !std::ptr::eq(msg.get_base_message(), msg);
     let Some(kind) = protocol_kind(msg) else {
-        return Verdict::Reject(RejectReason::Wrapped);
+        return Err(RejectReason::Wrapped);
     };
     if wrapped {
-        return Verdict::Reject(RejectReason::Wrapped);
+        return Err(RejectReason::Wrapped);
     }
     let protocol = msg.protocol_message.as_option().expect("kind checked");
     let Some(key) = protocol.key.as_option() else {
-        return Verdict::Reject(RejectReason::MissingTargetKey);
+        return Err(RejectReason::MissingTargetKey);
     };
     let Some(id) = key.id.as_deref().filter(|id| !id.is_empty()) else {
-        return Verdict::Reject(RejectReason::MissingTargetKey);
+        return Err(RejectReason::MissingTargetKey);
     };
     let chat = &info.source.chat;
     let peer_chat = !chat.is_group()
@@ -184,7 +219,7 @@ pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: [Option<&Jid
         .as_deref()
         .and_then(|jid| jid.parse::<Jid>().ok())
     else {
-        return Verdict::Reject(RejectReason::TargetChatMismatch);
+        return Err(RejectReason::TargetChatMismatch);
     };
     // The target must name this chat. A DM key may spell the peer in the
     // other namespace than the stanza did (either direction: the peer's
@@ -203,7 +238,7 @@ pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: [Option<&Jid
             .is_some_and(|alt| same_user(&remote, alt) && info.source.is_from_me)
         || (peer_chat && !info.source.is_from_me && own_is(own, &remote));
     if !remote_matches {
-        return Verdict::Reject(RejectReason::TargetChatMismatch);
+        return Err(RejectReason::TargetChatMismatch);
     }
 
     let participant = key
@@ -221,10 +256,10 @@ pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: [Option<&Jid
             {
                 participant
             }
-            Some(_) => return Verdict::Reject(RejectReason::AuthorMismatch),
+            Some(_) => return Err(RejectReason::AuthorMismatch),
             None if info.source.is_from_me => match own.into_iter().flatten().next() {
                 Some(own) => own.clone(),
-                None => return Verdict::Reject(RejectReason::AuthorMismatch),
+                None => return Err(RejectReason::AuthorMismatch),
             },
             None => info.source.sender.to_non_ad(),
         }
@@ -245,16 +280,44 @@ pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: [Option<&Jid
             }
             // Group/status keys name the author in `participant`;
             // without it there is nobody to authorize against.
-            None => return Verdict::Reject(RejectReason::MissingTargetKey),
+            None => return Err(RejectReason::MissingTargetKey),
         }
     };
-    let author_is_own = own_is(own, &author);
+    Ok(Target {
+        kind,
+        id: id.to_owned(),
+        author,
+        authored_ts: protocol
+            .timestamp_ms
+            .map(|ms| ms / 1000)
+            .filter(|ts| *ts > 0)
+            .unwrap_or_else(|| info.timestamp.as_secs()),
+    })
+}
+
+/// Authorize a legacy (plaintext protocol) edit/revoke from the envelope.
+/// The stanza `edit` attribute is server-stamped: `AdminRevoke`/`AdminEdit`
+/// are the only evidence of admin standing available without a roster
+/// fetch, so they are honoured only where WA Web allows admin action at
+/// all (group/newsletter) and never as a substitute for authorship
+/// elsewhere.
+pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: [Option<&Jid>; 2]) -> Verdict {
+    if !needs_authorization(msg) {
+        return Verdict::NotApplicable;
+    }
+    let target = match normalize_target(msg, info, own) {
+        Ok(target) => target,
+        Err(reason) => return Verdict::Reject(reason),
+    };
+    let (kind, author) = (target.kind, &target.author);
+    let chat = &info.source.chat;
+    let author_is_own = own_is(own, author);
 
     let admin_attr = matches!(
         info.edit,
         EditAttribute::AdminRevoke | EditAttribute::AdminEdit
     );
-    let sender_is_author = sender_is(info, &author) || (author_is_own && info.source.is_from_me);
+    let sender_is_author = sender_is(info, author) || (author_is_own && info.source.is_from_me);
     if !sender_is_author {
         // Only a server-stamped admin action in a group/newsletter may
         // touch another author's message, and only the matching kind:
@@ -276,24 +339,16 @@ pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: [Option<&Jid
 
     if kind == EditRevokeKind::Edit
         && (msg.is_forwarded()
-            || protocol
-                .edited_message
+            || msg
+                .protocol_message
                 .as_option()
+                .and_then(|protocol| protocol.edited_message.as_option())
                 .is_some_and(|edited| edited.is_forwarded()))
     {
         return Verdict::Reject(RejectReason::Forwarded);
     }
 
-    Verdict::Accept(Target {
-        kind,
-        id: id.to_owned(),
-        author,
-        authored_ts: protocol
-            .timestamp_ms
-            .map(|ms| ms / 1000)
-            .filter(|ts| *ts > 0)
-            .unwrap_or_else(|| info.timestamp.as_secs()),
-    })
+    Verdict::Accept(target)
 }
 
 impl Target {
@@ -720,5 +775,91 @@ mod tests {
         );
         assert_eq!(edit_window_secs(&jid(AUTHOR), Some(0)), 1200);
         assert_eq!(edit_window_secs(&jid(AUTHOR), Some(3600)), 3600);
+    }
+    #[test]
+    fn secret_edit_inner_key_must_name_the_authenticated_target() {
+        let envelope = |remote: &str, participant: Option<&str>| {
+            let mut proto = wa::Message::default();
+            proto.secret_encrypted_message = waproto::protobuf::MessageField::some({
+                let mut proto = wa::message::SecretEncryptedMessage::default();
+                proto.target_message_key = waproto::protobuf::MessageField::some({
+                    let mut key = wa::MessageKey::default();
+                    key.remote_jid = Some(remote.to_owned());
+                    key.from_me = Some(true);
+                    key.id = Some("PARENT".to_owned());
+                    key.participant = participant.map(str::to_owned);
+                    key
+                });
+                proto.enc_payload = Some(vec![1]);
+                proto.enc_iv = Some(vec![0; 12]);
+                proto.secret_enc_type =
+                    Some(wa::message::secret_encrypted_message::SecretEncType::MessageEdit);
+                proto
+            });
+            proto
+        };
+        let verdict = |env: &wa::Message, inner: &wa::Message, info: &MessageInfo| {
+            let own = [jid(OWN), jid(OWN_LID)];
+            secret_edit_verdict(env, Some(inner), info, [Some(&own[0]), Some(&own[1])])
+        };
+        let group_env = envelope(GROUP, Some(AUTHOR));
+        let group_info = info(GROUP, AUTHOR, EditAttribute::MessageEdit);
+        // Legitimate shapes: group participant, DM sender frame naming the
+        // receiver, and the author's LID alternate as participant.
+        assert!(matches!(
+            verdict(&group_env, &sender_edit(GROUP, Some(AUTHOR)), &group_info),
+            SecretEditVerdict::Validated
+        ));
+        assert!(matches!(
+            verdict(
+                &envelope(OWN, None),
+                &sender_edit(OWN, None),
+                &info(AUTHOR, AUTHOR, EditAttribute::MessageEdit)
+            ),
+            SecretEditVerdict::Validated
+        ));
+        let mut lid_info = info(GROUP, AUTHOR, EditAttribute::MessageEdit);
+        lid_info.source.sender_alt = Some(jid(AUTHOR_LID));
+        assert!(matches!(
+            verdict(&group_env, &sender_edit(GROUP, Some(AUTHOR_LID)), &lid_info),
+            SecretEditVerdict::Validated
+        ));
+        // The editor spends the parent secret on a different message id,
+        // a different chat, or another author's message: all divergent,
+        // including the admin-frame key normalize alone would accept.
+        let mut other_id = sender_edit(GROUP, Some(AUTHOR));
+        other_id
+            .protocol_message
+            .as_option_mut()
+            .unwrap()
+            .key
+            .as_option_mut()
+            .unwrap()
+            .id = Some("OTHER".to_owned());
+        assert!(matches!(
+            verdict(&group_env, &other_id, &group_info),
+            SecretEditVerdict::Divergent
+        ));
+        assert!(matches!(
+            verdict(
+                &group_env,
+                &sender_edit("120000000002@g.us", Some(AUTHOR)),
+                &group_info
+            ),
+            SecretEditVerdict::Divergent
+        ));
+        let mut other_author = sender_edit(GROUP, Some(OTHER));
+        other_author
+            .protocol_message
+            .as_option_mut()
+            .unwrap()
+            .key
+            .as_option_mut()
+            .unwrap()
+            .from_me = Some(false);
+        assert!(matches!(
+            verdict(&group_env, &other_author, &group_info),
+            SecretEditVerdict::Divergent
+        ));
     }
 }

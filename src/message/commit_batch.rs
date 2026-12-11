@@ -127,6 +127,13 @@ impl PendingInboundBatch {
         if let Some(ticket) = self.commit_ticket {
             ticket.mark_dropped();
         }
+        for entry in &self.entries {
+            if entry.receipt_pending
+                && let Some(scope) = &entry.receipt
+            {
+                scope.delivery_dropped();
+            }
+        }
         self.entries
     }
 }
@@ -1053,6 +1060,11 @@ impl Client {
                 && existing.carrier == item.carrier
         }) {
             existing.consumer_claimed |= item.consumer_claimed;
+            if item.receipt_pending
+                && let Some(scope) = &item.receipt
+            {
+                scope.delivery_merged();
+            }
             let ticket = track_commit.then(|| {
                 state
                     .commit_ticket
@@ -2212,18 +2224,17 @@ impl Client {
             }
         }
         // The no-hook path still schedules receipts before synchronous
-        // consumer code can block or panic.
-        if acknowledge {
-            match &*pending {
-                [] => {}
-                [item] => self.acknowledge_pending_delivery(item),
-                entries => {
-                    let mut acknowledged = std::collections::HashSet::with_capacity(entries.len());
-                    for item in entries {
-                        if acknowledged.insert(Arc::as_ptr(&item.info)) {
-                            self.acknowledge_pending_delivery(item);
-                        }
-                    }
+        // consumer code can block or panic. Every counted delivery
+        // releases its receipt-scope pending count here, even when this
+        // commit does not itself acknowledge (replay): the release is
+        // what unblocks a protocol-only sibling's earlier ack request.
+        match &*pending {
+            [] => {}
+            [item] => self.acknowledge_pending_delivery(item, acknowledge, &mut None),
+            entries => {
+                let mut sent = Some(std::collections::HashSet::with_capacity(entries.len()));
+                for item in entries {
+                    self.acknowledge_pending_delivery(item, acknowledge, &mut sent);
                 }
             }
         }
@@ -2241,13 +2252,34 @@ impl Client {
         PendingCommitOutcome::DELIVERED
     }
 
-    fn acknowledge_pending_delivery(self: &Arc<Self>, item: &PendingDelivery) {
+    fn acknowledge_pending_delivery(
+        self: &Arc<Self>,
+        item: &PendingDelivery,
+        acknowledge: bool,
+        sent: &mut Option<std::collections::HashSet<*const MessageInfo>>,
+    ) {
         // The scope belongs to this arrival, including after cancellation.
         // Never redirect a late commit into another attempt's scope.
-        match &item.receipt {
-            Some(scope) if scope.defer() => {}
-            Some(_) => self.ack_received_message_unscoped(&item.info),
-            None => self.ack_received_message(&item.info),
+        let send = match &item.receipt {
+            Some(scope) if item.receipt_pending => scope.delivery_committed(acknowledge),
+            Some(scope) => acknowledge && !scope.defer(),
+            None => {
+                if acknowledge
+                    && sent
+                        .as_mut()
+                        .is_none_or(|sent| sent.insert(Arc::as_ptr(&item.info)))
+                {
+                    self.ack_received_message(&item.info);
+                }
+                false
+            }
+        };
+        if send
+            && sent
+                .as_mut()
+                .is_none_or(|sent| sent.insert(Arc::as_ptr(&item.info)))
+        {
+            self.ack_received_message_unscoped(&item.info);
         }
     }
 
@@ -3927,6 +3959,7 @@ mod tests {
                 receipt: None,
                 storage_sender: None,
                 consumer_claimed: false,
+                receipt_pending: false,
                 origin: Some(raw_pending::DeliveryOrigin {
                     stanza: origin,
                     position,
@@ -3966,6 +3999,7 @@ mod tests {
             receipt: None,
             storage_sender: None,
             consumer_claimed: claimed,
+            receipt_pending: false,
             origin: None,
         };
         let outcome = client
@@ -4673,6 +4707,7 @@ mod tests {
             receipt: None,
             storage_sender: None,
             consumer_claimed: false,
+            receipt_pending: false,
             origin: Some(raw_pending::DeliveryOrigin {
                 stanza: raw_pending::StanzaOrigin::new(),
                 position: 0,
