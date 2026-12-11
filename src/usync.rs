@@ -3061,10 +3061,20 @@ impl Client {
             }
         }
         let backend = self.persistence_manager.backend();
+        let current_generation = self.connection_generation.clone();
+        let admit = move || {
+            !shutdown.is_fired()
+                && current_generation.load(std::sync::atomic::Ordering::Acquire) == generation
+        };
         self.signal_cache
-            .persist_bootstrap_identities_batch(&writes, backend.as_ref())
+            .persist_bootstrap_identities_batch(&writes, backend.as_ref(), &admit)
             .await
-            .map_err(AdvIdentityPersistenceError::from)?;
+            .map_err(|error| match error {
+                wacore::store::signal_cache::IdentityPersistenceError::BatchAdmissionClosed => {
+                    AdvBootstrapPersistenceError::ScopeChanged
+                }
+                other => AdvIdentityPersistenceError::from(other).into(),
+            })?;
         crate::prekeys::ensure_adv_bootstrap_scope(
             &self.connection_generation,
             generation,

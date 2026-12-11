@@ -1944,20 +1944,22 @@ fn parked_identity_keys_are_single_use_epoch_carrying_and_expiring() {
     let primary = Jid::lid("100000000000330");
     registry.park_identity_keys(
         Some(7),
+        3,
         wacore::time::Instant::now(),
         [(primary.clone(), [1u8; 32])],
     );
     assert_eq!(
-        registry.take_parked_identity_key(&primary, wacore::time::Instant::now()),
+        registry.take_parked_identity_key(&primary, 3, wacore::time::Instant::now()),
         Some(([1u8; 32], Some(7)))
     );
     assert_eq!(
-        registry.take_parked_identity_key(&primary, wacore::time::Instant::now()),
+        registry.take_parked_identity_key(&primary, 3, wacore::time::Instant::now()),
         None,
         "consumed once"
     );
     registry.park_identity_keys(
         Some(7),
+        3,
         wacore::time::Instant::now(),
         [(primary.clone(), [2u8; 32])],
     );
@@ -1969,14 +1971,30 @@ fn parked_identity_keys_are_single_use_epoch_carrying_and_expiring() {
         .unwrap()
         .expires_at = wacore::time::Instant::ZERO;
     assert_eq!(
-        registry.take_parked_identity_key(&primary, wacore::time::Instant::now()),
+        registry.take_parked_identity_key(&primary, 3, wacore::time::Instant::now()),
         None,
         "past the TTL the key is discarded"
     );
     assert_eq!(
-        registry.parked_identity_epoch(&primary, wacore::time::Instant::now()),
+        registry.parked_identity_epoch(&primary, 3, wacore::time::Instant::now()),
         None,
         "an expired answer does not cover an overlapping refresh"
+    );
+    registry.park_identity_keys(
+        Some(7),
+        3,
+        wacore::time::Instant::now(),
+        [(primary.clone(), [3u8; 32])],
+    );
+    assert_eq!(
+        registry.parked_identity_epoch(&primary, 4, wacore::time::Instant::now()),
+        None,
+        "an answer from a previous connection does not cover a refresh"
+    );
+    assert_eq!(
+        registry.take_parked_identity_key(&primary, 4, wacore::time::Instant::now()),
+        None,
+        "nor is it consumed under the new connection"
     );
 }
 

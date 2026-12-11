@@ -57,6 +57,8 @@ pub enum IdentityPersistenceError {
     InvalidStoredBootstrapIdentity,
     #[error("identity persistence worker stopped")]
     WorkerStopped,
+    #[error("batch identity persistence admission closed")]
+    BatchAdmissionClosed,
     #[error("{0}")]
     Store(#[from] crate::store::error::StoreError),
 }
@@ -2889,10 +2891,14 @@ impl SignalStoreCache {
     /// stored key conflicts or whose epoch moved is skipped (`false`)
     /// without holding back the rest; the caller falls through to the
     /// per-account bootstrap for it. Outcomes align with `writes`.
+    /// `admit` is rechecked under the flush lock before each chunk is
+    /// submitted, so a caller scope that ends while waiting for durable
+    /// ordering stops the remaining chunks instead of anchoring late.
     pub async fn persist_bootstrap_identities_batch(
         &self,
         writes: &[BootstrapIdentityWrite],
         backend: &dyn SignalStore,
+        admit: &(dyn Fn() -> bool + Send + Sync),
     ) -> Result<Vec<bool>, IdentityPersistenceError> {
         let mut outcomes = vec![false; writes.len()];
         if writes.is_empty() {
@@ -2990,36 +2996,61 @@ impl SignalStoreCache {
             state.evict_if_needed(self.max_entries);
             return Ok(outcomes);
         }
-        // Pin every accepted anchor dirty before storage can commit, as
-        // the single write does: a storage error or cancellation keeps
-        // the intent for a later flush and no other bootstrap can
-        // authorize a different key meanwhile.
-        for &index in &accepted {
-            let write = &writes[index];
-            state.put_dedup(write.address.as_str(), &write.key);
-        }
-        let rows: Vec<(Arc<str>, [u8; 32])> = accepted
-            .iter()
-            .map(|&index| {
+        // Pin each chunk dirty immediately before submitting it, as
+        // the single write does: a storage error keeps that chunk's
+        // intent for a later flush, while chunks never submitted stay
+        // unpublished — no warm cache entry, no dirty intent a generic
+        // flush could persist unchecked, and any pending deletion for
+        // the address survives untouched.
+        let mut write_result: Result<(), IdentityPersistenceError> = Ok(());
+        let mut attempted: Vec<usize> = Vec::new();
+        for chunk in accepted.chunks(BOOTSTRAP_IDENTITY_BATCH_SIZE) {
+            if !admit() {
+                write_result = Err(IdentityPersistenceError::BatchAdmissionClosed);
+                break;
+            }
+            // An epoch that moved while an earlier chunk was in storage
+            // skips its entry here, before it is ever pinned.
+            let live: Vec<usize> = chunk
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    let write = &writes[index];
+                    self.identity_continuity.unchanged_primary_for(
+                        write.epoch,
+                        std::iter::once(&write.address)
+                            .chain(write.alias.as_ref())
+                            .map(|address| user_of_protocol_address(address.name())),
+                    )
+                })
+                .collect();
+            if live.is_empty() {
+                continue;
+            }
+            for &index in &live {
                 let write = &writes[index];
-                (Arc::from(write.address.as_str()), write.key)
-            })
-            .collect();
-        let mut write_result = Ok(());
-        let mut attempted = 0;
-        for chunk in rows.chunks(BOOTSTRAP_IDENTITY_BATCH_SIZE) {
-            attempted += chunk.len();
-            if let Err(error) = backend.put_identities_batch(chunk).await {
-                write_result = Err(error);
+                state.put_dedup(write.address.as_str(), &write.key);
+            }
+            let rows: Vec<(Arc<str>, [u8; 32])> = live
+                .iter()
+                .map(|&index| {
+                    let write = &writes[index];
+                    (Arc::from(write.address.as_str()), write.key)
+                })
+                .collect();
+            attempted.extend_from_slice(&live);
+            if let Err(error) = backend.put_identities_batch(&rows).await {
+                write_result = Err(error.into());
                 break;
             }
         }
         // An epoch that moved while storage was busy retires only that
         // account's own write, before durable ordering is released.
+        // Only attempted rows can have committed; retiring an
+        // unattempted entry would delete an anchor this batch never
+        // wrote.
         let mut retired: Vec<Arc<str>> = Vec::new();
-        // Only attempted rows can have committed; retiring an unattempted
-        // entry would delete an anchor this batch never wrote.
-        for &index in &accepted[..attempted] {
+        for &index in &attempted {
             let write = &writes[index];
             if self.identity_continuity.unchanged_primary_for(
                 write.epoch,
@@ -3030,29 +3061,6 @@ impl SignalStoreCache {
                 outcomes[index] = true;
             } else {
                 retired.push(Arc::from(write.address.as_str()));
-            }
-        }
-        // Unattempted entries (an early chunk failed) were pinned dirty
-        // above but never reached storage: a revoked one must lose that
-        // intent here, or a later flush would persist it unchecked.
-        // Restore the previous anchor instead of deleting, since this
-        // batch wrote nothing for the account.
-        for &index in &accepted[attempted..] {
-            let write = &writes[index];
-            let address = write.address.as_str();
-            let previous_key = previous.get(address).and_then(|known| known.as_deref());
-            if previous_key != Some(write.key.as_slice())
-                && !self.identity_continuity.unchanged_primary_for(
-                    write.epoch,
-                    std::iter::once(&write.address)
-                        .chain(write.alias.as_ref())
-                        .map(|address| user_of_protocol_address(address.name())),
-                )
-            {
-                let restored = previous.get(address).cloned().unwrap_or_default();
-                state.cache.insert(Arc::from(address), restored);
-                state.dirty.remove(address);
-                state.deleted.remove(address);
             }
         }
         if !retired.is_empty() {
@@ -10462,7 +10470,7 @@ mod cold_read_race_tests {
             .await
             .unwrap();
         let outcomes = cache
-            .persist_bootstrap_identities_batch(&writes, &backend)
+            .persist_bootstrap_identities_batch(&writes, &backend, &|| true)
             .await
             .unwrap();
         assert_eq!(outcomes.iter().filter(|accepted| **accepted).count(), 208);
@@ -10504,7 +10512,7 @@ mod cold_read_race_tests {
         // A second batch over the same anchors is absent-or-equal: the
         // already-persisted members accept again, verdicts unchanged.
         let outcomes = cache
-            .persist_bootstrap_identities_batch(&writes, &backend)
+            .persist_bootstrap_identities_batch(&writes, &backend, &|| true)
             .await
             .unwrap();
         assert_eq!(outcomes.iter().filter(|accepted| **accepted).count(), 208);
@@ -10524,7 +10532,7 @@ mod cold_read_race_tests {
         }];
         assert_eq!(
             cache
-                .persist_bootstrap_identities_batch(&writes, &backend)
+                .persist_bootstrap_identities_batch(&writes, &backend, &|| true)
                 .await
                 .unwrap(),
             vec![false]
@@ -10556,7 +10564,8 @@ mod cold_read_race_tests {
             })
             .collect();
         backend.pause_identity_write.store(true, Ordering::Relaxed);
-        let mut batch = Box::pin(cache.persist_bootstrap_identities_batch(&writes, &backend));
+        let mut batch =
+            Box::pin(cache.persist_bootstrap_identities_batch(&writes, &backend, &|| true));
         assert!(futures::poll!(batch.as_mut()).is_pending());
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while backend.pending_identity.lock().unwrap().is_none() {
