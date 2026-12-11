@@ -1749,7 +1749,12 @@ pub(crate) struct ResponseWaiterMap {
     entries: wacore::request::pending::PendingRequests<ResponseWaiter>,
     /// Advanced once per sweep. Registration reads it under the lock it already
     /// takes, so a waiter records its age without touching a clock.
-    sweep_epoch: u64,
+    sweep_epoch: u32,
+    /// Bumped whenever a retry receipt marks a status recipient cold. A
+    /// status ack waiter captures it at registration; if it moved, the ack
+    /// predates the forget and must not overwrite it with a warm mark. Shares
+    /// the sweep epoch's word so the client does not grow for it.
+    status_forget_epoch: u32,
     /// How many `Stream` entries are in the map, mirrored outside the lock so
     /// the read loop can tell whether a frame might be one to stream without
     /// taking it per frame. Maintained here, by every path that adds or
@@ -1828,7 +1833,15 @@ impl ResponseWaiterMap {
 
     /// The epoch a waiter registered now belongs to.
     pub(crate) fn current_epoch(&self) -> u64 {
-        self.sweep_epoch
+        u64::from(self.sweep_epoch)
+    }
+
+    pub(crate) fn status_forget_epoch(&self) -> u32 {
+        self.status_forget_epoch
+    }
+
+    pub(crate) fn bump_status_forget_epoch(&mut self) {
+        self.status_forget_epoch = self.status_forget_epoch.wrapping_add(1);
     }
 
     /// Drop ack waiters that lived through a whole sweep without their ack.
@@ -1839,7 +1852,7 @@ impl ResponseWaiterMap {
     /// as traffic keeps flowing. The map is also what makes keepalive treat the
     /// connection as "IQs pending", so a stranded waiter silences pings.
     pub(crate) fn drop_expired_ack_waiters(&mut self) {
-        let epoch = self.sweep_epoch;
+        let epoch = u64::from(self.sweep_epoch);
         self.entries.retain(|_, waiter| match waiter {
             ResponseWaiter::Phash(waiter) | ResponseWaiter::GroupPhash(waiter, _) => {
                 waiter.registered_epoch >= epoch
@@ -2486,10 +2499,6 @@ pub struct Client {
     /// Flips only AFTER the drain-tail commit, so the tail's acks still join
     /// the aggregate offline-receipt drain.
     pub(crate) offline_sync_completed: AtomicBool,
-    /// Bumped whenever a retry receipt marks a status recipient cold. A
-    /// status ack waiter captures it at registration; if it moved, the ack
-    /// predates the forget and must not overwrite it with a warm mark.
-    pub(crate) status_skdm_forget_epoch: AtomicU32,
     /// Highest connection generation whose drain finisher has started, held as
     /// `generation + 1` so zero reads as "none yet". Separate from
     /// `offline_sync_completed` because the finish runs off the read loop and

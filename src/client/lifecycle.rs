@@ -778,7 +778,6 @@ impl Client {
             signed_pre_key_rotation_lock: Mutex::new(()),
             offline_sync_notifier: event_listener::Event::new(),
             offline_sync_completed: AtomicBool::new(false),
-            status_skdm_forget_epoch: AtomicU32::new(0),
             offline_sync_finish_started: AtomicU64::new(0),
             offline_terminal_reported: AtomicU64::new(0),
             offline_receipt_buffer: std::sync::Mutex::new(Vec::new()),

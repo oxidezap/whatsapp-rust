@@ -2635,7 +2635,7 @@ impl Client {
             }
             // A retry receipt since the write marked a recipient cold for
             // repair; this older ack must not overwrite that forget.
-            if client.status_skdm_forget_epoch.load(Ordering::Acquire) != waiter.forget_epoch {
+            if client.response_waiters_guard().status_forget_epoch() != waiter.forget_epoch {
                 return;
             }
             client

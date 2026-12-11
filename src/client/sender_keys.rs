@@ -141,8 +141,7 @@ impl Client {
             Err(_) => None,
         };
         if group_jid == Jid::status_broadcast().to_string() {
-            self.status_skdm_forget_epoch
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.response_waiters_guard().bump_status_forget_epoch();
         }
         self.set_sender_key_status_for_devices(group_jid, device_jids, false, true)
             .await?;

@@ -540,7 +540,7 @@ impl Client {
                 ResponseWaiter::StatusSkdm(StatusSkdmWaiter {
                     devices,
                     chain,
-                    forget_epoch: self.status_skdm_forget_epoch.load(Ordering::Acquire),
+                    forget_epoch: waiters.status_forget_epoch(),
                     topology_generation,
                     group_info,
                     connection_generation: self.connection_generation.load(Ordering::Acquire),
