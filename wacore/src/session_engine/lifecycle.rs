@@ -127,6 +127,19 @@ pub enum DesiredConnection {
     Shutdown { was_paused: bool },
 }
 
+/// How the current connection ended, when a handler already knows before
+/// the read loop exits through the per-connection shutdown. Typed rather
+/// than a flag so classification matches on the cause, and taking it is
+/// what keeps the next connection from inheriting it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CloseCause {
+    #[default]
+    Unmarked,
+    /// Ended unexpectedly (stream:error CLOSE_SOCKET range, watchdog
+    /// recycle): the consumer is owed a `Disconnected` event.
+    Unexpected,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     Shutdown,
@@ -206,7 +219,7 @@ pub struct LifecycleSnapshot {
     penalty: bool,
     ready_reached: bool,
     orphaned: bool,
-    unexpected_close: bool,
+    close_cause: CloseCause,
 }
 
 impl LifecycleSnapshot {
@@ -252,8 +265,8 @@ impl LifecycleSnapshot {
     pub fn needs_cleanup(self) -> bool {
         self.orphaned
     }
-    pub fn unexpected_close(self) -> bool {
-        self.unexpected_close
+    pub fn close_cause(self) -> CloseCause {
+        self.close_cause
     }
 
     pub fn driving(self) -> bool {
@@ -329,7 +342,7 @@ impl Lifecycle {
                 penalty: false,
                 ready_reached: false,
                 orphaned: false,
-                unexpected_close: false,
+                close_cause: CloseCause::Unmarked,
             },
             next_operation: 0,
             attempt: None,
@@ -586,7 +599,7 @@ impl Lifecycle {
             return false;
         }
         self.snapshot.authentication = AuthenticationPhase::Admitted(ticket);
-        self.snapshot.unexpected_close = false;
+        self.snapshot.close_cause = CloseCause::Unmarked;
         self.connected_at = Some(now);
         self.snapshot.penalty = false;
         true
@@ -825,7 +838,7 @@ impl Lifecycle {
     }
 
     pub fn reset_backoff(&mut self) {
-        self.snapshot.unexpected_close = false;
+        self.snapshot.close_cause = CloseCause::Unmarked;
         self.snapshot.backoff_attempt = 0;
         self.connected_at = None;
         self.backoff = None;
@@ -841,13 +854,13 @@ impl Lifecycle {
     /// watchdog recycling a silenced socket), so the consumer is owed the
     /// `Disconnected` event the expected exit would swallow.
     pub fn mark_unexpected_close(&mut self) {
-        self.snapshot.unexpected_close = true;
+        self.snapshot.close_cause = CloseCause::Unexpected;
     }
 
     /// Consume the mark at classification time: left standing, the next
     /// connection would inherit this one's close cause.
-    pub fn take_unexpected_close(&mut self) -> bool {
-        std::mem::take(&mut self.snapshot.unexpected_close)
+    pub fn take_close_cause(&mut self) -> CloseCause {
+        std::mem::take(&mut self.snapshot.close_cause)
     }
 
     pub fn forfeit_stability_anchor(&mut self) {

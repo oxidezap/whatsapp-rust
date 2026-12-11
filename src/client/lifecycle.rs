@@ -1489,7 +1489,7 @@ impl Client {
         let intentional = self.consume_intentional_session_disconnect();
         // Consumed on every exit, like intentional above: a close cause left
         // standing would be inherited by the next connection.
-        let unexpected_close = self.take_unexpected_close();
+        let close_cause = self.take_close_cause();
         // Some(reason) = unexpected disconnect worth a `Disconnected` event; the
         // reason distinguishes a routine server recycle from a real failure so
         // consumers don't have to.
@@ -1522,7 +1522,7 @@ impl Client {
         } else {
             match loop_result {
                 Ok(node_io::ReadLoopExit::Expected) => {
-                    if unexpected_close
+                    if close_cause == wacore::session_engine::lifecycle::CloseCause::Unexpected
                         && !self.expected_session_disconnect(Ordering::Relaxed)
                         && !intentional
                     {
@@ -5955,13 +5955,18 @@ mod tests {
             None,
             "a silenced connection must not read as stable uptime"
         );
-        assert!(
-            client.unexpected_close(),
+        assert_eq!(
+            client.close_cause(),
+            wacore::session_engine::lifecycle::CloseCause::Unexpected,
             "watchdog recycle must report as an unexpected disconnect"
         );
-        assert!(client.take_unexpected_close());
-        assert!(
-            !client.unexpected_close(),
+        assert_eq!(
+            client.take_close_cause(),
+            wacore::session_engine::lifecycle::CloseCause::Unexpected
+        );
+        assert_eq!(
+            client.close_cause(),
+            wacore::session_engine::lifecycle::CloseCause::Unmarked,
             "the close cause is consumed, not inherited by the next connection"
         );
     }

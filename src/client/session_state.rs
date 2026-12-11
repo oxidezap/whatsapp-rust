@@ -156,8 +156,18 @@ impl Client {
             .transition(Ordering::SeqCst, |state| state.mark_unexpected_close());
     }
 
-    pub(crate) fn unexpected_close(&self) -> bool {
-        self.session_state.status.load(Ordering::Acquire) & SessionState::UNEXPECTED_CLOSE != 0
+    pub(crate) fn close_cause(&self) -> wacore::session_engine::lifecycle::CloseCause {
+        use wacore::session_engine::lifecycle::CloseCause;
+        if self.session_state.status.load(Ordering::Acquire) & SessionState::UNEXPECTED_CLOSE != 0 {
+            CloseCause::Unexpected
+        } else {
+            CloseCause::Unmarked
+        }
+    }
+
+    pub(crate) fn take_close_cause(&self) -> wacore::session_engine::lifecycle::CloseCause {
+        self.session_state
+            .transition(Ordering::SeqCst, |state| state.take_close_cause())
     }
 
     pub(crate) fn forfeit_stable_connection(&self) {
