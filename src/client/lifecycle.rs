@@ -698,6 +698,7 @@ impl Client {
             group_cache: std::sync::OnceLock::new(),
 
             connection_generation: Arc::new(AtomicU64::new(0)),
+            status_skdm_forget_epoch: AtomicU64::new(0),
             #[cfg(feature = "bench-harness")]
             bench_startup: Arc::default(),
 

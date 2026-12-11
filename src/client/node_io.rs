@@ -2633,6 +2633,11 @@ impl Client {
             if client.own_sender_chain(&status.to_string(), own_lid).await != Some(waiter.chain) {
                 return;
             }
+            // A retry receipt since the write marked a recipient cold for
+            // repair; this older ack must not overwrite that forget.
+            if client.status_skdm_forget_epoch.load(Ordering::Acquire) != waiter.forget_epoch {
+                return;
+            }
             client
                 .update_sender_key_devices(
                     &status.to_string(),

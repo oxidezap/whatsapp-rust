@@ -1731,6 +1731,7 @@ pub(crate) struct StatusSkdmWaiter {
     /// flight (identity change deletes the status key) replaces it, and the
     /// delayed ack must not mark recipients warm for a key they never got.
     pub(crate) chain: wacore::send::SenderChainIdentity,
+    pub(crate) forget_epoch: u64,
     pub(crate) topology_generation: u64,
     pub(crate) group_info: Arc<GroupRoutingInfo>,
     /// The connection the stanza went out on: a reconnect before the ack
@@ -2334,6 +2335,11 @@ pub struct Client {
     /// Connection generation counter - incremented on each new connection.
     /// Used to detect stale post-login tasks from previous connections.
     pub(crate) connection_generation: Arc<AtomicU64>,
+
+    /// Bumped whenever a retry receipt marks a status recipient cold. A
+    /// status ack waiter captures it at registration; if it moved, the ack
+    /// predates the forget and must not overwrite it with a warm mark.
+    pub(crate) status_skdm_forget_epoch: AtomicU64,
     #[cfg(feature = "bench-harness")]
     pub(crate) bench_startup: Arc<bench_startup::StartupTasks>,
 

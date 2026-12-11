@@ -133,6 +133,10 @@ impl Client {
         group_jid: &str,
         device_jids: &[Jid],
     ) -> Result<(), wacore::store::error::StoreError> {
+        if group_jid == Jid::status_broadcast().to_string() {
+            self.status_skdm_forget_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         self.set_sender_key_status_for_devices(group_jid, device_jids, false, true)
             .await?;
         Ok(())

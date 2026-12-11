@@ -2323,14 +2323,18 @@ impl Client {
             self.own_sender_chain(&to_str, own_lid).await
         };
         let awaiting_skdm_ack = distributed_chain.is_some();
-        if let Some(chain) = distributed_chain {
-            self.register_status_skdm_waiter(
+        if let Some(chain) = distributed_chain
+            && !self.register_status_skdm_waiter(
                 &request_id,
                 prepared.skdm_devices,
                 chain,
                 topology_generation,
                 std::sync::Arc::new(group_info),
-            );
+            )
+        {
+            return Err(SendError::InvalidRequest(
+                "status message ID is already pending an ack".into(),
+            ));
         }
 
         if let Err(e) = self.send_node(stanza).await {
@@ -5998,6 +6002,67 @@ mod tests {
             );
             tokio::task::yield_now().await;
         }
+    }
+
+    /// A second status reusing a pending explicit id must not replace the
+    /// first send's ack waiter: one ack cannot settle both markings.
+    #[tokio::test]
+    async fn a_duplicate_pending_status_id_is_refused_before_the_write() {
+        let (client, recipient) = status_skdm_client().await;
+        let options = || {
+            crate::features::status::StatusSendOptions::default()
+                .with_message_id(crate::MessageId::try_from("DUP-STATUS-ID".to_string()).unwrap())
+        };
+        client
+            .send_status_message(
+                wa::Message::text("status"),
+                std::slice::from_ref(&recipient),
+                options(),
+            )
+            .await
+            .expect("first status send reaches the wire");
+        let err = client
+            .send_status_message(
+                wa::Message::text("status again"),
+                std::slice::from_ref(&recipient),
+                options(),
+            )
+            .await
+            .expect_err("duplicate pending id must be refused");
+        assert!(matches!(err, SendError::InvalidRequest(_)), "{err:?}");
+    }
+
+    /// A retry receipt after the write marks the recipient cold for repair;
+    /// the delayed ack of that same stanza must not overwrite the forget.
+    #[tokio::test]
+    async fn a_status_ack_after_retry_forget_does_not_mark_recipients_warm() {
+        let (client, recipient) = status_skdm_client().await;
+        let result = client
+            .send_status_message(
+                wa::Message::text("status"),
+                std::slice::from_ref(&recipient),
+                crate::features::status::StatusSendOptions::default(),
+            )
+            .await
+            .expect("status send reaches the wire");
+        client
+            .mark_forget_sender_key(
+                &Jid::status_broadcast().to_string(),
+                std::slice::from_ref(&recipient),
+            )
+            .await
+            .expect("forget lands");
+        assert!(deliver_status_ack(
+            &client,
+            result.message_id.as_str(),
+            None
+        ));
+        tokio::task::yield_now().await;
+        assert_ne!(
+            status_recipient_has_key(&client, &recipient).await,
+            Some(true),
+            "the older ack must preserve the retry-forget state"
+        );
     }
 
     // A logged-out send goes through send_message_impl, whose internal
