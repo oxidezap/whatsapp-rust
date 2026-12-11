@@ -2194,7 +2194,17 @@ impl Client {
     /// instead of clearing it. A server that accepts the handshake and then
     /// silences would otherwise cycle every watchdog period forever with no
     /// Fibonacci growth — WA Web returns to its retry loop here.
-    pub(crate) async fn recycle_connection_unexpected(self: &Arc<Self>) {
+    pub(crate) async fn recycle_connection_unexpected(self: &Arc<Self>, generation: u64) {
+        // The probe that declared this connection dead awaited without
+        // observing shutdown, so by now the reader may already have ended
+        // it — or a newer connection may own the client. Either way this
+        // watchdog's verdict names a connection that is gone: marking the
+        // close cause or tearing down would land on the wrong connection.
+        if self.connection_generation.load(Ordering::Acquire) != generation
+            || self.connection_shutdown_signal().is_fired()
+        {
+            return;
+        }
         // Before the teardown, so the run loop cannot sample the backoff
         // while this connection still reads as stable.
         self.forfeit_stable_connection();
@@ -5945,7 +5955,8 @@ mod tests {
     async fn watchdog_recycle_does_not_mark_the_disconnect_expected() {
         let client = crate::test_utils::create_test_client().await;
         client.set_authenticated_at_for_test(wacore::time::Instant::now());
-        client.recycle_connection_unexpected().await;
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        client.recycle_connection_unexpected(generation).await;
         assert!(
             !client.expected_session_disconnect(Ordering::Relaxed),
             "watchdog recycle must leave the reconnect backoff in place"
@@ -5968,6 +5979,15 @@ mod tests {
             client.close_cause(),
             wacore::session_engine::lifecycle::CloseCause::Unmarked,
             "the close cause is consumed, not inherited by the next connection"
+        );
+        // A watchdog verdict for a retired generation marks nothing.
+        client
+            .recycle_connection_unexpected(generation.wrapping_add(1))
+            .await;
+        assert_eq!(
+            client.close_cause(),
+            wacore::session_engine::lifecycle::CloseCause::Unmarked,
+            "a stale watchdog must not mark the next connection"
         );
     }
 

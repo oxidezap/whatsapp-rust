@@ -384,7 +384,7 @@ impl Client {
         }
         // Idle connections retain this task, and only the watchdog needs the
         // teardown future.
-        Box::pin(self.recycle_connection_unexpected()).await;
+        Box::pin(self.recycle_connection_unexpected(generation)).await;
     }
 
     /// Sweep expired entries out of the in-process caches.
