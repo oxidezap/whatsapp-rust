@@ -8570,7 +8570,7 @@ mod tests {
                 has_keys,
                 receipt: make_test_receipt("120363000000000001@g.us"),
                 node: crate::test_utils::node_to_owned_ref(
-                    &wacore_binary::builder::NodeBuilder::new("receipt").build(),
+                    &NodeBuilder::new("receipt").build(),
                 ),
             }
         }
