@@ -352,6 +352,8 @@ impl From<crate::usync::AdvBootstrapPersistenceError> for AdvBootstrapError {
                 Self::ClientOwnershipUnavailable
             }
             crate::usync::AdvBootstrapPersistenceError::WorkerStopped => Self::WorkerStopped,
+            crate::usync::AdvBootstrapPersistenceError::ScopeChanged => Self::ScopeChanged,
+            crate::usync::AdvBootstrapPersistenceError::AdmissionClosed => Self::AdmissionClosed,
             crate::usync::AdvBootstrapPersistenceError::Persistence(e) => e.into(),
         }
     }
@@ -522,7 +524,7 @@ fn shared_adv_bootstrap_error(error: Arc<AdvBootstrapError>) -> AdvBootstrapErro
 }
 
 /// Reject work after shutdown or a connection-generation change, including delayed IQ replies.
-fn ensure_adv_bootstrap_scope(
+pub(crate) fn ensure_adv_bootstrap_scope(
     generation: &portable_atomic::AtomicU64,
     expected: u64,
     shutdown: &wacore::runtime::ShutdownSignal,
@@ -1123,6 +1125,12 @@ impl Client {
         if !self.adv_bootstrap().has_parked_identity_keys() {
             return Ok(());
         }
+        // Admission scope for the writes below, as in the ordinary
+        // bootstrap: a reconnect while waiting on locks or storage
+        // rejects the parked answers instead of anchoring them late.
+        let generation = self.connection_generation.load(Ordering::Acquire);
+        let shutdown = self.connection_shutdown_signal();
+        ensure_adv_bootstrap_scope(&self.connection_generation, generation, &shutdown)?;
         let mut seen = std::collections::HashSet::new();
         let mut entries = Vec::new();
         for primary in primaries {
@@ -1152,7 +1160,7 @@ impl Client {
                 .map_err(AdvBootstrapError::from)
             }
             _ => self
-                .persist_parked_identities_batch(entries)
+                .persist_parked_identities_batch(entries, generation, shutdown)
                 .await
                 .map_err(AdvBootstrapError::from),
         }

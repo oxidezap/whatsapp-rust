@@ -498,6 +498,10 @@ pub(crate) enum AdvBootstrapPersistenceError {
     ClientOwnershipUnavailable,
     #[error("bootstrap identity worker stopped")]
     WorkerStopped,
+    #[error("connection changed during ADV bootstrap")]
+    ScopeChanged,
+    #[error("ADV persistence admission closed")]
+    AdmissionClosed,
     #[error("{0}")]
     Persistence(#[from] AdvIdentityPersistenceError),
 }
@@ -2973,7 +2977,17 @@ impl Client {
     pub(crate) async fn persist_parked_identities_batch(
         &self,
         entries: Vec<(Jid, crate::prekeys::QueriedAccountIdentity)>,
+        generation: u64,
+        shutdown: wacore::runtime::ShutdownSignal,
     ) -> Result<(), AdvBootstrapPersistenceError> {
+        // Same admission as the ordinary bootstrap: the worker retains
+        // the drain ticket until storage finishes, so shutdown cannot
+        // overtake a batch write it admitted.
+        let work = self
+            .inbound_queues()
+            .work
+            .try_track()
+            .ok_or(AdvBootstrapPersistenceError::AdmissionClosed)?;
         let client = self
             .self_weak
             .get()
@@ -2981,8 +2995,9 @@ impl Client {
             .ok_or(AdvBootstrapPersistenceError::ClientOwnershipUnavailable)?;
         let (send, receive) = futures::channel::oneshot::channel();
         self.runtime.spawn_detached(Box::pin(async move {
+            let _work = work;
             let result = client
-                .persist_parked_identities_batch_inner(&entries)
+                .persist_parked_identities_batch_inner(&entries, generation, &shutdown)
                 .await
                 .map_err(Into::into);
             if let Err(Err(error)) = send.send(result) {
@@ -2997,12 +3012,22 @@ impl Client {
     async fn persist_parked_identities_batch_inner(
         &self,
         entries: &[(Jid, crate::prekeys::QueriedAccountIdentity)],
-    ) -> Result<(), AdvIdentityPersistenceError> {
+        generation: u64,
+        shutdown: &wacore::runtime::ShutdownSignal,
+    ) -> Result<(), AdvBootstrapPersistenceError> {
         use wacore::types::jid::JidExt;
         // One mapping guard for the whole batch: alias provenance is
         // rechecked under it per entry, exactly as the single write
         // rechecks its own, without reacquiring per member.
         let _mapping = self.lid_pn_cache.lock_mutation().await;
+        // The wait above can span a reconnect; answers fetched on the
+        // captured connection must not anchor under a new one.
+        crate::prekeys::ensure_adv_bootstrap_scope(
+            &self.connection_generation,
+            generation,
+            shutdown,
+        )
+        .map_err(|_| AdvBootstrapPersistenceError::ScopeChanged)?;
         let mut writes = Vec::with_capacity(entries.len());
         for (primary, queried) in entries {
             if self
@@ -3038,7 +3063,14 @@ impl Client {
         let backend = self.persistence_manager.backend();
         self.signal_cache
             .persist_bootstrap_identities_batch(&writes, backend.as_ref())
-            .await?;
+            .await
+            .map_err(AdvIdentityPersistenceError::from)?;
+        crate::prekeys::ensure_adv_bootstrap_scope(
+            &self.connection_generation,
+            generation,
+            shutdown,
+        )
+        .map_err(|_| AdvBootstrapPersistenceError::ScopeChanged)?;
         Ok(())
     }
 

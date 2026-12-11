@@ -3032,6 +3032,29 @@ impl SignalStoreCache {
                 retired.push(Arc::from(write.address.as_str()));
             }
         }
+        // Unattempted entries (an early chunk failed) were pinned dirty
+        // above but never reached storage: a revoked one must lose that
+        // intent here, or a later flush would persist it unchecked.
+        // Restore the previous anchor instead of deleting, since this
+        // batch wrote nothing for the account.
+        for &index in &accepted[attempted..] {
+            let write = &writes[index];
+            let address = write.address.as_str();
+            let previous_key = previous.get(address).and_then(|known| known.as_deref());
+            if previous_key != Some(write.key.as_slice())
+                && !self.identity_continuity.unchanged_primary_for(
+                    write.epoch,
+                    std::iter::once(&write.address)
+                        .chain(write.alias.as_ref())
+                        .map(|address| user_of_protocol_address(address.name())),
+                )
+            {
+                let restored = previous.get(address).cloned().unwrap_or_default();
+                state.cache.insert(Arc::from(address), restored);
+                state.dirty.remove(address);
+                state.deleted.remove(address);
+            }
+        }
         if !retired.is_empty() {
             let _retirement = self.identity_continuity.changing_primary(
                 retired
@@ -10513,6 +10536,58 @@ mod cold_read_race_tests {
                 .await
                 .unwrap(),
             None
+        );
+    }
+
+    /// An early chunk failure leaves later entries pinned but
+    /// unattempted; one whose epoch retired during storage loses its
+    /// dirty intent instead of being flushed unchecked later.
+    #[tokio::test]
+    async fn bootstrap_identities_batch_discards_revoked_unattempted_intent() {
+        let cache = SignalStoreCache::new();
+        let backend = GatedColdRead::new(0);
+        let epoch = cache.identity_continuity.primary_snapshot();
+        let writes: Vec<BootstrapIdentityWrite> = (0..101)
+            .map(|index| BootstrapIdentityWrite {
+                address: ProtocolAddress::new(&format!("100000000000{index:03}@lid"), 0.into()),
+                alias: None,
+                key: [index as u8; 32],
+                epoch,
+            })
+            .collect();
+        backend.pause_identity_write.store(true, Ordering::Relaxed);
+        let mut batch = Box::pin(cache.persist_bootstrap_identities_batch(&writes, &backend));
+        assert!(futures::poll!(batch.as_mut()).is_pending());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while backend.pending_identity.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(
+            cache
+                .identity_continuity
+                .changing_primary(["100000000000100"]),
+        );
+        backend
+            .fail_identity_after_write
+            .store(true, Ordering::Relaxed);
+        backend.identity_write_release.wait().await;
+        assert!(batch.await.is_err());
+        assert_eq!(
+            cache.try_get_identity(&writes[100].address),
+            Some(None),
+            "revoked unattempted anchor is not served from cache"
+        );
+        assert!(
+            !cache
+                .identities
+                .lock()
+                .await
+                .dirty
+                .contains(writes[100].address.as_str()),
+            "revoked unattempted intent cannot flush later"
         );
     }
 
