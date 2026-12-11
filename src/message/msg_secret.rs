@@ -508,18 +508,31 @@ impl Client {
         }
 
         // Mirror WA Web `ProcessEditProtocolMsgs`: drop a MESSAGE_EDIT authored
-        // outside the parent's edit-processing window (editTs >= parentTs + 20m).
-        // The check is on authored time, not "now", so a validly-authored edit
-        // still applies after an offline delivery gap. Only enforceable when we
-        // know the parent's event time; resolver-supplied secrets carry none
-        // (parent_ts == 0), so we stay permissive there.
+        // outside the parent's edit-processing window. The window is the
+        // `message_edit_window_duration_seconds` AB prop (1200s fallback, 30d
+        // for newsletters), exempting note-to-self when its forever prop is
+        // on. The check is on authored time, not "now", so a validly-authored
+        // edit still applies after an offline delivery gap. Only enforceable
+        // when we know the parent's event time; resolver-supplied secrets
+        // carry none (parent_ts == 0), so we stay permissive there.
         if env.kind == SecretEncKind::MessageEdit && parent_ts > 0 {
+            let props = self.ab_props.snapshot().await;
+            let window = edit_revoke::edit_window_secs(
+                &info.source.chat,
+                props.get_int(wacore::iq::abprops::web::MESSAGE_EDIT_WINDOW_DURATION_SECONDS),
+            );
+            let note_to_self_forever = [self.pn(), self.lid()]
+                .into_iter()
+                .flatten()
+                .any(|own| own.to_non_ad() == info.source.chat.to_non_ad())
+                && props.is_enabled(
+                    wacore::iq::abprops::web::MESSAGE_YOURSELF_EDIT_WINDOW_IS_FOREVER_ENABLED,
+                );
             let edit_ts = info.timestamp.as_secs();
-            if edit_ts >= parent_ts + wacore::msg_secret::EDIT_PROCESSING_WINDOW_SECS {
+            if !note_to_self_forever && edit_ts >= parent_ts.saturating_add(window) {
                 log::debug!(
-                    "[msg:{}] secret edit authored outside the {}s window (editTs={edit_ts}, parentTs={parent_ts}); dropping",
-                    info.id,
-                    wacore::msg_secret::EDIT_PROCESSING_WINDOW_SECS
+                    "[msg:{}] secret edit authored outside the {window}s window (editTs={edit_ts}, parentTs={parent_ts}); dropping",
+                    info.id
                 );
                 return None;
             }
