@@ -14895,6 +14895,299 @@ async fn legacy_edit_outside_retained_window_is_dropped() {
     assert!(got.is_none(), "out-of-window legacy edit must be dropped");
 }
 
+/// A single rejected revoke counts as dispatched, so no protocol-only
+/// fallback asks for its ack: the rejection itself must request one
+/// through the receipt scope — and a failed or withheld scope (a sibling
+/// still owns the stanza) must keep suppressing it.
+#[tokio::test]
+async fn rejected_legacy_revoke_requests_ack_through_receipt_scope() {
+    use crate::InboundDurabilityHook;
+    use wacore::messages::MessageUtils;
+    struct Hook;
+    #[async_trait::async_trait]
+    impl InboundDurabilityHook for Hook {
+        async fn on_messages(
+            &self,
+            _: Arc<Client>,
+            _: &[wacore::types::events::InboundMessage],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            Ok(())
+        }
+    }
+    let (client, transport) = capturing_client("legacy_revoke_rejected_ack").await;
+    client
+        .inbound_durability_hook
+        .set(Arc::new(Hook))
+        .ok()
+        .unwrap();
+    let (handler, rx) = wacore::types::events::ChannelEventHandler::new();
+    client.core.event_bus.subscribe_handler(handler).detach();
+    let group = "120000000001@g.us";
+    let forged = legacy_protocol_msg(
+        wa::message::protocol_message::Type::REVOKE,
+        group,
+        Some("5511000000003@s.whatsapp.net"),
+        false,
+    );
+    let plaintext: bytes::Bytes = MessageUtils::encode_and_pad(&forged).into();
+
+    for (id, scope) in [
+        ("REVOKE_REJECTED_CLEAN", "clean"),
+        ("REVOKE_REJECTED_FAILED", "failed"),
+        ("REVOKE_REJECTED_WITHHELD", "withheld"),
+    ] {
+        let info = legacy_info(
+            id,
+            group,
+            "5511000000002@s.whatsapp.net",
+            EditAttribute::Empty,
+        );
+        let producer = client
+            .inbound_commit_batch
+            .live_retention
+            .begin_receipts(&info)
+            .unwrap();
+        if scope == "failed" {
+            client
+                .inbound_commit_batch
+                .live_retention
+                .fail_receipt(&info);
+        }
+        let receipt = (scope == "withheld").then(|| live_retention::ReceiptScope::withheld(&info));
+        let outcome = client
+            .handle_decrypted_plaintext_in_scope(
+                "msg",
+                plaintext.clone(),
+                2,
+                receive::PlaintextSlot {
+                    index: 0,
+                    annotations: Default::default(),
+                    producer: raw_pending::StanzaOrigin::new(),
+                    receipt,
+                },
+                &info,
+            )
+            .await
+            .unwrap();
+        assert!(outcome.dispatched, "rejection is terminal dispatch");
+        if producer.finish() {
+            client.ack_received_message_unscoped(producer.info());
+        }
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        let confirmations = confirmations_for(&transport.sent(), id);
+        if scope == "clean" {
+            assert_eq!(
+                wait_for_confirmations(&transport, id, 1).await,
+                1,
+                "a lone rejected revoke must still be acked"
+            );
+        } else {
+            assert_eq!(
+                confirmations, 0,
+                "a {scope} scope must keep suppressing the ack"
+            );
+        }
+    }
+    assert!(rx.try_recv().is_err(), "forged revokes must not dispatch");
+}
+
+/// The retained parent row keeps the addressing family the parent
+/// arrived in. An edit naming the author's authenticated alternate must
+/// resolve that row in both directions (and across a DM chat alias), or
+/// the window check treats a known parent time as unknown.
+#[tokio::test]
+async fn legacy_edit_window_resolves_retained_parent_across_pn_lid() {
+    let group = "120000000001@g.us";
+    let author_pn = "5511000000003@s.whatsapp.net";
+    let author_lid = "100000000000003@lid";
+    // (stored chat, stored sender, edit remote, participant, info chat,
+    // info sender, sender_alt, authored offset, dispatches)
+    let cases = [
+        (
+            group,
+            author_pn,
+            group,
+            Some(author_lid),
+            group,
+            author_pn,
+            author_lid,
+            1800,
+            false,
+        ),
+        (
+            group,
+            author_lid,
+            group,
+            Some(author_pn),
+            group,
+            author_lid,
+            author_pn,
+            1800,
+            false,
+        ),
+        (
+            author_pn,
+            author_pn,
+            "5511000000001@s.whatsapp.net",
+            None,
+            author_lid,
+            author_lid,
+            author_pn,
+            1800,
+            false,
+        ),
+        // Inside the window the same alias shape dispatches: the drop
+        // above is the window, not an addressing mismatch.
+        (
+            group,
+            author_pn,
+            group,
+            Some(author_lid),
+            group,
+            author_pn,
+            author_lid,
+            600,
+            true,
+        ),
+    ];
+    for (index, (stored_chat, stored_sender, remote, participant, chat, sender, alt, offset, ok)) in
+        cases.into_iter().enumerate()
+    {
+        let (client, _transport) =
+            capturing_client(&format!("legacy_edit_window_alias_{index}")).await;
+        let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+        client.subscribe_handler(collector.clone()).detach();
+        client
+            .persistence_manager
+            .backend()
+            .put_msg_secrets(vec![wacore::store::traits::MsgSecretEntry {
+                chat: stored_chat.into(),
+                sender: stored_sender.into(),
+                msg_id: "LEGACY_PARENT".into(),
+                secret: [0x42u8; 32],
+                expires_at: 0,
+                message_ts: 1_700_000_000,
+            }])
+            .await
+            .unwrap();
+        let mut info = legacy_info("EDIT_ALIAS", chat, sender, EditAttribute::MessageEdit);
+        let info_mut = Arc::get_mut(&mut info).unwrap();
+        info_mut.timestamp = wacore::time::Timestamp::from_secs(1_700_000_000 + offset).unwrap();
+        info_mut.source.sender_alt = Some(alt.parse().unwrap());
+        client
+            .dispatch_parsed_message(
+                legacy_protocol_msg(
+                    wa::message::protocol_message::Type::MESSAGE_EDIT,
+                    remote,
+                    participant,
+                    true,
+                ),
+                &info,
+                false,
+            )
+            .await;
+        let got = collect_event(
+            &client,
+            collector,
+            |e| e.messages().any(|m| m.info.id == "EDIT_ALIAS"),
+            500,
+        )
+        .await;
+        assert_eq!(
+            got.is_some(),
+            ok,
+            "case {index}: alias edit at +{offset}s dispatch mismatch"
+        );
+    }
+}
+
+/// A pre-marker (\x04) journal row replays its edit as Legacy; merging
+/// that delivery back must adopt the marker, or coverage never completes
+/// and the row survives every successful hook commit.
+#[tokio::test]
+async fn legacy_edit_pre_marker_journal_replay_completes_and_clears() {
+    use crate::InboundDurabilityHook;
+    struct Hook(std::sync::Mutex<Vec<Option<wacore::types::message::MessageEditOrigin>>>);
+    #[async_trait::async_trait]
+    impl InboundDurabilityHook for Hook {
+        async fn on_messages(
+            &self,
+            _: Arc<Client>,
+            items: &[wacore::types::events::InboundMessage],
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            self.0
+                .lock()
+                .unwrap()
+                .extend(items.iter().map(|item| item.edit_origin));
+            Ok(())
+        }
+    }
+    let (client, _transport) = capturing_client("legacy_edit_pre_marker_replay").await;
+    let hook = Arc::new(Hook(std::sync::Mutex::new(Vec::new())));
+    client
+        .inbound_durability_hook
+        .set(hook.clone())
+        .ok()
+        .unwrap();
+    let group = "120000000001@g.us";
+    let author = "5511000000003@s.whatsapp.net";
+    let projection: bytes::Bytes = waproto::codec::message_to_vec(&legacy_protocol_msg(
+        wa::message::protocol_message::Type::MESSAGE_EDIT,
+        group,
+        Some(author),
+        true,
+    ))
+    .into();
+    let mut journal = raw_pending::PendingJournal::default();
+    journal
+        .merge(raw_pending::Occurrence {
+            producer: Some(raw_pending::StanzaOrigin::new()),
+            index: Some(0),
+            edit_origin: None,
+            original: projection.clone(),
+            projection,
+        })
+        .unwrap();
+    // Downgrade the encoded row to the pre-marker format: drop the
+    // edit-origin byte (magic, generation, count, producer, index flag
+    // and value precede it) and stamp version \x04.
+    let mut old_row = journal.encode().unwrap().to_vec();
+    old_row.remove(6 + 16 + 4 + 17 + 1 + 4);
+    old_row[5] = 4;
+    let backend = client.persistence_manager.backend();
+    backend
+        .store_pending_inbound(group, author, "EDIT_PRE_MARKER", &old_row)
+        .await
+        .unwrap();
+    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+    let info = legacy_info("EDIT_PRE_MARKER", group, author, EditAttribute::MessageEdit);
+    assert!(
+        client.ack_or_replay_to_hook(&info).await,
+        "pre-marker replay must complete, not buffer forever"
+    );
+    assert!(
+        backend
+            .get_pending_inbound(group, author, "EDIT_PRE_MARKER")
+            .await
+            .unwrap()
+            .is_none(),
+        "completed replay must clear the pre-marker row"
+    );
+    assert_eq!(
+        *hook.0.lock().unwrap(),
+        [Some(wacore::types::message::MessageEditOrigin::Legacy)]
+    );
+    let got = collect_event(
+        &client,
+        collector,
+        |e| e.messages().any(|m| m.info.id == "EDIT_PRE_MARKER"),
+        500,
+    )
+    .await;
+    assert!(got.is_some(), "replayed edit must reach the consumer");
+}
+
 #[tokio::test]
 async fn secret_edit_unknown_parent_ts_is_permissive() {
     // parent_ts = 0 (unknown, e.g. resolver-supplied): no window check, so a

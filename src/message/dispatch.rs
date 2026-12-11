@@ -12,6 +12,35 @@ fn delivery_receipt_burst_warning(
     }
 }
 
+/// The other PN/LID spelling of `user` this stanza authenticated: the
+/// sender's alternate when `user` is the sender in either family, or our
+/// own other identity. Anything else has no authenticated alias here.
+fn alternate_spelling(info: &MessageInfo, own: [Option<&Jid>; 2], user: &Jid) -> Option<Jid> {
+    let sender = &info.source.sender;
+    let alternate = if sender.to_non_ad() == user.to_non_ad() {
+        info.source.sender_alt.clone()
+    } else if info
+        .source
+        .sender_alt
+        .as_ref()
+        .is_some_and(|alt| alt.to_non_ad() == user.to_non_ad())
+    {
+        Some(sender.clone())
+    } else if own
+        .into_iter()
+        .flatten()
+        .any(|own| own.to_non_ad() == user.to_non_ad())
+    {
+        own.into_iter()
+            .flatten()
+            .find(|own| own.to_non_ad() != user.to_non_ad())
+            .cloned()
+    } else {
+        None
+    };
+    alternate.filter(|alt| alt.to_non_ad() != user.to_non_ad())
+}
+
 impl Client {
     fn with_message_dispatch(
         &self,
@@ -391,14 +420,23 @@ impl Client {
             .await
         else {
             // Unauthorized legacy edit/revoke: dropped before dispatch, as
-            // WA Web drops it in its DB processors. The stanza is still
-            // acked by the caller path; nothing reaches the consumer.
-            // This is terminal protocol-only processing, so retire the
-            // staged raw slot exactly as the SKDM-only path does —
-            // bypassing the commit path must not leak bounded retention
-            // one rejected stanza at a time.
+            // WA Web drops it in its DB processors; nothing reaches the
+            // consumer. This is terminal protocol-only processing, so
+            // retire the staged raw slot exactly as the SKDM-only path
+            // does — bypassing the commit path must not leak bounded
+            // retention one rejected stanza at a time. The commit path
+            // also owns the stanza's ack, and the caller counts this
+            // Durable return as dispatched, so no protocol-only fallback
+            // will ask for one: request it here through the existing
+            // receipt scope, whose failed/withheld state still suppresses
+            // it when a sibling owns the stanza's response.
             if let Some(origin) = origin {
                 self.finish_retained_raw(origin);
+            }
+            match &receipt {
+                Some(scope) if scope.defer() => {}
+                Some(_) => self.ack_received_message_unscoped(info),
+                None => self.ack_received_message(info),
             }
             return InboundCommitState::Durable;
         };
@@ -516,9 +554,30 @@ impl Client {
             .into_iter()
             .flatten()
             .any(|own| own.to_non_ad() == chat.to_non_ad());
+        // The parent was retained under the addressing family its own
+        // stanza arrived in, which need not be this stanza's: an edit
+        // naming the author's LID alternate must still find the row a
+        // PN-addressed parent left, or its window check reads a known
+        // parent time as unknown and stays permissive. Only spellings
+        // this envelope authenticated (sender/recipient alternates, our
+        // own pair) may alias the lookup.
+        let author_alt = alternate_spelling(info, own, &target.author);
+        let chat_alt = alternate_spelling(info, own, chat).or_else(|| {
+            info.source
+                .is_from_me
+                .then(|| info.source.recipient_alt.clone())
+                .flatten()
+                .filter(|alt| alt.to_non_ad() != chat.to_non_ad())
+        });
         drop(device);
         let parent_ts = self
-            .retained_parent_ts(chat, &target.author, &target.id)
+            .retained_parent_ts(
+                chat,
+                chat_alt.as_ref(),
+                &target.author,
+                author_alt.as_ref(),
+                &target.id,
+            )
             .await;
         // The AB props only shape the edit window; a revoke never reads them.
         let (window, note_to_self_forever) = if target.kind == edit_revoke::EditRevokeKind::Edit {
@@ -540,19 +599,42 @@ impl Client {
         Ok(edit_revoke::established_origin(msg, false))
     }
 
-    async fn retained_parent_ts(&self, chat: &Jid, author: &Jid, id: &str) -> Option<i64> {
-        let chat = chat.to_non_ad_string();
-        let author = author.to_non_ad_string();
-        if let Some(stored) = self.msg_secret_buffer.lookup_stored(&chat, &author, id) {
-            return stored.message_ts;
+    async fn retained_parent_ts(
+        &self,
+        chat: &Jid,
+        chat_alt: Option<&Jid>,
+        author: &Jid,
+        author_alt: Option<&Jid>,
+        id: &str,
+    ) -> Option<i64> {
+        // Primary spelling first; the alternate families only on a miss,
+        // so a parent retained under this stanza's own addressing costs
+        // exactly the lookup it did before.
+        for chat in [Some(chat), chat_alt].into_iter().flatten() {
+            let chat = chat.to_non_ad_string();
+            for author in [Some(author), author_alt].into_iter().flatten() {
+                let author = author.to_non_ad_string();
+                if let Some(ts) = self
+                    .msg_secret_buffer
+                    .lookup_stored(&chat, &author, id)
+                    .and_then(|stored| stored.message_ts)
+                {
+                    return Some(ts);
+                }
+                if let Some(ts) = self
+                    .persistence_manager
+                    .backend()
+                    .get_stored_msg_secret(&chat, &author, id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|stored| stored.message_ts)
+                {
+                    return Some(ts);
+                }
+            }
         }
-        self.persistence_manager
-            .backend()
-            .get_stored_msg_secret(&chat, &author, id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|stored| stored.message_ts)
+        None
     }
 
     /// Respond with a delivery receipt when applicable (including the

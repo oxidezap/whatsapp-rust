@@ -346,6 +346,13 @@ impl PendingJournal {
                 {
                     return Err(RawPendingError::IdentityConflict);
                 }
+                // A pre-marker row records no edit origin, but replay
+                // establishes Legacy for its edit; adopting that marker
+                // here keeps the saved occurrence identical to the
+                // delivery covering it, instead of leaving coverage
+                // permanently incomplete. A recorded marker never moves:
+                // neither direction may rewrite what prepare proved.
+                existing.edit_origin = existing.edit_origin.or(occurrence.edit_origin);
                 return Ok(());
             }
             if !self
@@ -365,9 +372,15 @@ impl PendingJournal {
             {
                 return Err(RawPendingError::MixedProducerIndices);
             }
-            if self.occurrences.iter().filter(same_group).any(|old| {
-                old.original == occurrence.original && old.projection == occurrence.projection
-            }) {
+            if let Some(existing) = self
+                .occurrences
+                .iter_mut()
+                .filter(|old| old.producer == occurrence.producer)
+                .find(|old| {
+                    old.original == occurrence.original && old.projection == occurrence.projection
+                })
+            {
+                existing.edit_origin = existing.edit_origin.or(occurrence.edit_origin);
                 return Ok(());
             }
         }
