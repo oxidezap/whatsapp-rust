@@ -3009,6 +3009,7 @@ impl Client {
             .map_err(|_| AdvBootstrapPersistenceError::WorkerStopped)?
     }
 
+    #[inline(never)]
     async fn persist_parked_identities_batch_inner(
         &self,
         entries: &[(Jid, crate::prekeys::QueriedAccountIdentity)],

@@ -1134,6 +1134,7 @@ impl Client {
     /// through to that bootstrap, which re-asks on its own. Best effort
     /// per entry; only a storage failure propagates, as it would from
     /// the first per-account write.
+    #[inline(never)]
     pub(crate) async fn persist_parked_cold_identities(
         &self,
         primaries: &[Jid],

@@ -48,6 +48,20 @@ pub struct BootstrapIdentityWrite {
     pub epoch: Option<u64>,
 }
 
+impl BootstrapIdentityWrite {
+    fn addresses(&self) -> impl Iterator<Item = &ProtocolAddress> {
+        std::iter::once(&self.address).chain(self.alias.as_ref())
+    }
+
+    fn epoch_unchanged(&self, continuity: &IdentityContinuity) -> bool {
+        continuity.unchanged_primary_for(
+            self.epoch,
+            self.addresses()
+                .map(|address| user_of_protocol_address(address.name())),
+        )
+    }
+}
+
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum IdentityPersistenceError {
@@ -2894,6 +2908,7 @@ impl SignalStoreCache {
     /// `admit` is rechecked under the flush lock before each chunk is
     /// submitted, so a caller scope that ends while waiting for durable
     /// ordering stops the remaining chunks instead of anchoring late.
+    #[inline(never)]
     pub async fn persist_bootstrap_identities_batch(
         &self,
         writes: &[BootstrapIdentityWrite],
@@ -2914,7 +2929,7 @@ impl SignalStoreCache {
         let mut previous: HashMap<Arc<str>, Option<Arc<[u8]>>> = HashMap::new();
         let mut misses: Vec<Arc<str>> = Vec::new();
         for write in writes {
-            for address in std::iter::once(&write.address).chain(write.alias.as_ref()) {
+            for address in write.addresses() {
                 if previous.contains_key(address.as_str()) {
                     continue;
                 }
@@ -2960,33 +2975,21 @@ impl SignalStoreCache {
         // batch's last row win over the first entry's verdict.
         let mut claimed: HashMap<&str, [u8; 32]> = HashMap::new();
         for (index, write) in writes.iter().enumerate() {
-            if std::iter::once(&write.address)
-                .chain(write.alias.as_ref())
-                .any(|address| {
-                    claimed
-                        .get(address.as_str())
-                        .is_some_and(|key| *key != write.key)
-                })
-                || claimed.contains_key(write.address.as_str())
+            if write.addresses().any(|address| {
+                claimed
+                    .get(address.as_str())
+                    .is_some_and(|key| *key != write.key)
+            }) || claimed.contains_key(write.address.as_str())
             {
                 continue;
             }
-            let matches = std::iter::once(&write.address)
-                .chain(write.alias.as_ref())
-                .all(|address| {
-                    previous
-                        .get(address.as_str())
-                        .is_some_and(|known| known.as_deref().is_none_or(|key| key == write.key))
-                });
-            if matches
-                && self.identity_continuity.unchanged_primary_for(
-                    write.epoch,
-                    std::iter::once(&write.address)
-                        .chain(write.alias.as_ref())
-                        .map(|address| user_of_protocol_address(address.name())),
-                )
-            {
-                for address in std::iter::once(&write.address).chain(write.alias.as_ref()) {
+            let matches = write.addresses().all(|address| {
+                previous
+                    .get(address.as_str())
+                    .is_some_and(|known| known.as_deref().is_none_or(|key| key == write.key))
+            });
+            if matches && write.epoch_unchanged(&self.identity_continuity) {
+                for address in write.addresses() {
                     claimed.insert(address.as_str(), write.key);
                 }
                 accepted.push(index);
@@ -3014,15 +3017,7 @@ impl SignalStoreCache {
             let live: Vec<usize> = chunk
                 .iter()
                 .copied()
-                .filter(|&index| {
-                    let write = &writes[index];
-                    self.identity_continuity.unchanged_primary_for(
-                        write.epoch,
-                        std::iter::once(&write.address)
-                            .chain(write.alias.as_ref())
-                            .map(|address| user_of_protocol_address(address.name())),
-                    )
-                })
+                .filter(|&index| writes[index].epoch_unchanged(&self.identity_continuity))
                 .collect();
             if live.is_empty() {
                 continue;
@@ -3052,12 +3047,7 @@ impl SignalStoreCache {
         let mut retired: Vec<Arc<str>> = Vec::new();
         for &index in &attempted {
             let write = &writes[index];
-            if self.identity_continuity.unchanged_primary_for(
-                write.epoch,
-                std::iter::once(&write.address)
-                    .chain(write.alias.as_ref())
-                    .map(|address| user_of_protocol_address(address.name())),
-            ) {
+            if write.epoch_unchanged(&self.identity_continuity) {
                 outcomes[index] = true;
             } else {
                 retired.push(Arc::from(write.address.as_str()));
