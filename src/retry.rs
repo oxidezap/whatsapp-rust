@@ -1843,9 +1843,20 @@ impl Client {
         // Aggregate per-chat cap on every route, spent only now that the
         // message is known to exist and before install, the fresh-SKDM
         // mark, rotation, reconcile or session deletion can mutate state
-        // for a resend that will not happen. A throttled requester retries
-        // with a higher count and is repaired once the bucket refills.
+        // for a resend that will not happen. A throttled receipt is dropped
+        // without repair; only another eligible receipt recovers it.
         let rate_admission = lookup.found(is_history_bundle);
+        // A bundle that will be rejected must not spend the token a later
+        // valid receipt needs; presence is the pure part of that verdict.
+        if let Some(keys_node) = nr.get_optional_child("keys")
+            && validate_retry_prekey_presence(&keys_node, info.is_fbid_bot_retry).is_err()
+        {
+            log::warn!(
+                "Key bundle present but rejected for {}: missing one-time prekey — aborting retry resend",
+                info.requester.observe()
+            );
+            return Ok(());
+        }
         if !self
             .resend_rate_limiter
             .try_acquire_with_clock(&info.chat, || self.runtime.monotonic_time())
@@ -5098,6 +5109,53 @@ mod tests {
         );
     }
 
+    /// A rejected bundle spends no resend token: with one token in the
+    /// bucket, a malformed `<keys>` leaves it for the next valid receipt.
+    #[tokio::test]
+    async fn malformed_bundle_spends_no_resend_token() {
+        use wacore_binary::builder::NodeBuilder;
+
+        let client = retry_repair_client("retry_malformed_no_token").await;
+        let group: Jid = "120363021033254963@g.us".parse().unwrap();
+        let participant: Jid = "555000444@lid".parse().unwrap();
+        client
+            .add_recent_message(&group, "MALFORMEDKEYS001", &hello(), None)
+            .await;
+        client.set_resend_rate_limit(1, 0);
+
+        let malformed = NodeBuilder::new("keys").build();
+        drive_retry(
+            &client,
+            &group,
+            Some(&participant),
+            "MALFORMEDKEYS001",
+            "2",
+            false,
+            [malformed],
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.stats().resends_throttled, 0);
+
+        // The token is still there for a valid receipt (its resend has no
+        // transport here, but it must not be throttled).
+        let _ = drive_retry(
+            &client,
+            &group,
+            Some(&participant),
+            "MALFORMEDKEYS001",
+            "3",
+            false,
+            [],
+        )
+        .await;
+        assert_eq!(
+            client.stats().resends_throttled,
+            0,
+            "the malformed bundle left the token for the valid receipt"
+        );
+    }
+
     /// L1 recent-message cache enabled, matching the shape the retry path is
     /// tuned for (the default is DB-only).
     async fn retry_repair_client(name: &str) -> Arc<Client> {
@@ -7466,7 +7524,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_participant_rotation_is_durable_before_the_resend() {
+    async fn unknown_participant_rotation_is_durable_after_the_retry() {
         use wacore::libsignal::protocol::{SENDERKEY_MESSAGE_CURRENT_VERSION, SenderKeyRecord};
         use wacore::libsignal::store::sender_key_name::SenderKeyName;
         use wacore_binary::builder::NodeBuilder;
@@ -7525,6 +7583,7 @@ mod tests {
                 .is_some()
         );
 
+        client.enter_live_mode_for_tests();
         let msg_id = "ROTATEFLUSH001";
         client
             .add_recent_message(

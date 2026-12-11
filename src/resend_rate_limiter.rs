@@ -6,9 +6,10 @@
 //! per-message caps never engage while the aggregate rate climbs into
 //! AccountLocked. This bounds it with one token bucket per chat.
 //!
-//! A throttled resend is dropped, not queued, and no repair runs for it: the
-//! requester retries with a higher count and is repaired once the bucket
-//! refills. Dropping keeps the hot path allocation-free with no timers.
+//! A throttled resend is dropped, not queued, and no repair runs for it:
+//! recovery needs another eligible receipt (count below the cap) while the
+//! message is still cached — refill alone repairs nothing. Dropping keeps
+//! the hot path allocation-free with no timers.
 //! Buckets refill lazily off the monotonic [`Instant`] (correct over long
 //! sessions, immune to clock jumps); the rate is atomic so it retunes live.
 

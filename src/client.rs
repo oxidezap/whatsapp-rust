@@ -2368,7 +2368,8 @@ pub struct Client {
 
     /// Per-chat outbound resend rate limiter: bounds the aggregate resend rate
     /// to a chat (the anti-abuse signal) so a PN to LID fan-out cannot storm into
-    /// AccountLocked. Admission precedes every repair step in the retry path.
+    /// AccountLocked. For a found message, admission precedes every repair
+    /// step; a cache miss installs and marks without spending budget.
     pub(crate) resend_rate_limiter: crate::resend_rate_limiter::ResendRateLimiter,
 
     /// Dispatch-once gate for `UndecryptableMessage`: a server resend of a
