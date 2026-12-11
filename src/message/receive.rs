@@ -3888,9 +3888,14 @@ impl Client {
                             // A consumer claim does not prove that this raw occurrence
                             // is stored. Commit it directly instead of recursively
                             // replaying the raw entry that is currently being prepared.
-                            let edit_origin = edit_revoke::edit_origin(
+                            // Same establishment as live prepare: only a
+                            // secret edit that actually decrypted claims
+                            // validation, never the carrier's shape.
+                            let secret_validated =
+                                edit_revoke::secret_edit_validated(&msg, decrypted.is_some());
+                            let edit_origin = edit_revoke::established_origin(
                                 decrypted.as_deref().unwrap_or(&msg),
-                                Some(&msg),
+                                secret_validated,
                             );
                             let state = self
                                 .commit_or_batch_pending(

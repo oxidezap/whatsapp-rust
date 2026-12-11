@@ -919,6 +919,7 @@ impl Client {
                 producer: delivery.origin.map(|origin| origin.stanza),
 
                 index,
+                edit_origin: delivery.item.edit_origin,
                 original,
                 projection,
             };
@@ -932,6 +933,7 @@ impl Client {
                 covered.iter().any(|incoming| {
                     incoming.producer == entry.producer
                         && incoming.index == entry.index
+                        && incoming.edit_origin == entry.edit_origin
                         && incoming.original == entry.original
                         && incoming.projection == entry.projection
                 })

@@ -460,19 +460,19 @@ impl Client {
         } else {
             None
         };
-        let secret_edit = decrypted.is_some()
-            && crate::features::message_edit::extract_secret_encrypted(&msg).is_some_and(|env| {
-                env.kind == crate::features::message_edit::SecretEncKind::MessageEdit
-            });
+        let secret_edit = edit_revoke::secret_edit_validated(&msg, decrypted.is_some());
         let dispatch_msg = decrypted.unwrap_or(msg);
 
         // A secret edit was authenticated by the parent secret and window-
         // checked while decrypting; a legacy edit/revoke is authorized
-        // from the envelope here, before any consumer sees it.
+        // from the envelope here, before any consumer sees it. Only that
+        // rare candidate pays for authorization: the gate is synchronous,
+        // and the boxed future keeps the parent lookup and AB-prop state
+        // out of every receive lane's frame.
         let edit_origin = if secret_edit {
-            Some(wacore::types::message::MessageEditOrigin::SecretValidated)
-        } else {
-            match self.authorize_legacy_edit_revoke(&dispatch_msg, info).await {
+            edit_revoke::established_origin(&dispatch_msg, true)
+        } else if edit_revoke::needs_authorization(&dispatch_msg) {
+            match Box::pin(self.authorize_legacy_edit_revoke(&dispatch_msg, info)).await {
                 Ok(origin) => origin,
                 Err(reason) => {
                     log::debug!(
@@ -482,6 +482,8 @@ impl Client {
                     return None;
                 }
             }
+        } else {
+            None
         };
 
         Some(
@@ -502,28 +504,40 @@ impl Client {
         msg: &wa::Message,
         info: &MessageInfo,
     ) -> Result<Option<wacore::types::message::MessageEditOrigin>, edit_revoke::RejectReason> {
-        let own: Vec<Jid> = [self.pn(), self.lid()].into_iter().flatten().collect();
-        let target = match edit_revoke::authorize(msg, info, &own) {
+        let device = self.persistence_manager.get_device_snapshot();
+        let own = [device.pn.as_ref(), device.lid.as_ref()];
+        let target = match edit_revoke::authorize(msg, info, own) {
             edit_revoke::Verdict::NotApplicable => return Ok(None),
             edit_revoke::Verdict::Accept(target) => target,
             edit_revoke::Verdict::Reject(reason) => return Err(reason),
         };
         let chat = &info.source.chat;
+        let note_to_self = own
+            .into_iter()
+            .flatten()
+            .any(|own| own.to_non_ad() == chat.to_non_ad());
+        drop(device);
         let parent_ts = self
             .retained_parent_ts(chat, &target.author, &target.id)
             .await;
-        let props = self.ab_props.snapshot().await;
-        let window = edit_revoke::edit_window_secs(
-            chat,
-            props.get_int(wacore::iq::abprops::web::MESSAGE_EDIT_WINDOW_DURATION_SECONDS),
-        );
-        let note_to_self_forever = own.iter().any(|own| own.to_non_ad() == chat.to_non_ad())
-            && props.is_enabled(
-                wacore::iq::abprops::web::MESSAGE_YOURSELF_EDIT_WINDOW_IS_FOREVER_ENABLED,
-            );
+        // The AB props only shape the edit window; a revoke never reads them.
+        let (window, note_to_self_forever) = if target.kind == edit_revoke::EditRevokeKind::Edit {
+            let props = self.ab_props.snapshot().await;
+            (
+                edit_revoke::edit_window_secs(
+                    chat,
+                    props.get_int(wacore::iq::abprops::web::MESSAGE_EDIT_WINDOW_DURATION_SECONDS),
+                ),
+                note_to_self
+                    && props.is_enabled(
+                        wacore::iq::abprops::web::MESSAGE_YOURSELF_EDIT_WINDOW_IS_FOREVER_ENABLED,
+                    ),
+            )
+        } else {
+            (0, false)
+        };
         target.within_window(chat, parent_ts, window, note_to_self_forever)?;
-        Ok((target.kind == edit_revoke::EditRevokeKind::Edit)
-            .then_some(wacore::types::message::MessageEditOrigin::Legacy))
+        Ok(edit_revoke::established_origin(msg, false))
     }
 
     async fn retained_parent_ts(&self, chat: &Jid, author: &Jid, id: &str) -> Option<i64> {

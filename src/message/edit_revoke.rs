@@ -76,6 +76,10 @@ fn same_user(a: &Jid, b: &Jid) -> bool {
     a.to_non_ad() == b.to_non_ad()
 }
 
+fn own_is(own: [Option<&Jid>; 2], user: &Jid) -> bool {
+    own.into_iter().flatten().any(|own| same_user(own, user))
+}
+
 fn sender_is(info: &MessageInfo, user: &Jid) -> bool {
     same_user(&info.source.sender, user)
         || info
@@ -93,34 +97,41 @@ pub(super) fn protocol_kind(msg: &wa::Message) -> Option<EditRevokeKind> {
     }
 }
 
-/// Origin of a projected edit, for replay paths that rebuild the
-/// [`InboundMessage`](wacore::types::events::InboundMessage) from the
-/// stored projection plus its original carrier. The projection alone
-/// cannot distinguish the two origins — a decrypted secret edit is
-/// re-wrapped into the legacy shape — but the carrier can: it still
-/// holds the `secret_encrypted_message` envelope (possibly under the
-/// `device_sent_message` wrapper the live path unwraps), while a legacy
-/// edit's carrier is the protocol message itself. Every journaled
-/// occurrence retains that carrier, so recovery derives the marker
-/// instead of persisting a second copy of it.
-pub(super) fn edit_origin(
-    projection: &wa::Message,
-    carrier: Option<&wa::Message>,
-) -> Option<wacore::types::message::MessageEditOrigin> {
-    if protocol_kind(projection) != Some(EditRevokeKind::Edit) {
-        return None;
+/// Whether `msg` carries a legacy edit/revoke this gate must authorize:
+/// a top-level protocol edit/revoke, or one hiding under a wrapper where
+/// `get_base_message()` consumers would still act on it. This is the
+/// cheap synchronous check every dispatched message pays; everything
+/// behind it (own-identity snapshot, parent lookup, AB props) runs only
+/// for the rare candidate.
+pub(super) fn needs_authorization(msg: &wa::Message) -> bool {
+    if protocol_kind(msg).is_some() {
+        return true;
     }
-    let secret = carrier.is_some_and(|carrier| {
-        carrier
-            .get_base_message()
-            .secret_encrypted_message
-            .as_option()
-            .is_some_and(|envelope| {
-                envelope.secret_enc_type
-                    == Some(wa::message::secret_encrypted_message::SecretEncType::MessageEdit)
-            })
-    });
-    Some(if secret {
+    let base = msg.get_base_message();
+    !std::ptr::eq(base, msg) && protocol_kind(base).is_some()
+}
+
+/// Whether `msg`'s secret envelope is a message edit that actually
+/// decrypted — the only shape allowed to claim secret validation.
+pub(super) fn secret_edit_validated(msg: &wa::Message, decrypted: bool) -> bool {
+    decrypted
+        && crate::features::message_edit::extract_secret_encrypted(msg).is_some_and(|env| {
+            env.kind == crate::features::message_edit::SecretEncKind::MessageEdit
+        })
+}
+
+/// Origin marker for a projected message whose secret validation outcome
+/// is already known. The marker is established here, at prepare time, and
+/// persisted with the journal occurrence: it must never be re-derived
+/// from the carrier on replay, because a carrier can hold a malformed
+/// secret envelope beside the legacy edit that actually dispatched, and
+/// the envelope's type alone would claim a verification that never
+/// happened.
+pub(super) fn established_origin(
+    projection: &wa::Message,
+    secret_validated: bool,
+) -> Option<wacore::types::message::MessageEditOrigin> {
+    (protocol_kind(projection) == Some(EditRevokeKind::Edit)).then_some(if secret_validated {
         wacore::types::message::MessageEditOrigin::SecretValidated
     } else {
         wacore::types::message::MessageEditOrigin::Legacy
@@ -142,18 +153,16 @@ pub(super) fn edit_origin(
 /// fetch, so they are honoured only where WA Web allows admin action at
 /// all (group/newsletter) and never as a substitute for authorship
 /// elsewhere.
-pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: &[Jid]) -> Verdict {
+pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: [Option<&Jid>; 2]) -> Verdict {
+    if !needs_authorization(msg) {
+        return Verdict::NotApplicable;
+    }
     // A wrapped edit/revoke would dispatch past this gate while
     // `get_base_message()` consumers still act on it; the legitimate
     // shape is the bare top-level protocol message.
-    let base = msg.get_base_message();
-    let wrapped = !std::ptr::eq(base, msg);
+    let wrapped = !std::ptr::eq(msg.get_base_message(), msg);
     let Some(kind) = protocol_kind(msg) else {
-        return if wrapped && protocol_kind(base).is_some() {
-            Verdict::Reject(RejectReason::Wrapped)
-        } else {
-            Verdict::NotApplicable
-        };
+        return Verdict::Reject(RejectReason::Wrapped);
     };
     if wrapped {
         return Verdict::Reject(RejectReason::Wrapped);
@@ -192,7 +201,7 @@ pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: &[Jid]) -> V
             .recipient_alt
             .as_ref()
             .is_some_and(|alt| same_user(&remote, alt) && info.source.is_from_me)
-        || (peer_chat && !info.source.is_from_me && own.iter().any(|own| same_user(&remote, own)));
+        || (peer_chat && !info.source.is_from_me && own_is(own, &remote));
     if !remote_matches {
         return Verdict::Reject(RejectReason::TargetChatMismatch);
     }
@@ -208,13 +217,12 @@ pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: &[Jid]) -> V
         match participant {
             Some(participant)
                 if sender_is(info, &participant)
-                    || (info.source.is_from_me
-                        && own.iter().any(|own| same_user(own, &participant))) =>
+                    || (info.source.is_from_me && own_is(own, &participant)) =>
             {
                 participant
             }
             Some(_) => return Verdict::Reject(RejectReason::AuthorMismatch),
-            None if info.source.is_from_me => match own.first() {
+            None if info.source.is_from_me => match own.into_iter().flatten().next() {
                 Some(own) => own.clone(),
                 None => return Verdict::Reject(RejectReason::AuthorMismatch),
             },
@@ -229,7 +237,7 @@ pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: &[Jid]) -> V
                 // A DM key without a participant names the author by
                 // elimination: the peer, unless the key names us as
                 // the target's author in the actor's frame.
-                if !same_user(&remote, chat) && own.iter().any(|own| same_user(own, &remote)) {
+                if !same_user(&remote, chat) && own_is(own, &remote) {
                     remote.clone()
                 } else {
                     chat.clone()
@@ -240,7 +248,7 @@ pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: &[Jid]) -> V
             None => return Verdict::Reject(RejectReason::MissingTargetKey),
         }
     };
-    let author_is_own = own.iter().any(|own| same_user(own, &author));
+    let author_is_own = own_is(own, &author);
 
     let admin_attr = matches!(
         info.edit,
@@ -386,7 +394,8 @@ mod tests {
     const AUTHOR_LID: &str = "100000000000001@lid";
 
     fn verdict(msg: &wa::Message, info: &MessageInfo) -> Verdict {
-        authorize(msg, info, &[jid(OWN), jid(OWN_LID)])
+        let own = [jid(OWN), jid(OWN_LID)];
+        authorize(msg, info, [Some(&own[0]), Some(&own[1])])
     }
 
     fn accepted_author(msg: &wa::Message, info: &MessageInfo) -> Jid {
@@ -627,6 +636,29 @@ mod tests {
             verdict(&bare, &info(GROUP, AUTHOR, EditAttribute::Empty)),
             Verdict::Reject(RejectReason::MissingTargetKey)
         ));
+    }
+
+    #[test]
+    fn common_messages_never_enter_authorization() {
+        // The gate is the only edit/revoke work a common message pays:
+        // text, SKDM and secret envelopes are not candidates, while
+        // top-level and wrapped edit/revoke are.
+        let mut text = wa::Message::default();
+        text.conversation = Some("hi".to_owned());
+        assert!(!needs_authorization(&text));
+        let mut skdm = wa::Message::default();
+        skdm.sender_key_distribution_message.get_or_insert_default();
+        assert!(!needs_authorization(&skdm));
+        let mut secret = wa::Message::default();
+        secret.secret_encrypted_message.get_or_insert_default();
+        assert!(!needs_authorization(&secret));
+        assert!(needs_authorization(&sender_revoke(GROUP)));
+        assert!(needs_authorization(&sender_edit(OWN, None)));
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = waproto::protobuf::MessageField::some(sender_revoke(GROUP));
+        let mut wrapped = wa::Message::default();
+        wrapped.ephemeral_message = waproto::protobuf::MessageField::some(wrapper);
+        assert!(needs_authorization(&wrapped));
     }
 
     #[test]

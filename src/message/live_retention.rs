@@ -168,6 +168,7 @@ impl RetainedDelivery {
             super::raw_pending::Occurrence {
                 producer: self.origin.map(|origin| origin.stanza),
                 index: self.carrier.as_ref().and_then(|(index, _)| *index),
+                edit_origin: self.edit_origin,
                 original: self
                     .carrier
                     .as_ref()
@@ -180,9 +181,6 @@ impl RetainedDelivery {
             self.receipt.clone(),
         )?;
         item.item.ephemeral_expiration = self.ephemeral_expiration;
-        // The retained marker wins over the carrier derivation in
-        // `from_occurrence`, which cannot see a carrier-less delivery.
-        item.item.edit_origin = self.edit_origin;
         item.item.comment_target = self
             .comment_target
             .as_ref()

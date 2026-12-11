@@ -14722,6 +14722,40 @@ async fn legacy_revoke_authorization_gates_dispatch() {
     assert!(wrapped.is_none(), "wrapped revoke must be dropped");
 }
 
+/// A legacy edit beside a malformed secret envelope (the shape a peer
+/// reaches through `device_sent_message`) dispatches on the legacy
+/// authorization alone: the envelope never validated, so the marker
+/// established here — and persisted for replay — is Legacy.
+#[tokio::test]
+async fn mixed_legacy_and_malformed_secret_edit_dispatches_as_legacy() {
+    use wacore::types::message::EditAttribute;
+    let group = "120000000001@g.us";
+    let author = "5511000000003@s.whatsapp.net";
+    let mut msg = legacy_protocol_msg(
+        wa::message::protocol_message::Type::MESSAGE_EDIT,
+        group,
+        Some(author),
+        true,
+    );
+    let mut envelope = wa::message::SecretEncryptedMessage::default();
+    envelope.secret_enc_type =
+        Some(wa::message::secret_encrypted_message::SecretEncType::MessageEdit);
+    msg.secret_encrypted_message = waproto::protobuf::MessageField::some(envelope);
+    let event = dispatch_legacy_and_collect(
+        "legacy_edit_mixed_secret",
+        msg,
+        legacy_info("EDIT_MIXED", group, author, EditAttribute::MessageEdit),
+    )
+    .await
+    .expect("author legacy edit must dispatch");
+    assert!(
+        event
+            .messages()
+            .any(|m| m.edit_origin == Some(wacore::types::message::MessageEditOrigin::Legacy)),
+        "a malformed secret envelope must not claim validation"
+    );
+}
+
 /// A rejected legacy edit/revoke is terminal protocol-only processing:
 /// its staged raw slot must retire instead of leaking bounded live
 /// retention, on every repetition.
@@ -22283,7 +22317,11 @@ async fn pdo_retry_skdm_equivalence_preserves_distinct_user_payloads() {
                         proto_.key = waproto::protobuf::MessageField::some({
                             let mut proto = wa::MessageKey::default();
                             proto.remote_jid = Some(group.to_string());
+                            // Sender-frame group edit, as a real client
+                            // emits it: from_me with the actor named.
+                            proto.from_me = Some(true);
                             proto.id = Some("EDIT_PARENT".into());
+                            proto.participant = Some(sender.jid.to_non_ad().to_string());
                             proto
                         });
                         proto_.edited_message = waproto::protobuf::MessageField::some({
@@ -26737,7 +26775,7 @@ async fn full_pending_journal_flush_recreation(novel_payload: bool) {
     let mut original = waproto::codec::message_to_vec(&wrapper);
     // Synthetic future bytes on the outer DSM, retained verbatim while the
     // user projection is its small inner message. No production capture.
-    let fixed = 6 + 16 + 4 + 30 + size_of::<Occurrence>() + projection.len();
+    let fixed = 6 + 16 + 4 + 31 + size_of::<Occurrence>() + projection.len();
     let original_len = MAX_PENDING_BYTES - fixed;
     let filler_len = original_len - original.len() - 2 - 4;
     original.extend_from_slice(&[0xba, 0x3e]); // field999, length-delimited
@@ -26768,6 +26806,7 @@ async fn full_pending_journal_flush_recreation(novel_payload: bool) {
         .merge(Occurrence {
             producer: Some(StanzaOrigin::new()),
             index: Some(0),
+            edit_origin: None,
             original: original.into(),
             projection: projection.clone(),
         })
