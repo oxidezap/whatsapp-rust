@@ -546,27 +546,34 @@ impl Client {
         // write-behind buffer is lookup-visible the moment it queues —
         // validating here, at the single materialization point, is
         // what keeps an unaccepted edit's secret from keying the next
-        // add-on on either path.
+        // add-on on either path. The verdict reads the raw inner and
+        // also gates the projection below: rewrapping first would
+        // strip a wrapper beside the protocol message — the shape the
+        // verdict rejects as Wrapped, as the legacy gate does — and
+        // dispatch would then validate a bare edit the sender never
+        // sent, while rotation had already been skipped.
+        let edit_validated = env.kind != SecretEncKind::MessageEdit || {
+            let device = self.persistence_manager.get_device_snapshot();
+            matches!(
+                edit_revoke::secret_edit_verdict(
+                    msg,
+                    Some(&inner),
+                    info,
+                    [device.pn.as_ref(), device.lid.as_ref()],
+                ),
+                edit_revoke::SecretEditVerdict::Validated
+            )
+        };
         let replacement_secret = inner
             .message_context_info
             .as_option()
             .and_then(|m| m.message_secret.as_deref());
-        let replacement_accepted =
-            replacement_secret.is_none() || env.kind != SecretEncKind::MessageEdit || {
-                let device = self.persistence_manager.get_device_snapshot();
-                matches!(
-                    edit_revoke::secret_edit_verdict(
-                        msg,
-                        Some(&inner),
-                        info,
-                        [device.pn.as_ref(), device.lid.as_ref()],
-                    ),
-                    edit_revoke::SecretEditVerdict::Validated
-                ) && inner
+        let replacement_accepted = env.kind != SecretEncKind::MessageEdit
+            || (edit_validated
+                && inner
                     .protocol_message
                     .as_option()
-                    .is_some_and(|protocol| protocol.edited_message.is_set())
-            };
+                    .is_some_and(|protocol| protocol.edited_message.is_set()));
         if replacement_accepted && let Some(secret_bytes) = replacement_secret {
             // The re-persisted secret keys the NEXT add-on. For the edit/poll
             // kinds the inner message IS the parent (same id, same author), so
@@ -626,6 +633,12 @@ impl Client {
         }
 
         if env.kind != SecretEncKind::MessageEdit {
+            return Some(inner);
+        }
+        if !edit_validated {
+            // Hand dispatch the raw shape its verdict already rejected
+            // here, so it drops the edit instead of validating the
+            // rewrapped projection.
             return Some(inner);
         }
 

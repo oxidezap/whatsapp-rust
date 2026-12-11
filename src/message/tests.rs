@@ -14502,6 +14502,152 @@ async fn secret_edit_with_divergent_inner_key_is_dropped() {
     );
 }
 
+/// A wrapper beside the decrypted protocol message is the Wrapped
+/// shape the legacy gate rejects: it must neither dispatch as a
+/// validated edit nor rotate the parent secret. The bare shape a
+/// legitimate sender emits does both.
+#[tokio::test]
+async fn wrapped_secret_edit_is_dropped_and_bare_edit_rotates() {
+    let (client, _transport) = capturing_client("secret_edit_wrapped_inner").await;
+    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+    let chat = "5511777776666@s.whatsapp.net";
+    let parent_id = "PARENT_EDIT";
+    let secret = [0x42u8; 32];
+    let replacement = [0x99u8; 32];
+    client
+        .persistence_manager
+        .backend()
+        .put_msg_secret(chat, chat, parent_id, &secret)
+        .await
+        .unwrap();
+    let info = |id: &str| {
+        Arc::new(MessageInfo {
+            id: id.into(),
+            source: crate::types::message::MessageSource {
+                chat: chat.parse().unwrap(),
+                sender: chat.parse().unwrap(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    };
+    let target_key = {
+        let mut proto = wa::MessageKey::default();
+        proto.remote_jid = Some(chat.to_string());
+        proto.from_me = Some(false);
+        proto.id = Some(parent_id.to_string());
+        proto.participant = None;
+        proto
+    };
+
+    let mut wrapped_inner =
+        inner_message_edit(target_key.clone(), "edited", Some(replacement.to_vec()));
+    wrapped_inner.ephemeral_message = waproto::protobuf::MessageField::some({
+        let mut wrapper = wa::message::FutureProofMessage::default();
+        wrapper.message = waproto::protobuf::MessageField::some({
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".to_string());
+            proto
+        });
+        wrapper
+    });
+    let ctx = wacore::message_edit::MessageEditContext {
+        original_msg_id: parent_id,
+        original_sender_jid: chat,
+        editor_jid: chat,
+    };
+    let (enc_payload, enc_iv) =
+        wacore::message_edit::encrypt_message_edit(&wrapped_inner, &secret, &ctx)
+            .expect("test edit encryption");
+    let wrapped = {
+        let mut proto = wa::Message::default();
+        proto.secret_encrypted_message = waproto::protobuf::MessageField::some({
+            let mut proto = wa::message::SecretEncryptedMessage::default();
+            proto.target_message_key = waproto::protobuf::MessageField::some(target_key.clone());
+            proto.enc_payload = Some(enc_payload);
+            proto.enc_iv = Some(enc_iv.to_vec());
+            proto.secret_enc_type =
+                Some(wa::message::secret_encrypted_message::SecretEncType::MessageEdit);
+            proto
+        });
+        proto
+    };
+    let _ = client
+        .maybe_decrypt_secret_encrypted_message(&wrapped, &info("EDIT_WRAPPED"))
+        .await;
+    assert!(
+        client
+            .msg_secret_buffer
+            .lookup(chat, chat, parent_id)
+            .is_none(),
+        "wrapped edit must not queue its replacement secret"
+    );
+    client
+        .dispatch_parsed_message(wrapped, &info("EDIT_WRAPPED"), false)
+        .await;
+    let got = collect_event(
+        &client,
+        collector.clone(),
+        |e| e.messages().any(|m| m.info.id == "EDIT_WRAPPED"),
+        500,
+    )
+    .await;
+    assert!(got.is_none(), "wrapped secret edit must not dispatch");
+    client.msg_secret_buffer.wait_flushed().await;
+    let stored = client
+        .persistence_manager
+        .backend()
+        .get_msg_secret(chat, chat, parent_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.as_deref(),
+        Some(&secret[..]),
+        "wrapped edit must not rotate the parent secret"
+    );
+
+    let bare = encrypted_message_edit(
+        target_key,
+        chat,
+        chat,
+        parent_id,
+        &secret,
+        "edited",
+        Some(replacement.to_vec()),
+    );
+    client
+        .dispatch_parsed_message(bare, &info("EDIT_BARE"), false)
+        .await;
+    let got = collect_event(
+        &client,
+        collector,
+        |e| {
+            e.messages().any(|m| {
+                m.info.id == "EDIT_BARE"
+                    && legacy_edit_text(m.message.as_ref()) == Some("edited")
+                    && m.edit_origin
+                        == Some(wacore::types::message::MessageEditOrigin::SecretValidated)
+            })
+        },
+        500,
+    )
+    .await;
+    assert!(got.is_some(), "bare secret edit must dispatch validated");
+    client.msg_secret_buffer.wait_flushed().await;
+    let stored = client
+        .persistence_manager
+        .backend()
+        .get_msg_secret(chat, chat, parent_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.as_deref(),
+        Some(&replacement[..]),
+        "bare edit must rotate the parent secret"
+    );
+}
+
 /// Regression for #667: an incoming peer edit writes `target_message_key`
 /// in the editor's frame (`from_me = true`, no `participant`, even in a
 /// group), so the target-key resolver maps the parent author to *us* and
