@@ -15281,7 +15281,7 @@ async fn legacy_edit_window_resolves_own_parent_without_sender_alt() {
     let own_pn = "5511000000001@s.whatsapp.net";
     let own_lid = "100000000000001@lid";
     // (sender/participant, stored (sender, ts offset), edit offset, dispatches)
-    let cases: Vec<(&str, Vec<(&str, i64)>, i64, bool)> = vec![
+    let cases = vec![
         (own_pn, vec![(own_lid, 0)], 1800, false),
         (own_lid, vec![(own_pn, 0)], 1800, false),
         (own_pn, vec![(own_lid, 0)], 600, true),
