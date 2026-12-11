@@ -440,6 +440,18 @@ impl AdvBootstrapRegistry {
             .then_some(entry.key)
     }
 
+    /// Whether a usable parked answer already covers this primary, so an
+    /// overlapping refresh does not spend a second batch on it.
+    fn has_parked_identity_key(&self, primary: &Jid, epoch: Option<u64>) -> bool {
+        self.parked
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(primary)
+            .is_some_and(|entry| {
+                entry.epoch == epoch && entry.expires_at > wacore::time::Instant::now()
+            })
+    }
+
     /// Join an account/generation flight, or become its leader until the returned lease drops.
     fn claim(
         self: &Arc<Self>,
@@ -863,28 +875,36 @@ impl Client {
     /// through to the single lookup exactly as before. Best effort
     /// throughout: this never fails the refresh.
     pub(crate) async fn park_cold_identity_keys(&self, primaries: &[Jid]) {
+        use futures::StreamExt as _;
+        // Overlap the stored-identity reads at the same bound the
+        // per-member path used; a cold cache must not pay them serially
+        // before any bootstrap starts. Buffered keeps target order.
+        let resolved: Vec<Option<Jid>> = futures::stream::iter(primaries.iter().cloned())
+            .map(|primary| async move {
+                let primary = wacore::types::jid::adv_account_jid(&primary);
+                // Web filters to missing wids before asking; a warm member
+                // must not spend batch space or have its anchor re-asked.
+                if self
+                    .cached_adv_account_identity(&primary)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return None;
+                }
+                if primary.is_lid() {
+                    Some(primary)
+                } else {
+                    self.trusted_lid_alias(&primary).await
+                }
+            })
+            .buffered(ADV_BOOTSTRAP_CONCURRENCY)
+            .collect()
+            .await;
         let mut targets: Vec<Jid> = Vec::new();
-        for primary in primaries {
-            let primary = wacore::types::jid::adv_account_jid(primary);
-            // Web filters to missing wids before asking; a warm member
-            // must not spend batch space or have its anchor re-asked.
-            if self
-                .cached_adv_account_identity(&primary)
-                .await
-                .ok()
-                .flatten()
-                .is_some()
-            {
-                continue;
-            }
-            let target = if primary.is_lid() {
-                Some(primary)
-            } else {
-                self.trusted_lid_alias(&primary).await
-            };
-            if let Some(target) = target
-                && !targets.contains(&target)
-            {
+        for target in resolved.into_iter().flatten() {
+            if !targets.contains(&target) {
                 targets.push(target);
             }
         }
@@ -895,7 +915,20 @@ impl Client {
         }
         let epoch = self.signal_cache.identity_continuity.primary_snapshot();
         for chunk in targets.chunks(COLD_IDENTITY_BATCH_SIZE) {
-            match self.execute(IdentityKeysSpec::new(chunk.to_vec())).await {
+            // One shared permit per batch IQ, like a single lookup: active
+            // batches stay inside the bootstrap bound, and a refresh that
+            // waited here rechecks parked answers below instead of
+            // repeating a batch an overlapping refresh already fetched.
+            let _query = self.adv_bootstrap().queries.acquire().await;
+            let chunk: Vec<Jid> = chunk
+                .iter()
+                .filter(|target| !self.adv_bootstrap().has_parked_identity_key(target, epoch))
+                .cloned()
+                .collect();
+            if chunk.len() < 2 {
+                continue;
+            }
+            match self.execute(IdentityKeysSpec::new(chunk.clone())).await {
                 Ok(entries) => {
                     self.adv_bootstrap().park_identity_keys(
                         epoch,
