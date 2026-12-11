@@ -188,6 +188,9 @@ pub(crate) struct PreKeyHeaders {
     pub signed_pre_key_id: u32,
     pub base_key: [u8; 32],
     pub identity: [u8; 32],
+    /// Kyber prekey id and the position of the KEM ciphertext within the
+    /// message bytes. Kept to 16 bytes so the message enum stays compact.
+    pub kyber: Option<(u32, std::ops::Range<u32>)>,
 }
 #[derive(Clone, Debug)]
 pub struct PreKeySignalMessage {
@@ -221,6 +224,8 @@ impl PreKeySignalMessage {
             base_key: *base.public_key_bytes(),
             identity: *identity.public_key().public_key_bytes(),
             message: inner.serialized().to_vec(),
+            kyber_pre_key_id: None,
+            kyber_ciphertext: None,
         };
         Self::try_from(Bytes::from(parsed.encode_with_version(version)))
     }
@@ -257,6 +262,17 @@ impl PreKeySignalMessage {
     pub fn message(&self) -> &SignalMessage {
         &self.inner
     }
+    /// The Kyber prekey a PQXDH prekey message was built from.
+    pub fn kyber_pre_key_id(&self) -> Option<KyberPreKeyId> {
+        self.parsed.kyber.as_ref().map(|(id, _)| (*id).into())
+    }
+    /// The ML-KEM-1024 ciphertext of a PQXDH prekey message.
+    pub fn kyber_ciphertext(&self) -> Option<&[u8]> {
+        self.parsed
+            .kyber
+            .as_ref()
+            .map(|(_, range)| &self.bytes[range.start as usize..range.end as usize])
+    }
 }
 impl TryFrom<Bytes> for PreKeySignalMessage {
     type Error = SignalProtocolError;
@@ -270,6 +286,21 @@ impl TryFrom<Bytes> for PreKeySignalMessage {
             signed_pre_key_id: view.signed_pre_key_id,
             base_key: view.base_key,
             identity: view.identity,
+            kyber: match (view.kyber_pre_key_id, view.kyber_ciphertext) {
+                (Some(id), Some(ciphertext)) => {
+                    let range = range_of(&bytes, ciphertext);
+                    let narrow = |at: usize| {
+                        u32::try_from(at).map_err(|_| {
+                            SignalProtocolError::InvalidMessage(
+                                CiphertextMessageType::PreKey,
+                                "message too long",
+                            )
+                        })
+                    };
+                    Some((id, narrow(range.start)?..narrow(range.end)?))
+                }
+                _ => None,
+            },
         };
         let identity = IdentityKey::new(public(&view.identity)?);
         let base = public(&view.base_key)?;
@@ -492,6 +523,14 @@ impl From<CiphertextMessage> for OwnedCiphertextMessage {
     }
 }
 impl OwnedCiphertextMessage {
+    pub fn has_kyber_prekey(&self) -> bool {
+        matches!(
+            &self.message,
+            Some(CiphertextMessage::PreKeySignalMessage(message))
+                if message.kyber_pre_key_id().is_some()
+        )
+    }
+
     pub fn is_available(&self) -> bool {
         self.message.is_some()
     }
@@ -607,7 +646,7 @@ mod borrowed_tests {
             )
             .unwrap();
             assert_eq!(signal.message_version(), version);
-            assert_eq!(signal.serialized()[0], (version << 4) | 3);
+            assert_eq!(signal.serialized()[0], (version << 4) | version);
             let mut authenticated = Vec::new();
             authenticated.extend_from_slice(&identity.serialize());
             authenticated.extend_from_slice(&identity.serialize());
@@ -695,6 +734,8 @@ mod borrowed_tests {
             base_key: [4; 32],
             identity: [5; 32],
             message: signal_bytes(),
+            kyber_pre_key_id: None,
+            kyber_ciphertext: None,
         }
         .encode();
         for input in [&[][..], &[0x33][..], prekey.as_slice()] {
@@ -733,6 +774,8 @@ mod borrowed_tests {
             base_key: [8; 32],
             identity: [9; 32],
             message: encoded.clone(),
+            kyber_pre_key_id: None,
+            kyber_ciphertext: None,
         }
         .encode();
         let input = outer.clone().into_boxed_slice();
@@ -812,6 +855,8 @@ mod borrowed_tests {
                     base_key: [8; 32],
                     identity: [9; 32],
                     message: inner,
+                    kyber_pre_key_id: None,
+                    kyber_ciphertext: None,
                 }
                 .encode();
                 encoded[0] = (outer << 4) | 3;
@@ -841,6 +886,8 @@ mod borrowed_tests {
             base_key: [8; 32],
             identity: [9; 32],
             message: signal_bytes(),
+            kyber_pre_key_id: None,
+            kyber_ciphertext: None,
         };
         let mut encoded = outer.encode();
         encoded.extend_from_slice(&[0x78, 0x07]);

@@ -118,7 +118,6 @@ env_logger = { version = "0.11", default-features = false }
 event-listener = { version = "5", default-features = false }
 flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] }
 futures = { version = "0.3", default-features = false, features = ["alloc", "async-await"] }
-libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem512"] }
 getrandom = { version = "0.4", default-features = false }
 hashbrown = { version = "0.17.1", default-features = false }
 heck = "0.5"
@@ -126,6 +125,10 @@ hex = { version = "0.4", default-features = false, features = ["alloc"] }
 hkdf = { version = "0.13.0", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
 itoa = "1"
+# ML-KEM-1024 for PQXDH (scoped in wacore-libsignal) and ML-KEM-512 for PQ
+# Noise (scoped in wacore-noise), as Signal's libsignal uses. Exact pin: KEM
+# output is wire-visible and must stay byte-identical with WhatsApp clients.
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
 log = "0.4"
 metrics = "0.25"
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }

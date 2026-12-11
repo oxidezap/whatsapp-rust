@@ -19,7 +19,7 @@ test-util = []
 [dependencies]
 bytes = { workspace = true }
 hkdf = { workspace = true }
-libcrux-ml-kem = { workspace = true }
+libcrux-ml-kem = { workspace = true, features = ["mlkem512"] }
 log = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }

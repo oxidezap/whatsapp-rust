@@ -5935,6 +5935,7 @@ dependencies = [
  "hkdf",
  "hmac 0.13.0",
  "itoa",
+ "libcrux-ml-kem",
  "log",
  "portable-atomic",
  "rand",

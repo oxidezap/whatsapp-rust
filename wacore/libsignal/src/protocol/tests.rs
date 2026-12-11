@@ -1130,6 +1130,51 @@ fn sender_distribution_and_counter_reservations_raise_host_gate() {
     })
 }
 #[test]
+fn record_selects_current_and_archived_sessions_by_equivalent_base_key() {
+    let mut canonical = [0; 32];
+    canonical[0] = 9;
+    let mut equivalent = [0xff; 32];
+    equivalent[0] = 0xf6;
+    equivalent[31] = 0x7f;
+    let canonical = PublicKey::from_djb_public_key_bytes(&canonical).unwrap();
+    let equivalent = PublicKey::from_djb_public_key_bytes(&equivalent).unwrap();
+    assert_ne!(canonical, equivalent);
+
+    let mut rng = rand::rngs::StdRng::seed_from_u64(21);
+    let local = IdentityKeyPair::generate(&mut rng);
+    let remote = IdentityKeyPair::generate(&mut rng);
+    let unrelated = KeyPair::generate(&mut rng);
+    let state = |base| {
+        SessionState::new(
+            3,
+            local.identity_key(),
+            remote.identity_key(),
+            &RootKey::new([4; 32]),
+            base,
+        )
+    };
+    let mut record = SessionRecord::new(state(&canonical));
+    assert!(matches!(
+        record.matching_session(&equivalent).unwrap(),
+        Some(SessionMatch::Current)
+    ));
+    assert!(
+        record
+            .matching_session(&unrelated.public_key)
+            .unwrap()
+            .is_none()
+    );
+
+    record.archive_current_state().unwrap();
+    record.set_session_state(state(&unrelated.public_key));
+    let loaded = SessionRecord::deserialize(&record.serialize().unwrap()).unwrap();
+    assert!(matches!(
+        loaded.matching_session(&equivalent).unwrap(),
+        Some(SessionMatch::Archived { index: 0, .. })
+    ));
+}
+
+#[test]
 fn raw_base_key_storage_encoding_is_preserved_for_retry_side_table() {
     let mut rng = rand::rngs::StdRng::seed_from_u64(21);
     let local = IdentityKeyPair::generate(&mut rng);

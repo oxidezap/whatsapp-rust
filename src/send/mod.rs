@@ -2660,14 +2660,39 @@ impl Client {
         // Callers retain the distribution lock. Registry cleanup must finish either
         // before this check or after the warm writes, never between them.
         let _registry = self.device_topology.lock_registry().await;
-        if self.device_topology.current() != topology_generation {
-            let mut members = crate::client::member_index::MemberIndex::builder(devices.len() * 3);
+        let kept_devices: Vec<Jid>;
+        let devices_to_mark: &[Jid] = if self.device_topology.current() != topology_generation {
+            // One candidate per recipient user, carrying every alias the
+            // global check used to union into a single set. A recipient the
+            // topology touched since resolution may have gained a device
+            // that never received this send's SKDM, so its devices stay
+            // unmarked and redistribute next send. Untouched recipients keep
+            // their marks, so one busy member no longer discards a whole
+            // group's distribution record. An unprovable touched set (log
+            // overflow) still skips marking entirely.
+            let mut candidate_users: std::collections::HashMap<&str, usize> =
+                std::collections::HashMap::new();
+            let mut device_candidates: Vec<usize> = Vec::with_capacity(devices.len());
+            let mut builders: Vec<crate::client::member_index::MemberIndexBuilder> = Vec::new();
             for device in devices {
+                let candidate = *candidate_users
+                    .entry(device.user.as_str())
+                    .or_insert_with(|| {
+                        builders.push(crate::client::member_index::MemberIndex::builder(3));
+                        builders.len() - 1
+                    });
+                device_candidates.push(candidate);
+                let members = &mut builders[candidate];
                 members.insert(&device.user);
                 if let Some(pn) =
                     group_info.and_then(|info| info.phone_jid_for_lid_user(&device.user))
                 {
                     members.insert(&pn.user);
+                }
+                if let Some(lid) =
+                    group_info.and_then(|info| info.lid_user_for_phone_user(&device.user))
+                {
+                    members.insert(lid);
                 }
                 if device.is_lid()
                     && let Some(alias) = self.lid_pn_cache.get_phone_number(&device.user).await
@@ -2679,20 +2704,45 @@ impl Client {
                     members.insert(&alias);
                 }
             }
-            if !self
+            let candidates: Vec<_> = builders
+                .into_iter()
+                .map(|builder| builder.build())
+                .collect();
+            let Some(touched) = self
                 .device_topology
-                .unchanged_for(topology_generation, &members.build())
-            {
+                .touched_since(topology_generation, &candidates)
+            else {
                 return;
+            };
+            match touched.iter().filter(|&&is_touched| is_touched).count() {
+                0 => devices,
+                count if count == touched.len() => return,
+                _ => {
+                    kept_devices = devices
+                        .iter()
+                        .zip(&device_candidates)
+                        .filter(|(_, candidate)| !touched[**candidate])
+                        .map(|(device, _)| device.clone())
+                        .collect();
+                    log::debug!(
+                        "sender-key marking kept {} of {} devices for {} after a topology change",
+                        kept_devices.len(),
+                        devices.len(),
+                        ObservedJid::from(group_jid)
+                    );
+                    &kept_devices
+                }
             }
-        }
+        } else {
+            devices
+        };
 
         // No invalidation on success: set_sender_key_status_for_devices
         // already drops the cached map when it actually writes new warm marks,
         // and an own-devices-only set (never memoized) writes nothing —
         // invalidating for it would force a DB re-read on every warm send.
         if let Err(e) = self
-            .set_sender_key_status_for_devices(group_jid, devices, true, true)
+            .set_sender_key_status_for_devices(group_jid, devices_to_mark, true, true)
             .await
         {
             log::warn!(
@@ -2868,6 +2918,7 @@ impl Client {
             // group-metadata query would answer a question this cannot ask.
             let outcome = self
                 .retransmit_message_prepared(crate::retry::PreparedRetransmission {
+                    session_policy: crate::retry::RetrySessionPolicy::AllowPq,
                     scheduled: None,
                     route: crate::retry::RetransmissionRoute::Direct,
                     chat: chat.clone(),
@@ -3096,7 +3147,17 @@ impl Client {
         }
         let devices = wacore::send::ResolvedDmDevices::new(eligible, own, device.lid.as_ref());
         let encryption = self.resolve_encryption_jids(devices.devices()).await;
-        self.ensure_e2e_sessions_resolved(&encryption).await?;
+        // The repair reaches devices the original fan-out missed, so it
+        // decides PQ the same way a fresh 1:1 send does.
+        let pq_fanout = !chat.is_status_broadcast()
+            && crate::pq_signal::pq_destination_allows(chat, &to)
+            && self.pq_gates().await.one_to_one;
+        if pq_fanout {
+            let classic = Box::pin(self.ensure_pq_sessions(&encryption)).await;
+            self.ensure_e2e_sessions_resolved(&classic).await?;
+        } else {
+            self.ensure_e2e_sessions_resolved(&encryption).await?;
+        }
         let mut keys = encryption.clone();
         sort_session_lock_keys(&mut keys);
         let built = wacore::send::DmSignalAddressing::new(encryption, keys);
@@ -3118,7 +3179,11 @@ impl Client {
             ),
         };
         let mut prepared = {
-            let guards = self.session_guards_for(addressing.lock_keys()).await;
+            let mut guards = self.session_guards_for(addressing.lock_keys()).await;
+            if pq_fanout {
+                // After every classic lock, as in the 1:1 send.
+                guards.extend(self.pq_session_guards_for(addressing.lock_keys()).await);
+            }
             for target in devices.devices().iter().chain(addressing.encryption()) {
                 if !scheduled.identity.unchanged_for(self, &target.user).await {
                     return Ok(());
@@ -3141,6 +3206,7 @@ impl Client {
                     extra_nodes: &[meta],
                     devices: &devices,
                     pre_encoded: None,
+                    pq_fanout,
                 },
             )
             .await?
@@ -4618,8 +4684,21 @@ impl Client {
                     return Err(SendError::RecipientNoLid(to.to_non_ad()));
                 }
             }
-            self.ensure_e2e_sessions_resolved(addressing.encryption())
-                .await?;
+            // WAWebSendMsgCreateFanoutStanza sends only 1:1 chat fan-outs in
+            // PQ sessions; status reactions borrow this branch and stay
+            // classic.
+            let pq_fanout = !is_status_addon
+                && crate::pq_signal::pq_destination_allows(to, &stanza_to)
+                && self.pq_gates().await.one_to_one;
+            if pq_fanout {
+                // Boxed: its fetch and install state would otherwise sit in
+                // every send future, PQ or not.
+                let classic = Box::pin(self.ensure_pq_sessions(addressing.encryption())).await;
+                self.ensure_e2e_sessions_resolved(&classic).await?;
+            } else {
+                self.ensure_e2e_sessions_resolved(addressing.encryption())
+                    .await?;
+            }
 
             let mut extra_stanza_nodes = extra_stanza_nodes;
             // tctoken applies to 1:1 chats; status reactions share the fanout
@@ -4648,7 +4727,12 @@ impl Client {
                     None
                 };
 
-            let session_guards = self.session_guards_for(addressing.lock_keys()).await;
+            let mut session_guards = self.session_guards_for(addressing.lock_keys()).await;
+            if pq_fanout {
+                // PQ sessions are locked after every classic one; no path
+                // holds a PQ lock while it waits for a classic lock.
+                session_guards.extend(self.pq_session_guards_for(addressing.lock_keys()).await);
+            }
 
             let mut store_adapter = self.signal_adapter().with_session_fence(session_guards);
 
@@ -4666,6 +4750,7 @@ impl Client {
                 extra_nodes: &extra_stanza_nodes,
                 devices: &dm_devices,
                 pre_encoded: shared_content.as_deref().map(Vec::as_slice),
+                pq_fanout,
             };
             let prepared = Box::pin(wacore::send::prepare_dm_stanza_with_recipient_plaintext(
                 &*self.runtime,
@@ -4851,6 +4936,7 @@ impl Client {
                 extra_nodes: &[],
                 devices: &dm_devices,
                 pre_encoded: shared_content.as_deref().map(Vec::as_slice),
+                pq_fanout: false,
             },
         )
         .await
@@ -6140,6 +6226,73 @@ mod tests {
             .await
             .unwrap()
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn encrypted_group_comment_and_retry_carry_the_thread_author_lid() {
+        let fixture = GroupSendFixture::new_lid(2).await;
+        let client = &fixture.client;
+        let group = &fixture.group;
+        let author_lid = &fixture.member;
+        let mapping = client.get_lid_pn_entry(author_lid).await.unwrap().unwrap();
+        let author_pn = Jid::pn_device(mapping.phone_number.as_ref(), 0);
+        let parent_id = "CAGPOST";
+        let secret = [0x6b; 32];
+        client
+            .persistence_manager
+            .backend()
+            .put_msg_secrets(vec![wacore::store::traits::MsgSecretEntry {
+                chat: group.to_non_ad_string().into(),
+                sender: author_pn.to_non_ad_string().into(),
+                msg_id: parent_id.into(),
+                secret,
+                expires_at: 0,
+                message_ts: 0,
+            }])
+            .await
+            .unwrap();
+        let parent = crate::MessageRef::new(
+            group,
+            crate::MessageId::new(parent_id).unwrap(),
+            Some(&author_pn),
+            false,
+        )
+        .unwrap();
+        let sent = client
+            .comments()
+            .send_text(&parent, "A reply")
+            .await
+            .unwrap();
+        let key = sent
+            .message
+            .enc_comment_message
+            .as_option()
+            .and_then(|comment| comment.target_message_key.as_option())
+            .unwrap();
+        assert_eq!(
+            key.participant.as_deref(),
+            Some(author_pn.to_string().as_str())
+        );
+
+        let initial = fixture.stanza(0).await;
+        let retry =
+            capture_message_retry(client, group, author_lid, sent.message_id.as_str()).await;
+        let initial_meta = initial.get().get_optional_child("meta").unwrap();
+        let retry_meta = retry.get_optional_child("meta").unwrap();
+        let (mut initial_meta, mut retry_meta) = (initial_meta.attrs(), retry_meta.attrs());
+        for (id, author) in [
+            (
+                initial_meta.optional_string("thread_msg_id"),
+                initial_meta.optional_jid("thread_msg_sender_jid"),
+            ),
+            (
+                retry_meta.optional_string("thread_msg_id"),
+                retry_meta.optional_jid("thread_msg_sender_jid"),
+            ),
+        ] {
+            assert_eq!(id.as_deref(), Some(parent_id));
+            assert_eq!(author.as_ref(), Some(author_lid));
+        }
     }
 
     #[tokio::test]
@@ -8903,6 +9056,78 @@ mod tests {
             needs,
             vec![own_companion],
             "own companion redistributes; external member stays warm"
+        );
+    }
+
+    /// One recipient changed since the send resolved its devices, so that
+    /// recipient stays unmarked and redistributes next send. Every untouched
+    /// recipient keeps its mark instead of losing the whole batch.
+    #[tokio::test]
+    async fn sender_key_marking_keeps_untouched_recipients_when_one_member_changed() {
+        let client = crate::test_utils::create_test_client().await;
+        let group = "120363000000000011@g.us";
+        let stable = Jid::from_str("155500000101@s.whatsapp.net").unwrap();
+        let changed = Jid::from_str("155500000102@s.whatsapp.net").unwrap();
+        let devices = [
+            stable.clone(),
+            stable.with_device(7),
+            changed.clone(),
+            changed.with_device(7),
+        ];
+
+        let generation = client.device_topology.current();
+        {
+            let registry = client.device_topology.lock_registry().await;
+            client
+                .device_topology
+                .record_registry(&registry, [changed.user.as_str()]);
+        }
+        client
+            .update_sender_key_devices(group, &devices, generation, None)
+            .await;
+
+        let map = client.skdm_device_map(group).await;
+        assert_eq!(
+            map.device_has_key(&stable.user, 0),
+            Some(true),
+            "untouched recipient keeps its primary mark"
+        );
+        assert_eq!(
+            map.device_has_key(&stable.user, 7),
+            Some(true),
+            "untouched recipient keeps its companion mark"
+        );
+        assert_ne!(
+            map.device_has_key(&changed.user, 0),
+            Some(true),
+            "changed recipient must redistribute, not stay warm"
+        );
+        assert_ne!(
+            map.device_has_key(&changed.user, 7),
+            Some(true),
+            "changed recipient companion must redistribute, not stay warm"
+        );
+
+        // Log overflow proves nothing about who changed, so marking fails
+        // closed for the whole batch as before.
+        let overflow_group = "120363000000000012@g.us";
+        let generation = client.device_topology.current();
+        client.device_topology.record_global();
+        client
+            .update_sender_key_devices(
+                overflow_group,
+                std::slice::from_ref(&stable),
+                generation,
+                None,
+            )
+            .await;
+        assert_ne!(
+            client
+                .skdm_device_map(overflow_group)
+                .await
+                .device_has_key(&stable.user, 0),
+            Some(true),
+            "an unprovable touched set marks nothing"
         );
     }
 

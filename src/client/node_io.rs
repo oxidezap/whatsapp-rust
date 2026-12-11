@@ -1257,7 +1257,7 @@ impl Client {
         self: &Arc<Self>,
     ) -> async_channel::Sender<Box<crate::inbound_queue::QueuedAck>> {
         let (tx, rx) = async_channel::bounded::<Box<crate::inbound_queue::QueuedAck>>(
-            crate::inbound_queue::ACK_QUEUE_ITEMS,
+            self.inbound_queues().ack_limits().items,
         );
         let rx = crate::inbound_queue::DrainingReceiver(rx);
         let client = Arc::downgrade(self);
@@ -1780,10 +1780,28 @@ impl Client {
                         warn!(target: "Client/PDO", "Failed to check the primary-phone session on login: {e:?}");
                     }
 
-                    if let Err(e) = key_client.upload_pre_keys_at_login().await
-                        && !key_client.is_shutting_down()
-                    {
-                        warn!("Failed to upload pre-keys during startup: {e:?}");
+                    match key_client.upload_pre_keys_at_login().await {
+                        // WAWebRegisterPassiveTasks runs the Kyber upload
+                        // after the classic one, and skips it when that failed.
+                        Ok(()) => {
+                            // The classic upload awaited the network; a newer
+                            // connection may own the transport now.
+                            if key_client.connection_generation.load(Ordering::SeqCst)
+                                != key_generation
+                            {
+                                return;
+                            }
+                            if let Err(e) = key_client.upload_pq_pre_keys().await
+                                && !key_client.is_shutting_down()
+                            {
+                                warn!("Failed to upload Kyber prekeys during startup: {e}");
+                            }
+                        }
+                        Err(e) => {
+                            if !key_client.is_shutting_down() {
+                                warn!("Failed to upload pre-keys during startup: {e:?}");
+                            }
+                        }
                     }
 
                     // The upload awaited network I/O; re-check before rotating so a
@@ -1890,6 +1908,28 @@ impl Client {
                     digest_fut,
                     device_list_fut
                 );
+
+                // A new device has no cached props, so the login-time Kyber
+                // upload saw `pq_keys_upload` off. Once the fetch lands, upload
+                // if the classic keys are on the server; the upload is a no-op
+                // when the gate is off or the device is already migrated, and
+                // it shares the classic upload lock.
+                if r_props.is_ok()
+                    && bg_client.connection_generation.load(Ordering::SeqCst) == bg_generation
+                    && bg_client
+                        .persistence_manager
+                        .get_device_snapshot()
+                        .server_has_prekeys
+                {
+                    let pq_client = bg_client.clone();
+                    bg_client.runtime.spawn_detached(Box::pin(async move {
+                        if let Err(e) = pq_client.upload_pq_pre_keys().await
+                            && !pq_client.is_shutting_down()
+                        {
+                            warn!("Failed to upload Kyber prekeys after the props fetch: {e}");
+                        }
+                    }));
+                }
 
                 // Suppress warnings if connection closed while queries were in-flight
                 if !bg_client.is_shutting_down() {
@@ -3728,6 +3768,21 @@ mod tests {
         assert!(!client.inbound_queues().draining.load(Ordering::Acquire));
         assert!(client.outbound_flush.try_track().is_some());
         assert_eq!(client.inbound_queues().ack.available(), 256 * 1024);
+    }
+
+    #[tokio::test]
+    async fn configured_ack_limit_sizes_the_worker_channel() {
+        let client = crate::test_utils::create_test_client().await;
+        let queues = crate::inbound_queue::QueueBudgets::with_ack_limits(
+            crate::inbound_queue::AckQueueLimits {
+                items: 4096,
+                bytes: 1024 * 1024,
+            },
+        );
+        assert!(client.inbound_queues.set(Box::new(queues)).is_ok());
+        let tx = client.start_transport_ack_worker();
+        assert_eq!(tx.capacity(), Some(4096));
+        tx.close();
     }
 
     #[tokio::test]

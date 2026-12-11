@@ -749,7 +749,9 @@ fn parse_group_relay_endpoint(
         Some(token_id) => token_id,
         None => required_u32(&mut attrs, "xtoken_id")?,
     };
-    let auth_token_id = required_u32(&mut attrs, "auth_token_id")?;
+    // A relay granted without auth tokens omits it, and the ICE ufrag then comes from `token_id`.
+    // Defaults like the direct path; a malformed one is still rejected.
+    let auth_token_id = optional_u32(&mut attrs, "auth_token_id")?.unwrap_or_default();
     let relay_name = required_string(&mut attrs, "relay_name")?;
     let domain_name = attrs
         .optional_string("domain_name")
@@ -2851,8 +2853,25 @@ mod tests {
     }
 
     #[test]
+    fn relay_endpoint_without_auth_tokens_omits_its_id() {
+        let endpoint = || {
+            NodeBuilder::new("te2")
+                .attr("relay_id", "0")
+                .attr("relay_name", "gru1c02")
+                .attr("token_id", "1")
+                .bytes(vec![1, 2, 3, 4, 0x1f, 0x90])
+        };
+        let parsed =
+            parse_group_relay_endpoint(&endpoint().build().as_node_ref()).expect("endpoint");
+        assert_eq!((parsed.token_id, parsed.auth_token_id), (1, 0));
+
+        let malformed = endpoint().attr("auth_token_id", "x").build();
+        assert!(parse_group_relay_endpoint(&malformed.as_node_ref()).is_err());
+    }
+
+    #[test]
     fn relay_endpoint_rejects_missing_credential_bindings() {
-        for missing in ["relay_id", "token_id", "auth_token_id"] {
+        for missing in ["relay_id", "token_id"] {
             let mut endpoint = NodeBuilder::new("te2").attr("relay_name", "gru1c02");
             for (name, value) in [("relay_id", "3"), ("token_id", "0"), ("auth_token_id", "0")] {
                 if name != missing {
