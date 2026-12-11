@@ -416,78 +416,72 @@ impl Client {
 
         // Bytes that arrived coalesced with the ServerHello were read by the
         // handshake, before this loop existed. They are the stream's first
-        // frames, ahead of anything the transport delivers next.
+        // frames, ahead of anything the transport delivers next, so they
+        // enter through the same single processing call as every later read.
         let mut consecutive_decrypt_failures: u32 = 0;
-        if let Some(buffered) = noise_socket.take_initial_buffered()
-            && let Some(exit) = self
+        let mut pending = noise_socket.take_initial_buffered();
+        loop {
+            let data = match pending.take() {
+                Some(buffered) => buffered,
+                None => loop {
+                    futures::select_biased! {
+                        _ = shutdown_fut => {
+                            debug!("Shutdown signaled in message loop. Exiting message loop.");
+                            return Ok(ReadLoopExit::Expected);
+                        },
+                        event_result = transport_events.recv().fuse() => {
+                            match event_result {
+                                Ok(crate::transport::TransportEvent::DataReceived(data)) => {
+                                    break data;
+                                },
+                                Ok(crate::transport::TransportEvent::Disconnected(reason)) => {
+                                    if !self.expected_session_disconnect(Ordering::Relaxed) {
+                                        // A routine server recycle (clean EOF / normal close) is not
+                                        // an error — quiet log, Ok exit. A real transport error stays
+                                        // WARN + Err so it's never hidden behind reconnect noise.
+                                        if reason.is_clean_shutdown() {
+                                            info!("Connection closed by server ({reason}); reconnecting.");
+                                            return Ok(ReadLoopExit::ServerRecycle(reason));
+                                        }
+                                        warn!("Transport disconnected: {reason}; reconnecting.");
+                                        return Err(ReadLoopError::Transport(reason));
+                                    } else {
+                                        debug!("Transport disconnected as expected: {reason}");
+                                        return Ok(ReadLoopExit::Expected);
+                                    }
+                                }
+                                // Event channel closed (no DisconnectReason available) — the
+                                // transport task ended without reporting why. No reason means we
+                                // can't prove it was a clean recycle, so it stays loud (WARN),
+                                // matching the conservative `Unknown` rule in is_clean_shutdown.
+                                Err(_) => {
+                                    if !self.expected_session_disconnect(Ordering::Relaxed) {
+                                        warn!("Transport event channel closed; reconnecting.");
+                                        return Err(ReadLoopError::ChannelClosed);
+                                    } else {
+                                        return Ok(ReadLoopExit::Expected);
+                                    }
+                                }
+                                Ok(crate::transport::TransportEvent::Connected) => {
+                                    // Already handled during handshake, but could be useful for logging
+                                    debug!("Transport connected event received");
+                                }
+                            }
+                        }
+                    }
+                },
+            };
+            if let Some(exit) = self
                 .process_received_data(
                     &mut frame_decoder,
                     &noise_socket,
                     &shutdown,
                     &mut consecutive_decrypt_failures,
-                    buffered,
+                    data,
                 )
                 .await?
-        {
-            return Ok(exit);
-        }
-
-        loop {
-            futures::select_biased! {
-                    _ = shutdown_fut => {
-                        debug!("Shutdown signaled in message loop. Exiting message loop.");
-                        return Ok(ReadLoopExit::Expected);
-                    },
-                    event_result = transport_events.recv().fuse() => {
-                        match event_result {
-                            Ok(crate::transport::TransportEvent::DataReceived(data)) => {
-                                if let Some(exit) = self
-                                    .process_received_data(
-                                        &mut frame_decoder,
-                                        &noise_socket,
-                                        &shutdown,
-                                        &mut consecutive_decrypt_failures,
-                                        data,
-                                    )
-                                    .await?
-                                {
-                                    return Ok(exit);
-                                }
-                            },
-                            Ok(crate::transport::TransportEvent::Disconnected(reason)) => {
-                                if !self.expected_session_disconnect(Ordering::Relaxed) {
-                                    // A routine server recycle (clean EOF / normal close) is not
-                                    // an error — quiet log, Ok exit. A real transport error stays
-                                    // WARN + Err so it's never hidden behind reconnect noise.
-                                    if reason.is_clean_shutdown() {
-                                        info!("Connection closed by server ({reason}); reconnecting.");
-                                        return Ok(ReadLoopExit::ServerRecycle(reason));
-                                    }
-                                    warn!("Transport disconnected: {reason}; reconnecting.");
-                                    return Err(ReadLoopError::Transport(reason));
-                                } else {
-                                    debug!("Transport disconnected as expected: {reason}");
-                                    return Ok(ReadLoopExit::Expected);
-                                }
-                            }
-                            // Event channel closed (no DisconnectReason available) — the
-                            // transport task ended without reporting why. No reason means we
-                            // can't prove it was a clean recycle, so it stays loud (WARN),
-                            // matching the conservative `Unknown` rule in is_clean_shutdown.
-                            Err(_) => {
-                                if !self.expected_session_disconnect(Ordering::Relaxed) {
-                                    warn!("Transport event channel closed; reconnecting.");
-                                    return Err(ReadLoopError::ChannelClosed);
-                                } else {
-                                    return Ok(ReadLoopExit::Expected);
-                                }
-                            }
-                            Ok(crate::transport::TransportEvent::Connected) => {
-                                // Already handled during handshake, but could be useful for logging
-                                debug!("Transport connected event received");
-                            }
-                    }
-                }
+            {
+                return Ok(exit);
             }
         }
     }
