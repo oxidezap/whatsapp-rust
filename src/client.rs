@@ -1727,6 +1727,10 @@ pub(crate) struct PhashWaiter {
 /// the recipients cold for the next send to redistribute.
 pub(crate) struct StatusSkdmWaiter {
     pub(crate) devices: Vec<Jid>,
+    /// The chain this stanza distributed. A rotation while the ack is in
+    /// flight (identity change deletes the status key) replaces it, and the
+    /// delayed ack must not mark recipients warm for a key they never got.
+    pub(crate) chain: wacore::send::SenderChainIdentity,
     pub(crate) topology_generation: u64,
     pub(crate) group_info: Arc<GroupRoutingInfo>,
     /// The connection the stanza went out on: a reconnect before the ack

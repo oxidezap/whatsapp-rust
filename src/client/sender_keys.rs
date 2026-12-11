@@ -395,6 +395,26 @@ impl Client {
         }
     }
 
+    /// Identity of our current sending chain for `group_id` under `own_jid`,
+    /// or `None` when no chain is stored. Lets a deferred delivery mark prove
+    /// it still belongs to the chain that was distributed.
+    pub(crate) async fn own_sender_chain(
+        &self,
+        group_id: &str,
+        own_jid: &Jid,
+    ) -> Option<wacore::send::SenderChainIdentity> {
+        use wacore::libsignal::store::sender_key_name::SenderKeyName;
+        use wacore::types::jid::JidExt;
+        let name = SenderKeyName::from_parts(group_id, own_jid.to_protocol_address().as_str());
+        let snapshot = self.persistence_manager.get_device_snapshot();
+        let record = self
+            .signal_cache
+            .get_sender_key(&name, &*snapshot.backend)
+            .await
+            .ok()??;
+        wacore::send::SenderChainIdentity::from_record(&record)
+    }
+
     #[cfg(test)]
     pub(crate) async fn take_recent_message(
         &self,

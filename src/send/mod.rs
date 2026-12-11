@@ -2314,11 +2314,20 @@ impl Client {
         // Registered before the write so an ack racing send_node is not
         // missed, and only when this stanza distributes, so a warm send
         // retains no waiter.
-        let awaiting_skdm_ack = !prepared.skdm_devices.is_empty();
-        if awaiting_skdm_ack {
+        // Read under the distribution guard, so the chain captured here is
+        // the one this stanza distributed; without it there is nothing safe
+        // to mark later and the recipients simply stay cold.
+        let distributed_chain = if prepared.skdm_devices.is_empty() {
+            None
+        } else {
+            self.own_sender_chain(&to_str, own_lid).await
+        };
+        let awaiting_skdm_ack = distributed_chain.is_some();
+        if let Some(chain) = distributed_chain {
             self.register_status_skdm_waiter(
                 &request_id,
                 prepared.skdm_devices,
+                chain,
                 topology_generation,
                 std::sync::Arc::new(group_info),
             );
@@ -5937,6 +5946,55 @@ mod tests {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the acked redistribution marks the recipient warm"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A rotation while the ack is in flight replaces the chain the
+    /// recipients received; the delayed ack must not mark them warm for the
+    /// replacement key, or no later status would redistribute to them.
+    #[tokio::test]
+    async fn a_status_ack_after_rotation_does_not_mark_recipients_warm() {
+        let (client, recipient) = status_skdm_client().await;
+        let result = client
+            .send_status_message(
+                wa::Message::text("status"),
+                std::slice::from_ref(&recipient),
+                crate::features::status::StatusSendOptions::default(),
+            )
+            .await
+            .expect("status send reaches the wire");
+
+        client
+            .force_rotate_own_sender_key(&Jid::status_broadcast())
+            .await;
+        assert!(deliver_status_ack(
+            &client,
+            result.message_id.as_str(),
+            None
+        ));
+        tokio::task::yield_now().await;
+        assert_ne!(
+            status_recipient_has_key(&client, &recipient).await,
+            Some(true),
+            "an ack for the retired chain must not warm the replacement"
+        );
+
+        let retry = client
+            .send_status_message(
+                wa::Message::text("status retry"),
+                std::slice::from_ref(&recipient),
+                crate::features::status::StatusSendOptions::default(),
+            )
+            .await
+            .expect("second status send reaches the wire");
+        assert!(deliver_status_ack(&client, retry.message_id.as_str(), None));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while status_recipient_has_key(&client, &recipient).await != Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the acked redistribution of the new chain marks the recipient warm"
             );
             tokio::task::yield_now().await;
         }

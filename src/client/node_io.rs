@@ -2624,6 +2624,15 @@ impl Client {
             {
                 return;
             }
+            // A rotation since the send replaced the chain these recipients
+            // received; marking them now would hide the missing key.
+            let snapshot = client.persistence_manager.get_device_snapshot();
+            let Some(own_lid) = snapshot.lid.as_ref() else {
+                return;
+            };
+            if client.own_sender_chain(&status.to_string(), own_lid).await != Some(waiter.chain) {
+                return;
+            }
             client
                 .update_sender_key_devices(
                     &status.to_string(),

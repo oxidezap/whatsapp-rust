@@ -525,6 +525,7 @@ impl Client {
         &self,
         message_id: &str,
         devices: Vec<Jid>,
+        chain: wacore::send::SenderChainIdentity,
         topology_generation: u64,
         group_info: Arc<GroupRoutingInfo>,
     ) {
@@ -534,6 +535,7 @@ impl Client {
             message_id.to_string(),
             ResponseWaiter::StatusSkdm(StatusSkdmWaiter {
                 devices,
+                chain,
                 topology_generation,
                 group_info,
                 connection_generation: self.connection_generation.load(Ordering::Acquire),
