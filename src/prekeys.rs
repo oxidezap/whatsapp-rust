@@ -30,6 +30,26 @@ const MIN_PRE_KEY_COUNT: usize = 5;
 
 pub(crate) const ADV_BOOTSTRAP_CONCURRENCY: usize = 8;
 
+/// Cold members asked for in one identity IQ before a group refresh.
+/// WhatsApp Web's `getAndStoreIdentityKeys` sends every missing wid in a
+/// single IQ with no chunking; 100 is the largest batch measured accepted
+/// live (#2265: 112 accounts in two chunks, 432 ms), so the stanza stays
+/// bounded at a proven size instead of growing with the group.
+const COLD_IDENTITY_BATCH_SIZE: usize = 100;
+
+/// How long a batched identity key may wait for its per-account bootstrap.
+/// Web persists the answer immediately; here verification and persistence
+/// stay on the per-account path, so the key is only parked long enough for
+/// the refresh that asked for it to reach that member.
+const PARKED_IDENTITY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Total time a group refresh may spend on speculative identity batches,
+/// admission included, before falling through to the per-member path. The
+/// batch is an optimization over lookups that still run afterwards, so a
+/// stalled batch must not hold the refresh for the IQ timeout per chunk;
+/// live batches answer in well under a second (#2265).
+const COLD_IDENTITY_BATCH_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[derive(thiserror::Error)]
 pub(crate) enum AdvPrimaryBundleError {
     #[error("primary identity unavailable for ADV verification")]
@@ -242,6 +262,16 @@ prekey_upload_error_from!(
 pub(crate) struct AdvBootstrapRegistry {
     flights: std::sync::Mutex<std::collections::HashMap<(u64, Jid), Arc<AdvBootstrapFlight>>>,
     queries: async_lock::Semaphore,
+    /// Identity keys a group-refresh batch already fetched, by LID primary,
+    /// waiting for the per-account bootstrap that verifies and persists
+    /// them. Taken once; an identity-epoch change or the TTL discards them.
+    parked: std::sync::Mutex<std::collections::HashMap<Jid, ParkedIdentityKey>>,
+}
+
+struct ParkedIdentityKey {
+    key: [u8; 32],
+    epoch: Option<u64>,
+    expires_at: wacore::time::Instant,
 }
 
 impl Default for AdvBootstrapRegistry {
@@ -249,6 +279,7 @@ impl Default for AdvBootstrapRegistry {
         Self {
             flights: Default::default(),
             queries: async_lock::Semaphore::new(ADV_BOOTSTRAP_CONCURRENCY),
+            parked: Default::default(),
         }
     }
 }
@@ -357,12 +388,21 @@ impl AdvBootstrapRegistry {
     pub(crate) fn retained_bytes(&self) -> usize {
         use wacore::stats::HeapSize;
         let flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
+        let parked = self.parked.lock().unwrap_or_else(|p| p.into_inner());
         size_of::<Self>()
             + 2 * size_of::<usize>()
             + wacore::stats::hash_table_bytes(
                 flights.capacity(),
                 size_of::<((u64, Jid), Arc<AdvBootstrapFlight>)>(),
             )
+            + wacore::stats::hash_table_bytes(
+                parked.capacity(),
+                size_of::<(Jid, ParkedIdentityKey)>(),
+            )
+            + parked
+                .keys()
+                .map(|primary| primary.heap_bytes())
+                .sum::<usize>()
             + flights
                 .keys()
                 .map(|(_, primary)| {
@@ -372,6 +412,58 @@ impl AdvBootstrapRegistry {
                         + 2 * size_of::<usize>()
                 })
                 .sum::<usize>()
+    }
+
+    fn park_identity_keys(
+        &self,
+        epoch: Option<u64>,
+        now: wacore::time::Instant,
+        keys: impl IntoIterator<Item = (Jid, [u8; 32])>,
+    ) {
+        let mut parked = self.parked.lock().unwrap_or_else(|p| p.into_inner());
+        // Expired entries nobody consumed must not accumulate across refreshes.
+        parked.retain(|_, entry| entry.expires_at > now);
+        for (primary, key) in keys {
+            parked.insert(
+                primary,
+                ParkedIdentityKey {
+                    key,
+                    epoch,
+                    expires_at: now.checked_add(PARKED_IDENTITY_TTL).unwrap_or(now),
+                },
+            );
+        }
+    }
+
+    /// Take a parked key once, only in the identity epoch that fetched it
+    /// and inside its TTL. Anything else is discarded, never reused.
+    fn take_parked_identity_key(
+        &self,
+        primary: &Jid,
+        epoch: Option<u64>,
+        now: wacore::time::Instant,
+    ) -> Option<[u8; 32]> {
+        let entry = self
+            .parked
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(primary)?;
+        (entry.epoch == epoch && entry.expires_at > now).then_some(entry.key)
+    }
+
+    /// Whether a usable parked answer already covers this primary, so an
+    /// overlapping refresh does not spend a second batch on it.
+    fn has_parked_identity_key(
+        &self,
+        primary: &Jid,
+        epoch: Option<u64>,
+        now: wacore::time::Instant,
+    ) -> bool {
+        self.parked
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(primary)
+            .is_some_and(|entry| entry.epoch == epoch && entry.expires_at > now)
     }
 
     /// Join an account/generation flight, or become its leader until the returned lease drops.
@@ -773,10 +865,164 @@ impl Client {
         }
     }
 
+    /// Fetch the cold members of a group refresh in batched identity IQs
+    /// and park the answers for their per-account bootstraps.
+    ///
+    /// WhatsApp Web's `WAWebGetIdentityKeysJob.getAndStoreIdentityKeys`
+    /// filters to the wids whose identity it does not store and asks for
+    /// all of them in one `encrypt`/`identity` IQ, then persists the
+    /// answer as the anchor directly. Two deliberate divergences: the
+    /// batch is chunked at a live-proven size, and the keys are parked
+    /// instead of persisted, because cold bootstrap here prefers the
+    /// signed bundle and only spends the identity query as its fallback
+    /// (see `query_account_identity_key`). A parked key therefore changes
+    /// nothing about trust: it is consumed once, in the identity epoch
+    /// that fetched it, by the same fallback that would have sent its own
+    /// IQ, and verification and persistence stay per-account.
+    ///
+    /// Only LID addressing is batched. Web asks under the wid as listed,
+    /// but the server refuses phone-number identity queries (#2256) and a
+    /// phone-number batch has no live data behind it, so a phone-number
+    /// member joins only through its trusted reciprocal LID alias. A
+    /// refused or failed batch, a member missing from the answer, a
+    /// per-user error entry, and a member with no known LID all fall
+    /// through to the single lookup exactly as before. Best effort
+    /// throughout: this never fails the refresh.
+    pub(crate) async fn park_cold_identity_keys(&self, primaries: &[Jid]) {
+        use futures::StreamExt as _;
+        // Overlap the stored-identity reads at the same bound the
+        // per-member path used; a cold cache must not pay them serially
+        // before any bootstrap starts. Buffered keeps target order.
+        let resolved: Vec<Option<Jid>> = futures::stream::iter(primaries.iter().cloned())
+            .map(|primary| async move {
+                let primary = wacore::types::jid::adv_account_jid(&primary);
+                // Web filters to missing wids before asking; a warm member
+                // must not spend batch space or have its anchor re-asked.
+                if self
+                    .cached_adv_account_identity(&primary)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                {
+                    return None;
+                }
+                // A stored reciprocal-alias identity already answers
+                // preparation (device_list_account_identity), so the
+                // member is warm even when its own row is absent.
+                let alias = self.device_list_identity_alias(&primary).await;
+                let alias = match alias {
+                    Some(alias)
+                        if self.device_list_identity_alias(&alias).await.as_ref()
+                            == Some(&primary.with_device(0)) =>
+                    {
+                        Some(alias)
+                    }
+                    _ => None,
+                };
+                if let Some(alias) = &alias
+                    && self
+                        .cached_adv_account_identity(alias)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    return None;
+                }
+                if primary.is_lid() {
+                    Some(primary)
+                } else {
+                    alias.filter(|alias| alias.is_lid())
+                }
+            })
+            .buffered(ADV_BOOTSTRAP_CONCURRENCY)
+            .collect()
+            .await;
+        let mut targets: Vec<Jid> = Vec::new();
+        for target in resolved.into_iter().flatten() {
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        if targets.len() < 2 {
+            // One cold member costs the same single IQ either way; only a
+            // batch saves the shared admission queue.
+            return;
+        }
+        let epoch = self.signal_cache.identity_continuity.primary_snapshot();
+        let batches = async {
+            for chunk in targets.chunks(COLD_IDENTITY_BATCH_SIZE) {
+                // One shared permit per batch IQ, like a single lookup: active
+                // batches stay inside the bootstrap bound, and a refresh that
+                // waited here rechecks parked answers below instead of
+                // repeating a batch an overlapping refresh already fetched.
+                let _query = self.adv_bootstrap().queries.acquire().await;
+                let chunk: Vec<Jid> = chunk
+                    .iter()
+                    .filter(|target| {
+                        !self.adv_bootstrap().has_parked_identity_key(
+                            target,
+                            epoch,
+                            self.runtime.monotonic_time(),
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                if chunk.len() < 2 {
+                    continue;
+                }
+                match self.execute(IdentityKeysSpec::new(chunk.clone())).await {
+                    Ok(entries) => {
+                        self.adv_bootstrap().park_identity_keys(
+                            epoch,
+                            self.runtime.monotonic_time(),
+                            entries.into_iter().filter_map(|entry| {
+                                // Only answers to members actually asked for park;
+                                // an unasked entry names no refresh member.
+                                let asked = entry.jid.to_non_ad();
+                                chunk
+                                    .contains(&asked)
+                                    .then(|| entry.identity.ok().map(|key| (asked, key)))
+                                    .flatten()
+                            }),
+                        );
+                    }
+                    Err(error) => {
+                        log::debug!(
+                            "batched identity query for {} cold members failed: {error:?}; \
+                         members fall through to single lookups",
+                            chunk.len()
+                        );
+                    }
+                }
+            }
+        };
+        if wacore::runtime::timeout(&*self.runtime, COLD_IDENTITY_BATCH_BUDGET, batches)
+            .await
+            .is_err()
+        {
+            log::debug!(
+                "batched identity queries exceeded their budget; \
+                 remaining members fall through to single lookups"
+            );
+        }
+    }
+
     async fn query_identity_key_only(
         &self,
         primary: &Jid,
     ) -> Result<[u8; 32], AdvIdentityQueryError> {
+        // A group-refresh batch may already hold this answer. Consuming it
+        // is the same unauthenticated identity verdict the IQ below would
+        // return, under the same epoch and alias checks downstream.
+        if let Some(key) = self.adv_bootstrap().take_parked_identity_key(
+            &primary.to_non_ad(),
+            self.signal_cache.identity_continuity.primary_snapshot(),
+            self.runtime.monotonic_time(),
+        ) {
+            return Ok(key);
+        }
         let entries = match self
             .execute(IdentityKeysSpec::new(vec![primary.clone()]))
             .await
