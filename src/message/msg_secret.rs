@@ -538,11 +538,36 @@ impl Client {
             }
         }
 
-        if let Some(secret_bytes) = inner
+        // Decrypting authenticates only the envelope target; a secret
+        // edit whose inner key diverges (or that cannot project as an
+        // edit) is dropped at dispatch, so its replacement secret must
+        // not rotate the parent's either. Materialization also runs on
+        // the duplicate probe, before any dispatch verdict, and the
+        // write-behind buffer is lookup-visible the moment it queues —
+        // validating here, at the single materialization point, is
+        // what keeps an unaccepted edit's secret from keying the next
+        // add-on on either path.
+        let replacement_secret = inner
             .message_context_info
             .as_option()
-            .and_then(|m| m.message_secret.as_deref())
-        {
+            .and_then(|m| m.message_secret.as_deref());
+        let replacement_accepted =
+            replacement_secret.is_none() || env.kind != SecretEncKind::MessageEdit || {
+                let device = self.persistence_manager.get_device_snapshot();
+                matches!(
+                    edit_revoke::secret_edit_verdict(
+                        msg,
+                        Some(&inner),
+                        info,
+                        [device.pn.as_ref(), device.lid.as_ref()],
+                    ),
+                    edit_revoke::SecretEditVerdict::Validated
+                ) && inner
+                    .protocol_message
+                    .as_option()
+                    .is_some_and(|protocol| protocol.edited_message.is_set())
+            };
+        if replacement_accepted && let Some(secret_bytes) = replacement_secret {
             // The re-persisted secret keys the NEXT add-on. For the edit/poll
             // kinds the inner message IS the parent (same id, same author), so
             // it re-keys the parent. A comment is a NEW message: its secret

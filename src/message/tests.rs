@@ -14421,7 +14421,11 @@ async fn secret_encrypted_message_edit_dispatches_legacy_edit() {
 }
 
 /// Decrypting authenticates the envelope target only; an inner key
-/// naming a different message must not dispatch as a validated edit.
+/// naming a different message must not dispatch as a validated edit,
+/// and its replacement secret must not rotate the parent's — neither
+/// on dispatch nor on the duplicate probe's materialization, which
+/// runs before any dispatch verdict and queues into the
+/// lookup-visible write-behind buffer.
 #[tokio::test]
 async fn secret_edit_with_divergent_inner_key_is_dropped() {
     let (client, _transport) = capturing_client("secret_edit_divergent_inner").await;
@@ -14453,6 +14457,7 @@ async fn secret_edit_with_divergent_inner_key_is_dropped() {
         proto.participant = None;
         proto
     };
+    let replacement = [0x99u8; 32];
     let msg = encrypted_message_edit_with_inner_key(
         key("OTHER_MESSAGE"),
         key(parent_id),
@@ -14461,7 +14466,18 @@ async fn secret_edit_with_divergent_inner_key_is_dropped() {
         parent_id,
         &secret,
         "edited",
-        None,
+        Some(replacement.to_vec()),
+    );
+    // The probe materializes through this same entry point.
+    let _ = client
+        .maybe_decrypt_secret_encrypted_message(&msg, &info)
+        .await;
+    assert!(
+        client
+            .msg_secret_buffer
+            .lookup(chat, chat, parent_id)
+            .is_none(),
+        "divergent edit must not queue its replacement secret"
     );
     client.dispatch_parsed_message(msg, &info, false).await;
     let got = collect_event(
@@ -14472,6 +14488,18 @@ async fn secret_edit_with_divergent_inner_key_is_dropped() {
     )
     .await;
     assert!(got.is_none(), "divergent inner key must not dispatch");
+    client.msg_secret_buffer.wait_flushed().await;
+    let stored = client
+        .persistence_manager
+        .backend()
+        .get_msg_secret(chat, chat, parent_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        stored.as_deref(),
+        Some(&secret[..]),
+        "divergent edit must not rotate the parent secret"
+    );
 }
 
 /// Regression for #667: an incoming peer edit writes `target_message_key`

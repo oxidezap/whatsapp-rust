@@ -52,7 +52,7 @@ pub(super) struct Target {
     pub(super) kind: EditRevokeKind,
     pub(super) id: String,
     pub(super) author: Jid,
-    authored_ts: i64,
+    stanza_ts: i64,
 }
 
 pub(super) enum Verdict {
@@ -287,11 +287,7 @@ fn normalize_target(
         kind,
         id: id.to_owned(),
         author,
-        authored_ts: protocol
-            .timestamp_ms
-            .map(|ms| ms / 1000)
-            .filter(|ts| *ts > 0)
-            .unwrap_or_else(|| info.timestamp.as_secs()),
+        stanza_ts: info.timestamp.as_secs(),
     })
 }
 
@@ -366,12 +362,19 @@ impl Target {
         let Some(parent_ts) = parent_ts.filter(|ts| *ts > 0) else {
             return Ok(());
         };
+        // One clock for both kinds, as WA Web: the stanza `t`
+        // (`WAWebDBProcessEditProtocolMsgs` compares the protocol
+        // msgData's `t`; revoke passes that same `t` as
+        // `revokeTimestamp`). It is server-stamped and preserved on
+        // offline redelivery, so a delivery gap does not expire a
+        // validly authored edit/revoke — while the inner
+        // `timestamp_ms` is sender-chosen (WA Web keeps it only as
+        // `latestEditSenderTimestampMs` for ordering) and must never
+        // move the window. The secret-edit path reads the same stanza
+        // time.
         let inside = match self.kind {
-            // WA Web compares authored time, so an offline delivery gap
-            // does not expire a validly authored edit/revoke.
             EditRevokeKind::Edit => {
-                note_to_self_forever
-                    || self.authored_ts < parent_ts.saturating_add(edit_window_secs)
+                note_to_self_forever || self.stanza_ts < parent_ts.saturating_add(edit_window_secs)
             }
             EditRevokeKind::Revoke => {
                 let window = if chat.is_newsletter() {
@@ -379,7 +382,7 @@ impl Target {
                 } else {
                     REVOKE_WINDOW_SECS
                 };
-                self.authored_ts.saturating_sub(parent_ts) <= window
+                self.stanza_ts.saturating_sub(parent_ts) <= window
             }
         };
         if inside {
@@ -717,7 +720,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_use_authored_time_and_newsletter_lengths() {
+    fn windows_use_stanza_time_and_newsletter_lengths() {
         let parent = 1_700_000_000;
         let edit = sender_edit(OWN, None);
         let Verdict::Accept(target) =
@@ -725,7 +728,7 @@ mod tests {
         else {
             panic!("author edit must accept");
         };
-        // info timestamp is the parent time here; authored inside 1200s.
+        // Stanza timestamp is the parent time here; inside 1200s.
         assert!(
             target
                 .within_window(&jid(AUTHOR), Some(parent), 1200, false)
@@ -775,6 +778,48 @@ mod tests {
         );
         assert_eq!(edit_window_secs(&jid(AUTHOR), Some(0)), 1200);
         assert_eq!(edit_window_secs(&jid(AUTHOR), Some(3600)), 3600);
+    }
+
+    #[test]
+    fn window_ignores_sender_chosen_inner_timestamp() {
+        // Divergent clocks: inner `timestamp_ms` inside the window but
+        // stanza `t` outside it must reject (and the reverse must
+        // accept — the stanza time survives offline redelivery), for
+        // edit and revoke alike, matching the secret-edit path.
+        let parent = 1_700_000_000;
+        for (mut msg, attr, window) in [
+            (sender_edit(OWN, None), EditAttribute::MessageEdit, 1200),
+            (
+                sender_revoke(OWN),
+                EditAttribute::SenderRevoke,
+                REVOKE_WINDOW_SECS,
+            ),
+        ] {
+            let protocol = msg.protocol_message.as_option_mut().unwrap();
+            protocol.timestamp_ms = Some((parent + 60) * 1000);
+            let mut late = info(AUTHOR, AUTHOR, attr.clone());
+            late.timestamp = wacore::time::Timestamp::from_secs(parent + window + 60).unwrap();
+            let Verdict::Accept(target) = verdict(&msg, &late) else {
+                panic!("author action must accept");
+            };
+            assert_eq!(
+                target.within_window(&jid(AUTHOR), Some(parent), 1200, false),
+                Err(RejectReason::OutsideWindow)
+            );
+
+            msg.protocol_message.as_option_mut().unwrap().timestamp_ms =
+                Some((parent + window + 60) * 1000);
+            let mut early = info(AUTHOR, AUTHOR, attr);
+            early.timestamp = wacore::time::Timestamp::from_secs(parent + 60).unwrap();
+            let Verdict::Accept(target) = verdict(&msg, &early) else {
+                panic!("author action must accept");
+            };
+            assert!(
+                target
+                    .within_window(&jid(AUTHOR), Some(parent), 1200, false)
+                    .is_ok()
+            );
+        }
     }
     #[test]
     fn secret_edit_inner_key_must_name_the_authenticated_target() {
