@@ -1066,7 +1066,9 @@ struct PendingRetry {
 /// the in-flight keys, one node each, and only for the burst's duration.
 #[derive(Default)]
 pub(crate) struct PendingRetries {
-    entries: std::collections::HashMap<String, PendingRetry>,
+    // Boxed lazily and dropped when empty: an idle client retains no table,
+    // only the owner counter.
+    entries: Option<Box<std::collections::HashMap<String, PendingRetry>>>,
     next_owner: u64,
 }
 
@@ -1080,11 +1082,23 @@ pub(crate) enum RetryClaim {
 
 impl PendingRetries {
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.as_ref().map_or(0, |entries| entries.len())
     }
 
     pub(crate) fn clear(&mut self) {
-        self.entries.clear();
+        self.entries = None;
+    }
+
+    fn entries_mut(&mut self) -> &mut std::collections::HashMap<String, PendingRetry> {
+        self.entries.get_or_insert_default()
+    }
+
+    fn release_if_empty(&mut self) {
+        if self.entries.as_ref().is_some_and(|e| e.is_empty()) {
+            self.entries = None;
+        } else if let Some(entries) = &mut self.entries {
+            crate::client::release_after_burst_map(entries);
+        }
     }
 
     fn claim(
@@ -1094,11 +1108,11 @@ impl PendingRetries {
         has_keys: bool,
         queue: impl FnOnce() -> QueuedRetry,
     ) -> RetryClaim {
-        match self.entries.get_mut(key) {
+        match self.entries_mut().get_mut(key) {
             None => {
                 self.next_owner += 1;
                 let owner = self.next_owner;
-                self.entries.insert(
+                self.entries_mut().insert(
                     key.to_owned(),
                     PendingRetry {
                         owner,
@@ -1124,15 +1138,15 @@ impl PendingRetries {
     /// next under the same ownership, or `None` when the entry is released
     /// (including when a disconnect already cleared it).
     fn finish(&mut self, key: &str, owner: u64) -> Option<Box<QueuedRetry>> {
-        let pending = self.entries.get_mut(key)?;
+        let pending = self.entries.as_mut()?.get_mut(key)?;
         if pending.owner != owner {
             return None;
         }
         match pending.queued.take() {
             Some(queued) => Some(queued),
             None => {
-                self.entries.remove(key);
-                crate::client::release_after_burst_map(&mut self.entries);
+                self.entries_mut().remove(key);
+                self.release_if_empty();
                 None
             }
         }
@@ -1143,11 +1157,12 @@ impl PendingRetries {
     fn abandon(&mut self, key: &str, owner: u64) {
         if self
             .entries
-            .get(key)
+            .as_ref()
+            .and_then(|entries| entries.get(key))
             .is_some_and(|pending| pending.owner == owner)
         {
-            self.entries.remove(key);
-            crate::client::release_after_burst_map(&mut self.entries);
+            self.entries_mut().remove(key);
+            self.release_if_empty();
         }
     }
 }
