@@ -593,12 +593,14 @@ pub struct InMemoryBackend {
     /// per-call bookkeeping.
     #[cfg(any(test, feature = "test-util"))]
     session_batch_writes: AtomicU32,
-    /// Counts of single vs batch identity writes. Test hook: lets a
-    /// harness prove a cold refresh persists in chunked batch calls
-    /// instead of one write per account.
-    #[cfg(any(test, feature = "test-util"))]
+    /// Counts of single vs batch identity writes, for the batch
+    /// persistence tests in this crate. `cfg(test)` only, unlike the
+    /// `test-util` hooks around it: nothing outside wacore's own tests
+    /// reads them, and a retained counter in the bench harness build
+    /// would cost Connected-retention bytes for no signal.
+    #[cfg(test)]
     identity_single_writes: AtomicU32,
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(test)]
     identity_batch_writes: AtomicU32,
     /// Count of `put_sender_keys_batch` calls. Test hook for sender-key lease
     /// boundaries; absent from normal builds.
@@ -764,9 +766,9 @@ impl InMemoryBackend {
             next_device_id: AtomicI32::new(1),
             #[cfg(any(test, feature = "test-util"))]
             session_batch_writes: AtomicU32::new(0),
-            #[cfg(any(test, feature = "test-util"))]
+            #[cfg(test)]
             identity_single_writes: AtomicU32::new(0),
-            #[cfg(any(test, feature = "test-util"))]
+            #[cfg(test)]
             identity_batch_writes: AtomicU32::new(0),
             #[cfg(any(test, feature = "test-util"))]
             sender_key_batch_writes: AtomicU32::new(0),
@@ -791,13 +793,13 @@ impl InMemoryBackend {
     }
 
     /// Number of `put_identity` calls since construction.
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(test)]
     pub fn identity_single_write_count(&self) -> u32 {
         self.identity_single_writes.load(Ordering::Relaxed)
     }
 
     /// Number of `put_identities_batch` calls since construction.
-    #[cfg(any(test, feature = "test-util"))]
+    #[cfg(test)]
     pub fn identity_batch_write_count(&self) -> u32 {
         self.identity_batch_writes.load(Ordering::Relaxed)
     }
@@ -872,7 +874,7 @@ impl Default for InMemoryBackend {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl SignalStore for InMemoryBackend {
     async fn put_identity(&self, address: &str, key: [u8; 32]) -> Result<()> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(test)]
         self.identity_single_writes.fetch_add(1, Ordering::Relaxed);
         self.state
             .lock()
@@ -884,7 +886,7 @@ impl SignalStore for InMemoryBackend {
 
     /// One lock acquisition for the whole batch instead of one per anchor.
     async fn put_identities_batch(&self, identities: &[(Arc<str>, [u8; 32])]) -> Result<()> {
-        #[cfg(any(test, feature = "test-util"))]
+        #[cfg(test)]
         self.identity_batch_writes.fetch_add(1, Ordering::Relaxed);
         let mut state = self.state.lock().await;
         for (address, key) in identities {
