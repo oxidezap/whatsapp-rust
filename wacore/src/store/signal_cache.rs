@@ -49,6 +49,7 @@ pub enum IdentityPersistenceError {
 #[non_exhaustive]
 pub enum SignalCacheFlushError {
     Store(crate::error::BoxedErrorSource<crate::store::error::StoreError>),
+    SenderKeyDeletion(crate::error::BoxedErrorSource<crate::store::error::StoreError>),
     InvalidIdentity {
         address: Arc<str>,
         length: usize,
@@ -64,6 +65,10 @@ impl std::fmt::Display for SignalCacheFlushError {
         let source: Option<&(dyn std::error::Error + 'static)> = match self {
             Self::Store(error) => {
                 write!(f, "{error}")?;
+                Some(error.as_ref())
+            }
+            Self::SenderKeyDeletion(error) => {
+                write!(f, "sender-key deletion failed: {error}")?;
                 Some(error.as_ref())
             }
             Self::InvalidIdentity { address, length } => {
@@ -93,7 +98,7 @@ impl std::fmt::Display for SignalCacheFlushError {
 impl std::error::Error for SignalCacheFlushError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Store(error) => Some(error.as_ref()),
+            Self::Store(error) | Self::SenderKeyDeletion(error) => Some(error.as_ref()),
             Self::InvalidIdentity { .. } => None,
             Self::SenderKeySerialization { source, .. } => Some(source.as_ref()),
         }
@@ -3752,30 +3757,53 @@ impl SignalStoreCache {
             let state = self.sender_keys.lock().await;
             state.collect_flush_records()?
         };
-        if !deleted.is_empty() {
-            backend.delete_sender_keys_batch(&deleted).await?;
-            let mut state = self.sender_keys.lock().await;
-            for address in deleted {
-                if matches!(state.cache.get(address.as_ref()), Some(None)) {
-                    state.dirty.remove(&address);
-                    state.wire_gate_pending.remove(&address);
-                }
-            }
-            state.evict_if_needed(self.max_entries);
-        }
+        // Writes land before deletions, and a failure in one phase does not
+        // skip the other: the records are independent keys, and holding a
+        // new chain's write behind an unrelated tombstone's failed delete
+        // would block that chain's send without making either record safer.
+        // The first error still fails the flush, so batch-safe callers keep
+        // treating the whole cache as unflushed; whatever landed clears only
+        // its own dirty/gate marks, and the failed phase stays dirty for the
+        // next flush to retry.
+        let mut result = Ok(());
         if !batch.is_empty() {
-            backend.put_sender_keys_batch(&batch).await?;
-            let mut state = self.sender_keys.lock().await;
-            for (address, version) in versions {
-                if matches!(state.cache.get(address.as_ref()), Some(Some(record)) if same_flush_version(record, &version))
-                {
-                    state.dirty.remove(&address);
-                    state.wire_gate_pending.remove(&address);
+            match backend.put_sender_keys_batch(&batch).await {
+                Ok(()) => {
+                    let mut state = self.sender_keys.lock().await;
+                    for (address, version) in versions {
+                        if matches!(state.cache.get(address.as_ref()), Some(Some(record)) if same_flush_version(record, &version))
+                        {
+                            state.dirty.remove(&address);
+                            state.wire_gate_pending.remove(&address);
+                        }
+                    }
+                    state.evict_if_needed(self.max_entries);
+                }
+                Err(error) => result = Err(error.into()),
+            }
+        }
+        if !deleted.is_empty() {
+            match backend.delete_sender_keys_batch(&deleted).await {
+                Ok(()) => {
+                    let mut state = self.sender_keys.lock().await;
+                    for address in deleted {
+                        if matches!(state.cache.get(address.as_ref()), Some(None)) {
+                            state.dirty.remove(&address);
+                            state.wire_gate_pending.remove(&address);
+                        }
+                    }
+                    state.evict_if_needed(self.max_entries);
+                }
+                Err(error) => {
+                    if result.is_ok() {
+                        result = Err(SignalCacheFlushError::SenderKeyDeletion(
+                            crate::error::BoxedErrorSource::new(error),
+                        ));
+                    }
                 }
             }
-            state.evict_if_needed(self.max_entries);
         }
-        Ok(())
+        result
     }
 
     /// Whether an outbound ciphertext produced since the last flush is still
@@ -3845,6 +3873,34 @@ impl SignalStoreCache {
         self.lock_sessions()
             .await
             .has_pending_wire_session(devices.devices(), resolved)
+    }
+
+    /// Whether a publication under one sender-key chain still needs a
+    /// pre-wire flush: that chain's lease is not yet durable, or any session
+    /// lease is. Sessions stay global here because a cold group send also
+    /// encrypts its SKDM under pairwise sessions, and the group device set
+    /// does not carry the resolved Signal addresses needed to scope those
+    /// the way the DM check is scoped. A dirty tombstone for another chain
+    /// therefore does not, by itself, make this return true; a tombstone
+    /// for this chain does, because `delete` keeps the chain's gate entry
+    /// when the deleted record had an unpersisted lease.
+    pub async fn needs_pre_wire_flush_for_sender_key(&self, cache_key: &str) -> bool {
+        if !self.wire_gates[SENDER_KEY_WIRE_GATE].load(Ordering::Acquire)
+            && !self.wire_gates[SESSION_WIRE_GATE].load(Ordering::Acquire)
+            && !self.has_pending_session_restores.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        // `lock_sessions` drains queued restores into the set first, so the
+        // emptiness read after it cannot miss a lease they carried.
+        if !self.lock_sessions().await.reservation_pending.is_empty() {
+            return true;
+        }
+        self.sender_keys
+            .lock()
+            .await
+            .wire_gate_pending
+            .contains(cache_key)
     }
 
     fn dm_signal_addresses(
@@ -9035,6 +9091,82 @@ mod pre_wire_gate_tests {
             "an unpersisted tombstone must keep gating the wire"
         );
         assert_gate_agrees(&cache, "a failed durable delete").await;
+    }
+
+    /// A failed durable delete leaves an in-process dirty tombstone: reads
+    /// in this process see no chain and the next flush retries the backend
+    /// delete, but if the process stops first, a fresh cache over the same
+    /// backend (a restart) resurrects the row. Callers must not treat the
+    /// tombstone as durable retirement.
+    #[tokio::test]
+    async fn a_failed_durable_delete_tombstone_is_in_process_only() {
+        use std::time::Duration;
+
+        let cache = Arc::new(SignalStoreCache::new());
+        let backend = Arc::new(DeleteBarrierBackend::new(DeleteTarget::SenderKey));
+        let name =
+            SenderKeyName::from_parts("120363000000000098@g.us", "19995551098@s.whatsapp.net:0");
+
+        let record = {
+            use crate::libsignal::protocol::KeyPair;
+            let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+            let kp = KeyPair::generate(&mut rng);
+            let mut record = SenderKeyRecord::new_empty();
+            record
+                .add_sender_key_state(3, 3, 0, &[7u8; 32], kp.public_key, Some(kp.private_key))
+                .expect("valid sender key state");
+            record
+        };
+        cache.put_sender_key(&name, record).await;
+        cache.flush(backend.as_ref()).await.unwrap();
+        assert!(
+            backend
+                .inner
+                .get_sender_key(name.cache_key())
+                .await
+                .unwrap()
+                .is_some(),
+            "the chain is durable before the failed delete"
+        );
+
+        let deletion = tokio::spawn({
+            let cache = cache.clone();
+            let backend = backend.clone();
+            let name = name.clone();
+            async move {
+                cache
+                    .delete_sender_key_durable(&name, backend.as_ref())
+                    .await
+            }
+        });
+        if tokio::time::timeout(Duration::from_secs(5), async {
+            backend.entered.wait().await;
+            backend.release.wait().await;
+        })
+        .await
+        .is_err()
+        {
+            deletion.abort();
+            let _ = deletion.await;
+            panic!("sender-key deletion did not rendezvous with the backend");
+        }
+        assert!(deletion.await.expect("delete task").is_err());
+
+        assert!(
+            cache
+                .get_sender_key(&name, backend.as_ref())
+                .await
+                .unwrap()
+                .is_none(),
+            "the tombstone hides the chain in this process"
+        );
+        let restarted = SignalStoreCache::new();
+        let revived = restarted
+            .get_sender_key(&name, backend.as_ref())
+            .await
+            .unwrap()
+            .expect("the backend row survives the failed delete across a restart");
+        assert_eq!(revived.sender_key_state().unwrap().chain_id(), 3);
     }
 
     /// A failed flush must leave the flag raised, not just the set: the flag is

@@ -148,7 +148,34 @@ pub async fn prepare_group_stanza(
     resolver: &dyn SendContextResolver,
     request: GroupStanzaRequest<'_>,
 ) -> Result<PreparedGroupStanza, GroupStanzaError> {
-    prepare_group_stanza_resolved(runtime, stores, resolver, request, None).await
+    prepare_group_stanza_inner(runtime, stores, resolver, request, None, None).await
+}
+
+pub use crate::libsignal::protocol::SenderChainIdentity;
+
+/// [`prepare_group_stanza`] with the chain-identity expectation of a warm
+/// send. The identity is validated under the chain lock, so a rotation that
+/// retired or replaced the chain after the caller computed its distribution
+/// targets cannot be recreated here for only a subset of recipients. A
+/// mismatch fails with `NoSenderKeyState`, leaving the caller to re-decide
+/// under its distribution lock. `None` is the create-if-missing behavior of
+/// [`prepare_group_stanza`], for forced and explicitly targeted sends.
+pub async fn prepare_group_stanza_with_expected_chain(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    request: GroupStanzaRequest<'_>,
+    expected_sender_chain: Option<SenderChainIdentity>,
+) -> Result<PreparedGroupStanza, GroupStanzaError> {
+    prepare_group_stanza_inner(
+        runtime,
+        stores,
+        resolver,
+        request,
+        None,
+        expected_sender_chain,
+    )
+    .await
 }
 
 /// Prepare a group send with optional frozen device-to-Signal addresses.
@@ -170,6 +197,17 @@ pub async fn prepare_group_stanza_resolved(
     resolver: &dyn SendContextResolver,
     request: GroupStanzaRequest<'_>,
     signal_addresses: Option<&std::collections::HashMap<Jid, Jid>>,
+) -> Result<PreparedGroupStanza, GroupStanzaError> {
+    prepare_group_stanza_inner(runtime, stores, resolver, request, signal_addresses, None).await
+}
+
+async fn prepare_group_stanza_inner(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    request: GroupStanzaRequest<'_>,
+    signal_addresses: Option<&std::collections::HashMap<Jid, Jid>>,
+    expected_sender_chain: Option<SenderChainIdentity>,
 ) -> Result<PreparedGroupStanza, GroupStanzaError> {
     let sender_role = resolver.sender_identity_role();
     sender_role.validate()?;
@@ -490,12 +528,18 @@ pub async fn prepare_group_stanza_resolved(
         .await;
     let chain_guard = chain_lock.lock().await;
 
+    // The warm-send expectation is enforced by the create and encrypt calls
+    // below against the records they already load under this lock, so a
+    // missing or replaced chain is never created for subset targets and no
+    // extra store load is spent on the check. A mismatch surfaces as the
+    // missing-state error the caller's recovery uses.
     if let Some(ref distribution_list) = distribution_list {
         // Created even when session setup failed (plan None): the sender-key
         // record must exist so the skmsg below still encrypts.
-        let axolotl_skdm_bytes = create_sender_key_distribution_message_for_group(
+        let axolotl_skdm_bytes = create_sender_key_distribution_message_for_group_expected(
             stores.sender_key_store,
             &sender_key_name,
+            expected_sender_chain,
         )
         .await
         .map_err(|error| {
@@ -606,23 +650,25 @@ pub async fn prepare_group_stanza_resolved(
 
     let crypto_provider = runtime.crypto_provider();
     let skmsg = if let Some(provider) = crypto_provider {
-        crate::libsignal::protocol::group_encrypt_serialized_with_provider(
+        crate::libsignal::protocol::group_encrypt_serialized_with_provider_expected(
             &*provider,
             stores.sender_key_store,
             &sender_key_name,
             &plaintext,
             &mut rand::make_rng::<rand::rngs::StdRng>(),
+            expected_sender_chain,
         )
         .await
         .map_err(|error| {
             GroupStanzaError::GroupEncrypt(crate::error::BoxedErrorSource::new(error))
         })?
     } else {
-        encrypt_group_message(
+        encrypt_group_message_expected(
             stores.sender_key_store,
             &sender_key_name,
             &plaintext,
             &mut rand::make_rng::<rand::rngs::StdRng>(),
+            expected_sender_chain,
         )
         .await
         .map_err(|error| {
@@ -821,14 +867,37 @@ pub async fn create_sender_key_distribution_message_for_group(
     store: &mut (dyn SenderKeyStore + Send + Sync),
     sender_key_name: &SenderKeyName,
 ) -> Result<Vec<u8>, crate::libsignal::protocol::SignalProtocolError> {
+    create_sender_key_distribution_message_for_group_expected(store, sender_key_name, None).await
+}
+
+/// [`create_sender_key_distribution_message_for_group`] with a warm send's
+/// chain-identity expectation, validated against the record creation loads.
+async fn create_sender_key_distribution_message_for_group_expected(
+    store: &mut (dyn SenderKeyStore + Send + Sync),
+    sender_key_name: &SenderKeyName,
+    expected: Option<SenderChainIdentity>,
+) -> Result<Vec<u8>, crate::libsignal::protocol::SignalProtocolError> {
     let mut rng = rand::make_rng::<rand::rngs::StdRng>();
 
-    let skdm = crate::libsignal::protocol::create_sender_key_distribution_message(
-        sender_key_name,
-        store,
-        &mut rng,
-    )
-    .await?;
+    let skdm = match expected {
+        Some(expected) => {
+            crate::libsignal::protocol::create_sender_key_distribution_message_with_expected(
+                sender_key_name,
+                store,
+                &mut rng,
+                expected,
+            )
+            .await?
+        }
+        None => {
+            crate::libsignal::protocol::create_sender_key_distribution_message(
+                sender_key_name,
+                store,
+                &mut rng,
+            )
+            .await?
+        }
+    };
 
     Ok(skdm.into_serialized().into_vec())
 }

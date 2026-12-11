@@ -293,8 +293,9 @@ impl Client {
     /// could not be persisted reintroduces the counter-reuse window.
     ///
     /// A memoized DM fanout carries the full set of possible Signal addresses.
-    /// Other sends still use the global predicate because their session and
-    /// sender-key dependencies are not carried through publication.
+    /// Other sends still use the global predicate unless they can name the
+    /// exact sender-key chain they encrypted under (see
+    /// `confirm_signal_state_pre_wire_for_sender_key`).
     pub(crate) async fn confirm_signal_state_pre_wire(
         &self,
         dm_devices: Option<&wacore::send::ResolvedDmDevices>,
@@ -326,6 +327,72 @@ impl Client {
         }
         self.schedule_signal_flush(self.connection_generation.load(Ordering::Acquire));
         Ok(SignalCommitOutcome::DurableLease)
+    }
+
+    /// Pre-wire gate for a publication encrypted under one sender-key chain.
+    ///
+    /// The flush itself stays the batch-safe whole-cache flush, so an active
+    /// drain still commits its entries under the permit before anything is
+    /// persisted and a failed drain commit still blocks here. What is scoped
+    /// is only the verdict on a sender-key deletion failure. Once the
+    /// outgoing chain and session leases are durable, a failed deletion
+    /// stays pending for the coalesced flush.
+    pub(crate) async fn confirm_signal_state_pre_wire_for_sender_key(
+        &self,
+        sender_key_cache_key: &str,
+    ) -> Result<wacore::session_engine::publication::SignalCommitOutcome, SignalMaintenanceError>
+    {
+        use wacore::session_engine::publication::SignalCommitOutcome;
+        if !self
+            .signal_cache
+            .needs_pre_wire_flush_for_sender_key(sender_key_cache_key)
+            .await
+        {
+            self.schedule_signal_flush(self.connection_generation.load(Ordering::Acquire));
+            return Ok(SignalCommitOutcome::DurableLease);
+        }
+        match Box::pin(self.flush_signal_cache_batch_safe()).await {
+            Ok(()) => Ok(SignalCommitOutcome::CommittedWrite),
+            Err(error) => {
+                if matches!(
+                    error,
+                    SignalMaintenanceError::Storage(
+                        wacore::store::signal_cache::SignalCacheFlushError::SenderKeyDeletion(_)
+                    )
+                ) && !self
+                    .signal_cache
+                    .needs_pre_wire_flush_for_sender_key(sender_key_cache_key)
+                    .await
+                {
+                    log::warn!(
+                        "Sender-key deletion stays pending after committing the outgoing chain: {error:?}"
+                    );
+                    self.schedule_signal_flush(self.connection_generation.load(Ordering::Acquire));
+                    Ok(SignalCommitOutcome::CommittedWrite)
+                } else {
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    pub(crate) async fn confirm_signal_state_pre_wire_for_group(
+        &self,
+        group: &Jid,
+        sender: &Jid,
+    ) -> Result<wacore::session_engine::publication::SignalCommitOutcome, SignalMaintenanceError>
+    {
+        use wacore::session_engine::publication::SignalCommitOutcome;
+        if self.signal_cache.try_needs_pre_wire_flush() == Some(false) {
+            self.schedule_signal_flush(self.connection_generation.load(Ordering::Acquire));
+            return Ok(SignalCommitOutcome::DurableLease);
+        }
+        Box::pin(async {
+            let sender_key = wacore::types::jid::make_sender_key_name_for_jid(group, sender);
+            self.confirm_signal_state_pre_wire_for_sender_key(sender_key.cache_key())
+                .await
+        })
+        .await
     }
 
     /// [`flush_signal_cache_batch_safe`](Self::flush_signal_cache_batch_safe)
@@ -405,5 +472,224 @@ mod tests {
             .expect_err("injected backend failure must propagate");
         assert!(matches!(error, SignalMaintenanceError::Storage(_)));
         assert!(std::error::Error::source(&error).is_some());
+    }
+
+    /// A dirty sender-key tombstone whose backend delete keeps failing (the
+    /// state a failed retirement leaves behind) must not block a cold send
+    /// in another group: that group's chain is persisted and confirmed, the
+    /// tombstone stays pending, and a later flush retries it. A tombstone
+    /// that still carries its chain's wire gate blocks only its own chain.
+    #[tokio::test]
+    async fn sender_key_tombstone_for_one_group_does_not_block_another_groups_pre_wire() {
+        use crate::store::release::tests::ProbeBackend;
+        use wacore::libsignal::protocol::SenderKeyRecord;
+        use wacore::libsignal::store::sender_key_name::SenderKeyName;
+        use wacore::session_engine::publication::SignalCommitOutcome;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let raw = probe.backend.clone();
+        let failing_deletes = Arc::new(AtomicBool::new(true));
+        probe.fail_before_method = Some(("delete_sender_keys_batch", failing_deletes.clone()));
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+
+        let sender = "15550001001@s.whatsapp.net:0";
+        let stale = SenderKeyName::from_parts("120363000000000001@g.us", sender);
+        let cold = SenderKeyName::from_parts("120363000000000002@g.us", sender);
+        let gated_tombstone = SenderKeyName::from_parts("120363000000000003@g.us", sender);
+
+        // Group 1's chain is durable, then retired in-process only, which is
+        // the state a failed durable delete leaves behind.
+        client
+            .signal_cache
+            .put_sender_key(&stale, SenderKeyRecord::new_empty())
+            .await;
+        client.signal_cache.flush(raw.as_ref()).await.unwrap();
+        assert!(
+            raw.get_sender_key(stale.cache_key())
+                .await
+                .unwrap()
+                .is_some(),
+            "group 1 chain is durable before its delete fails"
+        );
+        client
+            .signal_cache
+            .delete_sender_key(stale.cache_key())
+            .await;
+
+        // Group 2 cold send: a new chain whose lease is raised.
+        let mut cold_record = SenderKeyRecord::new_empty();
+        cold_record.mark_wire_gated();
+        client.signal_cache.put_sender_key(&cold, cold_record).await;
+
+        assert_eq!(
+            client
+                .confirm_signal_state_pre_wire_for_sender_key(cold.cache_key())
+                .await
+                .unwrap(),
+            SignalCommitOutcome::CommittedWrite,
+            "group 2 pre-wire must succeed despite group 1's failed tombstone delete"
+        );
+        assert!(
+            raw.get_sender_key(cold.cache_key())
+                .await
+                .unwrap()
+                .is_some(),
+            "the outgoing chain is durable before publication"
+        );
+        assert!(
+            raw.get_sender_key(stale.cache_key())
+                .await
+                .unwrap()
+                .is_some(),
+            "the failed tombstone delete is neither applied nor cleared"
+        );
+
+        // A tombstone that retained its chain's wire gate still blocks that
+        // chain's own publication, and only that chain's.
+        let mut gated_record = SenderKeyRecord::new_empty();
+        gated_record.mark_wire_gated();
+        client
+            .signal_cache
+            .put_sender_key(&gated_tombstone, gated_record)
+            .await;
+        client
+            .signal_cache
+            .delete_sender_key(gated_tombstone.cache_key())
+            .await;
+        assert!(
+            client
+                .confirm_signal_state_pre_wire_for_sender_key(gated_tombstone.cache_key())
+                .await
+                .is_err(),
+            "a gated tombstone must block the chain it guards"
+        );
+        assert_eq!(
+            client
+                .confirm_signal_state_pre_wire_for_sender_key(cold.cache_key())
+                .await
+                .unwrap(),
+            SignalCommitOutcome::DurableLease,
+            "group 2 stays publishable while group 3's tombstone is gated"
+        );
+
+        // Once deletes succeed again, the pending tombstones retry and land.
+        failing_deletes.store(false, Ordering::Relaxed);
+        client.flush_signal_cache().await.unwrap();
+        assert!(
+            raw.get_sender_key(stale.cache_key())
+                .await
+                .unwrap()
+                .is_none(),
+            "the pending deletion retried and landed"
+        );
+        assert!(
+            raw.get_sender_key(cold.cache_key())
+                .await
+                .unwrap()
+                .is_some(),
+            "the confirmed chain survives the retry flush"
+        );
+    }
+
+    /// The scoped waiver must not become a blanket swallow: when the
+    /// outgoing chain's own write fails, pre-wire confirmation still blocks.
+    #[tokio::test]
+    async fn sender_key_pre_wire_still_blocks_when_the_outgoing_chain_cannot_persist() {
+        use wacore::libsignal::protocol::SenderKeyRecord;
+        use wacore::libsignal::store::sender_key_name::SenderKeyName;
+        use wacore::session_engine::publication::SignalCommitOutcome;
+        use wacore::store::traits::SignalStore;
+
+        let backend = Arc::new(InMemoryBackend::new());
+        let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let cold =
+            SenderKeyName::from_parts("120363000000000009@g.us", "15550001009@s.whatsapp.net:0");
+        let mut record = SenderKeyRecord::new_empty();
+        record.mark_wire_gated();
+        client.signal_cache.put_sender_key(&cold, record).await;
+
+        backend.set_fail_sender_key_writes(true);
+        assert!(
+            client
+                .confirm_signal_state_pre_wire_for_sender_key(cold.cache_key())
+                .await
+                .is_err(),
+            "an unpersisted outgoing chain must block publication"
+        );
+        assert!(
+            backend
+                .get_sender_key(cold.cache_key())
+                .await
+                .unwrap()
+                .is_none(),
+            "nothing was persisted for the blocked chain"
+        );
+
+        backend.set_fail_sender_key_writes(false);
+        assert_eq!(
+            client
+                .confirm_signal_state_pre_wire_for_sender_key(cold.cache_key())
+                .await
+                .unwrap(),
+            SignalCommitOutcome::CommittedWrite
+        );
+        assert!(
+            backend
+                .get_sender_key(cold.cache_key())
+                .await
+                .unwrap()
+                .is_some(),
+            "the chain persists once writes succeed again"
+        );
+    }
+
+    #[tokio::test]
+    async fn sender_key_pre_wire_propagates_a_write_failure_after_session_persistence() {
+        use wacore::libsignal::protocol::{SenderKeyRecord, SessionRecord};
+        use wacore::libsignal::store::sender_key_name::SenderKeyName;
+        use wacore::types::jid::JidExt;
+
+        let backend = Arc::new(InMemoryBackend::new());
+        let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let sender = "15550001009@s.whatsapp.net:0";
+        let outgoing = SenderKeyName::from_parts("120363000000000009@g.us", sender);
+        let other = SenderKeyName::from_parts("120363000000000010@g.us", sender);
+
+        client
+            .signal_cache
+            .put_sender_key(&outgoing, SenderKeyRecord::new_empty())
+            .await;
+        client.flush_signal_cache().await.unwrap();
+        client
+            .signal_cache
+            .put_sender_key(&other, SenderKeyRecord::new_empty())
+            .await;
+
+        let peer = Jid::new("12025550114", Server::Pn).with_device(1);
+        let mut session = SessionRecord::new_fresh();
+        session.reserve_sender_chain_counters(0);
+        client
+            .signal_cache
+            .put_session(&peer.to_protocol_address(), session)
+            .await;
+        assert!(
+            client
+                .signal_cache
+                .needs_pre_wire_flush_for_sender_key(outgoing.cache_key())
+                .await
+        );
+
+        backend.set_fail_sender_key_writes(true);
+        let result = client
+            .confirm_signal_state_pre_wire_for_sender_key(outgoing.cache_key())
+            .await;
+        assert!(
+            !client
+                .signal_cache
+                .needs_pre_wire_flush_for_sender_key(outgoing.cache_key())
+                .await,
+            "the session lease was persisted before the sender-key write failed"
+        );
+        assert!(matches!(result, Err(SignalMaintenanceError::Storage(_))));
     }
 }

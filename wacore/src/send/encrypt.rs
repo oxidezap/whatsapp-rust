@@ -9,10 +9,6 @@ use wacore_binary::node::{Attrs, AttrsVec, NodeContent};
 /// Caller must hold `SenderKeyStore::sender_key_lock` for `sender_key_name`
 /// across the surrounding SKDM creation + this encrypt, so a concurrent send
 /// can't split the key between the SKDM and the skmsg.
-#[cfg_attr(
-    feature = "tracing",
-    tracing::instrument(name = "wa.send.encrypt_group", level = "debug", skip_all, err(Debug))
-)]
 pub async fn encrypt_group_message<S, R>(
     sender_key_store: &mut S,
     sender_key_name: &SenderKeyName,
@@ -23,13 +19,33 @@ where
     S: SenderKeyStore + ?Sized,
     R: Rng + CryptoRng,
 {
-    // Delegate to the libsignal primitive so the sender-key advance, the wire
-    // gate, and the iteration lease live in exactly one place.
-    crate::libsignal::protocol::group_encrypt_serialized(
+    encrypt_group_message_expected(sender_key_store, sender_key_name, plaintext, csprng, None).await
+}
+
+/// [`encrypt_group_message`] with a warm send's chain-identity expectation,
+/// validated against the record the encrypt already loads.
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(name = "wa.send.encrypt_group", level = "debug", skip_all, err(Debug))
+)]
+pub(super) async fn encrypt_group_message_expected<S, R>(
+    sender_key_store: &mut S,
+    sender_key_name: &SenderKeyName,
+    plaintext: &[u8],
+    csprng: &mut R,
+    expected: Option<SenderChainIdentity>,
+) -> Result<SerializedCiphertext, crate::libsignal::protocol::SignalProtocolError>
+where
+    S: SenderKeyStore + ?Sized,
+    R: Rng + CryptoRng,
+{
+    crate::libsignal::protocol::group_encrypt_serialized_with_provider_expected(
+        &crate::libsignal::crypto::RustCryptoProvider,
         sender_key_store,
         sender_key_name,
         plaintext,
         csprng,
+        expected,
     )
     .await
 }

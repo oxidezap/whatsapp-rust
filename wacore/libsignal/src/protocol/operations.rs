@@ -614,10 +614,41 @@ pub async fn create_sender_key_distribution_message<
     store: &mut S,
     rng: &mut R,
 ) -> Result<SenderKeyDistributionMessage> {
-    let mut record = store
-        .load_sender_key(name)
-        .await?
-        .unwrap_or_else(SenderKeyRecord::new_empty);
+    create_sender_key_distribution_message_inner(name, store, rng, None).await
+}
+
+/// [`create_sender_key_distribution_message`] bound to one chain identity:
+/// the record this operation already loads must be that chain, or the call
+/// fails with `NoSenderKeyState` without creating a replacement for the
+/// caller's subset targets. The caller holds the same lock contract.
+pub async fn create_sender_key_distribution_message_with_expected<
+    S: SenderKeyStore + ?Sized,
+    R: rand::Rng + rand::CryptoRng,
+>(
+    name: &SenderKeyName,
+    store: &mut S,
+    rng: &mut R,
+    expected: SenderChainIdentity,
+) -> Result<SenderKeyDistributionMessage> {
+    create_sender_key_distribution_message_inner(name, store, rng, Some(expected)).await
+}
+
+async fn create_sender_key_distribution_message_inner<
+    S: SenderKeyStore + ?Sized,
+    R: rand::Rng + rand::CryptoRng,
+>(
+    name: &SenderKeyName,
+    store: &mut S,
+    rng: &mut R,
+    expected: Option<SenderChainIdentity>,
+) -> Result<SenderKeyDistributionMessage> {
+    let loaded = store.load_sender_key(name).await?;
+    if let Some(expected) = expected
+        && loaded.as_ref().and_then(SenderChainIdentity::from_record) != Some(expected)
+    {
+        return Err(SignalProtocolError::NoSenderKeyState(name.to_string()));
+    }
+    let mut record = loaded.unwrap_or_else(SenderKeyRecord::new_empty);
     let already_sending = record
         .inner
         .states
@@ -688,6 +719,7 @@ pub async fn group_encrypt_with_provider<
         plaintext,
         rng,
         parse_sender_key_message,
+        None,
     )
     .await
 }
@@ -727,6 +759,26 @@ pub async fn group_encrypt_serialized_with_provider<
     plaintext: &[u8],
     rng: &mut R,
 ) -> Result<SerializedCiphertext> {
+    group_encrypt_serialized_with_provider_expected(provider, store, name, plaintext, rng, None)
+        .await
+}
+
+/// [`group_encrypt_serialized_with_provider`] bound to one chain identity:
+/// the record this operation already loads must be that chain, or the call
+/// fails with `NoSenderKeyState` without encrypting under a replacement.
+/// `None` is the unbound behavior.
+#[allow(clippy::too_many_arguments)]
+pub async fn group_encrypt_serialized_with_provider_expected<
+    S: SenderKeyStore + ?Sized,
+    R: rand::Rng + rand::CryptoRng,
+>(
+    provider: &dyn crate::crypto::SymmetricCryptoProvider,
+    store: &mut S,
+    name: &SenderKeyName,
+    plaintext: &[u8],
+    rng: &mut R,
+    expected: Option<SenderChainIdentity>,
+) -> Result<SerializedCiphertext> {
     group_encrypt_using(
         provider,
         store,
@@ -734,9 +786,11 @@ pub async fn group_encrypt_serialized_with_provider<
         plaintext,
         rng,
         SerializedCiphertext::from_sender_key,
+        expected,
     )
     .await
 }
+
 #[allow(clippy::too_many_arguments)]
 async fn group_encrypt_using<S: SenderKeyStore + ?Sized, R: rand::Rng + rand::CryptoRng, T>(
     provider: &dyn crate::crypto::SymmetricCryptoProvider,
@@ -745,11 +799,17 @@ async fn group_encrypt_using<S: SenderKeyStore + ?Sized, R: rand::Rng + rand::Cr
     plaintext: &[u8],
     rng: &mut R,
     output: impl FnOnce(Vec<u8>) -> Result<T>,
+    expected: Option<SenderChainIdentity>,
 ) -> Result<T> {
     let mut record = store
         .load_sender_key(name)
         .await?
         .ok_or_else(|| SignalProtocolError::NoSenderKeyState(name.to_string()))?;
+    if let Some(expected) = expected
+        && SenderChainIdentity::from_record(&record) != Some(expected)
+    {
+        return Err(SignalProtocolError::NoSenderKeyState(name.to_string()));
+    }
     let iteration = record
         .inner
         .states

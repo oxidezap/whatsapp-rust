@@ -4261,6 +4261,146 @@ mod mark_full_distribution_list {
         );
     }
 
+    /// A warm send's expected-chain check runs under the chain lock: a chain
+    /// retired (or replaced) after the caller computed subset targets must
+    /// fail as `NoSenderKeyState` without recreating a chain for the subset,
+    /// while the matching chain and the no-expectation path keep working.
+    #[tokio::test]
+    async fn expected_chain_mismatch_fails_without_recreating_for_subset() {
+        use crate::libsignal::protocol::{KeyPair, SenderKeyRecord, SignalProtocolError};
+
+        let group_jid: Jid = "120363000000000099@g.us".parse().unwrap();
+        let own_pn: Jid = "12025550120@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "100000000000000@lid".parse().unwrap();
+        let requester: Jid = "100000000000001:11@lid".parse().unwrap();
+        let name = make_sender_key_name_for_jid(&group_jid, &own_pn);
+        let record_with = |distribution_id: u32, seed: &[u8; 32]| {
+            let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+            let key = KeyPair::generate(&mut rng);
+            let mut record = SenderKeyRecord::new_empty();
+            record
+                .add_sender_key_state(
+                    3,
+                    distribution_id,
+                    0,
+                    seed,
+                    key.public_key,
+                    Some(key.private_key),
+                )
+                .unwrap();
+            record
+        };
+        let (mut sessions, mut identities) = established_stores(&requester).await;
+        let mut sender_keys = MemSenderKeyStore::default();
+        sender_keys
+            .records
+            .insert(name.clone(), record_with(3, &[7; 32]));
+        // The expectation comes from the stored chain, the one prepare sees.
+        let expected_a = {
+            let stored = sender_keys.records.get(&name).unwrap();
+            SenderChainIdentity::from_record(stored).unwrap()
+        };
+
+        let message = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+        let group = GroupRoutingInfo::new(vec![requester.to_non_ad()], AddressingMode::Pn);
+        let resolver = MockSendContextResolver::new();
+        // Each phase builds and drops its own stores so the test can mutate
+        // the sender-key store between prepares.
+        macro_rules! prepare {
+            ($targets:expr) => {{
+                let mut prekeys = UnusedPreKeyStore;
+                let signed_prekeys = UnusedSignedPreKeyStore;
+                let mut stores = SignalStores {
+                    sender_key_store: &mut sender_keys,
+                    session_store: &mut sessions,
+                    identity_store: &mut identities,
+                    prekey_store: &mut prekeys,
+                    signed_prekey_store: &signed_prekeys,
+                };
+                prepare_group_stanza_with_expected_chain(
+                    &TokioTestRuntime,
+                    &mut stores,
+                    &resolver,
+                    GroupStanzaRequest {
+                        group: &group,
+                        own_jid: &own_pn,
+                        own_lid: &own_lid,
+                        account: None,
+                        to: &group_jid,
+                        message: &message,
+                        message_id: "EXPECTED-CHAIN-1",
+                        force_distribution: false,
+                        distribution_targets: Some($targets),
+                        distribution_policy: SenderKeyDistributionPolicy::BestEffort,
+                        phash_devices: None,
+                        edit: None,
+                        extra_nodes: &[],
+                        pre_encoded: None,
+                    },
+                    Some(expected_a),
+                )
+                .await
+            }};
+        }
+
+        // Matching chain: the warm send encrypts under it.
+        prepare!(vec![requester.clone()]).expect("matching chain prepares");
+
+        // Retired chain: no partial recreation for the subset target.
+        sender_keys.records.remove(&name);
+        let err = prepare!(vec![requester.clone()])
+            .err()
+            .expect("retired chain must not be recreated for a subset");
+        assert!(
+            matches!(
+                err.signal_error(),
+                Some(SignalProtocolError::NoSenderKeyState(_))
+            ),
+            "mismatch must surface as NoSenderKeyState for caller recovery, got: {err:#}"
+        );
+        assert!(
+            !sender_keys.records.contains_key(&name),
+            "the failed warm send must leave no recreated chain behind"
+        );
+
+        // Replaced chain: a different generation is also a mismatch, and the
+        // stored replacement is left untouched.
+        let replacement = record_with(4, &[9; 32]);
+        let replacement_bytes = replacement.serialize().unwrap();
+        sender_keys.records.insert(name.clone(), replacement);
+        let err = prepare!(vec![requester.clone()])
+            .err()
+            .expect("replaced chain must not serve the old warm targets");
+        assert!(matches!(
+            err.signal_error(),
+            Some(SignalProtocolError::NoSenderKeyState(_))
+        ));
+        assert_eq!(
+            sender_keys.records.get(&name).unwrap().serialize().unwrap(),
+            replacement_bytes,
+            "the mismatch must not touch the stored chain"
+        );
+
+        // No distribution targets: the encrypt-side check is the only guard,
+        // and it must still refuse the replaced chain.
+        let err = prepare!(Vec::new())
+            .err()
+            .expect("replaced chain must not encrypt a fully-warm send");
+        assert!(matches!(
+            err.signal_error(),
+            Some(SignalProtocolError::NoSenderKeyState(_))
+        ));
+        assert_eq!(
+            sender_keys.records.get(&name).unwrap().serialize().unwrap(),
+            replacement_bytes,
+            "the encrypt mismatch must not touch the stored chain"
+        );
+    }
+
     // Outgoing group encryption never consumes our own prekeys, and device B
     // has no bundle (so no session is established for it) — these are never
     // called; present only to satisfy the generic bounds.
