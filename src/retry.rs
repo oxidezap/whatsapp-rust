@@ -1698,7 +1698,7 @@ impl Client {
         if let Some(keys_node) = nr.get_optional_child("keys")
             && let Err(error) = validate_retry_key_bundle_shape(
                 nr,
-                &keys_node,
+                keys_node,
                 &info.requester,
                 info.is_fbid_bot_retry,
             )
