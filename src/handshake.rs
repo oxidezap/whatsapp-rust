@@ -13,9 +13,9 @@ pub use wacore::handshake::NoiseCertPolicy;
 pub use wacore::handshake::build_handshake_header;
 pub use wacore::handshake::runner::{
     HandshakeError, HandshakePattern, HandshakeSuccess, IK_FAILURE_THRESHOLD,
-    NOISE_HANDSHAKE_RESPONSE_TIMEOUT, PqHandshakeSuccess, Result, recv_frame, run_ik_handshake,
-    run_ikkem_fs_handshake, run_xx_handshake, run_xxkem_fs_handshake, select_pattern,
-    send_first_handshake_message,
+    NOISE_HANDSHAKE_RESPONSE_TIMEOUT, PqHandshakeSuccess, PqResumptionCredentials, Result,
+    recv_frame, run_ik_handshake, run_ikkem_fs_handshake, run_xx_handshake, run_xxkem_fs_handshake,
+    select_pattern, send_first_handshake_message,
 };
 
 /// Connect a registered mobile primary using its flat-certificate XX profile.

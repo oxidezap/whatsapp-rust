@@ -272,27 +272,32 @@ async fn send_xx_client_finish(
     })
 }
 
-/// Completed post-quantum Noise handshake (`XXkem-FS`, `IKkem-FS`, or
-/// `XXkem-FSfallback`).
-///
-/// `server_static_pub` and `server_mlkem512_pub` are `Some` only after a
-/// `XXkem-FS` or `XXkem-FSfallback` handshake whose certificate chain was
-/// verified (`server_cert_chain` is `Some`), so callers can cache them for
-/// subsequent `IKkem-FS` 0-RTT resumptions. They are `None` when `IKkem-FS`
-/// resumed cleanly, and after a bypass-accepted chain
-/// (`NoiseCertPolicy::DangerSkipCertChainVerify`): keys learned there are
-/// unauthenticated and must never become resumption credentials.
-///
-/// `buffered_bytes` are transport bytes already read from `transport_events`
-/// behind the `ServerHello` frame. Feed them into the transport phase's
-/// `FrameDecoder` before processing further events, or a frame coalesced
-/// into the same read as `ServerHello` is lost. Empty in the common case.
+/// Resumption keys obtained together from a verified PQ handshake.
+#[derive(Clone)]
+pub struct PqResumptionCredentials {
+    cert_chain: VerifiedServerCertChain,
+    server_mlkem512_pub: [u8; MLKEM512_PUBLIC_KEY_LEN],
+}
+
+impl PqResumptionCredentials {
+    fn is_usable_at(&self, now_secs: i64, cert_policy: NoiseCertPolicy) -> bool {
+        cert_policy.reuse_cached_chain()
+            && now_secs >= self.cert_chain.leaf_not_before
+            && now_secs >= self.cert_chain.intermediate_not_before
+            && now_secs < self.cert_chain.leaf_not_after
+            && now_secs < self.cert_chain.intermediate_not_after
+    }
+}
+
+/// Completed post-quantum Noise handshake.
 pub struct PqHandshakeSuccess {
     pub write_cipher: NoiseCipher,
     pub read_cipher: NoiseCipher,
-    pub server_cert_chain: Option<VerifiedServerCertChain>,
-    pub server_static_pub: Option<[u8; 32]>,
-    pub server_mlkem512_pub: Option<[u8; MLKEM512_PUBLIC_KEY_LEN]>,
+    /// Credentials issued by a signature-verified XXkem-FS or XXkem-FSfallback.
+    /// A successful IKkem-FS resumption keeps the caller's existing credentials.
+    pub resumption_credentials: Option<PqResumptionCredentials>,
+    /// Bytes read after ServerHello. Feed these into the transport frame decoder
+    /// before processing further transport events.
     pub buffered_bytes: bytes::Bytes,
 }
 
@@ -331,16 +336,16 @@ pub async fn run_xxkem_fs_handshake(
 /// transparently falling back to `Noise_XXkem-FSfallback_25519_MLKEM512_AESGCM_SHA256`
 /// when `ServerHello.static` is present.
 ///
-/// `server_static_pub` and `server_mlkem512_pub` are trust roots for the
-/// first flight: supply only keys obtained from a verified certificate
-/// chain (see `PqHandshakeSuccess`), never keys learned under
-/// `NoiseCertPolicy::DangerSkipCertChainVerify`.
+/// `resumption` bundles the verified certificate chain with both server
+/// keys. The bundle is checked against the current wall time and the
+/// certificate policy before any 0-RTT payload is built. Stale or
+/// out-of-window credentials, and a bypass policy, run a fresh `XXkem-FS`
+/// instead of sending anything under the cached keys.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_ikkem_fs_handshake(
     runtime: &Arc<dyn Runtime>,
     device: &Device,
-    server_static_pub: [u8; 32],
-    server_mlkem512_pub: [u8; MLKEM512_PUBLIC_KEY_LEN],
+    resumption: &PqResumptionCredentials,
     transport: Arc<dyn Transport>,
     transport_events: &mut async_channel::Receiver<TransportEvent>,
     fallback_taken: &mut bool,
@@ -349,11 +354,16 @@ pub async fn run_ikkem_fs_handshake(
     if device.mobile_session.is_some() {
         return Err(HandshakeError::MobileDeviceRequiresProfile);
     }
+    if !resumption.is_usable_at(runtime.wall_time_secs(), cert_policy) {
+        debug!("PQ resumption credentials are not usable now, running fresh XXkem-FS");
+        return run_xxkem_fs_handshake(runtime, device, transport, transport_events, cert_policy)
+            .await;
+    }
     let client_payload = waproto::codec::client_payload_to_vec(&device.get_client_payload());
     let ik = IkKemFsHandshakeState::new(
         device.noise_key.clone(),
-        server_static_pub,
-        server_mlkem512_pub,
+        resumption.cert_chain.leaf_key,
+        resumption.server_mlkem512_pub,
         client_payload,
         &WA_CONN_HEADER,
     )?;
@@ -373,9 +383,7 @@ pub async fn run_ikkem_fs_handshake(
             Ok(PqHandshakeSuccess {
                 write_cipher: out.write_cipher,
                 read_cipher: out.read_cipher,
-                server_cert_chain: None,
-                server_static_pub: None,
-                server_mlkem512_pub: None,
+                resumption_credentials: None,
                 buffered_bytes,
             })
         }
@@ -404,16 +412,17 @@ async fn send_pq_xx_client_finish(
     transport.send(bytes::Bytes::from(framed)).await?;
 
     let outcome = client_finish.finish()?;
-    // Resumption keys are cacheable only when the chain that authenticated
-    // them was verified. A bypass-accepted chain proves nothing about the
-    // next connection, so withhold the keys it carried.
-    let verified = outcome.server_cert_chain.is_some();
+    let resumption_credentials =
+        outcome
+            .server_cert_chain
+            .map(|cert_chain| PqResumptionCredentials {
+                cert_chain,
+                server_mlkem512_pub: outcome.server_mlkem512_pub,
+            });
     Ok(PqHandshakeSuccess {
         write_cipher: outcome.write_cipher,
         read_cipher: outcome.read_cipher,
-        server_cert_chain: outcome.server_cert_chain,
-        server_static_pub: verified.then_some(outcome.server_static_pub),
-        server_mlkem512_pub: verified.then_some(outcome.server_mlkem512_pub),
+        resumption_credentials,
         buffered_bytes,
     })
 }
@@ -903,15 +912,7 @@ mod pq_runner_tests {
             payload,
             waproto::codec::client_payload_to_vec(&device.get_client_payload())
         );
-        assert!(success.server_cert_chain.is_none());
-        assert!(
-            success.server_static_pub.is_none(),
-            "bypass-learned static key must not be returned as a resumption credential"
-        );
-        assert!(
-            success.server_mlkem512_pub.is_none(),
-            "bypass-learned ML-KEM key must not be returned as a resumption credential"
-        );
+        assert!(success.resumption_credentials.is_none());
         assert!(success.buffered_bytes.is_empty());
         assert_cross_decrypt(
             &success.write_cipher,
@@ -930,12 +931,22 @@ mod pq_runner_tests {
         let transport: Arc<dyn Transport> = Arc::new(RecordingTransport { sent: sent_tx });
         let (events_tx, mut events_rx) = async_channel::bounded::<TransportEvent>(8);
         let mut fallback_taken = false;
+        let resumption = PqResumptionCredentials {
+            cert_chain: VerifiedServerCertChain {
+                intermediate_key: [0xCC; 32],
+                intermediate_not_before: i64::MIN,
+                intermediate_not_after: i64::MAX,
+                leaf_key: server.static_pub(),
+                leaf_not_before: i64::MIN,
+                leaf_not_after: i64::MAX,
+            },
+            server_mlkem512_pub: server.kem_pub,
+        };
 
         let driver = run_ikkem_fs_handshake(
             &runtime,
             &device,
-            server.static_pub(),
-            server.kem_pub,
+            &resumption,
             transport.clone(),
             &mut events_rx,
             &mut fallback_taken,
@@ -961,6 +972,7 @@ mod pq_runner_tests {
         let success = result.unwrap();
 
         assert!(!fallback_taken);
+        assert!(success.resumption_credentials.is_none());
         assert_eq!(success.buffered_bytes.as_ref(), transport_frame.as_slice());
 
         let mut decoder = crate::framing::FrameDecoder::new();
@@ -979,5 +991,78 @@ mod pq_runner_tests {
             .unwrap();
         assert_eq!(s2c.as_slice(), b"second");
         let _ = &server_read;
+    }
+
+    #[tokio::test]
+    async fn expired_resumption_starts_fresh_even_under_strict_policy() {
+        let server = PqServer::new();
+        let device = Device::new();
+        let runtime: Arc<dyn Runtime> = Arc::new(TokioTestRuntime);
+        let (sent_tx, sent_rx) = async_channel::bounded::<bytes::Bytes>(1);
+        let transport: Arc<dyn Transport> = Arc::new(RecordingTransport { sent: sent_tx });
+        let (events_tx, mut events_rx) = async_channel::bounded::<TransportEvent>(1);
+        events_tx.close();
+        let mut fallback_taken = false;
+        let resumption = PqResumptionCredentials {
+            cert_chain: VerifiedServerCertChain {
+                intermediate_key: [0xCC; 32],
+                intermediate_not_before: i64::MIN,
+                intermediate_not_after: i64::MAX,
+                leaf_key: server.static_pub(),
+                leaf_not_before: i64::MIN,
+                leaf_not_after: i64::MIN,
+            },
+            server_mlkem512_pub: server.kem_pub,
+        };
+
+        let result = run_ikkem_fs_handshake(
+            &runtime,
+            &device,
+            &resumption,
+            transport,
+            &mut events_rx,
+            &mut fallback_taken,
+            NoiseCertPolicy::Strict,
+        )
+        .await;
+
+        assert!(matches!(result, Err(HandshakeError::StreamClosed)));
+        assert!(!fallback_taken);
+        let first = unframe_first(&sent_rx.try_recv().unwrap());
+        let msg = waproto::codec::handshake_message_decode(&first).unwrap();
+        let client_hello = msg.client_hello.into_option().unwrap();
+        assert_eq!(
+            client_hello.pq_mode,
+            Some(wa::handshake_message::HandshakePqMode::XXKEM_FS)
+        );
+        assert!(client_hello.r#static.is_none());
+    }
+
+    #[test]
+    fn resumption_requires_both_certificate_windows_and_strict_policy() {
+        let mut resumption = PqResumptionCredentials {
+            cert_chain: VerifiedServerCertChain {
+                intermediate_key: [0xCC; 32],
+                intermediate_not_before: 100,
+                intermediate_not_after: 400,
+                leaf_key: [0xAA; 32],
+                leaf_not_before: 200,
+                leaf_not_after: 300,
+            },
+            server_mlkem512_pub: [0xBB; MLKEM512_PUBLIC_KEY_LEN],
+        };
+        let strict = NoiseCertPolicy::Strict;
+        assert!(!resumption.is_usable_at(199, strict));
+        assert!(resumption.is_usable_at(200, strict));
+        assert!(resumption.is_usable_at(299, strict));
+        assert!(!resumption.is_usable_at(300, strict));
+
+        resumption.cert_chain.intermediate_not_before = 225;
+        resumption.cert_chain.intermediate_not_after = 275;
+        assert!(!resumption.is_usable_at(224, strict));
+        assert!(resumption.is_usable_at(225, strict));
+        assert!(resumption.is_usable_at(274, strict));
+        assert!(!resumption.is_usable_at(275, strict));
+        assert!(!resumption.is_usable_at(250, NoiseCertPolicy::DangerSkipCertChainVerify));
     }
 }

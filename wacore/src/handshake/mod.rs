@@ -16,6 +16,7 @@ pub use wacore_noise::{
 pub mod runner;
 pub use runner::{
     HandshakeError as HandshakeExecutionError, HandshakePattern, HandshakeSuccess,
-    PqHandshakeSuccess, recv_frame, run_ik_handshake, run_ikkem_fs_handshake, run_xx_handshake,
-    run_xxkem_fs_handshake, select_pattern, send_first_handshake_message,
+    PqHandshakeSuccess, PqResumptionCredentials, recv_frame, run_ik_handshake,
+    run_ikkem_fs_handshake, run_xx_handshake, run_xxkem_fs_handshake, select_pattern,
+    send_first_handshake_message,
 };
