@@ -4,11 +4,13 @@ use async_trait::async_trait;
 #[cfg(not(feature = "voip-control"))]
 use log::{debug, warn};
 #[cfg(not(feature = "voip-control"))]
-use wacore::stanza::call::{build_offer_ack_receipt, parse_call_stanza};
+use wacore::stanza::call::{build_offer_ack_receipt, elsewhere_outcome, parse_call_stanza};
 #[cfg(not(feature = "voip-control"))]
 use wacore::stanza::group_call::build_call_control_ack;
 #[cfg(not(feature = "voip-control"))]
-use wacore::types::call::{CallAction, CallActionTag, IncomingCall, MissedCall, MissedReason};
+use wacore::types::call::{
+    CallAction, CallActionTag, CallEndedElsewhere, IncomingCall, MissedCall, MissedReason,
+};
 use wacore::types::events::Event;
 use wacore_binary::OwnedNodeRef;
 #[cfg(any(test, not(feature = "voip-control")))]
@@ -176,22 +178,29 @@ async fn handle_signal_only(
             // offer_notice keeps the offline-flag rule.
             if (is_offer && call.is_stale_offer()) || (is_offer_notice && call.offline) {
                 learn_offer_identity(&client, &call).await;
-                // The call is dead. Don't ack or ring it; surface a non-ringing missed call so a
-                // consumer can't auto-accept it.
+                // The call is dead. Don't ack or ring it; surface a non-ringing outcome so a
+                // consumer can't auto-accept it. An ended offer whose terminate_reason says
+                // another device answered or declined is that device's outcome, not a missed
+                // call -- mirroring the voip-control ingress.
                 if let Some(timestamp) = call.timestamp {
-                    client
-                        .core
-                        .event_bus
-                        .dispatch(Event::MissedCall(MissedCall::new(
-                            call.from.clone(),
-                            call.action.call_id().to_string(),
+                    let from = call.from.clone();
+                    let call_id = call.action.call_id().to_string();
+                    let event = match elsewhere_outcome(call.terminate_reason.as_deref()) {
+                        Some(outcome) if call.call_ended => Event::CallEndedElsewhere(
+                            CallEndedElsewhere::new(from, call_id, timestamp, outcome),
+                        ),
+                        _ => Event::MissedCall(MissedCall::new(
+                            from,
+                            call_id,
                             timestamp,
                             if call.call_ended {
                                 MissedReason::Ended
                             } else {
                                 MissedReason::Offline
                             },
-                        )));
+                        )),
+                    };
+                    client.core.event_bus.dispatch(event);
                 }
                 return true;
             }
@@ -4940,59 +4949,90 @@ mod tests {
         );
     }
 
-    // An offer that arrives already marked `is_call_ended="1"` (e.g. `terminate_reason=
-    // "accepted_elsewhere"`) never rings: it surfaces as MissedCall(Ended) and is not registered, so
-    // a consumer cannot answer a call that is over (an accept to it is refused).
+    // An offer that arrives already marked `is_call_ended="1"` never rings and is not
+    // registered, so a consumer cannot answer a call that is over (an accept to it is refused).
+    // Its `terminate_reason` decides the outcome, exactly as the live <terminate> form does:
+    // accepted/rejected elsewhere is another device's outcome, anything else (or no reason)
+    // is a missed call.
     #[tokio::test]
     async fn ended_offer_is_not_rung() {
-        let client = make_client().await;
-        let (handler, rx) = ChannelEventHandler::new();
-        client.subscribe_handler(handler).detach();
+        use wacore::types::call::ElsewhereOutcome;
 
-        let ended = NodeBuilder::new("call")
-            .attr("from", fake_caller_lid())
-            .attr("id", "STANZA-ID-0001")
-            .attr("t", "1766847151")
-            .children([NodeBuilder::new("offer")
+        for (reason, expected_elsewhere) in [
+            (Some("accepted_elsewhere"), Some(ElsewhereOutcome::Accepted)),
+            (Some("rejected_elsewhere"), Some(ElsewhereOutcome::Rejected)),
+            (Some("timeout"), None),
+            (Some("something_new"), None),
+            (None, None),
+        ] {
+            let client = make_client().await;
+            let (handler, rx) = ChannelEventHandler::new();
+            client.subscribe_handler(handler).detach();
+
+            let mut offer = NodeBuilder::new("offer")
                 .attr("call-creator", fake_caller_lid())
                 .attr("call-id", "CALL-ID-0001")
-                .attr("is_call_ended", "1")
-                .attr("terminate_reason", "accepted_elsewhere")
-                .children([NodeBuilder::new("audio")
-                    .attr("enc", "opus")
-                    .attr("rate", "16000")
-                    .build()])
-                .build()])
-            .build();
-        let mut cancelled = false;
-        assert!(
-            CallHandler
-                .handle(client.clone(), node_to_owned_ref(&ended), &mut cancelled)
-                .await
-        );
-
-        let mut ended_missed = 0;
-        while let Ok(ev) = rx.try_recv() {
-            match &*ev {
-                Event::MissedCall(m) if m.call_id == "CALL-ID-0001" => {
-                    assert!(matches!(m.reason, MissedReason::Ended));
-                    ended_missed += 1;
-                }
-                Event::IncomingCall(call) if call.action.call_id() == "CALL-ID-0001" => {
-                    panic!("an ended offer must not be dispatched as a ringing call")
-                }
-                _ => {}
+                .attr("is_call_ended", "1");
+            if let Some(reason) = reason {
+                offer = offer.attr("terminate_reason", reason);
             }
+            let ended = NodeBuilder::new("call")
+                .attr("from", fake_caller_lid())
+                .attr("id", "STANZA-ID-0001")
+                .attr("t", "1766847151")
+                .children([offer
+                    .children([NodeBuilder::new("audio")
+                        .attr("enc", "opus")
+                        .attr("rate", "16000")
+                        .build()])
+                    .build()])
+                .build();
+            let mut cancelled = false;
+            assert!(
+                CallHandler
+                    .handle(client.clone(), node_to_owned_ref(&ended), &mut cancelled)
+                    .await
+            );
+
+            let mut missed = 0;
+            let mut elsewhere = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                match &*ev {
+                    Event::MissedCall(m) if m.call_id == "CALL-ID-0001" => {
+                        assert!(matches!(m.reason, MissedReason::Ended));
+                        missed += 1;
+                    }
+                    Event::CallEndedElsewhere(e) if e.call_id == "CALL-ID-0001" => {
+                        elsewhere.push(e.outcome)
+                    }
+                    Event::IncomingCall(call) if call.action.call_id() == "CALL-ID-0001" => {
+                        panic!("an ended offer must not be dispatched as a ringing call")
+                    }
+                    _ => {}
+                }
+            }
+            match expected_elsewhere {
+                Some(outcome) => {
+                    assert_eq!(missed, 0, "reason {reason:?} must not surface a MissedCall");
+                    assert_eq!(elsewhere, vec![outcome], "reason {reason:?}");
+                }
+                None => {
+                    assert_eq!(
+                        missed, 1,
+                        "reason {reason:?} must surface MissedCall(Ended)"
+                    );
+                    assert!(elsewhere.is_empty(), "reason {reason:?}");
+                }
+            }
+            #[cfg(feature = "voip-control")]
+            assert!(
+                client
+                    .call_registry()
+                    .generation_of("CALL-ID-0001")
+                    .is_none(),
+                "an ended offer must not register a call"
+            );
         }
-        assert_eq!(ended_missed, 1);
-        #[cfg(feature = "voip-control")]
-        assert!(
-            client
-                .call_registry()
-                .generation_of("CALL-ID-0001")
-                .is_none(),
-            "an ended offer must not register a call"
-        );
     }
 
     // The `<call>` `e` attribute is seconds spent in the offline queue. WA Web rings an offer iff

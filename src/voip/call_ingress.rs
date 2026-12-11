@@ -12,15 +12,13 @@ use log::{debug, warn};
 use wacore::message_processing::EncType;
 use wacore::messages::MessageUtils;
 use wacore::stanza::call::{
-    TERMINATE_REASON_ACCEPTED_ELSEWHERE, TERMINATE_REASON_GROUP_CALL_ENDED,
-    TERMINATE_REASON_REJECTED_ELSEWHERE, TERMINATE_REASON_TIMEOUT, VideoStateParams,
-    build_video_state, parse_call_stanza,
+    TERMINATE_REASON_GROUP_CALL_ENDED, TERMINATE_REASON_TIMEOUT, VideoStateParams,
+    build_video_state, elsewhere_outcome, parse_call_stanza,
 };
 use wacore::stanza::group_call::build_call_control_ack;
 use wacore::types::call::VideoState;
 use wacore::types::call::{
-    CallAction, CallActionTag, CallEndedElsewhere, ElsewhereOutcome, IncomingCall, MissedCall,
-    MissedReason,
+    CallAction, CallActionTag, CallEndedElsewhere, IncomingCall, MissedCall, MissedReason,
 };
 use wacore::types::group_call::{GroupCallEncRekey, ScreenShareState, WaitingRoom};
 use wacore::voip_control::CallEvent;
@@ -331,20 +329,30 @@ pub(crate) async fn ingest_stanza_observed(
     if (is_offer && call.is_stale_offer()) || (is_offer_notice && call.offline) {
         learn_identity(&*host, &call).await;
         // Stale offer or offline-replayed offer_notice: the call is dead (no relay, not
-        // connectable). Don't ack or ring it -- surface a non-ringing missed-call so a
-        // consumer can't auto-accept it (WA Web drops the stale notice rather than ringing;
-        // its cancel_call + missed_call for offerReceivedWhileOffline).
+        // connectable). Don't ack or ring it -- surface a non-ringing outcome so a consumer
+        // can't auto-accept it (WA Web drops the stale notice rather than ringing; its
+        // cancel_call + missed_call for offerReceivedWhileOffline). An ended offer whose
+        // terminate_reason says another device answered or declined is that device's outcome,
+        // not a missed call -- the same routing the live <terminate> form gets below.
         if let Some(timestamp) = call.timestamp {
-            out.notices.push(CallNotice::Missed(MissedCall::new(
-                call.from.clone(),
-                call.action.call_id().to_string(),
-                timestamp,
-                if call.call_ended {
-                    MissedReason::Ended
-                } else {
-                    MissedReason::Offline
-                },
-            )));
+            let from = call.from.clone();
+            let call_id = call.action.call_id().to_string();
+            out.notices
+                .push(match elsewhere_outcome(call.terminate_reason.as_deref()) {
+                    Some(outcome) if call.call_ended => CallNotice::EndedElsewhere(
+                        CallEndedElsewhere::new(from, call_id, timestamp, outcome),
+                    ),
+                    _ => CallNotice::Missed(MissedCall::new(
+                        from,
+                        call_id,
+                        timestamp,
+                        if call.call_ended {
+                            MissedReason::Ended
+                        } else {
+                            MissedReason::Offline
+                        },
+                    )),
+                });
         }
         return out;
     }
@@ -509,13 +517,9 @@ pub(crate) async fn ingest_stanza_observed(
                     MissedReason::Remote,
                 )))
             }
-            Some(TERMINATE_REASON_ACCEPTED_ELSEWHERE) => Some(CallNotice::EndedElsewhere(
-                CallEndedElsewhere::new(from, cid, ts, ElsewhereOutcome::Accepted),
-            )),
-            Some(TERMINATE_REASON_REJECTED_ELSEWHERE) => Some(CallNotice::EndedElsewhere(
-                CallEndedElsewhere::new(from, cid, ts, ElsewhereOutcome::Rejected),
-            )),
-            _ => None,
+            reason => elsewhere_outcome(reason).map(|outcome| {
+                CallNotice::EndedElsewhere(CallEndedElsewhere::new(from, cid, ts, outcome))
+            }),
         };
         out.notices.extend(outcome);
     }
