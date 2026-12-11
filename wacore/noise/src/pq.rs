@@ -1387,4 +1387,253 @@ mod tests {
         assert!(decode_pq_ik_server_ciphertext_tlv(&bad_ct).is_err());
         assert!(decode_pq_ik_server_ciphertext_tlv(&bad_ct[..IK_CIPHERTEXT_TLV_LEN - 1]).is_err());
     }
+
+    // Recorded offline from the pinned Python reference implementation.
+    // Provenance, fixture layout and limits live in
+    // tests/fixtures/NOTICE-pq-python-reference.md. The standalone
+    // XXkem-FS pattern has no reference transcript there, so only its
+    // protocol name hash is pinned below.
+    fn fixture_sections(data: &[u8]) -> Vec<&[u8]> {
+        let mut sections = Vec::new();
+        let mut pos = 0;
+        while pos < data.len() {
+            let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            sections.push(&data[pos..pos + len]);
+            pos += len;
+        }
+        sections
+    }
+
+    fn section_array<const N: usize>(section: &[u8]) -> [u8; N] {
+        section
+            .try_into()
+            .expect("fixture section has fixed length")
+    }
+
+    fn fixed_keypair(private_bytes: &[u8; 32]) -> KeyPair {
+        use wacore_libsignal::protocol::PrivateKey;
+        let private = PrivateKey::deserialize(private_bytes).unwrap();
+        let public = private.public_key().unwrap();
+        KeyPair::new(public, private)
+    }
+
+    fn kem_priv_from_fixture(bytes: &[u8]) -> EphemeralKemPrivateKey {
+        EphemeralKemPrivateKey(
+            mlkem512::MlKem512PrivateKey::try_from(bytes)
+                .expect("fixture ML-KEM-512 private key length"),
+        )
+    }
+
+    #[test]
+    fn pq_pattern_names_match_pinned_reference_init_hashes() {
+        // Noise section 5.2 hashes names longer than HASHLEN before mixing
+        // in the WA6 prologue. These hashes were computed with hashlib.
+        // The reference names IK and fallback; the XX name comes from this PR.
+        let cases: [(&str, [u8; 32]); 3] = [
+            (
+                NOISE_PATTERN_XXKEM_FS,
+                [
+                    0xb2, 0x49, 0xa5, 0x14, 0xf3, 0x9c, 0x57, 0x49, 0xb5, 0x2c, 0x93, 0x24, 0x7a,
+                    0x3d, 0x7d, 0x18, 0x2b, 0xe7, 0x4a, 0x19, 0xa6, 0x06, 0x20, 0xa2, 0x7f, 0xcf,
+                    0x44, 0xc6, 0x27, 0xf0, 0x43, 0x39,
+                ],
+            ),
+            (
+                NOISE_PATTERN_IKKEM_FS,
+                [
+                    0xab, 0x86, 0x6a, 0xd4, 0x44, 0x1c, 0x74, 0x5b, 0xc0, 0x9d, 0x2a, 0x14, 0x76,
+                    0x83, 0xc1, 0xa7, 0x23, 0xe4, 0xc7, 0x30, 0xe7, 0x80, 0xf9, 0x18, 0x7c, 0x9d,
+                    0x49, 0x24, 0x54, 0x6b, 0xad, 0xf0,
+                ],
+            ),
+            (
+                NOISE_PATTERN_XXKEM_FS_FALLBACK,
+                [
+                    0x10, 0x67, 0x6a, 0xd1, 0xdb, 0x3d, 0xe7, 0xbf, 0x6f, 0xe8, 0x91, 0xeb, 0x7a,
+                    0xcf, 0x91, 0x7b, 0x73, 0x6c, 0xee, 0x44, 0xbc, 0x6d, 0xa0, 0xef, 0xf9, 0xc8,
+                    0xb4, 0x40, 0xa0, 0x95, 0x2c, 0xfa,
+                ],
+            ),
+        ];
+        for (pattern, expected) in cases {
+            let noise = NoiseHandshake::new(pattern, &WA_CONN_HEADER).unwrap();
+            assert_eq!(
+                noise.hash().as_slice(),
+                &expected[..],
+                "protocol name hash must stay pinned for {pattern:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ikkem_fs_matches_pinned_python_reference_vector() {
+        let data = include_bytes!("../tests/fixtures/pq_ikkem_fs_python_ref.bin");
+        let s = fixture_sections(data);
+        assert_eq!(s.len(), 13);
+        let client_payload = b"independent-ik-payload";
+        let client_static_kp = fixed_keypair(&section_array::<32>(s[0]));
+        let client_eph_kp = fixed_keypair(&section_array::<32>(s[1]));
+        let server_static_pub = section_array::<32>(s[4]);
+        let server_mlkem512_pub = section_array::<800>(s[5]);
+        let client_fs_pub = section_array::<800>(s[8]);
+
+        let msg = waproto::codec::handshake_message_decode(s[9]).unwrap();
+        let ch = msg.client_hello.into_option().unwrap();
+        let ce_pub: [u8; 32] = ch.ephemeral.clone().unwrap().try_into().unwrap();
+        assert_eq!(ce_pub, *client_eph_kp.public_key.public_key_bytes());
+        let ext_ct = ch.extended_ciphertext.clone().unwrap();
+        assert_eq!(ext_ct[0], TLV_TAG_CLIENT_IK_CIPHERTEXT);
+        let ct1: [u8; MLKEM512_CIPHERTEXT_LEN] = ext_ct[3..].try_into().unwrap();
+        let eph_tlv = ch.extended_ephemeral.clone().unwrap();
+        assert_eq!(eph_tlv.len(), IK_EPHEMERAL_TLV_LEN);
+        assert_eq!(eph_tlv[0], TLV_TAG_CLIENT_IK_EPHEMERAL);
+        let eph_payload = &eph_tlv[3..];
+        assert_eq!(&eph_payload[..2], &CLIENT_KEM_EPHEMERAL_PREFIX);
+        assert_eq!(&eph_payload[2..], &client_fs_pub[..]);
+
+        // Advance the transcript through the recorded ClientHello. The
+        // order follows the reference transcript events for IKkem-FS.
+        let mut noise = NoiseHandshake::new(NOISE_PATTERN_IKKEM_FS, &WA_CONN_HEADER).unwrap();
+        noise.authenticate(&server_static_pub);
+        noise.authenticate(&ce_pub);
+        let ss1 = kem_priv_from_fixture(s[6]).decapsulate(&ct1);
+        noise.authenticate(&ct1);
+        noise.mix_into_key(&ss1[..]).unwrap();
+        drop(ss1);
+        noise.authenticate(eph_payload);
+        noise
+            .mix_shared_secret(client_eph_kp.private_key.serialize(), &server_static_pub)
+            .unwrap();
+        let mut combined = client_static_kp
+            .public_key
+            .public_key_bytes()
+            .as_slice()
+            .to_vec();
+        combined.extend_from_slice(client_payload);
+        let rebuilt = noise.encrypt(&combined).unwrap();
+        assert_eq!(
+            rebuilt,
+            ch.payload.clone().unwrap(),
+            "recorded ClientHello payload must rebuild byte for byte"
+        );
+        noise
+            .mix_shared_secret(client_static_kp.private_key.serialize(), &server_static_pub)
+            .unwrap();
+
+        let state = IkKemFsHandshakeState {
+            noise,
+            ephemeral_kp: client_eph_kp,
+            ephemeral_kem_priv: Some(kem_priv_from_fixture(s[7])),
+            static_kp: client_static_kp,
+            server_static_pub,
+            server_mlkem512_pub,
+            payload: client_payload.to_vec(),
+            client_hello_failed: false,
+        };
+        let outcome = match state.read_server_hello(s[10]).unwrap() {
+            IkKemFsServerHelloOutcome::Continue(ok) => ok,
+            IkKemFsServerHelloOutcome::Fallback(_) => panic!("recorded IK ServerHello must accept"),
+        };
+        assert_eq!(
+            outcome
+                .write_cipher
+                .encrypt_with_counter(0, b"pq independent client transport")
+                .unwrap(),
+            s[11],
+            "client transport key must match the pinned Python responder"
+        );
+        let mut server_ct = s[12].to_vec();
+        outcome
+            .read_cipher
+            .decrypt_in_place_with_counter(0, &mut server_ct)
+            .unwrap();
+        assert_eq!(server_ct.as_slice(), b"pq independent server transport");
+    }
+
+    #[test]
+    fn xxkem_fs_fallback_matches_pinned_python_reference_vector() {
+        let data = include_bytes!("../tests/fixtures/pq_xxkem_fs_fallback_python_ref.bin");
+        let s = fixture_sections(data);
+        assert_eq!(s.len(), 8);
+        let client_payload = b"independent-fallback-payload";
+        let client_static_kp = fixed_keypair(&section_array::<32>(s[0]));
+        let client_eph_kp = fixed_keypair(&section_array::<32>(s[1]));
+        let server_static_kp = fixed_keypair(&section_array::<32>(s[2]));
+        let server_eph_kp = fixed_keypair(&section_array::<32>(s[3]));
+        let server_static_pub = section_array::<32>(s[4]);
+        let server_mlkem512_pub = section_array::<800>(s[5]);
+        assert_eq!(
+            *server_static_kp.public_key.public_key_bytes(),
+            server_static_pub
+        );
+
+        let inputs = IkKemFsFallbackInputs {
+            ephemeral_kp: client_eph_kp.clone(),
+            static_kp: client_static_kp.clone(),
+            client_payload: client_payload.to_vec(),
+            server_hello_bytes: s[7].to_vec(),
+        };
+        let fb = XxKemFsFallbackHandshakeState::from_ik_failure_with_cert_policy(
+            inputs,
+            &WA_CONN_HEADER,
+            NoiseCertPolicy::DangerSkipCertChainVerify,
+        )
+        .unwrap();
+        let cf = fb.into_client_finish().unwrap();
+        let client_finish_bytes = cf.message().to_vec();
+
+        // Responder continuation in the reference _fallback order. A wrong
+        // order in the production code fails the recorded ServerHello
+        // decryptions below before this point.
+        let (se_pub_raw, enc_static, enc_payload) =
+            HandshakeUtils::parse_server_hello(s[7]).unwrap();
+        let se_pub: [u8; 32] = se_pub_raw.try_into().unwrap();
+        assert_eq!(se_pub, *server_eph_kp.public_key.public_key_bytes());
+        let ce_pub: [u8; 32] = *client_eph_kp.public_key.public_key_bytes();
+        let mut nh = NoiseHandshake::new(NOISE_PATTERN_XXKEM_FS_FALLBACK, &WA_CONN_HEADER).unwrap();
+        nh.authenticate(&ce_pub);
+        nh.authenticate(&se_pub);
+        nh.mix_shared_secret(server_eph_kp.private_key.serialize(), &ce_pub)
+            .unwrap();
+        let decrypted_static = nh.decrypt(&enc_static).unwrap();
+        assert_eq!(decrypted_static.as_slice(), &server_static_pub[..]);
+        nh.mix_shared_secret(server_static_kp.private_key.serialize(), &ce_pub)
+            .unwrap();
+        let decrypted_payload = nh.decrypt(&enc_payload).unwrap();
+        let (mlkem_pub, cert) = parse_pq_server_hello_payload(&decrypted_payload).unwrap();
+        assert_eq!(mlkem_pub, server_mlkem512_pub);
+        assert!(!cert.is_empty());
+
+        let msg = waproto::codec::handshake_message_decode(&client_finish_bytes).unwrap();
+        let finish = msg.client_finish.into_option().unwrap();
+        let ct: [u8; MLKEM512_CIPHERTEXT_LEN] =
+            finish.extended_ciphertext.unwrap().try_into().unwrap();
+        let ss = kem_priv_from_fixture(s[6]).decapsulate(&ct);
+        nh.authenticate(&ct);
+        nh.mix_into_key(&ss[..]).unwrap();
+        drop(ss);
+        let cs: [u8; 32] = nh
+            .decrypt(&finish.r#static.clone().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(cs, *client_static_kp.public_key.public_key_bytes());
+        nh.mix_shared_secret(server_eph_kp.private_key.serialize(), &cs)
+            .unwrap();
+        let payload = nh.decrypt(&finish.payload.clone().unwrap()).unwrap();
+        assert_eq!(payload.as_slice(), client_payload);
+        let (client_write, client_read) = nh.finish().unwrap();
+        let (server_write, server_read) = (client_read, client_write);
+
+        let outcome = cf.finish().unwrap();
+        assert_eq!(outcome.server_static_pub, server_static_pub);
+        assert_eq!(outcome.server_mlkem512_pub, server_mlkem512_pub);
+        assert_transport_round_trip(
+            &outcome.write_cipher,
+            &outcome.read_cipher,
+            &server_write,
+            &server_read,
+        );
+    }
 }
