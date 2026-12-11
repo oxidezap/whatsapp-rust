@@ -2280,10 +2280,6 @@ impl Client {
     /// `@g.us` and `status@broadcast` pass through as an opaque group_jid.
     async fn mark_requester_for_fresh_skdm(&self, info: &RetryChatInfo, resolved_jid: &Jid) {
         let group_jid = info.chat.to_string();
-        // A send marks its whole distribution list warm in its epilogue, under
-        // this same guard. Without it a cold mark can land mid-send and be
-        // overwritten by a device the send never actually distributed to.
-        let _distribution_guard = self.group_distribution_lock(&info.chat).await;
         match self
             .mark_forget_sender_key(&group_jid, std::slice::from_ref(resolved_jid))
             .await

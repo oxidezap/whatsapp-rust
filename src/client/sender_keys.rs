@@ -133,6 +133,13 @@ impl Client {
         group_jid: &str,
         device_jids: &[Jid],
     ) -> Result<(), wacore::store::error::StoreError> {
+        // Serialized with sends and ack marking under the distribution lock:
+        // a cold mark landing between an ack's epoch check and its warm
+        // writes would be overwritten by the older ack.
+        let _distribution_guard = match group_jid.parse::<Jid>() {
+            Ok(group) => Some(self.group_distribution_lock(&group).await),
+            Err(_) => None,
+        };
         if group_jid == Jid::status_broadcast().to_string() {
             self.status_skdm_forget_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);

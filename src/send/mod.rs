@@ -2148,8 +2148,6 @@ impl Client {
             .message_context_info
             .is_unset()
             .then(|| std::sync::Arc::new(waproto::codec::message_to_vec(&message)));
-        self.add_recent_message(&to, &request_id, &message, shared_content.clone())
-            .await;
 
         let device_store_arc = self.persistence_manager.clone();
         let to_str = to.to_string();
@@ -2336,6 +2334,10 @@ impl Client {
                 "status message ID is already pending an ack".into(),
             ));
         }
+        // Published only once the id is reserved: a rejected duplicate must
+        // not replace the pending send's retry record.
+        self.add_recent_message(&to, &request_id, &message, shared_content.clone())
+            .await;
 
         if let Err(e) = self.send_node(stanza).await {
             if awaiting_skdm_ack {
