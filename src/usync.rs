@@ -2983,6 +2983,9 @@ impl Client {
             })
             .map(|list| list.user.clone())
             .collect();
+        if mode.is_group() {
+            self.park_cold_identity_keys(&users).await;
+        }
         // Limit queued account work as well as active IQs. Ordered results keep
         // duplicate rows in response order. Strict callers stop at the first error.
         let concurrency = if mode.is_group() {
