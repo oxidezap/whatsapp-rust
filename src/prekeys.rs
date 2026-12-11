@@ -1288,9 +1288,7 @@ impl Client {
                         // changed under a bundle we were about to trust.
                         // The queried alias travels with the key so the
                         // mapping guard at persistence can reject a key
-                        // whose alias moved during the lookup. A parked
-                        // batch key persists in the batch's epoch, so the
-                        // continuity check covers since it was fetched.
+                        // whose alias moved during the lookup.
                         if !self
                             .persist_adv_bootstrap_identity_with_alias_in_epoch(
                                 &primary,
@@ -1581,9 +1579,6 @@ impl Client {
         let queried = self.query_account_identity_key(primary).await?;
         let key = queried.key;
         let queried_alias = queried.alias;
-        // A parked batch key persists in the batch's epoch, so the
-        // continuity check at persistence covers the account and its
-        // alias for the whole interval since the batch fetched it.
         let epoch = queried.parked_epoch.unwrap_or(epoch);
         drop(query);
         let address = primary.to_protocol_address();
