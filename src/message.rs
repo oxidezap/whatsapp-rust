@@ -852,6 +852,7 @@ pub(crate) use wacore::protocol::retry::RetryReason;
 pub(crate) mod commit_batch;
 mod dispatch;
 mod durability;
+mod edit_revoke;
 mod live_retention;
 mod msg_secret;
 mod raw_pending;

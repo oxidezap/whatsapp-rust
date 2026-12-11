@@ -14389,6 +14389,8 @@ async fn secret_encrypted_message_edit_dispatches_legacy_edit() {
                 info.id == edit_id
                     && legacy_edit_text(msg.as_ref()) == Some("edited")
                     && msg.secret_encrypted_message.is_unset()
+                    && m.edit_origin
+                        == Some(wacore::types::message::MessageEditOrigin::SecretValidated)
             })
         },
         500,
@@ -14546,6 +14548,175 @@ async fn secret_edit_outside_window_is_dropped() {
         !run_secret_edit_with_window("secret_edit_out_window", 1_700_000_000, 1800).await,
         "an out-of-window edit must not dispatch a legacy edit"
     );
+}
+
+fn legacy_protocol_msg(
+    kind: wa::message::protocol_message::Type,
+    remote: &str,
+    participant: Option<&str>,
+) -> wa::Message {
+    let mut key = wa::MessageKey::default();
+    key.remote_jid = Some(remote.to_owned());
+    key.from_me = Some(false);
+    key.id = Some("LEGACY_PARENT".to_owned());
+    key.participant = participant.map(str::to_owned);
+    let mut protocol = wa::message::ProtocolMessage::default();
+    protocol.r#type = Some(kind);
+    protocol.key = waproto::protobuf::MessageField::some(key);
+    if kind == wa::message::protocol_message::Type::MESSAGE_EDIT {
+        let mut edited = wa::Message::default();
+        edited.conversation = Some("edited".to_owned());
+        protocol.edited_message = waproto::protobuf::MessageField::some(edited);
+    }
+    let mut msg = wa::Message::default();
+    msg.protocol_message = waproto::protobuf::MessageField::some(protocol);
+    msg
+}
+
+async fn dispatch_legacy_and_collect(
+    test_id: &str,
+    msg: wa::Message,
+    info: Arc<MessageInfo>,
+) -> Option<Arc<Event>> {
+    let (client, _transport) = capturing_client(test_id).await;
+    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+    let id = info.id.clone();
+    client.dispatch_parsed_message(msg, &info, false).await;
+    collect_event(
+        &client,
+        collector,
+        |e| e.messages().any(|m| m.info.id == id),
+        500,
+    )
+    .await
+}
+
+fn legacy_info(id: &str, chat: &str, sender: &str, edit: EditAttribute) -> Arc<MessageInfo> {
+    Arc::new(MessageInfo {
+        id: id.into(),
+        timestamp: wacore::time::Timestamp::from_secs(1_700_000_600).unwrap(),
+        edit,
+        source: crate::types::message::MessageSource {
+            chat: chat.parse().unwrap(),
+            sender: sender.parse().unwrap(),
+            is_group: chat.ends_with("@g.us"),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+/// A group member revoking another member's message without the server's
+/// admin stamp must never reach the consumer; the author and a stamped
+/// admin revoke do, and a legacy edit is marked as such.
+#[tokio::test]
+async fn legacy_revoke_authorization_gates_dispatch() {
+    use wacore::types::message::EditAttribute;
+    let group = "120000000001@g.us";
+    let author = "5511000000001@s.whatsapp.net";
+    let other = "5511000000002@s.whatsapp.net";
+
+    let forged = dispatch_legacy_and_collect(
+        "legacy_revoke_forged",
+        legacy_protocol_msg(
+            wa::message::protocol_message::Type::REVOKE,
+            group,
+            Some(author),
+        ),
+        legacy_info("REVOKE_FORGED", group, other, EditAttribute::Empty),
+    )
+    .await;
+    assert!(forged.is_none(), "non-author revoke must be dropped");
+
+    let own = dispatch_legacy_and_collect(
+        "legacy_revoke_author",
+        legacy_protocol_msg(
+            wa::message::protocol_message::Type::REVOKE,
+            group,
+            Some(author),
+        ),
+        legacy_info("REVOKE_AUTHOR", group, author, EditAttribute::SenderRevoke),
+    )
+    .await;
+    assert!(own.is_some(), "author revoke must dispatch");
+
+    let admin = dispatch_legacy_and_collect(
+        "legacy_revoke_admin",
+        legacy_protocol_msg(
+            wa::message::protocol_message::Type::REVOKE,
+            group,
+            Some(author),
+        ),
+        legacy_info("REVOKE_ADMIN", group, other, EditAttribute::AdminRevoke),
+    )
+    .await;
+    assert!(admin.is_some(), "stamped admin group revoke must dispatch");
+
+    let edit = dispatch_legacy_and_collect(
+        "legacy_edit_origin",
+        legacy_protocol_msg(
+            wa::message::protocol_message::Type::MESSAGE_EDIT,
+            group,
+            Some(author),
+        ),
+        legacy_info("EDIT_LEGACY", group, author, EditAttribute::MessageEdit),
+    )
+    .await
+    .expect("author legacy edit must dispatch");
+    assert!(
+        edit.messages()
+            .any(|m| { m.edit_origin == Some(wacore::types::message::MessageEditOrigin::Legacy) }),
+        "legacy edit must carry its origin"
+    );
+}
+
+/// With the parent time retained, a legacy edit authored past the window
+/// drops like a secret one; inside it dispatches.
+#[tokio::test]
+async fn legacy_edit_outside_retained_window_is_dropped() {
+    use wacore::types::message::EditAttribute;
+    let (client, _transport) = capturing_client("legacy_edit_window").await;
+    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+    let chat = "5511777776666@s.whatsapp.net";
+    client
+        .persistence_manager
+        .backend()
+        .put_msg_secrets(vec![wacore::store::traits::MsgSecretEntry {
+            chat: chat.into(),
+            sender: chat.into(),
+            msg_id: "LEGACY_PARENT".into(),
+            secret: [0x42u8; 32],
+            expires_at: 0,
+            message_ts: 1_700_000_000,
+        }])
+        .await
+        .unwrap();
+
+    // Authored 30 min after the parent: past the 1200s default window.
+    let mut info = legacy_info("EDIT_LATE", chat, chat, EditAttribute::MessageEdit);
+    Arc::get_mut(&mut info).unwrap().timestamp =
+        wacore::time::Timestamp::from_secs(1_700_001_800).unwrap();
+    client
+        .dispatch_parsed_message(
+            legacy_protocol_msg(
+                wa::message::protocol_message::Type::MESSAGE_EDIT,
+                chat,
+                None,
+            ),
+            &info,
+            false,
+        )
+        .await;
+    let got = collect_event(
+        &client,
+        collector,
+        |e| e.messages().any(|m| m.info.id == "EDIT_LATE"),
+        500,
+    )
+    .await;
+    assert!(got.is_none(), "out-of-window legacy edit must be dropped");
 }
 
 #[tokio::test]

@@ -386,9 +386,15 @@ impl Client {
             Option<Arc<live_retention::ReceiptScope>>,
         ),
     ) -> InboundCommitState {
-        let item = self
+        let Some(item) = self
             .prepare_shared_inbound_message(msg, info, pre_decrypted)
-            .await;
+            .await
+        else {
+            // Unauthorized legacy edit/revoke: dropped before dispatch, as
+            // WA Web drops it in its DB processors. The stanza is still
+            // acked by the caller path; nothing reaches the consumer.
+            return InboundCommitState::Durable;
+        };
         // Newsletters were already transport-acked before the processing permit.
         if info.source.chat.is_newsletter() {
             self.core.event_bus.dispatch(Event::Messages(
@@ -420,7 +426,7 @@ impl Client {
         msg: Arc<wa::Message>,
         info: &Arc<MessageInfo>,
         pre_decrypted: Option<Arc<wa::Message>>,
-    ) -> wacore::types::events::InboundMessage {
+    ) -> Option<wacore::types::events::InboundMessage> {
         use wacore::proto_helpers::MessageExt;
         wacore::telemetry::recv("decrypted");
         self.stats.record_message_received();
@@ -447,14 +453,85 @@ impl Client {
         } else {
             None
         };
+        let secret_edit = decrypted.is_some()
+            && crate::features::message_edit::extract_secret_encrypted(&msg).is_some_and(|env| {
+                env.kind == crate::features::message_edit::SecretEncKind::MessageEdit
+            });
         let dispatch_msg = decrypted.unwrap_or(msg);
 
-        wacore::types::events::InboundMessage::builder()
-            .message(dispatch_msg)
-            .info(Arc::clone(info))
-            .maybe_ephemeral_expiration(ephemeral_expiration)
-            .maybe_comment_target(comment_target)
-            .build()
+        // A secret edit was authenticated by the parent secret and window-
+        // checked while decrypting; a legacy edit/revoke is authorized
+        // from the envelope here, before any consumer sees it.
+        let edit_origin = if secret_edit {
+            Some(wacore::types::message::MessageEditOrigin::SecretValidated)
+        } else {
+            match self.authorize_legacy_edit_revoke(&dispatch_msg, info).await {
+                Ok(origin) => origin,
+                Err(reason) => {
+                    log::debug!(
+                        "[msg:{}] dropping unauthorized legacy edit/revoke: {reason:?}",
+                        info.id
+                    );
+                    return None;
+                }
+            }
+        };
+
+        Some(
+            wacore::types::events::InboundMessage::builder()
+                .message(dispatch_msg)
+                .info(Arc::clone(info))
+                .maybe_ephemeral_expiration(ephemeral_expiration)
+                .maybe_comment_target(comment_target)
+                .maybe_edit_origin(edit_origin)
+                .build(),
+        )
+    }
+
+    /// Envelope authorization for a legacy edit/revoke, resolving the
+    /// parent event time from the retained message secret when present.
+    async fn authorize_legacy_edit_revoke(
+        &self,
+        msg: &wa::Message,
+        info: &MessageInfo,
+    ) -> Result<Option<wacore::types::message::MessageEditOrigin>, edit_revoke::RejectReason> {
+        let own: Vec<Jid> = [self.pn(), self.lid()].into_iter().flatten().collect();
+        let target = match edit_revoke::authorize(msg, info, &own) {
+            edit_revoke::Verdict::NotApplicable => return Ok(None),
+            edit_revoke::Verdict::Accept(target) => target,
+            edit_revoke::Verdict::Reject(reason) => return Err(reason),
+        };
+        let chat = &info.source.chat;
+        let parent_ts = self
+            .retained_parent_ts(chat, &target.author, &target.id)
+            .await;
+        let props = self.ab_props.snapshot().await;
+        let window = edit_revoke::edit_window_secs(
+            chat,
+            props.get_int(wacore::iq::abprops::web::MESSAGE_EDIT_WINDOW_DURATION_SECONDS),
+        );
+        let note_to_self_forever = own.iter().any(|own| own.to_non_ad() == chat.to_non_ad())
+            && props.is_enabled(
+                wacore::iq::abprops::web::MESSAGE_YOURSELF_EDIT_WINDOW_IS_FOREVER_ENABLED,
+            );
+        target.within_window(chat, parent_ts, window, note_to_self_forever)?;
+        Ok((target.kind == edit_revoke::EditRevokeKind::Edit)
+            .then_some(wacore::types::message::MessageEditOrigin::Legacy))
+    }
+
+    async fn retained_parent_ts(&self, chat: &Jid, author: &Jid, id: &str) -> Option<i64> {
+        let chat = chat.to_non_ad_string();
+        let author = author.to_non_ad_string();
+        if let Some(stored) = self.msg_secret_buffer.lookup_stored(&chat, &author, id) {
+            return stored.message_ts;
+        }
+        self.persistence_manager
+            .backend()
+            .get_stored_msg_secret(&chat, &author, id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|stored| stored.message_ts)
     }
 
     /// Respond with a delivery receipt when applicable (including the
