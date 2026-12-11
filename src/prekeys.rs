@@ -990,6 +990,7 @@ impl Client {
     /// through to the single lookup exactly as before — Web's parser
     /// instead throws on any per-user error and drops the whole batch.
     /// Best effort throughout: this never fails the refresh.
+    #[inline(never)]
     pub(crate) async fn park_cold_identity_keys(&self, primaries: &[Jid]) {
         use futures::StreamExt as _;
         // Overlap the stored-identity reads at the same bound the

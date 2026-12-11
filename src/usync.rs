@@ -3023,12 +3023,14 @@ impl Client {
         let _mapping = self.lid_pn_cache.lock_mutation().await;
         // The wait above can span a reconnect; answers fetched on the
         // captured connection must not anchor under a new one.
-        crate::prekeys::ensure_adv_bootstrap_scope(
-            &self.connection_generation,
-            generation,
-            shutdown,
-        )
-        .map_err(|_| AdvBootstrapPersistenceError::ScopeChanged)?;
+        let current_generation = self.connection_generation.clone();
+        let admit = move || {
+            !shutdown.is_fired()
+                && current_generation.load(std::sync::atomic::Ordering::Acquire) == generation
+        };
+        if !admit() {
+            return Err(AdvBootstrapPersistenceError::ScopeChanged);
+        }
         let mut writes = Vec::with_capacity(entries.len());
         for (primary, queried) in entries {
             if self
@@ -3062,11 +3064,6 @@ impl Client {
             }
         }
         let backend = self.persistence_manager.backend();
-        let current_generation = self.connection_generation.clone();
-        let admit = move || {
-            !shutdown.is_fired()
-                && current_generation.load(std::sync::atomic::Ordering::Acquire) == generation
-        };
         self.signal_cache
             .persist_bootstrap_identities_batch(&writes, backend.as_ref(), &admit)
             .await
@@ -3076,12 +3073,9 @@ impl Client {
                 }
                 other => AdvIdentityPersistenceError::from(other).into(),
             })?;
-        crate::prekeys::ensure_adv_bootstrap_scope(
-            &self.connection_generation,
-            generation,
-            shutdown,
-        )
-        .map_err(|_| AdvBootstrapPersistenceError::ScopeChanged)?;
+        if !admit() {
+            return Err(AdvBootstrapPersistenceError::ScopeChanged);
+        }
         Ok(())
     }
 

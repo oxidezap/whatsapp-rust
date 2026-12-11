@@ -53,6 +53,7 @@ impl BootstrapIdentityWrite {
         std::iter::once(&self.address).chain(self.alias.as_ref())
     }
 
+    #[inline(never)]
     fn epoch_unchanged(&self, continuity: &IdentityContinuity) -> bool {
         continuity.unchanged_primary_for(
             self.epoch,
