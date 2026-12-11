@@ -184,10 +184,15 @@ pub struct XxKemFsHandshakeOutcome {
     /// `Some` when the server certificate chain passed strict XEdDSA
     /// verification; `None` under `NoiseCertPolicy::DangerSkipCertChainVerify`.
     pub server_cert_chain: Option<VerifiedServerCertChain>,
-    /// Server's X25519 static public key authenticated during the handshake.
+    /// Server's X25519 static public key from the handshake transcript.
+    /// Authenticated only when `server_cert_chain` is `Some`: under
+    /// `NoiseCertPolicy::DangerSkipCertChainVerify` the leaf binding is
+    /// structural and the signatures were skipped, so this key is
+    /// unauthenticated and must not be cached for resumption.
     pub server_static_pub: [u8; 32],
     /// Server's 800-byte FIPS 203 ML-KEM-512 static encapsulation key extracted
-    /// from the authenticated `ServerHello.payload` TLV prefix.
+    /// from the `ServerHello.payload` TLV prefix. Same provenance rule as
+    /// `server_static_pub`: cacheable only with a verified chain.
     pub server_mlkem512_pub: [u8; MLKEM512_PUBLIC_KEY_LEN],
 }
 

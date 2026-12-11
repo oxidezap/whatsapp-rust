@@ -275,15 +275,25 @@ async fn send_xx_client_finish(
 /// Completed post-quantum Noise handshake (`XXkem-FS`, `IKkem-FS`, or
 /// `XXkem-FSfallback`).
 ///
-/// `server_static_pub` and `server_mlkem512_pub` are `Some` after `XXkem-FS`
-/// or `XXkem-FSfallback` so callers can cache them for subsequent `IKkem-FS`
-/// 0-RTT resumptions, and `None` when `IKkem-FS` resumed cleanly.
+/// `server_static_pub` and `server_mlkem512_pub` are `Some` only after a
+/// `XXkem-FS` or `XXkem-FSfallback` handshake whose certificate chain was
+/// verified (`server_cert_chain` is `Some`), so callers can cache them for
+/// subsequent `IKkem-FS` 0-RTT resumptions. They are `None` when `IKkem-FS`
+/// resumed cleanly, and after a bypass-accepted chain
+/// (`NoiseCertPolicy::DangerSkipCertChainVerify`): keys learned there are
+/// unauthenticated and must never become resumption credentials.
+///
+/// `buffered_bytes` are transport bytes already read from `transport_events`
+/// behind the `ServerHello` frame. Feed them into the transport phase's
+/// `FrameDecoder` before processing further events, or a frame coalesced
+/// into the same read as `ServerHello` is lost. Empty in the common case.
 pub struct PqHandshakeSuccess {
     pub write_cipher: NoiseCipher,
     pub read_cipher: NoiseCipher,
     pub server_cert_chain: Option<VerifiedServerCertChain>,
     pub server_static_pub: Option<[u8; 32]>,
     pub server_mlkem512_pub: Option<[u8; MLKEM512_PUBLIC_KEY_LEN]>,
+    pub buffered_bytes: bytes::Bytes,
 }
 
 /// Execute `Noise_XXkem-FS_25519_MLKEM512_AESGCM_SHA256` over `transport`.
@@ -310,8 +320,9 @@ pub async fn run_xxkem_fs_handshake(
     send_first_handshake_message(&transport, device, &client_hello_bytes).await?;
 
     let resp_frame = recv_frame(runtime, transport_events, &mut frame_decoder).await?;
+    let buffered_bytes = frame_decoder.take_buffered();
     let client_finish = handshake_state.into_client_finish(&resp_frame)?;
-    let success = send_pq_xx_client_finish(&transport, client_finish).await?;
+    let success = send_pq_xx_client_finish(&transport, client_finish, buffered_bytes).await?;
     info!("Handshake complete (XXkem-FS), switching to encrypted communication");
     Ok(success)
 }
@@ -319,6 +330,11 @@ pub async fn run_xxkem_fs_handshake(
 /// Execute `Noise_IKkem-FS+X25519+MLKEM512+AESGCM256+SHA256` over `transport`,
 /// transparently falling back to `Noise_XXkem-FSfallback_25519_MLKEM512_AESGCM_SHA256`
 /// when `ServerHello.static` is present.
+///
+/// `server_static_pub` and `server_mlkem512_pub` are trust roots for the
+/// first flight: supply only keys obtained from a verified certificate
+/// chain (see `PqHandshakeSuccess`), never keys learned under
+/// `NoiseCertPolicy::DangerSkipCertChainVerify`.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_ikkem_fs_handshake(
     runtime: &Arc<dyn Runtime>,
@@ -350,6 +366,7 @@ pub async fn run_ikkem_fs_handshake(
     };
 
     let resp_frame = recv_frame(runtime, transport_events, &mut frame_decoder).await?;
+    let buffered_bytes = frame_decoder.take_buffered();
     match awaiting.read_server_hello(&resp_frame)? {
         IkKemFsServerHelloOutcome::Continue(out) => {
             info!("Handshake complete (IKkem-FS), switching to encrypted communication");
@@ -359,6 +376,7 @@ pub async fn run_ikkem_fs_handshake(
                 server_cert_chain: None,
                 server_static_pub: None,
                 server_mlkem512_pub: None,
+                buffered_bytes,
             })
         }
         IkKemFsServerHelloOutcome::Fallback(inputs) => {
@@ -369,7 +387,8 @@ pub async fn run_ikkem_fs_handshake(
                 cert_policy,
             )?;
             let client_finish = fb.into_client_finish()?;
-            let success = send_pq_xx_client_finish(&transport, client_finish).await?;
+            let success =
+                send_pq_xx_client_finish(&transport, client_finish, buffered_bytes).await?;
             info!("Handshake complete (XXkem-FSfallback), switching to encrypted communication");
             Ok(success)
         }
@@ -379,17 +398,23 @@ pub async fn run_ikkem_fs_handshake(
 async fn send_pq_xx_client_finish(
     transport: &Arc<dyn Transport>,
     client_finish: XxKemFsClientFinish,
+    buffered_bytes: bytes::Bytes,
 ) -> Result<PqHandshakeSuccess> {
     let framed = crate::framing::encode_frame(client_finish.message(), None)?;
     transport.send(bytes::Bytes::from(framed)).await?;
 
     let outcome = client_finish.finish()?;
+    // Resumption keys are cacheable only when the chain that authenticated
+    // them was verified. A bypass-accepted chain proves nothing about the
+    // next connection, so withhold the keys it carried.
+    let verified = outcome.server_cert_chain.is_some();
     Ok(PqHandshakeSuccess {
         write_cipher: outcome.write_cipher,
         read_cipher: outcome.read_cipher,
         server_cert_chain: outcome.server_cert_chain,
-        server_static_pub: Some(outcome.server_static_pub),
-        server_mlkem512_pub: Some(outcome.server_mlkem512_pub),
+        server_static_pub: verified.then_some(outcome.server_static_pub),
+        server_mlkem512_pub: verified.then_some(outcome.server_mlkem512_pub),
+        buffered_bytes,
     })
 }
 
@@ -555,5 +580,394 @@ mod mobile_boundary_tests {
             ));
             assert!(!fallback_taken);
         });
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::disallowed_methods)]
+mod pq_runner_tests {
+    use super::*;
+    use crate::runtime::{AbortHandle, BoxFuture};
+    use libcrux_ml_kem::mlkem512;
+    use std::time::Duration;
+    use wacore_libsignal::protocol::KeyPair;
+    use wacore_noise::NoiseHandshake;
+    use waproto::protobuf::{Message as _, MessageField};
+    use waproto::whatsapp::{self as wa, HandshakeMessage};
+
+    struct TokioTestRuntime;
+
+    #[async_trait::async_trait]
+    impl Runtime for TokioTestRuntime {
+        fn spawn(&self, future: BoxFuture<'static, ()>) -> AbortHandle {
+            let handle = tokio::spawn(future);
+            AbortHandle::new(move || handle.abort())
+        }
+        fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+            Box::pin(tokio::time::sleep(duration))
+        }
+        fn spawn_blocking(
+            &self,
+            task: Box<dyn FnOnce() + Send + 'static>,
+        ) -> BoxFuture<'static, ()> {
+            Box::pin(async move {
+                let _ = tokio::task::spawn_blocking(task).await;
+            })
+        }
+        fn yield_now(&self) -> Option<BoxFuture<'static, ()>> {
+            None
+        }
+    }
+
+    struct RecordingTransport {
+        sent: async_channel::Sender<bytes::Bytes>,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for RecordingTransport {
+        async fn send(
+            &self,
+            data: bytes::Bytes,
+        ) -> std::result::Result<(), crate::net::TransportError> {
+            self.sent.send(data).await?;
+            Ok(())
+        }
+        async fn disconnect(&self) {}
+    }
+
+    fn unframe_first(bytes: &[u8]) -> Vec<u8> {
+        assert_eq!(&bytes[..4], &WA_CONN_HEADER);
+        let len = u32::from_be_bytes([0, bytes[4], bytes[5], bytes[6]]) as usize;
+        bytes[7..7 + len].to_vec()
+    }
+
+    fn unframe(bytes: &[u8]) -> Vec<u8> {
+        let len = u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]]) as usize;
+        bytes[3..3 + len].to_vec()
+    }
+
+    fn cert_chain_bytes(server_static_pub: &[u8; 32]) -> Vec<u8> {
+        use waproto::whatsapp::cert_chain::noise_certificate;
+        let mut intermediate_details = noise_certificate::Details::default();
+        intermediate_details.serial = Some(1);
+        intermediate_details.issuer_serial = Some(0);
+        intermediate_details.key = Some(vec![0xCC; 32]);
+        intermediate_details.not_before = Some(1_700_000_000);
+        intermediate_details.not_after = Some(1_900_000_000);
+        let mut leaf_details = noise_certificate::Details::default();
+        leaf_details.serial = Some(2);
+        leaf_details.issuer_serial = Some(1);
+        leaf_details.key = Some(server_static_pub.to_vec());
+        leaf_details.not_before = Some(1_700_000_500);
+        leaf_details.not_after = Some(1_899_999_500);
+        let mut chain = wa::CertChain::default();
+        chain.leaf = MessageField::some({
+            let mut proto = wa::cert_chain::NoiseCertificate::default();
+            proto.details = Some(leaf_details.encode_to_vec());
+            proto.signature = Some(vec![0u8; 64]);
+            proto
+        });
+        chain.intermediate = MessageField::some({
+            let mut proto = wa::cert_chain::NoiseCertificate::default();
+            proto.details = Some(intermediate_details.encode_to_vec());
+            proto.signature = Some(vec![0u8; 64]);
+            proto
+        });
+        chain.encode_to_vec()
+    }
+
+    struct PqServer {
+        identity: KeyPair,
+        kem_priv: mlkem512::MlKem512PrivateKey,
+        kem_pub: [u8; MLKEM512_PUBLIC_KEY_LEN],
+        cert_chain: Vec<u8>,
+    }
+
+    impl PqServer {
+        fn new() -> Self {
+            let identity = KeyPair::generate(&mut rand::rng());
+            let server_static_pub: [u8; 32] = *identity.public_key.public_key_bytes();
+            let (kem_priv, kem_pub) = mlkem512::generate_key_pair([0x5A; 64]).into_parts();
+            let cert_chain = cert_chain_bytes(&server_static_pub);
+            Self {
+                identity,
+                kem_priv,
+                kem_pub: *kem_pub.as_slice(),
+                cert_chain,
+            }
+        }
+
+        fn static_pub(&self) -> [u8; 32] {
+            *self.identity.public_key.public_key_bytes()
+        }
+
+        fn server_hello_payload(&self) -> Vec<u8> {
+            let mut out = Vec::with_capacity(814 + self.cert_chain.len());
+            out.push(0x01);
+            out.extend_from_slice(&8u16.to_be_bytes());
+            out.extend_from_slice(b"MLKEM512");
+            out.push(0x02);
+            out.extend_from_slice(&(MLKEM512_PUBLIC_KEY_LEN as u16).to_be_bytes());
+            out.extend_from_slice(&self.kem_pub);
+            out.extend_from_slice(&self.cert_chain);
+            out
+        }
+
+        fn respond_xx(
+            &self,
+            pattern: &str,
+            client_hello_bytes: &[u8],
+        ) -> (Vec<u8>, NoiseHandshake, KeyPair) {
+            let msg = waproto::codec::handshake_message_decode(client_hello_bytes).unwrap();
+            let ch = msg.client_hello.into_option().unwrap();
+            let ce_pub: [u8; 32] = ch.ephemeral.unwrap().try_into().unwrap();
+            let se_kp = KeyPair::generate(&mut rand::rng());
+            let mut nh = NoiseHandshake::new(pattern, &WA_CONN_HEADER).unwrap();
+            nh.authenticate(&ce_pub);
+            nh.authenticate(se_kp.public_key.public_key_bytes());
+            nh.mix_shared_secret(se_kp.private_key.serialize(), &ce_pub)
+                .unwrap();
+            let enc_s = nh
+                .encrypt(self.identity.public_key.public_key_bytes())
+                .unwrap();
+            nh.mix_shared_secret(self.identity.private_key.serialize(), &ce_pub)
+                .unwrap();
+            let enc_payload = nh.encrypt(&self.server_hello_payload()).unwrap();
+            let mut sh_body = wa::handshake_message::ServerHello::default();
+            sh_body.ephemeral = Some(se_kp.public_key.public_key_bytes().to_vec());
+            sh_body.r#static = Some(enc_s);
+            sh_body.payload = Some(enc_payload);
+            let mut sh = HandshakeMessage::default();
+            sh.server_hello = MessageField::some(sh_body);
+            (waproto::codec::handshake_message_to_vec(&sh), nh, se_kp)
+        }
+
+        fn finish_xx(
+            &self,
+            mut nh: NoiseHandshake,
+            se_kp: &KeyPair,
+            client_finish_bytes: &[u8],
+        ) -> (NoiseCipher, NoiseCipher, Vec<u8>) {
+            let msg = waproto::codec::handshake_message_decode(client_finish_bytes).unwrap();
+            let cf = msg.client_finish.into_option().unwrap();
+            let ct: [u8; 768] = cf.extended_ciphertext.unwrap().try_into().unwrap();
+            let ss =
+                mlkem512::decapsulate(&self.kem_priv, &mlkem512::MlKem512Ciphertext::from(&ct));
+            nh.authenticate(&ct);
+            nh.mix_into_key(&ss[..]).unwrap();
+            let cs: [u8; 32] = nh
+                .decrypt(&cf.r#static.unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            nh.mix_shared_secret(se_kp.private_key.serialize(), &cs)
+                .unwrap();
+            let payload = nh.decrypt(&cf.payload.unwrap()).unwrap();
+            let (first, second) = nh.finish().unwrap();
+            // split is role-agnostic: the initiator writes with the first
+            // key, so the responder reads with it and writes with the second.
+            (second, first, payload)
+        }
+
+        fn respond_ikkem(&self, client_hello_bytes: &[u8]) -> (Vec<u8>, NoiseCipher, NoiseCipher) {
+            let msg = waproto::codec::handshake_message_decode(client_hello_bytes).unwrap();
+            let ch = msg.client_hello.into_option().unwrap();
+            assert_eq!(
+                ch.pq_mode,
+                Some(wa::handshake_message::HandshakePqMode::IKKEM_FS)
+            );
+            assert!(ch.r#static.is_none());
+            let ce_pub: [u8; 32] = ch.ephemeral.unwrap().try_into().unwrap();
+            let ext_ct = ch.extended_ciphertext.unwrap();
+            assert_eq!(ext_ct.len(), 771);
+            assert_eq!(&ext_ct[1..3], &768u16.to_be_bytes());
+            let ct1: [u8; 768] = ext_ct[3..].try_into().unwrap();
+            let ext_eph = ch.extended_ephemeral.unwrap();
+            assert_eq!(ext_eph.len(), 805);
+            assert_eq!(&ext_eph[1..3], &802u16.to_be_bytes());
+            let eph_payload = &ext_eph[3..];
+            assert_eq!(&eph_payload[..2], &[0x11, 0x00]);
+            let ckem_eph_pub: [u8; MLKEM512_PUBLIC_KEY_LEN] = eph_payload[2..].try_into().unwrap();
+
+            let mut nh = NoiseHandshake::new(
+                wacore_binary::consts::NOISE_PATTERN_IKKEM_FS,
+                &WA_CONN_HEADER,
+            )
+            .unwrap();
+            nh.authenticate(self.identity.public_key.public_key_bytes());
+            nh.authenticate(&ce_pub);
+            let ss1 =
+                mlkem512::decapsulate(&self.kem_priv, &mlkem512::MlKem512Ciphertext::from(&ct1));
+            nh.authenticate(&ct1);
+            nh.mix_into_key(&ss1[..]).unwrap();
+            nh.authenticate(eph_payload);
+            nh.mix_shared_secret(self.identity.private_key.serialize(), &ce_pub)
+                .unwrap();
+            let combined = nh.decrypt(&ch.payload.unwrap()).unwrap();
+            let cs: [u8; 32] = combined[..32].try_into().unwrap();
+            nh.mix_shared_secret(self.identity.private_key.serialize(), &cs)
+                .unwrap();
+
+            let se_kp = KeyPair::generate(&mut rand::rng());
+            nh.authenticate(se_kp.public_key.public_key_bytes());
+            let pk = mlkem512::MlKem512PublicKey::from(&ckem_eph_pub);
+            let (ct2, ss2) = mlkem512::encapsulate(&pk, [9u8; 32]);
+            nh.authenticate(ct2.as_slice());
+            nh.mix_into_key(&ss2[..]).unwrap();
+            nh.mix_shared_secret(se_kp.private_key.serialize(), &ce_pub)
+                .unwrap();
+            nh.mix_shared_secret(se_kp.private_key.serialize(), &cs)
+                .unwrap();
+            let enc_sp = nh.encrypt(&[]).unwrap();
+
+            let mut ct2_tlv = Vec::with_capacity(771);
+            ct2_tlv.push(0x04);
+            ct2_tlv.extend_from_slice(&768u16.to_be_bytes());
+            ct2_tlv.extend_from_slice(ct2.as_slice());
+
+            let mut sh_body = wa::handshake_message::ServerHello::default();
+            sh_body.ephemeral = Some(se_kp.public_key.public_key_bytes().to_vec());
+            sh_body.payload = Some(enc_sp);
+            sh_body.extended_ciphertext = Some(ct2_tlv);
+            let mut sh = HandshakeMessage::default();
+            sh.server_hello = MessageField::some(sh_body);
+            let (first, second) = nh.finish().unwrap();
+            (waproto::codec::handshake_message_to_vec(&sh), second, first)
+        }
+    }
+
+    fn assert_cross_decrypt(
+        client_write: &NoiseCipher,
+        client_read: &NoiseCipher,
+        server_write: &NoiseCipher,
+        server_read: &NoiseCipher,
+    ) {
+        let mut c2s = client_write
+            .encrypt_with_counter(0, b"client to server")
+            .unwrap();
+        server_read
+            .decrypt_in_place_with_counter(0, &mut c2s)
+            .unwrap();
+        assert_eq!(c2s.as_slice(), b"client to server");
+        let mut s2c = server_write
+            .encrypt_with_counter(0, b"server to client")
+            .unwrap();
+        client_read
+            .decrypt_in_place_with_counter(0, &mut s2c)
+            .unwrap();
+        assert_eq!(s2c.as_slice(), b"server to client");
+    }
+
+    #[tokio::test]
+    async fn xxkem_fs_under_bypass_withholds_unverified_resumption_keys() {
+        let server = PqServer::new();
+        let device = Device::new();
+        let runtime: Arc<dyn Runtime> = Arc::new(TokioTestRuntime);
+        let (sent_tx, sent_rx) = async_channel::bounded::<bytes::Bytes>(8);
+        let transport: Arc<dyn Transport> = Arc::new(RecordingTransport { sent: sent_tx });
+        let (events_tx, mut events_rx) = async_channel::bounded::<TransportEvent>(8);
+
+        let driver = run_xxkem_fs_handshake(
+            &runtime,
+            &device,
+            transport.clone(),
+            &mut events_rx,
+            NoiseCertPolicy::DangerSkipCertChainVerify,
+        );
+        let server_fut = async {
+            let ch = unframe_first(&sent_rx.recv().await.unwrap());
+            let (sh, nh, se_kp) =
+                server.respond_xx(wacore_binary::consts::NOISE_PATTERN_XXKEM_FS, &ch);
+            let sh_frame = crate::framing::encode_frame(&sh, None).unwrap();
+            events_tx
+                .send(TransportEvent::DataReceived(bytes::Bytes::from(sh_frame)))
+                .await
+                .unwrap();
+            let cf = unframe(&sent_rx.recv().await.unwrap());
+            server.finish_xx(nh, &se_kp, &cf)
+        };
+        let (result, (server_write, server_read, payload)) = futures::join!(driver, server_fut);
+        let success = result.unwrap();
+
+        assert_eq!(
+            payload,
+            waproto::codec::client_payload_to_vec(&device.get_client_payload())
+        );
+        assert!(success.server_cert_chain.is_none());
+        assert!(
+            success.server_static_pub.is_none(),
+            "bypass-learned static key must not be returned as a resumption credential"
+        );
+        assert!(
+            success.server_mlkem512_pub.is_none(),
+            "bypass-learned ML-KEM key must not be returned as a resumption credential"
+        );
+        assert!(success.buffered_bytes.is_empty());
+        assert_cross_decrypt(
+            &success.write_cipher,
+            &success.read_cipher,
+            &server_write,
+            &server_read,
+        );
+    }
+
+    #[tokio::test]
+    async fn ikkem_fs_preserves_frame_coalesced_behind_server_hello() {
+        let server = PqServer::new();
+        let device = Device::new();
+        let runtime: Arc<dyn Runtime> = Arc::new(TokioTestRuntime);
+        let (sent_tx, sent_rx) = async_channel::bounded::<bytes::Bytes>(8);
+        let transport: Arc<dyn Transport> = Arc::new(RecordingTransport { sent: sent_tx });
+        let (events_tx, mut events_rx) = async_channel::bounded::<TransportEvent>(8);
+        let mut fallback_taken = false;
+
+        let driver = run_ikkem_fs_handshake(
+            &runtime,
+            &device,
+            server.static_pub(),
+            server.kem_pub,
+            transport.clone(),
+            &mut events_rx,
+            &mut fallback_taken,
+            NoiseCertPolicy::Strict,
+        );
+        let server_fut = async {
+            let ch = unframe_first(&sent_rx.recv().await.unwrap());
+            let (sh, server_write, server_read) = server.respond_ikkem(&ch);
+            let first_ct = server_write
+                .encrypt_with_counter(0, b"first server frame")
+                .unwrap();
+            let transport_frame = crate::framing::encode_frame(&first_ct, None).unwrap();
+            let mut coalesced = crate::framing::encode_frame(&sh, None).unwrap();
+            coalesced.extend_from_slice(&transport_frame);
+            events_tx
+                .send(TransportEvent::DataReceived(bytes::Bytes::from(coalesced)))
+                .await
+                .unwrap();
+            (server_write, server_read, transport_frame)
+        };
+        let (result, (server_write, server_read, transport_frame)) =
+            futures::join!(driver, server_fut);
+        let success = result.unwrap();
+
+        assert!(!fallback_taken);
+        assert_eq!(success.buffered_bytes.as_ref(), transport_frame.as_slice());
+
+        let mut decoder = crate::framing::FrameDecoder::new();
+        decoder.feed(&success.buffered_bytes);
+        let mut frame = decoder.decode_frame().unwrap();
+        success
+            .read_cipher
+            .decrypt_in_place_with_counter(0, &mut frame)
+            .unwrap();
+        assert_eq!(frame.as_ref(), b"first server frame");
+
+        let mut s2c = server_write.encrypt_with_counter(1, b"second").unwrap();
+        success
+            .read_cipher
+            .decrypt_in_place_with_counter(1, &mut s2c)
+            .unwrap();
+        assert_eq!(s2c.as_slice(), b"second");
+        let _ = &server_read;
     }
 }
