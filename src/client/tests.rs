@@ -10545,9 +10545,9 @@ async fn stale_stanza_suspension_skips_work_on_the_replacement_pool() {
     let ran = AtomicBool::new(false);
     let mut suspended =
         Box::pin(
-            client.with_stanza_permit_suspended(&mut slot, generation, async {
+            client.with_stanza_permit_suspended(&mut slot, generation, || {
                 ran.store(true, Ordering::Release);
-                true
+                std::future::ready(true)
             }),
         );
     assert!(futures::poll!(suspended.as_mut()).is_pending());

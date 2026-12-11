@@ -336,18 +336,20 @@ impl Client {
     /// Returns [`PermitSuspension::Reconnected`] when the connection was
     /// replaced while suspended: the caller must abandon its remaining
     /// payloads unacked so the server redelivers them.
-    pub(crate) async fn with_stanza_permit_suspended(
+    /// Build the commit future only after acquiring the permits so each chat
+    /// worker carries a single copy of its state across suspension.
+    pub(crate) async fn with_stanza_permit_suspended<F: Future<Output = bool>>(
         &self,
         slot: &mut Option<async_lock::SemaphoreGuardArc>,
         lane_generation: u64,
-        work: impl Future<Output = bool>,
+        work: impl FnOnce() -> F,
     ) -> (PermitSuspension, bool) {
         drop(slot.take());
         let quiescence = self.acquire_message_quiescence().await;
         if self.connection_generation.load(Ordering::Acquire) != lane_generation {
             return (PermitSuspension::Reconnected, false);
         }
-        let result = work.await;
+        let result = work().await;
         drop(quiescence);
         if self.connection_generation.load(Ordering::Acquire) != lane_generation {
             return (PermitSuspension::Reconnected, result);
