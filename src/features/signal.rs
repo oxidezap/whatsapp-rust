@@ -443,7 +443,10 @@ impl<'a> Signal<'a> {
         )
         .begin_commit();
         drop(chain_guard);
-        let confirmation = self.client.confirm_signal_state_pre_wire(None).await?;
+        let confirmation = self
+            .client
+            .confirm_signal_state_pre_wire_for_sender_key(sender_key_name.cache_key())
+            .await?;
         Ok(distribution.confirm(confirmation).into_payload())
     }
 
@@ -722,7 +725,10 @@ impl<'a> Signal<'a> {
         // The durability gate can need the processing permit, whose holder may
         // need this chain lock.
         drop(_chain_guard);
-        let confirmation = self.client.confirm_signal_state_pre_wire(None).await?;
+        let confirmation = self
+            .client
+            .confirm_signal_state_pre_wire_for_sender_key(sender_key_name.cache_key())
+            .await?;
 
         let ciphertext = ciphertext.confirm(confirmation).into_payload();
         if let Some(distribution) = &skdm_bytes {

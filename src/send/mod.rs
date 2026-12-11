@@ -2294,7 +2294,11 @@ impl Client {
         // (same rule as the DM/group send path); a failure aborts the send.
         let pending_stanza =
             wacore::session_engine::publication::PreparedSignal::new(stanza).begin_commit();
-        let confirmation = self.confirm_signal_state_pre_wire(None).await?;
+        let sender_key =
+            wacore::types::jid::make_sender_key_name_for_jid(&to, &prepared.sender_identity);
+        let confirmation = self
+            .confirm_signal_state_pre_wire_for_sender_key(sender_key.cache_key())
+            .await?;
         let stanza = pending_stanza.confirm(confirmation).into_payload();
 
         let ack = stanza
@@ -3233,7 +3237,7 @@ impl Client {
         prepared.node.attrs.insert("device_fanout", "false");
         let pending =
             wacore::session_engine::publication::PreparedSignal::new(prepared.node).begin_commit();
-        let confirmation = self.confirm_signal_state_pre_wire(None).await?;
+        let confirmation = self.confirm_signal_state_pre_wire(Some(&devices)).await?;
         for target in devices.devices().iter().chain(addressing.encryption()) {
             if !scheduled.identity.unchanged_for(self, &target.user).await {
                 return Ok(());
@@ -3687,9 +3691,15 @@ impl Client {
         // flushes synchronously, and a persistence failure must abort the send
         // rather than transmit an advance we couldn't save.
         let pending_stanza = stanza_to_send.begin_commit();
-        let confirmation = self
-            .confirm_signal_state_pre_wire(covered_dm_devices.as_deref())
-            .await?;
+        let confirmation = if let Some(devices) = covered_dm_devices.as_deref() {
+            self.confirm_signal_state_pre_wire(Some(devices)).await?
+        } else if let Some(group_sender) = outbound_group_sender_identity.as_ref() {
+            let sender_key = wacore::types::jid::make_sender_key_name_for_jid(&to, group_sender);
+            self.confirm_signal_state_pre_wire_for_sender_key(sender_key.cache_key())
+                .await?
+        } else {
+            self.confirm_signal_state_pre_wire(None).await?
+        };
         let mut stanza_to_send = pending_stanza.confirm(confirmation).into_payload();
 
         // A borrowed id must not register a phash ack-waiter: the waiter map is

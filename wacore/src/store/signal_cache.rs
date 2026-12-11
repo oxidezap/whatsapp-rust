@@ -3752,30 +3752,51 @@ impl SignalStoreCache {
             let state = self.sender_keys.lock().await;
             state.collect_flush_records()?
         };
-        if !deleted.is_empty() {
-            backend.delete_sender_keys_batch(&deleted).await?;
-            let mut state = self.sender_keys.lock().await;
-            for address in deleted {
-                if matches!(state.cache.get(address.as_ref()), Some(None)) {
-                    state.dirty.remove(&address);
-                    state.wire_gate_pending.remove(&address);
-                }
-            }
-            state.evict_if_needed(self.max_entries);
-        }
+        // Writes land before deletions, and a failure in one phase does not
+        // skip the other: the records are independent keys, and holding a
+        // new chain's write behind an unrelated tombstone's failed delete
+        // would block that chain's send without making either record safer.
+        // The first error still fails the flush, so batch-safe callers keep
+        // treating the whole cache as unflushed; whatever landed clears only
+        // its own dirty/gate marks, and the failed phase stays dirty for the
+        // next flush to retry.
+        let mut result = Ok(());
         if !batch.is_empty() {
-            backend.put_sender_keys_batch(&batch).await?;
-            let mut state = self.sender_keys.lock().await;
-            for (address, version) in versions {
-                if matches!(state.cache.get(address.as_ref()), Some(Some(record)) if same_flush_version(record, &version))
-                {
-                    state.dirty.remove(&address);
-                    state.wire_gate_pending.remove(&address);
+            match backend.put_sender_keys_batch(&batch).await {
+                Ok(()) => {
+                    let mut state = self.sender_keys.lock().await;
+                    for (address, version) in versions {
+                        if matches!(state.cache.get(address.as_ref()), Some(Some(record)) if same_flush_version(record, &version))
+                        {
+                            state.dirty.remove(&address);
+                            state.wire_gate_pending.remove(&address);
+                        }
+                    }
+                    state.evict_if_needed(self.max_entries);
+                }
+                Err(error) => result = Err(error.into()),
+            }
+        }
+        if !deleted.is_empty() {
+            match backend.delete_sender_keys_batch(&deleted).await {
+                Ok(()) => {
+                    let mut state = self.sender_keys.lock().await;
+                    for address in deleted {
+                        if matches!(state.cache.get(address.as_ref()), Some(None)) {
+                            state.dirty.remove(&address);
+                            state.wire_gate_pending.remove(&address);
+                        }
+                    }
+                    state.evict_if_needed(self.max_entries);
+                }
+                Err(error) => {
+                    if result.is_ok() {
+                        result = Err(error.into());
+                    }
                 }
             }
-            state.evict_if_needed(self.max_entries);
         }
-        Ok(())
+        result
     }
 
     /// Whether an outbound ciphertext produced since the last flush is still
@@ -3845,6 +3866,34 @@ impl SignalStoreCache {
         self.lock_sessions()
             .await
             .has_pending_wire_session(devices.devices(), resolved)
+    }
+
+    /// Whether a publication under one sender-key chain still needs a
+    /// pre-wire flush: that chain's lease is not yet durable, or any session
+    /// lease is. Sessions stay global here because a cold group send also
+    /// encrypts its SKDM under pairwise sessions, and the group device set
+    /// does not carry the resolved Signal addresses needed to scope those
+    /// the way the DM check is scoped. A dirty tombstone for another chain
+    /// therefore does not, by itself, make this return true; a tombstone
+    /// for this chain does, because `delete` keeps the chain's gate entry
+    /// when the deleted record had an unpersisted lease.
+    pub async fn needs_pre_wire_flush_for_sender_key(&self, cache_key: &str) -> bool {
+        if !self.wire_gates[SENDER_KEY_WIRE_GATE].load(Ordering::Acquire)
+            && !self.wire_gates[SESSION_WIRE_GATE].load(Ordering::Acquire)
+            && !self.has_pending_session_restores.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        // `lock_sessions` drains queued restores into the set first, so the
+        // emptiness read after it cannot miss a lease they carried.
+        if !self.lock_sessions().await.reservation_pending.is_empty() {
+            return true;
+        }
+        self.sender_keys
+            .lock()
+            .await
+            .wire_gate_pending
+            .contains(cache_key)
     }
 
     fn dm_signal_addresses(
