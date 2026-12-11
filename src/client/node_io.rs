@@ -471,15 +471,16 @@ impl Client {
                     }
                 },
             };
-            if let Some(exit) = self
-                .process_received_data(
-                    &mut frame_decoder,
-                    &noise_socket,
-                    &shutdown,
-                    &mut consecutive_decrypt_failures,
-                    data,
-                )
-                .await?
+            // Boxed: idle connections retain this loop's future, and only a
+            // live batch needs the processing state inside it.
+            if let Some(exit) = Box::pin(self.process_received_data(
+                &mut frame_decoder,
+                &noise_socket,
+                &shutdown,
+                &mut consecutive_decrypt_failures,
+                data,
+            ))
+            .await?
             {
                 return Ok(exit);
             }
