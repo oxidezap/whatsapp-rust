@@ -1692,6 +1692,23 @@ impl Client {
                 return Ok(None);
             }
         };
+        // A malformed bundle is rejected before the claim, so it can neither
+        // spend the resend token nor displace a valid queued successor by
+        // winning the key-bundle tie-break.
+        if let Some(keys_node) = nr.get_optional_child("keys")
+            && let Err(error) = validate_retry_key_bundle_shape(
+                nr,
+                &keys_node,
+                &info.requester,
+                info.is_fbid_bot_retry,
+            )
+        {
+            log::warn!(
+                "Key bundle present but rejected for {}: {error} — aborting retry resend",
+                info.requester.observe()
+            );
+            return Ok(None);
+        }
         let processing_key = build_retry_processing_key(&info.chat, &message_id, &info.requester);
         Ok(Some(RetryReceiptHead {
             message_id,
@@ -1891,22 +1908,6 @@ impl Client {
         // for a resend that will not happen. A throttled receipt is dropped
         // without repair; only another eligible receipt recovers it.
         let rate_admission = lookup.found(is_history_bundle);
-        // A bundle that will be rejected must not spend the token a later
-        // valid receipt needs; shape is the pure part of that verdict.
-        if let Some(keys_node) = nr.get_optional_child("keys")
-            && let Err(error) = validate_retry_key_bundle_shape(
-                nr,
-                &keys_node,
-                &info.requester,
-                info.is_fbid_bot_retry,
-            )
-        {
-            log::warn!(
-                "Key bundle present but rejected for {}: {error} — aborting retry resend",
-                info.requester.observe()
-            );
-            return Ok(());
-        }
         if !self
             .resend_rate_limiter
             .try_acquire_with_clock(&info.chat, || self.runtime.monotonic_time())
@@ -5207,6 +5208,61 @@ mod tests {
             client.stats().resends_throttled,
             0,
             "the malformed bundle left the token for the valid receipt"
+        );
+    }
+
+    /// A malformed keyed receipt must not displace a valid keyless successor
+    /// already queued behind the running owner by winning the tie-break.
+    #[tokio::test]
+    async fn malformed_keyed_receipt_does_not_displace_queued_successor() {
+        use wacore_binary::builder::NodeBuilder;
+
+        let client = retry_repair_client("retry_malformed_no_displace").await;
+        let group: Jid = "120363021033254964@g.us".parse().unwrap();
+        let participant: Jid = "555000555@lid".parse().unwrap();
+        let msg_id = "DISPLACE001";
+        let key = build_retry_processing_key(&group, msg_id, &participant);
+        let owner = match client
+            .pending_retries
+            .lock()
+            .unwrap()
+            .claim(&key, 1, false, || unreachable!("first claim owns"))
+        {
+            RetryClaim::Owner(owner) => owner,
+            RetryClaim::Coalesced => panic!("first claim must own"),
+        };
+
+        // Valid keyless count-2 queues behind the owner.
+        drive_retry(&client, &group, Some(&participant), msg_id, "2", false, [])
+            .await
+            .unwrap();
+        // Malformed keyed count-2 is rejected before the claim.
+        drive_retry(
+            &client,
+            &group,
+            Some(&participant),
+            msg_id,
+            "2",
+            false,
+            [NodeBuilder::new("keys").build()],
+        )
+        .await
+        .unwrap();
+
+        let queued = client
+            .pending_retries
+            .lock()
+            .unwrap()
+            .finish(&key, owner)
+            .expect("valid successor still queued");
+        assert_eq!((queued.retry_count, queued.has_keys), (2, false));
+        assert!(
+            client
+                .pending_retries
+                .lock()
+                .unwrap()
+                .finish(&key, owner)
+                .is_none()
         );
     }
 
