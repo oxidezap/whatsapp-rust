@@ -126,6 +126,8 @@ pub(crate) enum RetryKeyBundleError {
     MissingSignedPreKey,
     #[error("Invalid signature length")]
     InvalidSignatureLength,
+    #[error("signed prekey signature does not verify against the identity key")]
+    InvalidSignedPreKeySignature,
 }
 
 impl std::fmt::Debug for RetryKeyBundleError {
@@ -984,7 +986,7 @@ fn validate_retry_key_bundle_shape(
         .get_optional_child("identity")
         .and_then(get_bytes_content_ref)
         .ok_or(RetryKeyBundleError::MissingIdentityKey)?;
-    PublicKey::from_djb_public_key_bytes(identity_bytes)
+    let identity_key = PublicKey::from_djb_public_key_bytes(identity_bytes)
         .map_err(wacore::libsignal::protocol::SignalProtocolError::from)?;
     if requester.device != 0
         && keys_node
@@ -1003,10 +1005,15 @@ fn validate_retry_key_bundle_shape(
         .get_optional_child("skey")
         .ok_or(RetryKeyBundleError::MissingSignedPreKey)?;
     let signed_prekey = SignedPreKeyNode::try_from_node_ref(skey_ref)?;
-    PublicKey::from_djb_public_key_bytes(&signed_prekey.public_bytes)
+    let skey_public = PublicKey::from_djb_public_key_bytes(&signed_prekey.public_bytes)
         .map_err(wacore::libsignal::protocol::SignalProtocolError::from)?;
-    if signed_prekey.signature.len() != 64 {
-        return Err(RetryKeyBundleError::InvalidSignatureLength);
+    let signature: &[u8; 64] = signed_prekey
+        .signature
+        .as_slice()
+        .try_into()
+        .map_err(|_| RetryKeyBundleError::InvalidSignatureLength)?;
+    if !identity_key.verify_signature(&skey_public.serialize(), signature) {
+        return Err(RetryKeyBundleError::InvalidSignedPreKeySignature);
     }
     Ok(())
 }
@@ -5174,10 +5181,15 @@ mod tests {
             .await;
         client.set_resend_rate_limit(1, 0);
 
-        // No one-time prekey, then a full bundle without its registration:
-        // both are rejected before the token is spent.
+        // No one-time prekey, a full bundle without its registration, then
+        // a bundle whose signed-prekey signature does not verify: all are
+        // rejected before the token is spent.
         let [_, keys] = retry_key_bundle_children();
-        for malformed in [NodeBuilder::new("keys").build(), keys] {
+        for malformed in [
+            vec![NodeBuilder::new("keys").build()],
+            vec![keys],
+            retry_key_bundle_children_signed(false).into(),
+        ] {
             drive_retry(
                 &client,
                 &group,
@@ -5185,7 +5197,7 @@ mod tests {
                 "MALFORMEDKEYS001",
                 "2",
                 false,
-                [malformed],
+                malformed,
             )
             .await
             .unwrap();
@@ -5236,7 +5248,8 @@ mod tests {
         drive_retry(&client, &group, Some(&participant), msg_id, "2", false, [])
             .await
             .unwrap();
-        // Malformed keyed count-2 is rejected before the claim.
+        // Malformed keyed count-2 receipts are rejected before the claim,
+        // including one whose signed-prekey signature does not verify.
         drive_retry(
             &client,
             &group,
@@ -5245,6 +5258,17 @@ mod tests {
             "2",
             false,
             [NodeBuilder::new("keys").build()],
+        )
+        .await
+        .unwrap();
+        drive_retry(
+            &client,
+            &group,
+            Some(&participant),
+            msg_id,
+            "2",
+            false,
+            retry_key_bundle_children_signed(false),
         )
         .await
         .unwrap();
@@ -6707,14 +6731,23 @@ mod tests {
     /// receipt. Its callers request as device 0, which skips ADV validation, so
     /// the empty `<device-identity>` is never read.
     fn retry_key_bundle_children() -> [Node; 2] {
+        retry_key_bundle_children_signed(true)
+    }
+
+    fn retry_key_bundle_children_signed(valid_signature: bool) -> [Node; 2] {
         let mut rng = rand::make_rng::<rand::rngs::StdRng>();
         let identity = IdentityKeyPair::generate(&mut rng);
         let prekey = KeyPair::generate(&mut rng);
         let signed_prekey = KeyPair::generate(&mut rng);
-        let signature = identity
-            .private_key()
-            .calculate_signature(&signed_prekey.public_key.serialize(), &mut rng)
-            .expect("signed prekey signature");
+        let signature = if valid_signature {
+            identity
+                .private_key()
+                .calculate_signature(&signed_prekey.public_key.serialize(), &mut rng)
+                .expect("signed prekey signature")
+                .to_vec()
+        } else {
+            vec![9; 64]
+        };
 
         [
             NodeBuilder::new("registration")
@@ -6726,7 +6759,7 @@ mod tests {
                 &prekey.public_key,
                 100,
                 &signed_prekey.public_key,
-                signature.to_vec(),
+                signature,
                 Vec::new(),
             ),
         ]
