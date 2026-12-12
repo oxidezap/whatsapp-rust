@@ -121,6 +121,15 @@ fn committed_mutations_error(
 /// snapshot, or snapshot recovery. A hook error leaves that cursor unchanged
 /// so the mutation can be replayed.
 pub trait AppStateMutationPersistence: crate::sync_marker::MaybeSendSync {
+    /// Materialize verified business assignments before the regular cursor advances.
+    async fn persist_business_assignments(
+        &self,
+        _mutations: &[Mutation],
+        _replace: bool,
+    ) -> crate::store::error::Result<()> {
+        Ok(())
+    }
+
     /// Persist the complete status privacy action, including unknown modes.
     async fn persist_status_privacy(
         &self,
@@ -1021,6 +1030,7 @@ impl AppStateProcessor {
 
     async fn persist_mutation_effects(
         &self,
+        replace: bool,
         collection: &str,
         version: u64,
         mutations: &[Mutation],
@@ -1038,6 +1048,19 @@ impl AppStateProcessor {
             .collect();
         if !mappings.is_empty() {
             persistence.persist_lid_pn_mappings(mappings).await?;
+        }
+        if collection == WAPatchName::Regular.as_str()
+            && (replace
+                || mutations.iter().any(|m| {
+                    m.index.first().is_some_and(|k| {
+                        k == crate::appstate::schemas::AGENT.name
+                            || k == crate::appstate::schemas::CHAT_ASSIGNMENT.name
+                    })
+                }))
+        {
+            persistence
+                .persist_business_assignments(mutations, replace)
+                .await?;
         }
         if collection == WAPatchName::RegularHigh.as_str() {
             let updates = ordered_wasa_root_mutations(mutations, version);
@@ -1610,7 +1633,7 @@ impl AppStateProcessor {
         } else {
             Vec::new()
         };
-        self.persist_mutation_effects(name, version, &mutations)
+        self.persist_mutation_effects(true, name, version, &mutations)
             .await?;
         self.backend
             .commit_snapshot_with_labels(
@@ -2279,6 +2302,7 @@ impl AppStateProcessor {
         // otherwise the last trailing patch commits completeness after all patches land.
         progress.state.bootstrapped |= !pl.has_more_patches && pl.patches.is_empty();
         self.persist_mutation_effects(
+            true,
             collection_name,
             progress.state.version,
             &snapshot_result.mutations,
@@ -2356,6 +2380,7 @@ impl AppStateProcessor {
             Vec::new()
         };
         self.persist_mutation_effects(
+            false,
             collection_name,
             prepared.result().state.version,
             &prepared.result().mutations,

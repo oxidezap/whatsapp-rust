@@ -42,6 +42,8 @@ fn pending_device_save(
 /// }
 /// ```
 pub struct PersistenceManager {
+    pub(crate) business_directory:
+        std::sync::OnceLock<Box<Mutex<Option<crate::features::assignments::Directory>>>>,
     #[cfg(feature = "mobile-core")]
     mobile_primary_operation: Mutex<()>,
     device: Arc<RwLock<Device>>,
@@ -152,6 +154,7 @@ impl PersistenceManager {
             #[cfg(feature = "mobile-core")]
             mobile_primary_operation: Mutex::new(()),
             device: Arc::new(RwLock::new(device)),
+            business_directory: std::sync::OnceLock::new(),
             device_snapshot: std::sync::RwLock::new(snapshot),
             backend: BackendLease::new(backend),
             dirty: Arc::new(AtomicBool::new(false)),

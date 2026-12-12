@@ -413,6 +413,7 @@ const ACCOUNT_SCOPED_TABLES: &[&str] = &[
     "app_state_mutation_macs",
     "app_state_versions",
     "base_keys",
+    "business_directory",
     "device_registry",
     "group_metadata",
     "identities",
@@ -4459,6 +4460,35 @@ fn kyber_row(
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl AppSyncStore for SqliteStore {
+    async fn read_business_directory(&self) -> Result<Option<Vec<u8>>> {
+        #[derive(diesel::QueryableByName)]
+        struct Row {
+            #[diesel(sql_type = diesel::sql_types::Binary)]
+            data: Vec<u8>,
+        }
+        let id = self.device_id;
+        self.read_query(move |conn| {
+            diesel::sql_query("SELECT data FROM business_directory WHERE device_id = ?")
+                .bind::<diesel::sql_types::Integer, _>(id)
+                .get_result::<Row>(conn)
+                .optional()
+                .map(|row| row.map(|r| r.data))
+                .map_err(database_error)
+        })
+        .await
+    }
+    async fn save_business_directory(&self, data: &[u8]) -> Result<()> {
+        let id = self.device_id;
+        let data = data.to_vec();
+        self.write_blocking(move |conn| {
+            diesel::sql_query("INSERT INTO business_directory(device_id, data) VALUES (?, ?) ON CONFLICT(device_id) DO UPDATE SET data=excluded.data")
+                .bind::<diesel::sql_types::Integer,_>(id)
+                .bind::<diesel::sql_types::Binary,_>(&data)
+                .execute(conn).map_err(database_error)?;
+            Ok(())
+        }).await
+    }
+
     async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>> {
         self.get_app_state_sync_key_for_device(key_id, self.device_id)
             .await
@@ -6877,6 +6907,28 @@ mod tests {
         SqliteStore::open(&db_name)
             .await
             .expect("Failed to create test store")
+    }
+
+    #[tokio::test]
+    async fn business_directory_round_trip() {
+        let db = read_routing_tests::TempDb::new("business-directory");
+        let url = db.url();
+        let store = SqliteStore::open(&url).await.unwrap();
+        store.create_new_device().await.unwrap();
+        assert_eq!(store.read_business_directory().await.unwrap(), None);
+        for blob in [b"first".as_slice(), b"second"] {
+            store.save_business_directory(blob).await.unwrap();
+            assert_eq!(
+                store.read_business_directory().await.unwrap().as_deref(),
+                Some(blob)
+            );
+        }
+        drop(store);
+        let reopened = SqliteStore::open(&url).await.unwrap();
+        assert_eq!(
+            reopened.read_business_directory().await.unwrap(),
+            Some(b"second".to_vec())
+        );
     }
 
     fn test_kyber_row(id: u32, last_resort: bool, created_at_ms: i64) -> KyberPreKeyRow {

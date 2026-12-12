@@ -329,6 +329,8 @@ pub enum EventKind {
     ScheduledMessagePosted,
     ChatThemeUpdate,
     NoteEditUpdate,
+    DeviceAgentUpdate,
+    ChatAssignmentUpdate,
     // Append new kinds here. The list and capacity guard are generated/derived.
 }
 }
@@ -1335,6 +1337,38 @@ pub enum Event {
     /// A WhatsApp Business contact note was created, edited, or deleted on a
     /// linked device (`note_edit` syncd mutation).
     NoteEditUpdate(NoteEditUpdate),
+    DeviceAgentUpdate(DeviceAgentUpdate),
+    ChatAssignmentUpdate(ChatAssignmentUpdate),
+}
+
+/// A linked WhatsApp Business agent.
+#[derive(Debug, Clone, Serialize, bon::Builder, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct BusinessAgent {
+    pub id: String,
+    pub name: String,
+    /// Unknown device IDs are reported as -1 by WhatsApp Web.
+    pub device_id: i32,
+    pub deleted: bool,
+    pub is_me: bool,
+}
+
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct DeviceAgentUpdate {
+    pub agent_id: String,
+    /// None on hard removal. Soft deletes retain the agent.
+    pub agent: Option<BusinessAgent>,
+    pub from_full_sync: bool,
+}
+
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct ChatAssignmentUpdate {
+    pub chat_jid: Jid,
+    /// None on unassignment.
+    pub agent_id: Option<String>,
+    pub from_full_sync: bool,
 }
 
 /// Match this notification to a retained envelope by reveal key ID and chat.
@@ -1558,6 +1592,8 @@ impl Event {
             Event::ScheduledMessagePosted(_) => EventKind::ScheduledMessagePosted,
             Event::ChatThemeUpdate(_) => EventKind::ChatThemeUpdate,
             Event::NoteEditUpdate(_) => EventKind::NoteEditUpdate,
+            Event::DeviceAgentUpdate(_) => EventKind::DeviceAgentUpdate,
+            Event::ChatAssignmentUpdate(_) => EventKind::ChatAssignmentUpdate,
         }
     }
 
@@ -3424,12 +3460,17 @@ mod tests {
         assert_eq!(EventKind::ScheduledMessagePosted as u8, 83);
         assert_eq!(EventKind::ChatThemeUpdate as u8, 84);
         assert_eq!(EventKind::NoteEditUpdate as u8, 85);
+        assert_eq!(EventKind::DeviceAgentUpdate as u8, 86);
+        assert_eq!(EventKind::ChatAssignmentUpdate as u8, 87);
     }
 
     #[test]
     fn event_kind_list_is_discriminant_ordered() {
-        assert_eq!(EventKind::ALL.len(), 86);
-        assert_eq!(EventKind::ALL.last(), Some(&EventKind::NoteEditUpdate));
+        assert_eq!(EventKind::ALL.len(), 88);
+        assert_eq!(
+            EventKind::ALL.last(),
+            Some(&EventKind::ChatAssignmentUpdate)
+        );
         assert!(EventKind::ALL.len() <= EventKind::CAPACITY as usize);
         for (i, &kind) in EventKind::ALL.iter().enumerate() {
             assert_eq!(kind as u8 as usize, i);
