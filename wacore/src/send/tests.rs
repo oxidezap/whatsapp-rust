@@ -8225,6 +8225,46 @@ mod local_identity_change_on_send {
             );
         }
 
+        #[tokio::test]
+        async fn chunked_ciphertexts_keep_their_wire_jids_after_a_failed_encrypt() {
+            use crate::libsignal::protocol::PreKeySignalMessage;
+
+            // Uneven chunks, with a missing session immediately before a LID upgrade.
+            let devices: Vec<_> = (0..35)
+                .map(|i| Jid::pn_device(format!("1555000{i:04}"), 0))
+                .collect();
+            let lid = Jid::lid_device("100000000000001", 0);
+            let resolver =
+                MockSendContextResolver::new().with_phone_to_lid(&devices[1].user, &lid.user);
+            let mut sessions = devices[1..].to_vec();
+            sessions[0] = lid;
+            let (mut store, mut identity) = stores_with_sessions(&sessions).await;
+            let mut expected = HashMap::new();
+            for (device, session) in devices[1..].iter().zip(&sessions) {
+                let record = store
+                    .load_session(&session.to_protocol_address())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                expected.insert(device, record.alice_base_key().unwrap());
+            }
+
+            let raw = fan_out_one_plan(&devices, &resolver, &mut store, &mut identity, None).await;
+
+            assert_eq!(
+                raw.unkeyed_at_encrypt, 0,
+                "setup already counted the missing session"
+            );
+            for one in raw.devices {
+                let message = PreKeySignalMessage::try_from(one.ciphertext.as_slice()).unwrap();
+                assert_eq!(
+                    expected.remove(&one.device_jid).unwrap(),
+                    message.base_key().serialize()
+                );
+            }
+            assert!(expected.is_empty());
+        }
+
         /// An empty device list has nothing to name: the plan still carries a
         /// buffer and neither branch may touch it.
         #[tokio::test]
