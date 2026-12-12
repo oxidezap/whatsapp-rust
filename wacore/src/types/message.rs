@@ -810,6 +810,7 @@ mod tests {
             name: Some(business.to_owned()),
             serial: None,
             issuer: None,
+            verified_level: None,
             certificate: Some(certificate.clone()),
         }));
         info.meta_info = Some(Box::new(MsgMetaInfo {

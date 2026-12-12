@@ -2458,6 +2458,88 @@ mod tests {
         );
     }
 
+    #[test]
+    fn user_info_surfaces_the_verified_level() {
+        use crate::stanza::business::VerifiedLevel;
+
+        // The real business answer shape, synthetically: the tier rides as
+        // an attribute of `<verified_name>`, next to the certificate bytes.
+        let info = |verified_name: Node| {
+            let jid = Jid::pn("1234567890");
+            let response = NodeBuilder::new("iq")
+                .attr("type", "result")
+                .children([NodeBuilder::new("usync")
+                    .children([NodeBuilder::new("list")
+                        .children([NodeBuilder::new("user")
+                            .attr("jid", jid.clone())
+                            .children([NodeBuilder::new("business")
+                                .children([verified_name])
+                                .build()])
+                            .build()])
+                        .build()])
+                    .build()])
+                .build();
+            let spec = UserInfoSpec::new(vec![jid.clone()], "test-sid");
+            let parsed = spec.parse_response(&response.as_node_ref()).unwrap();
+            parsed.get(&jid).expect("the queried user").clone()
+        };
+
+        for (wire, want) in [
+            ("high", VerifiedLevel::High),
+            ("low", VerifiedLevel::Low),
+            ("unknown", VerifiedLevel::Unknown),
+        ] {
+            let user = info(
+                NodeBuilder::new("verified_name")
+                    .attr("verified_level", wire)
+                    .bytes(vec![1, 2, 3])
+                    .build(),
+            );
+            assert!(user.is_business, "level {wire}");
+            assert_eq!(
+                user.verified_name.and_then(|name| name.verified_level),
+                Some(want),
+                "level {wire}"
+            );
+        }
+
+        // A level this build does not model is preserved verbatim, so a
+        // caller matching only the known tiers never reads it as one.
+        let future = info(
+            NodeBuilder::new("verified_name")
+                .attr("verified_level", "premium")
+                .bytes(vec![1, 2, 3])
+                .build(),
+        );
+        assert_eq!(
+            future.verified_name.and_then(|name| name.verified_level),
+            Some(VerifiedLevel::Other("premium".to_owned()))
+        );
+
+        // No level attribute at all stays absent, and a bare level with no
+        // name or certificate still counts as a verified name answer.
+        let unlevelled = info(
+            NodeBuilder::new("verified_name")
+                .attr("name", "Acme")
+                .build(),
+        );
+        assert_eq!(
+            unlevelled
+                .verified_name
+                .and_then(|name| name.verified_level),
+            None
+        );
+        let bare = info(
+            NodeBuilder::new("verified_name")
+                .attr("verified_level", "high")
+                .build(),
+        );
+        assert_eq!(
+            bare.verified_name.and_then(|name| name.verified_level),
+            Some(VerifiedLevel::High)
+        );
+    }
+
     /// `<user>` wrapper for a usync `type="result"` response.
     fn usync_result(users: Vec<Node>) -> Node {
         NodeBuilder::new("iq")

@@ -1605,6 +1605,7 @@ fn parse_business(node: &NodeRef<'_>) -> Result<UsyncBusinessResult, UsyncParseE
             (parsed.name.is_some()
                 || parsed.serial.is_some()
                 || parsed.issuer.is_some()
+                || parsed.verified_level.is_some()
                 || parsed.certificate.is_some())
             .then_some(parsed)
         }
@@ -2598,6 +2599,7 @@ mod tests {
                                 name: Some("Business".to_owned()),
                                 serial: None,
                                 issuer: None,
+                                verified_level: None,
                                 certificate: Some(Vec::new()),
                             }),
                             pn_jid: None,

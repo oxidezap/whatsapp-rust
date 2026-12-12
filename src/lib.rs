@@ -663,7 +663,7 @@ pub use features::{
     SubgroupKind, SubgroupVisibility, SyncActionMessageRange, TcToken, TcTokenError,
     TextStatusExpiry, USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH, UnlinkSubgroupsResult, UserInfo,
     UsernameLookup, UsernameLookupError, UsernameLookupUser, UsyncSubprotocolError,
-    VariantProperty, VerifiedName, message_range,
+    VariantProperty, VerifiedLevel, VerifiedName, message_range,
 };
 pub use features::{CreatedEvent, CreatedPoll, EventRef, MexDoc, MexOperation, PollRef};
 pub use features::{

@@ -88,7 +88,8 @@ pub use scheduled::{
 
 pub use contacts::{
     ContactError, Contacts, IsOnWhatsAppResult, USERNAME_MAX_LENGTH, USERNAME_MIN_LENGTH, UserInfo,
-    UsernameLookup, UsernameLookupError, UsernameLookupUser, UsyncSubprotocolError, VerifiedName,
+    UsernameLookup, UsernameLookupError, UsernameLookupUser, UsyncSubprotocolError, VerifiedLevel,
+    VerifiedName,
 };
 
 pub use events::{CreatedEvent, EventCreationParams, EventRef, EventResponseType, Events};

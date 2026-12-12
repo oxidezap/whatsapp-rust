@@ -32,12 +32,32 @@ pub enum BusinessNotificationType {
     Unknown,
 }
 
+/// Verification tier from the `verified_level` attribute of a
+/// `<verified_name>` node, as sent on usync business answers and message
+/// envelopes. WA Web maps a missing or unrecognized value to `unknown`;
+/// a value this build does not model is preserved verbatim in `Other`.
+#[derive(Debug, Clone, PartialEq, Eq, crate::WireEnum)]
+pub enum VerifiedLevel {
+    #[wire = "unknown"]
+    Unknown,
+    #[wire = "low"]
+    Low,
+    #[wire = "high"]
+    High,
+    #[wire_fallback]
+    Other(String),
+}
+
 /// Verified name certificate information.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerifiedName {
     pub name: Option<String>,
     pub serial: Option<String>,
     pub issuer: Option<String>,
+    /// Verification tier from the node's own `verified_level` attribute,
+    /// when the stanza carried one. The certificate itself has no level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_level: Option<VerifiedLevel>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -56,6 +76,10 @@ impl crate::stats::HeapSize for VerifiedName {
             .map(HeapSize::heap_bytes)
             .sum::<usize>()
             + self.certificate.as_ref().map_or(0, HeapSize::heap_bytes)
+            + match &self.verified_level {
+                Some(VerifiedLevel::Other(value)) => value.heap_bytes(),
+                _ => 0,
+            }
     }
 }
 
@@ -83,6 +107,10 @@ impl VerifiedName {
             .attrs()
             .optional_string("issuer")
             .map(|s| s.into_owned());
+        let verified_level = node
+            .attrs()
+            .optional_string("verified_level")
+            .map(|s| VerifiedLevel::from(s.as_ref()));
         let certificate = match node.content.as_ref() {
             Some(NodeContentRef::Bytes(b)) => Some(b.to_vec()),
             _ => None,
@@ -106,6 +134,7 @@ impl VerifiedName {
             name,
             serial,
             issuer,
+            verified_level,
             certificate,
         }
     }
@@ -464,6 +493,43 @@ mod tests {
         assert_eq!(vn.name.as_deref(), Some("Acme Inc"));
         assert_eq!(vn.serial.as_deref(), Some("42"));
         assert!(vn.certificate.is_some());
+    }
+
+    #[test]
+    fn verified_name_reads_the_level_attribute() {
+        let details = {
+            let mut proto_ = waproto::whatsapp::verified_name_certificate::Details::default();
+            proto_.verified_name = Some("Acme Inc".to_string());
+            proto_
+        };
+        let cert = {
+            let mut proto_ = waproto::whatsapp::VerifiedNameCertificate::default();
+            proto_.details = Some(details.encode_to_vec());
+            proto_
+        };
+        for (wire, want) in [
+            ("high", VerifiedLevel::High),
+            ("low", VerifiedLevel::Low),
+            ("unknown", VerifiedLevel::Unknown),
+            ("premium", VerifiedLevel::Other("premium".to_owned())),
+        ] {
+            let node = NodeBuilder::new("verified_name")
+                .attr("verified_level", wire)
+                .bytes(cert.encode_to_vec())
+                .build();
+            let vn = VerifiedName::from_node(&node.as_node_ref());
+            assert_eq!(vn.verified_level, Some(want), "level {wire}");
+            assert_eq!(vn.name.as_deref(), Some("Acme Inc"), "level {wire}");
+        }
+
+        let unlevelled = NodeBuilder::new("verified_name")
+            .attr("name", "Attr Name")
+            .build();
+        assert_eq!(
+            VerifiedName::from_node(&unlevelled.as_node_ref()).verified_level,
+            None,
+            "no attribute stays absent"
+        );
     }
 
     #[test]
