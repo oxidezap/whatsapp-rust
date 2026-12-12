@@ -1,132 +1,8 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797046051598,
+  "lastUpdate": 1797065164445,
   "repoUrl": "https://github.com/oxidezap/whatsapp-rust",
   "entries": {
     "whatsapp-rust binary size": [
-      {
-        "commit": {
-          "author": {
-            "email": "55464917+jlucaso1@users.noreply.github.com",
-            "name": "João Lucas",
-            "username": "jlucaso1"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": true,
-          "id": "cfd762ee5bbb86d2c5599b3659ab48845633bbca",
-          "message": "perf(receive): scope retained delivery scans to their producer (#2037)",
-          "timestamp": "2026-11-19T19:59:45-03:00",
-          "tree_id": "0a9fbc4c8d2b751daffff4f3a8b374970357c58f",
-          "url": "https://github.com/oxidezap/whatsapp-rust/commit/cfd762ee5bbb86d2c5599b3659ab48845633bbca"
-        },
-        "date": 1795195585395,
-        "tool": "customSmallerIsBetter",
-        "benches": [
-          {
-            "name": "bin size (stripped)",
-            "value": 12619944,
-            "unit": "bytes"
-          },
-          {
-            "name": "bin .text",
-            "value": 10238968,
-            "unit": "bytes"
-          },
-          {
-            "name": "bin allocated (text+data+bss)",
-            "value": 12618331,
-            "unit": "bytes"
-          },
-          {
-            "name": ".text whatsapp_rust",
-            "value": 2704148,
-            "unit": "bytes"
-          },
-          {
-            "name": ".text wacore",
-            "value": 858419,
-            "unit": "bytes"
-          },
-          {
-            "name": ".text wacore_binary",
-            "value": 112732,
-            "unit": "bytes"
-          },
-          {
-            "name": ".text wacore_libsignal",
-            "value": 228847,
-            "unit": "bytes"
-          },
-          {
-            "name": ".text wacore_appstate",
-            "value": 85272,
-            "unit": "bytes"
-          },
-          {
-            "name": ".text wacore_noise",
-            "value": 26101,
-            "unit": "bytes"
-          },
-          {
-            "name": ".text waproto",
-            "value": 1897770,
-            "unit": "bytes"
-          },
-          {
-            "name": ".text whatsapp_rust_sqlite_storage",
-            "value": 652445,
-            "unit": "bytes"
-          },
-          {
-            "name": ".text whatsapp_rust_tokio_transport",
-            "value": 69444,
-            "unit": "bytes"
-          },
-          {
-            "name": ".text whatsapp_rust_ureq_http_client",
-            "value": 12780,
-            "unit": "bytes"
-          },
-          {
-            "name": ".text std",
-            "value": 1239099,
-            "unit": "bytes"
-          },
-          {
-            "name": ".text other deps",
-            "value": 2298214,
-            "unit": "bytes"
-          },
-          {
-            "name": "llvm-lines wacore",
-            "value": 746893,
-            "unit": "lines"
-          },
-          {
-            "name": "llvm-lines wacore copies",
-            "value": 24283,
-            "unit": "copies"
-          },
-          {
-            "name": "llvm-lines whatsapp-rust lib",
-            "value": 1274714,
-            "unit": "lines"
-          },
-          {
-            "name": "llvm-lines whatsapp-rust lib copies",
-            "value": 41552,
-            "unit": "copies"
-          },
-          {
-            "name": "deps crates (Cargo.lock)",
-            "value": 653,
-            "unit": "crates"
-          }
-        ]
-      },
       {
         "commit": {
           "author": {
@@ -24794,6 +24670,130 @@ window.BENCHMARK_DATA = {
           {
             "name": "llvm-lines whatsapp-rust lib copies",
             "value": 45893,
+            "unit": "copies"
+          },
+          {
+            "name": "deps crates (Cargo.lock)",
+            "value": 669,
+            "unit": "crates"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "55464917+jlucaso1@users.noreply.github.com",
+            "name": "João Lucas",
+            "username": "jlucaso1"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "234504f6229b1556e3ab47f5bcc8d1371a1c48eb",
+          "message": "perf(send): shrink DM and group send futures (#2276)",
+          "timestamp": "2026-12-12T00:46:01-03:00",
+          "tree_id": "cf5532a430a5bb0a45a73fb513e4645c18edbeff",
+          "url": "https://github.com/oxidezap/whatsapp-rust/commit/234504f6229b1556e3ab47f5bcc8d1371a1c48eb"
+        },
+        "date": 1797065162116,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "bin size (stripped)",
+            "value": 13157416,
+            "unit": "bytes"
+          },
+          {
+            "name": "bin .text",
+            "value": 10618104,
+            "unit": "bytes"
+          },
+          {
+            "name": "bin allocated (text+data+bss)",
+            "value": 13155406,
+            "unit": "bytes"
+          },
+          {
+            "name": ".text whatsapp_rust",
+            "value": 2978772,
+            "unit": "bytes"
+          },
+          {
+            "name": ".text wacore",
+            "value": 920805,
+            "unit": "bytes"
+          },
+          {
+            "name": ".text wacore_binary",
+            "value": 117421,
+            "unit": "bytes"
+          },
+          {
+            "name": ".text wacore_libsignal",
+            "value": 352201,
+            "unit": "bytes"
+          },
+          {
+            "name": ".text wacore_appstate",
+            "value": 87622,
+            "unit": "bytes"
+          },
+          {
+            "name": ".text wacore_noise",
+            "value": 36149,
+            "unit": "bytes"
+          },
+          {
+            "name": ".text waproto",
+            "value": 1158251,
+            "unit": "bytes"
+          },
+          {
+            "name": ".text whatsapp_rust_sqlite_storage",
+            "value": 778730,
+            "unit": "bytes"
+          },
+          {
+            "name": ".text whatsapp_rust_tokio_transport",
+            "value": 67425,
+            "unit": "bytes"
+          },
+          {
+            "name": ".text whatsapp_rust_ureq_http_client",
+            "value": 14487,
+            "unit": "bytes"
+          },
+          {
+            "name": ".text std",
+            "value": 1336182,
+            "unit": "bytes"
+          },
+          {
+            "name": ".text other deps",
+            "value": 2711581,
+            "unit": "bytes"
+          },
+          {
+            "name": "llvm-lines wacore",
+            "value": 829100,
+            "unit": "lines"
+          },
+          {
+            "name": "llvm-lines wacore copies",
+            "value": 25156,
+            "unit": "copies"
+          },
+          {
+            "name": "llvm-lines whatsapp-rust lib",
+            "value": 1432132,
+            "unit": "lines"
+          },
+          {
+            "name": "llvm-lines whatsapp-rust lib copies",
+            "value": 45880,
             "unit": "copies"
           },
           {
