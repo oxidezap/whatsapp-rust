@@ -244,6 +244,18 @@ pub fn put_varint(value: u64, output: &mut impl super::EncodeSink) {
     super::indexed_wire::Writer::new(&mut WriterSink(output)).raw_varint(value);
 }
 
+// Share the cache walk and variable-length prefix across nested fields of a sink.
+#[doc(hidden)]
+#[inline(never)]
+pub fn put_message_header(
+    tag: u64,
+    cache: &mut super::SizeCache,
+    output: &mut impl super::EncodeSink,
+) {
+    put_varint(tag, output);
+    put_varint(u64::from(cache.consume_next()), output);
+}
+
 struct WriterSink<'a, S: super::EncodeSink>(&'a mut S);
 
 impl<S: super::EncodeSink> super::indexed_wire::WriteSink for WriterSink<'_, S> {

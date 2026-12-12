@@ -66,7 +66,7 @@ Comments carry the *why* of a decision, at the single point where it is made. Re
 ## Working guides
 
 - `agent_docs/architecture.md`: layers, protocol types, ownership and durability.
-- `agent_docs/testing.md`: local/CI checks, E2E, layout budgets and captures.
+- [Testing](agent_docs/testing.md) covers local and CI checks, E2E and captures. For hot paths, [compare CPU, allocations, retained memory and linked size](agent_docs/testing.md#checking-hot-paths).
 - `agent_docs/support.md`: target, feature, runtime and storage qualification.
 - `agent_docs/codegen.md`: generated files, feature graphs and build policy.
 - `agent_docs/observability.md`: counters, reports, tracing and measurement scope.

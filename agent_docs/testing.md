@@ -48,9 +48,38 @@ receive layout audit is `audit_receive_future_and_struct_layouts`; run it with
 `examples/receive_footprint.rs` for CPU and requested-heap measurements.
 `benches/connected_idle.md` describes connected retention measurement.
 
-For async memory changes, test the concrete inner future and its first-poll
-allocations. Keep the download admission, retained-buffer and cancellation tests.
-Use `appstate_prefetch` for native prefetch timing; simulation omits syscall time.
+## Checking hot paths
+
+Start with the caller that pays the cost. Record the base commit and run the same
+fixture on both revisions with the same toolchain, target, features, profile,
+allocator settings and input sizes. Check that both runs finish the same work,
+including delivered messages, recipient coverage and durable writes.
+
+- **CPU.** Compare individual CodSpeed rows in the same instrument. Simulation
+  excludes syscall time. For I/O or scheduling changes, alternate native runs on
+  the same host and compare medians and spread. Run benchmarks separately from
+  builds and other profilers. Use `appstate_prefetch` for native prefetch timing.
+- **Allocations.** Check allocation count, total bytes allocated and peak live
+  bytes per operation. Removing a box can enlarge the enclosing future on every
+  call. Measure both the inner and outer futures and their first-poll allocations.
+  Scope temporary buffers and contexts to their last use before an `.await`.
+  Random padding can shift ciphertext buffers by a whole block per device.
+  Repeat the run and compare allocation sizes at the same fan-out and wire length.
+  Keep the download admission, retained-buffer and cancellation tests.
+- **Retention.** A small per-chat or per-device cache can dominate a busy client.
+  Measure after activity and again at idle with matching concurrency and cache
+  occupancy. Use the [retention probe](#session-replay-and-connected-retention)
+  and distinguish heap from [process memory](observability.md).
+- **Binary size.** Check the [linked demo](#layout-and-binary-budgets) after
+  changing generated code, generic helpers or inlining. Report both stripped
+  bytes and `.text`. A smaller function can move code into its callers.
+
+For shared code, include a workload that could pay for the optimization.
+For example, pair sparse text with media, nested messages and packed lists in
+`protobuf_benchmark`. Check the client impact in `client_dm_send` and
+`client_group_send`. Measure warm sends separately from key redistribution.
+If a case slows down repeatedly, isolate the cause before accepting the change.
+Put the before/after numbers, units, commands and measurement limits in the PR.
 
 ## Layout and binary budgets
 
