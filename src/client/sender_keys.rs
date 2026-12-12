@@ -133,6 +133,16 @@ impl Client {
         group_jid: &str,
         device_jids: &[Jid],
     ) -> Result<(), wacore::store::error::StoreError> {
+        // Serialized with sends and ack marking under the distribution lock:
+        // a cold mark landing between an ack's epoch check and its warm
+        // writes would be overwritten by the older ack.
+        let _distribution_guard = match group_jid.parse::<Jid>() {
+            Ok(group) => Some(self.group_distribution_lock(&group).await),
+            Err(_) => None,
+        };
+        if group_jid == Jid::status_broadcast().to_string() {
+            self.response_waiters_guard().bump_status_forget_epoch();
+        }
         self.set_sender_key_status_for_devices(group_jid, device_jids, false, true)
             .await?;
         Ok(())
@@ -393,6 +403,26 @@ impl Client {
             Some(error) => Err(error.into()),
             None => self.reset_sender_key_device_tracking(group_id).await,
         }
+    }
+
+    /// Identity of our current sending chain for `group_id` under `own_jid`,
+    /// or `None` when no chain is stored. Lets a deferred delivery mark prove
+    /// it still belongs to the chain that was distributed.
+    pub(crate) async fn own_sender_chain(
+        &self,
+        group_id: &str,
+        own_jid: &Jid,
+    ) -> Option<wacore::send::SenderChainIdentity> {
+        use wacore::libsignal::store::sender_key_name::SenderKeyName;
+        use wacore::types::jid::JidExt;
+        let name = SenderKeyName::from_parts(group_id, own_jid.to_protocol_address().as_str());
+        let snapshot = self.persistence_manager.get_device_snapshot();
+        let record = self
+            .signal_cache
+            .get_sender_key(&name, &*snapshot.backend)
+            .await
+            .ok()??;
+        wacore::send::SenderChainIdentity::from_record(&record)
     }
 
     #[cfg(test)]

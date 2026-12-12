@@ -2461,7 +2461,7 @@ mod group_retry {
     async fn invalid_retry_identity_is_rejected_before_ratchet_advance() {
         let cases = [
             ("", 1, "message ID"),
-            ("retry-count-zero", 0, "retry count"),
+            ("retry-count-over-max", 255, "retry count"),
             (
                 "retry-count-max",
                 crate::protocol::retry::MAX_RETRY_COUNT,
@@ -4998,6 +4998,157 @@ mod mark_full_distribution_list {
             marked.contains(&b_companion.to_string()),
             "the companion keeps the markHasSenderKey(x, M) rule; only the primary \
              is held back, mirroring getKeyDistributionMsg's isPrimaryDevice gate"
+        );
+    }
+
+    /// The send-level half of the primary gate: a primary that cannot
+    /// receive its SKDM fails the whole prepare, typed, instead of the
+    /// stanza going out undecipherable for that user — and it keeps failing
+    /// on the next attempt rather than being quietly treated as warm.
+    #[tokio::test]
+    async fn primary_required_fails_the_send_when_a_primary_gets_no_skdm() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let own_jid: Jid = "559900000000@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "100000000000000@lid".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+        let b_companion: Jid = "559933334444:12@s.whatsapp.net".parse().unwrap();
+
+        let (mut ss, mut is) = established_stores(&a).await;
+        let mut sks = MemSenderKeyStore::default();
+        let mut pks = UnusedPreKeyStore;
+        let spks = UnusedSignedPreKeyStore;
+        let mut stores = SignalStores {
+            sender_key_store: &mut sks,
+            session_store: &mut ss,
+            identity_store: &mut is,
+            prekey_store: &mut pks,
+            signed_prekey_store: &spks,
+        };
+        let resolver = MockSendContextResolver::new();
+        let group_info = GroupRoutingInfo::new(
+            vec![own_jid.to_non_ad(), a.to_non_ad(), b_primary.to_non_ad()],
+            AddressingMode::Pn,
+        );
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+
+        for attempt in 0..2 {
+            let result = prepare_group_stanza(
+                &TokioTestRuntime,
+                &mut stores,
+                &resolver,
+                GroupStanzaRequest {
+                    group: &group_info,
+                    own_jid: &own_jid,
+                    own_lid: &own_lid,
+                    account: None,
+                    to: &group,
+                    message: &msg,
+                    message_id: "PRIMARYREQUIRED",
+                    force_distribution: false,
+                    distribution_targets: Some(vec![
+                        a.clone(),
+                        b_primary.clone(),
+                        b_companion.clone(),
+                    ]),
+                    distribution_policy: SenderKeyDistributionPolicy::PrimaryRequired,
+                    phash_devices: None,
+                    edit: None,
+                    extra_nodes: &[],
+                    pre_encoded: None,
+                },
+            )
+            .await;
+            let Err(error) = result else {
+                panic!("attempt {attempt}: an unkeyed primary must fail the send");
+            };
+            let GroupStanzaError::RequiredDistribution(failure) = &error else {
+                panic!("attempt {attempt}: the failure stays typed for stale-user repair: {error}");
+            };
+            assert!(
+                matches!(
+                    failure.cause(),
+                    RequiredDistributionCause::PrimaryIncomplete {
+                        encrypted: 1,
+                        required: 2
+                    }
+                ),
+                "attempt {attempt}: the cause names the primary shortfall: {}",
+                failure.cause()
+            );
+        }
+    }
+
+    /// The other half: a companion's failure alone does not fail the send,
+    /// and the companion keeps its markHasSenderKey marking.
+    #[tokio::test]
+    async fn primary_required_lets_a_failed_companion_through() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let own_jid: Jid = "559900000000@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "100000000000000@lid".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+        let b_companion: Jid = "559933334444:12@s.whatsapp.net".parse().unwrap();
+
+        let (mut ss, mut is) = established_stores_for(&[&a, &b_primary]).await;
+        let mut sks = MemSenderKeyStore::default();
+        let mut pks = UnusedPreKeyStore;
+        let spks = UnusedSignedPreKeyStore;
+        let mut stores = SignalStores {
+            sender_key_store: &mut sks,
+            session_store: &mut ss,
+            identity_store: &mut is,
+            prekey_store: &mut pks,
+            signed_prekey_store: &spks,
+        };
+        let resolver = MockSendContextResolver::new();
+        let group_info = GroupRoutingInfo::new(
+            vec![own_jid.to_non_ad(), a.to_non_ad(), b_primary.to_non_ad()],
+            AddressingMode::Pn,
+        );
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+
+        let prepared = prepare_group_stanza(
+            &TokioTestRuntime,
+            &mut stores,
+            &resolver,
+            GroupStanzaRequest {
+                group: &group_info,
+                own_jid: &own_jid,
+                own_lid: &own_lid,
+                account: None,
+                to: &group,
+                message: &msg,
+                message_id: "COMPANIONONLY",
+                force_distribution: false,
+                distribution_targets: Some(vec![a.clone(), b_primary.clone(), b_companion.clone()]),
+                distribution_policy: SenderKeyDistributionPolicy::PrimaryRequired,
+                phash_devices: None,
+                edit: None,
+                extra_nodes: &[],
+                pre_encoded: None,
+            },
+        )
+        .await
+        .expect("a companion failure alone must not fail the send");
+
+        let marked: HashSet<String> = prepared
+            .skdm_devices
+            .iter()
+            .map(|j| j.to_string())
+            .collect();
+        assert!(marked.contains(&b_primary.to_string()));
+        assert!(
+            marked.contains(&b_companion.to_string()),
+            "the failed companion keeps its marking, as in WA Web"
         );
     }
 
@@ -8072,6 +8223,46 @@ mod local_identity_change_on_send {
                 encrypted, devices,
                 "every device gets its own session address"
             );
+        }
+
+        #[tokio::test]
+        async fn chunked_ciphertexts_keep_their_wire_jids_after_a_failed_encrypt() {
+            use crate::libsignal::protocol::PreKeySignalMessage;
+
+            // Uneven chunks, with a missing session immediately before a LID upgrade.
+            let devices: Vec<_> = (0..35)
+                .map(|i| Jid::pn_device(format!("1555000{i:04}"), 0))
+                .collect();
+            let lid = Jid::lid_device("100000000000001", 0);
+            let resolver =
+                MockSendContextResolver::new().with_phone_to_lid(&devices[1].user, &lid.user);
+            let mut sessions = devices[1..].to_vec();
+            sessions[0] = lid;
+            let (mut store, mut identity) = stores_with_sessions(&sessions).await;
+            let mut expected = HashMap::new();
+            for (device, session) in devices[1..].iter().zip(&sessions) {
+                let record = store
+                    .load_session(&session.to_protocol_address())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                expected.insert(device, record.alice_base_key().unwrap());
+            }
+
+            let raw = fan_out_one_plan(&devices, &resolver, &mut store, &mut identity, None).await;
+
+            assert_eq!(
+                raw.unkeyed_at_encrypt, 0,
+                "setup already counted the missing session"
+            );
+            for one in raw.devices {
+                let message = PreKeySignalMessage::try_from(one.ciphertext.as_slice()).unwrap();
+                assert_eq!(
+                    expected.remove(&one.device_jid).unwrap(),
+                    message.base_key().serialize()
+                );
+            }
+            assert!(expected.is_empty());
         }
 
         /// An empty device list has nothing to name: the plan still carries a

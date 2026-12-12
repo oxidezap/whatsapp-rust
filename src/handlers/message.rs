@@ -284,7 +284,6 @@ async fn process_queued(
     QueuedChatMessage {
         shutdown,
         node: msg_node,
-        lane_liveness, // Prevents capacity eviction until processing finishes.
         work,
         mut offline,
     }: QueuedChatMessage,
@@ -302,9 +301,8 @@ async fn process_queued(
     // backlog would stop reporting the single pathological message
     // this guard exists to catch.
     let start = client.runtime.monotonic_time();
-    // Classification can drop the parsed node before its heavy processing
-    // finishes. Keep this admission charged until the whole handler completes;
-    // escaped slices independently retain the same charge for longer.
+    // The retained bytes own both the lane pin and its byte leases. Keep them
+    // through dispatch even if classification drops the parsed node early.
     let _backing = msg_node.backing_bytes();
     if msg_node.tag() == StanzaTag::Notification.as_str() {
         client
@@ -330,7 +328,6 @@ async fn process_queued(
             MAX_MESSAGE_DELAY_MS / 1000
         );
     }
-    drop(lane_liveness);
     drop(work);
     // Last, once the handler is done asking anything of the client: the
     // resume may only request more backlog for what this lane has finished.
@@ -481,7 +478,6 @@ mod tests {
             QueuedChatMessage {
                 node,
                 shutdown: client.connection_shutdown_signal(),
-                lane_liveness: Arc::new(async_lock::Mutex::new(())),
                 work: None,
                 offline: Some(offline),
             },
@@ -650,12 +646,10 @@ mod tests {
         }
     }
 
-    // Exact and width independent: node, shutdown, lane liveness, drain guard
-    // and the resume-admission guard (one word through its Arc's niche).
-    // Rebaseline per [layout asserts](../../agent_docs/testing.md).
+    // Node, shutdown, drain guard and resume admission.
     #[test]
-    fn queued_chat_message_keeps_five_handles() {
-        assert_eq!(size_of::<QueuedChatMessage>(), 5 * size_of::<usize>());
+    fn queued_chat_message_keeps_four_handles() {
+        assert_eq!(size_of::<QueuedChatMessage>(), 4 * size_of::<usize>());
     }
 
     #[cfg(feature = "bench-harness")]
@@ -762,7 +756,6 @@ mod tests {
         let queued = QueuedChatMessage {
             shutdown: wacore::runtime::ShutdownSignal::never(),
             node: Arc::clone(&dummy_node),
-            lane_liveness: Arc::new(async_lock::Mutex::new(())),
             work: None,
             offline: None,
         };
@@ -1031,7 +1024,6 @@ mod tests {
                 QueuedChatMessage {
                     node,
                     shutdown: client.connection_shutdown_signal(),
-                    lane_liveness: Arc::new(async_lock::Mutex::new(())),
                     work: None,
                     offline: None,
                 },

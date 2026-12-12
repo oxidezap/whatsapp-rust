@@ -2148,8 +2148,6 @@ impl Client {
             .message_context_info
             .is_unset()
             .then(|| std::sync::Arc::new(waproto::codec::message_to_vec(&message)));
-        self.add_recent_message(&to, &request_id, &message, shared_content.clone())
-            .await;
 
         let device_store_arc = self.persistence_manager.clone();
         let to_str = to.to_string();
@@ -2236,7 +2234,7 @@ impl Client {
                 message_id: &request_id,
                 force_distribution: force_skdm,
                 distribution_targets: skdm_target_devices,
-                distribution_policy: wacore::send::SenderKeyDistributionPolicy::BestEffort,
+                distribution_policy: wacore::send::SenderKeyDistributionPolicy::PrimaryRequired,
                 phash_devices: None,
                 edit: None,
                 extra_nodes: &extra_stanza_nodes,
@@ -2257,7 +2255,7 @@ impl Client {
                         self.signal_adapter_from(device_store_arc.clone());
                     let mut stores_retry = store_adapter_retry.as_signal_stores();
 
-                    wacore::send::prepare_group_stanza(
+                    match wacore::send::prepare_group_stanza(
                         &*self.runtime,
                         &mut stores_retry,
                         self,
@@ -2272,15 +2270,26 @@ impl Client {
                             force_distribution: true,
                             distribution_targets: None,
                             distribution_policy:
-                                wacore::send::SenderKeyDistributionPolicy::BestEffort,
+                                wacore::send::SenderKeyDistributionPolicy::PrimaryRequired,
                             phash_devices: None,
                             edit: None,
                             extra_nodes: &extra_stanza_nodes,
                             pre_encoded: shared_content.as_deref().map(Vec::as_slice),
                         },
                     )
-                    .await?
+                    .await
+                    {
+                        Ok(prepared) => prepared,
+                        Err(retry_error) => {
+                            drop(distribution_guard);
+                            self.invalidate_stale_after_distribution_failure(&retry_error)
+                                .await;
+                            return Err(retry_error.into());
+                        }
+                    }
                 } else {
+                    drop(distribution_guard);
+                    self.invalidate_stale_after_distribution_failure(&e).await;
                     return Err(e.into());
                 }
             }
@@ -2299,28 +2308,43 @@ impl Client {
             .await?;
         let stanza = pending_stanza.confirm(confirmation).into_payload();
 
-        let ack = stanza
-            .attrs()
-            .optional_string("phash")
-            .map(|s| wacore_binary::CompactString::from(s.as_ref()));
-        if let Some(phash) = ack.clone() {
-            self.register_phash_waiter(&request_id, phash, to.clone(), true, None, Vec::new());
+        // Status carries no phash; the ack itself settles the SKDM marking.
+        // Registered before the write so an ack racing send_node is not
+        // missed, and only when this stanza distributes, so a warm send
+        // retains no waiter.
+        // Read under the distribution guard, so the chain captured here is
+        // the one this stanza distributed; without it there is nothing safe
+        // to mark later and the recipients simply stay cold.
+        let distributed_chain = if prepared.skdm_devices.is_empty() {
+            None
+        } else {
+            self.own_sender_chain(&to_str, own_lid).await
+        };
+        let awaiting_skdm_ack = distributed_chain.is_some();
+        if let Some(chain) = distributed_chain
+            && !self.register_status_skdm_waiter(
+                &request_id,
+                prepared.skdm_devices,
+                chain,
+                topology_generation,
+                std::sync::Arc::new(group_info),
+            )
+        {
+            return Err(SendError::InvalidRequest(
+                "status message ID is already pending an ack".into(),
+            ));
         }
+        // Published only once the id is reserved: a rejected duplicate must
+        // not replace the pending send's retry record.
+        self.add_recent_message(&to, &request_id, &message, shared_content.clone())
+            .await;
 
         if let Err(e) = self.send_node(stanza).await {
-            if ack.is_some() {
+            if awaiting_skdm_ack {
                 self.response_waiters_guard().remove(&request_id);
             }
             return Err(e.into());
         }
-
-        self.update_sender_key_devices(
-            &to_str,
-            &prepared.skdm_devices,
-            topology_generation,
-            Some(&group_info),
-        )
-        .await;
         drop(distribution_guard);
 
         for user in &prepared.stale_device_users {
@@ -2639,6 +2663,22 @@ impl Client {
     /// The `all_resolved_devices` parameter carries the exact device list resolved
     /// for the stanza, avoiding a redundant `resolve_devices` call and preventing
     /// the clear-then-fail race where a transient resolver failure leaves the map empty.
+    /// A distribution failure that named stale (406) users must still
+    /// invalidate them, or the next send resolves the same dead primary and
+    /// fails the same way. The success path does this from
+    /// `PreparedGroupStanza::stale_device_users`; the typed failure carries
+    /// the same list for exactly this.
+    async fn invalidate_stale_after_distribution_failure(
+        &self,
+        error: &wacore::send::GroupStanzaError,
+    ) {
+        if let wacore::send::GroupStanzaError::RequiredDistribution(failure) = error {
+            for user in failure.stale_device_users() {
+                self.invalidate_device_cache(user).await;
+            }
+        }
+    }
+
     /// Mark devices as `has_key=true` after successful SKDM distribution.
     ///
     /// Excludes our own devices (`exclude_own_devices=true`), mirroring WA Web's
@@ -2799,33 +2839,10 @@ impl Client {
                 self.invalidate_device_cache(&own_pn.user).await;
             }
         }
-        let jid_str = jid.to_string();
         // Group repair preserves sender keys and replaces device rows only after refresh.
-        let mut flush_fallback = false;
-        if jid.is_status_broadcast() {
-            let distribution_guard = self.group_distribution_lock(jid).await;
-            if let Err(e) = self.reset_sender_key_device_tracking(&jid_str).await {
-                log::warn!(
-                    "phash mismatch: clear_sender_key_devices failed: {e} — \
-                     deleting own sender key as fallback to force redistribution"
-                );
-                use wacore::libsignal::store::sender_key_name::SenderKeyName;
-                use wacore::types::jid::JidExt;
-                let snapshot = self.persistence_manager.get_device_snapshot();
-                for own in snapshot.lid.iter().chain(snapshot.pn.iter()) {
-                    let sk =
-                        SenderKeyName::from_parts(&jid_str, own.to_protocol_address().as_str());
-                    self.signal_cache.delete_sender_key(sk.cache_key()).await;
-                }
-                flush_fallback = true;
-            }
-            drop(distribution_guard);
-        } else if !jid.is_group() {
-            self.sender_key_device_cache.invalidate(&jid_str).await;
-        }
-        if flush_fallback {
-            let _ = self
-                .flush_signal_cache_batch_safe_logged("phash-mismatch-fallback", None)
+        if !jid.is_group() {
+            self.sender_key_device_cache
+                .invalidate(&jid.to_string())
                 .await;
         }
         if invalidate_group_cache && !jid.is_group() {
@@ -4069,7 +4086,6 @@ impl Client {
                     .await;
             }
 
-            let device_store_arc = self.persistence_manager.clone();
             let to_str = to.to_string();
 
             let (own_sending_jid, _) = match group_info.addressing_mode {
@@ -4160,10 +4176,6 @@ impl Client {
                     distribution_guard = None;
                 }
             }
-
-            let mut store_adapter = self.signal_adapter_from(device_store_arc.clone());
-
-            let mut stores = store_adapter.as_signal_stores();
 
             // Determine which devices need SKDM distribution using the unified
             // per-device sender key map (matches WA Web's participant.senderKey Map).
@@ -4301,6 +4313,8 @@ impl Client {
                     targets
                 }
             };
+            let mut store_adapter = self.signal_adapter();
+            let mut stores = store_adapter.as_signal_stores();
             match wacore::send::prepare_group_stanza_with_expected_chain(
                 &*self.runtime,
                 &mut stores,
@@ -4315,7 +4329,7 @@ impl Client {
                     message_id: request_id,
                     force_distribution: force_skdm,
                     distribution_targets: Some(skdm_target_devices),
-                    distribution_policy: wacore::send::SenderKeyDistributionPolicy::BestEffort,
+                    distribution_policy: wacore::send::SenderKeyDistributionPolicy::PrimaryRequired,
                     phash_devices: Some(&addressed),
                     edit: edit.as_ref(),
                     extra_nodes: extra_stanza_nodes,
@@ -4396,14 +4410,10 @@ impl Client {
                             }
                         };
 
-                        let mut store_adapter_retry =
-                            self.signal_adapter_from(device_store_arc.clone());
-                        let mut stores_retry = store_adapter_retry.as_signal_stores();
-
                         let retry_prepared =
                             wacore::send::prepare_group_stanza_with_expected_chain(
                                 &*self.runtime,
-                                &mut stores_retry,
+                                &mut stores,
                                 self,
                                 wacore::send::GroupStanzaRequest {
                                     group: &group_info,
@@ -4416,7 +4426,7 @@ impl Client {
                                     force_distribution: retry_force,
                                     distribution_targets: retry_targets,
                                     distribution_policy:
-                                        wacore::send::SenderKeyDistributionPolicy::BestEffort,
+                                        wacore::send::SenderKeyDistributionPolicy::PrimaryRequired,
                                     phash_devices: Some(&retry_addressed),
                                     edit: edit.as_ref(),
                                     extra_nodes: extra_stanza_nodes,
@@ -4427,7 +4437,16 @@ impl Client {
                                 // distributes to the full addressed set.
                                 (!retry_force).then_some(recreated_chain).flatten(),
                             )
-                            .await?;
+                            .await;
+                        let retry_prepared = match retry_prepared {
+                            Ok(prepared) => prepared,
+                            Err(retry_error) => {
+                                drop(distribution_guard);
+                                self.invalidate_stale_after_distribution_failure(&retry_error)
+                                    .await;
+                                return Err(retry_error.into());
+                            }
+                        };
 
                         skdm_update = Some(SkdmUpdate {
                             topology_generation,
@@ -4442,6 +4461,8 @@ impl Client {
                         group_devices = Some(retry_addressed);
                         retry_prepared.node
                     } else {
+                        drop(distribution_guard);
+                        self.invalidate_stale_after_distribution_failure(&e).await;
                         return Err(e.into());
                     }
                 }
@@ -5760,6 +5781,283 @@ mod tests {
             .await
             .expect("status send must resume")
             .expect("status task");
+    }
+
+    /// A status client whose one recipient can receive an SKDM without a
+    /// single IQ: LID mapping, device list and pairwise session all seeded.
+    async fn status_skdm_client() -> (Arc<Client>, Jid) {
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        let own_pn: Jid = "5511000000001@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "100000000000001@lid".parse().unwrap();
+        let recipient_pn: Jid = "5511000000010@s.whatsapp.net".parse().unwrap();
+        let recipient: Jid = "200000000000010@lid".parse().unwrap();
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetAccount(Some(peer_test_account_proto())))
+            .await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(Some(own_pn.clone())))
+            .await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(own_lid.clone())))
+            .await;
+        for (lid, pn) in [(&own_lid, &own_pn), (&recipient, &recipient_pn)] {
+            client
+                .add_lid_pn_mapping(
+                    &lid.user,
+                    &pn.user,
+                    crate::lid_pn_cache::LearningSource::Usync,
+                )
+                .await
+                .expect("seed lid-pn mapping");
+            client
+                .device_registry_cache
+                .raw_insert_for_tests(
+                    Arc::from(pn.user.as_str()),
+                    Arc::new(DeviceListRecord {
+                        user: pn.user.as_str().into(),
+                        devices: [DeviceInfo::new(0, None)].into(),
+                        timestamp: wacore::time::now_secs(),
+                        phash: None,
+                        raw_id: None,
+                    }),
+                )
+                .await;
+        }
+        crate::test_utils::seed_peer_session(&client, &recipient).await;
+        (client, recipient)
+    }
+
+    async fn status_recipient_has_key(client: &Arc<Client>, recipient: &Jid) -> Option<bool> {
+        let rows = client
+            .persistence_manager
+            .get_sender_key_devices(&Jid::status_broadcast().to_string())
+            .await
+            .unwrap();
+        crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&rows)
+            .device_has_key(&recipient.user, 0)
+    }
+
+    fn deliver_status_ack(client: &Arc<Client>, message_id: &str, error: Option<&str>) -> bool {
+        let mut builder = NodeBuilder::new("ack")
+            .attr("class", "message")
+            .attr("id", message_id)
+            .attr("from", "status@broadcast");
+        if let Some(error) = error {
+            builder = builder.attr("error", error);
+        }
+        client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&builder.build()))
+    }
+
+    /// WA Web marks status recipients only after the ack
+    /// (`markStatusHasSenderKey` follows the awaited send), so a stanza the
+    /// server has not answered yet must leave them cold, and the ack is what
+    /// warms them. A second, warm status then retains no waiter at all.
+    #[tokio::test]
+    async fn status_skdm_recipients_are_marked_only_on_ack() {
+        let (client, recipient) = status_skdm_client().await;
+        let result = client
+            .send_status_message(
+                wa::Message::text("status"),
+                std::slice::from_ref(&recipient),
+                crate::features::status::StatusSendOptions::default(),
+            )
+            .await
+            .expect("status send reaches the wire");
+
+        assert_ne!(
+            status_recipient_has_key(&client, &recipient).await,
+            Some(true),
+            "the write alone must not mark the recipient warm"
+        );
+        assert!(
+            deliver_status_ack(&client, result.message_id.as_str(), None),
+            "the status waiter claims its ack"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while status_recipient_has_key(&client, &recipient).await != Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a clean ack must mark the recipient warm"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        client
+            .send_status_message(
+                wa::Message::text("status again"),
+                std::slice::from_ref(&recipient),
+                crate::features::status::StatusSendOptions::default(),
+            )
+            .await
+            .expect("warm status send reaches the wire");
+        assert!(
+            client.response_waiters_guard().is_empty(),
+            "a warm status distributes nothing and retains no waiter"
+        );
+    }
+
+    /// A nacked status stanza delivered no SKDM, so its recipients stay cold
+    /// and the next status redistributes to them instead of skipping them as
+    /// warm forever.
+    #[tokio::test]
+    async fn a_nacked_status_leaves_recipients_cold_for_the_next_send() {
+        let (client, recipient) = status_skdm_client().await;
+        let result = client
+            .send_status_message(
+                wa::Message::text("status"),
+                std::slice::from_ref(&recipient),
+                crate::features::status::StatusSendOptions::default(),
+            )
+            .await
+            .expect("status send reaches the wire");
+        assert!(deliver_status_ack(
+            &client,
+            result.message_id.as_str(),
+            Some("479")
+        ));
+        tokio::task::yield_now().await;
+        assert_ne!(
+            status_recipient_has_key(&client, &recipient).await,
+            Some(true),
+            "a nack must not mark the recipient warm"
+        );
+
+        let retry = client
+            .send_status_message(
+                wa::Message::text("status retry"),
+                std::slice::from_ref(&recipient),
+                crate::features::status::StatusSendOptions::default(),
+            )
+            .await
+            .expect("second status send reaches the wire");
+        assert!(
+            deliver_status_ack(&client, retry.message_id.as_str(), None),
+            "the redistributing send registers its own waiter"
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while status_recipient_has_key(&client, &recipient).await != Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the acked redistribution marks the recipient warm"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A rotation while the ack is in flight replaces the chain the
+    /// recipients received; the delayed ack must not mark them warm for the
+    /// replacement key, or no later status would redistribute to them.
+    #[tokio::test]
+    async fn a_status_ack_after_rotation_does_not_mark_recipients_warm() {
+        let (client, recipient) = status_skdm_client().await;
+        let result = client
+            .send_status_message(
+                wa::Message::text("status"),
+                std::slice::from_ref(&recipient),
+                crate::features::status::StatusSendOptions::default(),
+            )
+            .await
+            .expect("status send reaches the wire");
+
+        client
+            .force_rotate_own_sender_key(&Jid::status_broadcast())
+            .await;
+        assert!(deliver_status_ack(
+            &client,
+            result.message_id.as_str(),
+            None
+        ));
+        tokio::task::yield_now().await;
+        assert_ne!(
+            status_recipient_has_key(&client, &recipient).await,
+            Some(true),
+            "an ack for the retired chain must not warm the replacement"
+        );
+
+        let retry = client
+            .send_status_message(
+                wa::Message::text("status retry"),
+                std::slice::from_ref(&recipient),
+                crate::features::status::StatusSendOptions::default(),
+            )
+            .await
+            .expect("second status send reaches the wire");
+        assert!(deliver_status_ack(&client, retry.message_id.as_str(), None));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while status_recipient_has_key(&client, &recipient).await != Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the acked redistribution of the new chain marks the recipient warm"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// A second status reusing a pending explicit id must not replace the
+    /// first send's ack waiter: one ack cannot settle both markings.
+    #[tokio::test]
+    async fn a_duplicate_pending_status_id_is_refused_before_the_write() {
+        let (client, recipient) = status_skdm_client().await;
+        let options = || {
+            crate::features::status::StatusSendOptions::default()
+                .with_message_id(crate::MessageId::try_from("DUP-STATUS-ID".to_string()).unwrap())
+        };
+        client
+            .send_status_message(
+                wa::Message::text("status"),
+                std::slice::from_ref(&recipient),
+                options(),
+            )
+            .await
+            .expect("first status send reaches the wire");
+        let err = client
+            .send_status_message(
+                wa::Message::text("status again"),
+                std::slice::from_ref(&recipient),
+                options(),
+            )
+            .await
+            .expect_err("duplicate pending id must be refused");
+        assert!(matches!(err, SendError::InvalidRequest(_)), "{err:?}");
+    }
+
+    /// A retry receipt after the write marks the recipient cold for repair;
+    /// the delayed ack of that same stanza must not overwrite the forget.
+    #[tokio::test]
+    async fn a_status_ack_after_retry_forget_does_not_mark_recipients_warm() {
+        let (client, recipient) = status_skdm_client().await;
+        let result = client
+            .send_status_message(
+                wa::Message::text("status"),
+                std::slice::from_ref(&recipient),
+                crate::features::status::StatusSendOptions::default(),
+            )
+            .await
+            .expect("status send reaches the wire");
+        client
+            .mark_forget_sender_key(
+                &Jid::status_broadcast().to_string(),
+                std::slice::from_ref(&recipient),
+            )
+            .await
+            .expect("forget lands");
+        assert!(deliver_status_ack(
+            &client,
+            result.message_id.as_str(),
+            None
+        ));
+        tokio::task::yield_now().await;
+        assert_ne!(
+            status_recipient_has_key(&client, &recipient).await,
+            Some(true),
+            "the older ack must preserve the retry-forget state"
+        );
     }
 
     // A logged-out send goes through send_message_impl, whose internal

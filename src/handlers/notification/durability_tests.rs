@@ -1431,6 +1431,15 @@ async fn test_group_settings_notifications_do_not_invalidate_cache() {
 
 #[tokio::test]
 async fn test_add_and_remove_patch_inplace_on_cold_cache() {
+    check_cold_participant_patch("add").await;
+}
+
+#[tokio::test]
+async fn promote_and_remove_patch_in_place_on_cold_cache() {
+    check_cold_participant_patch("promote").await;
+}
+
+async fn check_cold_participant_patch(action: &'static str) {
     use wacore::client::context::GroupRoutingInfo;
     use wacore::types::message::AddressingMode;
 
@@ -1451,20 +1460,9 @@ async fn test_add_and_remove_patch_inplace_on_cold_cache() {
         .unwrap();
     assert!(client.get_group_cache().get(&group).await.is_none());
 
-    // Send <add> notification for p2
-    let add_notif = NodeBuilder::new("notification")
-        .attr("type", "w:gp2")
-        .attr("from", GROUP)
-        .attr("id", "add-p2")
-        .attr("t", "1773519041")
-        .children([NodeBuilder::new("add")
-            .children([NodeBuilder::new("participant")
-                .attr("jid", p2.to_string())
-                .build()])
-            .build()])
-        .build();
-
-    client.process_node(node_to_owned_ref(&add_notif)).await;
+    client
+        .process_node(Arc::new(participant_notification("patch-p2", action)))
+        .await;
 
     // Must have loaded from SQLite, patched p2, and saved to SQLite & cache!
     let cached = client
@@ -1490,20 +1488,9 @@ async fn test_add_and_remove_patch_inplace_on_cold_cache() {
     client.get_group_cache().invalidate(&group).await;
     assert!(client.get_group_cache().get(&group).await.is_none());
 
-    // Send <remove> notification for p2
-    let remove_notif = NodeBuilder::new("notification")
-        .attr("type", "w:gp2")
-        .attr("from", GROUP)
-        .attr("id", "remove-p2")
-        .attr("t", "1773519042")
-        .children([NodeBuilder::new("remove")
-            .children([NodeBuilder::new("participant")
-                .attr("jid", p2.to_string())
-                .build()])
-            .build()])
-        .build();
-
-    client.process_node(node_to_owned_ref(&remove_notif)).await;
+    client
+        .process_node(Arc::new(participant_notification("remove-p2", "remove")))
+        .await;
 
     let cached = client
         .get_group_cache()

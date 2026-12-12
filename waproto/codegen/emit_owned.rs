@@ -5,6 +5,7 @@ use heck::{ToSnakeCase, ToUpperCamelCase};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const RT: &str = "crate::protobuf";
+const WIDE_MESSAGE_FIELDS: usize = 64;
 
 #[derive(Default)]
 pub(crate) struct Module {
@@ -951,19 +952,9 @@ impl<'a> Emitter<'a> {
         });
         let mutable = if fields.is_empty() { "" } else { "mut " };
         out.push_str(&format!("impl {RT}::Message for {name}{{{inline_attr}fn compute_size(&self,cache:&mut {RT}::SizeCache)->u32{{let {mutable}size=0u64;let _=&cache;"));
-        for field in &fields {
-            out.push_str(&self.encode_field(field, false));
-            out.push('\n');
-        }
+        self.encode_fields(&mut out, &fields, |field| self.encode_field(field, false));
         out.push_str(&format!("{RT}::saturate_size(size)}}\nfn write_to(&self,cache:&mut {RT}::SizeCache,output:&mut impl {RT}::EncodeSink){{let _=&cache;let _=&output;"));
-        if let Some(grouped) = self.grouped_writer(&fields, false) {
-            out.push_str(&grouped);
-        } else {
-            for field in &fields {
-                out.push_str(&self.encode_field(field, true));
-                out.push('\n');
-            }
-        }
+        self.encode_fields(&mut out, &fields, |field| self.encode_field(field, true));
         // Keeping this wide dispatch separate avoids a large stack frame on each decode.
         let inline = if message.full_name == ".whatsapp.SyncActionValue" {
             "#[inline(never)]"
@@ -1010,8 +1001,13 @@ impl<'a> Emitter<'a> {
         out.push_str("}}\n");
         out
     }
-    fn grouped_writer(&self, fields: &[&Field], view: bool) -> Option<String> {
-        if fields.len() < 64
+    fn encode_fields(
+        &self,
+        out: &mut String,
+        fields: &[&Field],
+        encode: impl Fn(&Field) -> String,
+    ) {
+        if fields.len() < WIDE_MESSAGE_FIELDS
             || !fields.iter().all(|field| {
                 matches!(
                     field.shape,
@@ -1023,10 +1019,15 @@ impl<'a> Emitter<'a> {
                 )
             })
         {
-            return None;
+            for field in fields {
+                out.push_str(&encode(field));
+                out.push('\n');
+            }
+            return;
         }
-        let mut out = String::new();
-        for group in fields.chunks(16) {
+        // Keep the sparse scan independent of the code for populated fields.
+        out.push_str("#[inline(never)] fn encode_group(emit:impl FnOnce()){emit()}\n");
+        for group in fields.chunks(8) {
             let conditions = group
                 .iter()
                 .map(|field| {
@@ -1045,18 +1046,13 @@ impl<'a> Emitter<'a> {
                 })
                 .collect::<Vec<_>>()
                 .join("|");
-            out.push_str(&format!("if {conditions}{{"));
+            out.push_str(&format!("if {conditions}{{encode_group(||{{"));
             for field in group {
-                out.push_str(&if view {
-                    self.view_encode_field(field, true)
-                } else {
-                    self.encode_field(field, true)
-                });
+                out.push_str(&encode(field));
                 out.push('\n');
             }
-            out.push_str("}\n");
+            out.push_str("});}\n");
         }
-        Some(out)
     }
 
     fn encode_field(&self, field: &Field, write: bool) -> String {
@@ -1128,7 +1124,18 @@ impl<'a> Emitter<'a> {
         } else {
             "v"
         };
-        let body = if write {
+        let body = if write
+            && matches!(
+                value,
+                ValueType::Message(_, MessageEncoding::LengthPrefixed)
+            )
+            && self.schema.message(field.owner).fields.len() >= WIDE_MESSAGE_FIELDS
+        {
+            let tag = (u64::from(number) << 3) | 2;
+            format!(
+                "{RT}::encoding::put_message_header({tag},cache,output);{RT}::Message::write_to({v},cache,output);"
+            )
+        } else if write {
             self.write_value(value, number, v)
         } else {
             self.size_value(value, number, v)
@@ -1992,19 +1999,13 @@ impl Emitter<'_> {
         });
         let mutable = if fields.is_empty() { "" } else { "mut " };
         out.push_str(&format!("impl<'a>{RT}::ViewEncode<'a> for {name}<'a>{{{inline_attr}fn compute_size(&self,cache:&mut {RT}::SizeCache)->u32{{let _=&cache;let {mutable}size=0u64;"));
-        for field in &fields {
-            out.push_str(&self.view_encode_field(field, false));
-            out.push('\n');
-        }
+        self.encode_fields(&mut out, &fields, |field| {
+            self.view_encode_field(field, false)
+        });
         out.push_str(&format!("{RT}::saturate_size(size)}}fn write_to(&self,cache:&mut {RT}::SizeCache,output:&mut impl {RT}::EncodeSink){{let _=&cache;let _=&output;"));
-        if let Some(grouped) = self.grouped_writer(&fields, true) {
-            out.push_str(&grouped);
-        } else {
-            for field in &fields {
-                out.push_str(&self.view_encode_field(field, true));
-                out.push('\n');
-            }
-        }
+        self.encode_fields(&mut out, &fields, |field| {
+            self.view_encode_field(field, true)
+        });
         out.push_str("}}\n");
         out.push_str(&self.owned_view_source(message, id, inline_attr));
         out

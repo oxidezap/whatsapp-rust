@@ -798,10 +798,16 @@ impl Client {
         // which on a reconnect-heavy month is a task per reconnect sitting on a
         // connection that no longer exists.
         //
-        // The shutdown arm deliberately does NOT complete the sync: completion
-        // is a claim about a live connection's backlog, and the timeout path
-        // below is the only place entitled to make it (behind the same
-        // generation guard it always had).
+        // Neither arm completes the sync: completion is a claim about a live
+        // connection's backlog, and only the end marker or the inactivity
+        // watchdog (`offline_resume`) is entitled to make it. This wait is a
+        // total-duration bound for its callers, not the drain's own deadline —
+        // WA Web's `OFFLINE_STANZA_TIMEOUT_MS` is an inactivity `ShiftTimer`
+        // that every offline stanza shifts, so a healthy drain of a large
+        // backlog runs well past 60s of wall time. Completing here used to
+        // truncate exactly that drain: aggregate receipts went out, further
+        // `offline_batch` continuations were refused, and the rest of the
+        // backlog stayed on the server until a future reconnect.
         let waited = wacore::runtime::timeout(&*self.runtime, timeout, async {
             futures::select! {
                 _ = offline_fut.fuse() => Wake::Sync,
@@ -811,7 +817,7 @@ impl Client {
         .await;
 
         match waited {
-            Ok(Wake::Sync) => return,
+            Ok(Wake::Sync) => {}
             Ok(Wake::ConnectionEnded) => {
                 log::debug!(
                     target: "Client/OfflineSync",
@@ -819,72 +825,27 @@ impl Client {
                     wait_generation,
                     self.connection_generation.load(Ordering::Acquire),
                 );
-                return;
             }
-            Err(_) => {}
-        }
-
-        // Guard: don't complete sync for a stale connection generation.
-        // A reconnect may have happened while we were waiting, making this
-        // timeout belong to the old connection.
-        if self.connection_generation.load(Ordering::Acquire) != wait_generation
-            || self.expected_session_disconnect(Ordering::Relaxed)
-        {
-            log::debug!(
-                target: "Client/OfflineSync",
-                "Offline sync timeout ignored: connection generation changed or disconnected",
-            );
-            return;
-        }
-
-        let processed = self
-            .offline_sync_metrics
-            .processed_messages
-            .load(Ordering::Acquire);
-        let expected = self
-            .offline_sync_metrics
-            .total_messages
-            .load(Ordering::Acquire);
-        log::warn!(
-            target: "Client/OfflineSync",
-            "Offline sync timed out after {:?} (processed {} of {} items); marking sync complete",
-            timeout,
-            processed,
-            expected,
-        );
-        self.complete_offline_sync_for_generation(
-            i32::try_from(processed).unwrap_or(i32::MAX),
-            wait_generation,
-        )
-        .await;
-        // The finisher runs as a spawned task; keep this helper's contract
-        // that live state is in place when it returns (callers start
-        // session/send work right after). Ticked so a reconnect or
-        // shutdown mid-commit cannot strand this waiter, and bounded by a
-        // second `timeout` window: when the marker-triggered finisher was
-        // ALREADY running and its tail commit/hook is stuck, the
-        // complete_offline_sync above started nothing, and an unbounded
-        // wait here would defeat this helper's whole point — callers
-        // proceed and the finisher keeps running in the background.
-        let deadline = self.runtime.monotonic_time() + timeout;
-        loop {
-            let listener = self.offline_sync_notifier.listen();
-            if self.offline_sync_completed.load(Ordering::Acquire)
-                || self.connection_generation.load(Ordering::Acquire) != wait_generation
-                || self.expected_session_disconnect(Ordering::Relaxed)
-            {
-                return;
-            }
-            if self.runtime.monotonic_time() >= deadline {
+            Err(_) => {
+                // Give up waiting, not on the drain: the end marker or the
+                // inactivity watchdog completes the sync whenever it settles,
+                // and continuations stay allowed meanwhile.
+                let processed = self
+                    .offline_sync_metrics
+                    .processed_messages
+                    .load(Ordering::Acquire);
+                let expected = self
+                    .offline_sync_metrics
+                    .total_messages
+                    .load(Ordering::Acquire);
                 log::warn!(
                     target: "Client/OfflineSync",
-                    "Drain finisher still running {:?} after the offline sync timeout; proceeding without it",
+                    "Offline sync still draining after {:?} (processed {} of {} items); proceeding without marking it complete",
                     timeout,
+                    processed,
+                    expected,
                 );
-                return;
             }
-            let _ =
-                wacore::runtime::timeout(&*self.runtime, Duration::from_secs(1), listener).await;
         }
     }
 

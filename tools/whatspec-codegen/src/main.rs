@@ -341,13 +341,6 @@ fn build(ir: &Ir, wa_version: &str) -> Result<Vec<Artifact>> {
 
     let appstate_generated = emit::appstate::generate(&appstate)?;
     let (mex_operations, mex_debug_shapes) = emit::mex::generate(&mex);
-    // Same `Generated` as schemas: both artifacts come from one IR pass,
-    // so one verb set cannot update without the other.
-    let appstate_known_verbs = format!(
-        "{}\n{}\n",
-        emit::header("AppState known verbs (log gating)", wa_version),
-        appstate_generated.known_verbs
-    );
 
     Ok(vec![
         Artifact {
@@ -447,12 +440,7 @@ fn build(ir: &Ir, wa_version: &str) -> Result<Vec<Artifact>> {
         },
         Artifact {
             path: "wacore/appstate/src/schemas.rs",
-            content: appstate_generated.schemas,
-            rust: true,
-        },
-        Artifact {
-            path: "src/appstate_known_verbs.rs",
-            content: appstate_known_verbs,
+            content: appstate_generated,
             rust: true,
         },
         Artifact {

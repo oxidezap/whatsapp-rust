@@ -6,7 +6,6 @@ use diesel::r2d2::ConnectionManager;
 use diesel::result::{DatabaseErrorKind, Error as DieselError};
 use diesel::row::NamedRow;
 use diesel::sqlite::SqliteConnection;
-use diesel::upsert::excluded;
 use log::warn;
 use std::error::Error as StdError;
 use std::future::Future;
@@ -658,14 +657,25 @@ fn delete_sqlite_label_projection(
     Ok(())
 }
 
-#[derive(Clone)]
+enum MacWrite {
+    Put(u64, Vec<AppStateMutationMAC>),
+    Delete(Vec<Vec<u8>>),
+}
+
+struct AppStateWrite {
+    name: String,
+    data: Vec<u8>,
+    macs: OwnedAppStateMacBatch,
+    labels: Option<(bool, Vec<LabelMutationOp>)>,
+}
+
 enum OwnedAppStateMacBatch {
     None,
     Patch {
-        removed: Arc<[Vec<u8>]>,
-        added: Arc<[AppStateMutationMAC]>,
+        removed: Vec<Vec<u8>>,
+        added: Vec<AppStateMutationMAC>,
     },
-    Snapshot(Arc<[AppStateMutationMAC]>),
+    Snapshot(Vec<AppStateMutationMAC>),
 }
 
 #[derive(diesel::QueryableByName)]
@@ -958,8 +968,7 @@ fn apply_sqlite_label_commit(
     Ok(Some(LabelStorage::Entries))
 }
 
-/// Eight bound columns per row keep this below SQLite's default 999-parameter
-/// limit while bounding Diesel's temporary insert-expression allocation.
+/// Six parameters per row and one shared device ID fit SQLite's 999-bind limit.
 const MSG_SECRET_INSERT_CHUNK_SIZE: usize = 100;
 
 /// A read-only closure with its type erased, so the read path monomorphizes
@@ -2095,7 +2104,7 @@ impl SqliteStore {
         max_bytes: usize,
         mutation: OwnedPendingMutation,
     ) -> Result<PendingInboundMutation> {
-        let key = OwnedPendingKey::new(key);
+        let key = Arc::new(OwnedPendingKey::new(key));
         let device_id = self.device_id;
         let timestamp = self.insertion_time();
         self.with_retry(mutation.operation(), || {
@@ -3162,43 +3171,28 @@ impl SqliteStore {
         if mutations.is_empty() {
             return Ok(());
         }
-        let name = name.to_string();
-        // One owned copy of the batch, shared across retry attempts: a
-        // 3000-MAC snapshot apply cloned 6000 `Vec<u8>` per attempt before.
-        let mutations: Arc<[AppStateMutationMAC]> = Arc::from(mutations);
-        self.with_retry("put_app_state_mutation_macs", || {
-            let name = name.clone();
-            let mutations = Arc::clone(&mutations);
-            Box::new(move |conn: &mut SqliteConnection| {
-                // Chunking is a parameter-limit workaround, not a commit
-                // boundary: a reader that lands between two chunks must not see
-                // half a batch.
-                conn.transaction(|conn| {
-                    insert_app_state_mutation_macs(conn, &name, version, &mutations, device_id)
-                })
-            })
-        })
-        .await
+        self.write_mutation_macs(name, device_id, MacWrite::Put(version, mutations.to_vec()))
+            .await
     }
 
-    async fn delete_app_state_mutation_macs_for_device(
-        &self,
-        name: &str,
-        index_macs: &[Vec<u8>],
-        device_id: i32,
-    ) -> Result<()> {
-        if index_macs.is_empty() {
-            return Ok(());
-        }
-        let name = name.to_string();
-        let index_macs: Arc<[Vec<u8>]> = Arc::from(index_macs);
-        self.with_retry("delete_app_state_mutation_macs", || {
-            let name = name.clone();
-            let index_macs = Arc::clone(&index_macs);
-            Box::new(move |conn: &mut SqliteConnection| {
-                conn.transaction(|conn| {
-                    delete_app_state_mutation_macs(conn, &name, &index_macs, device_id)?;
-                    Ok(())
+    async fn write_mutation_macs(&self, name: &str, device_id: i32, batch: MacWrite) -> Result<()> {
+        let operation = match batch {
+            MacWrite::Put(..) => "put_app_state_mutation_macs",
+            MacWrite::Delete(..) => "delete_app_state_mutation_macs",
+        };
+        let write = Arc::new((name.to_owned(), batch));
+        self.with_retry(operation, || {
+            let write = Arc::clone(&write);
+            Box::new(move |conn| {
+                let (name, batch) = &*write;
+                // Chunks share one transaction so readers cannot see a partial batch.
+                conn.transaction(|conn| match batch {
+                    MacWrite::Put(version, rows) => {
+                        insert_app_state_mutation_macs(conn, name, *version, rows, device_id)
+                    }
+                    MacWrite::Delete(rows) => {
+                        delete_app_state_mutation_macs(conn, name, rows, device_id)
+                    }
                 })
             })
         })
@@ -3218,66 +3212,64 @@ impl SqliteStore {
         label_commit: Option<LabelCommit<'_>>,
         device_id: i32,
     ) -> StoreFuture<'a, Result<()>> {
-        let name = name.to_string();
         let version = state.version;
-        let data = Arc::new(crate::wire::encode_hash_state(state));
-        let label_commit = label_commit.map(|c| {
-            let ops = (!c.ops.is_empty()).then(|| Arc::<[LabelMutationOp]>::from(c.ops));
-            (c.replace, ops)
-        });
         let complete = state.bootstrapped && !state.mac_mismatch_fatal;
+        let write = Arc::new(AppStateWrite {
+            name: name.to_owned(),
+            data: crate::wire::encode_hash_state(state),
+            macs: mac_batch,
+            labels: label_commit.map(|c| (c.replace, c.ops.to_vec())),
+        });
         Box::pin(async move {
             self.with_retry("commit_app_state", || {
-                let name = name.clone();
-                let data = Arc::clone(&data);
-                let mac_batch = mac_batch.clone();
-                let label_commit = label_commit.clone();
+                let write = Arc::clone(&write);
                 Box::new(move |conn: &mut SqliteConnection| {
-                    if label_commit.is_none() && matches!(mac_batch, OwnedAppStateMacBatch::None) {
-                        return upsert_app_state_version(conn, &name, &data, device_id);
+                    let AppStateWrite { name, data, macs, labels } = &*write;
+                    if labels.is_none() && matches!(macs, OwnedAppStateMacBatch::None) {
+                        return upsert_app_state_version(conn, name, data, device_id);
                     }
                     conn.transaction(|conn| {
                         let label_storage = apply_sqlite_label_commit(
                             conn,
-                            &name,
-                            label_commit
+                            name,
+                            labels
                                 .as_ref()
-                                .map(|(replace, ops)| (*replace, ops.as_deref().unwrap_or_default())),
+                                .map(|(replace, ops)| (*replace, ops.as_slice())),
                             device_id,
                         )?;
-                        upsert_app_state_version(conn, &name, &data, device_id)?;
+                        upsert_app_state_version(conn, name, data, device_id)?;
                         if let Some(storage) = label_storage {
                             use diesel::sql_types::{BigInt, Integer, Text};
                             diesel::sql_query("UPDATE app_state_versions SET label_version = ?1, label_flags = ?2 WHERE name = ?3 AND device_id = ?4")
                                 .into_boxed::<diesel::sqlite::Sqlite>()
                                 .bind::<BigInt, _>(version as i64)
                                 .bind::<Integer, _>(storage.flags(complete))
-                                .bind::<Text, _>(&name)
+                                .bind::<Text, _>(name)
                                 .bind::<Integer, _>(device_id)
                                 .execute(conn)?;
                         }
-                        match &mac_batch {
+                        match macs {
                             OwnedAppStateMacBatch::None => Ok(()),
                             OwnedAppStateMacBatch::Patch { removed, added } => {
-                                delete_app_state_mutation_macs(conn, &name, removed, device_id)?;
+                                delete_app_state_mutation_macs(conn, name, removed, device_id)?;
                                 insert_app_state_mutation_macs(
-                                    conn, &name, version, added, device_id,
+                                    conn, name, version, added, device_id,
                                 )
                             }
                             OwnedAppStateMacBatch::Snapshot(macs) => {
-                                if label_commit.is_none()
+                                if labels.is_none()
                                     && name == wacore::appstate::schemas::WAPatchName::Regular.as_str()
                                 {
-                                    delete_sqlite_label_projection(conn, device_id, &name)?;
+                                    delete_sqlite_label_projection(conn, device_id, name)?;
                                 }
                                 diesel::delete(
                                     app_state_mutation_macs::table
-                                        .filter(app_state_mutation_macs::name.eq(&name))
+                                        .filter(app_state_mutation_macs::name.eq(name))
                                         .filter(app_state_mutation_macs::device_id.eq(device_id)),
                                 )
                                 .execute(conn)?;
                                 insert_app_state_mutation_macs(
-                                    conn, &name, version, macs, device_id,
+                                    conn, name, version, macs, device_id,
                                 )
                             }
                         }
@@ -3301,27 +3293,9 @@ impl SqliteStore {
             name,
             state,
             OwnedAppStateMacBatch::Patch {
-                removed: Arc::from(removed_index_macs),
-                added: Arc::from(added),
+                removed: removed_index_macs.to_vec(),
+                added: added.to_vec(),
             },
-            label_commit,
-            device_id,
-        )
-        .await
-    }
-
-    async fn commit_app_state_snapshot_with_labels_for_device(
-        &self,
-        name: &str,
-        state: &HashState,
-        mutation_macs: &[AppStateMutationMAC],
-        label_commit: Option<LabelCommit<'_>>,
-        device_id: i32,
-    ) -> Result<()> {
-        self.write_app_state_for_device(
-            name,
-            state,
-            OwnedAppStateMacBatch::Snapshot(Arc::from(mutation_macs)),
             label_commit,
             device_id,
         )
@@ -4509,7 +4483,10 @@ impl AppSyncStore for SqliteStore {
     }
 
     async fn delete_mutation_macs(&self, name: &str, index_macs: &[Vec<u8>]) -> Result<()> {
-        self.delete_app_state_mutation_macs_for_device(name, index_macs, self.device_id)
+        if index_macs.is_empty() {
+            return Ok(());
+        }
+        self.write_mutation_macs(name, self.device_id, MacWrite::Delete(index_macs.to_vec()))
             .await
     }
 
@@ -4580,14 +4557,24 @@ impl AppSyncStore for SqliteStore {
         mutation_macs: &[AppStateMutationMAC],
         label_commit: Option<LabelCommit<'_>>,
     ) -> Result<()> {
-        self.commit_app_state_snapshot_with_labels_for_device(
+        self.commit_snapshot_batch(name, state, &mut mutation_macs.to_vec(), label_commit)
+            .await
+    }
+
+    fn commit_snapshot_batch<'a>(
+        &'a self,
+        name: &'a str,
+        state: HashState,
+        mutation_macs: &'a mut Vec<AppStateMutationMAC>,
+        label_commit: Option<LabelCommit<'a>>,
+    ) -> StoreFuture<'a, Result<()>> {
+        self.write_app_state_for_device(
             name,
             &state,
-            mutation_macs,
+            OwnedAppStateMacBatch::Snapshot(std::mem::take(mutation_macs)),
             label_commit,
             self.device_id,
         )
-        .await
     }
 
     async fn set_version_with_labels(
@@ -4710,23 +4697,14 @@ fn insert_missing_pending_inbound_row(
     .execute(conn)
 }
 
-#[derive(QueryableByName)]
+#[derive(Queryable)]
 struct BoundedPendingPayload<T = Vec<u8>> {
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
     byte_len: Option<i64>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
     payload: Option<T>,
 }
 
-#[derive(QueryableByName)]
-struct BoundedPendingSender {
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    sender: Option<String>,
-}
-
-#[derive(Clone)]
 struct OwnedPendingKey {
-    text: Arc<String>,
+    text: String,
     chat_end: usize,
     sender_end: usize,
 }
@@ -4740,7 +4718,7 @@ impl OwnedPendingKey {
         text.push_str(key.sender);
         text.push_str(key.id);
         Self {
-            text: Arc::new(text),
+            text,
             chat_end,
             sender_end,
         }
@@ -4753,6 +4731,8 @@ impl OwnedPendingKey {
     }
 }
 
+#[derive(diesel::deserialize::FromSqlRow)]
+#[diesel(sql_type = diesel::sql_types::Binary)]
 struct HashedPendingPayload(PendingInboundRevision);
 
 impl diesel::deserialize::FromSql<diesel::sql_types::Binary, diesel::sqlite::Sqlite>
@@ -4789,7 +4769,10 @@ fn read_pending_inbound_payload<T: 'static>(
     max_bytes: usize,
 ) -> QueryResult<Result<Option<T>>>
 where
-    BoundedPendingPayload<T>: QueryableByName<diesel::sqlite::Sqlite>,
+    BoundedPendingPayload<T>: diesel::deserialize::FromSqlRow<
+            crate::bounded_pending_query::PendingPayloadSql,
+            diesel::sqlite::Sqlite,
+        >,
 {
     // CASE keeps oversized blobs out of the Diesel value buffer. Both length
     // and payload come from one row snapshot, never separate racing queries.
@@ -5578,51 +5561,20 @@ impl ProtocolStore for SqliteStore {
         token_timestamp: i64,
     ) -> Result<()> {
         let device_id = self.device_id;
-        let jid = jid.to_string();
-        let token = token.to_vec();
-        let now = self.wall_time_secs();
-        // IMMEDIATE so the read + conditional write is atomic against concurrent
-        // writers (WAL + busy_timeout serialize them): this is the lock-free
-        // newer-wins that lets history-sync and the privacy path converge without
-        // clobbering a fresher token. with_retry rides out transient SQLITE_BUSY.
+        let input = Arc::new((jid.to_owned(), token.to_vec()));
+        let updated_at = self.wall_time_secs();
         self.with_retry("store_received_tc_token", || {
-            let jid = jid.clone();
-            let token = token.clone();
+            let input = Arc::clone(&input);
             Box::new(move |conn: &mut SqliteConnection| {
-                conn.immediate_transaction(|conn| -> QueryResult<()> {
-                    let existing: Option<(Vec<u8>, i64)> = tc_tokens::table
-                        .filter(tc_tokens::jid.eq(&jid))
-                        .filter(tc_tokens::device_id.eq(device_id))
-                        .select((tc_tokens::token, tc_tokens::token_timestamp))
-                        .first(conn)
-                        .optional()?;
-                    let write = match &existing {
-                        Some((existing_token, existing_ts)) => {
-                            existing_token.is_empty() || token_timestamp >= *existing_ts
-                        }
-                        None => true,
-                    };
-                    if write {
-                        diesel::insert_into(tc_tokens::table)
-                            .values((
-                                tc_tokens::jid.eq(&jid),
-                                tc_tokens::token.eq(&token),
-                                tc_tokens::token_timestamp.eq(token_timestamp),
-                                tc_tokens::sender_timestamp.eq(None::<i64>),
-                                tc_tokens::device_id.eq(device_id),
-                                tc_tokens::updated_at.eq(now),
-                            ))
-                            .on_conflict((tc_tokens::jid, tc_tokens::device_id))
-                            .do_update()
-                            .set((
-                                tc_tokens::token.eq(&token),
-                                tc_tokens::token_timestamp.eq(token_timestamp),
-                                tc_tokens::updated_at.eq(now),
-                            ))
-                            .execute(conn)?;
-                    }
-                    Ok(())
-                })
+                crate::upsert_queries::UpsertReceivedTcToken {
+                    jid: &input.0,
+                    token: &input.1,
+                    token_timestamp,
+                    device_id,
+                    updated_at,
+                }
+                .execute(conn)?;
+                Ok(())
             })
         })
         .await
@@ -5777,23 +5729,19 @@ impl ProtocolStore for SqliteStore {
     ) -> Result<()> {
         // Row statement shared with store_pending_inbound_batch via
         // insert_pending_inbound_row, so the two write paths cannot diverge.
-        let chat = chat.to_string();
-        let sender = sender.to_string();
-        let id = id.to_string();
-        // Arc avoids cloning the payload bytes on each retry iteration.
-        let message: Arc<Vec<u8>> = Arc::new(message.to_vec());
+        let row = Arc::new((
+            OwnedPendingKey::new(PendingInboundKey { chat, sender, id }),
+            message.to_vec(),
+        ));
         let device_id = self.device_id;
         let timestamp = self.insertion_time();
         self.with_retry("store_pending_inbound", || {
             let timestamp = timestamp.clone();
-            let chat = chat.clone();
-            let sender = sender.clone();
-            let id = id.clone();
-            let message = Arc::clone(&message);
+            let row = Arc::clone(&row);
             Box::new(move |conn: &mut SqliteConnection| {
-                insert_pending_inbound_row(
-                    conn, device_id, &chat, &sender, &id, &message, &timestamp,
-                )?;
+                let (key, message) = row.as_ref();
+                let PendingInboundKey { chat, sender, id } = key.as_key();
+                insert_pending_inbound_row(conn, device_id, chat, sender, id, message, &timestamp)?;
                 Ok(())
             })
         })
@@ -5806,22 +5754,19 @@ impl ProtocolStore for SqliteStore {
         sender: &str,
         id: &str,
     ) -> Result<Option<Vec<u8>>> {
-        let chat = chat.to_string();
-        let sender = sender.to_string();
-        let id = id.to_string();
+        let key = Arc::new(OwnedPendingKey::new(PendingInboundKey { chat, sender, id }));
         let device_id = self.device_id;
         // Retry on SQLITE_BUSY: a transient lock here must not surface as a read
         // failure, which fails closed and forces an unnecessary redelivery.
         self.with_read_retry("get_pending_inbound", || {
-            let chat = chat.clone();
-            let sender = sender.clone();
-            let id = id.clone();
+            let key = Arc::clone(&key);
             Box::new(move |conn: &mut SqliteConnection| {
+                let PendingInboundKey { chat, sender, id } = key.as_key();
                 let row: Option<Vec<u8>> = pending_inbound_messages::table
                     .select(pending_inbound_messages::message)
-                    .filter(pending_inbound_messages::chat.eq(&chat))
-                    .filter(pending_inbound_messages::sender.eq(&sender))
-                    .filter(pending_inbound_messages::id.eq(&id))
+                    .filter(pending_inbound_messages::chat.eq(chat))
+                    .filter(pending_inbound_messages::sender.eq(sender))
+                    .filter(pending_inbound_messages::id.eq(id))
                     .filter(pending_inbound_messages::device_id.eq(device_id))
                     .first(conn)
                     .optional()?;
@@ -5832,16 +5777,13 @@ impl ProtocolStore for SqliteStore {
     }
 
     async fn delete_pending_inbound(&self, chat: &str, sender: &str, id: &str) -> Result<()> {
-        let chat = chat.to_string();
-        let sender = sender.to_string();
-        let id = id.to_string();
+        let key = Arc::new(OwnedPendingKey::new(PendingInboundKey { chat, sender, id }));
         let device_id = self.device_id;
         self.with_retry("delete_pending_inbound", || {
-            let chat = chat.clone();
-            let sender = sender.clone();
-            let id = id.clone();
+            let key = Arc::clone(&key);
             Box::new(move |conn: &mut SqliteConnection| {
-                delete_pending_inbound_row(conn, device_id, &chat, &sender, &id)?;
+                let PendingInboundKey { chat, sender, id } = key.as_key();
+                delete_pending_inbound_row(conn, device_id, chat, sender, id)?;
                 Ok(())
             })
         })
@@ -5854,7 +5796,7 @@ impl ProtocolStore for SqliteStore {
         max_bytes: usize,
         lease: PendingInboundLease,
     ) -> Result<Option<PendingInboundRecord>> {
-        let key = OwnedPendingKey::new(key);
+        let key = Arc::new(OwnedPendingKey::new(key));
         let device_id = self.device_id;
         self.with_read_retry("read_pending_inbound_bounded", || {
             let lease = lease.clone();
@@ -5886,7 +5828,7 @@ impl ProtocolStore for SqliteStore {
                 "group pending sender exceeds bound".into(),
             ));
         }
-        let key = OwnedPendingKey::new(key);
+        let key = Arc::new(OwnedPendingKey::new(key));
         let device_id = self.device_id;
         self.with_read_retry("read_pending_inbound_group_bounded", || {
             let key = key.clone();
@@ -5896,7 +5838,7 @@ impl ProtocolStore for SqliteStore {
                 // One read transaction prevents alias discovery and payload
                 // from observing different external-writer snapshots.
                 conn.transaction(|conn| {
-                    let rows: Vec<BoundedPendingSender> =
+                    let rows: Vec<Option<String>> =
                         crate::bounded_pending_query::BoundedPendingSenders {
                             device_id,
                             chat,
@@ -5904,7 +5846,7 @@ impl ProtocolStore for SqliteStore {
                         }
                         .load(conn)?;
                     let physical = match pending_group_sender(
-                        &mut rows.iter().map(|row| row.sender.as_deref()),
+                        &mut rows.iter().map(Option::as_deref),
                         sender,
                     ) {
                         Ok(Some(physical)) => physical,
@@ -5980,14 +5922,7 @@ impl ProtocolStore for SqliteStore {
         }
         let rows = Arc::new(
             rows.iter()
-                .map(|(key, payload)| {
-                    (
-                        key.chat.to_owned(),
-                        key.sender.to_owned(),
-                        key.id.to_owned(),
-                        (*payload).clone(),
-                    )
-                })
+                .map(|(key, payload)| (OwnedPendingKey::new(*key), (*payload).clone()))
                 .collect::<Vec<_>>(),
         );
         let device_id = self.device_id;
@@ -5997,7 +5932,8 @@ impl ProtocolStore for SqliteStore {
             let timestamp = timestamp.clone();
             Box::new(move |conn| {
                 conn.immediate_transaction(|conn| {
-                    for (chat, sender, id, payload) in &*rows {
+                    for (key, payload) in &*rows {
+                        let PendingInboundKey { chat, sender, id } = key.as_key();
                         let inserted = insert_missing_pending_inbound_row(
                             conn,
                             device_id,
@@ -6054,14 +5990,7 @@ impl ProtocolStore for SqliteStore {
         }
         let rows = Arc::new(
             rows.iter()
-                .map(|(key, revision)| {
-                    (
-                        key.chat.to_owned(),
-                        key.sender.to_owned(),
-                        key.id.to_owned(),
-                        *revision,
-                    )
-                })
+                .map(|(key, revision)| (OwnedPendingKey::new(*key), *revision))
                 .collect::<Vec<_>>(),
         );
         let device_id = self.device_id;
@@ -6072,7 +6001,8 @@ impl ProtocolStore for SqliteStore {
                 let _lease = lease;
                 conn.immediate_transaction(|conn| {
                     let mut outcome = PendingInboundMutation::Applied;
-                    for (chat, sender, id, expected) in &*rows {
+                    for (key, expected) in &*rows {
+                        let PendingInboundKey { chat, sender, id } = key.as_key();
                         let revision = read_pending_inbound_payload::<HashedPendingPayload>(
                             conn, device_id, chat, sender, id, max_bytes,
                         )?
@@ -6113,17 +6043,17 @@ impl ProtocolStore for SqliteStore {
         }
         // One owned copy shared across retry attempts; a single transaction
         // amortizes the WAL commit over the whole batch.
-        let rows: Arc<Vec<(String, String, String, Vec<u8>)>> = Arc::new(
+        let rows = Arc::new(
             rows.iter()
                 .map(|r| {
-                    (
-                        r.chat.to_string(),
-                        r.sender.to_string(),
-                        r.id.to_string(),
-                        r.message.to_vec(),
-                    )
+                    let key = PendingInboundKey {
+                        chat: r.chat,
+                        sender: r.sender,
+                        id: r.id,
+                    };
+                    (OwnedPendingKey::new(key), r.message.to_vec())
                 })
-                .collect(),
+                .collect::<Vec<_>>(),
         );
         let device_id = self.device_id;
         let timestamp = self.insertion_time();
@@ -6137,7 +6067,8 @@ impl ProtocolStore for SqliteStore {
                 // but cost ~4 KiB of extra monomorphized .text against a
                 // 32 KiB per-PR budget — not worth it for microseconds.
                 conn.transaction(|conn| {
-                    for (chat, sender, id, message) in rows.iter() {
+                    for (key, message) in rows.iter() {
+                        let PendingInboundKey { chat, sender, id } = key.as_key();
                         insert_pending_inbound_row(
                             conn, device_id, chat, sender, id, message, &timestamp,
                         )?;
@@ -6153,10 +6084,11 @@ impl ProtocolStore for SqliteStore {
         if keys.is_empty() {
             return Ok(());
         }
-        let keys: Arc<Vec<(String, String, String)>> = Arc::new(
+        let keys = Arc::new(
             keys.iter()
-                .map(|k| (k.chat.to_string(), k.sender.to_string(), k.id.to_string()))
-                .collect(),
+                .copied()
+                .map(OwnedPendingKey::new)
+                .collect::<Vec<_>>(),
         );
         let device_id = self.device_id;
         self.with_retry("delete_pending_inbound_batch", || {
@@ -6166,7 +6098,8 @@ impl ProtocolStore for SqliteStore {
                 // `(chat, sender, id) IN (...)` tuple filter, and the single
                 // transaction already amortizes the WAL commit.
                 conn.transaction(|conn| {
-                    for (chat, sender, id) in keys.iter() {
+                    for key in keys.iter() {
+                        let PendingInboundKey { chat, sender, id } = key.as_key();
                         delete_pending_inbound_row(conn, device_id, chat, sender, id)?;
                     }
                     Ok(())
@@ -6200,22 +6133,11 @@ impl MsgSecretStore for SqliteStore {
                     }
                     let mut stored = 0usize;
                     for chunk in entries.chunks(MSG_SECRET_INSERT_CHUNK_SIZE) {
-                        // Materialize only the expressions used by this SQL
-                        // statement. The previous full-batch Vec doubled the
-                        // transient cost before processing these same chunks.
-                        let records: Vec<_> = chunk
-                            .iter()
-                            .map(|entry| MsgSecretBatchRow {
-                                chat: entry.chat.as_ref(),
-                                sender: entry.sender.as_ref(),
-                                msg_id: entry.msg_id.as_ref(),
-                                secret: entry.secret.as_ref(),
-                                device_id,
-                                expires_at: entry.expires_at,
-                                message_ts: entry.message_ts,
-                            })
-                            .collect();
-                        stored += upsert_msg_secret_rows(conn, &records)?;
+                        stored += crate::upsert_queries::UpsertMsgSecretBatch {
+                            device_id,
+                            rows: crate::upsert_queries::SecretRows::Messages(chunk),
+                        }
+                        .execute(conn)?;
                     }
                     Ok(stored)
                 })
@@ -6341,19 +6263,15 @@ impl MsgSecretStore for SqliteStore {
                         }
 
                         for chunk in outcome.upsert_secrets.chunks(120) {
-                            let records: Vec<_> = chunk
-                                .iter()
-                                .map(|(sender, root_id, secret)| MsgSecretBatchRow {
+                            crate::upsert_queries::UpsertMsgSecretBatch {
+                                device_id,
+                                rows: crate::upsert_queries::SecretRows::Wasa {
                                     chat: &bot_jid,
-                                    sender,
-                                    msg_id: root_id,
-                                    secret: secret.as_bytes(),
-                                    device_id,
-                                    expires_at: 0,
-                                    message_ts: now,
-                                })
-                                .collect();
-                            upsert_msg_secret_rows(conn, &records)?;
+                                    entries: chunk,
+                                    timestamp: &now,
+                                },
+                            }
+                            .execute(conn)?;
                         }
 
                         let history_json = serde_json::to_string(&new_state.history)
@@ -6390,51 +6308,6 @@ impl MsgSecretStore for SqliteStore {
         })
         .await
     }
-}
-
-#[derive(diesel::Insertable)]
-#[diesel(table_name = msg_secrets, treat_none_as_default_value = false)]
-struct MsgSecretBatchRow<'a> {
-    chat: &'a str,
-    sender: &'a str,
-    msg_id: &'a str,
-    secret: &'a [u8],
-    device_id: i32,
-    expires_at: i64,
-    message_ts: i64,
-}
-
-#[inline(never)]
-fn upsert_msg_secret_rows(
-    conn: &mut SqliteConnection,
-    records: &[MsgSecretBatchRow<'_>],
-) -> QueryResult<usize> {
-    diesel::insert_into(msg_secrets::table)
-        .values(records)
-        .on_conflict((
-            msg_secrets::chat,
-            msg_secrets::sender,
-            msg_secrets::msg_id,
-            msg_secrets::device_id,
-        ))
-        .do_update()
-        .set((
-            msg_secrets::secret.eq(excluded(msg_secrets::secret)),
-            // Keep the later deadline; 0 (never) wins. Mirrors
-            // merge_msg_secret_expiry so a redelivery or edit
-            // re-persist never shortens an existing window.
-            msg_secrets::expires_at.eq(diesel::dsl::sql::<diesel::sql_types::BigInt>(
-                "CASE WHEN msg_secrets.expires_at = 0 \
-                                     OR excluded.expires_at = 0 THEN 0 \
-                                     ELSE MAX(msg_secrets.expires_at, excluded.expires_at) END",
-            )),
-            // Parent event time is immutable; keep the known
-            // (non-zero / later) value across redeliveries.
-            msg_secrets::message_ts.eq(diesel::dsl::sql::<diesel::sql_types::BigInt>(
-                "MAX(msg_secrets.message_ts, excluded.message_ts)",
-            )),
-        ))
-        .execute(conn)
 }
 
 type WasaRootRow = (
@@ -7791,21 +7664,20 @@ mod tests {
             (1, "chat-a", "id-b", Some("500@lid")),
             (1, "huge", "id-a", None),
         ] {
-            let rows: Vec<BoundedPendingSender> =
-                crate::bounded_pending_query::BoundedPendingSenders {
-                    device_id,
-                    chat,
-                    id,
-                }
-                .load(&mut conn)
-                .unwrap();
+            let rows: Vec<Option<String>> = crate::bounded_pending_query::BoundedPendingSenders {
+                device_id,
+                chat,
+                id,
+            }
+            .load(&mut conn)
+            .unwrap();
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].sender.as_deref(), expected);
+            assert_eq!(rows[0].as_deref(), expected);
         }
         assert_eq!(cached.load(Ordering::SeqCst), 1);
         conn.batch_execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<402)
             INSERT INTO pending_inbound_messages SELECT 1, 'many', x || '@lid', 'id-a', x'01' FROM n;").unwrap();
-        let rows: Vec<BoundedPendingSender> = crate::bounded_pending_query::BoundedPendingSenders {
+        let rows: Vec<Option<String>> = crate::bounded_pending_query::BoundedPendingSenders {
             device_id: 1,
             chat: "many",
             id: "id-a",
@@ -7813,10 +7685,7 @@ mod tests {
         .load(&mut conn)
         .unwrap();
         assert_eq!(rows.len(), 401);
-        assert!(
-            pending_group_sender(&mut rows.iter().map(|row| row.sender.as_deref()), "1@lid")
-                .is_err()
-        );
+        assert!(pending_group_sender(&mut rows.iter().map(Option::as_deref), "1@lid").is_err());
     }
 
     #[test]
@@ -9872,6 +9741,23 @@ mod tests {
         let e = store.get_tc_token("c@lid").await.unwrap().unwrap();
         assert_eq!(e.token, vec![3, 3, 3]);
         assert_eq!(e.token_timestamp, 7000);
+
+        store
+            .touch_tc_token_sender_timestamp("c@lid", 8000)
+            .await
+            .unwrap();
+        store
+            .store_received_tc_token("c@lid", &[0, 5], 7000)
+            .await
+            .unwrap();
+        store
+            .store_received_tc_token("c@lid", &[6], 6999)
+            .await
+            .unwrap();
+        let e = store.get_tc_token("c@lid").await.unwrap().unwrap();
+        assert_eq!(e.token, vec![0, 5]);
+        assert_eq!(e.token_timestamp, 7000);
+        assert_eq!(e.sender_timestamp, Some(8000));
 
         // A byte-less placeholder never blocks the first real token, even when
         // that token's timestamp is older than the placeholder's sender epoch.

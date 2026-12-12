@@ -760,6 +760,19 @@ impl KyberPreKeyRecord {
         last_resort: bool,
         rng: &mut R,
     ) -> Result<Self> {
+        Self::generate_with_public_key(id, identity, timestamp, last_resort, rng)
+            .map(|(record, _)| record)
+    }
+
+    /// Return the signed record and the exact public bytes used for its
+    /// signature. An uploader can send them without expanding the seed again.
+    pub fn generate_with_public_key<R: rand::Rng + rand::CryptoRng>(
+        id: KyberPreKeyId,
+        identity: &IdentityKeyPair,
+        timestamp: Timestamp,
+        last_resort: bool,
+        rng: &mut R,
+    ) -> Result<(Self, Vec<u8>)> {
         if id.0 >= KYBER_PRE_KEY_ID_LIMIT {
             return Err(SignalProtocolError::InvalidArgument(format!(
                 "kyber prekey id {id} out of range"
@@ -767,11 +780,11 @@ impl KyberPreKeyRecord {
         }
         let mut random = RandomAdapter(rng);
         let seed = engine::kem::generate_seed(&mut random)?;
-        let public = engine::kem::public_key(&seed);
+        let public: Box<[u8]> = engine::kem::public_key(&seed);
         let signature = identity
             .private_key()
-            .calculate_signature(public.as_slice(), random.0)?;
-        Ok(Self {
+            .calculate_signature(&public, random.0)?;
+        let record = Self {
             inner: engine::KyberPreKeyRecord {
                 id: id.0,
                 seed: *seed,
@@ -779,7 +792,8 @@ impl KyberPreKeyRecord {
                 timestamp: timestamp.epoch_millis(),
                 last_resort,
             },
-        })
+        };
+        Ok((record, public.into_vec()))
     }
     /// Rebuild a record from its seed, for keys held outside this crate.
     pub fn from_seed(
@@ -809,7 +823,8 @@ impl KyberPreKeyRecord {
     }
     /// The raw 1568-byte ML-KEM-1024 encapsulation key that is uploaded.
     pub fn public_key(&self) -> Vec<u8> {
-        engine::kem::public_key(&self.inner.seed).to_vec()
+        let public: Box<[u8]> = engine::kem::public_key(&self.inner.seed);
+        public.into_vec()
     }
     /// The 64-byte FIPS 203 decapsulation seed `d || z`.
     pub fn seed(&self) -> &[u8; engine::kem::SEED_SIZE] {

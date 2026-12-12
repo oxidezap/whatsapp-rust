@@ -654,7 +654,6 @@ impl ChatLane {
         let queued = QueuedChatMessage {
             node,
             shutdown,
-            lane_liveness: Arc::clone(&self.enqueue_lock),
             work: None,
             offline,
         };
@@ -703,7 +702,6 @@ impl ChatLane {
 pub(crate) struct QueuedChatMessage {
     pub shutdown: wacore::runtime::ShutdownSignal,
     pub node: Arc<wacore_binary::OwnedNodeRef>,
-    pub lane_liveness: Arc<Mutex<()>>,
     pub work: Option<crate::flush_scope::FlushGuard>,
     pub offline: Option<offline_resume::OfflinePendingGuard>,
 }
@@ -1676,6 +1674,9 @@ pub(crate) enum ResponseWaiter {
     /// Compare the server's `phash` against ours; act only if they differ.
     Phash(PhashWaiter),
     GroupPhash(PhashWaiter, crate::send::group_repair::GroupSendSnapshot),
+    /// A status stanza carrying an SKDM: the recipients are marked warm only
+    /// once the server acks, never on the write. See [`StatusSkdmWaiter`].
+    StatusSkdm(StatusSkdmWaiter),
     /// Consume the response on the read loop as it is decoded, so a response
     /// larger than the heap can afford as a tree never becomes one. See
     /// [`Client::execute_streaming`].
@@ -1711,6 +1712,32 @@ pub(crate) struct PhashWaiter {
     pub(crate) registered_epoch: u64,
 }
 
+/// The SKDM recipients of one status stanza, held until its ack lands.
+///
+/// Status carries no phash, so there is nothing to compare inline: the ack
+/// itself is the verdict. WA Web's `WAWebEncryptAndSendStatusMsg` awaits it
+/// and only then calls `markStatusHasSenderKey`, throwing
+/// `StatusServerRejectedError` on a nack instead. Marking on the write would
+/// leave a nacked stanza's recipients warm without the key, and no later
+/// status would redistribute to them. Registered only when the stanza
+/// actually distributes, so a warm status send retains nothing; expiry rides
+/// the same sweep as the phash waiters, and an expired entry simply leaves
+/// the recipients cold for the next send to redistribute.
+pub(crate) struct StatusSkdmWaiter {
+    pub(crate) devices: Vec<Jid>,
+    /// The chain this stanza distributed. A rotation while the ack is in
+    /// flight (identity change deletes the status key) replaces it, and the
+    /// delayed ack must not mark recipients warm for a key they never got.
+    pub(crate) chain: wacore::send::SenderChainIdentity,
+    pub(crate) forget_epoch: u32,
+    pub(crate) topology_generation: u64,
+    pub(crate) group_info: Arc<GroupRoutingInfo>,
+    /// The connection the stanza went out on: a reconnect before the ack
+    /// means the verdict, if it ever arrives, belongs to a dead socket.
+    pub(crate) connection_generation: u64,
+    pub(crate) registered_epoch: u64,
+}
+
 /// Map of pending IQ/ack response waiters, keyed by request id.
 ///
 /// Every registration carries a unique generation so guarded IQ cleanup cannot
@@ -1720,7 +1747,12 @@ pub(crate) struct ResponseWaiterMap {
     entries: wacore::request::pending::PendingRequests<ResponseWaiter>,
     /// Advanced once per sweep. Registration reads it under the lock it already
     /// takes, so a waiter records its age without touching a clock.
-    sweep_epoch: u64,
+    sweep_epoch: u32,
+    /// Bumped whenever a retry receipt marks a status recipient cold. A
+    /// status ack waiter captures it at registration; if it moved, the ack
+    /// predates the forget and must not overwrite it with a warm mark. Shares
+    /// the sweep epoch's word so the client does not grow for it.
+    status_forget_epoch: u32,
     /// How many `Stream` entries are in the map, mirrored outside the lock so
     /// the read loop can tell whether a frame might be one to stream without
     /// taking it per frame. Maintained here, by every path that adds or
@@ -1799,22 +1831,31 @@ impl ResponseWaiterMap {
 
     /// The epoch a waiter registered now belongs to.
     pub(crate) fn current_epoch(&self) -> u64 {
-        self.sweep_epoch
+        u64::from(self.sweep_epoch)
     }
 
-    /// Drop phash waiters that lived through a whole sweep without their ack.
+    pub(crate) fn status_forget_epoch(&self) -> u32 {
+        self.status_forget_epoch
+    }
+
+    pub(crate) fn bump_status_forget_epoch(&mut self) {
+        self.status_forget_epoch = self.status_forget_epoch.wrapping_add(1);
+    }
+
+    /// Drop ack waiters that lived through a whole sweep without their ack.
     ///
     /// Runs on the keepalive tick, before the recent-activity early return: a
     /// connection with steady inbound traffic skips the ping entirely, and
     /// sweeping only inside the ping would let lost acks accumulate for as long
     /// as traffic keeps flowing. The map is also what makes keepalive treat the
     /// connection as "IQs pending", so a stranded waiter silences pings.
-    pub(crate) fn drop_expired_phash(&mut self) {
-        let epoch = self.sweep_epoch;
+    pub(crate) fn drop_expired_ack_waiters(&mut self) {
+        let epoch = u64::from(self.sweep_epoch);
         self.entries.retain(|_, waiter| match waiter {
             ResponseWaiter::Phash(waiter) | ResponseWaiter::GroupPhash(waiter, _) => {
                 waiter.registered_epoch >= epoch
             }
+            ResponseWaiter::StatusSkdm(waiter) => waiter.registered_epoch >= epoch,
             ResponseWaiter::Iq(_) | ResponseWaiter::Stream(_) => true,
         });
         self.sweep_epoch = self.sweep_epoch.wrapping_add(1);
@@ -1871,6 +1912,7 @@ impl SessionState {
     const PAUSE_EXIT: u16 = 1024;
     const PENALTY: u16 = 2048;
     const ORPHANED: u16 = 4096;
+    const UNEXPECTED_CLOSE: u16 = 16384;
     // SDK-local, generation-scoped outcome; all access is under lifecycle_state.
     #[cfg(feature = "mobile-core")]
     const PRIMARY_APP_STATE_FAILURE: u16 = 8192;
@@ -1937,6 +1979,9 @@ impl SessionState {
         }
         if snapshot.needs_cleanup() {
             bits |= Self::ORPHANED;
+        }
+        if snapshot.close_cause() == wacore::session_engine::lifecycle::CloseCause::Unexpected {
+            bits |= Self::UNEXPECTED_CLOSE;
         }
         bits
     }
@@ -2301,6 +2346,7 @@ pub struct Client {
     /// Connection generation counter - incremented on each new connection.
     /// Used to detect stale post-login tasks from previous connections.
     pub(crate) connection_generation: Arc<AtomicU64>,
+
     #[cfg(feature = "bench-harness")]
     pub(crate) bench_startup: Arc<bench_startup::StartupTasks>,
 
@@ -2324,7 +2370,7 @@ pub struct Client {
     #[cfg(test)]
     pub(crate) fail_next_device_list_write: AtomicBool,
 
-    pub(crate) pending_retries: Arc<std::sync::Mutex<HashSet<String>>>,
+    pub(crate) pending_retries: Arc<std::sync::Mutex<crate::retry::PendingRetries>>,
 
     /// Message IDs of sent group-history bundles and notices with their
     /// payload kind (see [`crate::retry::HistoryPayloadRegistry`}). Lets
@@ -2364,7 +2410,8 @@ pub struct Client {
 
     /// Per-chat outbound resend rate limiter: bounds the aggregate resend rate
     /// to a chat (the anti-abuse signal) so a PN to LID fan-out cannot storm into
-    /// AccountLocked. Throttled devices still recover via the fresh-SKDM mark.
+    /// AccountLocked. For a found message, admission precedes every repair
+    /// step; a cache miss installs and marks without spending budget.
     pub(crate) resend_rate_limiter: crate::resend_rate_limiter::ResendRateLimiter,
 
     /// Dispatch-once gate for `UndecryptableMessage`: a server resend of a
@@ -3114,6 +3161,13 @@ fn fibonacci_backoff(attempt: u32) -> Duration {
 pub(crate) fn release_after_burst<T: Eq + std::hash::Hash>(set: &mut HashSet<T>) {
     if set.capacity() > 32 && set.len() * 4 < set.capacity() {
         set.shrink_to(set.len() * 2);
+    }
+}
+
+/// [`release_after_burst`] for the coalescing retry table.
+pub(crate) fn release_after_burst_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.capacity() > 32 && map.len() * 4 < map.capacity() {
+        map.shrink_to(map.len() * 2);
     }
 }
 

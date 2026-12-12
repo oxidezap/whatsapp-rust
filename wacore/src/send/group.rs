@@ -66,6 +66,10 @@ impl RequiredSenderKeyDistributionError {
     pub fn stale_device_users(&self) -> &[String] {
         &self.stale_device_users
     }
+
+    pub fn cause(&self) -> &RequiredDistributionCause {
+        &self.source
+    }
 }
 
 #[derive(thiserror::Error)]
@@ -75,6 +79,14 @@ pub enum RequiredDistributionCause {
     Device(#[source] crate::error::BoxedErrorSource<DeviceEncryptionError>),
     #[error("sender-key distribution encrypted {encrypted} of {required} required targets")]
     Incomplete { encrypted: usize, required: usize },
+    #[error(
+        "sender-key distribution encrypted {encrypted} of {required} primary targets;          a primary without the key cannot decrypt the message"
+    )]
+    PrimaryIncomplete { encrypted: usize, required: usize },
+    /// Session setup failed batch-wide before any distribution could run,
+    /// so no primary in the target set received the key.
+    #[error("required sender-key session setup failed")]
+    SessionSetup(#[source] crate::error::BoxedErrorSource<SessionSetupError>),
 }
 
 debug_as_display!(RequiredDistributionCause);
@@ -123,6 +135,13 @@ pub enum SenderKeyDistributionPolicy {
     BestEffort,
     /// Abort unless every requested device receives its distribution.
     Required,
+    /// Abort unless every primary (device 0) target receives its
+    /// distribution; companions stay best-effort. This is WA Web's
+    /// `getKeyDistributionMsg` gate: it rejects the send on
+    /// `isPrimaryDevice(e)` and swallows a companion's failure alone,
+    /// because a primary without the key hides its whole user behind the
+    /// warm gate while a companion is repaired by its retry receipt.
+    PrimaryRequired,
 }
 
 pub struct GroupStanzaRequest<'a> {
@@ -142,13 +161,13 @@ pub struct GroupStanzaRequest<'a> {
     pub pre_encoded: Option<&'a [u8]>,
 }
 
-pub async fn prepare_group_stanza(
+pub fn prepare_group_stanza(
     runtime: &dyn Runtime,
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     request: GroupStanzaRequest<'_>,
-) -> Result<PreparedGroupStanza, GroupStanzaError> {
-    prepare_group_stanza_inner(runtime, stores, resolver, request, None, None).await
+) -> impl Future<Output = Result<PreparedGroupStanza, GroupStanzaError>> {
+    prepare_group_stanza_inner(runtime, stores, resolver, request, None, None)
 }
 
 pub use crate::libsignal::protocol::SenderChainIdentity;
@@ -160,13 +179,13 @@ pub use crate::libsignal::protocol::SenderChainIdentity;
 /// mismatch fails with `NoSenderKeyState`, leaving the caller to re-decide
 /// under its distribution lock. `None` is the create-if-missing behavior of
 /// [`prepare_group_stanza`], for forced and explicitly targeted sends.
-pub async fn prepare_group_stanza_with_expected_chain(
+pub fn prepare_group_stanza_with_expected_chain(
     runtime: &dyn Runtime,
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     request: GroupStanzaRequest<'_>,
     expected_sender_chain: Option<SenderChainIdentity>,
-) -> Result<PreparedGroupStanza, GroupStanzaError> {
+) -> impl Future<Output = Result<PreparedGroupStanza, GroupStanzaError>> {
     prepare_group_stanza_inner(
         runtime,
         stores,
@@ -175,7 +194,6 @@ pub async fn prepare_group_stanza_with_expected_chain(
         None,
         expected_sender_chain,
     )
-    .await
 }
 
 /// Prepare a group send with optional frozen device-to-Signal addresses.
@@ -481,6 +499,24 @@ async fn prepare_group_stanza_inner(
             .await
             {
                 Ok(plan) => Some(plan),
+                Err(error)
+                    if distribution_policy == SenderKeyDistributionPolicy::PrimaryRequired
+                        && list.iter().any(|device| device.device == 0) =>
+                {
+                    // Same typed signal as a per-device primary failure: the
+                    // caller keys its stale-user invalidation and reporting
+                    // off RequiredDistribution, not off where setup stopped.
+                    return Err(GroupStanzaError::RequiredDistribution(
+                        crate::error::BoxedErrorSource::new(
+                            RequiredSenderKeyDistributionError::new(
+                                RequiredDistributionCause::SessionSetup(
+                                    crate::error::BoxedErrorSource::new(error),
+                                ),
+                                Vec::new(),
+                            ),
+                        ),
+                    ));
+                }
                 Err(error) if distribution_policy == SenderKeyDistributionPolicy::Required => {
                     return Err(GroupStanzaError::SessionSetup(
                         crate::error::BoxedErrorSource::new(error),
@@ -550,8 +586,9 @@ async fn prepare_group_stanza_inner(
             let skdm_plaintext_to_encrypt =
                 MessageUtils::encode_and_pad_skdm_wrapper(to_jid, &axolotl_skdm_bytes);
 
-            // SKDM distribution failure must not prevent the group message from
-            // being sent. Only successfully encrypted devices are tracked.
+            // A companion's SKDM failure must not prevent the group message
+            // from being sent; the policy decides what a primary's costs.
+            // Only successfully encrypted devices are tracked.
             // Must match the rule applied to the main skmsg payload below: if SKDM carries
             // `decrypt-fail="hide"` but the payload does not (e.g. AdminRevoke), recipients
             // without a sender key never decrypt the skmsg and the revoke is silently dropped.
@@ -581,6 +618,41 @@ async fn prepare_group_stanza_inner(
                 had_unregistered_device,
                 rejected_devices,
             } = result;
+            if distribution_policy == SenderKeyDistributionPolicy::PrimaryRequired
+                && encrypted_devices.len() != distribution_list.len()
+            {
+                // Only a shortfall can hide a failed primary; a complete
+                // fan-out (the warm steady state) pays one length comparison.
+                let encrypted: HashSet<&Jid> = encrypted_devices.iter().collect();
+                let primaries = distribution_list
+                    .iter()
+                    .filter(|device| device.device == 0)
+                    .count();
+                let encrypted_primaries = distribution_list
+                    .iter()
+                    .filter(|device| device.device == 0 && encrypted.contains(device))
+                    .count();
+                if encrypted_primaries != primaries {
+                    let stale_device_users = stale_users_for(
+                        had_unregistered_device,
+                        &rejected_devices,
+                        Some(distribution_list),
+                        &encrypted_devices,
+                        group_info,
+                    );
+                    return Err(GroupStanzaError::RequiredDistribution(
+                        crate::error::BoxedErrorSource::new(
+                            RequiredSenderKeyDistributionError::new(
+                                RequiredDistributionCause::PrimaryIncomplete {
+                                    encrypted: encrypted_primaries,
+                                    required: primaries,
+                                },
+                                stale_device_users,
+                            ),
+                        ),
+                    ));
+                }
+            }
             if distribution_policy == SenderKeyDistributionPolicy::Required
                 && (encrypted_devices.len() != distribution_list.len() || first_error.is_some())
             {
@@ -619,13 +691,19 @@ async fn prepare_group_stanza_inner(
                         .build(),
                 );
                 let device_identity = match distribution_policy {
-                    SenderKeyDistributionPolicy::BestEffort => needs_device_identity_for_role(
-                        includes_prekey_message,
-                        account,
-                        sender_role,
-                    )
-                    .ok()
-                    .flatten(),
+                    // Only Required turns a missing device-identity into a
+                    // send failure; PrimaryRequired gates on primaries, not
+                    // on the identity attachment.
+                    SenderKeyDistributionPolicy::BestEffort
+                    | SenderKeyDistributionPolicy::PrimaryRequired => {
+                        needs_device_identity_for_role(
+                            includes_prekey_message,
+                            account,
+                            sender_role,
+                        )
+                        .ok()
+                        .flatten()
+                    }
                     SenderKeyDistributionPolicy::Required => needs_device_identity_for_role(
                         includes_prekey_message,
                         account,

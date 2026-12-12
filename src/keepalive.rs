@@ -302,7 +302,7 @@ impl Client {
                     // and would never sweep. A phash waiter whose ack was lost
                     // has nothing else to remove it, and it reads as an
                     // outstanding IQ.
-                    self.response_waiters_guard().drop_expired_phash();
+                    self.response_waiters_guard().drop_expired_ack_waiters();
 
                     let previous_failures = health.failures();
                     let action = health.before_probe(
@@ -382,8 +382,9 @@ impl Client {
                 }
             }
         }
-        // Idle connections retain this task, and only the watchdog needs the teardown future.
-        Box::pin(self.reconnect_immediately()).await;
+        // Idle connections retain this task, and only the watchdog needs the
+        // teardown future.
+        Box::pin(self.recycle_connection_unexpected(generation)).await;
     }
 
     /// Sweep expired entries out of the in-process caches.

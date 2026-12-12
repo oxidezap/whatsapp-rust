@@ -1944,20 +1944,22 @@ fn parked_identity_keys_are_single_use_epoch_carrying_and_expiring() {
     let primary = Jid::lid("100000000000330");
     registry.park_identity_keys(
         Some(7),
+        3,
         wacore::time::Instant::now(),
         [(primary.clone(), [1u8; 32])],
     );
     assert_eq!(
-        registry.take_parked_identity_key(&primary, wacore::time::Instant::now()),
+        registry.take_parked_identity_key(&primary, 3, wacore::time::Instant::now()),
         Some(([1u8; 32], Some(7)))
     );
     assert_eq!(
-        registry.take_parked_identity_key(&primary, wacore::time::Instant::now()),
+        registry.take_parked_identity_key(&primary, 3, wacore::time::Instant::now()),
         None,
         "consumed once"
     );
     registry.park_identity_keys(
         Some(7),
+        3,
         wacore::time::Instant::now(),
         [(primary.clone(), [2u8; 32])],
     );
@@ -1969,14 +1971,30 @@ fn parked_identity_keys_are_single_use_epoch_carrying_and_expiring() {
         .unwrap()
         .expires_at = wacore::time::Instant::ZERO;
     assert_eq!(
-        registry.take_parked_identity_key(&primary, wacore::time::Instant::now()),
+        registry.take_parked_identity_key(&primary, 3, wacore::time::Instant::now()),
         None,
         "past the TTL the key is discarded"
     );
     assert_eq!(
-        registry.parked_identity_epoch(&primary, wacore::time::Instant::now()),
+        registry.parked_identity_epoch(&primary, 3, wacore::time::Instant::now()),
         None,
         "an expired answer does not cover an overlapping refresh"
+    );
+    registry.park_identity_keys(
+        Some(7),
+        3,
+        wacore::time::Instant::now(),
+        [(primary.clone(), [3u8; 32])],
+    );
+    assert_eq!(
+        registry.parked_identity_epoch(&primary, 4, wacore::time::Instant::now()),
+        None,
+        "an answer from a previous connection does not cover a refresh"
+    );
+    assert_eq!(
+        registry.take_parked_identity_key(&primary, 4, wacore::time::Instant::now()),
+        None,
+        "nor is it consumed under the new connection"
     );
 }
 
@@ -2086,6 +2104,133 @@ async fn parked_key_under_lid_alias_bootstraps_the_phone_number() {
         transport.sent_count(),
         1,
         "the batch alone: no bundle IQ for the phone-number member"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// The parked answers of a cold refresh persist in one batch before
+/// per-member preparation: every member (the phone-number one under its
+/// alias provenance) reads warm afterwards, with no IQ beyond the batch.
+#[tokio::test]
+async fn parked_cold_identities_persist_in_one_batch() {
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550360");
+    let alias = Jid::lid("100000000000360");
+    seed_lid_alias(&client, &phone, &alias).await;
+    let lid_members: Vec<Jid> = (361..364)
+        .map(|index| Jid::lid(format!("100000000000{index}")))
+        .collect();
+    let accounts: Vec<KeyPair> = (0..4)
+        .map(|_| KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>()))
+        .collect();
+    let members: Vec<Jid> = std::iter::once(phone.clone())
+        .chain(lid_members.iter().cloned())
+        .collect();
+    let parking = {
+        let client = client.clone();
+        let members = members.clone();
+        tokio::spawn(async move { client.park_cold_identity_keys(&members).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    answer_list(
+        &client,
+        &iq_id(&batch),
+        std::iter::once(alias.clone())
+            .chain(lid_members.iter().cloned())
+            .zip(&accounts)
+            .map(|(primary, account)| identity_user(&primary, account))
+            .collect(),
+    )
+    .await;
+    parking.await.unwrap();
+
+    client
+        .persist_parked_cold_identities(&members)
+        .await
+        .unwrap();
+    for (member, account) in members.iter().zip(&accounts) {
+        assert_eq!(
+            client.cached_adv_account_identity(member).await.unwrap(),
+            Some(*account.public_key.public_key_bytes()),
+            "{member} anchors from the batch persist"
+        );
+    }
+    assert!(client.adv_bootstrap().parked.lock().unwrap().is_empty());
+    assert_eq!(transport.sent_count(), 1, "the batch IQ alone");
+    client.signal_shutdown_sync();
+}
+
+/// A member rotated after the batch is skipped by the batch persist and
+/// falls through to the ordinary bundle-first bootstrap; the rest of
+/// the batch still lands.
+#[tokio::test]
+async fn batch_persist_skips_a_rotated_member_without_holding_the_rest() {
+    let (client, transport) = create_iq_test_client().await;
+    let primaries: Vec<Jid> = (370..373)
+        .map(|index| Jid::lid(format!("100000000000{index}")))
+        .collect();
+    let accounts: Vec<KeyPair> = (0..3)
+        .map(|_| KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>()))
+        .collect();
+    let parking = {
+        let client = client.clone();
+        let primaries = primaries.clone();
+        tokio::spawn(async move { client.park_cold_identity_keys(&primaries).await })
+    };
+    let batch = decode_sent_iq(&transport, 0).await;
+    answer_list(
+        &client,
+        &iq_id(&batch),
+        primaries
+            .iter()
+            .zip(&accounts)
+            .map(|(primary, account)| identity_user(primary, account))
+            .collect(),
+    )
+    .await;
+    parking.await.unwrap();
+    drop(
+        client
+            .signal_cache
+            .identity_continuity
+            .changing_primary([primaries[0].user.as_str()]),
+    );
+
+    client
+        .persist_parked_cold_identities(&primaries)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .cached_adv_account_identity(&primaries[0])
+            .await
+            .unwrap(),
+        None,
+        "the rotated member is not anchored from the stale batch"
+    );
+    for (member, account) in primaries[1..].iter().zip(&accounts[1..]) {
+        assert_eq!(
+            client.cached_adv_account_identity(member).await.unwrap(),
+            Some(*account.public_key.public_key_bytes())
+        );
+    }
+
+    // Its bootstrap re-asks bundle-first, as an unparked member would.
+    let leader = request(&client, primaries[0].with_device(7));
+    let bundle = decode_sent_iq(&transport, 1).await;
+    assert_eq!(request_jid(&bundle, "key"), primaries[0]);
+    answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+    let single = decode_sent_iq(&transport, 2).await;
+    assert_eq!(request_jid(&single, "identity"), primaries[0]);
+    answer_list(
+        &client,
+        &iq_id(&single),
+        vec![identity_user(&primaries[0], &accounts[0])],
+    )
+    .await;
+    assert_eq!(
+        leader.await.unwrap().unwrap(),
+        *accounts[0].public_key.public_key_bytes()
     );
     client.signal_shutdown_sync();
 }

@@ -498,6 +498,10 @@ pub(crate) enum AdvBootstrapPersistenceError {
     ClientOwnershipUnavailable,
     #[error("bootstrap identity worker stopped")]
     WorkerStopped,
+    #[error("connection changed during ADV bootstrap")]
+    ScopeChanged,
+    #[error("ADV persistence admission closed")]
+    AdmissionClosed,
     #[error("{0}")]
     Persistence(#[from] AdvIdentityPersistenceError),
 }
@@ -809,9 +813,7 @@ impl Client {
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.usync.get_user_devices", level = "debug", skip_all, fields(users = jids.len()), err(Debug)))]
     pub(crate) async fn get_user_devices(&self, jids: &[Jid]) -> Result<Vec<Jid>, DeviceSyncError> {
-        let mut owned = Vec::with_capacity(jids.len());
-        owned.extend(jids.iter().map(Jid::to_non_ad));
-        self.get_user_devices_owned(owned).await
+        self.get_user_devices_owned(jids.to_vec()).await
     }
 
     pub(crate) async fn get_user_devices_owned(
@@ -862,31 +864,49 @@ impl Client {
     /// The unresolved requested users worth a primary fallback: a user
     /// namespace with devices in this addressing form, and none resolved yet.
     fn group_primary_fallback_candidates(requested: &[Jid], devices: &[Jid]) -> Vec<Jid> {
-        // Same account means same user in the same namespace family: a PN
-        // participant and a LID participant can carry the same digit string
-        // under different servers, and neither resolves the other.
-        fn same_account(a: &Jid, b: &Jid) -> bool {
-            use wacore_binary::Server;
-            a.user == b.user
-                && matches!(
-                    (a.server, b.server),
-                    (Server::Pn | Server::Hosted, Server::Pn | Server::Hosted)
-                        | (
-                            Server::Lid | Server::HostedLid,
-                            Server::Lid | Server::HostedLid
-                        )
-                )
+        use wacore_binary::Server;
+        if requested.len() < 64 || devices.len() < 32 {
+            return requested
+                .iter()
+                .filter(|j| {
+                    let server = j.server.user_server();
+                    matches!(server, Server::Pn | Server::Lid)
+                        && !devices
+                            .iter()
+                            .any(|d| d.user == j.user && d.server.user_server() == server)
+                })
+                .cloned()
+                .collect();
+        }
+
+        // Index only the requested users. The same digits can belong to both
+        // a phone number and a LID, including on their hosted servers.
+        let phone_count = requested.iter().filter(|j| j.server.is_pn_family()).count();
+        let mut phones = std::collections::HashSet::with_capacity(phone_count);
+        let mut lids = std::collections::HashSet::with_capacity(requested.len() - phone_count);
+        for user in requested {
+            match user.server.user_server() {
+                Server::Pn => phones.insert(&user.user),
+                Server::Lid => lids.insert(&user.user),
+                _ => continue,
+            };
+        }
+        for device in devices {
+            match device.server.user_server() {
+                Server::Pn => phones.remove(&device.user),
+                Server::Lid => lids.remove(&device.user),
+                _ => continue,
+            };
+            if phones.is_empty() && lids.is_empty() {
+                return Vec::new();
+            }
         }
         requested
             .iter()
-            .filter(|user| {
-                matches!(
-                    user.server,
-                    wacore_binary::Server::Pn
-                        | wacore_binary::Server::Lid
-                        | wacore_binary::Server::Hosted
-                        | wacore_binary::Server::HostedLid
-                ) && !devices.iter().any(|device| same_account(device, user))
+            .filter(|j| match j.server.user_server() {
+                Server::Pn => phones.contains(&j.user),
+                Server::Lid => lids.contains(&j.user),
+                _ => false,
             })
             .cloned()
             .collect()
@@ -915,31 +935,40 @@ impl Client {
                 "get_user_devices: Cache miss, fetching from network for {} unique users",
                 jids_to_fetch.len()
             );
-            let requested = jids_to_fetch.len();
-            let unresolved = jids_to_fetch.clone();
-            let fetched = if group {
+            let (fetched, group_users) = if group {
                 // Keep the group-only sync out of the future carried by DM device lookups.
-                Box::pin(self.fetch_group_user_devices(
-                    jids_to_fetch,
+                let fetched = Box::pin(self.fetch_group_user_devices(
+                    &jids_to_fetch,
                     crate::cache::Freshness::CachePreferred,
                 ))
-                .await?
+                .await?;
+                (fetched, Some(jids_to_fetch))
             } else {
-                self.fetch_user_devices(jids_to_fetch).await?
+                (self.fetch_user_devices(jids_to_fetch).await?, None)
             };
             // Counting is enough: every resolved user keeps device 0, and an
             // undercount (e.g. PN and LID collapsing) only costs a memo miss.
-            let mut users: Vec<_> = fetched.iter().map(|device| &device.user).collect();
-            users.sort_unstable();
-            users.dedup();
-            let complete = users.len() == requested;
+            let complete = match group_users.as_deref() {
+                None => true,
+                Some([_]) => fetched
+                    .first()
+                    .is_some_and(|first| fetched.iter().all(|device| device.user == first.user)),
+                Some(users) => {
+                    let mut resolved =
+                        std::collections::HashSet::with_capacity(users.len().min(fetched.len()));
+                    for device in &fetched {
+                        resolved.insert(&device.user);
+                    }
+                    resolved.len() == users.len()
+                }
+            };
             self.remove_superseded_cached_devices(&mut all_devices, &fetched)
                 .await;
             all_devices.extend(fetched);
-            if group {
+            if let Some(users) = group_users {
                 // After `complete` is settled: a primary fallback is still a
                 // partial view and must not be memoized as complete.
-                let candidates = Self::group_primary_fallback_candidates(&unresolved, &all_devices);
+                let candidates = Self::group_primary_fallback_candidates(&users, &all_devices);
                 let fallbacks = self.group_primary_fallback_devices(candidates).await;
                 all_devices.extend(fallbacks);
             }
@@ -968,8 +997,10 @@ impl Client {
         &self,
         jids: Vec<Jid>,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
+        let mut users: Vec<_> = jids.iter().map(Jid::to_non_ad).collect();
+        wacore::types::jid::sort_dedup_by_user(&mut users);
         let mut devices = self
-            .fetch_group_user_devices(jids.clone(), crate::cache::Freshness::Refresh)
+            .fetch_group_user_devices(&users, crate::cache::Freshness::Refresh)
             .await?;
         let candidates = Self::group_primary_fallback_candidates(&jids, &devices);
         let fallbacks = self.group_primary_fallback_devices(candidates).await;
@@ -979,14 +1010,9 @@ impl Client {
 
     async fn fetch_group_user_devices(
         &self,
-        mut jids: Vec<Jid>,
+        jids: &[Jid],
         freshness: crate::cache::Freshness,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
-        for jid in &mut jids {
-            jid.agent = 0;
-            jid.device = 0;
-        }
-        wacore::types::jid::sort_dedup_by_user(&mut jids);
         if jids.is_empty() {
             return Ok(Vec::new());
         }
@@ -1000,7 +1026,7 @@ impl Client {
             let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
             let response = self
                 .execute_streaming(DeviceListSpec::new(
-                    pending.take().unwrap_or_else(|| jids.clone()),
+                    pending.take().unwrap_or_else(|| jids.to_vec()),
                     self.generate_request_id(),
                 ))
                 .await?;
@@ -1009,7 +1035,7 @@ impl Client {
             if let Some(devices) = self
                 .try_process_group_device_list_response_in_epoch(
                     &response,
-                    &jids,
+                    jids,
                     generation,
                     authentication_epoch,
                     freshness,
@@ -1021,7 +1047,7 @@ impl Client {
             if freshness == crate::cache::Freshness::CachePreferred {
                 // A concurrent publication can satisfy the original cache miss.
                 // Keep its current records and query only the unresolved accounts.
-                let (devices, missing) = self.get_devices_from_registry_batch(jids.clone()).await;
+                let (devices, missing) = self.get_devices_from_registry_batch(jids.to_vec()).await;
                 if missing.is_empty() {
                     return Ok(devices);
                 }
@@ -2965,6 +2991,124 @@ impl Client {
             .await?)
     }
 
+    /// Batch form of [`Self::persist_adv_bootstrap_identity_with_alias_in_epoch`]
+    /// for a group refresh's parked keys, under the same owned-worker
+    /// cancellation ownership. Entries the batch skips keep no verdict
+    /// here: their per-account bootstrap re-asks and surfaces any
+    /// conflict itself.
+    pub(crate) async fn persist_parked_identities_batch(
+        &self,
+        entries: Vec<(Jid, crate::prekeys::QueriedAccountIdentity)>,
+        generation: u64,
+        shutdown: wacore::runtime::ShutdownSignal,
+    ) -> Result<(), AdvBootstrapPersistenceError> {
+        // Same admission as the ordinary bootstrap: the worker retains
+        // the drain ticket until storage finishes, so shutdown cannot
+        // overtake a batch write it admitted.
+        let work = self
+            .inbound_queues()
+            .work
+            .try_track()
+            .ok_or(AdvBootstrapPersistenceError::AdmissionClosed)?;
+        let client = self
+            .self_weak
+            .get()
+            .and_then(|weak| weak.upgrade())
+            .ok_or(AdvBootstrapPersistenceError::ClientOwnershipUnavailable)?;
+        let (send, receive) = futures::channel::oneshot::channel();
+        let caller_shutdown = shutdown.clone();
+        self.runtime.spawn_detached(Box::pin(async move {
+            let _work = work;
+            let result = client
+                .persist_parked_identities_batch_inner(&entries, generation, &shutdown)
+                .await;
+            if let Err(Err(error)) = send.send(result) {
+                warn!("Owned ADV bootstrap batch failed after caller cancellation: {error:#}");
+            }
+        }));
+        use futures::FutureExt as _;
+        // The admitted worker keeps its ticket and finishes its chunk;
+        // the caller stops waiting at shutdown, as the ordinary
+        // bootstrap does.
+        futures::select_biased! {
+            _ = wacore::runtime::wait_for_shutdown(&caller_shutdown).fuse() => {
+                Err(AdvBootstrapPersistenceError::ScopeChanged)
+            },
+            result = receive.fuse() => result
+                .map_err(|_| AdvBootstrapPersistenceError::WorkerStopped)?,
+        }
+    }
+
+    #[inline(never)]
+    async fn persist_parked_identities_batch_inner(
+        &self,
+        entries: &[(Jid, crate::prekeys::QueriedAccountIdentity)],
+        generation: u64,
+        shutdown: &wacore::runtime::ShutdownSignal,
+    ) -> Result<(), AdvBootstrapPersistenceError> {
+        use wacore::types::jid::JidExt;
+        // One mapping guard for the whole batch: alias provenance is
+        // rechecked under it per entry, exactly as the single write
+        // rechecks its own, without reacquiring per member.
+        let _mapping = self.lid_pn_cache.lock_mutation().await;
+        // The wait above can span a reconnect; answers fetched on the
+        // captured connection must not anchor under a new one.
+        let current_generation = self.connection_generation.clone();
+        let admit = move || {
+            !shutdown.is_fired()
+                && current_generation.load(std::sync::atomic::Ordering::Acquire) == generation
+        };
+        if !admit() {
+            return Err(AdvBootstrapPersistenceError::ScopeChanged);
+        }
+        let mut writes = Vec::with_capacity(entries.len());
+        for (primary, queried) in entries {
+            if self
+                .device_list_account_identity(primary)
+                .await
+                .is_ok_and(|current| current.is_none_or(|key| key == queried.key))
+            {
+                let alias = self.device_list_identity_alias(primary).await;
+                let reciprocal = match &alias {
+                    Some(alias) => {
+                        self.device_list_identity_alias(alias).await.as_ref()
+                            == Some(&primary.with_device(0))
+                    }
+                    None => true,
+                };
+                if reciprocal
+                    && queried
+                        .alias
+                        .as_ref()
+                        .is_none_or(|queried_alias| alias.as_ref() == Some(queried_alias))
+                {
+                    writes.push(wacore::store::signal_cache::BootstrapIdentityWrite {
+                        address: primary.to_protocol_address(),
+                        alias: alias.map(|alias| alias.to_protocol_address()),
+                        key: queried.key,
+                        // Parked keys always carry their batch epoch; an
+                        // absent one fails closed in the CAS below.
+                        epoch: queried.parked_epoch.unwrap_or(None),
+                    });
+                }
+            }
+        }
+        let backend = self.persistence_manager.backend();
+        self.signal_cache
+            .persist_bootstrap_identities_batch(&writes, backend.as_ref(), &admit)
+            .await
+            .map_err(|error| match error {
+                wacore::store::signal_cache::IdentityPersistenceError::BatchAdmissionClosed => {
+                    AdvBootstrapPersistenceError::ScopeChanged
+                }
+                other => AdvIdentityPersistenceError::from(other).into(),
+            })?;
+        if !admit() {
+            return Err(AdvBootstrapPersistenceError::ScopeChanged);
+        }
+        Ok(())
+    }
+
     /// Load ordinary account anchors before taking mapping/registry guards.
     /// A device notification on the read loop may need those guards before the
     /// IQ reply is read. Hosted lists carry their separately verified anchor.
@@ -2985,6 +3129,7 @@ impl Client {
             .collect();
         if mode.is_group() {
             self.park_cold_identity_keys(&users).await;
+            self.persist_parked_cold_identities(&users).await?;
         }
         // Limit queued account work as well as active IQs. Ordered results keep
         // duplicate rows in response order. Strict callers stop at the first error.
@@ -3794,6 +3939,32 @@ mod tests {
     use wacore::libsignal::protocol::{ProtocolAddress, SessionRecord};
     use wacore::store::traits::{DeviceInfo, DeviceListRecord};
     use wacore::types::jid::JidExt;
+
+    #[test]
+    fn primary_fallback_matches_account_family_and_keeps_requested_order() {
+        use wacore_binary::Server;
+        for n in [0, 8, 59, 60, 512] {
+            let mut users: Vec<_> = (0..n).map(|i| Jid::lid(format!("70000{i:07}"))).collect();
+            let mut devices: Vec<_> = users.iter().rev().map(|user| user.with_device(4)).collect();
+            let pn = Jid::pn("12025550112");
+            let lid = Jid::lid(pn.user.clone());
+            let absent = Jid::new("701001", Server::HostedLid);
+            users.extend([
+                lid.clone(),
+                pn.clone(),
+                absent.clone(),
+                Jid::new("101", Server::Group),
+            ]);
+            devices.push(Jid::new(pn.user.clone(), Server::Hosted).with_device(3));
+            assert_eq!(
+                Client::group_primary_fallback_candidates(&users, &devices),
+                [lid, absent.clone()],
+            );
+            devices.push(Jid::new(pn.user.clone(), Server::HostedLid));
+            devices.push(Jid::lid(absent.user));
+            assert!(Client::group_primary_fallback_candidates(&users, &devices).is_empty());
+        }
+    }
 
     #[test]
     fn group_identity_rejection_includes_shared_invalid_bundles_but_not_storage_errors() {

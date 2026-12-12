@@ -335,11 +335,6 @@ async fn prepare_dm_stanza_inner(
         None => generate_reporting_token(message, request_id, own_jid, to_jid, existing_secret),
     };
 
-    // The reporting token's MessageContextInfo (message_secret + version) is spliced
-    // straight onto the encoded plaintexts instead of deep-cloning the whole message
-    // via prepare_message_with_context just to attach two fields.
-    let extra_context = reporting_result.as_ref().map(reporting_context_info);
-
     // The set arrives partitioned (sender excluded) so phash reflects the actual
     // sent set and the own-device plaintext can be skipped when there's nothing
     // to send it to.
@@ -369,33 +364,49 @@ async fn prepare_dm_stanza_inner(
     let crate::messages::DmPlaintexts {
         recipient: recipient_plaintext,
         own_devices: own_devices_plaintext,
-    } = match (recipient_plaintext_override, &shared_content) {
-        (Some(plaintext), _) => {
-            let own_devices = if own_other_devices.is_empty() {
-                Vec::new()
-            } else if let Some(content) = &shared_content {
-                MessageUtils::own_device_plaintext_from_encoded(
-                    content,
-                    extra_context.as_ref(),
-                    to_jid,
-                )
-            } else {
-                MessageUtils::encode_own_device_plaintext(message, extra_context.as_ref(), to_jid)
-            };
-            crate::messages::DmPlaintexts {
-                recipient: MessageUtils::pad_message_v2(plaintext),
-                own_devices,
+    } = {
+        // Only encoding needs the reporting context. Keep it out of both fan-out awaits.
+        let extra_context = reporting_result.as_ref().map(reporting_context_info);
+        match (recipient_plaintext_override, &shared_content) {
+            (Some(plaintext), _) => {
+                let own_devices = if own_other_devices.is_empty() {
+                    Vec::new()
+                } else if let Some(content) = &shared_content {
+                    MessageUtils::own_device_plaintext_from_encoded(
+                        content,
+                        extra_context.as_ref(),
+                        to_jid,
+                    )
+                } else {
+                    MessageUtils::encode_own_device_plaintext(
+                        message,
+                        extra_context.as_ref(),
+                        to_jid,
+                    )
+                };
+                crate::messages::DmPlaintexts {
+                    recipient: MessageUtils::pad_message_v2(plaintext),
+                    own_devices,
+                }
+            }
+            (None, Some(content)) if own_other_devices.is_empty() => {
+                crate::messages::DmPlaintexts {
+                    recipient: MessageUtils::pad_with_context_from_encoded(
+                        content,
+                        extra_context.as_ref(),
+                    ),
+                    own_devices: Vec::new(),
+                }
+            }
+            (None, Some(content)) => {
+                MessageUtils::dm_plaintexts_from_encoded(content, extra_context.as_ref(), to_jid)
+            }
+            (None, None) => {
+                MessageUtils::encode_dm_plaintexts(message, extra_context.as_ref(), to_jid)
             }
         }
-        (None, Some(content)) if own_other_devices.is_empty() => crate::messages::DmPlaintexts {
-            recipient: MessageUtils::pad_with_context_from_encoded(content, extra_context.as_ref()),
-            own_devices: Vec::new(),
-        },
-        (None, Some(content)) => {
-            MessageUtils::dm_plaintexts_from_encoded(content, extra_context.as_ref(), to_jid)
-        }
-        (None, None) => MessageUtils::encode_dm_plaintexts(message, extra_context.as_ref(), to_jid),
     };
+    drop(shared_content);
 
     let mut participant_nodes = Vec::with_capacity(total_devices);
     let mut includes_prekey_message = false;
@@ -646,7 +657,7 @@ pub enum PairwiseRetryError {
     #[error("retry message ID must not be empty")]
     MissingMessageId,
     #[error(
-        "retry count {0} must be in 1..{max}",
+        "retry count {0} must be below {max}",
         max = crate::protocol::retry::MAX_RETRY_COUNT
     )]
     InvalidRetryCount(u8),
@@ -782,7 +793,10 @@ where
     if message_id.is_empty() {
         return Err(PairwiseRetryError::MissingMessageId);
     }
-    if !(1..crate::protocol::retry::MAX_RETRY_COUNT).contains(&retry_count) {
+    // `0` is WA Web's missing-attribute count and resends like any other
+    // admitted receipt count; the public retransmission API keeps its own
+    // stricter 1.. check before reaching this builder.
+    if retry_count >= crate::protocol::retry::MAX_RETRY_COUNT {
         return Err(PairwiseRetryError::InvalidRetryCount(retry_count));
     }
     validate_pairwise_retry_route(&destination, &encryption_jid)?;

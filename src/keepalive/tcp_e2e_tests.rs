@@ -742,8 +742,8 @@ async fn loopback_tcp_silent_peer_reconnects_after_one_noise_ping() {
         .expect("an unanswered peer must be disconnected after one bounded probe")
         .unwrap();
     assert!(
-        disconnected.is_none(),
-        "watchdog reconnect is an expected teardown"
+        matches!(disconnected, Some(DisconnectReason::Unknown)),
+        "watchdog reconnect reports an unexpected disconnect, got {disconnected:?}"
     );
     assert!(!client.is_socket_connected());
     assert!(
