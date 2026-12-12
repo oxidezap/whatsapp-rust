@@ -41,6 +41,9 @@ pub mod lifecycle;
 #[cfg(feature = "core")]
 pub mod groups;
 
+#[cfg(feature = "core")]
+pub mod core_contracts;
+
 #[cfg(feature = "voip-control")]
 pub mod peer_video;
 
