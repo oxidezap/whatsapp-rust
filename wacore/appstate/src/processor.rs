@@ -47,7 +47,8 @@ impl<'a> CommandSummary<'a> {
 
 /// Declared protocol verbs: every `is_known_wire_name` entry, unlisted
 /// `label_message`, legacy `pin`/`mark_chat_as_read` aliases.
-fn is_known_app_state_command(command: &str) -> bool {
+#[doc(hidden)]
+pub fn is_known_app_state_command(command: &str) -> bool {
     command == crate::schemas_unlisted::LABEL_MESSAGE.name
         || matches!(command, "pin" | "mark_chat_as_read")
         || crate::schemas::is_known_wire_name(command)
@@ -72,11 +73,8 @@ impl<'a> MutationSummary<'a> {
     }
 }
 
-/// What counts as unsafe for a log line — anything that can break the
-/// line discipline or drive a terminal — in one place so this module and
-/// the client's `sanitize_command` can never disagree. See the client's
-/// `is_log_unsafe` for the set rationale; keep the two in sync — both are
-/// covered by the hostile-verb tests.
+// Exclude terminal controls, line separators and bidirectional overrides
+// from both the client log and the per-batch summary.
 fn is_log_unsafe(c: char) -> bool {
     matches!(
         c,
@@ -92,14 +90,10 @@ fn is_log_unsafe(c: char) -> bool {
     )
 }
 
-fn sanitize_command(command: &str) -> String {
+#[doc(hidden)]
+pub fn sanitize_command(command: &str) -> String {
     const MAX_COMMAND_CHARS: usize = 48;
-    // Single-pass and bounded: sanitize and cap while iterating — memory
-    // O(48), CPU O(49) no matter how long the wire value is — stopping one
-    // char past the cap only to learn whether the ellipsis is needed.
-    // Materializing the whole wire string first would let a multi-MB verb
-    // dictate the allocation for a ~48-char log token. Kept next to the
-    // `Display` impl it protects — the summary below is the only writer.
+    // Stop after one lookahead character even for a multi-megabyte command.
     let mut out = String::new();
     let mut chars = command.chars();
     for _ in 0..MAX_COMMAND_CHARS {
