@@ -102,7 +102,6 @@ pub(super) enum Lanes {
     D,
     AB,
     AC,
-    AD,
     BC,
 }
 
@@ -239,9 +238,6 @@ impl FieldElement2625x4 {
                 match control {
                     Lanes::C => _mm256_blend_epi32(x.into(), y.into(), C_LANES as i32).into(),
                     Lanes::D => _mm256_blend_epi32(x.into(), y.into(), D_LANES as i32).into(),
-                    Lanes::AD => {
-                        _mm256_blend_epi32(x.into(), y.into(), (A_LANES | D_LANES) as i32).into()
-                    }
                     Lanes::AB => {
                         _mm256_blend_epi32(x.into(), y.into(), (A_LANES | B_LANES) as i32).into()
                     }

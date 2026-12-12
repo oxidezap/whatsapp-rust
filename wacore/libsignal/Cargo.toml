@@ -39,6 +39,10 @@ wacore-derive = { workspace = true, optional = true }
 waproto.workspace = true
 log.workspace = true
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+# PQXDH's portable path must reproduce the same public key from stored seeds.
+ml-kem = { version = "=0.3.7", default-features = false, features = ["zeroize", "hazmat"] }
+
 [dev-dependencies]
 syn = { version = "3.0", features = ["full", "visit"] }
 ciborium = "0.2"
