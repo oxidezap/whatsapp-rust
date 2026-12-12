@@ -476,8 +476,8 @@ fn reserve_bytes(budget: &Arc<ByteBudget>, charge: usize) -> Option<ByteLease> {
 struct RetainedBytes {
     bytes: bytes::Bytes,
     _global: ByteLease,
-    _chat: Option<ByteLease>,
-    _liveness: Option<Arc<async_lock::Mutex<()>>>,
+    _chat: ByteLease,
+    _liveness: Arc<async_lock::Mutex<()>>,
 }
 impl AsRef<[u8]> for RetainedBytes {
     fn as_ref(&self) -> &[u8] {
@@ -494,8 +494,8 @@ pub(crate) fn retain_node(
     let bytes = node.backing_bytes();
     let owner = RetainedBytes {
         _global: reserve(global, bytes.len())?,
-        _chat: Some(reserve(chat, bytes.len())?),
-        _liveness: Some(liveness),
+        _chat: reserve(chat, bytes.len())?,
+        _liveness: liveness,
         // A decoded frame may be a small view into a larger transport slab.
         // Compact only after admission so the charged length bounds retained
         // payload storage rather than just the visible part of that slab.
@@ -923,6 +923,24 @@ mod tests {
         assert!(global.available() >= 768 * 1024);
         drop(rx);
         assert_eq!(global.available(), 1024 * 1024);
+    }
+
+    #[test]
+    fn retained_backing_alone_pins_the_lane_during_processing() {
+        let global = Arc::new(ByteBudget::new(2048));
+        let (lane, rx, budgets) = lane(&global, 2048, 1);
+        lane.try_enqueue(&budgets, node(1, 4)).unwrap();
+        assert_eq!(Arc::strong_count(&lane.enqueue_lock), 2);
+
+        let queued = rx.try_recv().unwrap();
+        let backing = queued.node.backing_bytes();
+        drop(queued);
+        assert_eq!(Arc::strong_count(&lane.enqueue_lock), 2);
+        assert_eq!(global.available(), 1024);
+
+        drop(backing);
+        assert_eq!(Arc::strong_count(&lane.enqueue_lock), 1);
+        assert_eq!(global.available(), 2048);
     }
 
     #[test]
