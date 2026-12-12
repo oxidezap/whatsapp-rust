@@ -2797,11 +2797,19 @@ impl Client {
 
                         continue;
                     }
-                    // Try PN→LID session migration before sending retry receipt
-                    if let SignalProtocolError::SessionNotFound(_) = e {
-                        // `Some` only when a migration ran and its retry decrypt
-                        // failed: then that failure is the terminal one, not the
-                        // error that opened the migration.
+
+                    // A fresh LID session may hide the PN ratchet, which can still
+                    // decrypt a prekey message after its one-time key was consumed.
+                    let migration_retry = match e {
+                        SignalProtocolError::SessionNotFound(_) => Some(RetryReason::NoSession),
+                        SignalProtocolError::BadMac(_) => Some(RetryReason::BadMac),
+                        SignalProtocolError::InvalidMessage(_, _) => {
+                            Some(RetryReason::InvalidMessage)
+                        }
+                        SignalProtocolError::InvalidPreKeyId => Some(RetryReason::InvalidKeyId),
+                        _ => None,
+                    };
+                    if let Some(opening_reason) = migration_retry {
                         let migration = {
                             let mut future = std::pin::pin!(self.try_pn_to_lid_migration_decrypt(
                                 sender_encryption_jid,
@@ -2825,7 +2833,7 @@ impl Client {
                             ));
                             std::future::poll_fn(|cx| poll_inbound_phase(future.as_mut(), cx)).await
                         };
-                        let (terminal, retry_reason) = match migration {
+                        let (terminal, retry_override) = match migration {
                             MigrationDecryptResult::Decrypted => {
                                 outcome.decrypted = true;
                                 continue;
@@ -2845,193 +2853,41 @@ impl Client {
                             MigrationDecryptResult::NotDecrypted(reason, retry) => (reason, retry),
                         };
 
-                        debug!(
-                            "[msg:{}] No session found for {} message from {}. Sending retry receipt to request session establishment.",
-                            ObservedId::new(info.id.as_str()),
-                            enc_type,
-                            info.source.sender.observe()
-                        );
-                        outcome.had_failure = true;
-                        self.report_enc_decrypt_failure(
-                            info,
-                            enc_index,
-                            enc_type,
-                            terminal.unwrap_or(EncDecryptFailureReason::NoSession),
-                        );
-                        outcome.undecryptable |= self
-                            .handle_decrypt_failure(
-                                info,
-                                retry_reason.unwrap_or(RetryReason::NoSession),
-                                decrypt_fail_mode,
-                                ack_recipient,
-                            )
-                            .await;
-                        continue;
-                    } else if matches!(
-                        e,
-                        SignalProtocolError::BadMac(_) | SignalProtocolError::InvalidMessage(_, _)
-                    ) {
-                        // whatsmeow migrates PN sessions before decrypt; a fresh
-                        // LID record can otherwise shadow the sender's PN ratchet.
-                        // `Some` only when a migration ran and its retry decrypt
-                        // failed: then that failure is the terminal one, not the
-                        // error that opened the migration.
-                        let migration = {
-                            let mut future = std::pin::pin!(self.try_pn_to_lid_migration_decrypt(
-                                sender_encryption_jid,
-                                &signal_address,
-                                &mut parsed_message,
-                                &mut adapter,
-                                &mut rng,
+                        match opening_reason {
+                            RetryReason::NoSession => debug!(
+                                "[msg:{}] No session found for {} message from {}. Sending retry receipt to request session establishment.",
+                                ObservedId::new(info.id.as_str()),
                                 enc_type,
-                                padding_version,
-                                enc_index,
-                                EncNodeAnnotations {
-                                    state: state.as_deref(),
-                                    session_type: session_type.as_deref(),
-                                },
-                                info,
-                                &session_mutex,
-                                &mut session_guard,
-                                &mut account_fence,
-                                &mut deferred,
-                                stanza_origin,
-                            ));
-                            std::future::poll_fn(|cx| poll_inbound_phase(future.as_mut(), cx)).await
-                        };
-                        let (terminal, retry_reason) = match migration {
-                            MigrationDecryptResult::Decrypted => {
-                                outcome.decrypted = true;
-                                continue;
-                            }
-                            MigrationDecryptResult::Duplicate => {
-                                outcome.duplicate = true;
-                                continue;
-                            }
-                            MigrationDecryptResult::Deferred => {
-                                self.defer_receive_tail(
-                                    info,
-                                    &mut outcome,
-                                    payloads_iter.as_slice(),
-                                );
-                                break;
-                            }
-                            MigrationDecryptResult::NotDecrypted(reason, retry) => (reason, retry),
-                        };
-
-                        // WAWebMsgProcessingDecryptionHandler classifies both as
-                        // SignalRetryable -> sendRetryReceipt only, with no delete.
-                        let (reason, label, failure) =
-                            if matches!(e, SignalProtocolError::BadMac(_)) {
-                                (
-                                    RetryReason::BadMac,
-                                    "BadMac",
-                                    EncDecryptFailureReason::BadMac,
-                                )
-                            } else {
-                                (
-                                    RetryReason::InvalidMessage,
-                                    "InvalidMessage",
-                                    EncDecryptFailureReason::InvalidMessage,
-                                )
-                            };
-                        log::log!(
-                            decrypt_fail_log_level(decrypt_fail_mode),
-                            "[msg:{}] Decryption failed for {} message from {} due to {label}. \
-                             Sending retry receipt.",
-                            ObservedId::new(info.id.as_str()),
-                            enc_type,
-                            info.source.sender.observe()
-                        );
-
-                        outcome.had_failure = true;
-                        self.report_enc_decrypt_failure(
-                            info,
-                            enc_index,
-                            enc_type,
-                            terminal.unwrap_or(failure),
-                        );
-                        outcome.undecryptable |= self
-                            .handle_decrypt_failure(
-                                info,
-                                retry_reason.unwrap_or(reason),
-                                decrypt_fail_mode,
-                                ack_recipient,
-                            )
-                            .await;
-                        continue;
-                    } else if matches!(e, SignalProtocolError::InvalidPreKeyId) {
-                        // InvalidPreKeyId on a PreKeyMessage can also mean the
-                        // session exists under a PN address (legacy migration).
-                        // Migrating lets Signal use the existing ratchet state
-                        // instead of looking up the consumed one-time prekey.
-                        // `Some` only when a migration ran and its retry decrypt
-                        // failed: then that failure is the terminal one, not the
-                        // error that opened the migration.
-                        let migration = {
-                            let mut future = std::pin::pin!(self.try_pn_to_lid_migration_decrypt(
-                                sender_encryption_jid,
-                                &signal_address,
-                                &mut parsed_message,
-                                &mut adapter,
-                                &mut rng,
+                                info.source.sender.observe()
+                            ),
+                            RetryReason::InvalidKeyId => log::debug!(
+                                "[msg:{}] Decryption failed for {} message from {} due to InvalidPreKeyId. \
+                                 Sender is using a prekey we don't have (likely session established while offline). \
+                                 Sending retry receipt with fresh prekeys.",
+                                ObservedId::new(info.id.as_str()),
                                 enc_type,
-                                padding_version,
-                                enc_index,
-                                EncNodeAnnotations {
-                                    state: state.as_deref(),
-                                    session_type: session_type.as_deref(),
-                                },
-                                info,
-                                &session_mutex,
-                                &mut session_guard,
-                                &mut account_fence,
-                                &mut deferred,
-                                stanza_origin,
-                            ));
-                            std::future::poll_fn(|cx| poll_inbound_phase(future.as_mut(), cx)).await
-                        };
-                        let (terminal, retry_reason) = match migration {
-                            MigrationDecryptResult::Decrypted => {
-                                outcome.decrypted = true;
-                                continue;
-                            }
-                            MigrationDecryptResult::Duplicate => {
-                                outcome.duplicate = true;
-                                continue;
-                            }
-                            MigrationDecryptResult::Deferred => {
-                                self.defer_receive_tail(
-                                    info,
-                                    &mut outcome,
-                                    payloads_iter.as_slice(),
-                                );
-                                break;
-                            }
-                            MigrationDecryptResult::NotDecrypted(reason, retry) => (reason, retry),
-                        };
-
-                        log::debug!(
-                            "[msg:{}] Decryption failed for {} message from {} due to InvalidPreKeyId. \
-                             Sender is using a prekey we don't have (likely session established while offline). \
-                             Sending retry receipt with fresh prekeys.",
-                            ObservedId::new(info.id.as_str()),
-                            enc_type,
-                            info.source.sender.observe()
-                        );
-
-                        // Send retry receipt with fresh prekeys
+                                info.source.sender.observe()
+                            ),
+                            _ => log::log!(
+                                decrypt_fail_log_level(decrypt_fail_mode),
+                                "[msg:{}] Decryption failed for {} message from {} due to {opening_reason:?}. \
+                                 Sending retry receipt.",
+                                ObservedId::new(info.id.as_str()),
+                                enc_type,
+                                info.source.sender.observe()
+                            ),
+                        }
                         outcome.had_failure = true;
                         self.report_enc_decrypt_failure(
                             info,
                             enc_index,
                             enc_type,
-                            terminal.unwrap_or(EncDecryptFailureReason::UnknownPreKey),
+                            terminal.unwrap_or_else(|| session_error_reason(&e)),
                         );
                         outcome.undecryptable |= self
                             .handle_decrypt_failure(
                                 info,
-                                retry_reason.unwrap_or(RetryReason::InvalidKeyId),
+                                retry_override.unwrap_or(opening_reason),
                                 decrypt_fail_mode,
                                 ack_recipient,
                             )
