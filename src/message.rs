@@ -25,14 +25,10 @@ use wacore::protocol::retry::MAX_RETRY_COUNT as MAX_DECRYPT_RETRIES;
 
 #[inline]
 fn sender_retry_count(enc_node: &NodeRef<'_>) -> u8 {
-    enc_node
-        .get_attr("count")
-        .and_then(|value| match value {
-            ValueRef::String(value) => value.parse::<u64>().ok(),
-            ValueRef::Jid(_) => None,
-        })
-        .map(|count| count.min(MAX_DECRYPT_RETRIES as u64) as u8)
-        .unwrap_or(0)
+    let Some(ValueRef::String(count)) = enc_node.get_attr("count") else {
+        return 0;
+    };
+    wacore::protocol::retry::parse_sender_retry_count(Some(count))
 }
 
 #[inline]

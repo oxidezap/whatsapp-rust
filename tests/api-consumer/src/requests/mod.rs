@@ -1,6 +1,5 @@
 //! A genuinely separate downstream crate; operations compile but do not send.
 use std::{future::Future, pin::Pin};
-use wacore::iq::{IqResponseError, groups::GroupNodeError, passive::PassiveModeError};
 use whatsapp_rust::prelude::MessageBuilderExt;
 use whatsapp_rust::{
     Client, EditOptions, EditRequest, Jid, MessageId, MessageRef, MessageSecret, SendError,
@@ -8,7 +7,18 @@ use whatsapp_rust::{
 };
 
 #[test]
+fn client_reexports_match_their_core_types() {
+    let _: wacore::types::LearningSource = whatsapp_rust::lid_pn_cache::LearningSource::Usync;
+    let _: fn(&wacore::iq::mex::MexResponse) -> bool = whatsapp_rust::MexResponse::has_data;
+    let _: wacore::types::SpamFlow = whatsapp_rust::SpamFlow::ContactInfo;
+    let _: fn(&whatsapp_rust::SpamReportRequest) -> wacore_binary::Node =
+        whatsapp_rust::spam_report::build_spam_list_node;
+}
+
+#[test]
 fn contextual_iq_errors_expose_typed_causes() {
+    use wacore::iq::{IqResponseError, groups::GroupNodeError, passive::PassiveModeError};
+
     let cause = IqResponseError::MissingAttribute { name: "from" };
     let passive = PassiveModeError::from(cause.clone());
     let group = GroupNodeError::from(cause);

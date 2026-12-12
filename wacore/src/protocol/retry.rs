@@ -76,6 +76,14 @@ pub fn parse_retry_count(raw: Option<&str>) -> RetryCount {
     RetryCount::Admitted(count as u8)
 }
 
+/// An echoed `<enc count>` at or above the cap exhausts the local retry budget.
+pub fn parse_sender_retry_count(raw: Option<&str>) -> u8 {
+    match parse_retry_count(raw) {
+        RetryCount::Admitted(count) => count,
+        RetryCount::Refused => MAX_RETRY_COUNT,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionRecreation {
     Missing,

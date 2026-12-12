@@ -453,6 +453,264 @@ async fn seed_lid_alias(client: &Arc<Client>, pn: &Jid, lid: &Jid) {
 }
 
 /// Concurrent callers share both success and a per-user refusal without refetching per caller.
+async fn refuse_group_lookup(
+    client: &Arc<Client>,
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    primary: &Jid,
+    learn_alias: Option<&Jid>,
+) {
+    let first = transport.sent_count();
+    let (result, ()) = tokio::join!(
+        client.ensure_adv_account_identity_for_refresh(primary, true),
+        async {
+            let bundle = decode_sent_iq(transport, first).await;
+            assert_eq!(request_jid(&bundle, "key"), *primary);
+            answer_whole_iq_refusal(client, &iq_id(&bundle)).await;
+            let identity = decode_sent_iq(transport, first + 1).await;
+            assert_eq!(request_jid(&identity, "identity"), *primary);
+            if let Some(alias) = learn_alias {
+                seed_lid_alias(client, primary, alias).await;
+            }
+            answer_list(
+                client,
+                &iq_id(&identity),
+                vec![refused_identity_user(primary)],
+            )
+            .await;
+        }
+    );
+    assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn group_identity_misses_bound_retained_memory() {
+    let (client, _) = create_iq_test_client().await;
+    let registry = client.adv_bootstrap();
+    let empty = registry.retained_bytes();
+    let miss = GroupIdentityMiss {
+        generation: 0,
+        primary_epoch: 0,
+        mapping_epoch: 0,
+    };
+    for index in 0..2 * GROUP_IDENTITY_MISS_CAPACITY {
+        client.remember_group_identity_miss(&Jid::lid(format!("10000000000{index:04}")), miss);
+    }
+    let retained = registry.retained_bytes();
+    assert!(retained > empty);
+    assert_eq!(
+        registry.group_misses.get().unwrap().entry_count(),
+        GROUP_IDENTITY_MISS_CAPACITY
+    );
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn group_identity_miss_excludes_backoff_throttling_and_faults() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000417");
+    for code in ["400", "429", "503"] {
+        let first = transport.sent_count();
+        let (result, ()) = tokio::join!(
+            client.ensure_adv_account_identity_for_refresh(&primary, true),
+            async {
+                let bundle = decode_sent_iq(&transport, first).await;
+                answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+                let identity = decode_sent_iq(&transport, first + 1).await;
+                let mut error = NodeBuilder::new("error").attr("code", code);
+                if code == "400" {
+                    error = error.attr("backoff", "30");
+                }
+                crate::test_utils::answer_iq(
+                    &client,
+                    &iq_id(&identity),
+                    &NodeBuilder::new("iq")
+                        .attr("type", "error")
+                        .children([error.build()])
+                        .build(),
+                )
+                .await;
+            }
+        );
+        assert!(result.is_err());
+        assert!(client.adv_bootstrap().group_misses.get().is_none());
+    }
+    assert_eq!(transport.sent_count(), 6);
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn group_identity_miss_yields_to_parked_and_stored_keys() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000411");
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    assert!(client.group_identity_missing(&primary, generation).await);
+    let key = *crate::test_utils::adv_test_account()
+        .public_key
+        .public_key_bytes();
+    client.adv_bootstrap().park_identity_keys(
+        client.signal_cache.identity_continuity.primary_snapshot(),
+        generation,
+        client.runtime.monotonic_time(),
+        [(primary.clone(), key)],
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            client
+                .ensure_adv_account_identity_for_refresh(&primary, true)
+                .await
+                .unwrap(),
+            key
+        );
+    }
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn group_identity_miss_does_not_block_an_ordinary_bootstrap() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000412");
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    let leader = request(&client, primary.with_device(7));
+    let bundle = decode_sent_iq(&transport, 2).await;
+    assert_eq!(request_jid(&bundle, "key"), primary);
+    let account = crate::test_utils::adv_test_account();
+    answer(&client, &iq_id(&bundle), &primary, account, true).await;
+    assert_eq!(
+        leader.await.unwrap().unwrap(),
+        *account.public_key.public_key_bytes()
+    );
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn group_identity_miss_cannot_cover_an_alias_learned_during_the_query() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::pn("12025550413");
+    let lid = Jid::lid("100000000000413");
+    refuse_group_lookup(&client, &transport, &primary, Some(&lid)).await;
+    let account = crate::test_utils::adv_test_account();
+    let (result, ()) = tokio::join!(
+        client.ensure_adv_account_identity_for_refresh(&primary, true),
+        async {
+            let bundle = decode_sent_iq(&transport, 2).await;
+            answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
+            let alias = decode_sent_iq(&transport, 3).await;
+            assert_eq!(request_jid(&alias, "identity"), lid);
+            answer_list(&client, &iq_id(&alias), vec![identity_user(&lid, account)]).await;
+        }
+    );
+    assert_eq!(result.unwrap(), *account.public_key.public_key_bytes());
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn group_identity_miss_tracks_only_the_same_account_and_connection() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000414");
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    let continuity = &client.signal_cache.identity_continuity;
+    drop(continuity.changing_primary(["100000000000415"]));
+    assert!(client.group_identity_missing(&primary, generation).await);
+    assert!(
+        !client
+            .group_identity_missing(&primary, generation + 1)
+            .await
+    );
+    drop(continuity.changing_primary([primary.user.as_str()]));
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    assert_eq!(transport.sent_count(), 4);
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn group_identity_miss_waits_for_a_primary_install_in_progress() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000429");
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    let key = *crate::test_utils::adv_test_account()
+        .public_key
+        .public_key_bytes();
+    let address = primary.to_protocol_address();
+    let lock = client.session_lock_for(address.as_str()).await;
+    let guard = lock.lock().await;
+    let lookup = client.ensure_adv_account_identity_for_refresh(&primary, true);
+    tokio::pin!(lookup);
+    assert!(futures::poll!(&mut lookup).is_pending());
+    client
+        .signal_cache
+        .persist_identity_if_absent_or_equal(&address, &key, &*client.persistence_manager.backend())
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(lookup.await.unwrap(), key);
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+#[cfg(feature = "instance-clock")]
+#[tokio::test]
+async fn group_identity_miss_evicts_expired_entries_before_a_fresh_one() {
+    let clock = Arc::new(crate::VirtualClock::new(1000, wacore::time::Instant::ZERO).unwrap());
+    let (client, _) = crate::test_utils::create_iq_test_client_with_runtime(
+        Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone())),
+        Arc::new(crate::ClockedRuntime::new(
+            Arc::new(crate::TokioRuntime),
+            clock.clone(),
+        )),
+    )
+    .await;
+    let miss = GroupIdentityMiss {
+        generation: 0,
+        primary_epoch: 0,
+        mapping_epoch: 0,
+    };
+    let old = Jid::lid("100000000000430");
+    let fresh = Jid::lid("100000000000431");
+    let cache = client.adv_bootstrap().group_misses.get_or_init(|| {
+        Box::new(
+            GroupIdentityMisses::new(2, Some(GROUP_IDENTITY_MISS_TTL)).on_runtime(&client.runtime),
+        )
+    });
+    client.remember_group_identity_miss(&old, miss);
+    clock
+        .advance(GROUP_IDENTITY_MISS_TTL - Duration::from_secs(1))
+        .unwrap();
+    assert!(cache.get(&old).is_some());
+    client.remember_group_identity_miss(&fresh, miss);
+    clock.advance(Duration::from_secs(2)).unwrap();
+    client.remember_group_identity_miss(&Jid::lid("100000000000432"), miss);
+    assert!(cache.get(&fresh).is_some());
+    assert_eq!(cache.entry_count(), 2);
+}
+
+#[cfg(feature = "instance-clock")]
+#[tokio::test]
+async fn group_identity_miss_expires_on_the_client_clock_without_sliding() {
+    let clock = Arc::new(crate::VirtualClock::new(1000, wacore::time::Instant::ZERO).unwrap());
+    let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime(
+        Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone())),
+        Arc::new(crate::ClockedRuntime::new(
+            Arc::new(crate::TokioRuntime),
+            clock.clone(),
+        )),
+    )
+    .await;
+    let primary = Jid::lid("100000000000416");
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    clock
+        .advance(GROUP_IDENTITY_MISS_TTL - Duration::from_secs(1))
+        .unwrap();
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    assert!(client.group_identity_missing(&primary, generation).await);
+    clock.advance(Duration::from_secs(1)).unwrap();
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    assert_eq!(transport.sent_count(), 4);
+    client.signal_shutdown_sync();
+}
+
 /// A refusal spends one shared identity-query fallback.
 #[tokio::test]
 async fn adv_bootstrap_shares_success_and_refusal_without_refetching() {

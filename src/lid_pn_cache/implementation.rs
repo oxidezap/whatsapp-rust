@@ -829,8 +829,9 @@ impl LidPnCache {
         }
 
         for entry in entries {
+            let preserve_lid = live_lids.contains(&entry.lid);
             let write = MappingWrite::WarmUp {
-                preserve_lid: live_lids.contains(&entry.lid),
+                preserve_lid,
                 live_pn_created_at: live_phones.get(&entry.phone_number).copied(),
             };
             self.add_guarded_impl(&entry, &guard, write).await;
@@ -838,19 +839,20 @@ impl LidPnCache {
                 touched.insert(&entry.lid);
                 touched.insert(&entry.phone_number);
             }
-            // `warm_up` only accepts durable rows. Mark the pair that won the
-            // PN-side timestamp resolution so a live re-learn neither writes
-            // it again nor repeats discovery migrations.
-            if self
-                .pn_to_entry
-                .get(&*entry.phone_number)
-                .await
-                .is_some_and(|current| current.lid == entry.lid)
-                && self
-                    .lid_to_entry
-                    .get(&*entry.lid)
+            // Local, non-evicting storage just installed this LID under the
+            // mutation guard. mark_persisted checks the PN winner itself.
+            // Protected LIDs and other stores still need both directions checked.
+            if (!preserve_lid && self.is_unbounded_local())
+                || (self
+                    .pn_to_entry
+                    .get(&*entry.phone_number)
                     .await
-                    .is_some_and(|current| current.phone_number == entry.phone_number)
+                    .is_some_and(|current| current.lid == entry.lid)
+                    && self
+                        .lid_to_entry
+                        .get(&*entry.lid)
+                        .await
+                        .is_some_and(|current| current.phone_number == entry.phone_number))
             {
                 self.mark_persisted(&entry.phone_number, &entry.lid).await;
             }
@@ -1522,6 +1524,26 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn warm_up_only_marks_reciprocal_winners_after_rebinding() {
+        let cache = LidPnCache::new();
+        let row =
+            |lid, phone, at| LidPnEntry::with_timestamp(lid, phone, at, LearningSource::Usync);
+        cache
+            .warm_up([
+                row("first", "old", 1),
+                row("first", "new", 2),
+                row("second", "new", 3),
+                row("older", "new", 1),
+            ])
+            .await;
+        assert!(!cache.is_persisted("old", "first").await);
+        assert!(!cache.is_persisted("new", "first").await);
+        assert!(!cache.is_persisted("new", "older").await);
+        assert!(cache.can_skip_relearn("new", "second").await);
+        assert_eq!(cache.memory_stats().await.persisted.entries, 1);
+    }
+
     /// The startup warm-up races the first live refreshes, so it must record
     /// the batch as a scoped change: a refresh of a user it did not touch
     /// keeps its result, one of a user it did recomputes.
@@ -1818,30 +1840,5 @@ mod tests {
             Some("15550000004"),
             "the losing LID stays resolvable"
         );
-    }
-
-    #[test]
-    fn test_learning_source_serialization() {
-        let sources = [
-            (LearningSource::Usync, "usync"),
-            (LearningSource::PeerPnMessage, "peer_pn_message"),
-            (LearningSource::PeerLidMessage, "peer_lid_message"),
-            (LearningSource::RecipientLatestLid, "recipient_latest_lid"),
-            (LearningSource::MigrationSyncLatest, "migration_sync_latest"),
-            (LearningSource::MigrationSyncOld, "migration_sync_old"),
-            (LearningSource::BlocklistActive, "blocklist_active"),
-            (LearningSource::BlocklistInactive, "blocklist_inactive"),
-            (LearningSource::Pairing, "pairing"),
-            (LearningSource::DeviceNotification, "device_notification"),
-            (LearningSource::Other, "other"),
-        ];
-
-        for (source, expected_str) in sources {
-            assert_eq!(source.as_str(), expected_str);
-            assert_eq!(LearningSource::parse(expected_str), source);
-        }
-
-        // Unknown string should map to Other
-        assert_eq!(LearningSource::parse("unknown"), LearningSource::Other);
     }
 }
