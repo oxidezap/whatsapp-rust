@@ -31,7 +31,7 @@ impl SendContextResolver for Client {
 
     async fn resolve_devices(&self, jids: &[Jid]) -> Result<Vec<Jid>, SendContextError> {
         // Only group sends resolve through here.
-        self.get_group_user_devices_owned(jids.iter().map(Jid::to_non_ad).collect())
+        self.get_group_user_devices_owned(jids.to_vec())
             .await
             .map(|(devices, _)| devices)
             .map_err(resolver_error)
