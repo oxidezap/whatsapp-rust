@@ -287,18 +287,15 @@ impl Client {
     /// Whether a secret edit was authored inside its processing window
     /// (AB-prop duration, newsletter fixed, note-to-self forever exempt).
     async fn secret_edit_within_window(&self, info: &MessageInfo, parent_ts: i64) -> bool {
-        let props = self.ab_props.snapshot().await;
-        let window = edit_revoke::edit_window_secs(
-            &info.source.chat,
-            props.get_int(wacore::iq::abprops::web::MESSAGE_EDIT_WINDOW_DURATION_SECONDS),
-        );
-        let note_to_self_forever = [self.pn(), self.lid()]
-            .into_iter()
-            .flatten()
-            .any(|own| own.to_non_ad() == info.source.chat.to_non_ad())
-            && props.is_enabled(
-                wacore::iq::abprops::web::MESSAGE_YOURSELF_EDIT_WINDOW_IS_FOREVER_ENABLED,
-            );
+        let chat = &info.source.chat;
+        let note_to_self = {
+            let device = self.persistence_manager.get_device_snapshot();
+            [device.pn.as_ref(), device.lid.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|own| edit_revoke::same_user(own, chat))
+        };
+        let (window, note_to_self_forever) = self.edit_window(chat, note_to_self).await;
         let edit_ts = info.timestamp.as_secs();
         if !note_to_self_forever && edit_ts >= parent_ts.saturating_add(window) {
             log::debug!(

@@ -3579,35 +3579,6 @@ impl Client {
         slot: PlaintextSlot<'_>,
         info: &Arc<MessageInfo>,
     ) -> Result<PlaintextHandleOutcome, PlaintextHandleError> {
-        let origin = raw_pending::DeliveryOrigin {
-            stanza: slot.producer,
-            position: slot.index,
-        };
-        let mut future = std::pin::pin!(self.handle_decrypted_plaintext_retained(
-            enc_type,
-            padded_plaintext,
-            padding_version,
-            slot,
-            info,
-        ));
-        let result = std::future::poll_fn(|cx| poll_inbound_phase(future.as_mut(), cx)).await;
-        if result.as_ref().is_ok_and(|outcome| !outcome.dispatched) {
-            // Successful protocol-only processing has no consumer delivery.
-            // Recoverable errors and cancellation keep raw ownership; the
-            // terminal padding/decode checks release only their rejected slot.
-            self.finish_retained_raw(origin);
-        }
-        result
-    }
-
-    async fn handle_decrypted_plaintext_retained(
-        self: &Arc<Self>,
-        enc_type: &'static str,
-        padded_plaintext: bytes::Bytes,
-        padding_version: u8,
-        slot: PlaintextSlot<'_>,
-        info: &Arc<MessageInfo>,
-    ) -> Result<PlaintextHandleOutcome, PlaintextHandleError> {
         let PlaintextSlot {
             index: enc_index,
             annotations,
@@ -3855,6 +3826,9 @@ impl Client {
                 "[msg:{}] Skipping event dispatch for sender key distribution message",
                 ObservedId::new(info.id.as_str())
             );
+            // This protocol-only slot never enters the commit path. Failed or
+            // canceled processing leaves its retained plaintext for replay.
+            self.finish_retained_raw(origin);
             Ok(PlaintextHandleOutcome {
                 skdm_only: true,
                 ..Default::default()
@@ -3889,21 +3863,10 @@ impl Client {
                         // A consumer claim does not prove that this raw occurrence
                         // is stored. Commit it directly instead of recursively
                         // replaying the raw entry that is currently being prepared.
-                        // Type-erased box, as in dispatch authorization: the
-                        // duplicate-only establishment must not inline into
-                        // this retained-plaintext poll frame.
-                        let establishment: wacore::runtime::BoxFuture<
-                            '_,
-                            Result<
-                                Option<wacore::types::message::MessageEditOrigin>,
-                                edit_revoke::RejectReason,
-                            >,
-                        > = Box::pin(self.suppressed_duplicate_origin(
-                            &msg,
-                            decrypted.as_deref(),
-                            info,
-                        ));
-                        match establishment.await {
+                        match self
+                            .establish_edit_origin(&msg, decrypted.as_deref(), info)
+                            .await
+                        {
                             Ok(edit_origin) => {
                                 let state = self
                                     .commit_or_batch_pending(

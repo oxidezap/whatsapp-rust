@@ -53,17 +53,17 @@ pub(super) enum RejectReason {
 /// What the envelope alone proves about a legacy edit/revoke target. The
 /// parent timestamp is resolved by the caller only for targets that pass
 /// this stage, so a forged protocol message costs no store lookup.
-pub(super) struct Target {
+pub(super) struct Target<'a> {
     pub(super) kind: EditRevokeKind,
-    pub(super) id: String,
+    pub(super) id: &'a str,
     pub(super) author: Jid,
     stanza_ts: i64,
 }
 
-pub(super) enum Verdict {
+pub(super) enum Verdict<'a> {
     /// Not a legacy edit/revoke; dispatch as usual.
     NotApplicable,
-    Accept(Target),
+    Accept(Target<'a>),
     Reject(RejectReason),
 }
 
@@ -77,8 +77,10 @@ pub(super) fn edit_window_secs(chat: &Jid, ab_prop_secs: Option<i64>) -> i64 {
     }
 }
 
-fn same_user(a: &Jid, b: &Jid) -> bool {
-    a.to_non_ad() == b.to_non_ad()
+/// Compare the fields preserved by `Jid::to_non_ad` without cloning the users.
+#[inline(never)]
+pub(super) fn same_user(a: &Jid, b: &Jid) -> bool {
+    a.user == b.user && a.server == b.server && a.integrator == b.integrator
 }
 
 fn own_is(own: [Option<&Jid>; 2], user: &Jid) -> bool {
@@ -198,11 +200,11 @@ pub(super) fn established_origin(
 /// explicitly (`from_me = false` + `participant`). The key is therefore
 /// normalized against who actually sent this stanza before any chat or
 /// authorship check reads it.
-fn normalize_target(
-    msg: &wa::Message,
+fn normalize_target<'a>(
+    msg: &'a wa::Message,
     info: &MessageInfo,
     own: [Option<&Jid>; 2],
-) -> Result<Target, RejectReason> {
+) -> Result<Target<'a>, RejectReason> {
     // A wrapped edit/revoke would dispatch past this gate while
     // `get_base_message()` consumers still act on it; the legitimate
     // shape is the bare top-level protocol message.
@@ -284,7 +286,7 @@ fn normalize_target(
                 // elimination: the peer, unless the key names us as
                 // the target's author in the actor's frame.
                 if !same_user(&remote, chat) && own_is(own, &remote) {
-                    remote.clone()
+                    remote
                 } else {
                     chat.clone()
                 }
@@ -296,7 +298,7 @@ fn normalize_target(
     };
     Ok(Target {
         kind,
-        id: id.to_owned(),
+        id,
         author,
         stanza_ts: info.timestamp.as_secs(),
     })
@@ -308,7 +310,11 @@ fn normalize_target(
 /// fetch, so they are honoured only where WA Web allows admin action at
 /// all (group/newsletter) and never as a substitute for authorship
 /// elsewhere.
-pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: [Option<&Jid>; 2]) -> Verdict {
+pub(super) fn authorize<'a>(
+    msg: &'a wa::Message,
+    info: &MessageInfo,
+    own: [Option<&Jid>; 2],
+) -> Verdict<'a> {
     if !needs_authorization(msg) {
         return Verdict::NotApplicable;
     }
@@ -358,7 +364,7 @@ pub(super) fn authorize(msg: &wa::Message, info: &MessageInfo, own: [Option<&Jid
     Verdict::Accept(target)
 }
 
-impl Target {
+impl Target<'_> {
     /// Window check against the parent's event time when the secret store
     /// retained one. Unknown parent time stays permissive: the consumer's
     /// store is the only place that fact exists, and WA Web's orphan
@@ -413,6 +419,57 @@ mod tests {
         s.parse().unwrap()
     }
 
+    #[test]
+    fn borrowed_identity_matches_non_ad_equality() {
+        let mut device = Jid::pn_device("15550000001", 7);
+        device.agent = 2;
+        let mut interop = device.clone();
+        interop.integrator = 19;
+        let mut bot = jid("15550000001@bot");
+        bot.agent = 1;
+        let cases = [
+            device,
+            interop,
+            bot,
+            jid("15550000001@bot"),
+            Jid::pn("15550000001"),
+            Jid::lid("15550000001"),
+            Jid::pn("15550000002"),
+        ];
+        for a in &cases {
+            for b in &cases {
+                assert_eq!(same_user(a, b), a.to_non_ad() == b.to_non_ad());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_window_keeps_the_note_to_self_exception_local() {
+        use wacore::iq::abprops::web::{
+            MESSAGE_EDIT_WINDOW_DURATION_SECONDS, MESSAGE_YOURSELF_EDIT_WINDOW_IS_FOREVER_ENABLED,
+        };
+        let client = crate::test_utils::create_test_client().await;
+        let chat = jid(AUTHOR);
+        for (raw, expected) in [("73", 73), ("0", 1200), ("invalid", 1200)] {
+            client
+                .ab_props
+                .apply_props(
+                    false,
+                    [
+                        (MESSAGE_EDIT_WINDOW_DURATION_SECONDS.code, raw.into()),
+                        (
+                            MESSAGE_YOURSELF_EDIT_WINDOW_IS_FOREVER_ENABLED.code,
+                            "1".into(),
+                        ),
+                    ]
+                    .into_iter(),
+                )
+                .await;
+            assert_eq!(client.edit_window(&chat, false).await, (expected, false));
+            assert_eq!(client.edit_window(&chat, true).await, (expected, true));
+        }
+    }
+
     fn info(chat: &str, sender: &str, edit: EditAttribute) -> MessageInfo {
         MessageInfo {
             timestamp: wacore::time::Timestamp::from_secs(1_700_000_000).unwrap(),
@@ -462,7 +519,7 @@ mod tests {
     const OWN_LID: &str = "100000000000009@lid";
     const AUTHOR_LID: &str = "100000000000001@lid";
 
-    fn verdict(msg: &wa::Message, info: &MessageInfo) -> Verdict {
+    fn verdict<'a>(msg: &'a wa::Message, info: &MessageInfo) -> Verdict<'a> {
         let own = [jid(OWN), jid(OWN_LID)];
         authorize(msg, info, [Some(&own[0]), Some(&own[1])])
     }

@@ -1,5 +1,6 @@
 //! Post-decrypt dispatch: event emission, acks and delivery receipts.
 
+use super::edit_revoke::same_user;
 use super::*;
 
 #[inline]
@@ -17,37 +18,31 @@ fn delivery_receipt_burst_warning(
 /// own other identity. Anything else has no authenticated alias here.
 fn alternate_spelling(info: &MessageInfo, own: [Option<&Jid>; 2], user: &Jid) -> Option<Jid> {
     let sender = &info.source.sender;
-    let stanza = if sender.to_non_ad() == user.to_non_ad() {
+    let stanza = if same_user(sender, user) {
         info.source.sender_alt.clone()
     } else if info
         .source
         .sender_alt
         .as_ref()
-        .is_some_and(|alt| alt.to_non_ad() == user.to_non_ad())
+        .is_some_and(|alt| same_user(alt, user))
     {
         Some(sender.clone())
     } else {
         None
     };
-    stanza
-        .filter(|alt| alt.to_non_ad() != user.to_non_ad())
-        .or_else(|| {
-            // A group stanza can name our own account as sender without
-            // carrying sender_alt; the own PN/LID pair is then the only
-            // authenticated alias, and skipping it reads a parent
-            // retained under the other spelling as unknown.
-            if !own
-                .into_iter()
-                .flatten()
-                .any(|own| own.to_non_ad() == user.to_non_ad())
-            {
-                return None;
-            }
-            own.into_iter()
-                .flatten()
-                .find(|own| own.to_non_ad() != user.to_non_ad())
-                .cloned()
-        })
+    stanza.filter(|alt| !same_user(alt, user)).or_else(|| {
+        // A group stanza can name our own account as sender without
+        // carrying sender_alt; the own PN/LID pair is then the only
+        // authenticated alias, and skipping it reads a parent
+        // retained under the other spelling as unknown.
+        if !own.into_iter().flatten().any(|own| same_user(own, user)) {
+            return None;
+        }
+        own.into_iter()
+            .flatten()
+            .find(|own| !same_user(own, user))
+            .cloned()
+    })
 }
 
 impl Client {
@@ -525,63 +520,15 @@ impl Client {
         } else {
             None
         };
-        // Only a decrypted secret envelope pays for the own-identity
-        // snapshot its inner-key check normalizes against.
-        let secret_edit = match &decrypted {
-            Some(inner) => {
-                let device = self.persistence_manager.get_device_snapshot();
-                edit_revoke::secret_edit_verdict(
-                    &msg,
-                    Some(inner),
-                    info,
-                    [device.pn.as_ref(), device.lid.as_ref()],
-                )
-            }
-            None => edit_revoke::SecretEditVerdict::NotApplicable,
-        };
-        if matches!(secret_edit, edit_revoke::SecretEditVerdict::Divergent) {
-            log::debug!(
-                "[msg:{}] dropping secret edit whose inner key diverges from the authenticated target",
-                info.id
-            );
-            return None;
-        }
-        let was_decrypted = decrypted.is_some();
-        let dispatch_msg = decrypted.unwrap_or(msg);
-
-        // A secret edit was authenticated by the parent secret and window-
-        // checked while decrypting; a legacy edit/revoke is authorized
-        // from the envelope here, before any consumer sees it. Only that
-        // rare candidate pays for authorization: the gate is synchronous,
-        // and the boxed future keeps the parent lookup and AB-prop state
-        // out of every receive lane's frame. An undecrypted projection
-        // reuses the gate verdict computed from its base above; only a
-        // decrypted inner message needs its own walk.
-        let edit_origin = if matches!(secret_edit, edit_revoke::SecretEditVerdict::Validated) {
-            edit_revoke::established_origin(&dispatch_msg, true)
-        } else if (was_decrypted && edit_revoke::needs_authorization(&dispatch_msg))
-            || (!was_decrypted && plain_needs_authorization)
-        {
-            // Type-erased, not just boxed: a concrete `Pin<Box<F>>` poll
-            // still inlines the whole authorization state machine into
-            // this poll frame, taxing every ordinary message's icache
-            // for a rare candidate. The vtable poll keeps it outlined;
-            // the allocation is the one the box already paid.
-            // `BoxFuture` carries the target-correct bound: `Send` on
-            // native, none on wasm32, where the store traits are
-            // `?Send` and an unconditional `+ Send` would not build.
-            let authorize: wacore::runtime::BoxFuture<
-                '_,
-                Result<
-                    Option<wacore::types::message::MessageEditOrigin>,
-                    edit_revoke::RejectReason,
-                >,
-            > = Box::pin(self.authorize_legacy_edit_revoke(&dispatch_msg, info));
-            match authorize.await {
+        let edit_origin = if decrypted.is_some() || plain_needs_authorization {
+            match self
+                .establish_edit_origin(&msg, decrypted.as_deref(), info)
+                .await
+            {
                 Ok(origin) => origin,
                 Err(reason) => {
                     log::debug!(
-                        "[msg:{}] dropping unauthorized legacy edit/revoke: {reason:?}",
+                        "[msg:{}] dropping unauthorized edit/revoke: {reason:?}",
                         info.id
                     );
                     return None;
@@ -590,6 +537,7 @@ impl Client {
         } else {
             None
         };
+        let dispatch_msg = decrypted.unwrap_or(msg);
 
         Some(
             wacore::types::events::InboundMessage::builder()
@@ -602,53 +550,39 @@ impl Client {
         )
     }
 
-    /// Edit origin for a suppressed duplicate committed directly from
-    /// its carrier, established exactly as live prepare establishes it.
-    /// A fingerprint match proves only that this projection was
-    /// dispatched before, not how: a divergent secret resend of an
-    /// accepted edit, or a plaintext resend of a secret edit whose
-    /// forwarded content the legacy gate would reject, must not be
-    /// journaled as `Legacy` — persisted provenance may never claim an
-    /// authorization that did not occur for this occurrence. Rejection
-    /// here is the same verdict live dispatch drops on, so the caller
-    /// must not commit the occurrence at all.
-    pub(super) async fn suppressed_duplicate_origin(
+    /// Each arrival needs its own authorization even if its content matches
+    /// an edit we already dispatched. Only store the origin after validation.
+    pub(super) async fn establish_edit_origin(
         &self,
         msg: &wa::Message,
         decrypted: Option<&wa::Message>,
         info: &MessageInfo,
     ) -> Result<Option<wacore::types::message::MessageEditOrigin>, edit_revoke::RejectReason> {
         let projection = decrypted.unwrap_or(msg);
-        // Only a decrypted secret envelope pays for the own-identity
-        // snapshot its inner-key check normalizes against, as in
-        // prepare; only an edit/revoke candidate pays for legacy
-        // authorization. An ordinary suppressed duplicate pays neither.
-        let secret_edit = match decrypted {
-            Some(inner) => {
-                let device = self.persistence_manager.get_device_snapshot();
-                edit_revoke::secret_edit_verdict(
-                    msg,
-                    Some(inner),
-                    info,
-                    [device.pn.as_ref(), device.lid.as_ref()],
-                )
+        if let Some(inner) = decrypted {
+            let device = self.persistence_manager.get_device_snapshot();
+            match edit_revoke::secret_edit_verdict(
+                msg,
+                Some(inner),
+                info,
+                [device.pn.as_ref(), device.lid.as_ref()],
+            ) {
+                edit_revoke::SecretEditVerdict::Divergent => {
+                    return Err(edit_revoke::RejectReason::DivergentSecretEdit);
+                }
+                edit_revoke::SecretEditVerdict::Validated => {
+                    return Ok(edit_revoke::established_origin(inner, true));
+                }
+                edit_revoke::SecretEditVerdict::NotApplicable => {}
             }
-            None => edit_revoke::SecretEditVerdict::NotApplicable,
-        };
-        match secret_edit {
-            edit_revoke::SecretEditVerdict::Divergent => {
-                Err(edit_revoke::RejectReason::DivergentSecretEdit)
-            }
-            edit_revoke::SecretEditVerdict::Validated => {
-                Ok(edit_revoke::established_origin(projection, true))
-            }
-            edit_revoke::SecretEditVerdict::NotApplicable
-                if edit_revoke::needs_authorization(projection) =>
-            {
-                self.authorize_legacy_edit_revoke(projection, info).await
-            }
-            edit_revoke::SecretEditVerdict::NotApplicable => Ok(None),
         }
+        if !edit_revoke::needs_authorization(projection) {
+            return Ok(None);
+        }
+        // Keep storage and AB-prop lookups out of the common receive future.
+        let authorize: wacore::runtime::BoxFuture<'_, _> =
+            Box::pin(self.authorize_legacy_edit_revoke(projection, info));
+        authorize.await
     }
 
     /// Envelope authorization for a legacy edit/revoke, resolving the
@@ -666,10 +600,7 @@ impl Client {
             edit_revoke::Verdict::Reject(reason) => return Err(reason),
         };
         let chat = &info.source.chat;
-        let note_to_self = own
-            .into_iter()
-            .flatten()
-            .any(|own| own.to_non_ad() == chat.to_non_ad());
+        let note_to_self = own.into_iter().flatten().any(|own| same_user(own, chat));
         // The parent was retained under the addressing family its own
         // stanza arrived in, which need not be this stanza's: an edit
         // naming the author's LID alternate must still find the row a
@@ -683,7 +614,7 @@ impl Client {
                 .is_from_me
                 .then(|| info.source.recipient_alt.clone())
                 .flatten()
-                .filter(|alt| alt.to_non_ad() != chat.to_non_ad())
+                .filter(|alt| !same_user(alt, chat))
         });
         drop(device);
         let parent_ts = self
@@ -692,27 +623,39 @@ impl Client {
                 chat_alt.as_ref(),
                 &target.author,
                 author_alt.as_ref(),
-                &target.id,
+                target.id,
             )
             .await;
-        // The AB props only shape the edit window; a revoke never reads them.
-        let (window, note_to_self_forever) = if target.kind == edit_revoke::EditRevokeKind::Edit {
+        if let Some(parent_ts) = parent_ts.filter(|ts| *ts > 0) {
+            let (window, forever) = match target.kind {
+                edit_revoke::EditRevokeKind::Edit => self.edit_window(chat, note_to_self).await,
+                edit_revoke::EditRevokeKind::Revoke => (0, false),
+            };
+            target.within_window(chat, Some(parent_ts), window, forever)?;
+        }
+        Ok(edit_revoke::established_origin(msg, false))
+    }
+
+    pub(super) async fn edit_window(&self, chat: &Jid, note_to_self: bool) -> (i64, bool) {
+        use wacore::iq::abprops::web::{
+            MESSAGE_EDIT_WINDOW_DURATION_SECONDS, MESSAGE_YOURSELF_EDIT_WINDOW_IS_FOREVER_ENABLED,
+        };
+        // Only notes to self need a consistent snapshot of both properties.
+        if note_to_self {
             let props = self.ab_props.snapshot().await;
-            (
+            return (
                 edit_revoke::edit_window_secs(
                     chat,
-                    props.get_int(wacore::iq::abprops::web::MESSAGE_EDIT_WINDOW_DURATION_SECONDS),
+                    props.get_int(MESSAGE_EDIT_WINDOW_DURATION_SECONDS),
                 ),
-                note_to_self
-                    && props.is_enabled(
-                        wacore::iq::abprops::web::MESSAGE_YOURSELF_EDIT_WINDOW_IS_FOREVER_ENABLED,
-                    ),
-            )
-        } else {
-            (0, false)
-        };
-        target.within_window(chat, parent_ts, window, note_to_self_forever)?;
-        Ok(edit_revoke::established_origin(msg, false))
+                props.is_enabled(MESSAGE_YOURSELF_EDIT_WINDOW_IS_FOREVER_ENABLED),
+            );
+        }
+        let seconds = self
+            .ab_props
+            .get_int(MESSAGE_EDIT_WINDOW_DURATION_SECONDS)
+            .await;
+        (edit_revoke::edit_window_secs(chat, Some(seconds)), false)
     }
 
     async fn retained_parent_ts(

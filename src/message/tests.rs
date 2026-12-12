@@ -15050,7 +15050,7 @@ async fn suppressed_duplicate_origin_establishes_like_live_dispatch() {
     let divergent_inner = inner_message_edit(key("OTHER_MESSAGE"), "edited", None);
     assert_eq!(
         client
-            .suppressed_duplicate_origin(&divergent_envelope, Some(&divergent_inner), &info)
+            .establish_edit_origin(&divergent_envelope, Some(&divergent_inner), &info)
             .await,
         Err(edit_revoke::RejectReason::DivergentSecretEdit),
         "a divergent secret resend must be rejected, not journaled as legacy"
@@ -15069,7 +15069,7 @@ async fn suppressed_duplicate_origin_establishes_like_live_dispatch() {
     let validated_inner = inner_message_edit(key("PARENT_EDIT"), "edited", None);
     assert_eq!(
         client
-            .suppressed_duplicate_origin(&validated_envelope, Some(&validated_inner), &info)
+            .establish_edit_origin(&validated_envelope, Some(&validated_inner), &info)
             .await,
         Ok(Some(MessageEditOrigin::SecretValidated)),
         "a secret resend naming its target must stay secret-validated"
@@ -15109,7 +15109,7 @@ async fn suppressed_duplicate_origin_establishes_like_live_dispatch() {
     });
     assert_eq!(
         client
-            .suppressed_duplicate_origin(&forwarded, None, &edit_info)
+            .establish_edit_origin(&forwarded, None, &edit_info)
             .await,
         Err(edit_revoke::RejectReason::Forwarded),
         "a forwarded plaintext resend must be rejected, not journaled as legacy"
@@ -15126,7 +15126,7 @@ async fn suppressed_duplicate_origin_establishes_like_live_dispatch() {
     );
     assert_eq!(
         client
-            .suppressed_duplicate_origin(&legacy, None, &edit_info)
+            .establish_edit_origin(&legacy, None, &edit_info)
             .await,
         Ok(Some(MessageEditOrigin::Legacy)),
         "an authorized legacy resend must keep its origin"
@@ -15140,7 +15140,7 @@ async fn suppressed_duplicate_origin_establishes_like_live_dispatch() {
     let revoke_info = legacy_info("REVOKE_RESEND", group, other, EditAttribute::Empty);
     assert_eq!(
         client
-            .suppressed_duplicate_origin(&forged_revoke, None, &revoke_info)
+            .establish_edit_origin(&forged_revoke, None, &revoke_info)
             .await,
         Err(edit_revoke::RejectReason::AuthorMismatch),
         "an unauthorized revoke resend must be rejected, not journaled"
@@ -15149,7 +15149,7 @@ async fn suppressed_duplicate_origin_establishes_like_live_dispatch() {
     ordinary.conversation = Some("hi".to_string());
     assert_eq!(
         client
-            .suppressed_duplicate_origin(&ordinary, None, &edit_info)
+            .establish_edit_origin(&ordinary, None, &edit_info)
             .await,
         Ok(None),
         "an ordinary duplicate establishes no origin"
