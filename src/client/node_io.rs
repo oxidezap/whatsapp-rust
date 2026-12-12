@@ -487,7 +487,7 @@ impl Client {
                 // Local teardown marks the disconnect expected before draining
                 // receipts. Reader cleanup would cancel those sends. Pairing
                 // also marks an expected exit but owns no local drain.
-                if self.drain_before_cleanup.load(Ordering::Acquire) {
+                if self.reader_drain_owners.load(Ordering::Acquire) != 0 {
                     shutdown_fut.await;
                 }
                 return Ok(exit);
