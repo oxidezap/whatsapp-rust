@@ -849,6 +849,13 @@ fn group_decrypt_retry_reason(e: &SignalProtocolError) -> Option<RetryReason> {
 
 pub(crate) use wacore::protocol::retry::RetryReason;
 
+// Bind polling inside the SDK while the caller owns one copy of the future.
+// Capturing the future in a second async block reserves space for it twice.
+struct InboundWork<F: Future> {
+    work: F,
+    poll: fn(std::pin::Pin<&mut F>, &mut std::task::Context<'_>) -> std::task::Poll<F::Output>,
+}
+
 pub(crate) mod commit_batch;
 mod dispatch;
 mod durability;

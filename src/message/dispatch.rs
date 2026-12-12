@@ -371,7 +371,7 @@ impl Client {
     /// envelope holds a decoded Message across storage/resolver awaits. Keep
     /// that state off the inline receive future, allocating only for envelopes
     /// and returning the final event handle rather than a large value.
-    async fn materialize_secret_encrypted_message(
+    pub(super) async fn materialize_secret_encrypted_message(
         self: &Arc<Self>,
         message: &wa::Message,
         info: &Arc<MessageInfo>,
@@ -379,12 +379,10 @@ impl Client {
         if !crate::features::message_edit::carries_secret_encrypted(message) {
             return None;
         }
-        Box::pin(async {
-            self.maybe_decrypt_secret_encrypted_message(message, info)
-                .await
-                .map(Arc::new)
-        })
-        .await
+        let envelope = crate::features::message_edit::extract_secret_encrypted(message)?;
+        Box::pin(self.decrypt_secret_envelope(message, info, envelope))
+            .await
+            .map(Arc::new)
     }
 
     /// Dispatch an already-shared plaintext, reusing any envelope the duplicate

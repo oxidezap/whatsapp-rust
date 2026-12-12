@@ -1043,11 +1043,6 @@ impl Client {
     }
 }
 
-struct InboundDrain<F> {
-    work: F,
-    poll: fn(std::pin::Pin<&mut F>, &mut std::task::Context<'_>) -> std::task::Poll<bool>,
-}
-
 impl Client {
     fn enqueue_inbound_commit(
         &self,
@@ -1682,8 +1677,8 @@ impl Client {
     // Bind the poll function here so downstream shutdown callers share the
     // SDK's Signal flush code while keeping the future in the caller's frame.
     #[inline(never)]
-    fn inbound_drain(self: &Arc<Self>) -> InboundDrain<impl Future<Output = bool> + '_> {
-        InboundDrain {
+    fn inbound_drain(self: &Arc<Self>) -> InboundWork<impl Future<Output = bool> + '_> {
+        InboundWork {
             work: self.flush_inbound_commits_under_permit(false, None, None),
             poll: Future::poll,
         }
@@ -1700,7 +1695,7 @@ impl Client {
         limit: std::time::Duration,
     ) -> DrainOutcome {
         let outcome = {
-            let InboundDrain { work, poll } = self.inbound_drain();
+            let InboundWork { work, poll } = self.inbound_drain();
             let mut work = std::pin::pin!(work);
             let drain = std::future::poll_fn(move |cx| poll(work.as_mut(), cx));
             wacore::runtime::timeout(&*self.runtime, limit, drain).await

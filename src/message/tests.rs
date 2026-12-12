@@ -14471,7 +14471,7 @@ async fn secret_edit_with_divergent_inner_key_is_dropped() {
     );
     // The probe materializes through this same entry point.
     let _ = client
-        .maybe_decrypt_secret_encrypted_message(&msg, &info)
+        .materialize_secret_encrypted_message(&msg, &info)
         .await;
     assert!(
         client
@@ -14575,7 +14575,7 @@ async fn wrapped_secret_edit_is_dropped_and_bare_edit_rotates() {
         proto
     };
     let _ = client
-        .maybe_decrypt_secret_encrypted_message(&wrapped, &info("EDIT_WRAPPED"))
+        .materialize_secret_encrypted_message(&wrapped, &info("EDIT_WRAPPED"))
         .await;
     assert!(
         client
@@ -18832,12 +18832,12 @@ async fn enc_reaction_inbound_decrypts_to_plaintext_shape() {
     });
 
     let out = client
-        .maybe_decrypt_secret_encrypted_message(&msg, &info)
+        .materialize_secret_encrypted_message(&msg, &info)
         .await
         .expect("reaction must decrypt");
     let rm = out
         .reaction_message
-        .into_option()
+        .as_option()
         .expect("plaintext reaction shape");
     assert_eq!(rm.text.as_deref(), Some("\u{1F525}"));
     assert_eq!(rm.sender_timestamp_ms, Some(1_700_000_000_000));
@@ -19070,7 +19070,7 @@ async fn addon_decrypts_right_after_capture_without_flush() {
     let edit_msg =
         encrypted_message_edit(target_key, chat, chat, parent_id, &secret, "edited", None);
     let out = client
-        .maybe_decrypt_secret_encrypted_message(&edit_msg, &mk_info("EDIT_L1"))
+        .materialize_secret_encrypted_message(&edit_msg, &mk_info("EDIT_L1"))
         .await;
     assert!(
         out.is_some(),

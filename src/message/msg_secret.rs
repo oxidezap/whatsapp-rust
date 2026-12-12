@@ -330,14 +330,14 @@ impl Client {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.decrypt_secret", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), msg_id = %info.id)))]
-    pub(crate) async fn maybe_decrypt_secret_encrypted_message(
+    pub(super) async fn decrypt_secret_envelope(
         self: &Arc<Self>,
         msg: &wa::Message,
         info: &Arc<MessageInfo>,
+        env: crate::features::message_edit::SecretEncrypted<'_>,
     ) -> Option<wa::Message> {
         use crate::features::message_edit::{self, SecretEncKind};
 
-        let env = message_edit::extract_secret_encrypted(msg)?;
         let target_id = env.target_id()?;
 
         let my_jid = self.own_jid_for_secret_encrypted(info).await?;
@@ -354,7 +354,7 @@ impl Client {
         let chat_for_lookup = info.source.chat.to_non_ad_string();
         let original_sender_str = original_sender.to_non_ad_string();
         let fallback_original_sender = self
-            .alternate_msg_secret_jid(&backend, &original_sender)
+            .alternate_msg_secret_jid(&original_sender)
             .await
             .unwrap_or_default();
 
@@ -442,7 +442,7 @@ impl Client {
         let fallback_editor = match info.source.sender_alt.clone() {
             Some(jid) => Some(jid),
             None => self
-                .alternate_msg_secret_jid(&backend, &info.source.sender)
+                .alternate_msg_secret_jid(&info.source.sender)
                 .await
                 .unwrap_or_default(),
         };
@@ -866,10 +866,7 @@ impl Client {
         let secret = match store_secret {
             Some(s) => s,
             None => {
-                let alternate = match self
-                    .alternate_msg_secret_jid(&backend, &target_sender)
-                    .await
-                {
+                let alternate = match self.alternate_msg_secret_jid(&target_sender).await {
                     Ok(jid) => jid.map(|j| j.to_non_ad_string()),
                     Err(e) => {
                         // The resolver still gets its chance without the
@@ -1114,9 +1111,8 @@ impl Client {
     /// `lid_pn_mapping` store and retry. Returns `Ok(None)` when no mapping
     /// is known or the alternate row is absent — the caller treats that as
     /// a terminal miss.
-    pub(crate) async fn alternate_msg_secret_jid(
+    async fn alternate_msg_secret_jid(
         &self,
-        _backend: &Arc<dyn crate::store::traits::Backend>,
         primary_sender: &Jid,
     ) -> Result<Option<Jid>, crate::store::error::StoreError> {
         // Cache-aside, like every other LID<->PN question the client asks:
@@ -1128,8 +1124,9 @@ impl Client {
             wacore_binary::Server::Pn => false,
             _ => return Ok(None),
         };
-        let entry = self
-            .secret_alias_entry(&primary_sender.user, is_lid)
+        let InboundWork { work, poll } = self.secret_alias_entry(&primary_sender.user, is_lid);
+        let mut work = std::pin::pin!(work);
+        let entry = std::future::poll_fn(move |cx| poll(work.as_mut(), cx))
             .await
             .map_err(|e| crate::store::error::StoreError::Database(e.into()))?;
         Ok(entry.map(|entry| {
@@ -1148,14 +1145,12 @@ impl Client {
         &'a self,
         user: &'a str,
         is_lid: bool,
-    ) -> impl Future<Output = wacore::store::error::Result<Option<crate::lid_pn_cache::LidPnEntry>>> + 'a
-    {
-        let lookup = self.get_lid_pn_entry_by_user(user, is_lid);
-        let poll: fn(std::pin::Pin<&mut _>, &mut std::task::Context<'_>) -> std::task::Poll<_> =
-            Future::poll;
-        async move {
-            let mut lookup = std::pin::pin!(lookup);
-            std::future::poll_fn(|cx| poll(lookup.as_mut(), cx)).await
+    ) -> InboundWork<
+        impl Future<Output = wacore::store::error::Result<Option<crate::lid_pn_cache::LidPnEntry>>> + 'a,
+    > {
+        InboundWork {
+            work: self.get_lid_pn_entry_by_user(user, is_lid),
+            poll: Future::poll,
         }
     }
 
@@ -1166,10 +1161,7 @@ impl Client {
         primary_sender: &Jid,
         target_id: &str,
     ) -> Result<Option<Vec<u8>>, crate::store::error::StoreError> {
-        let Some(alternate) = self
-            .alternate_msg_secret_jid(backend, primary_sender)
-            .await?
-        else {
+        let Some(alternate) = self.alternate_msg_secret_jid(primary_sender).await? else {
             return Ok(None);
         };
         let alternate_str = alternate.to_non_ad_string();
@@ -1257,7 +1249,7 @@ impl Client {
             Some(s) => s,
             None => {
                 let alternate = self
-                    .alternate_msg_secret_jid(&backend, &author)
+                    .alternate_msg_secret_jid(&author)
                     .await
                     .ok()
                     .flatten()
