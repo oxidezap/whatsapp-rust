@@ -2400,8 +2400,10 @@ impl AppStateProcessor {
         } else {
             Vec::new()
         };
+        // A patch over the empty state starts a new baseline, as a snapshot does.
+        let genesis = progress.state.version == 0 && progress.state.hash == [0u8; 128];
         self.persist_mutation_effects(
-            false,
+            genesis,
             collection_name,
             prepared.result().state.version,
             &prepared.result().mutations,
@@ -2416,6 +2418,9 @@ impl AppStateProcessor {
                 regular_label_commit(collection_name, false, &label_ops),
             )
             .await?;
+        if genesis {
+            self.publish_replacement(collection_name).await;
+        }
         Ok(preparation::publish_patch(
             prepared,
             &mut progress.state,
