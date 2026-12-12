@@ -2927,19 +2927,24 @@ impl SignalStoreCache {
         // Resolve every previous anchor first — cache, then one batch
         // load for the misses — so a corrupt stored row fails the batch
         // before any anchor is written.
-        let mut previous: HashMap<Arc<str>, Option<Arc<[u8]>>> = HashMap::new();
+        // Vec, not HashMap: a refresh batch is a few hundred entries
+        // and the linear scans stay cheaper than hashing every address.
+        let mut previous: Vec<(Arc<str>, Option<Arc<[u8]>>)> = Vec::new();
         let mut misses: Vec<Arc<str>> = Vec::new();
         for write in writes {
             for address in write.addresses() {
-                if previous.contains_key(address.as_str()) {
+                if previous
+                    .iter()
+                    .any(|(known, _)| known.as_ref() == address.as_str())
+                {
                     continue;
                 }
                 match state.cache.get(address.as_str()) {
                     Some(cached) => {
-                        previous.insert(Arc::from(address.as_str()), cached.clone());
+                        previous.push((Arc::from(address.as_str()), cached.clone()));
                     }
                     None => {
-                        previous.insert(Arc::from(address.as_str()), None);
+                        previous.push((Arc::from(address.as_str()), None));
                         misses.push(Arc::from(address.as_str()));
                     }
                 }
@@ -2949,7 +2954,9 @@ impl SignalStoreCache {
             match backend.load_identities_batch(&misses).await? {
                 Some(rows) => {
                     for (address, key) in rows {
-                        if let Some(slot) = previous.get_mut(address.as_ref()) {
+                        if let Some((_, slot)) =
+                            previous.iter_mut().find(|(known, _)| *known == address)
+                        {
                             *slot = Some(Arc::from(key.as_slice()));
                         }
                     }
@@ -2957,14 +2964,20 @@ impl SignalStoreCache {
                 None => {
                     for address in &misses {
                         let loaded = backend.load_identity(address).await?;
-                        if let Some(slot) = previous.get_mut(address.as_ref()) {
+                        if let Some((_, slot)) =
+                            previous.iter_mut().find(|(known, _)| known == address)
+                        {
                             *slot = loaded.map(|key| Arc::from(key.as_slice()));
                         }
                     }
                 }
             }
         }
-        if previous.values().flatten().any(|known| known.len() != 32) {
+        if previous
+            .iter()
+            .filter_map(|(_, known)| known.as_deref())
+            .any(|known| known.len() != 32)
+        {
             return Err(IdentityPersistenceError::InvalidStoredBootstrapIdentity);
         }
         for (address, observed) in &previous {
@@ -2974,24 +2987,28 @@ impl SignalStoreCache {
         // One anchor per address per batch, aliases included: a second
         // entry claiming an address with a different key would make the
         // batch's last row win over the first entry's verdict.
-        let mut claimed: HashMap<&str, [u8; 32]> = HashMap::new();
+        let mut claimed: Vec<(&str, [u8; 32])> = Vec::new();
         for (index, write) in writes.iter().enumerate() {
             if write.addresses().any(|address| {
                 claimed
-                    .get(address.as_str())
-                    .is_some_and(|key| *key != write.key)
-            }) || claimed.contains_key(write.address.as_str())
+                    .iter()
+                    .find(|(known, _)| *known == address.as_str())
+                    .is_some_and(|(_, key)| *key != write.key)
+            }) || claimed
+                .iter()
+                .any(|(known, _)| *known == write.address.as_str())
             {
                 continue;
             }
             let matches = write.addresses().all(|address| {
                 previous
-                    .get(address.as_str())
-                    .is_some_and(|known| known.as_deref().is_none_or(|key| key == write.key))
+                    .iter()
+                    .find(|(known, _)| known.as_ref() == address.as_str())
+                    .is_some_and(|(_, known)| known.as_deref().is_none_or(|key| key == write.key))
             });
             if matches && write.epoch_unchanged(&self.identity_continuity) {
                 for address in write.addresses() {
-                    claimed.insert(address.as_str(), write.key);
+                    claimed.push((address.as_str(), write.key));
                 }
                 accepted.push(index);
             }
