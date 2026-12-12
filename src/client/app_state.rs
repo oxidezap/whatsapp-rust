@@ -300,6 +300,25 @@ struct AppStateClientPersistence {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl AppStateMutationPersistence for AppStateClientPersistence {
+    async fn persist_business_assignments(
+        &self,
+        mutations: &[crate::appstate_sync::Mutation],
+        replace: bool,
+    ) -> wacore::store::error::Result<()> {
+        let client = self.client.upgrade().ok_or_else(|| {
+            wacore::store::error::StoreError::Io(std::io::Error::other(
+                "client dropped before assignment persistence",
+            ))
+        })?;
+        client.chat_assignments().persist(mutations, replace).await
+    }
+
+    async fn publish_business_replacement(&self) {
+        if let Some(client) = self.client.upgrade() {
+            client.chat_assignments().publish_replacement().await;
+        }
+    }
+
     async fn persist_status_privacy(
         &self,
         action: &wa::sync_action_value::StatusPrivacyAction,
@@ -2815,6 +2834,9 @@ impl Client {
                 if list.has_more_patches {
                     needs_refetch.push(name);
                 } else {
+                    if name == WAPatchName::Regular {
+                        Box::pin(self.chat_assignments().finish_snapshot()).await;
+                    }
                     outcome.synced.push(name);
                 }
 
@@ -3173,6 +3195,9 @@ impl Client {
             outcome = SyncOutcome::Deferred;
         }
 
+        if name == WAPatchName::Regular && matches!(outcome, SyncOutcome::Completed) {
+            self.chat_assignments().finish_snapshot().await;
+        }
         // No version write here. `process_patch_list` persists each page as it
         // applies it, the snapshot branch persists its baseline, and a bootstrap
         // the server answered with nothing persists its zero -- all inside the
@@ -3817,6 +3842,12 @@ impl Client {
                         )
                         .await;
                     }
+                    if list.name == WAPatchName::Regular
+                        && !list.has_more_patches
+                        && list.error.is_none()
+                    {
+                        self.chat_assignments().finish_snapshot().await;
+                    }
                     if let Some(refused) = &list.error {
                         debug!(
                             target: "Client/AppState",
@@ -4131,6 +4162,9 @@ impl Client {
                     true,
                 )
                 .await;
+                if patch_name == WAPatchName::Regular {
+                    self.chat_assignments().finish_snapshot().await;
+                }
             }
             Ok(wacore::appstate_sync::RecoveryOutcome::Retired) => {
                 info!(
@@ -5066,6 +5100,14 @@ impl Client {
         );
         if chat_outcome != AppStateDispatchOutcome::Unclaimed {
             return report("chat_actions", m, chat_outcome, effect_detail);
+        }
+
+        if ctx.is_some_and(|(name, ..)| name == WAPatchName::Regular)
+            && (m.index[0] == wacore::appstate::schemas::AGENT.name
+                || m.index[0] == wacore::appstate::schemas::CHAT_ASSIGNMENT.name)
+        {
+            let outcome = Box::pin(self.chat_assignments().dispatch(m, event_full_sync)).await;
+            return report("chat_assignments", m, outcome, effect_detail);
         }
 
         // Labels have their own index shape. Sublist deletion is a Remove,

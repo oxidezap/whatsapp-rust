@@ -19,6 +19,7 @@ pub(crate) use groups::GroupHistorySendContext;
 pub(crate) use groups::{
     GroupMetadataRegistry, group_history_audience_is_current, notice_receivers_are_current,
 };
+pub(crate) mod assignments;
 pub(crate) mod labels;
 mod media_reupload;
 pub mod message_edit;
@@ -114,6 +115,7 @@ pub use groups::{
     PreviousDescription, ReportedGroupMessage, ReportedGroupMessages, SubgroupKind,
 };
 
+pub use assignments::{BusinessAgent, ChatAssignments};
 pub use labels::{ChatLabelChange, ChatLabelsRebuild, GuardedLabels, LabelWriteOutcome, Labels};
 pub use wacore::types::labels::{
     ChatLabel, ChatLabelMembership, ChatLabelsSyncState, ChatLabelsView,

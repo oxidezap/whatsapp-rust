@@ -1090,6 +1090,14 @@ pub trait SignalStore: Send + Sync {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait AppSyncStore: Send + Sync {
+    /// Optional per-device business directory. Older backends retain it for the client lifetime.
+    async fn read_business_directory(&self) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    async fn save_business_directory(&self, _data: &[u8]) -> Result<()> {
+        Ok(())
+    }
+
     /// Get an app state sync key by ID.
     async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>>;
 

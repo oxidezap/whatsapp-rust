@@ -502,6 +502,7 @@ struct InMemoryState {
     kyber: Option<Box<InMemoryKyberState>>,
 
     // --- AppSync ---
+    business_directory: Option<Box<[u8]>>,
     sync_keys: HashMap<Vec<u8>, AppStateSyncKey>,
     // Box<[u8]> is 16B vs Vec's 24B so adding `labels: Option<Box<...>>` (8B) keeps
     // `InMemoryState` at zero net size growth for sessions without label state.
@@ -1473,6 +1474,20 @@ fn apply_in_memory_label_commit(
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl AppSyncStore for InMemoryBackend {
+    async fn read_business_directory(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .business_directory
+            .as_deref()
+            .map(<[u8]>::to_vec))
+    }
+    async fn save_business_directory(&self, data: &[u8]) -> Result<()> {
+        self.state.lock().await.business_directory = Some(data.into());
+        Ok(())
+    }
+
     async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>> {
         Ok(self.state.lock().await.sync_keys.get(key_id).cloned())
     }
@@ -2503,6 +2518,7 @@ impl DeviceStore for InMemoryBackend {
             || !state.sync_keys.is_empty()
             || !state.versions.is_empty()
             || state.labels.is_some()
+            || state.business_directory.is_some()
             || !state.mutation_macs.is_empty()
             || !state.sender_key_devices.is_empty()
             || !state.lid_mappings.is_empty()
@@ -2623,6 +2639,10 @@ impl DeviceStore for InMemoryBackend {
         rows += state.mutation_macs.len() as u64;
         for (k, v) in &state.mutation_macs {
             bytes += k.collection.len() + k.index_mac.len() + v.len();
+        }
+        if let Some(directory) = state.business_directory.as_deref() {
+            bytes += directory.len();
+            rows += 1;
         }
         if let Some(proj) = state.labels.as_deref() {
             bytes += size_of::<InMemoryLabelProjection>();
