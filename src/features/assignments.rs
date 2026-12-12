@@ -308,7 +308,12 @@ impl ChatAssignments<'_> {
             {
                 continue;
             }
-            if d.current(key, alt.as_deref()).is_none() {
+            // An explicit clear was already announced, even if its alias linked later.
+            let cleared = [Some(key.as_str()), alt.as_deref()]
+                .into_iter()
+                .flatten()
+                .any(|k| d.chats.get(k).is_some_and(String::is_empty));
+            if !cleared && d.current(key, alt.as_deref()).is_none() {
                 self.emit_chat(jid, None, true);
             }
         }
@@ -690,6 +695,48 @@ mod tests {
         assert_eq!(
             got.iter()
                 .filter(|e| matches!(&***e,Event::DeviceAgentUpdate(a) if a.agent.is_none()))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn clear_before_its_alias_links_is_announced_once() {
+        let client = crate::test_utils::create_test_client().await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                chat("peer@s.whatsapp.net", Some("a")),
+            ],
+            false,
+        )
+        .await;
+        recorder.0.lock().unwrap().clear();
+        sync(
+            &client,
+            vec![agent("a", None, false), chat("alias@lid", None)],
+            true,
+        )
+        .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        client.chat_assignments().finish_snapshot().await;
+        assert_eq!(
+            recorder
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(&***e, Event::ChatAssignmentUpdate(_)))
                 .count(),
             1
         );

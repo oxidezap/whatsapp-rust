@@ -2725,6 +2725,61 @@ pub(crate) mod tests {
         );
     }
 
+    #[derive(Default)]
+    struct DirectoryCalls(std::sync::Mutex<Vec<&'static str>>);
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl AppStateMutationPersistence for DirectoryCalls {
+        async fn persist_business_assignments(
+            &self,
+            _: &[Mutation],
+            replace: bool,
+        ) -> wacore::store::error::Result<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(if replace { "replace" } else { "extend" });
+            Ok(())
+        }
+        async fn persist_status_privacy(
+            &self,
+            _: &wa::sync_action_value::StatusPrivacyAction,
+        ) -> wacore::store::error::Result<()> {
+            Ok(())
+        }
+        async fn publish_business_replacement(&self) {
+            self.0.lock().unwrap().push("publish");
+        }
+    }
+
+    #[tokio::test]
+    async fn genesis_patch_replaces_the_business_directory_once() {
+        let calls = Arc::new(DirectoryCalls::default());
+        let processor = AppStateProcessor::new(
+            Arc::new(MockBackend::default()),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+        )
+        .with_mutation_persistence(calls.clone());
+        let patch = |version| {
+            let mut patch = wa::SyncdPatch::default();
+            patch.version.get_or_insert_default().version = Some(version);
+            patch
+        };
+        let list = PatchList {
+            name: WAPatchName::Regular,
+            has_more_patches: false,
+            patches: vec![patch(1), patch(2)],
+            snapshot: None,
+            snapshot_ref: None,
+            error: None,
+        };
+
+        processor.process_patch_list(list, false).await.unwrap();
+
+        assert_eq!(*calls.0.lock().unwrap(), ["replace", "publish"]);
+    }
+
     // The SNAPSHOT's key_id lives INSIDE its external blob, so get_missing_key_ids on
     // the un-inlined list can't see it. missing_key_ids_after_inline must download and
     // inline the blob first, so an absent snapshot key is requested up front instead of
