@@ -413,6 +413,7 @@ pub(crate) struct PublicationGuard {
 /// final event handle so the near-kilobyte message never moves through the
 /// receive/dispatch futures again.
 pub(crate) enum ProbeOutcome {
+    Rejected,
     Suppress { decrypted: Option<Arc<wa::Message>> },
     Proceed { decrypted: Option<Arc<wa::Message>> },
 }

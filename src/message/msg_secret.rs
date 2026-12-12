@@ -335,19 +335,23 @@ impl Client {
         msg: &wa::Message,
         info: &Arc<MessageInfo>,
         env: crate::features::message_edit::SecretEncrypted<'_>,
-    ) -> Option<wa::Message> {
+    ) -> Result<Option<wa::Message>, edit_revoke::RejectReason> {
         use crate::features::message_edit::{self, SecretEncKind};
 
-        let target_id = env.target_id()?;
+        let Some(target_id) = env.target_id() else {
+            return Ok(None);
+        };
 
-        let my_jid = self.own_jid_for_secret_encrypted(info).await?;
+        let Some(my_jid) = self.own_jid_for_secret_encrypted(info).await else {
+            return Ok(None);
+        };
         let original_sender = match env.original_sender_for_dispatch(
             info.source.is_from_me,
             &info.source.sender,
             &my_jid,
         ) {
             Ok(jid) => jid,
-            Err(_) => return None,
+            Err(_) => return Ok(None),
         };
 
         let backend = self.persistence_manager.backend();
@@ -434,7 +438,7 @@ impl Client {
                     .await
                 {
                     Some(found) => (found.secret.to_vec(), found.message_ts_or_zero()),
-                    None => return None,
+                    None => return Ok(None),
                 }
             }
         };
@@ -519,7 +523,7 @@ impl Client {
                             info.id,
                             env.kind
                         );
-                        return None;
+                        return Ok(None);
                     }
                 }
             }
@@ -568,7 +572,7 @@ impl Client {
             let within_window: wacore::runtime::BoxFuture<'_, bool> =
                 Box::pin(self.secret_edit_within_window(info, parent_ts));
             if !within_window.await {
-                return None;
+                return Err(edit_revoke::RejectReason::OutsideWindow);
             }
         }
 
@@ -657,16 +661,16 @@ impl Client {
         }
 
         if env.kind != SecretEncKind::MessageEdit {
-            return Some(inner);
+            return Ok(Some(inner));
         }
         if !edit_validated {
             // Hand dispatch the raw shape its verdict already rejected
             // here, so it drops the edit instead of validating the
             // rewrapped projection.
-            return Some(inner);
+            return Ok(Some(inner));
         }
 
-        match message_edit::rewrap_as_legacy_edit(inner) {
+        Ok(match message_edit::rewrap_as_legacy_edit(inner) {
             Some(rewrapped) => Some(rewrapped),
             None => {
                 log::warn!(
@@ -675,7 +679,7 @@ impl Client {
                 );
                 None
             }
-        }
+        })
     }
 
     /// Decrypt and dispatch a `<enc type="msmsg">` bot reply. Looks up the

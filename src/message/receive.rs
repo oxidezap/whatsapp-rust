@@ -3692,6 +3692,10 @@ impl Client {
                 .probe_message_dispatch(info, &msg, producer)
                 .await
             {
+                ProbeOutcome::Rejected => {
+                    self.drop_rejected_edit_revoke(info, Some(origin), receipt.as_ref());
+                    (true, Some(InboundCommitState::Durable))
+                }
                 ProbeOutcome::Suppress { decrypted } => {
                     // The event is a duplicate; the message secret it carries may not
                     // be. Capture is write-behind and can drop an entry when its

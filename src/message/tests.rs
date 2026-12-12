@@ -14762,23 +14762,39 @@ async fn run_secret_edit_with_window(test_id: &str, parent_ts: i64, edit_offset:
         proto
     };
     let msg = encrypted_message_edit(target_key, chat, chat, parent_id, &secret, "edited", None);
-    client.dispatch_parsed_message(msg, &info, false).await;
+    client
+        .dispatch_parsed_message(msg.clone(), &info, false)
+        .await;
+    let applied = dispatched_secret_edit(&collector, edit_id);
+    if !applied {
+        client.mark_message_dispatched(&info, &msg).await;
+        assert!(matches!(
+            client.probe_message_dispatch(&info, &msg, None).await,
+            ProbeOutcome::Rejected
+        ));
+    }
+    applied
+}
 
-    collect_event(
-        &client,
-        collector,
-        |e| {
-            e.messages().any(|m| {
-                let (msg, info) = (&m.message, &m.info);
-                info.id == edit_id
-                    && legacy_edit_text(msg.as_ref()) == Some("edited")
-                    && msg.secret_encrypted_message.is_unset()
-            })
-        },
-        500,
-    )
-    .await
-    .is_some()
+fn dispatched_secret_edit(
+    collector: &crate::test_utils::TestEventCollector,
+    edit_id: &str,
+) -> bool {
+    let events = collector.events();
+    let mut edits = events
+        .iter()
+        .flat_map(|event| event.messages())
+        .filter(|m| m.info.id == edit_id);
+    let Some(edit) = edits.next() else {
+        return false;
+    };
+    assert!(edits.next().is_none());
+    assert!(
+        edit.message.secret_encrypted_message.is_unset(),
+        "a rejected edit must not leak its raw envelope"
+    );
+    assert_eq!(legacy_edit_text(&edit.message), Some("edited"));
+    true
 }
 
 #[tokio::test]
@@ -14793,7 +14809,7 @@ async fn secret_edit_within_window_is_applied() {
 #[tokio::test]
 async fn secret_edit_outside_window_is_dropped() {
     // Authored 30 min after the parent — past the 1200s window, like WA Web's
-    // ProcessEditProtocolMsgs, so we drop it (raw envelope surfaces instead).
+    // ProcessEditProtocolMsgs. Neither the raw envelope nor the edit may surface.
     assert!(
         !run_secret_edit_with_window("secret_edit_out_window", 1_700_000_000, 1800).await,
         "an out-of-window edit must not dispatch a legacy edit"
@@ -15867,21 +15883,7 @@ async fn run_secret_edit_via_resolver(
     let msg = encrypted_message_edit(target_key, chat, chat, parent_id, &secret, "edited", None);
     client.dispatch_parsed_message(msg, &info, false).await;
 
-    collect_event(
-        &client,
-        collector,
-        |e| {
-            e.messages().any(|m| {
-                let (msg, info) = (&m.message, &m.info);
-                info.id == edit_id
-                    && legacy_edit_text(msg.as_ref()) == Some("edited")
-                    && msg.secret_encrypted_message.is_unset()
-            })
-        },
-        500,
-    )
-    .await
-    .is_some()
+    dispatched_secret_edit(&collector, edit_id)
 }
 
 /// A resolver that reports the parent timestamp now feeds the same 20-minute
@@ -18834,6 +18836,7 @@ async fn enc_reaction_inbound_decrypts_to_plaintext_shape() {
     let out = client
         .materialize_secret_encrypted_message(&msg, &info)
         .await
+        .expect("reaction must be admissible")
         .expect("reaction must decrypt");
     let rm = out
         .reaction_message
@@ -19071,7 +19074,8 @@ async fn addon_decrypts_right_after_capture_without_flush() {
         encrypted_message_edit(target_key, chat, chat, parent_id, &secret, "edited", None);
     let out = client
         .materialize_secret_encrypted_message(&edit_msg, &mk_info("EDIT_L1"))
-        .await;
+        .await
+        .expect("edit must be admissible");
     assert!(
         out.is_some(),
         "an add-on right after the capture must find the secret"

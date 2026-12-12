@@ -235,8 +235,9 @@ impl Client {
                 .materialize_secret_encrypted_message(message, info)
                 .await
             {
-                Some(inner) => Some(inner),
-                None => return ProbeOutcome::Proceed { decrypted: None },
+                Ok(Some(inner)) => Some(inner),
+                Ok(None) => return ProbeOutcome::Proceed { decrypted: None },
+                Err(_) => return ProbeOutcome::Rejected,
             }
         } else {
             None
@@ -375,14 +376,16 @@ impl Client {
         self: &Arc<Self>,
         message: &wa::Message,
         info: &Arc<MessageInfo>,
-    ) -> Option<Arc<wa::Message>> {
+    ) -> Result<Option<Arc<wa::Message>>, edit_revoke::RejectReason> {
         if !crate::features::message_edit::carries_secret_encrypted(message) {
-            return None;
+            return Ok(None);
         }
-        let envelope = crate::features::message_edit::extract_secret_encrypted(message)?;
-        Box::pin(self.decrypt_secret_envelope(message, info, envelope))
-            .await
-            .map(Arc::new)
+        let Some(envelope) = crate::features::message_edit::extract_secret_encrypted(message)
+        else {
+            return Ok(None);
+        };
+        let inner = Box::pin(self.decrypt_secret_envelope(message, info, envelope)).await?;
+        Ok(inner.map(Arc::new))
     }
 
     /// Dispatch an already-shared plaintext, reusing any envelope the duplicate
@@ -506,7 +509,10 @@ impl Client {
         self.maybe_capture_inbound_msg_secret(&msg, info).await;
         let decrypted = match pre_decrypted {
             Some(inner) => Some(inner),
-            None => self.materialize_secret_encrypted_message(&msg, info).await,
+            None => self
+                .materialize_secret_encrypted_message(&msg, info)
+                .await
+                .ok()?,
         };
         // A decrypted comment surfaces as its inner body Message, which has no
         // slot for the parent post key; carry the threading link beside it.

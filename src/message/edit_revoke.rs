@@ -421,20 +421,20 @@ mod tests {
 
     #[test]
     fn borrowed_identity_matches_non_ad_equality() {
-        let mut device = Jid::pn_device("15550000001", 7);
+        let mut device = Jid::pn_device("12025550111", 7);
         device.agent = 2;
         let mut interop = device.clone();
         interop.integrator = 19;
-        let mut bot = jid("15550000001@bot");
+        let mut bot = jid("12025550111@bot");
         bot.agent = 1;
         let cases = [
             device,
             interop,
             bot,
-            jid("15550000001@bot"),
-            Jid::pn("15550000001"),
-            Jid::lid("15550000001"),
-            Jid::pn("15550000002"),
+            jid("12025550111@bot"),
+            Jid::pn("12025550111"),
+            Jid::lid("12025550111"),
+            Jid::pn("12025550112"),
         ];
         for a in &cases {
             for b in &cases {
