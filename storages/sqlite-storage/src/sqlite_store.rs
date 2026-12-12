@@ -657,14 +657,25 @@ fn delete_sqlite_label_projection(
     Ok(())
 }
 
-#[derive(Clone)]
+enum MacWrite {
+    Put(u64, Vec<AppStateMutationMAC>),
+    Delete(Vec<Vec<u8>>),
+}
+
+struct AppStateWrite {
+    name: String,
+    data: Vec<u8>,
+    macs: OwnedAppStateMacBatch,
+    labels: Option<(bool, Vec<LabelMutationOp>)>,
+}
+
 enum OwnedAppStateMacBatch {
     None,
     Patch {
-        removed: Arc<[Vec<u8>]>,
-        added: Arc<[AppStateMutationMAC]>,
+        removed: Vec<Vec<u8>>,
+        added: Vec<AppStateMutationMAC>,
     },
-    Snapshot(Arc<[AppStateMutationMAC]>),
+    Snapshot(Vec<AppStateMutationMAC>),
 }
 
 #[derive(diesel::QueryableByName)]
@@ -3160,43 +3171,28 @@ impl SqliteStore {
         if mutations.is_empty() {
             return Ok(());
         }
-        let name = name.to_string();
-        // One owned copy of the batch, shared across retry attempts: a
-        // 3000-MAC snapshot apply cloned 6000 `Vec<u8>` per attempt before.
-        let mutations: Arc<[AppStateMutationMAC]> = Arc::from(mutations);
-        self.with_retry("put_app_state_mutation_macs", || {
-            let name = name.clone();
-            let mutations = Arc::clone(&mutations);
-            Box::new(move |conn: &mut SqliteConnection| {
-                // Chunking is a parameter-limit workaround, not a commit
-                // boundary: a reader that lands between two chunks must not see
-                // half a batch.
-                conn.transaction(|conn| {
-                    insert_app_state_mutation_macs(conn, &name, version, &mutations, device_id)
-                })
-            })
-        })
-        .await
+        self.write_mutation_macs(name, device_id, MacWrite::Put(version, mutations.to_vec()))
+            .await
     }
 
-    async fn delete_app_state_mutation_macs_for_device(
-        &self,
-        name: &str,
-        index_macs: &[Vec<u8>],
-        device_id: i32,
-    ) -> Result<()> {
-        if index_macs.is_empty() {
-            return Ok(());
-        }
-        let name = name.to_string();
-        let index_macs: Arc<[Vec<u8>]> = Arc::from(index_macs);
-        self.with_retry("delete_app_state_mutation_macs", || {
-            let name = name.clone();
-            let index_macs = Arc::clone(&index_macs);
-            Box::new(move |conn: &mut SqliteConnection| {
-                conn.transaction(|conn| {
-                    delete_app_state_mutation_macs(conn, &name, &index_macs, device_id)?;
-                    Ok(())
+    async fn write_mutation_macs(&self, name: &str, device_id: i32, batch: MacWrite) -> Result<()> {
+        let operation = match batch {
+            MacWrite::Put(..) => "put_app_state_mutation_macs",
+            MacWrite::Delete(..) => "delete_app_state_mutation_macs",
+        };
+        let write = Arc::new((name.to_owned(), batch));
+        self.with_retry(operation, || {
+            let write = Arc::clone(&write);
+            Box::new(move |conn| {
+                let (name, batch) = &*write;
+                // Chunks share one transaction so readers cannot see a partial batch.
+                conn.transaction(|conn| match batch {
+                    MacWrite::Put(version, rows) => {
+                        insert_app_state_mutation_macs(conn, name, *version, rows, device_id)
+                    }
+                    MacWrite::Delete(rows) => {
+                        delete_app_state_mutation_macs(conn, name, rows, device_id)
+                    }
                 })
             })
         })
@@ -3216,66 +3212,64 @@ impl SqliteStore {
         label_commit: Option<LabelCommit<'_>>,
         device_id: i32,
     ) -> StoreFuture<'a, Result<()>> {
-        let name = name.to_string();
         let version = state.version;
-        let data = Arc::new(crate::wire::encode_hash_state(state));
-        let label_commit = label_commit.map(|c| {
-            let ops = (!c.ops.is_empty()).then(|| Arc::<[LabelMutationOp]>::from(c.ops));
-            (c.replace, ops)
-        });
         let complete = state.bootstrapped && !state.mac_mismatch_fatal;
+        let write = Arc::new(AppStateWrite {
+            name: name.to_owned(),
+            data: crate::wire::encode_hash_state(state),
+            macs: mac_batch,
+            labels: label_commit.map(|c| (c.replace, c.ops.to_vec())),
+        });
         Box::pin(async move {
             self.with_retry("commit_app_state", || {
-                let name = name.clone();
-                let data = Arc::clone(&data);
-                let mac_batch = mac_batch.clone();
-                let label_commit = label_commit.clone();
+                let write = Arc::clone(&write);
                 Box::new(move |conn: &mut SqliteConnection| {
-                    if label_commit.is_none() && matches!(mac_batch, OwnedAppStateMacBatch::None) {
-                        return upsert_app_state_version(conn, &name, &data, device_id);
+                    let AppStateWrite { name, data, macs, labels } = &*write;
+                    if labels.is_none() && matches!(macs, OwnedAppStateMacBatch::None) {
+                        return upsert_app_state_version(conn, name, data, device_id);
                     }
                     conn.transaction(|conn| {
                         let label_storage = apply_sqlite_label_commit(
                             conn,
-                            &name,
-                            label_commit
+                            name,
+                            labels
                                 .as_ref()
-                                .map(|(replace, ops)| (*replace, ops.as_deref().unwrap_or_default())),
+                                .map(|(replace, ops)| (*replace, ops.as_slice())),
                             device_id,
                         )?;
-                        upsert_app_state_version(conn, &name, &data, device_id)?;
+                        upsert_app_state_version(conn, name, data, device_id)?;
                         if let Some(storage) = label_storage {
                             use diesel::sql_types::{BigInt, Integer, Text};
                             diesel::sql_query("UPDATE app_state_versions SET label_version = ?1, label_flags = ?2 WHERE name = ?3 AND device_id = ?4")
                                 .into_boxed::<diesel::sqlite::Sqlite>()
                                 .bind::<BigInt, _>(version as i64)
                                 .bind::<Integer, _>(storage.flags(complete))
-                                .bind::<Text, _>(&name)
+                                .bind::<Text, _>(name)
                                 .bind::<Integer, _>(device_id)
                                 .execute(conn)?;
                         }
-                        match &mac_batch {
+                        match macs {
                             OwnedAppStateMacBatch::None => Ok(()),
                             OwnedAppStateMacBatch::Patch { removed, added } => {
-                                delete_app_state_mutation_macs(conn, &name, removed, device_id)?;
+                                delete_app_state_mutation_macs(conn, name, removed, device_id)?;
                                 insert_app_state_mutation_macs(
-                                    conn, &name, version, added, device_id,
+                                    conn, name, version, added, device_id,
                                 )
                             }
                             OwnedAppStateMacBatch::Snapshot(macs) => {
-                                if label_commit.is_none()
+                                if labels.is_none()
                                     && name == wacore::appstate::schemas::WAPatchName::Regular.as_str()
                                 {
-                                    delete_sqlite_label_projection(conn, device_id, &name)?;
+                                    delete_sqlite_label_projection(conn, device_id, name)?;
                                 }
                                 diesel::delete(
                                     app_state_mutation_macs::table
-                                        .filter(app_state_mutation_macs::name.eq(&name))
+                                        .filter(app_state_mutation_macs::name.eq(name))
                                         .filter(app_state_mutation_macs::device_id.eq(device_id)),
                                 )
                                 .execute(conn)?;
                                 insert_app_state_mutation_macs(
-                                    conn, &name, version, macs, device_id,
+                                    conn, name, version, macs, device_id,
                                 )
                             }
                         }
@@ -3299,27 +3293,9 @@ impl SqliteStore {
             name,
             state,
             OwnedAppStateMacBatch::Patch {
-                removed: Arc::from(removed_index_macs),
-                added: Arc::from(added),
+                removed: removed_index_macs.to_vec(),
+                added: added.to_vec(),
             },
-            label_commit,
-            device_id,
-        )
-        .await
-    }
-
-    async fn commit_app_state_snapshot_with_labels_for_device(
-        &self,
-        name: &str,
-        state: &HashState,
-        mutation_macs: &[AppStateMutationMAC],
-        label_commit: Option<LabelCommit<'_>>,
-        device_id: i32,
-    ) -> Result<()> {
-        self.write_app_state_for_device(
-            name,
-            state,
-            OwnedAppStateMacBatch::Snapshot(Arc::from(mutation_macs)),
             label_commit,
             device_id,
         )
@@ -4507,7 +4483,10 @@ impl AppSyncStore for SqliteStore {
     }
 
     async fn delete_mutation_macs(&self, name: &str, index_macs: &[Vec<u8>]) -> Result<()> {
-        self.delete_app_state_mutation_macs_for_device(name, index_macs, self.device_id)
+        if index_macs.is_empty() {
+            return Ok(());
+        }
+        self.write_mutation_macs(name, self.device_id, MacWrite::Delete(index_macs.to_vec()))
             .await
     }
 
@@ -4578,14 +4557,24 @@ impl AppSyncStore for SqliteStore {
         mutation_macs: &[AppStateMutationMAC],
         label_commit: Option<LabelCommit<'_>>,
     ) -> Result<()> {
-        self.commit_app_state_snapshot_with_labels_for_device(
+        self.commit_snapshot_batch(name, state, &mut mutation_macs.to_vec(), label_commit)
+            .await
+    }
+
+    fn commit_snapshot_batch<'a>(
+        &'a self,
+        name: &'a str,
+        state: HashState,
+        mutation_macs: &'a mut Vec<AppStateMutationMAC>,
+        label_commit: Option<LabelCommit<'a>>,
+    ) -> StoreFuture<'a, Result<()>> {
+        self.write_app_state_for_device(
             name,
             &state,
-            mutation_macs,
+            OwnedAppStateMacBatch::Snapshot(std::mem::take(mutation_macs)),
             label_commit,
             self.device_id,
         )
-        .await
     }
 
     async fn set_version_with_labels(

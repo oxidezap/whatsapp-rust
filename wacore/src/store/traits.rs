@@ -1213,6 +1213,19 @@ pub trait AppSyncStore: Send + Sync {
         label_commit: Option<LabelCommit<'_>>,
     ) -> Result<()>;
 
+    /// Same atomic commit as [`Self::commit_snapshot_with_labels`]. The caller
+    /// has finished with the rows, so a backend can take the buffers for its
+    /// worker. The caller must discard the vector even on error or cancellation.
+    fn commit_snapshot_batch<'a>(
+        &'a self,
+        name: &'a str,
+        state: HashState,
+        mutation_macs: &'a mut Vec<AppStateMutationMAC>,
+        label_commit: Option<LabelCommit<'a>>,
+    ) -> crate::runtime::BoxFuture<'a, Result<()>> {
+        self.commit_snapshot_with_labels(name, state, mutation_macs, label_commit)
+    }
+
     /// Atomically update collection version state alongside materialized label
     /// state (used when confirming an empty `regular` bootstrap or finalizing a
     /// snapshot without delta patches).
