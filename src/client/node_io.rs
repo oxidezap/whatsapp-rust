@@ -484,6 +484,12 @@ impl Client {
             ))
             .await?
             {
+                // Local teardown marks the disconnect expected before draining
+                // receipts. Reader cleanup would cancel those sends. Pairing
+                // also marks an expected exit but owns no local drain.
+                if self.drain_before_cleanup.load(Ordering::Acquire) {
+                    shutdown_fut.await;
+                }
                 return Ok(exit);
             }
         }
@@ -558,7 +564,7 @@ impl Client {
             }
 
             // Check if we should exit after processing (e.g., after 515 stream error)
-            if shutdown.is_fired() || self.expected_session_disconnect(Ordering::Relaxed) {
+            if shutdown.is_fired() || self.expected_session_disconnect(Ordering::Acquire) {
                 debug!(
                     "Expected disconnect signaled during frame processing. Exiting message loop."
                 );

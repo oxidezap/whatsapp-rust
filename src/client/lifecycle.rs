@@ -336,6 +336,31 @@ impl Client {
         self.notify_session_state();
     }
 
+    // A reader parked behind a local drain must also wake if the caller
+    // cancels teardown. A replacement connection has fired the old signal.
+    fn defer_reader_cleanup(&self) -> impl Drop + '_ {
+        let signal = {
+            let connection = self
+                .connection_shutdown
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.drain_before_cleanup.store(true, Ordering::Release);
+            connection.subscribe()
+        };
+        scopeguard::guard(signal, |signal| {
+            let connection = self
+                .connection_shutdown
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if signal.is_fired() {
+                return;
+            }
+            connection.notify();
+            drop(connection);
+            self.notify_session_state();
+        })
+    }
+
     /// Reset the per-connection notifier. Call at the start of each new
     /// connection so subscribers registered afterwards see a fresh signal.
     /// The previous notifier's subscribers have already been woken (either
@@ -347,6 +372,7 @@ impl Client {
             .unwrap_or_else(|p| p.into_inner());
         connection.notify();
         *connection = wacore::runtime::ShutdownNotifier::new();
+        self.drain_before_cleanup.store(false, Ordering::Release);
         self.inbound_queues().work.reopen();
         self.inbound_queues()
             .draining
@@ -632,6 +658,7 @@ impl Client {
             additional_static_media_hosts,
             shutdown_notifier: wacore::runtime::ShutdownNotifier::new(),
             connection_shutdown: std::sync::Mutex::new(wacore::runtime::ShutdownNotifier::new()),
+            drain_before_cleanup: AtomicBool::new(false),
             protocol_terminal_reason: std::sync::Mutex::new(None),
             #[cfg(feature = "client-lifecycle")]
             lifecycle,
@@ -2057,6 +2084,7 @@ impl Client {
         self.record_identity_on_current_span("wa.conn.shutdown", module_path!());
         info!("Disconnecting client intentionally.");
         wacore::telemetry::set_connected(false);
+        let _drain = self.defer_reader_cleanup();
         self.publish_terminal_verdict();
         self.shutdown_notifier.notify();
         self.notify_session_state();
@@ -2175,6 +2203,7 @@ impl Client {
         if let Some(lifecycle) = &self.lifecycle {
             lifecycle.cancel_active_scope();
         }
+        let _drain = self.defer_reader_cleanup();
         self.expect_session_disconnect();
 
         self.teardown_for_reconnect().await;
@@ -3426,6 +3455,7 @@ mod tests {
     /// the first read.
     struct PendingFrame {
         client: Arc<Client>,
+        transport: Arc<crate::transport::mock::CapturingMockTransport>,
         events: async_channel::Sender<crate::transport::TransportEvent>,
         decoded: Arc<crate::test_utils::TestEventCollector>,
         _raw_nodes: RawNodeLease,
@@ -3461,6 +3491,7 @@ mod tests {
 
             Self {
                 client,
+                transport,
                 events,
                 decoded,
                 _raw_nodes: raw_nodes,
@@ -3477,6 +3508,95 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    #[tokio::test]
+    async fn a_frame_during_shutdown_cannot_cancel_a_queued_receipt() {
+        assert_receipt_drained_before_cleanup(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_frame_during_immediate_reconnect_cannot_cancel_a_queued_receipt() {
+        assert_receipt_drained_before_cleanup(true).await;
+    }
+
+    async fn assert_receipt_drained_before_cleanup(reconnect: bool) {
+        use crate::types::message::{MessageInfo, MessageSource};
+
+        let fixture = PendingFrame::new().await;
+        let client = &fixture.client;
+        let peer = Jid::pn("15550000001");
+        let mut receipt =
+            client.wait_for_sent_node(NodeFilter::tag("receipt").attr("id", "queued"));
+        client.ack_received_message(&Arc::new(MessageInfo {
+            id: "queued".into(),
+            source: MessageSource {
+                chat: peer.clone(),
+                sender: peer,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+
+        let disconnect = async {
+            if reconnect {
+                client.reconnect_immediately().await;
+            } else {
+                assert_eq!(client.shutdown().await.outbound, DrainOutcome::Completed);
+            }
+        };
+        // Start the drain, then read the queued frame before the single-thread
+        // runtime can poll the receipt worker.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(biased; disconnect, client.drive_connection_with_outcome())
+        })
+        .await
+        .expect("the reader and disconnect must finish");
+        assert_eq!(fixture.decoded_tags(), ["ib"]);
+        assert_eq!(fixture.transport.sent_count(), 2, "fixture and receipt");
+        let node = crate::test_utils::decode_sent_iq(&fixture.transport, 1).await;
+        assert_eq!(node.tag(), "receipt");
+        assert_eq!(
+            node.get().attrs().optional_string("id").as_deref(),
+            Some("queued")
+        );
+        assert!(receipt.try_recv().unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn canceling_a_local_drain_releases_the_reader() {
+        let fixture = PendingFrame::new().await;
+        let client = &fixture.client;
+        let _in_flight = client.outbound_flush.try_track().unwrap();
+        let mut reader = std::pin::pin!(client.drive_connection_with_outcome());
+        {
+            let mut shutdown = std::pin::pin!(client.shutdown());
+            assert!(futures::poll!(shutdown.as_mut()).is_pending());
+            assert!(futures::poll!(reader.as_mut()).is_pending());
+            assert_eq!(fixture.decoded_tags(), ["ib"]);
+            assert!(!client.connection_shutdown_signal().is_fired());
+        }
+        tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .expect("canceled shutdown stranded the reader");
+    }
+
+    #[tokio::test]
+    async fn a_protocol_disconnect_does_not_inherit_a_previous_drain() {
+        let fixture = PendingFrame::new().await;
+        let old_drain = fixture.client.defer_reader_cleanup();
+        fixture.client.reset_connection_shutdown();
+        drop(old_drain);
+        assert!(!fixture.client.connection_shutdown_signal().is_fired());
+
+        fixture.client.expect_session_disconnect();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            fixture.client.drive_connection_with_outcome(),
+        )
+        .await
+        .expect("an expected protocol exit must not wait on a local drain");
+        assert_eq!(fixture.decoded_tags(), ["ib"]);
     }
 
     /// The symptom this contract exists for: the connection is up, the server's
