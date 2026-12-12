@@ -498,6 +498,10 @@ pub(crate) enum AdvBootstrapPersistenceError {
     ClientOwnershipUnavailable,
     #[error("bootstrap identity worker stopped")]
     WorkerStopped,
+    #[error("connection changed during ADV bootstrap")]
+    ScopeChanged,
+    #[error("ADV persistence admission closed")]
+    AdmissionClosed,
     #[error("{0}")]
     Persistence(#[from] AdvIdentityPersistenceError),
 }
@@ -2965,6 +2969,124 @@ impl Client {
             .await?)
     }
 
+    /// Batch form of [`Self::persist_adv_bootstrap_identity_with_alias_in_epoch`]
+    /// for a group refresh's parked keys, under the same owned-worker
+    /// cancellation ownership. Entries the batch skips keep no verdict
+    /// here: their per-account bootstrap re-asks and surfaces any
+    /// conflict itself.
+    pub(crate) async fn persist_parked_identities_batch(
+        &self,
+        entries: Vec<(Jid, crate::prekeys::QueriedAccountIdentity)>,
+        generation: u64,
+        shutdown: wacore::runtime::ShutdownSignal,
+    ) -> Result<(), AdvBootstrapPersistenceError> {
+        // Same admission as the ordinary bootstrap: the worker retains
+        // the drain ticket until storage finishes, so shutdown cannot
+        // overtake a batch write it admitted.
+        let work = self
+            .inbound_queues()
+            .work
+            .try_track()
+            .ok_or(AdvBootstrapPersistenceError::AdmissionClosed)?;
+        let client = self
+            .self_weak
+            .get()
+            .and_then(|weak| weak.upgrade())
+            .ok_or(AdvBootstrapPersistenceError::ClientOwnershipUnavailable)?;
+        let (send, receive) = futures::channel::oneshot::channel();
+        let caller_shutdown = shutdown.clone();
+        self.runtime.spawn_detached(Box::pin(async move {
+            let _work = work;
+            let result = client
+                .persist_parked_identities_batch_inner(&entries, generation, &shutdown)
+                .await;
+            if let Err(Err(error)) = send.send(result) {
+                warn!("Owned ADV bootstrap batch failed after caller cancellation: {error:#}");
+            }
+        }));
+        use futures::FutureExt as _;
+        // The admitted worker keeps its ticket and finishes its chunk;
+        // the caller stops waiting at shutdown, as the ordinary
+        // bootstrap does.
+        futures::select_biased! {
+            _ = wacore::runtime::wait_for_shutdown(&caller_shutdown).fuse() => {
+                Err(AdvBootstrapPersistenceError::ScopeChanged)
+            },
+            result = receive.fuse() => result
+                .map_err(|_| AdvBootstrapPersistenceError::WorkerStopped)?,
+        }
+    }
+
+    #[inline(never)]
+    async fn persist_parked_identities_batch_inner(
+        &self,
+        entries: &[(Jid, crate::prekeys::QueriedAccountIdentity)],
+        generation: u64,
+        shutdown: &wacore::runtime::ShutdownSignal,
+    ) -> Result<(), AdvBootstrapPersistenceError> {
+        use wacore::types::jid::JidExt;
+        // One mapping guard for the whole batch: alias provenance is
+        // rechecked under it per entry, exactly as the single write
+        // rechecks its own, without reacquiring per member.
+        let _mapping = self.lid_pn_cache.lock_mutation().await;
+        // The wait above can span a reconnect; answers fetched on the
+        // captured connection must not anchor under a new one.
+        let current_generation = self.connection_generation.clone();
+        let admit = move || {
+            !shutdown.is_fired()
+                && current_generation.load(std::sync::atomic::Ordering::Acquire) == generation
+        };
+        if !admit() {
+            return Err(AdvBootstrapPersistenceError::ScopeChanged);
+        }
+        let mut writes = Vec::with_capacity(entries.len());
+        for (primary, queried) in entries {
+            if self
+                .device_list_account_identity(primary)
+                .await
+                .is_ok_and(|current| current.is_none_or(|key| key == queried.key))
+            {
+                let alias = self.device_list_identity_alias(primary).await;
+                let reciprocal = match &alias {
+                    Some(alias) => {
+                        self.device_list_identity_alias(alias).await.as_ref()
+                            == Some(&primary.with_device(0))
+                    }
+                    None => true,
+                };
+                if reciprocal
+                    && queried
+                        .alias
+                        .as_ref()
+                        .is_none_or(|queried_alias| alias.as_ref() == Some(queried_alias))
+                {
+                    writes.push(wacore::store::signal_cache::BootstrapIdentityWrite {
+                        address: primary.to_protocol_address(),
+                        alias: alias.map(|alias| alias.to_protocol_address()),
+                        key: queried.key,
+                        // Parked keys always carry their batch epoch; an
+                        // absent one fails closed in the CAS below.
+                        epoch: queried.parked_epoch.unwrap_or(None),
+                    });
+                }
+            }
+        }
+        let backend = self.persistence_manager.backend();
+        self.signal_cache
+            .persist_bootstrap_identities_batch(&writes, backend.as_ref(), &admit)
+            .await
+            .map_err(|error| match error {
+                wacore::store::signal_cache::IdentityPersistenceError::BatchAdmissionClosed => {
+                    AdvBootstrapPersistenceError::ScopeChanged
+                }
+                other => AdvIdentityPersistenceError::from(other).into(),
+            })?;
+        if !admit() {
+            return Err(AdvBootstrapPersistenceError::ScopeChanged);
+        }
+        Ok(())
+    }
+
     /// Load ordinary account anchors before taking mapping/registry guards.
     /// A device notification on the read loop may need those guards before the
     /// IQ reply is read. Hosted lists carry their separately verified anchor.
@@ -2985,6 +3107,7 @@ impl Client {
             .collect();
         if mode.is_group() {
             self.park_cold_identity_keys(&users).await;
+            self.persist_parked_cold_identities(&users).await?;
         }
         // Limit queued account work as well as active IQs. Ordered results keep
         // duplicate rows in response order. Strict callers stop at the first error.
