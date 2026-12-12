@@ -91,16 +91,15 @@ Do not raise a limit merely to pass CI. Run feature-sensitive client layouts in
 default, plugins/lifecycle and the native feature set printed by xtask. Run the
 32-bit sender-key layout tests on a supported 32-bit target after changing them.
 
-`.github/workflows/binary-size.yml` measures the linked default-feature demo,
-not rlibs. Local measurement uses `cargo xt ci measure-binary-size --out-dir DIR`;
-comparison uses `cargo xt ci binary-size-report --head DIR --base DIR --out-dir DIR`.
-A PR targeting `main` requires a validated artifact for its exact base SHA.
-For a stacked PR, the job measures the event's base commit before building the
-head with that frozen base. Both paths validate the base SHA and compiler
-recorded in the measurements and fail if the comparison is incomplete.
-The gate reports stripped bytes, text, allocated sections and dependencies.
-Explain accepted costs in the PR; use the existing label policy only for a
-reviewed increase. A toolchain change needs a matching baseline dispatch on main.
+`.github/workflows/binary-size.yml` measures the linked default-feature demo.
+Run `cargo xt ci measure-binary-size --out-dir DIR` and compare with
+`cargo xt ci binary-size-report --head DIR --base DIR --out-dir DIR`.
+For PRs targeting `main`, CI reuses a validated artifact for the event's exact
+base SHA and compiler. If none is available, CI builds that commit locally,
+just as it does for stacked PRs. Keep the PR build last so diagnostics inspect
+its binary. The report checks the base SHA, compiler and metrics again before
+applying the stripped and text budgets. Only use the `size-increase-ok` label
+for a reviewed increase.
 
 For plugin cost, build `plugins/wam`'s `size_probe_without_wam` and
 `size_probe_with_wam` in release with `CARGO_PROFILE_RELEASE_STRIP=false`
