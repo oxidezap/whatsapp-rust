@@ -255,8 +255,8 @@ impl MsgSecretWriteBuffer {
     }
 
     /// Single-entry fast path for live sends, avoiding a temporary one-element Vec.
-    pub(crate) async fn queue_one(self: &Arc<Self>, entry: MsgSecretEntry) {
-        self.queue_iter(PendingEntries::One(Some(entry))).await;
+    pub(crate) fn queue_one(self: &Arc<Self>, entry: MsgSecretEntry) -> impl Future<Output = ()> {
+        self.queue_iter(PendingEntries::One(Some(entry)))
     }
 
     async fn queue_iter(self: &Arc<Self>, entries: PendingEntries) {

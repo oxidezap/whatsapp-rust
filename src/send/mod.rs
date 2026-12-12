@@ -4086,7 +4086,6 @@ impl Client {
                     .await;
             }
 
-            let device_store_arc = self.persistence_manager.clone();
             let to_str = to.to_string();
 
             let (own_sending_jid, _) = match group_info.addressing_mode {
@@ -4177,10 +4176,6 @@ impl Client {
                     distribution_guard = None;
                 }
             }
-
-            let mut store_adapter = self.signal_adapter_from(device_store_arc.clone());
-
-            let mut stores = store_adapter.as_signal_stores();
 
             // Determine which devices need SKDM distribution using the unified
             // per-device sender key map (matches WA Web's participant.senderKey Map).
@@ -4318,6 +4313,8 @@ impl Client {
                     targets
                 }
             };
+            let mut store_adapter = self.signal_adapter();
+            let mut stores = store_adapter.as_signal_stores();
             match wacore::send::prepare_group_stanza_with_expected_chain(
                 &*self.runtime,
                 &mut stores,
@@ -4413,14 +4410,10 @@ impl Client {
                             }
                         };
 
-                        let mut store_adapter_retry =
-                            self.signal_adapter_from(device_store_arc.clone());
-                        let mut stores_retry = store_adapter_retry.as_signal_stores();
-
                         let retry_prepared =
                             wacore::send::prepare_group_stanza_with_expected_chain(
                                 &*self.runtime,
-                                &mut stores_retry,
+                                &mut stores,
                                 self,
                                 wacore::send::GroupStanzaRequest {
                                     group: &group_info,

@@ -161,13 +161,13 @@ pub struct GroupStanzaRequest<'a> {
     pub pre_encoded: Option<&'a [u8]>,
 }
 
-pub async fn prepare_group_stanza(
+pub fn prepare_group_stanza(
     runtime: &dyn Runtime,
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     request: GroupStanzaRequest<'_>,
-) -> Result<PreparedGroupStanza, GroupStanzaError> {
-    prepare_group_stanza_inner(runtime, stores, resolver, request, None, None).await
+) -> impl Future<Output = Result<PreparedGroupStanza, GroupStanzaError>> {
+    prepare_group_stanza_inner(runtime, stores, resolver, request, None, None)
 }
 
 pub use crate::libsignal::protocol::SenderChainIdentity;
@@ -179,13 +179,13 @@ pub use crate::libsignal::protocol::SenderChainIdentity;
 /// mismatch fails with `NoSenderKeyState`, leaving the caller to re-decide
 /// under its distribution lock. `None` is the create-if-missing behavior of
 /// [`prepare_group_stanza`], for forced and explicitly targeted sends.
-pub async fn prepare_group_stanza_with_expected_chain(
+pub fn prepare_group_stanza_with_expected_chain(
     runtime: &dyn Runtime,
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     request: GroupStanzaRequest<'_>,
     expected_sender_chain: Option<SenderChainIdentity>,
-) -> Result<PreparedGroupStanza, GroupStanzaError> {
+) -> impl Future<Output = Result<PreparedGroupStanza, GroupStanzaError>> {
     prepare_group_stanza_inner(
         runtime,
         stores,
@@ -194,7 +194,6 @@ pub async fn prepare_group_stanza_with_expected_chain(
         None,
         expected_sender_chain,
     )
-    .await
 }
 
 /// Prepare a group send with optional frozen device-to-Signal addresses.
