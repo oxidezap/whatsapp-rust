@@ -3304,24 +3304,6 @@ impl SqliteStore {
         .await
     }
 
-    async fn commit_app_state_snapshot_with_labels_for_device(
-        &self,
-        name: &str,
-        state: &HashState,
-        mutation_macs: &[AppStateMutationMAC],
-        label_commit: Option<LabelCommit<'_>>,
-        device_id: i32,
-    ) -> Result<()> {
-        self.write_app_state_for_device(
-            name,
-            state,
-            OwnedAppStateMacBatch::Snapshot(mutation_macs.to_vec()),
-            label_commit,
-            device_id,
-        )
-        .await
-    }
-
     #[inline(never)]
     fn read_chat_labels_for_device_inner(
         &self,
@@ -4577,14 +4559,24 @@ impl AppSyncStore for SqliteStore {
         mutation_macs: &[AppStateMutationMAC],
         label_commit: Option<LabelCommit<'_>>,
     ) -> Result<()> {
-        self.commit_app_state_snapshot_with_labels_for_device(
+        self.commit_snapshot_batch(name, state, &mut mutation_macs.to_vec(), label_commit)
+            .await
+    }
+
+    fn commit_snapshot_batch<'a>(
+        &'a self,
+        name: &'a str,
+        state: HashState,
+        mutation_macs: &'a mut Vec<AppStateMutationMAC>,
+        label_commit: Option<LabelCommit<'a>>,
+    ) -> StoreFuture<'a, Result<()>> {
+        self.write_app_state_for_device(
             name,
             &state,
-            mutation_macs,
+            OwnedAppStateMacBatch::Snapshot(std::mem::take(mutation_macs)),
             label_commit,
             self.device_id,
         )
-        .await
     }
 
     async fn set_version_with_labels(

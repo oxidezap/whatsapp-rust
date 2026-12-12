@@ -1439,7 +1439,7 @@ impl AppStateProcessor {
         // value so the closure can consume it rather than deep-clone what it
         // needs.
         let owned_name = name.to_string();
-        let (mutations, macs) = crate::runtime::blocking(&*self.runtime, move || {
+        let (mutations, mut macs) = crate::runtime::blocking(&*self.runtime, move || {
             // One winner per index -- the last record for it -- which is the rule the
             // snapshot path already applies, for the reason it gives: the MAC store
             // keeps a single value per index, so a loser that was dispatched anyway
@@ -1613,7 +1613,7 @@ impl AppStateProcessor {
         self.persist_mutation_effects(name, version, &mutations)
             .await?;
         self.backend
-            .commit_snapshot_with_labels(
+            .commit_snapshot_batch(
                 name,
                 HashState {
                     version,
@@ -1625,7 +1625,7 @@ impl AppStateProcessor {
                     mac_mismatch_fatal: false,
                     ..Default::default()
                 },
-                &macs,
+                &mut macs,
                 regular_label_commit(name, true, &label_ops),
             )
             .await?;
@@ -2264,7 +2264,7 @@ impl AppStateProcessor {
         // from a missing key or a bad decode by matching its variant.
         ?;
 
-        let (snapshot, snapshot_state, snapshot_result) = result.into_parts();
+        let (snapshot, snapshot_state, mut snapshot_result) = result.into_parts();
         pl.snapshot = Some(snapshot);
         progress.state = snapshot_state;
 
@@ -2285,10 +2285,10 @@ impl AppStateProcessor {
         )
         .await?;
         self.backend
-            .commit_snapshot_with_labels(
+            .commit_snapshot_batch(
                 collection_name,
                 progress.state.clone(),
-                &snapshot_result.mutation_macs,
+                &mut snapshot_result.mutation_macs,
                 regular_label_commit(collection_name, true, &label_ops),
             )
             .await?;
