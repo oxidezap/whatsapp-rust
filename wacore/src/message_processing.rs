@@ -96,8 +96,6 @@ pub struct CategorizedEncNodes<'a> {
     pub has_ordering_violation: bool,
 }
 
-use crate::protocol::retry::MAX_RETRY_COUNT as MAX_DECRYPT_RETRIES;
-
 /// Categorize the `<enc>` child nodes of a message stanza into session (1:1)
 /// and group (sender-key) buckets.
 ///
@@ -115,13 +113,9 @@ pub fn categorize_enc_nodes<'a>(enc_nodes: &[&'a Node]) -> CategorizedEncNodes<'
     let mut has_hide_fail = false;
 
     for &enc_node in enc_nodes {
-        // Parse sender retry count (WA Web: e.maybeAttrInt("count") ?? 0)
-        // Clamp to MAX_DECRYPT_RETRIES to prevent u64->u8 truncation.
-        let retry_count = enc_node
-            .attrs()
-            .optional_u64("count")
-            .map(|c| c.min(MAX_DECRYPT_RETRIES as u64) as u8)
-            .unwrap_or(0);
+        let retry_count = crate::protocol::retry::parse_sender_retry_count(
+            enc_node.attrs().optional_string("count").as_deref(),
+        );
         max_retry_count = max_retry_count.max(retry_count);
 
         // Parse decrypt-fail attribute (WA Web: e.maybeAttrString("decrypt-fail") === "hide")
@@ -437,11 +431,15 @@ mod tests {
 
     #[test]
     fn test_categorize_retry_count_clamped() {
-        let node = make_enc_node_with_attrs("msg", b"c", Some(100), None, None);
-        let nodes: Vec<&Node> = vec![&node];
+        use crate::protocol::retry::MAX_RETRY_COUNT;
 
-        let result = categorize_enc_nodes(&nodes);
-        assert_eq!(result.max_retry_count, MAX_DECRYPT_RETRIES);
+        for count in ["5", "100", "18446744073709551616"] {
+            let mut node = make_enc_node("msg", b"c");
+            node.attrs.insert("count", count);
+            let result = categorize_enc_nodes(&[&node]);
+            assert_eq!(result.max_retry_count, MAX_RETRY_COUNT, "{count}");
+            assert_eq!(result.session_enc[0].retry_count, MAX_RETRY_COUNT);
+        }
     }
 
     #[test]

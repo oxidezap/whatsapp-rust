@@ -9789,6 +9789,17 @@ async fn sender_echoed_count_bounds_the_key_decision() {
             included_keys: true,
         }
     );
+
+    assert_eq!(
+        client
+            .request_message_retry(
+                &enc_with_count("ECHO-WIDE", Some("18446744073709551616")).as_node_ref(),
+                crate::features::RetryRequestOptions::default(),
+            )
+            .await
+            .expect("a count above u64::MAX must exhaust the retry budget"),
+        crate::features::RetryRequestOutcome::LimitReached,
+    );
 }
 
 // Being pinned at 1 also keeps the source clear of the cap, so it never reaches
