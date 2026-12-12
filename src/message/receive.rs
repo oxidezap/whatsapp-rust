@@ -1068,11 +1068,9 @@ impl Client {
         processing_permit: &'a mut Option<async_lock::SemaphoreGuardArc>,
         lane_generation: u64,
     ) -> impl Future<Output = (PermitSuspension, bool)> + 'a {
-        self.with_stanza_permit_suspended(
-            processing_permit,
-            lane_generation,
-            self.commit_inbound_batch_quiesced(Some(lane_generation)),
-        )
+        self.with_stanza_permit_suspended(processing_permit, lane_generation, move || {
+            self.commit_inbound_batch_quiesced(Some(lane_generation))
+        })
     }
 
     fn check_retained_flush(
@@ -2459,30 +2457,24 @@ impl Client {
                                 };
                             drop(session_guard.take());
                             account_fence.guard = None;
-                            let self_for_work = Arc::clone(&self);
                             let (suspension, flushed) = self
                                 .with_stanza_permit_suspended(
                                     permit_slot,
                                     lane_generation,
-                                    async move {
-                                        if !self_for_work
-                                            .commit_inbound_batch_holding_permit()
-                                            .await
-                                        {
+                                    || async {
+                                        if !self.commit_inbound_batch_holding_permit().await {
                                             return false;
                                         }
                                         // Flush immediately so the backend is
                                         // updated BEFORE the retry decrypt:
                                         // `is_trusted_identity` reads the
                                         // backend, not the cache.
-                                        if self_for_work
-                                            .connection_generation
-                                            .load(Ordering::Acquire)
+                                        if self.connection_generation.load(Ordering::Acquire)
                                             != lane_generation
                                         {
                                             return false;
                                         }
-                                        self_for_work.flush_signal_cache().await.is_ok()
+                                        self.flush_signal_cache().await.is_ok()
                                     },
                                 )
                                 .await;
