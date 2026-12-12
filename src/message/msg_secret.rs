@@ -316,13 +316,15 @@ impl Client {
         msg: &wa::Message,
         inner: &wa::Message,
         info: &MessageInfo,
+        sender_alt: Option<&Jid>,
     ) -> bool {
         let device = self.persistence_manager.get_device_snapshot();
         matches!(
             edit_revoke::secret_edit_verdict(
                 msg,
-                Some(inner),
+                inner,
                 info,
+                sender_alt,
                 [device.pn.as_ref(), device.lid.as_ref()],
             ),
             edit_revoke::SecretEditVerdict::Validated
@@ -357,10 +359,15 @@ impl Client {
         let backend = self.persistence_manager.backend();
         let chat_for_lookup = info.source.chat.to_non_ad_string();
         let original_sender_str = original_sender.to_non_ad_string();
-        let fallback_original_sender = self
-            .alternate_msg_secret_jid(&original_sender)
-            .await
-            .unwrap_or_default();
+        let needs_alias =
+            env.kind == SecretEncKind::MessageEdit && edit_revoke::needs_group_alias(info);
+        let fallback_original_sender = if needs_alias {
+            self.known_history_recipient_alias(&original_sender).await
+        } else {
+            self.alternate_msg_secret_jid(&original_sender)
+                .await
+                .unwrap_or_default()
+        };
 
         // Look up the secret AND the parent's event time (for the edit window
         // check below): write-behind buffer first (a not-yet-flushed capture
@@ -443,12 +450,17 @@ impl Client {
             }
         };
 
-        let fallback_editor = match info.source.sender_alt.clone() {
-            Some(jid) => Some(jid),
-            None => self
+        let cached_editor;
+        let fallback_editor = if let Some(alt) = &info.source.sender_alt {
+            Some(alt)
+        } else if needs_alias {
+            fallback_original_sender.as_ref()
+        } else {
+            cached_editor = self
                 .alternate_msg_secret_jid(&info.source.sender)
                 .await
-                .unwrap_or_default(),
+                .unwrap_or_default();
+            cached_editor.as_ref()
         };
 
         let mut inner = match message_edit::decrypt_secret_encrypted(
@@ -481,7 +493,7 @@ impl Client {
                 }
 
                 if decrypted.is_none()
-                    && let Some(fallback_editor) = fallback_editor.as_ref()
+                    && let Some(fallback_editor) = fallback_editor
                 {
                     match message_edit::decrypt_secret_encrypted(
                         env.enc_payload,
@@ -499,7 +511,7 @@ impl Client {
 
                 if decrypted.is_none()
                     && let (Some(fallback_original), Some(fallback_editor)) =
-                        (fallback_original_sender.as_ref(), fallback_editor.as_ref())
+                        (fallback_original_sender.as_ref(), fallback_editor)
                 {
                     match message_edit::decrypt_secret_encrypted(
                         env.enc_payload,
@@ -576,33 +588,30 @@ impl Client {
             }
         }
 
-        // Decrypting authenticates only the envelope target; a secret
-        // edit whose inner key diverges (or that cannot project as an
-        // edit) is dropped at dispatch, so its replacement secret must
-        // not rotate the parent's either. Materialization also runs on
-        // the duplicate probe, before any dispatch verdict, and the
-        // write-behind buffer is lookup-visible the moment it queues —
-        // validating here, at the single materialization point, is
-        // what keeps an unaccepted edit's secret from keying the next
-        // add-on on either path. The verdict reads the raw inner and
-        // also gates the projection below: rewrapping first would
-        // strip a wrapper beside the protocol message — the shape the
-        // verdict rejects as Wrapped, as the legacy gate does — and
-        // dispatch would then validate a bare edit the sender never
-        // sent, while rotation had already been skipped.
-        let edit_validated =
-            env.kind != SecretEncKind::MessageEdit || self.secret_edit_validated(msg, &inner, info);
-        let replacement_secret = inner
+        // Check the original shape before rewrapping can strip a conflicting
+        // wrapper and before a replacement becomes visible to the next edit.
+        if env.kind == SecretEncKind::MessageEdit {
+            let sender_alt = if needs_alias {
+                fallback_editor
+            } else {
+                info.source.sender_alt.as_ref()
+            };
+            if !self.secret_edit_validated(msg, &inner, info, sender_alt) {
+                return Err(edit_revoke::RejectReason::DivergentSecretEdit);
+            }
+            if !inner
+                .protocol_message
+                .as_option()
+                .is_some_and(|p| p.edited_message.is_set())
+            {
+                return Err(edit_revoke::RejectReason::MissingEditContent);
+            }
+        }
+        if let Some(secret_bytes) = inner
             .message_context_info
             .as_option()
-            .and_then(|m| m.message_secret.as_deref());
-        let replacement_accepted = env.kind != SecretEncKind::MessageEdit
-            || (edit_validated
-                && inner
-                    .protocol_message
-                    .as_option()
-                    .is_some_and(|protocol| protocol.edited_message.is_set()));
-        if replacement_accepted && let Some(secret_bytes) = replacement_secret {
+            .and_then(|m| m.message_secret.as_deref())
+        {
             // The re-persisted secret keys the NEXT add-on. For the edit/poll
             // kinds the inner message IS the parent (same id, same author), so
             // it re-keys the parent. A comment is a NEW message: its secret
@@ -618,7 +627,7 @@ impl Client {
                 SecretEncKind::EncComment => (
                     info.id.as_str(),
                     &info.source.sender,
-                    fallback_editor.as_ref(),
+                    fallback_editor,
                     wacore::msg_secret::RetentionClass::Text,
                 ),
                 _ => (
@@ -628,10 +637,10 @@ impl Client {
                     wacore::msg_secret::RetentionClass::PollEvent,
                 ),
             };
-            let message_ts = if parent_ts > 0 && env.kind != SecretEncKind::EncComment {
-                u64::try_from(parent_ts).ok()
-            } else {
+            let message_ts = if env.kind == SecretEncKind::EncComment {
                 u64::try_from(info.timestamp.as_secs()).ok()
+            } else {
+                u64::try_from(parent_ts).ok().filter(|ts| *ts > 0)
             };
             // Primary + LID/PN alternate in one batch so both survive together.
             let mut entries = Vec::with_capacity(2);
@@ -663,23 +672,9 @@ impl Client {
         if env.kind != SecretEncKind::MessageEdit {
             return Ok(Some(inner));
         }
-        if !edit_validated {
-            // Hand dispatch the raw shape its verdict already rejected
-            // here, so it drops the edit instead of validating the
-            // rewrapped projection.
-            return Ok(Some(inner));
-        }
-
-        Ok(match message_edit::rewrap_as_legacy_edit(inner) {
-            Some(rewrapped) => Some(rewrapped),
-            None => {
-                log::warn!(
-                    "[msg:{}] decrypted MESSAGE_EDIT missing protocol_message.edited_message",
-                    info.id
-                );
-                None
-            }
-        })
+        message_edit::rewrap_as_legacy_edit(inner)
+            .map(Some)
+            .ok_or(edit_revoke::RejectReason::MissingEditContent)
     }
 
     /// Decrypt and dispatch a `<enc type="msmsg">` bot reply. Looks up the

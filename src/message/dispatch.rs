@@ -13,19 +13,15 @@ fn delivery_receipt_burst_warning(
     }
 }
 
-/// The other PN/LID spelling of `user` this stanza authenticated: the
-/// sender's alternate when `user` is the sender in either family, or our
-/// own other identity. Anything else has no authenticated alias here.
-fn alternate_spelling(info: &MessageInfo, own: [Option<&Jid>; 2], user: &Jid) -> Option<Jid> {
-    let sender = &info.source.sender;
+fn alternate_spelling(
+    sender: &Jid,
+    sender_alt: Option<&Jid>,
+    own: [Option<&Jid>; 2],
+    user: &Jid,
+) -> Option<Jid> {
     let stanza = if same_user(sender, user) {
-        info.source.sender_alt.as_ref()
-    } else if info
-        .source
-        .sender_alt
-        .as_ref()
-        .is_some_and(|alt| same_user(alt, user))
-    {
+        sender_alt
+    } else if sender_alt.is_some_and(|alt| same_user(alt, user)) {
         Some(sender)
     } else {
         None
@@ -563,14 +559,41 @@ impl Client {
         info: &MessageInfo,
     ) -> Result<Option<wacore::types::message::MessageEditOrigin>, edit_revoke::RejectReason> {
         let projection = decrypted.unwrap_or(msg);
+        if !edit_revoke::needs_authorization(projection) {
+            if decrypted.is_some()
+                && crate::features::message_edit::extract_secret_encrypted(msg).is_some_and(|env| {
+                    env.kind == crate::features::message_edit::SecretEncKind::MessageEdit
+                })
+            {
+                return Err(edit_revoke::RejectReason::DivergentSecretEdit);
+            }
+            return Ok(None);
+        }
+        let authorize: wacore::runtime::BoxFuture<'_, _> =
+            Box::pin(self.authorize_edit_revoke(msg, decrypted, info));
+        authorize.await
+    }
+
+    async fn authorize_edit_revoke(
+        &self,
+        msg: &wa::Message,
+        decrypted: Option<&wa::Message>,
+        info: &MessageInfo,
+    ) -> Result<Option<wacore::types::message::MessageEditOrigin>, edit_revoke::RejectReason> {
+        let projection = decrypted.unwrap_or(msg);
+        let alias = if edit_revoke::needs_group_alias(info)
+            && edit_revoke::protocol_kind(projection) == Some(edit_revoke::EditRevokeKind::Edit)
+        {
+            self.known_history_recipient_alias(&info.source.sender)
+                .await
+        } else {
+            None
+        };
+        let sender_alt = info.source.sender_alt.as_ref().or(alias.as_ref());
+        let device = self.persistence_manager.get_device_snapshot();
+        let own = [device.pn.as_ref(), device.lid.as_ref()];
         if let Some(inner) = decrypted {
-            let device = self.persistence_manager.get_device_snapshot();
-            match edit_revoke::secret_edit_verdict(
-                msg,
-                Some(inner),
-                info,
-                [device.pn.as_ref(), device.lid.as_ref()],
-            ) {
+            match edit_revoke::secret_edit_verdict(msg, inner, info, sender_alt, own) {
                 edit_revoke::SecretEditVerdict::Divergent => {
                     return Err(edit_revoke::RejectReason::DivergentSecretEdit);
                 }
@@ -580,25 +603,7 @@ impl Client {
                 edit_revoke::SecretEditVerdict::NotApplicable => {}
             }
         }
-        if !edit_revoke::needs_authorization(projection) {
-            return Ok(None);
-        }
-        // Keep storage and AB-prop lookups out of the common receive future.
-        let authorize: wacore::runtime::BoxFuture<'_, _> =
-            Box::pin(self.authorize_legacy_edit_revoke(projection, info));
-        authorize.await
-    }
-
-    /// Envelope authorization for a legacy edit/revoke, resolving the
-    /// parent event time from the retained message secret when present.
-    async fn authorize_legacy_edit_revoke(
-        &self,
-        msg: &wa::Message,
-        info: &MessageInfo,
-    ) -> Result<Option<wacore::types::message::MessageEditOrigin>, edit_revoke::RejectReason> {
-        let device = self.persistence_manager.get_device_snapshot();
-        let own = [device.pn.as_ref(), device.lid.as_ref()];
-        let target = match edit_revoke::authorize(msg, info, own) {
+        let target = match edit_revoke::authorize(projection, info, sender_alt, own) {
             edit_revoke::Verdict::NotApplicable => return Ok(None),
             edit_revoke::Verdict::Accept(target) => target,
             edit_revoke::Verdict::Reject(reason) => return Err(reason),
@@ -610,16 +615,16 @@ impl Client {
         // naming the author's LID alternate must still find the row a
         // PN-addressed parent left, or its window check reads a known
         // parent time as unknown and stays permissive. Only spellings
-        // this envelope authenticated (sender/recipient alternates, our
-        // own pair) may alias the lookup.
-        let author_alt = alternate_spelling(info, own, &target.author);
-        let chat_alt = alternate_spelling(info, own, chat).or_else(|| {
-            info.source
-                .is_from_me
-                .then(|| info.source.recipient_alt.clone())
-                .flatten()
-                .filter(|alt| !same_user(alt, chat))
-        });
+        // verified for this sender may alias the lookup.
+        let author_alt = alternate_spelling(&info.source.sender, sender_alt, own, &target.author);
+        let chat_alt =
+            alternate_spelling(&info.source.sender, sender_alt, own, chat).or_else(|| {
+                info.source
+                    .is_from_me
+                    .then(|| info.source.recipient_alt.clone())
+                    .flatten()
+                    .filter(|alt| !same_user(alt, chat))
+            });
         drop(device);
         let parent_ts = self
             .retained_parent_ts(
@@ -637,7 +642,7 @@ impl Client {
             };
             target.within_window(chat, Some(parent_ts), window, forever)?;
         }
-        Ok(edit_revoke::established_origin(msg, false))
+        Ok(edit_revoke::established_origin(projection, false))
     }
 
     pub(super) async fn edit_window(&self, chat: &Jid, note_to_self: bool) -> (i64, bool) {

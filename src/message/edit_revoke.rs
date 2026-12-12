@@ -15,10 +15,11 @@ use super::*;
 use wacore::proto_helpers::MessageExt;
 use wacore::types::message::EditAttribute;
 
-/// WA Web `WAWebRevokeMsgConstants`: sender/admin revoke window plus the
-/// receiver margin, and the longer newsletter window (margin included).
-const REVOKE_WINDOW_SECS: i64 = 2 * 86_400 + 43_200 + 43_200;
-const NEWSLETTER_REVOKE_WINDOW_SECS: i64 = 30 * 86_400 + 43_200;
+/// WAWebRevoke.isWithinRevokeWindow adds the receiver margin after
+/// selecting the base window, including for newsletters.
+const RECEIVER_MARGIN_SECS: i64 = 12 * 3600;
+const REVOKE_WINDOW_SECS: i64 = 2 * 86_400 + 43_200 + RECEIVER_MARGIN_SECS;
+const NEWSLETTER_REVOKE_WINDOW_SECS: i64 = 30 * 86_400 + RECEIVER_MARGIN_SECS;
 /// WA Web `WAWebMessageEditUtils`: newsletter edits process for 30 days
 /// regardless of the AB prop.
 pub(super) const NEWSLETTER_EDIT_WINDOW_SECS: i64 = 30 * 86_400;
@@ -32,6 +33,7 @@ pub(super) enum EditRevokeKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RejectReason {
     MissingTargetKey,
+    MissingEditContent,
     TargetChatMismatch,
     AuthorMismatch,
     AdminOutsideGroupOrNewsletter,
@@ -87,13 +89,14 @@ fn own_is(own: [Option<&Jid>; 2], user: &Jid) -> bool {
     own.into_iter().flatten().any(|own| same_user(own, user))
 }
 
-fn sender_is(info: &MessageInfo, user: &Jid) -> bool {
-    same_user(&info.source.sender, user)
-        || info
-            .source
-            .sender_alt
-            .as_ref()
-            .is_some_and(|alt| same_user(alt, user))
+fn sender_is(info: &MessageInfo, sender_alt: Option<&Jid>, user: &Jid) -> bool {
+    same_user(&info.source.sender, user) || sender_alt.is_some_and(|alt| same_user(alt, user))
+}
+
+/// WAWebLidMigrationUtils.toCommonAddressingMode compares the author's
+/// alternate identity when a group changes addressing families.
+pub(super) fn needs_group_alias(info: &MessageInfo) -> bool {
+    info.source.chat.is_group() && !info.source.is_from_me && info.source.sender_alt.is_none()
 }
 
 pub(super) fn protocol_kind(msg: &wa::Message) -> Option<EditRevokeKind> {
@@ -144,8 +147,9 @@ pub(super) enum SecretEditVerdict {
 /// naming another.
 pub(super) fn secret_edit_verdict(
     envelope: &wa::Message,
-    inner: Option<&wa::Message>,
+    inner: &wa::Message,
     info: &MessageInfo,
+    sender_alt: Option<&Jid>,
     own: [Option<&Jid>; 2],
 ) -> SecretEditVerdict {
     let Some(env) = crate::features::message_edit::extract_secret_encrypted(envelope)
@@ -153,14 +157,11 @@ pub(super) fn secret_edit_verdict(
     else {
         return SecretEditVerdict::NotApplicable;
     };
-    let Some(inner) = inner else {
-        return SecretEditVerdict::NotApplicable;
-    };
     let validated = env.target_id().is_some_and(|target_id| {
-        normalize_target(inner, info, own).is_ok_and(|target| {
+        normalize_target(inner, info, sender_alt, own).is_ok_and(|target| {
             target.kind == EditRevokeKind::Edit
                 && target.id == target_id
-                && (sender_is(info, &target.author)
+                && (sender_is(info, sender_alt, &target.author)
                     || (info.source.is_from_me && own_is(own, &target.author)))
         })
     });
@@ -203,6 +204,7 @@ pub(super) fn established_origin(
 fn normalize_target<'a>(
     msg: &'a wa::Message,
     info: &MessageInfo,
+    sender_alt: Option<&Jid>,
     own: [Option<&Jid>; 2],
 ) -> Result<Target<'a>, RejectReason> {
     // A wrapped edit/revoke would dispatch past this gate while
@@ -243,7 +245,7 @@ fn normalize_target<'a>(
             .source
             .sender_alt
             .as_ref()
-            .is_some_and(|alt| same_user(&remote, alt) && sender_is(info, chat))
+            .is_some_and(|alt| same_user(&remote, alt) && sender_is(info, sender_alt, chat))
         || info
             .source
             .recipient_alt
@@ -264,7 +266,7 @@ fn normalize_target<'a>(
         // to another author's message, not an admin action.
         match participant {
             Some(participant)
-                if sender_is(info, &participant)
+                if sender_is(info, sender_alt, &participant)
                     || (info.source.is_from_me && own_is(own, &participant)) =>
             {
                 participant
@@ -313,12 +315,13 @@ fn normalize_target<'a>(
 pub(super) fn authorize<'a>(
     msg: &'a wa::Message,
     info: &MessageInfo,
+    sender_alt: Option<&Jid>,
     own: [Option<&Jid>; 2],
 ) -> Verdict<'a> {
     if !needs_authorization(msg) {
         return Verdict::NotApplicable;
     }
-    let target = match normalize_target(msg, info, own) {
+    let target = match normalize_target(msg, info, sender_alt, own) {
         Ok(target) => target,
         Err(reason) => return Verdict::Reject(reason),
     };
@@ -330,7 +333,8 @@ pub(super) fn authorize<'a>(
         info.edit,
         EditAttribute::AdminRevoke | EditAttribute::AdminEdit
     );
-    let sender_is_author = sender_is(info, author) || (author_is_own && info.source.is_from_me);
+    let sender_is_author =
+        sender_is(info, sender_alt, author) || (author_is_own && info.source.is_from_me);
     if !sender_is_author {
         // Only a server-stamped admin action in a group/newsletter may
         // touch another author's message, and only the matching kind:
@@ -521,7 +525,12 @@ mod tests {
 
     fn verdict<'a>(msg: &'a wa::Message, info: &MessageInfo) -> Verdict<'a> {
         let own = [jid(OWN), jid(OWN_LID)];
-        authorize(msg, info, [Some(&own[0]), Some(&own[1])])
+        authorize(
+            msg,
+            info,
+            info.source.sender_alt.as_ref(),
+            [Some(&own[0]), Some(&own[1])],
+        )
     }
 
     fn accepted_author(msg: &wa::Message, info: &MessageInfo) -> Jid {
@@ -840,8 +849,18 @@ mod tests {
             ),
             Err(RejectReason::OutsideWindow)
         );
+        let newsletter = jid("120000000001@newsletter");
+        let boundary = parent - (30 * 86_400 + 12 * 3600);
         assert_eq!(
-            edit_window_secs(&jid("120000000001@newsletter"), Some(5)),
+            target.within_window(&newsletter, Some(boundary), 1200, false),
+            Ok(())
+        );
+        assert_eq!(
+            target.within_window(&newsletter, Some(boundary - 1), 1200, false),
+            Err(RejectReason::OutsideWindow)
+        );
+        assert_eq!(
+            edit_window_secs(&newsletter, Some(5)),
             NEWSLETTER_EDIT_WINDOW_SECS
         );
         assert_eq!(edit_window_secs(&jid(AUTHOR), Some(0)), 1200);
@@ -913,7 +932,13 @@ mod tests {
         };
         let verdict = |env: &wa::Message, inner: &wa::Message, info: &MessageInfo| {
             let own = [jid(OWN), jid(OWN_LID)];
-            secret_edit_verdict(env, Some(inner), info, [Some(&own[0]), Some(&own[1])])
+            secret_edit_verdict(
+                env,
+                inner,
+                info,
+                info.source.sender_alt.as_ref(),
+                [Some(&own[0]), Some(&own[1])],
+            )
         };
         let group_env = envelope(GROUP, Some(AUTHOR));
         let group_info = info(GROUP, AUTHOR, EditAttribute::MessageEdit);
