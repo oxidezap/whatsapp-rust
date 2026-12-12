@@ -3837,7 +3837,7 @@ impl Client {
             // The probe may have already materialized a secret envelope while
             // fingerprinting; hand it to dispatch instead of resolving the
             // parent secret a second time.
-            let pre_decrypted = match self
+            let (delivered, commit_state) = match self
                 .probe_message_dispatch(info, &msg, Some(DispatchKey::new(stanza_origin)))
                 .await
             {
@@ -3919,73 +3919,35 @@ impl Client {
                             ObservedId::new(info.id.as_str())
                         );
                     }
-                    // The event is a duplicate; the key share is not. Our phone asking
-                    // again is what it does when it did not get the keys, so the first
-                    // delivery's send having been scheduled is no reason to skip this
-                    // one. Sending them twice costs a stanza; not sending them leaves
-                    // the requester without app-state keys until it changes request id.
-                    if let Some((requester, request)) = app_state_key_share_job {
-                        match commit_state {
-                            Some(InboundCommitState::Durable | InboundCommitState::Buffered)
-                            | None => {
-                                self.schedule_app_state_sync_key_share(requester, request, None);
-                            }
-                            Some(InboundCommitState::Deferred(Some(ticket))) => {
-                                self.schedule_app_state_sync_key_share(
-                                    requester,
-                                    request,
-                                    Some(ticket),
-                                );
-                            }
-                            Some(
-                                InboundCommitState::Deferred(None) | InboundCommitState::Failed,
-                            ) => {
-                                warn!(
-                                    "[msg:{}] Deferring app-state key-share until durable retry",
-                                    ObservedId::new(info.id.as_str())
-                                );
-                            }
-                        }
-                    }
-                    return Ok(PlaintextHandleOutcome {
-                        dispatched: true,
-                        delivered: replayed,
-                        ..Default::default()
-                    });
+                    (replayed, commit_state)
                 }
-                ProbeOutcome::Proceed { decrypted } => decrypted,
+                ProbeOutcome::Proceed { decrypted } => {
+                    let state = self
+                        .dispatch_shared_message_with_carrier(
+                            Arc::new(msg),
+                            info,
+                            app_state_key_share_job.is_some(),
+                            decrypted,
+                            carrier,
+                            (Some(origin), receipt),
+                        )
+                        .await;
+                    (matches!(state, InboundCommitState::Durable), Some(state))
+                }
             };
-            // Only messages entering dispatch need an outer message Arc. Avoid
-            // that allocation for SKDM carriers and suppressed resends; dispatch
-            // still carries the event's final handle rather than a Message.
-            let commit_state = self
-                .dispatch_shared_message_with_carrier(
-                    Arc::new(msg),
-                    info,
-                    app_state_key_share_job.is_some(),
-                    pre_decrypted,
-                    carrier,
-                    (
-                        Some(raw_pending::DeliveryOrigin {
-                            stanza: stanza_origin,
-                            position: enc_index,
-                        }),
-                        receipt,
-                    ),
-                )
-                .await;
-            let delivered = matches!(commit_state, InboundCommitState::Durable);
+            // A duplicate message can still be a fresh request for keys the
+            // phone never received. A queued commit must finish before reply.
             if let Some((requester, request)) = app_state_key_share_job {
                 match commit_state {
-                    InboundCommitState::Durable | InboundCommitState::Buffered => {
+                    Some(InboundCommitState::Durable | InboundCommitState::Buffered) | None => {
                         self.schedule_app_state_sync_key_share(requester, request, None);
                     }
-                    InboundCommitState::Deferred(Some(ticket)) => {
+                    Some(InboundCommitState::Deferred(Some(ticket))) => {
                         self.schedule_app_state_sync_key_share(requester, request, Some(ticket));
                     }
-                    InboundCommitState::Deferred(None) | InboundCommitState::Failed => {
+                    Some(InboundCommitState::Deferred(None) | InboundCommitState::Failed) => {
                         warn!(
-                            "[msg:{}] Deferring app-state key-share recovery to the requester's retry because the inbound request was not durable",
+                            "[msg:{}] Deferring app-state key-share until durable retry",
                             ObservedId::new(info.id.as_str())
                         );
                     }

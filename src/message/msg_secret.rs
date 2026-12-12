@@ -1129,7 +1129,7 @@ impl Client {
             _ => return Ok(None),
         };
         let entry = self
-            .get_lid_pn_entry_by_user(&primary_sender.user, is_lid)
+            .secret_alias_entry(&primary_sender.user, is_lid)
             .await
             .map_err(|e| crate::store::error::StoreError::Database(e.into()))?;
         Ok(entry.map(|entry| {
@@ -1139,6 +1139,24 @@ impl Client {
                 Jid::new(&*entry.lid, wacore_binary::Server::Lid)
             }
         }))
+    }
+
+    // Bind the mapping lookup here so downstream callers share the same
+    // cache-miss code without boxing a future for every secret envelope.
+    #[inline(never)]
+    fn secret_alias_entry<'a>(
+        &'a self,
+        user: &'a str,
+        is_lid: bool,
+    ) -> impl Future<Output = wacore::store::error::Result<Option<crate::lid_pn_cache::LidPnEntry>>> + 'a
+    {
+        let lookup = self.get_lid_pn_entry_by_user(user, is_lid);
+        let poll: fn(std::pin::Pin<&mut _>, &mut std::task::Context<'_>) -> std::task::Poll<_> =
+            Future::poll;
+        async move {
+            let mut lookup = std::pin::pin!(lookup);
+            std::future::poll_fn(|cx| poll(lookup.as_mut(), cx)).await
+        }
     }
 
     async fn alternate_msg_secret_lookup(

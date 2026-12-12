@@ -19,30 +19,30 @@ fn delivery_receipt_burst_warning(
 fn alternate_spelling(info: &MessageInfo, own: [Option<&Jid>; 2], user: &Jid) -> Option<Jid> {
     let sender = &info.source.sender;
     let stanza = if same_user(sender, user) {
-        info.source.sender_alt.clone()
+        info.source.sender_alt.as_ref()
     } else if info
         .source
         .sender_alt
         .as_ref()
         .is_some_and(|alt| same_user(alt, user))
     {
-        Some(sender.clone())
+        Some(sender)
     } else {
         None
     };
-    stanza.filter(|alt| !same_user(alt, user)).or_else(|| {
-        // A group stanza can name our own account as sender without
-        // carrying sender_alt; the own PN/LID pair is then the only
-        // authenticated alias, and skipping it reads a parent
-        // retained under the other spelling as unknown.
-        if !own.into_iter().flatten().any(|own| same_user(own, user)) {
-            return None;
-        }
-        own.into_iter()
-            .flatten()
-            .find(|own| !same_user(own, user))
-            .cloned()
-    })
+    stanza
+        .filter(|alt| !same_user(alt, user))
+        .or_else(|| {
+            // A group stanza can name our own account as sender without
+            // carrying sender_alt; the own PN/LID pair is then the only
+            // authenticated alias, and skipping it reads a parent
+            // retained under the other spelling as unknown.
+            if !own.into_iter().flatten().any(|own| same_user(own, user)) {
+                return None;
+            }
+            own.into_iter().flatten().find(|own| !same_user(own, user))
+        })
+        .cloned()
 }
 
 impl Client {
