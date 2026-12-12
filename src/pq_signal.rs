@@ -22,6 +22,11 @@ use wacore_binary::JidExt as _;
 /// Incoming PQXDH messages are decrypted whenever the Kyber key they name is
 /// stored, whatever the policy, so a peer that used one of our keys can
 /// always reach us.
+///
+/// PQXDH uses libcrux except on x86-64 when the AVX2 backend is unavailable
+/// or disabled. That path uses RustCrypto ML-KEM-1024, whose
+/// [security notice](https://docs.rs/ml-kem/0.3.7/ml_kem/#security-warning)
+/// reports no independent audit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum PqSignalPolicy {
