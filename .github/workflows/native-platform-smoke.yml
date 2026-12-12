@@ -25,9 +25,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.0
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx
         with:
           cache-generation: rust-ci-native-${{ matrix.runner }}
           save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
       - run: mbx check --locked -p whatsapp-rust --lib
+      # The layout pin depends on target-specific Mutex overhead (#2313).
+      # `--no-tests fail` keeps an empty filtered run from passing.
+      - name: Run the client layout pin
+        run: >-
+          mbx nextest run --locked -p whatsapp-rust --lib --no-tests fail
+          -E 'test(=client::tests::client_size_pins_runtime_cache_config_saving)'
