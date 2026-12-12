@@ -312,6 +312,12 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
         client.chat_assignments().persist(mutations, replace).await
     }
 
+    async fn publish_business_replacement(&self) {
+        if let Some(client) = self.client.upgrade() {
+            client.chat_assignments().publish_replacement().await;
+        }
+    }
+
     async fn persist_status_privacy(
         &self,
         action: &wa::sync_action_value::StatusPrivacyAction,

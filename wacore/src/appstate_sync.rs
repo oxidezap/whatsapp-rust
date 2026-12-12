@@ -130,6 +130,10 @@ pub trait AppStateMutationPersistence: crate::sync_marker::MaybeSendSync {
         Ok(())
     }
 
+    /// Publish a replacement saved by [`Self::persist_business_assignments`]
+    /// once the regular cursor has committed.
+    async fn publish_business_replacement(&self) {}
+
     /// Persist the complete status privacy action, including unknown modes.
     async fn persist_status_privacy(
         &self,
@@ -1071,6 +1075,14 @@ impl AppStateProcessor {
         Ok(())
     }
 
+    async fn publish_replacement(&self, collection: &str) {
+        if collection == WAPatchName::Regular.as_str()
+            && let Some(persistence) = self.mutation_persistence.as_ref()
+        {
+            persistence.publish_business_replacement().await;
+        }
+    }
+
     /// How long one outstanding request suppresses another for the same
     /// collection.
     ///
@@ -1652,6 +1664,7 @@ impl AppStateProcessor {
                 regular_label_commit(name, true, &label_ops),
             )
             .await?;
+        self.publish_replacement(name).await;
 
         Ok(RecoveryOutcome::Applied(mutations))
     }
@@ -2146,6 +2159,10 @@ impl AppStateProcessor {
             // ends here, and has nothing to record.
             let empty_genesis = progress.state.version == 0 && progress.state.hash == [0u8; 128];
             progress.state.bootstrapped = true;
+            if empty_genesis {
+                self.persist_mutation_effects(true, collection_name, 0, &[])
+                    .await?;
+            }
             self.backend
                 .set_version_with_labels(
                     collection_name,
@@ -2153,8 +2170,11 @@ impl AppStateProcessor {
                     regular_label_commit(collection_name, empty_genesis, &[]),
                 )
                 .await?;
-            if empty_genesis && let Some(established) = baseline_established {
-                *established = true;
+            if empty_genesis {
+                self.publish_replacement(collection_name).await;
+                if let Some(established) = baseline_established {
+                    *established = true;
+                }
             }
         }
 
@@ -2316,6 +2336,7 @@ impl AppStateProcessor {
                 regular_label_commit(collection_name, true, &label_ops),
             )
             .await?;
+        self.publish_replacement(collection_name).await;
         // Snapshot owns the whole collection: move its Vec into the empty
         // accumulator rather than extend, which would allocate + copy a second
         // collection-sized buffer at the memory peak. is_empty falls back to extend.

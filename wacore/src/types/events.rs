@@ -1347,8 +1347,8 @@ pub enum Event {
 pub struct BusinessAgent {
     pub id: String,
     pub name: String,
-    /// Unknown device IDs are reported as -1 by WhatsApp Web.
-    pub device_id: i32,
+    /// None when the agent record has no device ID. Zero is the primary device.
+    pub device_id: Option<i32>,
     pub deleted: bool,
     pub is_me: bool,
 }
