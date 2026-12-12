@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
+use futures::FutureExt;
 use wacore::runtime::{Runtime, Spawnable};
 
 /// What a bounded drain observed at its decision point.
@@ -112,20 +113,12 @@ impl FlushScope {
     where
         F: Future<Output = ()> + Spawnable,
     {
-        // Construct the guard outside the async block so it's captured as an
-        // upvalue. This puts it in the future's state machine BEFORE the first
-        // poll, so even if the runtime drops the future without polling it,
-        // the guard's Drop runs and decrements the counter. Constructing the
-        // guard inside the async body would delay it until the first poll,
-        // which leaks the count if the future is dropped earlier.
         let Some(guard) = self.try_track() else {
             return;
         };
-        rt.spawn(Box::pin(async move {
-            let _guard = guard;
-            fut.await;
-        }))
-        .detach();
+        // Map owns the guard before the first poll and stores the future once.
+        // An async move wrapper reserves space for both the capture and the await.
+        rt.spawn(Box::pin(fut.map(move |()| drop(guard)))).detach();
     }
 
     /// Wait until every tracked task has finished or the timeout elapses.
@@ -279,78 +272,21 @@ mod tests {
         assert_eq!(scope.pending(), 1);
     }
 
-    /// Regression: if a tracked task's future is dropped after being polled
-    /// (the normal abort path), the counter must still decrement via Drop.
-    #[tokio::test]
-    async fn decrement_runs_when_future_is_aborted_mid_flight() {
-        use std::task::{Context, Poll};
+    #[derive(Default)]
+    struct CaptureRuntime(std::sync::Mutex<Option<wacore::runtime::BoxFuture<'static, ()>>>);
 
-        let scope = Arc::new(FlushScope::new());
-        scope.state.fetch_add(ONE_TRACKED, Ordering::Relaxed);
-
-        let scope_for_fut = Arc::clone(&scope);
-        let mut fut: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
-            let _guard = FlushGuard {
-                scope: scope_for_fut,
-            };
-            futures::future::pending::<()>().await;
-        });
-
-        // Poll once so the guard is constructed and the future suspends on the
-        // inner pending().
-        let waker = futures::task::noop_waker();
-        let mut cx = Context::from_waker(&waker);
-        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
-        assert_eq!(scope.pending(), 1);
-
-        // Simulate abort: drop the in-flight boxed future.
-        drop(fut);
-        assert_eq!(
-            scope.pending(),
-            0,
-            "FlushGuard must fire when the in-flight future is dropped"
-        );
+    impl CaptureRuntime {
+        fn take(&self) -> wacore::runtime::BoxFuture<'static, ()> {
+            self.0.lock().unwrap().take().unwrap()
+        }
     }
 
-    /// If the outer wrapping future is dropped *before its first poll* (e.g.
-    /// the executor is shutting down), the guard must still be dropped so the
-    /// counter decrements. Before the fix (guard constructed INSIDE the async
-    /// body), this would leak the counter and cause `flush()` to wait its
-    /// full timeout on every disconnect.
-    #[tokio::test]
-    async fn decrement_runs_when_future_is_dropped_before_first_poll() {
-        let scope = Arc::new(FlushScope::new());
-
-        // Emulate what spawn() does. The guard must be captured as an upvalue
-        // so it's in the state machine from construction, not only after the
-        // first poll.
-        scope.state.fetch_add(ONE_TRACKED, Ordering::Relaxed);
-        let guard = FlushGuard {
-            scope: Arc::clone(&scope),
-        };
-        let never_polled_fut = async move {
-            let _guard = guard;
-            futures::future::pending::<()>().await;
-        };
-        assert_eq!(scope.pending(), 1);
-
-        drop(never_polled_fut);
-
-        assert_eq!(
-            scope.pending(),
-            0,
-            "guard must drop with the never-polled future"
-        );
-    }
-
-    struct DropBeforePollRuntime;
-
-    impl Runtime for DropBeforePollRuntime {
+    impl Runtime for CaptureRuntime {
         fn spawn(
             &self,
             future: wacore::runtime::BoxFuture<'static, ()>,
         ) -> wacore::runtime::AbortHandle {
-            drop(future);
+            *self.0.lock().unwrap() = Some(future);
             wacore::runtime::AbortHandle::noop()
         }
         fn sleep(&self, duration: Duration) -> wacore::runtime::BoxFuture<'static, ()> {
@@ -368,13 +304,41 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runtime_drop_before_first_poll_releases_real_spawn_guard() {
+    async fn cancelled_spawn_releases_guard_before_or_after_first_poll() {
         let scope = Arc::new(FlushScope::new());
-        scope.spawn(&DropBeforePollRuntime, futures::future::pending());
-        assert_eq!(scope.pending(), 0);
-        assert_eq!(
-            scope.flush(&DropBeforePollRuntime, Duration::ZERO).await,
-            DrainOutcome::Completed
+        let runtime = CaptureRuntime::default();
+        for poll in [false, true] {
+            scope.spawn(&runtime, futures::future::pending());
+            let mut task = runtime.take();
+            if poll {
+                assert!(futures::poll!(task.as_mut()).is_pending());
+            }
+            assert_eq!(scope.pending(), 1);
+            drop(task);
+            assert_eq!(scope.pending(), 0);
+            assert_eq!(
+                scope.flush(&runtime, Duration::ZERO).await,
+                DrainOutcome::Completed
+            );
+        }
+    }
+
+    #[test]
+    fn spawn_reserves_one_copy_of_the_inner_future() {
+        let scope = Arc::new(FlushScope::new());
+        let runtime = CaptureRuntime::default();
+        let bytes = [42u8; 3008];
+        let work = async move {
+            futures::future::pending::<()>().await;
+            std::hint::black_box(bytes);
+        };
+        let inner = size_of_val(&work);
+        scope.spawn(&runtime, work);
+        let task = runtime.take();
+        let wrapped = size_of_val(task.as_ref().get_ref());
+        assert!(
+            wrapped <= inner + 64,
+            "inner {inner} bytes, wrapped {wrapped} bytes"
         );
     }
 
