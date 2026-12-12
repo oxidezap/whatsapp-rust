@@ -12,7 +12,7 @@ async fn patch_write_failure_rolls_back_cursor_and_both_mac_changes() {
     for statement in [
         "INSERT ON app_state_versions",
         "DELETE ON app_state_mutation_macs",
-        "INSERT ON app_state_mutation_macs",
+        "INSERT ON app_state_mutation_macs WHEN NEW.index_mac = zeroblob(32)",
     ] {
         let fixture = fixture::Fixture::new();
         let db = SqliteDatabase::open(&fixture.url(), Default::default())
@@ -54,12 +54,17 @@ async fn patch_write_failure_rolls_back_cursor_and_both_mac_changes() {
             })
             .await
             .unwrap();
+        let mut additions = vec![new.clone(); 100];
+        additions.push(AppStateMutationMAC {
+            index_mac: vec![0; 32],
+            value_mac: vec![33; 32],
+        });
         let err = store
             .commit_patch(
                 "regular",
                 after.clone(),
                 std::slice::from_ref(&old.index_mac),
-                std::slice::from_ref(&new),
+                &additions,
             )
             .await
             .unwrap_err();
