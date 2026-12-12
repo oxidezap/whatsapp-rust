@@ -3065,17 +3065,31 @@ impl SignalStoreCache {
         // account's own write, before durable ordering is released.
         // Only attempted rows can have committed; retiring an
         // unattempted entry would delete an anchor this batch never
-        // wrote.
-        let mut retired: Vec<Arc<str>> = Vec::new();
+        // wrote. Retirement itself awaits storage, and a primary can
+        // change during that await, so recheck until a pass finds no
+        // moved entry: the verdict must still hold when it returns,
+        // with no await after the final check.
         for &index in &attempted {
-            let write = &writes[index];
-            if write.epoch_unchanged(&self.identity_continuity) {
-                outcomes[index] = true;
-            } else {
-                retired.push(Arc::from(write.address.as_str()));
-            }
+            outcomes[index] = true;
         }
-        if !retired.is_empty() {
+        loop {
+            let moved: Vec<usize> = attempted
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    outcomes[index] && !writes[index].epoch_unchanged(&self.identity_continuity)
+                })
+                .collect();
+            if moved.is_empty() {
+                break;
+            }
+            let retired: Vec<Arc<str>> = moved
+                .iter()
+                .map(|&index| {
+                    outcomes[index] = false;
+                    Arc::from(writes[index].address.as_str())
+                })
+                .collect();
             let _retirement = self.identity_continuity.changing_primary(
                 retired
                     .iter()
@@ -9565,6 +9579,7 @@ mod cold_read_race_tests {
         identity_write_release: async_lock::Barrier,
         fail_identity_delete: AtomicBool,
         pause_identity_delete: AtomicBool,
+        identity_delete_started: AtomicBool,
         identity_delete_release: async_lock::Barrier,
     }
 
@@ -9583,6 +9598,7 @@ mod cold_read_race_tests {
                 identity_write_release: async_lock::Barrier::new(2),
                 fail_identity_delete: AtomicBool::new(false),
                 pause_identity_delete: AtomicBool::new(false),
+                identity_delete_started: AtomicBool::new(false),
                 identity_delete_release: async_lock::Barrier::new(2),
             }
         }
@@ -9645,6 +9661,7 @@ mod cold_read_race_tests {
         }
 
         async fn delete_identity(&self, _: &str) -> StoreResult<()> {
+            self.identity_delete_started.store(true, Ordering::Relaxed);
             if self.pause_identity_delete.load(Ordering::Relaxed) {
                 self.identity_delete_release.wait().await;
             }
@@ -10610,6 +10627,76 @@ mod cold_read_race_tests {
                 .contains(writes[100].address.as_str()),
             "revoked unattempted intent cannot flush later"
         );
+    }
+
+    /// Retirement cleanup awaits storage too: a primary that changes
+    /// for an accepted entry during that await still flips its verdict
+    /// to `false` and retires its anchor, instead of the batch
+    /// returning `true` for an epoch that already moved.
+    #[tokio::test]
+    async fn bootstrap_identities_batch_rechecks_epoch_after_retirement_cleanup() {
+        let cache = Arc::new(SignalStoreCache::new());
+        let backend = Arc::new(GatedColdRead::new(0));
+        let epoch = cache.identity_continuity.primary_snapshot();
+        let writes: Vec<BootstrapIdentityWrite> = (0..2)
+            .map(|index| BootstrapIdentityWrite {
+                address: ProtocolAddress::new(&format!("100000000000{index:03}@lid"), 0.into()),
+                alias: None,
+                key: [index as u8 + 1; 32],
+                epoch,
+            })
+            .collect();
+        let second = writes[1].address.clone();
+        backend.pause_identity_write.store(true, Ordering::Relaxed);
+        backend.pause_identity_delete.store(true, Ordering::Relaxed);
+        let batch = tokio::spawn({
+            let (cache, backend) = (cache.clone(), backend.clone());
+            async move {
+                cache
+                    .persist_bootstrap_identities_batch(&writes, &*backend, &|| true)
+                    .await
+            }
+        });
+        // The first entry rotates while its chunk is in storage, so the
+        // verdict pass retires it and parks in the cleanup delete.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while backend.pending_identity.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(
+            cache
+                .identity_continuity
+                .changing_primary(["100000000000000"]),
+        );
+        backend.pause_identity_write.store(false, Ordering::Relaxed);
+        backend.identity_write_release.wait().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !backend.identity_delete_started.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // The accepted entry rotates during the cleanup await.
+        drop(
+            cache
+                .identity_continuity
+                .changing_primary(["100000000000001"]),
+        );
+        backend
+            .pause_identity_delete
+            .store(false, Ordering::Relaxed);
+        backend.identity_delete_release.wait().await;
+        assert_eq!(batch.await.unwrap().unwrap(), vec![false, false]);
+        assert_eq!(
+            *backend.identity.lock().unwrap(),
+            None,
+            "the late-rotated anchor is retired, not left stored"
+        );
+        assert_eq!(cache.try_get_identity(&second), Some(None));
     }
 
     /// Write a record, make it durable, and let it leave the cache as a clean
