@@ -455,24 +455,11 @@ async fn v080_populated_upgrade_survives_interruption_between_new_migrations() {
         max_keys: 3,
         batch: 2,
     };
-    {
-        let db = SqliteDatabase::open(fixture.url(), SqliteDatabaseConfig::default())
-            .await
-            .unwrap();
-        verify(&db, &seeds).await;
-        let store = db.store(1);
-        let sibling = db.store(2);
-        store
-            .store_kyber_prekeys(&[KyberPreKeyRow {
-                id: 42,
-                record: vec![0xAA; 4].into(),
-                last_resort: true,
-                uploaded: false,
-                created_at_ms: 1_700,
-            }])
-            .await
-            .unwrap();
-        store.mark_kyber_prekeys_uploaded(&[42]).await.unwrap();
+    async fn assert_new_tables(store: &SqliteStore, sibling: &SqliteStore, plan: KyberSetPlan) {
+        let kyber = store.load_kyber_prekey(42).await.unwrap().unwrap();
+        assert!(kyber.last_resort);
+        assert!(kyber.uploaded);
+        assert_eq!(kyber.record.as_ref(), [0xAA; 4]);
         assert_eq!(
             store
                 .load_latest_kyber_last_resort(true)
@@ -482,26 +469,8 @@ async fn v080_populated_upgrade_survives_interruption_between_new_migrations() {
             Some(42)
         );
         assert!(sibling.load_kyber_prekey(42).await.unwrap().is_none());
-        assert_eq!(store.reserve_kyber_prekey_ids(3).await.unwrap(), 1);
-        store.set_kyber_set_plan(Some(plan)).await.unwrap();
         assert_eq!(store.load_kyber_set_plan().await.unwrap(), Some(plan));
         assert!(sibling.load_kyber_set_plan().await.unwrap().is_none());
-        assert!(
-            store
-                .apply_wasa_root_update(
-                    BOT_JID,
-                    &WasaRootUpdate::Live {
-                        root_id: "root-v080".into(),
-                        sender_jid: WASA_SENDER.into(),
-                        secret: MessageSecret::from_bytes([0x5A; 32]),
-                        live_ts: 100,
-                    },
-                    100,
-                )
-                .await
-                .unwrap()
-                .accepted
-        );
         let hydrated = store
             .get_wasa_active_root_with_secret(BOT_JID)
             .await
@@ -529,16 +498,46 @@ async fn v080_populated_upgrade_survives_interruption_between_new_migrations() {
             .unwrap();
         verify(&db, &seeds).await;
         let store = db.store(1);
-        assert!(store.load_kyber_prekey(42).await.unwrap().unwrap().uploaded);
-        assert_eq!(store.load_kyber_set_plan().await.unwrap(), Some(plan));
+        let sibling = db.store(2);
+        store
+            .store_kyber_prekeys(&[KyberPreKeyRow {
+                id: 42,
+                record: vec![0xAA; 4].into(),
+                last_resort: true,
+                uploaded: false,
+                created_at_ms: 1_700,
+            }])
+            .await
+            .unwrap();
+        store.mark_kyber_prekeys_uploaded(&[42]).await.unwrap();
+        assert_eq!(store.reserve_kyber_prekey_ids(3).await.unwrap(), 1);
+        store.set_kyber_set_plan(Some(plan)).await.unwrap();
         assert!(
             store
-                .get_wasa_active_root_with_secret(BOT_JID)
+                .apply_wasa_root_update(
+                    BOT_JID,
+                    &WasaRootUpdate::Live {
+                        root_id: "root-v080".into(),
+                        sender_jid: WASA_SENDER.into(),
+                        secret: MessageSecret::from_bytes([0x5A; 32]),
+                        live_ts: 100,
+                    },
+                    100,
+                )
                 .await
                 .unwrap()
-                .is_some()
+                .accepted
         );
-        assert!(db.store(2).load_kyber_prekey(42).await.unwrap().is_none());
+        assert_new_tables(&store, &sibling, plan).await;
+    }
+    {
+        let db = SqliteDatabase::open(fixture.url(), SqliteDatabaseConfig::default())
+            .await
+            .unwrap();
+        verify(&db, &seeds).await;
+        let store = db.store(1);
+        assert_new_tables(&store, &db.store(2), plan).await;
+        assert_eq!(store.reserve_kyber_prekey_ids(1).await.unwrap(), 4);
     }
     let mut conn = SqliteConnection::establish(fixture.url()).unwrap();
     assert!(!conn.has_pending_migration(MIGRATIONS).unwrap());
