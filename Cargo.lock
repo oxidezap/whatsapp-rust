@@ -1805,6 +1805,7 @@ dependencies = [
  "hex",
  "log",
  "tokio",
+ "ureq",
  "uuid",
  "wacore",
  "wacore-binary",

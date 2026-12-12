@@ -46,9 +46,15 @@ pub(crate) fn handle_server_sync_notification(client: &Arc<Client>, nr: &NodeRef
         let generation = client
             .connection_generation
             .load(std::sync::atomic::Ordering::Acquire);
+        // A notification can own a collection the post-login sync skips.
+        // Include it in the benchmark drain even before its first poll.
+        #[cfg(feature = "bench-harness")]
+        let startup = client.bench_startup.begin_background();
         client
             .runtime
             .spawn(Box::pin(async move {
+                #[cfg(feature = "bench-harness")]
+                let _startup = startup;
                 if client_clone
                     .connection_generation
                     .load(std::sync::atomic::Ordering::Acquire)
@@ -932,7 +938,16 @@ mod tests {
 
         let node = server_sync_node(&[("regular", 1)]);
         let node_ref = node.as_node_ref();
+        #[cfg(feature = "bench-harness")]
+        tokio::time::timeout(Duration::from_secs(5), client.bench_startup.wait())
+            .await
+            .expect("client setup must finish before the notification");
         handle_server_sync_notification(&client, &node_ref);
+        #[cfg(feature = "bench-harness")]
+        {
+            assert_eq!(client.bench_startup.pending(), 1);
+            assert_eq!(client.bench_startup.pending_before_offline(), 0);
+        }
 
         // The engine asks the server exactly what the direct-call harness
         // answers with an empty collection result, which counts as synced.
@@ -944,7 +959,13 @@ mod tests {
             .expect("every IQ carries an id")
             .into_owned();
         let response = batch_result(&id, &[("regular", None)]);
+        #[cfg(feature = "bench-harness")]
+        assert_eq!(client.bench_startup.pending(), 1);
         crate::test_utils::answer_iq(&client, &id, &response).await;
+        #[cfg(feature = "bench-harness")]
+        tokio::time::timeout(Duration::from_secs(5), client.bench_startup.wait())
+            .await
+            .expect("the notification task must finish after applying the response");
 
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
