@@ -415,6 +415,7 @@ pub(crate) mod test_alloc {
 }
 
 pub use features::ChatLabelsRebuild;
+pub use features::{BusinessAgent, ChatAssignments};
 pub use features::{ChatLabelChange, GuardedLabels, LabelWriteOutcome};
 /// The app-state collections, named as they appear on the wire. Part of the
 /// public surface because [`Client::resync_app_state`] takes them.
