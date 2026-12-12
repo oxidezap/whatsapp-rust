@@ -620,9 +620,6 @@ pub mod appstate_sync;
 mod history_sync;
 pub mod usync;
 
-/// Declared syncd action names for log gating (generated, no `Schema` records).
-pub(crate) mod appstate_known_verbs;
-
 pub mod features;
 pub use features::PushNameOutcome;
 pub use features::{

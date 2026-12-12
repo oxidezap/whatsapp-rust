@@ -33,6 +33,40 @@ pub enum SenderKeyCacheError {
     Signal(#[from] SignalProtocolError),
 }
 
+/// Anchors per `put_identities_batch` call in a batch bootstrap persist,
+/// matching the identity-IQ chunk a group refresh already asks in.
+const BOOTSTRAP_IDENTITY_BATCH_SIZE: usize = 100;
+
+/// Previous anchor per address a batch bootstrap persist resolved,
+/// `None` where no anchor was stored yet.
+type PreviousAnchors = Vec<(Arc<str>, Option<Arc<[u8]>>)>;
+
+/// One first-contact anchor in a batch persist: the primary address the
+/// key anchors, the alias it was authenticated under when that differs,
+/// and the identity epoch authentication started in. The epoch is
+/// per-account — a batch shares storage, never a continuity verdict.
+pub struct BootstrapIdentityWrite {
+    pub address: ProtocolAddress,
+    pub alias: Option<ProtocolAddress>,
+    pub key: [u8; 32],
+    pub epoch: Option<u64>,
+}
+
+impl BootstrapIdentityWrite {
+    fn addresses(&self) -> impl Iterator<Item = &ProtocolAddress> {
+        std::iter::once(&self.address).chain(self.alias.as_ref())
+    }
+
+    #[inline(never)]
+    fn epoch_unchanged(&self, continuity: &IdentityContinuity) -> bool {
+        continuity.unchanged_primary_for(
+            self.epoch,
+            self.addresses()
+                .map(|address| user_of_protocol_address(address.name())),
+        )
+    }
+}
+
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum IdentityPersistenceError {
@@ -42,6 +76,8 @@ pub enum IdentityPersistenceError {
     InvalidStoredBootstrapIdentity,
     #[error("identity persistence worker stopped")]
     WorkerStopped,
+    #[error("batch identity persistence admission closed")]
+    BatchAdmissionClosed,
     #[error("{0}")]
     Store(#[from] crate::store::error::StoreError),
 }
@@ -2863,6 +2899,220 @@ impl SignalStoreCache {
         state.deleted.remove(address.as_str());
         state.evict_if_needed(self.max_entries);
         Ok(true)
+    }
+
+    /// Batch form of [`Self::persist_identity_and_alias_in_epoch`] for a
+    /// group refresh's cold members: the same absent-or-equal CAS and
+    /// per-account epoch check per entry, but the accepted anchors land
+    /// in chunked `put_identities_batch` calls under one flush lock
+    /// instead of one storage transaction per account (#2265 measured
+    /// ~13 ms of serial persistence per cold member). An entry whose
+    /// stored key conflicts or whose epoch moved is skipped (`false`)
+    /// without holding back the rest; the caller falls through to the
+    /// per-account bootstrap for it. Outcomes align with `writes`.
+    /// `admit` is rechecked under the flush lock before each chunk is
+    /// submitted, so a caller scope that ends while waiting for durable
+    /// ordering stops the remaining chunks instead of anchoring late.
+    #[inline(never)]
+    pub async fn persist_bootstrap_identities_batch(
+        &self,
+        writes: &[BootstrapIdentityWrite],
+        backend: &dyn SignalStore,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Vec<bool>, IdentityPersistenceError> {
+        let mut outcomes = vec![false; writes.len()];
+        if writes.is_empty() {
+            return Ok(outcomes);
+        }
+        // Serialize with full flushes, exactly as the single write does,
+        // so an older snapshot cannot overwrite these anchors.
+        let _flush = self.flush_lock.lock().await;
+        let mut state = self.identities.lock().await;
+        // Resolve every previous anchor first — cache, then one batch
+        // load for the misses — so a corrupt stored row fails the batch
+        // before any anchor is written.
+        // Vec, not HashMap: a refresh batch is a few hundred entries
+        // and the linear scans stay cheaper than hashing every address.
+        let mut previous: PreviousAnchors = Vec::new();
+        let mut misses: Vec<Arc<str>> = Vec::new();
+        for write in writes {
+            for address in write.addresses() {
+                if previous
+                    .iter()
+                    .any(|(known, _)| known.as_ref() == address.as_str())
+                {
+                    continue;
+                }
+                match state.cache.get(address.as_str()) {
+                    Some(cached) => {
+                        previous.push((Arc::from(address.as_str()), cached.clone()));
+                    }
+                    None => {
+                        previous.push((Arc::from(address.as_str()), None));
+                        misses.push(Arc::from(address.as_str()));
+                    }
+                }
+            }
+        }
+        if !misses.is_empty() {
+            match backend.load_identities_batch(&misses).await? {
+                Some(rows) => {
+                    for (address, key) in rows {
+                        if let Some((_, slot)) =
+                            previous.iter_mut().find(|(known, _)| *known == address)
+                        {
+                            *slot = Some(Arc::from(key.as_slice()));
+                        }
+                    }
+                }
+                None => {
+                    for address in &misses {
+                        let loaded = backend.load_identity(address).await?;
+                        if let Some((_, slot)) =
+                            previous.iter_mut().find(|(known, _)| known == address)
+                        {
+                            *slot = loaded.map(|key| Arc::from(key.as_slice()));
+                        }
+                    }
+                }
+            }
+        }
+        if previous
+            .iter()
+            .filter_map(|(_, known)| known.as_deref())
+            .any(|known| known.len() != 32)
+        {
+            return Err(IdentityPersistenceError::InvalidStoredBootstrapIdentity);
+        }
+        for (address, observed) in &previous {
+            state.cache.insert(address.clone(), observed.clone());
+        }
+        let mut accepted: Vec<usize> = Vec::new();
+        // One anchor per address per batch, aliases included: a second
+        // entry claiming an address with a different key would make the
+        // batch's last row win over the first entry's verdict.
+        let mut claimed: Vec<(&str, [u8; 32])> = Vec::new();
+        for (index, write) in writes.iter().enumerate() {
+            if write.addresses().any(|address| {
+                claimed
+                    .iter()
+                    .find(|(known, _)| *known == address.as_str())
+                    .is_some_and(|(_, key)| *key != write.key)
+            }) || claimed
+                .iter()
+                .any(|(known, _)| *known == write.address.as_str())
+            {
+                continue;
+            }
+            let matches = write.addresses().all(|address| {
+                previous
+                    .iter()
+                    .find(|(known, _)| known.as_ref() == address.as_str())
+                    .is_some_and(|(_, known)| known.as_deref().is_none_or(|key| key == write.key))
+            });
+            if matches && write.epoch_unchanged(&self.identity_continuity) {
+                for address in write.addresses() {
+                    claimed.push((address.as_str(), write.key));
+                }
+                accepted.push(index);
+            }
+        }
+        if accepted.is_empty() {
+            state.evict_if_needed(self.max_entries);
+            return Ok(outcomes);
+        }
+        // Pin each chunk dirty immediately before submitting it, as
+        // the single write does: a storage error keeps that chunk's
+        // intent for a later flush, while chunks never submitted stay
+        // unpublished — no warm cache entry, no dirty intent a generic
+        // flush could persist unchecked, and any pending deletion for
+        // the address survives untouched.
+        let mut write_result: Result<(), IdentityPersistenceError> = Ok(());
+        let mut attempted: Vec<usize> = Vec::new();
+        for chunk in accepted.chunks(BOOTSTRAP_IDENTITY_BATCH_SIZE) {
+            if !admit() {
+                write_result = Err(IdentityPersistenceError::BatchAdmissionClosed);
+                break;
+            }
+            // An epoch that moved while an earlier chunk was in storage
+            // skips its entry here, before it is ever pinned.
+            let live: Vec<usize> = chunk
+                .iter()
+                .copied()
+                .filter(|&index| writes[index].epoch_unchanged(&self.identity_continuity))
+                .collect();
+            if live.is_empty() {
+                continue;
+            }
+            for &index in &live {
+                let write = &writes[index];
+                state.put_dedup(write.address.as_str(), &write.key);
+            }
+            let rows: Vec<(Arc<str>, [u8; 32])> = live
+                .iter()
+                .map(|&index| {
+                    let write = &writes[index];
+                    (Arc::from(write.address.as_str()), write.key)
+                })
+                .collect();
+            attempted.extend_from_slice(&live);
+            if let Err(error) = backend.put_identities_batch(&rows).await {
+                write_result = Err(error.into());
+                break;
+            }
+        }
+        // An epoch that moved while storage was busy retires only that
+        // account's own write, before durable ordering is released.
+        // Only attempted rows can have committed; retiring an
+        // unattempted entry would delete an anchor this batch never
+        // wrote. Retirement itself awaits storage, and a primary can
+        // change during that await, so recheck until a pass finds no
+        // moved entry: the verdict must still hold when it returns,
+        // with no await after the final check.
+        for &index in &attempted {
+            outcomes[index] = true;
+        }
+        loop {
+            let moved: Vec<usize> = attempted
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    outcomes[index] && !writes[index].epoch_unchanged(&self.identity_continuity)
+                })
+                .collect();
+            if moved.is_empty() {
+                break;
+            }
+            let retired: Vec<Arc<str>> = moved
+                .iter()
+                .map(|&index| {
+                    outcomes[index] = false;
+                    Arc::from(writes[index].address.as_str())
+                })
+                .collect();
+            let _retirement = self.identity_continuity.changing_primary(
+                retired
+                    .iter()
+                    .map(|address| user_of_protocol_address(address)),
+            );
+            for address in &retired {
+                state.delete(address);
+            }
+            backend.delete_identities_batch(&retired).await?;
+            for address in &retired {
+                state.deleted.remove(address.as_ref());
+            }
+        }
+        write_result?;
+        for &index in &accepted {
+            if outcomes[index] {
+                let address = writes[index].address.as_str();
+                state.dirty.remove(address);
+                state.deleted.remove(address);
+            }
+        }
+        state.evict_if_needed(self.max_entries);
+        Ok(outcomes)
     }
 
     /// Persist verified account aliases only if every previous key still matches.
@@ -9329,6 +9579,7 @@ mod cold_read_race_tests {
         identity_write_release: async_lock::Barrier,
         fail_identity_delete: AtomicBool,
         pause_identity_delete: AtomicBool,
+        identity_delete_started: AtomicBool,
         identity_delete_release: async_lock::Barrier,
     }
 
@@ -9347,6 +9598,7 @@ mod cold_read_race_tests {
                 identity_write_release: async_lock::Barrier::new(2),
                 fail_identity_delete: AtomicBool::new(false),
                 pause_identity_delete: AtomicBool::new(false),
+                identity_delete_started: AtomicBool::new(false),
                 identity_delete_release: async_lock::Barrier::new(2),
             }
         }
@@ -9409,6 +9661,7 @@ mod cold_read_race_tests {
         }
 
         async fn delete_identity(&self, _: &str) -> StoreResult<()> {
+            self.identity_delete_started.store(true, Ordering::Relaxed);
             if self.pause_identity_delete.load(Ordering::Relaxed) {
                 self.identity_delete_release.wait().await;
             }
@@ -10215,6 +10468,235 @@ mod cold_read_race_tests {
 
     fn signal_address(user: &str) -> ProtocolAddress {
         ProtocolAddress::new(&format!("{user}@s.whatsapp.net"), 0.into())
+    }
+
+    /// A cold refresh's anchors land in chunked batch writes — 210
+    /// accounts in three calls, none single — with the CAS and epoch
+    /// verdicts still per account: a conflicting stored key and a stale
+    /// epoch skip only their own entries.
+    #[tokio::test]
+    async fn bootstrap_identities_batch_persists_in_chunks_with_per_account_verdicts() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let epoch = cache.identity_continuity.primary_snapshot();
+        // One member already anchors a different key; one rotated after
+        // the batch fetched it.
+        drop(
+            cache
+                .identity_continuity
+                .changing_primary(["100000000000002"]),
+        );
+        let writes: Vec<BootstrapIdentityWrite> = (0..210)
+            .map(|index| BootstrapIdentityWrite {
+                address: ProtocolAddress::new(&format!("100000000000{index:03}@lid"), 0.into()),
+                alias: None,
+                key: [index as u8; 32],
+                epoch,
+            })
+            .collect();
+        backend
+            .put_identity(writes[1].address.as_str(), [9; 32])
+            .await
+            .unwrap();
+        let outcomes = cache
+            .persist_bootstrap_identities_batch(&writes, &backend, &|| true)
+            .await
+            .unwrap();
+        assert_eq!(outcomes.iter().filter(|accepted| **accepted).count(), 208);
+        assert!(!outcomes[1], "conflicting stored key skips its entry");
+        assert!(!outcomes[2], "stale epoch skips its entry");
+        assert_eq!(
+            backend.identity_batch_write_count(),
+            3,
+            "208 anchors in chunks of 100, not one write per account"
+        );
+        assert_eq!(
+            backend.identity_single_write_count(),
+            1,
+            "only the seeded conflict was a single write"
+        );
+        assert_eq!(
+            backend
+                .load_identity(writes[1].address.as_str())
+                .await
+                .unwrap(),
+            Some([9; 32]),
+            "the conflicting anchor is untouched"
+        );
+        assert_eq!(
+            backend
+                .load_identity(writes[2].address.as_str())
+                .await
+                .unwrap(),
+            None,
+            "the rotated account was not anchored from the stale batch"
+        );
+        assert_eq!(
+            backend
+                .load_identity(writes[209].address.as_str())
+                .await
+                .unwrap(),
+            Some([209; 32])
+        );
+        // A second batch over the same anchors is absent-or-equal: the
+        // already-persisted members accept again, verdicts unchanged.
+        let outcomes = cache
+            .persist_bootstrap_identities_batch(&writes, &backend, &|| true)
+            .await
+            .unwrap();
+        assert_eq!(outcomes.iter().filter(|accepted| **accepted).count(), 208);
+    }
+
+    /// An unavailable epoch fails closed per entry, exactly as the
+    /// single write does; nothing is written.
+    #[tokio::test]
+    async fn bootstrap_identities_batch_without_epoch_writes_nothing() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let writes = vec![BootstrapIdentityWrite {
+            address: ProtocolAddress::new("100000000000010@lid", 0.into()),
+            alias: None,
+            key: [1; 32],
+            epoch: None,
+        }];
+        assert_eq!(
+            cache
+                .persist_bootstrap_identities_batch(&writes, &backend, &|| true)
+                .await
+                .unwrap(),
+            vec![false]
+        );
+        assert_eq!(backend.identity_batch_write_count(), 0);
+        assert_eq!(
+            backend
+                .load_identity(writes[0].address.as_str())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    /// An early chunk failure leaves later entries pinned but
+    /// unattempted; one whose epoch retired during storage loses its
+    /// dirty intent instead of being flushed unchecked later.
+    #[tokio::test]
+    async fn bootstrap_identities_batch_discards_revoked_unattempted_intent() {
+        let cache = SignalStoreCache::new();
+        let backend = GatedColdRead::new(0);
+        let epoch = cache.identity_continuity.primary_snapshot();
+        let writes: Vec<BootstrapIdentityWrite> = (0..101)
+            .map(|index| BootstrapIdentityWrite {
+                address: ProtocolAddress::new(&format!("100000000000{index:03}@lid"), 0.into()),
+                alias: None,
+                key: [index as u8; 32],
+                epoch,
+            })
+            .collect();
+        backend.pause_identity_write.store(true, Ordering::Relaxed);
+        let mut batch =
+            Box::pin(cache.persist_bootstrap_identities_batch(&writes, &backend, &|| true));
+        assert!(futures::poll!(batch.as_mut()).is_pending());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while backend.pending_identity.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(
+            cache
+                .identity_continuity
+                .changing_primary(["100000000000100"]),
+        );
+        backend
+            .fail_identity_after_write
+            .store(true, Ordering::Relaxed);
+        backend.identity_write_release.wait().await;
+        assert!(batch.await.is_err());
+        assert_eq!(
+            cache.try_get_identity(&writes[100].address),
+            Some(None),
+            "revoked unattempted anchor is not served from cache"
+        );
+        assert!(
+            !cache
+                .identities
+                .lock()
+                .await
+                .dirty
+                .contains(writes[100].address.as_str()),
+            "revoked unattempted intent cannot flush later"
+        );
+    }
+
+    /// Retirement cleanup awaits storage too: a primary that changes
+    /// for an accepted entry during that await still flips its verdict
+    /// to `false` and retires its anchor, instead of the batch
+    /// returning `true` for an epoch that already moved.
+    #[tokio::test]
+    async fn bootstrap_identities_batch_rechecks_epoch_after_retirement_cleanup() {
+        let cache = Arc::new(SignalStoreCache::new());
+        let backend = Arc::new(GatedColdRead::new(0));
+        let epoch = cache.identity_continuity.primary_snapshot();
+        let writes: Vec<BootstrapIdentityWrite> = (0..2)
+            .map(|index| BootstrapIdentityWrite {
+                address: ProtocolAddress::new(&format!("100000000000{index:03}@lid"), 0.into()),
+                alias: None,
+                key: [index as u8 + 1; 32],
+                epoch,
+            })
+            .collect();
+        let second = writes[1].address.clone();
+        backend.pause_identity_write.store(true, Ordering::Relaxed);
+        backend.pause_identity_delete.store(true, Ordering::Relaxed);
+        let batch = tokio::spawn({
+            let (cache, backend) = (cache.clone(), backend.clone());
+            async move {
+                cache
+                    .persist_bootstrap_identities_batch(&writes, &*backend, &|| true)
+                    .await
+            }
+        });
+        // The first entry rotates while its chunk is in storage, so the
+        // verdict pass retires it and parks in the cleanup delete.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while backend.pending_identity.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(
+            cache
+                .identity_continuity
+                .changing_primary(["100000000000000"]),
+        );
+        backend.pause_identity_write.store(false, Ordering::Relaxed);
+        backend.identity_write_release.wait().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !backend.identity_delete_started.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // The accepted entry rotates during the cleanup await.
+        drop(
+            cache
+                .identity_continuity
+                .changing_primary(["100000000000001"]),
+        );
+        backend
+            .pause_identity_delete
+            .store(false, Ordering::Relaxed);
+        backend.identity_delete_release.wait().await;
+        assert_eq!(batch.await.unwrap().unwrap(), vec![false, false]);
+        assert_eq!(
+            *backend.identity.lock().unwrap(),
+            None,
+            "the late-rotated anchor is retired, not left stored"
+        );
+        assert_eq!(cache.try_get_identity(&second), Some(None));
     }
 
     /// Write a record, make it durable, and let it leave the cache as a clean

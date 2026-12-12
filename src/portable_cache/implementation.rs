@@ -480,6 +480,15 @@ impl<K: Hash + Eq + Clone, V> SyncTtlGuard<'_, K, V> {
         self.inner.shrink_if_empty();
     }
 
+    pub(crate) fn prune_expired_if_full(&mut self) {
+        if self.inner.len() as u64 >= self.capacity
+            && let Some(cutoff) = expiry_cutoff(self.now, self.ttl)
+        {
+            self.inner
+                .retain_unexpired(|entry| entry.inserted_at <= cutoff);
+        }
+    }
+
     pub(crate) fn find_unique_key(&self, matches: impl Fn(&K, &V) -> bool) -> Option<K> {
         let mut found = self.inner.iter().filter_map(|(key, entry)| {
             if self

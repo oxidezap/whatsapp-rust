@@ -1,11 +1,11 @@
 use crate::client::Client;
 use crate::features::group_history::{
-    GroupHistoryDelivery, GroupHistoryDeliveryStage, GroupHistoryLimits, GroupHistoryPolicyError,
-    GroupHistoryPostJoinLimits, GroupHistoryRetryToken, GroupHistoryShareKind,
-    GroupHistoryShareOutcome, GroupHistorySkipReason, can_current_user_share_history,
-    can_current_user_share_post_join_history, resolve_group_history_limits,
-    resolve_group_history_post_join_limits, select_group_history_messages,
-    select_group_history_messages_before,
+    GroupHistoryDelivery, GroupHistoryDeliveryStage, GroupHistoryLimits, GroupHistoryPayload,
+    GroupHistoryPolicyError, GroupHistoryPostJoinLimits, GroupHistoryRetryToken,
+    GroupHistoryShareKind, GroupHistoryShareOutcome, GroupHistorySkipReason,
+    can_current_user_share_history, can_current_user_share_post_join_history,
+    resolve_group_history_limits, resolve_group_history_post_join_limits,
+    select_group_history_messages, select_group_history_messages_before,
 };
 use crate::features::mex::{MexError, mex_request};
 use crate::request::{IqError, RejectionStanza};
@@ -2653,7 +2653,7 @@ impl<'a> Groups<'a> {
             proto.message_history_notice = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::MessageHistoryNotice::default();
                 proto.message_history_metadata =
-                    waproto::protobuf::MessageField::some(history_metadata.clone());
+                    waproto::protobuf::MessageField::some(history_metadata);
                 proto
             });
             proto
@@ -2667,20 +2667,7 @@ impl<'a> Groups<'a> {
         let device_snapshot = self.client.persistence_manager.get_device_snapshot();
         let owner_pn = device_snapshot.pn.as_ref().map(Jid::to_non_ad);
         let owner_lid = device_snapshot.lid.as_ref().map(Jid::to_non_ad);
-        let upload_retry = GroupHistoryRetryToken::upload(
-            &jid,
-            &history_receivers,
-            compressed.clone(),
-            Arc::clone(&notice_message),
-            bundle_message_id.clone(),
-            notice_message_id.clone(),
-            message_count,
-        )
-        .with_context(
-            GroupHistoryShareKind::DirectAdd,
-            owner_pn.clone(),
-            owner_lid.clone(),
-        );
+        let retry_payload = compressed.clone();
         let upload = match self
             .client
             .upload(
@@ -2696,11 +2683,25 @@ impl<'a> Groups<'a> {
                     participants: participant_results,
                     history_share: GroupHistoryShareOutcome::UploadFailed {
                         error: error.to_string(),
-                        retry: upload_retry,
+                        retry: GroupHistoryRetryToken::new(
+                            jid,
+                            history_receivers,
+                            GroupHistoryPayload::Upload(Arc::new(retry_payload)),
+                            notice_message,
+                            bundle_message_id,
+                            notice_message_id,
+                            message_count,
+                        )
+                        .with_context(
+                            GroupHistoryShareKind::DirectAdd,
+                            owner_pn,
+                            owner_lid,
+                        ),
                     },
                 }));
             }
         };
+        drop(retry_payload);
 
         let (current_metadata, current_limits) = match self.group_history_context(&jid).await {
             Ok(context) => context,
@@ -2910,17 +2911,7 @@ impl<'a> Groups<'a> {
         let notice_message_id = self
             .client
             .generate_message_id_at(self.client.runtime.wall_time_secs_u64());
-        let upload_retry = GroupHistoryRetryToken::upload(
-            &jid,
-            &history_receivers,
-            compressed.clone(),
-            Arc::clone(&notice_message),
-            bundle_message_id.clone(),
-            notice_message_id.clone(),
-            message_count,
-        )
-        .with_context(kind, owner_pn.clone(), owner_lid.clone());
-
+        let retry_payload = compressed.clone();
         let upload = match self
             .client
             .upload(
@@ -2934,10 +2925,20 @@ impl<'a> Groups<'a> {
             Err(error) => {
                 return settled(GroupHistoryShareOutcome::UploadFailed {
                     error: error.to_string(),
-                    retry: upload_retry,
+                    retry: GroupHistoryRetryToken::new(
+                        jid,
+                        history_receivers,
+                        GroupHistoryPayload::Upload(Arc::new(retry_payload)),
+                        notice_message,
+                        bundle_message_id,
+                        notice_message_id,
+                        message_count,
+                    )
+                    .with_context(kind, owner_pn, owner_lid),
                 });
             }
         };
+        drop(retry_payload);
 
         let (current_metadata, current_post_join_limits) =
             match self.group_history_post_join_context(&jid).await {
@@ -3012,21 +3013,19 @@ impl<'a> Groups<'a> {
             &prepared.upload,
             history_metadata,
         ));
-        let mut retry = GroupHistoryRetryToken::bundle(
-            &prepared.group,
-            &prepared.recipients,
-            bundle_message,
-            Arc::clone(&prepared.notice_message),
-            prepared.bundle_message_id.clone(),
-            prepared.notice_message_id.clone(),
-            prepared.message_count,
-        )
-        .with_context(
-            prepared.kind,
-            prepared.owner_pn.clone(),
-            prepared.owner_lid.clone(),
-        );
-        retry.delivery = Arc::clone(&prepared.delivery);
+        let retry = GroupHistoryRetryToken {
+            group: prepared.group.clone(),
+            recipients: prepared.recipients.clone(),
+            payload: GroupHistoryPayload::Bundle(bundle_message),
+            notice_message: Arc::clone(&prepared.notice_message),
+            bundle_message_id: prepared.bundle_message_id.clone(),
+            notice_message_id: prepared.notice_message_id.clone(),
+            message_count: prepared.message_count,
+            kind: prepared.kind,
+            owner_pn: prepared.owner_pn.clone(),
+            owner_lid: prepared.owner_lid.clone(),
+            delivery: Arc::clone(&prepared.delivery),
+        };
         self.retry_group_history(&retry).await
     }
 
@@ -3065,25 +3064,29 @@ impl<'a> Groups<'a> {
                     GroupHistorySkipReason::NoEligibleMessages,
                 );
             }
-            let (message, message_id) = if notice_stage {
-                (&retry.notice_message, &retry.notice_message_id)
-            } else {
-                (&retry.bundle_message, &retry.bundle_message_id)
-            };
             let send = if notice_stage {
                 self.client
-                    .send_group_history_notice(group, message.as_ref(), message_id, retry.kind)
+                    .send_group_history_notice(
+                        group,
+                        &retry.notice_message,
+                        &retry.notice_message_id,
+                        retry.kind,
+                    )
                     .await
-            } else {
+            } else if let GroupHistoryPayload::Bundle(bundle) = &retry.payload {
                 self.client
                     .send_group_direct_message(
                         group,
                         &retry.recipients,
-                        message.as_ref(),
-                        message_id,
+                        bundle,
+                        &retry.bundle_message_id,
                         retry.kind,
                     )
                     .await
+            } else {
+                return GroupHistoryShareOutcome::Skipped(
+                    GroupHistorySkipReason::NoEligibleMessages,
+                );
             };
             let send = match send {
                 Ok(send) => send,
@@ -3300,7 +3303,7 @@ impl<'a> Groups<'a> {
             }
         }
 
-        let mut prepared_retry;
+        let prepared_retry;
         let retry = if delivery.stage == GroupHistoryDeliveryStage::Bundle
             && let Some(compressed) = retry.prepared_upload()
         {
@@ -3338,17 +3341,10 @@ impl<'a> Groups<'a> {
                 delivery.uploaded_bundle = Some(Arc::clone(&bundle));
                 bundle
             };
-            prepared_retry = GroupHistoryRetryToken::bundle(
-                &retry.group,
-                &retry.recipients,
-                bundle,
-                Arc::clone(&retry.notice_message),
-                retry.bundle_message_id.clone(),
-                retry.notice_message_id.clone(),
-                retry.message_count,
-            )
-            .with_context(retry.kind, retry.owner_pn.clone(), retry.owner_lid.clone());
-            prepared_retry.delivery = Arc::clone(&retry.delivery);
+            prepared_retry = GroupHistoryRetryToken {
+                payload: GroupHistoryPayload::Bundle(bundle),
+                ..retry.clone()
+            };
             &prepared_retry
         } else {
             retry
@@ -7045,10 +7041,10 @@ mod tests {
             .await;
         let group: Jid = "120363000000000099@g.us".parse().unwrap();
         let notice = Arc::new(wa::Message::default());
-        let retry = GroupHistoryRetryToken::bundle(
-            &group,
-            &[],
-            Arc::new(wa::Message::default()),
+        let retry = GroupHistoryRetryToken::new(
+            group.clone(),
+            Vec::new(),
+            GroupHistoryPayload::Bundle(Arc::new(wa::Message::default())),
             Arc::clone(&notice),
             "BUNDLE".into(),
             "NOTICE".into(),
@@ -7103,10 +7099,10 @@ mod tests {
         notice.message_history_metadata = waproto::protobuf::MessageField::some(metadata);
         let mut message = wa::Message::default();
         message.message_history_notice = waproto::protobuf::MessageField::some(notice);
-        let token = GroupHistoryRetryToken::upload(
-            &group,
-            std::slice::from_ref(&joiner),
-            b"synthetic history".to_vec(),
+        let token = GroupHistoryRetryToken::new(
+            group.clone(),
+            vec![joiner.clone()],
+            GroupHistoryPayload::Upload(Arc::new(b"synthetic history".to_vec())),
             Arc::new(message),
             "BUNDLE-STABLE".into(),
             "NOTICE-STABLE".into(),
@@ -7350,10 +7346,10 @@ mod tests {
             )
         );
 
-        let mut upload_token = GroupHistoryRetryToken::upload(
-            &group,
-            &prepared.recipients,
-            b"synthetic upload".to_vec(),
+        let mut upload_token = GroupHistoryRetryToken::new(
+            group.clone(),
+            prepared.recipients.clone(),
+            GroupHistoryPayload::Upload(Arc::new(b"synthetic upload".to_vec())),
             Arc::clone(&prepared.notice_message),
             prepared.bundle_message_id.clone(),
             prepared.notice_message_id.clone(),

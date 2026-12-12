@@ -43,6 +43,11 @@ const COLD_IDENTITY_BATCH_SIZE: usize = 100;
 /// the refresh that asked for it to reach that member.
 const PARKED_IDENTITY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Cover a burst of group sends while limiting how long a recovered
+/// contact can go without a fresh single lookup. Batches always retry.
+const GROUP_IDENTITY_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const GROUP_IDENTITY_MISS_CAPACITY: u64 = 1024;
+
 /// Total time a group refresh may spend on speculative identity batches,
 /// admission included, before falling through to the per-member path. The
 /// batch is an optimization over lookups that still run afterwards, so a
@@ -273,11 +278,24 @@ pub(crate) struct AdvBootstrapRegistry {
     /// them. Taken once; a primary-identity change for that account (or
     /// its alias) since the batch, or the TTL, discards them.
     parked: std::sync::Mutex<std::collections::HashMap<Jid, ParkedIdentityKey>>,
+    group_misses: std::sync::OnceLock<Box<GroupIdentityMisses>>,
+}
+
+type GroupIdentityMisses = crate::portable_cache::SyncTtlCache<Jid, GroupIdentityMiss>;
+
+#[derive(Clone, Copy)]
+struct GroupIdentityMiss {
+    generation: u64,
+    primary_epoch: u64,
+    mapping_epoch: u64,
 }
 
 struct ParkedIdentityKey {
     key: [u8; 32],
     epoch: Option<u64>,
+    /// Connection generation that fetched the answer; the registry
+    /// outlives reconnects, the answer must not.
+    generation: u64,
     expires_at: wacore::time::Instant,
 }
 
@@ -287,6 +305,7 @@ impl Default for AdvBootstrapRegistry {
             flights: Default::default(),
             queries: async_lock::Semaphore::new(ADV_BOOTSTRAP_CONCURRENCY),
             parked: Default::default(),
+            group_misses: Default::default(),
         }
     }
 }
@@ -352,6 +371,8 @@ impl From<crate::usync::AdvBootstrapPersistenceError> for AdvBootstrapError {
                 Self::ClientOwnershipUnavailable
             }
             crate::usync::AdvBootstrapPersistenceError::WorkerStopped => Self::WorkerStopped,
+            crate::usync::AdvBootstrapPersistenceError::ScopeChanged => Self::ScopeChanged,
+            crate::usync::AdvBootstrapPersistenceError::AdmissionClosed => Self::AdmissionClosed,
             crate::usync::AdvBootstrapPersistenceError::Persistence(e) => e.into(),
         }
     }
@@ -398,6 +419,10 @@ impl AdvBootstrapRegistry {
         let parked = self.parked.lock().unwrap_or_else(|p| p.into_inner());
         size_of::<Self>()
             + 2 * size_of::<usize>()
+            + self.group_misses.get().map_or(0, |misses| {
+                size_of::<GroupIdentityMisses>()
+                    + misses.memory_stats(|jid, _| jid.heap_bytes()).bytes as usize
+            })
             + wacore::stats::hash_table_bytes(
                 flights.capacity(),
                 size_of::<((u64, Jid), Arc<AdvBootstrapFlight>)>(),
@@ -424,6 +449,7 @@ impl AdvBootstrapRegistry {
     fn park_identity_keys(
         &self,
         epoch: Option<u64>,
+        generation: u64,
         now: wacore::time::Instant,
         keys: impl IntoIterator<Item = (Jid, [u8; 32])>,
     ) {
@@ -436,6 +462,7 @@ impl AdvBootstrapRegistry {
                 ParkedIdentityKey {
                     key,
                     epoch,
+                    generation,
                     expires_at: now.checked_add(PARKED_IDENTITY_TTL).unwrap_or(now),
                 },
             );
@@ -451,6 +478,7 @@ impl AdvBootstrapRegistry {
     fn take_parked_identity_key(
         &self,
         primary: &Jid,
+        generation: u64,
         now: wacore::time::Instant,
     ) -> Option<([u8; 32], Option<u64>)> {
         let entry = self
@@ -458,7 +486,18 @@ impl AdvBootstrapRegistry {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .remove(primary)?;
-        (entry.expires_at > now).then_some((entry.key, entry.epoch))
+        (entry.expires_at > now && entry.generation == generation)
+            .then_some((entry.key, entry.epoch))
+    }
+
+    /// Whether any batch answer is waiting, so a warm refresh pays one
+    /// lock instead of an alias lookup per member.
+    fn has_parked_identity_keys(&self) -> bool {
+        !self
+            .parked
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
     }
 
     /// The epoch of a parked answer still inside its TTL, so an
@@ -467,13 +506,14 @@ impl AdvBootstrapRegistry {
     fn parked_identity_epoch(
         &self,
         primary: &Jid,
+        generation: u64,
         now: wacore::time::Instant,
     ) -> Option<Option<u64>> {
         self.parked
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(primary)
-            .filter(|entry| entry.expires_at > now)
+            .filter(|entry| entry.expires_at > now && entry.generation == generation)
             .map(|entry| entry.epoch)
     }
 
@@ -512,7 +552,7 @@ fn shared_adv_bootstrap_error(error: Arc<AdvBootstrapError>) -> AdvBootstrapErro
 }
 
 /// Reject work after shutdown or a connection-generation change, including delayed IQ replies.
-fn ensure_adv_bootstrap_scope(
+pub(crate) fn ensure_adv_bootstrap_scope(
     generation: &portable_atomic::AtomicU64,
     expected: u64,
     shutdown: &wacore::runtime::ShutdownSignal,
@@ -656,7 +696,7 @@ fn is_missing_primary(error: &AdvIdentityQueryError) -> bool {
 /// an identity-query fallback. Authentication failures, throttling and
 /// server faults keep their verdict instead.
 fn bundle_query_fallback(error: &AdvIdentityQueryError) -> bool {
-    is_missing_primary(error)
+    bundle_query_refused(error)
         || matches!(
             error,
             AdvIdentityQueryError::Iq(iq)
@@ -664,7 +704,18 @@ fn bundle_query_fallback(error: &AdvIdentityQueryError) -> bool {
                     **iq,
                     crate::request::IqError::ParseError(_)
                         | crate::request::IqError::UnexpectedResponseType { .. }
-                        | crate::request::IqError::ServerError {
+                )
+        )
+}
+
+fn bundle_query_refused(error: &AdvIdentityQueryError) -> bool {
+    is_missing_primary(error)
+        || matches!(
+            error,
+            AdvIdentityQueryError::Iq(iq)
+                if matches!(
+                    **iq,
+                    crate::request::IqError::ServerError {
                             code: 400 | 403 | 404 | 406,
                             backoff: None,
                             ..
@@ -763,6 +814,54 @@ impl Client {
         self.inbound_queues().adv_bootstrap()
     }
 
+    /// Consult misses before claiming a shared flight. A retry or incoming
+    /// message joining a group flight must never inherit a cached rejection.
+    async fn group_identity_missing(&self, primary: &Jid, generation: u64) -> bool {
+        let registry = self.adv_bootstrap();
+        let Some(miss) = registry
+            .group_misses
+            .get()
+            .and_then(|cache| cache.with(|entries| entries.get(primary).copied()))
+        else {
+            return false;
+        };
+        let alias = self.device_list_identity_alias(primary).await;
+        let users =
+            std::iter::once(primary.user.as_str()).chain(alias.iter().map(|jid| jid.user.as_str()));
+        let target = alias.as_ref().filter(|jid| jid.is_lid()).unwrap_or(primary);
+        miss.generation == generation
+            && self
+                .lid_pn_cache
+                .identity_continuity
+                .unchanged_for(Some(miss.mapping_epoch), users.clone())
+            && self
+                .signal_cache
+                .identity_continuity
+                .unchanged_primary_for(Some(miss.primary_epoch), users)
+            && registry
+                .parked_identity_epoch(target, generation, self.runtime.monotonic_time())
+                .is_none()
+    }
+
+    fn remember_group_identity_miss(&self, primary: &Jid, miss: GroupIdentityMiss) {
+        self.adv_bootstrap()
+            .group_misses
+            .get_or_init(|| {
+                Box::new(
+                    GroupIdentityMisses::new(
+                        GROUP_IDENTITY_MISS_CAPACITY,
+                        Some(GROUP_IDENTITY_MISS_TTL),
+                    )
+                    .on_runtime(&self.runtime),
+                )
+            })
+            .with(|entries| {
+                entries.remove(primary);
+                entries.prune_expired_if_full();
+                entries.insert_absent(primary.clone(), miss);
+            });
+    }
+
     /// Read a fresh, signed primary key without publishing a trust change.
     pub(crate) async fn fetch_adv_account_identity(
         &self,
@@ -811,6 +910,7 @@ impl Client {
     async fn query_account_identity_key(
         &self,
         primary: &Jid,
+        group: Option<GroupIdentityMiss>,
     ) -> Result<QueriedAccountIdentity, AdvIdentityQueryError> {
         if let Some(queried) = self.take_parked_account_identity(primary).await {
             return Ok(queried);
@@ -831,6 +931,12 @@ impl Client {
                             parked_epoch,
                         }),
                         Err(fallback) => {
+                            if let Some(miss) = group
+                                && is_missing_primary(&fallback)
+                                && bundle_query_refused(&error)
+                            {
+                                self.remember_group_identity_miss(primary, miss);
+                            }
                             log::debug!(
                                 "identity-query fallback for {} also failed: {fallback:?}; \
                                  returning its verdict over the bundle error {error:?}",
@@ -880,9 +986,11 @@ impl Client {
         target: &Jid,
         also: Option<&Jid>,
     ) -> Option<([u8; 32], Option<u64>)> {
-        let (key, epoch) = self
-            .adv_bootstrap()
-            .take_parked_identity_key(&target.to_non_ad(), self.runtime.monotonic_time())?;
+        let (key, epoch) = self.adv_bootstrap().take_parked_identity_key(
+            &target.to_non_ad(),
+            self.connection_generation.load(Ordering::Acquire),
+            self.runtime.monotonic_time(),
+        )?;
         let users = std::iter::once(target.user.as_str()).chain(also.map(|jid| jid.user.as_str()));
         self.signal_cache
             .identity_continuity
@@ -952,8 +1060,9 @@ impl Client {
     /// all of them in one `encrypt`/`identity` IQ, then persists the
     /// answer as the anchor directly. Deliberate divergences: the batch
     /// is chunked at a live-proven size, and the keys are parked instead
-    /// of persisted on the spot, so alias binding and persistence stay
-    /// per-account. Consumption follows Web, though: a parked key is
+    /// of persisted on the spot, so alias binding stays per-account and
+    /// persistence batches in `persist_parked_cold_identities` under
+    /// each account's own epoch. Consumption follows Web, though: a parked key is
     /// taken before any signed-bundle IQ (see
     /// `query_account_identity_key`), once, while the account's primary
     /// identity is unchanged since the batch fetched it.
@@ -967,6 +1076,7 @@ impl Client {
     /// through to the single lookup exactly as before — Web's parser
     /// instead throws on any per-user error and drops the whole batch.
     /// Best effort throughout: this never fails the refresh.
+    #[inline(never)]
     pub(crate) async fn park_cold_identity_keys(&self, primaries: &[Jid]) {
         use futures::StreamExt as _;
         // Overlap the stored-identity reads at the same bound the
@@ -1030,6 +1140,7 @@ impl Client {
             return;
         }
         let epoch = self.signal_cache.identity_continuity.primary_snapshot();
+        let generation = self.connection_generation.load(Ordering::Acquire);
         let batches = async {
             for chunk in targets.chunks(COLD_IDENTITY_BATCH_SIZE) {
                 // One shared permit per batch IQ, like a single lookup: active
@@ -1046,7 +1157,11 @@ impl Client {
                         // meantime do not stale it (#2265).
                         !self
                             .adv_bootstrap()
-                            .parked_identity_epoch(target, self.runtime.monotonic_time())
+                            .parked_identity_epoch(
+                                target,
+                                generation,
+                                self.runtime.monotonic_time(),
+                            )
                             .is_some_and(|parked_epoch| {
                                 self.signal_cache
                                     .identity_continuity
@@ -1062,6 +1177,7 @@ impl Client {
                     Ok(entries) => {
                         self.adv_bootstrap().park_identity_keys(
                             epoch,
+                            generation,
                             self.runtime.monotonic_time(),
                             entries.into_iter().filter_map(|entry| {
                                 // Only answers to members actually asked for park;
@@ -1093,6 +1209,52 @@ impl Client {
                  remaining members fall through to single lookups"
             );
         }
+    }
+
+    /// Persist every parked key covering `primaries` in one batch, so a
+    /// cold group refresh pays chunked storage transactions instead of
+    /// one serialized write per member under the mapping, flush, and
+    /// identity locks (#2265's remaining ~13 ms per account). Taking a
+    /// key here is the same consumption the per-account bootstrap would
+    /// do — single-use, per-account epoch, alias provenance — and an
+    /// entry the batch skips (conflict, moved alias, stale epoch) falls
+    /// through to that bootstrap, which re-asks on its own. Best effort
+    /// per entry; only a storage failure propagates, as it would from
+    /// the first per-account write.
+    #[inline(never)]
+    pub(crate) async fn persist_parked_cold_identities(
+        &self,
+        primaries: &[Jid],
+    ) -> Result<(), AdvBootstrapError> {
+        if !self.adv_bootstrap().has_parked_identity_keys() {
+            return Ok(());
+        }
+        // Admission scope for the writes below, as in the ordinary
+        // bootstrap: a reconnect while waiting on locks or storage
+        // rejects the parked answers instead of anchoring them late.
+        let generation = self.connection_generation.load(Ordering::Acquire);
+        let shutdown = self.connection_shutdown_signal();
+        ensure_adv_bootstrap_scope(&self.connection_generation, generation, &shutdown)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut entries = Vec::new();
+        for primary in primaries {
+            let primary = wacore::types::jid::adv_account_jid(primary);
+            if seen.insert(primary.clone())
+                && let Some(queried) = self.take_parked_account_identity(&primary).await
+            {
+                entries.push((primary, queried));
+            }
+        }
+        if entries.is_empty() {
+            return Ok(());
+        }
+        // One entry takes the same tracked, scoped batch path: a
+        // singleton alias conflict then skips like any batch entry and
+        // per-member preparation classifies it, instead of aborting
+        // the whole refresh.
+        self.persist_parked_identities_batch(entries, generation, shutdown)
+            .await
+            .map_err(AdvBootstrapError::from)
     }
 
     /// The identity-only query, with the parked epoch when a batch
@@ -1270,7 +1432,7 @@ impl Client {
                         // concurrent sends, not just within this call; the
                         // per-call buffer below only caps this call's fan-in.
                         let _query = self.adv_bootstrap().queries.acquire().await;
-                        let result = self.query_account_identity_key(&primary).await;
+                        let result = self.query_account_identity_key(&primary, None).await;
                         (primary, result)
                     })
                     .buffer_unordered(ADV_BOOTSTRAP_CONCURRENCY)
@@ -1491,6 +1653,15 @@ impl Client {
         &self,
         jid: &Jid,
     ) -> Result<[u8; 32], AdvBootstrapError> {
+        self.ensure_adv_account_identity_for_refresh(jid, false)
+            .await
+    }
+
+    pub(crate) async fn ensure_adv_account_identity_for_refresh(
+        &self,
+        jid: &Jid,
+        group_refresh: bool,
+    ) -> Result<[u8; 32], AdvBootstrapError> {
         use wacore::types::jid::JidExt;
         let generation = self.connection_generation.load(Ordering::Acquire);
         let shutdown = self.connection_shutdown_signal();
@@ -1509,12 +1680,25 @@ impl Client {
                 if let Some(identity) = cached {
                     return Ok(identity);
                 }
+                // Installing the first key does not change its retirement
+                // epoch. Keep the primary lock through the miss decision.
+                if group_refresh && self.group_identity_missing(&primary, generation).await {
+                    ensure_adv_bootstrap_scope(&self.connection_generation, generation, &shutdown)?;
+                    return Err(AdvBootstrapError::Query(
+                        AdvPrimaryBundleError::Missing.into(),
+                    ));
+                }
             }
             loop {
                 match self.adv_bootstrap().claim(generation, &primary) {
                     Ok(lease) => {
                         let result = self
-                            .bootstrap_adv_account_identity(&primary, generation, &shutdown)
+                            .bootstrap_adv_account_identity(
+                                &primary,
+                                generation,
+                                &shutdown,
+                                group_refresh,
+                            )
                             .await
                             .map_err(Arc::new);
                         ensure_adv_bootstrap_scope(
@@ -1564,6 +1748,7 @@ impl Client {
         primary: &Jid,
         generation: u64,
         shutdown: &wacore::runtime::ShutdownSignal,
+        group_refresh: bool,
     ) -> Result<[u8; 32], AdvBootstrapError> {
         use wacore::types::jid::JidExt;
         let query = self.adv_bootstrap().queries.acquire().await;
@@ -1576,7 +1761,21 @@ impl Client {
             return Ok(identity);
         }
         let epoch = self.signal_cache.identity_continuity.primary_snapshot();
-        let queried = self.query_account_identity_key(primary).await?;
+        // Snapshot before either IQ. A mapping learned during the final
+        // refusal must not be mistaken for an alias we already queried.
+        let group = if group_refresh && let Some(primary_epoch) = epoch {
+            self.lid_pn_cache
+                .identity_continuity
+                .snapshot()
+                .map(|mapping_epoch| GroupIdentityMiss {
+                    generation,
+                    primary_epoch,
+                    mapping_epoch,
+                })
+        } else {
+            None
+        };
+        let queried = self.query_account_identity_key(primary, group).await?;
         let key = queried.key;
         let queried_alias = queried.alias;
         let epoch = queried.parked_epoch.unwrap_or(epoch);

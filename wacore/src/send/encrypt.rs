@@ -405,21 +405,13 @@ where
     }
 }
 
-/// Encrypt padded plaintext for each device JID, producing participant `<to>` nodes.
-///
-/// Encrypt the plaintext for one device's Signal session. Shared by the
-/// single-device fast path and the parallel fan-out so both behave identically.
 async fn encrypt_one_device(
     plaintext: &[u8],
     addr: &ProtocolAddress,
     session_store: &mut dyn crate::libsignal::protocol::SessionStore,
     identity_store: &mut dyn crate::libsignal::protocol::IdentityKeyStore,
-    device_jid: Jid,
     crypto_provider: Option<std::sync::Arc<dyn crate::libsignal::crypto::SymmetricCryptoProvider>>,
-) -> (
-    Jid,
-    Result<Option<EncryptOneResult>, Box<DeviceEncryptionError>>,
-) {
+) -> Result<Option<EncryptOneResult>, Box<DeviceEncryptionError>> {
     let encrypted = if let Some(provider) = crypto_provider {
         crate::libsignal::protocol::message_encrypt_serialized_with_provider(
             &*provider,
@@ -437,46 +429,32 @@ async fn encrypt_one_device(
             identity_store,
         )
         .await
-    };
-    match encrypted {
-        Ok(encrypted_payload) => {
-            let (enc_type, is_prekey) = match encrypted_payload.message_type() {
-                crate::libsignal::protocol::CiphertextMessageType::Whisper => {
-                    (stanza::ENC_TYPE_MSG, false)
-                }
-                crate::libsignal::protocol::CiphertextMessageType::PreKey => {
-                    (stanza::ENC_TYPE_PKMSG, true)
-                }
-                _ => return (device_jid, Ok(None)),
-            };
-            (
-                device_jid,
-                Ok(Some(EncryptOneResult {
-                    enc_type,
-                    is_prekey,
-                    pq_session: crate::types::jid::is_pq_session_address(addr),
-                    ciphertext: encrypted_payload.into_serialized(),
-                })),
-            )
-        }
-        Err(error) => (
-            device_jid,
-            Err(Box::new(DeviceEncryptionError::Encrypt {
-                address: addr.to_string(),
-                source: error,
-            })),
-        ),
     }
+    .map_err(|source| {
+        Box::new(DeviceEncryptionError::Encrypt {
+            address: addr.to_string(),
+            source,
+        })
+    })?;
+    let (enc_type, is_prekey) = match encrypted.message_type() {
+        crate::libsignal::protocol::CiphertextMessageType::Whisper => (stanza::ENC_TYPE_MSG, false),
+        crate::libsignal::protocol::CiphertextMessageType::PreKey => (stanza::ENC_TYPE_PKMSG, true),
+        _ => return Ok(None),
+    };
+    Ok(Some(EncryptOneResult {
+        enc_type,
+        is_prekey,
+        pq_session: crate::types::jid::is_pq_session_address(addr),
+        ciphertext: encrypted.into_serialized(),
+    }))
 }
 
 /// Append one encrypt result to the raw fan-out output: an [`EncryptedDevice`]
 /// on success, a logged skip on failure. Node-agnostic so both the message
 /// `<to>` map and the voip offer share it.
 fn push_raw_result(
-    (device_jid, res): (
-        Jid,
-        Result<Option<EncryptOneResult>, Box<DeviceEncryptionError>>,
-    ),
+    device_jid: &Jid,
+    res: Result<Option<EncryptOneResult>, Box<DeviceEncryptionError>>,
     devices: &mut Vec<EncryptedDevice>,
     includes_prekey_message: &mut bool,
     first_error: &mut Option<Box<DeviceEncryptionError>>,
@@ -487,7 +465,7 @@ fn push_raw_result(
         Ok(Some(one)) => {
             *includes_prekey_message |= one.is_prekey;
             devices.push(EncryptedDevice {
-                device_jid,
+                device_jid: device_jid.clone(),
                 enc_type: one.enc_type,
                 is_prekey: one.is_prekey,
                 pq_session: one.pq_session,
@@ -500,7 +478,7 @@ fn push_raw_result(
             // A device session setup already gave up on was counted there;
             // counting it again here would report one drop as two. The list is
             // empty on every send that keyed everyone, so this is a no-op scan.
-            if !already_counted.contains(&device_jid) {
+            if !already_counted.contains(device_jid) {
                 *unkeyed_at_encrypt += 1;
             }
             if first_error.is_none() {
@@ -1547,11 +1525,11 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
                 &addr,
                 &mut *stores.session_store,
                 &mut *stores.identity_store,
-                device.clone(),
                 runtime.crypto_provider(),
             )
             .await;
             push_raw_result(
+                device,
                 res,
                 &mut encrypted,
                 &mut includes_prekey_message,
@@ -1561,14 +1539,27 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
             );
         }
     } else {
-        // One task per chunk, not per device: the per-device fan-out allocated a
-        // task + oneshot + two store clones for every recipient. Same parallelism,
-        // spawns bounded by ENCRYPT_FANOUT_CONCURRENCY. Wire order is irrelevant
-        // (phash sorts before hashing on both ends).
-        let plaintext_arc: std::sync::Arc<[u8]> = std::sync::Arc::from(plaintext_to_encrypt);
-
         let total = devices.len();
         let num_chunks = ENCRYPT_FANOUT_CONCURRENCY.min(total);
+        // Only Signal addresses cross the task boundary. The wire JIDs can differ
+        // after a LID upgrade and stay with the caller until each chunk returns.
+        struct EncryptBatch {
+            plaintext: Vec<u8>,
+            addresses: Vec<ProtocolAddress>,
+        }
+        let addresses = if effective_addresses.len() == total {
+            effective_addresses.into_vec()
+        } else {
+            (0..total)
+                .map(|idx| {
+                    encrypt_address_at(&effective_addresses, &encryption_overrides, devices, idx)
+                })
+                .collect()
+        };
+        let batch = std::sync::Arc::new(EncryptBatch {
+            plaintext: plaintext_to_encrypt.to_vec(),
+            addresses,
+        });
 
         let mut in_flight: FuturesUnordered<_> = FuturesUnordered::new();
         // Index partitioning gives exactly num_chunks slices (keeps the configured
@@ -1576,48 +1567,26 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
         for chunk_idx in 0..num_chunks {
             let chunk_start = chunk_idx * total / num_chunks;
             let chunk_end = (chunk_idx + 1) * total / num_chunks;
-            // The 'static task can't borrow devices/encryption_overrides.
-            let jobs: Vec<(ProtocolAddress, Jid)> = (chunk_start..chunk_end)
-                .map(|idx| {
-                    (
-                        encrypt_address_at(
-                            &effective_addresses,
-                            &encryption_overrides,
-                            devices,
-                            idx,
-                        ),
-                        devices[idx].clone(),
-                    )
-                })
-                .collect();
-            let plaintext = plaintext_arc.clone();
+            let chunk_devices = &devices[chunk_start..chunk_end];
+            let batch = batch.clone();
             // clone_box shares the Arc-backed backend, so the sequential ratchet
             // advances persist despite one clone serving the whole chunk.
             let mut session_store = stores.session_store.clone_box();
             let crypto_provider = runtime.crypto_provider();
             let mut identity_store = stores.identity_store.clone_box();
 
-            // The chunk's countable size rides along so a chunk that never
-            // delivers reports exactly how many devices it took down with it,
-            // instead of leaving the count to an estimate. Devices session setup
-            // already gave up on are excluded here for the same reason the
-            // per-device branch excludes them: they are counted once, there.
-            let chunk_countable = jobs
-                .iter()
-                .filter(|(_, device_jid)| !unkeyed_devices.contains(device_jid))
-                .count() as u64;
             let task_guard = session_guard.clone();
             let task = spawn_oneshot(runtime, async move {
                 let _session_guard = task_guard;
-                let mut out = Vec::with_capacity(jobs.len());
-                for (addr, device_jid) in jobs {
+                let addresses = &batch.addresses[chunk_start..chunk_end];
+                let mut out = Vec::with_capacity(addresses.len());
+                for addr in addresses {
                     out.push(
                         encrypt_one_device(
-                            &plaintext,
-                            &addr,
+                            &batch.plaintext,
+                            addr,
                             &mut *session_store,
                             &mut *identity_store,
-                            device_jid,
                             crypto_provider.clone(),
                         )
                         .await,
@@ -1625,13 +1594,16 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
                 }
                 out
             });
-            in_flight.push(async move { (chunk_countable, task.await) });
+            in_flight.push(async move { (chunk_devices, task.await) });
         }
-        while let Some((chunk_countable, spawn_result)) = in_flight.next().await {
+        while let Some((chunk_devices, spawn_result)) = in_flight.next().await {
             match spawn_result {
                 Ok(results) => {
-                    for res in results {
+                    // A failure occupies its slot so later ciphertexts keep their JIDs.
+                    assert_eq!(chunk_devices.len(), results.len());
+                    for (device, res) in chunk_devices.iter().zip(results) {
                         push_raw_result(
+                            device,
                             res,
                             &mut encrypted,
                             &mut includes_prekey_message,
@@ -1642,8 +1614,10 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
                     }
                 }
                 Err(_) => {
-                    // A whole chunk drops (not one device); its members stay
-                    // un-warm and are re-targeted next send.
+                    let chunk_countable = chunk_devices
+                        .iter()
+                        .filter(|device| !unkeyed_devices.contains(device))
+                        .count() as u64;
                     log::warn!(
                         "Encrypt chunk did not deliver a result; {chunk_countable} further device(s) skipped this send."
                     );

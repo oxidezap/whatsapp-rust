@@ -55,6 +55,12 @@ pub(crate) struct GroupHistoryPostJoinLimits {
     pub new_user_threshold_seconds: u64,
 }
 
+#[derive(Clone)]
+pub(crate) enum GroupHistoryPayload {
+    Upload(Arc<Vec<u8>>),
+    Bundle(Arc<waproto::whatsapp::Message>),
+}
+
 /// Opaque in-memory retry state for a failed upload or incomplete share.
 ///
 /// Before upload it retains the compressed, selected protobuf and audience so
@@ -68,12 +74,11 @@ pub(crate) struct GroupHistoryPostJoinLimits {
 pub struct GroupHistoryRetryToken {
     pub(crate) group: wacore_binary::Jid,
     pub(crate) recipients: Vec<wacore_binary::Jid>,
-    pub(crate) bundle_message: Arc<waproto::whatsapp::Message>,
+    pub(crate) payload: GroupHistoryPayload,
     pub(crate) notice_message: Arc<waproto::whatsapp::Message>,
     pub(crate) bundle_message_id: String,
     pub(crate) notice_message_id: String,
     pub(crate) message_count: usize,
-    pub(crate) prepared_upload: Option<Arc<Vec<u8>>>,
     pub(crate) kind: GroupHistoryShareKind,
     pub(crate) owner_pn: Option<wacore_binary::Jid>,
     pub(crate) owner_lid: Option<wacore_binary::Jid>,
@@ -97,49 +102,23 @@ pub(crate) enum GroupHistoryDeliveryStage {
 }
 
 impl GroupHistoryRetryToken {
-    pub(crate) fn bundle(
-        group: &wacore_binary::Jid,
-        recipients: &[wacore_binary::Jid],
-        bundle_message: Arc<waproto::whatsapp::Message>,
+    pub(crate) fn new(
+        group: wacore_binary::Jid,
+        recipients: Vec<wacore_binary::Jid>,
+        payload: GroupHistoryPayload,
         notice_message: Arc<waproto::whatsapp::Message>,
         bundle_message_id: String,
         notice_message_id: String,
         message_count: usize,
     ) -> Self {
         Self {
-            group: group.clone(),
-            recipients: recipients.to_vec(),
-            bundle_message,
+            group,
+            recipients,
+            payload,
             notice_message,
             bundle_message_id,
             notice_message_id,
             message_count,
-            prepared_upload: None,
-            kind: GroupHistoryShareKind::DirectAdd,
-            owner_pn: None,
-            owner_lid: None,
-            delivery: Default::default(),
-        }
-    }
-
-    pub(crate) fn upload(
-        group: &wacore_binary::Jid,
-        recipients: &[wacore_binary::Jid],
-        compressed: Vec<u8>,
-        notice_message: Arc<waproto::whatsapp::Message>,
-        bundle_message_id: String,
-        notice_message_id: String,
-        message_count: usize,
-    ) -> Self {
-        Self {
-            group: group.clone(),
-            recipients: recipients.to_vec(),
-            bundle_message: Arc::new(waproto::whatsapp::Message::default()),
-            notice_message,
-            bundle_message_id,
-            notice_message_id,
-            message_count,
-            prepared_upload: Some(Arc::new(compressed)),
             kind: GroupHistoryShareKind::DirectAdd,
             owner_pn: None,
             owner_lid: None,
@@ -160,19 +139,24 @@ impl GroupHistoryRetryToken {
     }
 
     pub(crate) fn prepared_upload(&self) -> Option<&[u8]> {
-        self.prepared_upload.as_deref().map(Vec::as_slice)
+        match &self.payload {
+            GroupHistoryPayload::Upload(bytes) => Some(bytes.as_slice()),
+            GroupHistoryPayload::Bundle(_) => None,
+        }
     }
 
     pub(crate) fn fits_current_limits(&self, limits: GroupHistoryLimits, now: u64) -> bool {
-        if self.prepared_upload.is_some() {
-            return self
+        match &self.payload {
+            GroupHistoryPayload::Upload(_) => self
                 .notice_message
                 .message_history_notice
                 .as_option()
                 .and_then(|notice| notice.message_history_metadata.as_option())
-                .is_some_and(|metadata| retained_history_fits_limits(metadata, limits, now));
+                .is_some_and(|metadata| retained_history_fits_limits(metadata, limits, now)),
+            GroupHistoryPayload::Bundle(message) => {
+                group_history_bundle_fits_current_limits(message, limits, now)
+            }
         }
-        group_history_bundle_fits_current_limits(&self.bundle_message, limits, now)
     }
 
     pub(crate) fn shared_outcome(&self) -> GroupHistoryShareOutcome {
@@ -244,7 +228,7 @@ impl PartialEq for GroupHistoryRetryToken {
             && self.kind == other.kind
             && self.owner_pn == other.owner_pn
             && self.owner_lid == other.owner_lid
-            && self.prepared_upload.is_some() == other.prepared_upload.is_some()
+            && std::mem::discriminant(&self.payload) == std::mem::discriminant(&other.payload)
     }
 }
 
@@ -936,10 +920,10 @@ mod tests {
             });
             proto
         });
-        let token = GroupHistoryRetryToken::bundle(
-            &group,
-            std::slice::from_ref(&receiver),
-            Arc::clone(&bundle_message),
+        let token = GroupHistoryRetryToken::new(
+            group.clone(),
+            vec![receiver.clone()],
+            GroupHistoryPayload::Bundle(bundle_message),
             Arc::new(wa::Message::default()),
             "SYNTHETIC-BUNDLE-ID".into(),
             "SYNTHETIC-NOTICE-ID".into(),
@@ -956,10 +940,10 @@ mod tests {
         assert!(!debug.contains("SYNTHETIC-MEDIA-KEY"));
         assert!(!debug.contains("SYNTHETIC-BUNDLE-ID"));
 
-        let upload_token = GroupHistoryRetryToken::upload(
-            &group,
-            std::slice::from_ref(&receiver),
-            b"synthetic-compressed-history".to_vec(),
+        let upload_token = GroupHistoryRetryToken::new(
+            group,
+            vec![receiver.clone()],
+            GroupHistoryPayload::Upload(Arc::new(b"synthetic-compressed-history".to_vec())),
             Arc::new({
                 let mut proto = wa::Message::default();
                 proto.message_history_notice = waproto::protobuf::MessageField::some({
@@ -982,6 +966,7 @@ mod tests {
             upload_token.prepared_upload(),
             Some(b"synthetic-compressed-history".as_slice())
         );
+        assert_ne!(upload_token, token);
         assert_eq!(upload_token.recipients, vec![receiver]);
         assert!(upload_token.fits_current_limits(
             GroupHistoryLimits {

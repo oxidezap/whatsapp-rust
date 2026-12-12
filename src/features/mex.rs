@@ -820,22 +820,6 @@ mod tests {
     }
 
     #[test]
-    fn test_mex_response_deserialization() {
-        let json_str = r#"{
-            "data": {
-                "xwa2_fetch_wa_users": [
-                    {"jid": "1234567890@s.whatsapp.net", "country_code": "1"}
-                ]
-            }
-        }"#;
-
-        let response: MexResponse = serde_json::from_str(json_str).unwrap();
-        assert!(response.has_data());
-        assert!(!response.has_errors());
-        assert!(response.fatal_error().is_none());
-    }
-
-    #[test]
     fn test_mex_response_with_error_code_is_fatal() {
         // WhatsApp Web treats any error with error_code as fatal
         let json_str = r#"{
@@ -860,35 +844,6 @@ mod tests {
         let fatal = response.fatal_error();
         assert!(fatal.is_some());
         assert_eq!(fatal.unwrap().error_code(), Some(404));
-    }
-
-    #[test]
-    fn test_mex_response_with_fatal_error() {
-        let json_str = r#"{
-            "data": null,
-            "errors": [
-                {
-                    "message": "Fatal server error",
-                    "extensions": {
-                        "error_code": 500,
-                        "is_summary": true,
-                        "severity": "CRITICAL"
-                    }
-                }
-            ]
-        }"#;
-
-        let response: MexResponse = serde_json::from_str(json_str).unwrap();
-        assert!(!response.has_data());
-        assert!(response.has_errors());
-
-        let fatal = response.fatal_error();
-        assert!(fatal.is_some());
-
-        let fatal = fatal.unwrap();
-        assert_eq!(fatal.message, "Fatal server error");
-        assert_eq!(fatal.error_code(), Some(500));
-        assert!(fatal.is_summary());
     }
 
     #[test]

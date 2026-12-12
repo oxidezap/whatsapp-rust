@@ -4244,15 +4244,9 @@ async fn await_retry_receipt(
     );
 }
 
-// NOTE: the `InvalidMessage` arm of the `matches!()` block in
-// `process_session_enc_batch` is exercised by `test_badmac_preserves_session`
-// too — libsignal returns `BadMac` whenever *any* candidate state derives a
-// message key (which is what a random-ratchet `SignalMessage::new(...)`
-// ends up doing as well), so a separate "InvalidMessage" regression test
-// would be indistinguishable from the BadMac one. Reaching the
-// `InvalidMessage` constructor specifically would require crafting a
-// SignalMessage that *parses* but where no state derives any message
-// key — empirically impractical without major libsignal-side scaffolding.
+// BadMac and InvalidMessage share the migration path. Even a random ratchet
+// yields BadMac if any candidate state derives a message key. To exercise
+// InvalidMessage, a message must parse but yield no key in any state.
 
 /// Integration test: reproduces the production loop observed in
 /// `k8awqjsgww2lnkt89urp3de1-191402150615-...`. After a BadMac the bot
@@ -5306,19 +5300,25 @@ async fn migration_provider_failure_keeps_a_local_retry_reason_and_recovers() {
             "MIGRATION_PROVIDER",
             &lid.to_string(),
         ));
+        let (recorder, _leases) = watch_enc_outcomes(&client);
+        let payload = enc_payload_from_ciphertext(&packet);
+        let enc_type = payload.enc_type.as_wire_str();
         provider.fail_decrypt.store(true, Ordering::Relaxed);
         let decrypts = provider.decrypts.load(Ordering::Relaxed);
         let outcome = client
             .clone()
-            .process_session_enc_batch(
-                vec![enc_payload_from_ciphertext(&packet)],
-                &info,
-                &lid,
-                DecryptFailMode::Show,
-            )
+            .process_session_enc_batch(vec![payload], &info, &lid, DecryptFailMode::Show)
             .await;
         assert!(!outcome.decrypted);
         assert_eq!(provider.decrypts.load(Ordering::Relaxed) - decrypts, 1);
+        assert_eq!(
+            recorder.failures(),
+            [(
+                0,
+                Some(enc_type.into()),
+                EncDecryptFailureReason::LocalCryptoFailure
+            )]
+        );
         await_retry_receipt(&client, &info, 1, RetryReason::UnknownError).await;
         provider.fail_decrypt.store(false, Ordering::Relaxed);
         let outcome = client
@@ -5334,6 +5334,7 @@ async fn migration_provider_failure_keeps_a_local_retry_reason_and_recovers() {
             outcome.decrypted,
             "the same packet must recover without a new session"
         );
+        assert_eq!(recorder.decrypted(), [(0, enc_type)]);
         client.signal_shutdown_sync();
     }
 }
@@ -9787,6 +9788,17 @@ async fn sender_echoed_count_bounds_the_key_decision() {
             retry_count: 4,
             included_keys: true,
         }
+    );
+
+    assert_eq!(
+        client
+            .request_message_retry(
+                &enc_with_count("ECHO-WIDE", Some("18446744073709551616")).as_node_ref(),
+                crate::features::RetryRequestOptions::default(),
+            )
+            .await
+            .expect("a count above u64::MAX must exhaust the retry budget"),
+        crate::features::RetryRequestOutcome::LimitReached,
     );
 }
 

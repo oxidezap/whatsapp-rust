@@ -3849,54 +3849,35 @@ async fn runtime_cache_config_honors_disabled_recent_cache() {
     );
 }
 
-/// PR #1482 replaced the per-client `cache_config: CacheConfig` field with
-/// the runtime-retained `RuntimeCacheConfig` (456 B down to 136 B on the
-/// structs). A struct-level delta alone does not prove the per-client saving,
-/// since neighbor-field padding could absorb part of it. The current fixed
-/// client layout is 3208 B after removing the unused Device copy and the
-/// per-client stanza router, before
-/// feature-sized fields and the 56 B pending
-/// call-offer tracker. The tracker is needed even without the VoIP subsystem:
-/// a terminate must cancel an offer paused on identity learning. It retains
-/// only in-flight offers, and `memory_report()` exposes their count. The
-/// history-sync admission policy is an immutable optional `Arc`, so it avoids
-/// the synchronization-cell cost of the former `OnceLock` field. Dial admission
-/// adds a two-word optional trait-object Arc: measured 4384 -> 4400 B under
-/// default features at admission's intake, accounted separately without raising
-/// the fixed base.
-///
-/// Rebaseline: the failure message prints the current size; set the base just
-/// above it. Test cfg only: `#[cfg(test)]` fields shift the number versus a
-/// production build. General procedure:
-/// [layout asserts](../../agent_docs/testing.md).
+/// Pin the saving from retaining only `RuntimeCacheConfig` in the whole test
+/// client. Comparing the config types alone misses padding between fields.
+/// See [layout budgets](../../agent_docs/testing.md) before changing the base.
 #[test]
 fn client_size_pins_runtime_cache_config_saving() {
     use std::mem::size_of;
 
-    // The fixed part excludes the duplicate chatstate table and the 48-byte
-    // stanza router replaced by static dispatch.
-    // Every size-varying attachment is measured in this same build and stacked
-    // on top, so only an unaccounted layout move trips the assert.
-    // The original fixed base included a 1032 B Device copy in CoreClient.
-    // PersistenceManager already owns the authoritative device and snapshots;
-    // the SDK now retains only the same event bus. Future core Device layout
-    // changes must not change this SDK budget.
-    #[cfg(target_os = "windows")]
-    let base: usize = 4232;
-    #[cfg(not(target_os = "windows"))]
-    let base: usize = 4240;
-    let mut expected = (base - 1032)
+    fn mutex_overhead<T>() -> usize {
+        size_of::<std::sync::Mutex<T>>() - size_of::<T>()
+    }
+
+    // The old Linux base of 3208 B included two 32 B waiter registries and
+    // 80 B of mutex overhead. Keep the protected data in the fixed budget.
+    let mut expected = 3064
+        + size_of::<Arc<NodeWaiterEntries<OwnedNodeRef>>>()
+        + size_of::<Arc<NodeWaiterEntries<Node>>>()
+        + size_of::<std::sync::Mutex<HashMap<String, crate::features::MediaReuploadInFlight>>>()
         + size_of::<subsystem::Subsystems>()
         + size_of::<crate::handlers::call::pending_offers::PendingOffers>()
         + size_of::<crate::retry::HistoryPayloadRegistryCell>()
         + size_of::<Option<Arc<dyn crate::ConnectAdmission>>>();
-    // Coalesced reuploads add a 56 B map on x86_64. Moving the two waiter
-    // mutex/Vec registries behind Arcs removes 48 inline bytes; their counters
-    // stay one word each. Account for the net +8 B without changing the base.
-    expected +=
-        size_of::<std::sync::Mutex<HashMap<String, crate::features::MediaReuploadInFlight>>>()
-            - 2 * (size_of::<NodeWaiterEntries<Node>>()
-                - size_of::<Arc<NodeWaiterEntries<Node>>>());
+    // Eight word-aligned payloads share the same mutex overhead in
+    // connection_shutdown, message_processing_semaphore, offline_receipt_buffer,
+    // inbound_commit_batch, dispatched_messages, pending_device_sync,
+    // pending_group_device_resync and saver_handle. The two 4-byte-aligned
+    // payloads below cost less to wrap on Windows.
+    expected += 8 * mutex_overhead::<usize>()
+        + mutex_overhead::<Option<ProtocolTerminalReason>>()
+        + mutex_overhead::<Option<wacore::types::events::AppVersionFallback>>();
     assert_eq!(
         size_of::<Option<Arc<dyn crate::ConnectAdmission>>>(),
         2 * size_of::<usize>(),
@@ -3914,6 +3895,9 @@ fn client_size_pins_runtime_cache_config_saving() {
     {
         // Count the primary/companion discriminant together with its session handle.
         expected += size_of::<Option<crate::mobile_session::MobileSession>>();
+        // Either reader_drain_owners or mobile_handshake_attempts fits in
+        // existing padding. Together they occupy another aligned word.
+        expected += size_of::<[AtomicU32; 2]>();
     }
     #[cfg(feature = "bench-harness")]
     {

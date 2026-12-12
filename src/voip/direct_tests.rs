@@ -1154,6 +1154,18 @@ async fn host_video_upgrade_is_typed_acked_and_answered_through_the_host() {
         .await
         .expect("accept upgrade through the host");
     assert_eq!(video_states_sent(&host), ["4", "1"]);
+    {
+        let sent = host.sent.lock().unwrap();
+        let mut ids = sent
+            .iter()
+            .filter(|node| node.tag == "call")
+            .filter_map(|node| {
+                let call = node.as_node_ref();
+                call.get_optional_child("video")?;
+                Some(call.get_attr("id").unwrap().as_str().into_owned())
+            });
+        assert_ne!(ids.next().unwrap(), ids.next().unwrap());
+    }
 
     handle.stop_video().await.expect("stop through the host");
     assert_eq!(video_states_sent(&host), ["4", "1", "6"]);

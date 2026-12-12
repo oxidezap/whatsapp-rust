@@ -654,7 +654,6 @@ impl ChatLane {
         let queued = QueuedChatMessage {
             node,
             shutdown,
-            lane_liveness: Arc::clone(&self.enqueue_lock),
             work: None,
             offline,
         };
@@ -703,7 +702,6 @@ impl ChatLane {
 pub(crate) struct QueuedChatMessage {
     pub shutdown: wacore::runtime::ShutdownSignal,
     pub node: Arc<wacore_binary::OwnedNodeRef>,
-    pub lane_liveness: Arc<Mutex<()>>,
     pub work: Option<crate::flush_scope::FlushGuard>,
     pub offline: Option<offline_resume::OfflinePendingGuard>,
 }
@@ -2226,6 +2224,9 @@ pub struct Client {
     /// error / connect_failure / disconnect. Per-connection subscribers
     /// (keepalive, request waiters, read loop, offline flush) observe this.
     pub(crate) connection_shutdown: std::sync::Mutex<wacore::runtime::ShutdownNotifier>,
+    /// Guard count for the current, unfired connection signal. Writers hold
+    /// `connection_shutdown` so old guards cannot release a new reader.
+    reader_drain_owners: AtomicU32,
     /// Protocol-level terminal cause captured by the reader before its
     /// expected-disconnect flag suppresses the transport outcome.
     pub(crate) protocol_terminal_reason: std::sync::Mutex<Option<ProtocolTerminalReason>>,

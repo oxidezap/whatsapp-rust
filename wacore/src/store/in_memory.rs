@@ -539,8 +539,38 @@ struct InMemoryState {
     device: Option<Device>,
 }
 
-#[cfg(test)]
 impl InMemoryState {
+    fn put_macs(&mut self, name: &str, rows: &[AppStateMutationMAC]) {
+        for row in rows {
+            self.mutation_macs.insert(
+                MutationMacKey {
+                    collection: name.into(),
+                    index_mac: row.index_mac.as_slice().into(),
+                },
+                row.value_mac.as_slice().into(),
+            );
+        }
+    }
+
+    fn mutation_mac(&self, name: &str, index_mac: &[u8]) -> Option<Vec<u8>> {
+        self.mutation_macs
+            .get(&MutationMacKeyRef {
+                collection: name,
+                index_mac,
+            })
+            .map(|mac| mac.to_vec())
+    }
+
+    fn delete_macs(&mut self, name: &str, keys: &[Vec<u8>]) {
+        for index_mac in keys {
+            self.mutation_macs.remove(&MutationMacKeyRef {
+                collection: name,
+                index_mac,
+            });
+        }
+    }
+
+    #[cfg(test)]
     fn msg_secrets(&self) -> &MsgSecretMap {
         &self.message_secrets.as_deref().unwrap().rows
     }
@@ -594,6 +624,15 @@ pub struct InMemoryBackend {
     /// per-call bookkeeping.
     #[cfg(any(test, feature = "test-util"))]
     session_batch_writes: AtomicU32,
+    /// Counts of single vs batch identity writes, for the batch
+    /// persistence tests in this crate. `cfg(test)` only, unlike the
+    /// `test-util` hooks around it: nothing outside wacore's own tests
+    /// reads them, and a retained counter in the bench harness build
+    /// would cost Connected-retention bytes for no signal.
+    #[cfg(test)]
+    identity_single_writes: AtomicU32,
+    #[cfg(test)]
+    identity_batch_writes: AtomicU32,
     /// Count of `put_sender_keys_batch` calls. Test hook for sender-key lease
     /// boundaries; absent from normal builds.
     #[cfg(any(test, feature = "test-util"))]
@@ -758,6 +797,10 @@ impl InMemoryBackend {
             next_device_id: AtomicI32::new(1),
             #[cfg(any(test, feature = "test-util"))]
             session_batch_writes: AtomicU32::new(0),
+            #[cfg(test)]
+            identity_single_writes: AtomicU32::new(0),
+            #[cfg(test)]
+            identity_batch_writes: AtomicU32::new(0),
             #[cfg(any(test, feature = "test-util"))]
             sender_key_batch_writes: AtomicU32::new(0),
             #[cfg(any(test, feature = "test-util"))]
@@ -778,6 +821,18 @@ impl InMemoryBackend {
     #[cfg(any(test, feature = "test-util"))]
     pub fn session_batch_write_count(&self) -> u32 {
         self.session_batch_writes.load(Ordering::Relaxed)
+    }
+
+    /// Number of `put_identity` calls since construction.
+    #[cfg(test)]
+    pub fn identity_single_write_count(&self) -> u32 {
+        self.identity_single_writes.load(Ordering::Relaxed)
+    }
+
+    /// Number of `put_identities_batch` calls since construction.
+    #[cfg(test)]
+    pub fn identity_batch_write_count(&self) -> u32 {
+        self.identity_batch_writes.load(Ordering::Relaxed)
     }
 
     /// Number of `put_sender_keys_batch` attempts since construction, including
@@ -850,6 +905,8 @@ impl Default for InMemoryBackend {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl SignalStore for InMemoryBackend {
     async fn put_identity(&self, address: &str, key: [u8; 32]) -> Result<()> {
+        #[cfg(test)]
+        self.identity_single_writes.fetch_add(1, Ordering::Relaxed);
         self.state
             .lock()
             .await
@@ -858,8 +915,37 @@ impl SignalStore for InMemoryBackend {
         Ok(())
     }
 
+    /// One lock acquisition for the whole batch instead of one per anchor.
+    async fn put_identities_batch(&self, identities: &[(Arc<str>, [u8; 32])]) -> Result<()> {
+        #[cfg(test)]
+        self.identity_batch_writes.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.state.lock().await;
+        for (address, key) in identities {
+            state.identities.insert(address.to_string(), *key);
+        }
+        Ok(())
+    }
+
     async fn load_identity(&self, address: &str) -> Result<Option<[u8; 32]>> {
         Ok(self.state.lock().await.identities.get(address).copied())
+    }
+
+    async fn load_identities_batch(
+        &self,
+        addresses: &[Arc<str>],
+    ) -> Result<Option<Vec<(Arc<str>, [u8; 32])>>> {
+        let state = self.state.lock().await;
+        Ok(Some(
+            addresses
+                .iter()
+                .filter_map(|address| {
+                    state
+                        .identities
+                        .get(address.as_ref())
+                        .map(|key| (address.clone(), *key))
+                })
+                .collect(),
+        ))
     }
 
     async fn delete_identity(&self, address: &str) -> Result<()> {
@@ -1441,42 +1527,34 @@ impl AppSyncStore for InMemoryBackend {
         _version: u64,
         mutations: &[AppStateMutationMAC],
     ) -> Result<()> {
-        let mut s = self.state.lock().await;
-        for m in mutations {
-            // Straight from the borrowed rows: no intermediate `Vec`, so the
-            // stored buffers carry length but no spare capacity.
-            s.mutation_macs.insert(
-                MutationMacKey {
-                    collection: name.into(),
-                    index_mac: m.index_mac.as_slice().into(),
-                },
-                m.value_mac.as_slice().into(),
-            );
-        }
+        self.state.lock().await.put_macs(name, mutations);
         Ok(())
     }
 
     async fn get_mutation_mac(&self, name: &str, index_mac: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .state
-            .lock()
-            .await
-            .mutation_macs
-            .get(&MutationMacKeyRef {
-                collection: name,
-                index_mac,
-            })
-            .map(|mac| mac.to_vec()))
+        Ok(self.state.lock().await.mutation_mac(name, index_mac))
+    }
+
+    async fn get_mutation_macs(
+        &self,
+        name: &str,
+        index_macs: &[[u8; 32]],
+    ) -> Result<HashMap<[u8; 32], Vec<u8>>> {
+        if index_macs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let state = self.state.lock().await;
+        let mut found = HashMap::with_capacity(index_macs.len().min(state.mutation_macs.len()));
+        for index in index_macs {
+            if let Some(mac) = state.mutation_mac(name, index) {
+                found.insert(*index, mac);
+            }
+        }
+        Ok(found)
     }
 
     async fn delete_mutation_macs(&self, name: &str, index_macs: &[Vec<u8>]) -> Result<()> {
-        let mut s = self.state.lock().await;
-        for im in index_macs {
-            s.mutation_macs.remove(&MutationMacKeyRef {
-                collection: name,
-                index_mac: im,
-            });
-        }
+        self.state.lock().await.delete_macs(name, index_macs);
         Ok(())
     }
 
@@ -1522,21 +1600,8 @@ impl AppSyncStore for InMemoryBackend {
         let prev = s.versions.get(name).cloned();
         apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
         s.versions.insert(name.to_string(), state);
-        for index_mac in removed_index_macs {
-            s.mutation_macs.remove(&MutationMacKeyRef {
-                collection: name,
-                index_mac,
-            });
-        }
-        for m in added {
-            s.mutation_macs.insert(
-                MutationMacKey {
-                    collection: name.into(),
-                    index_mac: m.index_mac.as_slice().into(),
-                },
-                m.value_mac.as_slice().into(),
-            );
-        }
+        s.delete_macs(name, removed_index_macs);
+        s.put_macs(name, added);
         Ok(())
     }
 
@@ -1550,15 +1615,7 @@ impl AppSyncStore for InMemoryBackend {
         let mut s = self.state.lock().await;
         let prev = s.versions.get(name).cloned();
         s.mutation_macs.retain(|k, _| k.collection.as_ref() != name);
-        for m in mutation_macs {
-            s.mutation_macs.insert(
-                MutationMacKey {
-                    collection: name.into(),
-                    index_mac: m.index_mac.as_slice().into(),
-                },
-                m.value_mac.as_slice().into(),
-            );
-        }
+        s.put_macs(name, mutation_macs);
         if label_commit.is_none() && name == crate::appstate::schemas::WAPatchName::Regular.as_str()
         {
             s.labels = None;
@@ -3667,6 +3724,38 @@ mod tests {
         // Delete drops the blob so the next query re-fetches in full.
         backend.delete_group_metadata(jid).await.unwrap();
         assert!(backend.get_group_metadata(jid).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn batch_mac_read_matches_individual_lookups_across_collections() {
+        let backend = InMemoryBackend::new();
+        for (name, value) in [("regular", 3), ("critical", 4)] {
+            let rows = [1, 2].map(|key| AppStateMutationMAC {
+                index_mac: vec![key; 32],
+                value_mac: vec![value; key as usize],
+            });
+            backend.put_mutation_macs(name, 1, &rows).await.unwrap();
+        }
+        let keys = [[2; 32], [1; 32], [2; 32], [9; 32]];
+        for name in ["regular", "critical", "missing"] {
+            let mut expected = HashMap::new();
+            for key in keys {
+                if let Some(value) = backend.get_mutation_mac(name, &key).await.unwrap() {
+                    expected.insert(key, value);
+                }
+            }
+            assert_eq!(
+                backend.get_mutation_macs(name, &keys).await.unwrap(),
+                expected
+            );
+        }
+        assert!(
+            backend
+                .get_mutation_macs("regular", &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]

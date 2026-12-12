@@ -18,6 +18,7 @@ pub(crate) use wacore::sync_engine::app_state::{
 use crate::features::{AppStateError, AppStateResyncMode, AppStateResyncReport};
 use crate::request::DEFAULT_IQ_TIMEOUT;
 use std::borrow::Cow;
+use wacore::appstate::processor::{is_known_app_state_command, sanitize_command};
 use wacore::appstate_sync::{AppStateMutationPersistence, MetadataValidatedPatchList};
 
 pub(crate) struct AppStateSyncFailure(Box<AppStateSyncFailureKind>);
@@ -4314,40 +4315,6 @@ impl AppStateDispatchOutcome {
     }
 }
 
-/// What counts as unsafe for a log line — anything that can break the
-/// line discipline or drive a terminal — in one place so `sanitize_command`
-/// here and its twin in `wacore-appstate`'s processor can never disagree:
-///
-/// - C0 + DEL (`\u{0}..=\u{1F}`, `\u{7F}` — which covers `\n\r\t`),
-/// - C1 (`\u{80}..=\u{9F}`, including the SS2/CSI-adjacent controls),
-/// - the Unicode line/paragraph separators (`U+2028`/`U+2029`),
-/// - the bidirectional embedding/override controls
-///   (`U+202A..=U+202E`, `U+2066..=U+2069`), which reorder rendered text and
-///   are a classic log-spoofing vector,
-/// - the invisible direction marks (`U+061C`, `U+200E`, `U+200F`) plus the
-///   deprecated bidi/format controls (`U+206A..=U+206F`), which alter visual
-///   order/direction without showing as characters.
-///
-/// Plain `char::is_control` would also strip `\u{200B}`-style formatting
-/// characters that are harmless in a log; matching the
-/// line/terminal-affecting set explicitly keeps zero-width text intact while
-/// closing the spoofing surface. Keep the processor copy in sync — both are
-/// covered by the hostile-verb tests.
-fn is_log_unsafe(c: char) -> bool {
-    matches!(
-        c,
-        '\u{0}'..='\u{1F}'
-            | '\u{7F}'..='\u{9F}'
-            | '\u{061C}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{2028}'
-            | '\u{2029}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{206F}'
-    )
-}
-
 /// Renders `index[0]` for a log line. Empty renders `<no-command>`. A verb
 /// no dispatcher claimed renders verbatim only if the protocol declares it
 /// (protocol-known but unhandled, e.g. `settings_sync` — worth naming so
@@ -4357,37 +4324,11 @@ fn render_command(command: &str, outcome: AppStateDispatchOutcome) -> String {
     if command.is_empty() {
         return "<no-command>".to_string();
     }
-    if matches!(outcome, AppStateDispatchOutcome::Unclaimed)
-        && !crate::appstate_known_verbs::is_known_wire_name(command)
-        && command != "pin"
-        && command != "mark_chat_as_read"
-        && command != wacore::appstate::schemas_unlisted::LABEL_MESSAGE.name
+    if matches!(outcome, AppStateDispatchOutcome::Unclaimed) && !is_known_app_state_command(command)
     {
         return format!("unknown={}", fingerprint_id(command));
     }
     sanitize_command(command)
-}
-
-fn sanitize_command(command: &str) -> String {
-    const MAX_COMMAND_CHARS: usize = 48;
-    // Single-pass and bounded: sanitize and cap while iterating — memory
-    // O(48), CPU O(49) no matter how long the wire value is — stopping one
-    // char past the cap only to learn whether the ellipsis is needed.
-    // Materializing the whole wire string first would let a multi-MB verb
-    // dictate the allocation for a ~48-char log token. Kept next to the
-    // per-mutation line and the TRACE index projection it protects.
-    let mut out = String::new();
-    let mut chars = command.chars();
-    for _ in 0..MAX_COMMAND_CHARS {
-        let Some(c) = chars.next() else {
-            return out;
-        };
-        out.push(if is_log_unsafe(c) { '\u{FFFD}' } else { c });
-    }
-    if chars.next().is_some() {
-        out.push('\u{2026}');
-    }
-    out
 }
 
 /// An opaque fingerprint for any identifier that must stay correlatable

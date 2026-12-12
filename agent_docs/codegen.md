@@ -177,3 +177,24 @@ handlers. The tests use explicit account/Wid/telemetry mocks, with no authentica
 session. Numeric values outside the supported safe-integer or legacy field range
 are rejected explicitly. See the pinned whatspec conformance evidence for the
 exact preserved bundle snapshot and source spans.
+
+## Smaller local development builds
+
+When disk space limits a local build, keep full debug info for workspace
+members and only line tables for their external dependencies. Run this
+from the workspace whose artifacts you want to reduce.
+
+```sh
+cargo build --locked --config 'profile.dev.package."*".debug="line-tables-only"'
+```
+
+Cargo's `"*"` override excludes workspace members. In a separate test app
+it covers the SDK too. Backtraces keep file and line information, but a
+debugger loses type and variable details in those dependencies. Omit the
+override when stepping through them. Switching settings can leave both
+builds in `target`, so use the same setting across local builds.
+
+For comparisons, count the distinct files in Cargo's `compiler-artifact`
+messages for each build (`--message-format=json`). Check the final executable
+separately. Report cache hits and measure a no-op build and an app-only edit
+separately from the first build.
