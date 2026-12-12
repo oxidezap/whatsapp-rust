@@ -538,8 +538,38 @@ struct InMemoryState {
     device: Option<Device>,
 }
 
-#[cfg(test)]
 impl InMemoryState {
+    fn put_macs(&mut self, name: &str, rows: &[AppStateMutationMAC]) {
+        for row in rows {
+            self.mutation_macs.insert(
+                MutationMacKey {
+                    collection: name.into(),
+                    index_mac: row.index_mac.as_slice().into(),
+                },
+                row.value_mac.as_slice().into(),
+            );
+        }
+    }
+
+    fn mutation_mac(&self, name: &str, index_mac: &[u8]) -> Option<Vec<u8>> {
+        self.mutation_macs
+            .get(&MutationMacKeyRef {
+                collection: name,
+                index_mac,
+            })
+            .map(|mac| mac.to_vec())
+    }
+
+    fn delete_macs(&mut self, name: &str, keys: &[Vec<u8>]) {
+        for index_mac in keys {
+            self.mutation_macs.remove(&MutationMacKeyRef {
+                collection: name,
+                index_mac,
+            });
+        }
+    }
+
+    #[cfg(test)]
     fn msg_secrets(&self) -> &MsgSecretMap {
         &self.message_secrets.as_deref().unwrap().rows
     }
@@ -1482,42 +1512,34 @@ impl AppSyncStore for InMemoryBackend {
         _version: u64,
         mutations: &[AppStateMutationMAC],
     ) -> Result<()> {
-        let mut s = self.state.lock().await;
-        for m in mutations {
-            // Straight from the borrowed rows: no intermediate `Vec`, so the
-            // stored buffers carry length but no spare capacity.
-            s.mutation_macs.insert(
-                MutationMacKey {
-                    collection: name.into(),
-                    index_mac: m.index_mac.as_slice().into(),
-                },
-                m.value_mac.as_slice().into(),
-            );
-        }
+        self.state.lock().await.put_macs(name, mutations);
         Ok(())
     }
 
     async fn get_mutation_mac(&self, name: &str, index_mac: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .state
-            .lock()
-            .await
-            .mutation_macs
-            .get(&MutationMacKeyRef {
-                collection: name,
-                index_mac,
-            })
-            .map(|mac| mac.to_vec()))
+        Ok(self.state.lock().await.mutation_mac(name, index_mac))
+    }
+
+    async fn get_mutation_macs(
+        &self,
+        name: &str,
+        index_macs: &[[u8; 32]],
+    ) -> Result<HashMap<[u8; 32], Vec<u8>>> {
+        if index_macs.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let state = self.state.lock().await;
+        let mut found = HashMap::with_capacity(index_macs.len().min(state.mutation_macs.len()));
+        for index in index_macs {
+            if let Some(mac) = state.mutation_mac(name, index) {
+                found.insert(*index, mac);
+            }
+        }
+        Ok(found)
     }
 
     async fn delete_mutation_macs(&self, name: &str, index_macs: &[Vec<u8>]) -> Result<()> {
-        let mut s = self.state.lock().await;
-        for im in index_macs {
-            s.mutation_macs.remove(&MutationMacKeyRef {
-                collection: name,
-                index_mac: im,
-            });
-        }
+        self.state.lock().await.delete_macs(name, index_macs);
         Ok(())
     }
 
@@ -1563,21 +1585,8 @@ impl AppSyncStore for InMemoryBackend {
         let prev = s.versions.get(name).cloned();
         apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
         s.versions.insert(name.to_string(), state);
-        for index_mac in removed_index_macs {
-            s.mutation_macs.remove(&MutationMacKeyRef {
-                collection: name,
-                index_mac,
-            });
-        }
-        for m in added {
-            s.mutation_macs.insert(
-                MutationMacKey {
-                    collection: name.into(),
-                    index_mac: m.index_mac.as_slice().into(),
-                },
-                m.value_mac.as_slice().into(),
-            );
-        }
+        s.delete_macs(name, removed_index_macs);
+        s.put_macs(name, added);
         Ok(())
     }
 
@@ -1591,15 +1600,7 @@ impl AppSyncStore for InMemoryBackend {
         let mut s = self.state.lock().await;
         let prev = s.versions.get(name).cloned();
         s.mutation_macs.retain(|k, _| k.collection.as_ref() != name);
-        for m in mutation_macs {
-            s.mutation_macs.insert(
-                MutationMacKey {
-                    collection: name.into(),
-                    index_mac: m.index_mac.as_slice().into(),
-                },
-                m.value_mac.as_slice().into(),
-            );
-        }
+        s.put_macs(name, mutation_macs);
         if label_commit.is_none() && name == crate::appstate::schemas::WAPatchName::Regular.as_str()
         {
             s.labels = None;
@@ -3703,6 +3704,38 @@ mod tests {
         // Delete drops the blob so the next query re-fetches in full.
         backend.delete_group_metadata(jid).await.unwrap();
         assert!(backend.get_group_metadata(jid).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn batch_mac_read_matches_individual_lookups_across_collections() {
+        let backend = InMemoryBackend::new();
+        for (name, value) in [("regular", 3), ("critical", 4)] {
+            let rows = [1, 2].map(|key| AppStateMutationMAC {
+                index_mac: vec![key; 32],
+                value_mac: vec![value; key as usize],
+            });
+            backend.put_mutation_macs(name, 1, &rows).await.unwrap();
+        }
+        let keys = [[2; 32], [1; 32], [2; 32], [9; 32]];
+        for name in ["regular", "critical", "missing"] {
+            let mut expected = HashMap::new();
+            for key in keys {
+                if let Some(value) = backend.get_mutation_mac(name, &key).await.unwrap() {
+                    expected.insert(key, value);
+                }
+            }
+            assert_eq!(
+                backend.get_mutation_macs(name, &keys).await.unwrap(),
+                expected
+            );
+        }
+        assert!(
+            backend
+                .get_mutation_macs("regular", &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
