@@ -922,7 +922,7 @@ impl Device {
         );
         let build_hash = crate::crypto::md5_digest(version_str.as_bytes());
 
-        let reg_data = self.companion_registration_data(&build_hash, device_props_bytes);
+        let reg_data = self.companion_registration_data(build_hash.to_vec(), device_props_bytes);
 
         payload.device_pairing_data = waproto::protobuf::MessageField::some(reg_data);
         payload.passive = Some(false);
@@ -938,7 +938,7 @@ impl Device {
 
     pub(crate) fn companion_registration_data(
         &self,
-        build_hash: &[u8; 16],
+        build_hash: Vec<u8>,
         device_props: Vec<u8>,
     ) -> wa::client_payload::DevicePairingRegistrationData {
         let mut data = wa::client_payload::DevicePairingRegistrationData::default();
@@ -948,7 +948,7 @@ impl Device {
         data.e_skey_id = Some(self.signed_pre_key_id.to_be_bytes()[1..].to_vec());
         data.e_skey_val = Some(self.signed_pre_key.public_key.public_key_bytes().to_vec());
         data.e_skey_sig = Some(self.signed_pre_key_signature.to_vec());
-        data.build_hash = Some(build_hash.to_vec());
+        data.build_hash = Some(build_hash);
         data.device_props = Some(device_props);
         data
     }
