@@ -654,7 +654,6 @@ impl ChatLane {
         let queued = QueuedChatMessage {
             node,
             shutdown,
-            lane_liveness: Arc::clone(&self.enqueue_lock),
             work: None,
             offline,
         };
@@ -703,7 +702,6 @@ impl ChatLane {
 pub(crate) struct QueuedChatMessage {
     pub shutdown: wacore::runtime::ShutdownSignal,
     pub node: Arc<wacore_binary::OwnedNodeRef>,
-    pub lane_liveness: Arc<Mutex<()>>,
     pub work: Option<crate::flush_scope::FlushGuard>,
     pub offline: Option<offline_resume::OfflinePendingGuard>,
 }
