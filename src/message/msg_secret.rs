@@ -284,7 +284,6 @@ impl Client {
         }
     }
 
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.decrypt_secret", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), msg_id = %info.id)))]
     /// Whether a secret edit was authored inside its processing window
     /// (AB-prop duration, newsletter fixed, note-to-self forever exempt).
     async fn secret_edit_within_window(&self, info: &MessageInfo, parent_ts: i64) -> bool {
@@ -333,6 +332,7 @@ impl Client {
         )
     }
 
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.decrypt_secret", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), msg_id = %info.id)))]
     pub(crate) async fn maybe_decrypt_secret_encrypted_message(
         self: &Arc<Self>,
         msg: &wa::Message,
