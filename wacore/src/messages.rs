@@ -1030,7 +1030,10 @@ fn length_delimited_value_range(
     Ok(value_start..value_end)
 }
 
+// The client decodes owned messages. Keep all three view entry points inline
+// in debug builds so only callers that use them compile the MessageView tree.
 /// Use when borrowed fields are enough and a full owned message is avoidable.
+#[cfg_attr(debug_assertions, inline)]
 pub fn decode_plaintext_view(
     padded_plaintext: &[u8],
     padding_version: u8,
@@ -1055,6 +1058,7 @@ pub fn contains_wasa_root_distribution(message: &[u8]) -> bool {
 }
 
 /// Decode a plaintext buffer into a self-contained protobuf view.
+#[cfg_attr(debug_assertions, inline)]
 pub fn decode_plaintext_owned_view(
     padded_plaintext: Vec<u8>,
     padding_version: u8,
@@ -1070,6 +1074,7 @@ pub struct SenderKeyDistributionOnlyPlaintext<'a> {
 }
 
 /// Conservative fast path for SKDM-only plaintexts before owned dispatch decode.
+#[cfg_attr(debug_assertions, inline)]
 pub fn sender_key_distribution_only_plaintext(
     padded_plaintext: &[u8],
     padding_version: u8,
