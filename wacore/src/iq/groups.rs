@@ -3969,35 +3969,53 @@ impl IqSpec for AcknowledgeGroupIq {
 // Batch get group info
 // ---------------------------------------------------------------------------
 
-/// Which refusal a batch `<group error=".."/>` node carries.
-///
-/// The official response union has exactly two closed discriminators —
-/// `GroupForbidden` (`error="403"`) and `GroupNotExist` (`error="404"`) —
-/// so any other code is not a documented shape and must not be silently
-/// mapped onto one of them.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum BatchGroupRefusal {
+enum BatchGroupShape {
+    Full,
+    Truncated { id: Jid, size: u32 },
     Forbidden(Jid),
     NotFound(Jid),
 }
 
-/// Classify a batch `<group>` refusal, shared by the metadata and overview
-/// batch parsers so their error handling cannot drift.
-///
-/// An unrecognized `error` code is an error rather than a `NotFound`: mapping
-/// it to `NotFound` would report a group as nonexistent when the server said
-/// something else entirely.
-fn parse_batch_group_refusal(
-    group_node: &NodeRef<'_>,
-    code: &str,
-) -> Result<BatchGroupRefusal, GroupNodeError> {
-    let id_str = required_attr(group_node, "id")?;
-    let id = parse_group_id(&id_str)?;
-    match code {
-        "403" => Ok(BatchGroupRefusal::Forbidden(id)),
-        "404" => Ok(BatchGroupRefusal::NotFound(id)),
-        other => Err(GroupNodeError::UnexpectedBatchError(other.to_owned())),
+fn batch_group_shape(group: &NodeRef<'_>) -> Result<BatchGroupShape, GroupNodeError> {
+    let mut attrs = group.attrs();
+    if let Some(code) = attrs.optional_string("error") {
+        let id = parse_group_id(&required_attr(group, "id")?)?;
+        // The wire union only defines GroupForbidden and GroupNotExist.
+        return match code.as_ref() {
+            "403" => Ok(BatchGroupShape::Forbidden(id)),
+            "404" => Ok(BatchGroupShape::NotFound(id)),
+            _ => Err(GroupNodeError::UnexpectedBatchError(code.into_owned())),
+        };
     }
+
+    let truncated = match attrs.optional_string("truncated") {
+        Some(value) if value.as_ref() == "true" => true,
+        Some(value) => return Err(GroupNodeError::InvalidTruncated(value.into_owned())),
+        None => false,
+    };
+    attrs.finish()?;
+    if !truncated {
+        return Ok(BatchGroupShape::Full);
+    }
+    let id = parse_group_id(&required_attr(group, "id")?)?;
+    let size = optional_bounded_u32_attr(group, "size", GROUP_INFO_PARTICIPANT_LIMIT)?
+        .ok_or(GroupNodeError::MissingTruncatedSize)?;
+    Ok(BatchGroupShape::Truncated { id, size })
+}
+
+fn batch_group_iq(group_jids: &[Jid]) -> InfoQuery<'static> {
+    let children: Vec<Node> = group_jids
+        .iter()
+        .map(|jid| NodeBuilder::new("group").attr("jid", jid).build())
+        .collect();
+
+    let query_node = NodeBuilder::new("query").children(children).build();
+
+    InfoQuery::get(
+        GROUP_IQ_NAMESPACE,
+        Jid::new("", Server::Group),
+        Some(NodeContent::Nodes(vec![query_node])),
+    )
 }
 
 /// Result for a single group in a batch query.
@@ -4056,65 +4074,25 @@ impl IqSpec for BatchGetGroupInfoIq {
     type Error = GroupNodeError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
-        let children: Vec<Node> = self
-            .group_jids
-            .iter()
-            .map(|jid| NodeBuilder::new("group").attr("jid", jid).build())
-            .collect();
-
-        let query_node = NodeBuilder::new("query").children(children).build();
-
-        InfoQuery::get(
-            GROUP_IQ_NAMESPACE,
-            Jid::new("", Server::Group),
-            Some(NodeContent::Nodes(vec![query_node])),
-        )
+        batch_group_iq(&self.group_jids)
     }
 
     fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
-        let groups_node = required_child(response, "groups")?;
-        let mut results = Vec::new();
+        use BatchGroupMetadataResult as Item;
 
-        for group_node in groups_node.get_children_by_tag("group") {
-            let mut attrs = group_node.attrs();
-
-            // A refusal is one of the union's closed discriminators; an
-            // unrecognized code is an error, not a NotFound.
-            if let Some(error_code) = attrs.optional_string("error") {
-                match parse_batch_group_refusal(group_node, error_code.as_ref())? {
-                    BatchGroupRefusal::Forbidden(id) => {
-                        results.push(BatchGroupMetadataResult::Forbidden(id))
+        required_child(response, "groups")?
+            .get_children_by_tag("group")
+            .map(|group| {
+                Ok(match batch_group_shape(group)? {
+                    BatchGroupShape::Full => {
+                        Item::Full(Box::new(GroupMetadataResponse::try_from_node_ref(group)?))
                     }
-                    BatchGroupRefusal::NotFound(id) => {
-                        results.push(BatchGroupMetadataResult::NotFound(id))
-                    }
-                };
-                continue;
-            }
-
-            let is_truncated = match attrs.optional_string("truncated") {
-                Some(value) if value.as_ref() == "true" => true,
-                Some(value) => {
-                    return Err(GroupNodeError::InvalidTruncated(value.into_owned()));
-                }
-                None => false,
-            };
-            attrs.finish()?;
-
-            if is_truncated {
-                let id_str = required_attr(group_node, "id")?;
-                let id = parse_group_id(&id_str)?;
-                let size =
-                    optional_bounded_u32_attr(group_node, "size", GROUP_INFO_PARTICIPANT_LIMIT)?
-                        .ok_or(GroupNodeError::MissingTruncatedSize)?;
-                results.push(BatchGroupMetadataResult::Truncated { id, size });
-            } else {
-                let info = GroupMetadataResponse::try_from_node_ref(group_node)?;
-                results.push(BatchGroupMetadataResult::Full(Box::new(info)));
-            }
-        }
-
-        Ok(results)
+                    BatchGroupShape::Truncated { id, size } => Item::Truncated { id, size },
+                    BatchGroupShape::Forbidden(id) => Item::Forbidden(id),
+                    BatchGroupShape::NotFound(id) => Item::NotFound(id),
+                })
+            })
+            .collect()
     }
 }
 
@@ -4142,53 +4120,25 @@ impl IqSpec for BatchGetGroupOverviewIq {
     type Error = GroupNodeError;
 
     fn build_iq(&self) -> InfoQuery<'static> {
-        BatchGetGroupInfoIq::new(&self.group_jids).build_iq()
+        batch_group_iq(&self.group_jids)
     }
 
     fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
-        let groups_node = required_child(response, "groups")?;
-        let mut results = Vec::new();
+        use BatchGroupOverviewResult as Item;
 
-        for group_node in groups_node.get_children_by_tag("group") {
-            let mut attrs = group_node.attrs();
-
-            // Same refusal classification as the metadata batch, so the two
-            // cannot drift on what an unexpected code means.
-            if let Some(error_code) = attrs.optional_string("error") {
-                match parse_batch_group_refusal(group_node, error_code.as_ref())? {
-                    BatchGroupRefusal::Forbidden(id) => {
-                        results.push(BatchGroupOverviewResult::Forbidden(id))
+        required_child(response, "groups")?
+            .get_children_by_tag("group")
+            .map(|group| {
+                Ok(match batch_group_shape(group)? {
+                    BatchGroupShape::Full => {
+                        Item::Full(Box::new(GroupOverviewData::try_from_node_ref(group)?))
                     }
-                    BatchGroupRefusal::NotFound(id) => {
-                        results.push(BatchGroupOverviewResult::NotFound(id))
-                    }
-                };
-                continue;
-            }
-
-            let is_truncated = match attrs.optional_string("truncated") {
-                Some(value) if value.as_ref() == "true" => true,
-                Some(value) => {
-                    return Err(GroupNodeError::InvalidTruncated(value.into_owned()));
-                }
-                None => false,
-            };
-            attrs.finish()?;
-
-            if is_truncated {
-                let id_str = required_attr(group_node, "id")?;
-                let id = parse_group_id(&id_str)?;
-                let size =
-                    optional_bounded_u32_attr(group_node, "size", GROUP_INFO_PARTICIPANT_LIMIT)?
-                        .ok_or(GroupNodeError::MissingTruncatedSize)?;
-                results.push(BatchGroupOverviewResult::Truncated { id, size });
-            } else {
-                let info = GroupOverviewData::try_from_node_ref(group_node)?;
-                results.push(BatchGroupOverviewResult::Full(Box::new(info)));
-            }
-        }
-
-        Ok(results)
+                    BatchGroupShape::Truncated { id, size } => Item::Truncated { id, size },
+                    BatchGroupShape::Forbidden(id) => Item::Forbidden(id),
+                    BatchGroupShape::NotFound(id) => Item::NotFound(id),
+                })
+            })
+            .collect()
     }
 }
 
@@ -5885,7 +5835,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_batch_requires_protocol_truncated_size() {
+    fn both_group_batches_require_protocol_truncated_size() {
         let parse = |truncated: &str, size: Option<&str>| {
             let mut group = NodeBuilder::new("group")
                 .attr("id", "120363000000000042@g.us")
@@ -5896,7 +5846,17 @@ mod tests {
             let response = NodeBuilder::new("iq")
                 .children([NodeBuilder::new("groups").children([group.build()]).build()])
                 .build();
-            BatchGetGroupOverviewIq::new(&[]).parse_response(&response.as_node_ref())
+            let node = response.as_node_ref();
+            let overview = BatchGetGroupOverviewIq::new(&[]).parse_response(&node);
+            let metadata = BatchGetGroupInfoIq::new(&[]).parse_response(&node);
+            assert_eq!(overview.is_ok(), metadata.is_ok());
+            if let Ok(items) = &metadata {
+                assert!(matches!(
+                    items.as_slice(),
+                    [BatchGroupMetadataResult::Truncated { size: 42, .. }]
+                ));
+            }
+            overview
         };
 
         let results = parse("true", Some("42")).unwrap();
