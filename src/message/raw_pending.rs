@@ -18,6 +18,8 @@ pub(super) enum RawPendingError {
     InvalidProducerIdentity,
     #[error("invalid pending index")]
     InvalidIndex,
+    #[error("invalid pending edit origin")]
+    InvalidEditOrigin,
     #[error("trailing pending journal bytes")]
     TrailingBytes,
     #[error("empty pending journal")]
@@ -51,9 +53,15 @@ impl std::fmt::Debug for RawPendingError {
     }
 }
 
-const MAGIC: &[u8; 6] = b"\0WRPD\x04";
+// \x05 adds the established edit-origin byte per occurrence; \x04/\x03/\x01
+// rows predate it and decode with no recorded origin.
+const MAGIC: &[u8; 6] = b"\0WRPD\x05";
+const COMPACT_MAGIC: &[u8; 6] = b"\0WRPD\x04";
 const GROUPED_MAGIC: &[u8; 6] = b"\0WRPD\x03";
 const LEGACY_MAGIC: &[u8; 6] = b"\0WRPD\x01";
+/// Per-occurrence wire metadata in the current format: producer flag and
+/// identity, index flag and value, edit-origin byte, two blob lengths.
+const OCCURRENCE_OVERHEAD: usize = 31;
 pub(super) const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 
 /// Producer-local identity, never a ciphertext authentication claim.
@@ -79,6 +87,10 @@ pub(super) struct PendingDelivery {
     // Keep MessageInfo intact: its Arc identifies the whole-stanza receipt scope.
     pub storage_sender: Option<std::sync::Arc<str>>,
     pub consumer_claimed: bool,
+    // This delivery holds one pending count on its receipt scope, taken in
+    // `prepare_delivery` and released when its commit lands; the scope's
+    // ack must wait for every counted sibling.
+    pub receipt_pending: bool,
 }
 impl Clone for PendingDelivery {
     // Replay and cleanup share the same ownership copy rather than embedding
@@ -93,6 +105,7 @@ impl Clone for PendingDelivery {
             receipt: self.receipt.clone(),
             storage_sender: self.storage_sender.clone(),
             consumer_claimed: self.consumer_claimed,
+            receipt_pending: self.receipt_pending,
         }
     }
 }
@@ -106,6 +119,7 @@ impl From<InboundMessage> for PendingDelivery {
             receipt: None,
             storage_sender: None,
             consumer_claimed: false,
+            receipt_pending: false,
         }
     }
 }
@@ -130,10 +144,19 @@ impl PendingDelivery {
             Some(message) => message,
             None => std::sync::Arc::new(waproto::codec::message_decode(&entry.projection)?),
         };
+        // The marker established at prepare time rides with the
+        // occurrence; replay never re-derives it from the carrier, whose
+        // envelope type cannot prove the secret actually validated, nor
+        // from the projection's protocol kind: a row written before the
+        // marker existed may hold an edit saved before the envelope
+        // gate, so its origin stays unknown instead of claiming the
+        // legacy authorization that gate performs.
+        let edit_origin = entry.edit_origin;
         Ok(Self {
             item: InboundMessage::builder()
                 .message(message)
                 .info(std::sync::Arc::clone(info))
+                .maybe_edit_origin(edit_origin)
                 .build(),
             carrier: Some((entry.index, entry.original)),
             origin: entry
@@ -143,6 +166,7 @@ impl PendingDelivery {
             receipt,
             storage_sender: None,
             consumer_claimed: false,
+            receipt_pending: false,
         })
     }
     pub fn retained_wire_bytes(&self) -> usize {
@@ -159,6 +183,7 @@ pub(super) struct Occurrence {
     pub producer: Option<StanzaOrigin>,
 
     pub index: Option<u32>,
+    pub edit_origin: Option<wacore::types::message::MessageEditOrigin>,
     pub original: Bytes,
     pub projection: Bytes,
 }
@@ -191,13 +216,15 @@ impl PendingJournal {
                     producer: None,
 
                     index: None,
+                    edit_origin: None,
                     original: bytes,
                     projection: waproto::codec::message_to_vec(&message).into(),
                 }],
                 backing: None,
             });
         }
-        let compact = bytes.starts_with(MAGIC);
+        let current = bytes.starts_with(MAGIC);
+        let compact = current || bytes.starts_with(COMPACT_MAGIC);
         let grouped = compact || bytes.starts_with(GROUPED_MAGIC);
         if !grouped && !bytes.starts_with(LEGACY_MAGIC) {
             return Err(RawPendingError::UnsupportedVersion);
@@ -238,12 +265,23 @@ impl PendingJournal {
                 1 => Some(u32::try_from(index)?),
                 _ => return Err(RawPendingError::InvalidIndex),
             };
+            let edit_origin = if current {
+                match cursor.take(1)?[0] {
+                    0 => None,
+                    1 => Some(wacore::types::message::MessageEditOrigin::Legacy),
+                    2 => Some(wacore::types::message::MessageEditOrigin::SecretValidated),
+                    _ => return Err(RawPendingError::InvalidEditOrigin),
+                }
+            } else {
+                None
+            };
             let original = cursor.blob()?;
             let projection = cursor.projection(&original, compact)?;
             occurrences.push(Occurrence {
                 producer,
 
                 index,
+                edit_origin,
                 original,
                 projection,
             });
@@ -257,9 +295,15 @@ impl PendingJournal {
             backing: grouped.then(|| cursor.bytes.clone()),
         };
         journal.validate()?;
+        // Admission uses the row's own format overhead, so a pre-marker
+        // row admitted at the bound still decodes after the upgrade.
         if compact
             && !journal
-                .retained_size()
+                .retained_size_with(if current {
+                    OCCURRENCE_OVERHEAD
+                } else {
+                    OCCURRENCE_OVERHEAD - 1
+                })
                 .is_some_and(|size| size <= MAX_PENDING_BYTES)
         {
             return Err(RawPendingError::ExceedsAdmission);
@@ -309,6 +353,13 @@ impl PendingJournal {
                 {
                     return Err(RawPendingError::IdentityConflict);
                 }
+                // An unrecorded occurrence adopts only a marker the
+                // covering delivery established at prepare time, so a
+                // live redelivery can complete a pre-marker row without
+                // the row's own replay (which carries no marker)
+                // acquiring a claim. A recorded marker never moves:
+                // neither direction may rewrite what prepare proved.
+                existing.edit_origin = existing.edit_origin.or(occurrence.edit_origin);
                 return Ok(());
             }
             if !self
@@ -328,9 +379,15 @@ impl PendingJournal {
             {
                 return Err(RawPendingError::MixedProducerIndices);
             }
-            if self.occurrences.iter().filter(same_group).any(|old| {
-                old.original == occurrence.original && old.projection == occurrence.projection
-            }) {
+            if let Some(existing) = self
+                .occurrences
+                .iter_mut()
+                .filter(|old| old.producer == occurrence.producer)
+                .find(|old| {
+                    old.original == occurrence.original && old.projection == occurrence.projection
+                })
+            {
+                existing.edit_origin = existing.edit_origin.or(occurrence.edit_origin);
                 return Ok(());
             }
         }
@@ -352,10 +409,14 @@ impl PendingJournal {
     }
 
     fn retained_size(&self) -> Option<usize> {
+        self.retained_size_with(OCCURRENCE_OVERHEAD)
+    }
+
+    fn retained_size_with(&self, overhead: usize) -> Option<usize> {
         self.occurrences
             .iter()
             .try_fold(MAGIC.len() + 16 + 4, |size, entry| {
-                size.checked_add(30 + size_of::<Occurrence>())
+                size.checked_add(overhead + size_of::<Occurrence>())
                     .and_then(|size| size.checked_add(entry.original.len()))
                     .and_then(|size| size.checked_add(entry.projection.len()))
             })
@@ -363,7 +424,7 @@ impl PendingJournal {
 
     pub fn fits_additional(&self, original: usize, projection: usize) -> bool {
         self.retained_size()
-            .and_then(|size| size.checked_add(30 + size_of::<Occurrence>()))
+            .and_then(|size| size.checked_add(OCCURRENCE_OVERHEAD + size_of::<Occurrence>()))
             .and_then(|size| size.checked_add(original))
             .and_then(|size| size.checked_add(projection))
             .is_some_and(|size| size <= MAX_PENDING_BYTES)
@@ -371,6 +432,13 @@ impl PendingJournal {
 
     #[inline(never)]
     fn matches_backing(&self, bytes: &Bytes) -> Result<bool, RawPendingError> {
+        // A pre-marker row still backs an unchanged journal verbatim, but
+        // only while no occurrence has a marker it cannot represent.
+        let current = bytes.starts_with(MAGIC);
+        let compact = current || bytes.starts_with(COMPACT_MAGIC);
+        if !compact && !bytes.starts_with(GROUPED_MAGIC) {
+            return Ok(false);
+        }
         let mut cursor = Cursor {
             bytes: bytes.clone(),
             offset: MAGIC.len(),
@@ -388,15 +456,20 @@ impl PendingJournal {
             {
                 return Ok(false);
             }
+            if current {
+                if cursor.take(1)?[0] != edit_origin_byte(entry.edit_origin) {
+                    return Ok(false);
+                }
+            } else if entry.edit_origin.is_some() {
+                return Ok(false);
+            }
             let original = cursor.blob()?;
-            let projection = cursor.projection(&original, bytes.starts_with(MAGIC))?;
-            for (saved, current) in [
+            let projection = cursor.projection(&original, compact)?;
+            for (saved, live) in [
                 (&original, &entry.original),
                 (&projection, &entry.projection),
             ] {
-                if saved.len() != current.len()
-                    || (saved.as_ptr() != current.as_ptr() && saved != current)
-                {
+                if saved.len() != live.len() || (saved.as_ptr() != live.as_ptr() && saved != live) {
                     return Ok(false);
                 }
             }
@@ -421,7 +494,7 @@ impl PendingJournal {
             u32::try_from(occurrence.original.len())?;
             u32::try_from(occurrence.projection.len())?;
             length = length
-                .checked_add(30)
+                .checked_add(OCCURRENCE_OVERHEAD)
                 .and_then(|n| n.checked_add(occurrence.original.len()))
                 .and_then(|n| n.checked_add(occurrence.projection.len()))
                 .ok_or(RawPendingError::SizeOverflow)?;
@@ -449,6 +522,7 @@ impl PendingJournal {
             out.extend_from_slice(&occurrence.producer.map_or([0; 16], |id| id.0));
             out.push(u8::from(occurrence.index.is_some()));
             out.extend_from_slice(&occurrence.index.unwrap_or(0).to_le_bytes());
+            out.push(edit_origin_byte(occurrence.edit_origin));
             out.extend_from_slice(&u32::try_from(occurrence.original.len())?.to_le_bytes());
             out.extend_from_slice(&occurrence.original);
             if occurrence.original == occurrence.projection {
@@ -459,6 +533,17 @@ impl PendingJournal {
             }
         }
         Ok(out.into())
+    }
+}
+
+fn edit_origin_byte(origin: Option<wacore::types::message::MessageEditOrigin>) -> u8 {
+    match origin {
+        None => 0,
+        Some(wacore::types::message::MessageEditOrigin::Legacy) => 1,
+        Some(wacore::types::message::MessageEditOrigin::SecretValidated) => 2,
+        // MessageEditOrigin is non-exhaustive; an unknown future origin
+        // records as unrecorded, so replay preserves it as unknown.
+        Some(_) => 0,
     }
 }
 struct Cursor {
@@ -514,6 +599,7 @@ mod tests {
             producer: None,
 
             index: Some(index),
+            edit_origin: None,
             original: Bytes::from_static(value),
             projection: Bytes::from_static(value),
         }
@@ -537,6 +623,7 @@ mod tests {
         wire.extend_from_slice(&[0; 17]);
         wire.push(1);
         wire.extend_from_slice(&0u32.to_le_bytes());
+        wire.push(0);
         wire.extend_from_slice(&u32::try_from(MAX_PENDING_BYTES / 2).unwrap().to_le_bytes());
         wire.extend_from_slice(&journal.occurrences[0].original);
         wire.extend_from_slice(&u32::MAX.to_le_bytes());
@@ -559,7 +646,10 @@ mod tests {
             restored.occurrences[0].projection.as_ptr()
         );
         assert_eq!(restored.encode().unwrap(), compact);
+        // Rebuild the pre-marker \x03 row: drop the compact projection
+        // sentinel and the edit-origin byte, spell the projection out.
         let mut old = compact[..compact.len() - 4].to_vec();
+        old.remove(MAGIC.len() + 16 + 4 + 17 + 1 + 4);
         old[5] = 3;
         old.extend_from_slice(&15u32.to_le_bytes());
         old.extend_from_slice(b"equal plaintext");
@@ -569,6 +659,7 @@ mod tests {
             .merge(Occurrence {
                 producer: None,
                 index: Some(1),
+                edit_origin: None,
                 original: Bytes::from_static(b"carrier"),
                 projection: Bytes::new(),
             })
@@ -609,6 +700,7 @@ mod tests {
             producer: Some(producer),
 
             index: Some(0),
+            edit_origin: None,
             original: Bytes::from_static(raw),
             projection: Bytes::from_static(b"same consumer"),
         };
@@ -642,7 +734,7 @@ mod tests {
     #[test]
     fn raw_pending_parser_budget_includes_backing_and_occurrence_metadata() {
         let count = MAX_PENDING_BYTES / 40;
-        let mut wire = Vec::with_capacity(MAGIC.len() + 20 + count * 30);
+        let mut wire = Vec::with_capacity(MAGIC.len() + 20 + count * OCCURRENCE_OVERHEAD);
         wire.extend_from_slice(MAGIC);
         wire.extend_from_slice(&[7; 16]);
         wire.extend_from_slice(&u32::try_from(count).unwrap().to_le_bytes());
@@ -650,6 +742,7 @@ mod tests {
             wire.extend_from_slice(&[0; 17]);
             wire.push(1);
             wire.extend_from_slice(&u32::try_from(index).unwrap().to_le_bytes());
+            wire.push(0);
             wire.extend_from_slice(&[0; 8]);
         }
         assert!(
@@ -666,7 +759,7 @@ mod tests {
     #[test]
     fn raw_pending_encoder_and_decoder_share_backing_metadata_bound() {
         let metadata = size_of::<Occurrence>();
-        let fixed = MAGIC.len() + 16 + 4 + 30;
+        let fixed = MAGIC.len() + 16 + 4 + OCCURRENCE_OVERHEAD;
         let mut journal = PendingJournal::default();
         let mut entry = occurrence(0, b"");
         entry.original = vec![7; MAX_PENDING_BYTES - fixed - metadata].into();
@@ -693,7 +786,7 @@ mod tests {
             assert!(PendingJournal::decode(bytes.slice(..end)).is_err());
         }
         let mut future = bytes.to_vec();
-        future[5] = 5;
+        future[5] = 6;
         assert!(PendingJournal::decode(future.into()).is_err());
         journal.occurrences[0].original = vec![0; MAX_PENDING_BYTES].into();
         assert!(journal.encode().is_err());
@@ -715,6 +808,7 @@ mod tests {
                     .merge(Occurrence {
                         producer: Some(StanzaOrigin::new()),
                         index: Some(0),
+                        edit_origin: None,
                         original: projection.clone(),
                         projection,
                     })
@@ -755,6 +849,7 @@ mod tests {
                         .merge(Occurrence {
                             producer: Some(StanzaOrigin::new()),
                             index: Some(0),
+                            edit_origin: None,
                             original: projection.clone(),
                             projection: projection.clone(),
                         })
@@ -799,6 +894,7 @@ mod tests {
                             .merge(Occurrence {
                                 producer: Some(StanzaOrigin::new()),
                                 index: Some(1),
+                                edit_origin: None,
                                 original: Bytes::from_static(b"\x0a\x83\x00new"),
                                 projection: Bytes::from_static(b"\x0a\x03new"),
                             })
@@ -862,6 +958,7 @@ mod tests {
                 .merge(Occurrence {
                     producer: Some(StanzaOrigin::new()),
                     index: Some(0),
+                    edit_origin: None,
                     original: projection.clone(),
                     projection: projection.clone(),
                 })
@@ -929,5 +1026,170 @@ mod tests {
         assert_ne!(replacement.as_ptr(), bytes.as_ptr());
         let restored = PendingJournal::decode(replacement).unwrap();
         assert_eq!(restored.occurrences[0].original.as_ref(), b"edited");
+    }
+
+    #[test]
+    fn raw_pending_replay_preserves_the_established_edit_origin() {
+        use std::sync::Arc;
+        use wacore::types::message::MessageEditOrigin;
+        let info = Arc::new(wacore::types::message::MessageInfo::default());
+        let mut content = waproto::whatsapp::Message::default();
+        content.conversation = Some("edited".into());
+        let edit = crate::send::build_edit_message(
+            &"5511000000009@s.whatsapp.net".parse().unwrap(),
+            "PARENT".into(),
+            None,
+            Box::new(content),
+            1_700_000_000_000,
+        );
+        let projection: Bytes = waproto::codec::message_to_vec(&edit).into();
+        let secret_envelope = {
+            let mut envelope = waproto::whatsapp::message::SecretEncryptedMessage::default();
+            envelope.secret_enc_type = Some(
+                waproto::whatsapp::message::secret_encrypted_message::SecretEncType::MessageEdit,
+            );
+            envelope
+        };
+        let secret_carrier: Bytes = {
+            let mut msg = waproto::whatsapp::Message::default();
+            msg.secret_encrypted_message =
+                waproto::protobuf::MessageField::some(secret_envelope.clone());
+            waproto::codec::message_to_vec(&msg).into()
+        };
+        // The forgery shape: a legacy edit that dispatched as Legacy
+        // beside a malformed secret envelope, both under the device-sent
+        // wrapper. The carrier's envelope type must not upgrade the
+        // marker on replay.
+        let mixed_carrier: Bytes = {
+            let mut inner = edit;
+            inner.secret_encrypted_message = waproto::protobuf::MessageField::some(secret_envelope);
+            let mut dsm = waproto::whatsapp::message::DeviceSentMessage::default();
+            dsm.message = waproto::protobuf::MessageField::some(inner);
+            let mut msg = waproto::whatsapp::Message::default();
+            msg.device_sent_message = waproto::protobuf::MessageField::some(dsm);
+            waproto::codec::message_to_vec(&msg).into()
+        };
+        let cases = [
+            (
+                projection.clone(),
+                Some(MessageEditOrigin::Legacy),
+                Some(MessageEditOrigin::Legacy),
+            ),
+            (
+                secret_carrier,
+                Some(MessageEditOrigin::SecretValidated),
+                Some(MessageEditOrigin::SecretValidated),
+            ),
+            (
+                mixed_carrier.clone(),
+                Some(MessageEditOrigin::Legacy),
+                Some(MessageEditOrigin::Legacy),
+            ),
+            // No recorded origin (a row written before the marker
+            // existed): the origin stays unknown — neither Legacy nor
+            // SecretValidated — whatever the carrier or projection say.
+            (mixed_carrier, None, None),
+        ];
+        for (original, recorded, expected) in cases {
+            // Two journal generations: the marker established at prepare
+            // time survives the row being rewritten, not just first read.
+            let mut entry = Occurrence {
+                producer: Some(StanzaOrigin::new()),
+                index: Some(0),
+                edit_origin: recorded,
+                original,
+                projection: projection.clone(),
+            };
+            for _ in 0..2 {
+                let delivery =
+                    PendingDelivery::from_occurrence(entry.clone(), 0, &info, None, None).unwrap();
+                assert_eq!(delivery.item.edit_origin, expected);
+                let mut journal = PendingJournal::default();
+                journal.merge(entry).unwrap();
+                entry = PendingJournal::decode(journal.encode().unwrap())
+                    .unwrap()
+                    .occurrences
+                    .into_iter()
+                    .next()
+                    .unwrap();
+                assert_eq!(entry.edit_origin, recorded);
+            }
+        }
+        // A pre-marker \x04 row decodes with no recorded origin, replays
+        // with that origin still unknown, and still backs an unchanged
+        // journal verbatim.
+        let mut journal = PendingJournal::default();
+        journal
+            .merge(Occurrence {
+                producer: Some(StanzaOrigin::new()),
+                index: Some(0),
+                edit_origin: None,
+                original: projection.clone(),
+                projection: projection.clone(),
+            })
+            .unwrap();
+        let mut old_row = journal.encode().unwrap().to_vec();
+        old_row.remove(MAGIC.len() + 16 + 4 + 17 + 1 + 4);
+        old_row[5] = 4;
+        let decoded = PendingJournal::decode(old_row.clone().into()).unwrap();
+        assert_eq!(decoded.occurrences[0].edit_origin, None);
+        let delivery =
+            PendingDelivery::from_occurrence(decoded.occurrences[0].clone(), 0, &info, None, None)
+                .unwrap();
+        assert_eq!(delivery.item.edit_origin, None);
+        assert_eq!(decoded.encode().unwrap().as_ref(), old_row);
+        // Merge adoption: an unrecorded occurrence takes a marker a
+        // covering delivery established, but a recorded marker is
+        // never rewritten by an unrecorded or differently-marked one.
+        let producer = decoded.occurrences[0].producer;
+        for (recorded, covering, expected) in [
+            (
+                None,
+                Some(MessageEditOrigin::Legacy),
+                Some(MessageEditOrigin::Legacy),
+            ),
+            (
+                Some(MessageEditOrigin::Legacy),
+                None,
+                Some(MessageEditOrigin::Legacy),
+            ),
+            (
+                Some(MessageEditOrigin::SecretValidated),
+                Some(MessageEditOrigin::Legacy),
+                Some(MessageEditOrigin::SecretValidated),
+            ),
+            (None, None, None),
+        ] {
+            let occurrence = |edit_origin| Occurrence {
+                producer,
+                index: Some(0),
+                edit_origin,
+                original: projection.clone(),
+                projection: projection.clone(),
+            };
+            let mut journal = PendingJournal::default();
+            journal.merge(occurrence(recorded)).unwrap();
+            journal.merge(occurrence(covering)).unwrap();
+            assert_eq!(journal.occurrences[0].edit_origin, expected);
+        }
+        // A non-edit projection with no recorded marker stays unmarked.
+        let mut text = waproto::whatsapp::Message::default();
+        text.conversation = Some("hi".into());
+        let text: Bytes = waproto::codec::message_to_vec(&text).into();
+        let delivery = PendingDelivery::from_occurrence(
+            Occurrence {
+                producer: None,
+                index: Some(0),
+                edit_origin: None,
+                original: text.clone(),
+                projection: text,
+            },
+            0,
+            &info,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(delivery.item.edit_origin, None);
     }
 }

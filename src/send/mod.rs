@@ -1654,7 +1654,7 @@ fn chat_jid_key_string(remote_jid: &Jid) -> String {
     }
 }
 
-fn build_revoke_message(
+pub(crate) fn build_revoke_message(
     remote_jid: &Jid,
     from_me: bool,
     message_id: String,
