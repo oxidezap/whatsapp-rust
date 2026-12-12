@@ -857,6 +857,7 @@ impl Client {
             })
             .with(|entries| {
                 entries.remove(primary);
+                entries.prune_expired_if_full();
                 entries.insert_absent(primary.clone(), miss);
             });
     }
@@ -1679,12 +1680,14 @@ impl Client {
                 if let Some(identity) = cached {
                     return Ok(identity);
                 }
-            }
-            if group_refresh && self.group_identity_missing(&primary, generation).await {
-                ensure_adv_bootstrap_scope(&self.connection_generation, generation, &shutdown)?;
-                return Err(AdvBootstrapError::Query(
-                    AdvPrimaryBundleError::Missing.into(),
-                ));
+                // Installing the first key does not change its retirement
+                // epoch. Keep the primary lock through the miss decision.
+                if group_refresh && self.group_identity_missing(&primary, generation).await {
+                    ensure_adv_bootstrap_scope(&self.connection_generation, generation, &shutdown)?;
+                    return Err(AdvBootstrapError::Query(
+                        AdvPrimaryBundleError::Missing.into(),
+                    ));
+                }
             }
             loop {
                 match self.adv_bootstrap().claim(generation, &primary) {

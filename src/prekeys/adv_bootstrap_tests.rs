@@ -625,6 +625,67 @@ async fn group_identity_miss_tracks_only_the_same_account_and_connection() {
     client.signal_shutdown_sync();
 }
 
+#[tokio::test]
+async fn group_identity_miss_waits_for_a_primary_install_in_progress() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000429");
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    let key = *crate::test_utils::adv_test_account()
+        .public_key
+        .public_key_bytes();
+    let address = primary.to_protocol_address();
+    let lock = client.session_lock_for(address.as_str()).await;
+    let guard = lock.lock().await;
+    let lookup = client.ensure_adv_account_identity_for_refresh(&primary, true);
+    tokio::pin!(lookup);
+    assert!(futures::poll!(&mut lookup).is_pending());
+    client
+        .signal_cache
+        .persist_identity_if_absent_or_equal(&address, &key, &*client.persistence_manager.backend())
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(lookup.await.unwrap(), key);
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+#[cfg(feature = "instance-clock")]
+#[tokio::test]
+async fn group_identity_miss_evicts_expired_entries_before_a_fresh_one() {
+    let clock = Arc::new(crate::VirtualClock::new(1000, wacore::time::Instant::ZERO).unwrap());
+    let (client, _) = crate::test_utils::create_iq_test_client_with_runtime(
+        Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone())),
+        Arc::new(crate::ClockedRuntime::new(
+            Arc::new(crate::TokioRuntime),
+            clock.clone(),
+        )),
+    )
+    .await;
+    let miss = GroupIdentityMiss {
+        generation: 0,
+        primary_epoch: 0,
+        mapping_epoch: 0,
+    };
+    let old = Jid::lid("100000000000430");
+    let fresh = Jid::lid("100000000000431");
+    let cache = client.adv_bootstrap().group_misses.get_or_init(|| {
+        Box::new(
+            GroupIdentityMisses::new(2, Some(GROUP_IDENTITY_MISS_TTL)).on_runtime(&client.runtime),
+        )
+    });
+    client.remember_group_identity_miss(&old, miss);
+    clock
+        .advance(GROUP_IDENTITY_MISS_TTL - Duration::from_secs(1))
+        .unwrap();
+    assert!(cache.get(&old).is_some());
+    client.remember_group_identity_miss(&fresh, miss);
+    clock.advance(Duration::from_secs(2)).unwrap();
+    client.remember_group_identity_miss(&Jid::lid("100000000000432"), miss);
+    assert!(cache.get(&fresh).is_some());
+    assert_eq!(cache.entry_count(), 2);
+}
+
 #[cfg(feature = "instance-clock")]
 #[tokio::test]
 async fn group_identity_miss_expires_on_the_client_clock_without_sliding() {
