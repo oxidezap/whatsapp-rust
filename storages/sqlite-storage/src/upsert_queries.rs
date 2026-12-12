@@ -614,31 +614,112 @@ impl QueryId for UpsertMsgSecret<'_> {
 impl<Conn> RunQueryDsl<Conn> for UpsertMsgSecret<'_> {}
 
 impl QueryFragment<Sqlite> for UpsertMsgSecret<'_> {
-    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
-        out.push_sql("INSERT INTO msg_secrets (chat, sender, msg_id, secret, device_id, expires_at, message_ts) VALUES (");
-        out.push_bind_param::<Text, _>(self.entry.chat.as_ref())?;
-        out.push_sql(", ");
-        out.push_bind_param::<Text, _>(self.entry.sender.as_ref())?;
-        out.push_sql(", ");
-        out.push_bind_param::<Text, _>(self.entry.msg_id.as_ref())?;
-        out.push_sql(", ");
-        out.push_bind_param::<Binary, _>(self.entry.secret.as_slice())?;
-        out.push_sql(", ");
-        out.push_bind_param::<Integer, _>(&self.device_id)?;
-        out.push_sql(", ");
-        out.push_bind_param::<BigInt, _>(&self.entry.expires_at)?;
-        out.push_sql(", ");
-        out.push_bind_param::<BigInt, _>(&self.entry.message_ts)?;
-        // Match the bulk UPSERT's monotonic retention and parent-time merge.
-        out.push_sql(
-            ") ON CONFLICT (chat, sender, msg_id, device_id) DO UPDATE SET \
-             secret = excluded.secret, \
-             expires_at = CASE WHEN msg_secrets.expires_at = 0 OR excluded.expires_at = 0 THEN 0 \
-             ELSE MAX(msg_secrets.expires_at, excluded.expires_at) END, \
-             message_ts = MAX(msg_secrets.message_ts, excluded.message_ts)",
-        );
-        Ok(())
+    fn walk_ast<'b>(&'b self, out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        write_msg_secrets(
+            out,
+            &self.device_id,
+            SecretRows::Messages(std::slice::from_ref(self.entry)),
+        )
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SecretRows<'a> {
+    Messages(&'a [wacore::store::traits::MsgSecretEntry]),
+    Wasa {
+        chat: &'a str,
+        entries: &'a [(String, String, wacore::store::traits::MessageSecret)],
+        timestamp: &'a i64,
+    },
+}
+
+pub(crate) struct UpsertMsgSecretBatch<'a> {
+    pub device_id: i32,
+    pub rows: SecretRows<'a>,
+}
+
+impl QueryId for UpsertMsgSecretBatch<'_> {
+    type QueryId = ();
+    const HAS_STATIC_QUERY_ID: bool = false;
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertMsgSecretBatch<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertMsgSecretBatch<'_> {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        out.unsafe_to_cache_prepared();
+        write_msg_secrets(out, &self.device_id, self.rows)
+    }
+}
+
+fn write_msg_secrets<'b>(
+    mut out: AstPass<'_, 'b, Sqlite>,
+    device_id: &'b i32,
+    rows: SecretRows<'b>,
+) -> QueryResult<()> {
+    out.push_sql("INSERT INTO msg_secrets (device_id, chat, sender, msg_id, secret, expires_at, message_ts) VALUES ");
+    let mut first = true;
+    let mut row = |chat: &'b str,
+                   sender: &'b str,
+                   id: &'b str,
+                   secret: &'b [u8],
+                   expires_at: &'b i64,
+                   message_ts: &'b i64|
+     -> QueryResult<()> {
+        if first {
+            first = false;
+            out.push_sql("(");
+            out.push_bind_param::<Integer, _>(device_id)?;
+            out.push_sql(", ");
+        } else {
+            out.push_sql(", (?1, ");
+        }
+        out.push_bind_param::<Text, _>(chat)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(sender)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Binary, _>(secret)?;
+        out.push_sql(", ");
+        out.push_bind_param::<BigInt, _>(expires_at)?;
+        out.push_sql(", ");
+        out.push_bind_param::<BigInt, _>(message_ts)?;
+        out.push_sql(")");
+        Ok(())
+    };
+    match rows {
+        SecretRows::Messages(entries) => {
+            for entry in entries {
+                row(
+                    &entry.chat,
+                    &entry.sender,
+                    &entry.msg_id,
+                    &entry.secret,
+                    &entry.expires_at,
+                    &entry.message_ts,
+                )?;
+            }
+        }
+        SecretRows::Wasa {
+            chat,
+            entries,
+            timestamp,
+        } => {
+            for (sender, root_id, secret) in entries {
+                row(chat, sender, root_id, secret.as_bytes(), &0, timestamp)?;
+            }
+        }
+    }
+    // A zero expiry means forever. Replays can only extend a finite deadline.
+    out.push_sql(
+        " ON CONFLICT (chat, sender, msg_id, device_id) DO UPDATE SET \
+         secret = excluded.secret, \
+         expires_at = CASE WHEN msg_secrets.expires_at = 0 OR excluded.expires_at = 0 THEN 0 \
+         ELSE MAX(msg_secrets.expires_at, excluded.expires_at) END, \
+         message_ts = MAX(msg_secrets.message_ts, excluded.message_ts)",
+    );
+    Ok(())
 }
 
 #[derive(QueryId)]
