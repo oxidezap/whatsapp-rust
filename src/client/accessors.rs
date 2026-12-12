@@ -720,10 +720,9 @@ impl Client {
     pub async fn resource_report(&self) -> ResourceReport {
         let client = self.memory_report().await;
         let storage = self.persistence_manager.backend().resource_report().await;
-        let transport = {
-            let guard = self.transport.lock().await;
-            guard.as_ref().and_then(|t| t.resource_report())
-        };
+        // Clone out first so the report callback runs without the lock held.
+        let transport = self.transport.lock().await.clone();
+        let transport = transport.as_ref().and_then(|t| t.resource_report());
         let http = self.http_client.resource_report();
         let alloc = self.alloc_meter.get().map(|m| m.snapshot());
         ResourceReport {
@@ -1038,6 +1037,50 @@ mod raw_node_tests {
         assert!(client.raw_node_forwarding_enabled());
         drop(second);
         assert!(!client.raw_node_forwarding_enabled());
+    }
+}
+
+#[cfg(test)]
+mod resource_report_transport_tests {
+    use async_trait::async_trait;
+    use std::sync::{Arc, Weak};
+
+    use super::Client;
+
+    struct ReenteringTransport {
+        client: Weak<Client>,
+    }
+
+    #[async_trait]
+    impl crate::transport::Transport for ReenteringTransport {
+        async fn send(&self, _data: bytes::Bytes) -> Result<(), crate::transport::TransportError> {
+            unreachable!()
+        }
+
+        async fn disconnect(&self) {}
+
+        fn resource_report(&self) -> Option<wacore::stats::TransportResourceReport> {
+            if let Some(client) = self.client.upgrade() {
+                assert!(
+                    client.transport.try_lock().is_some(),
+                    "callback ran under the client.transport lock"
+                );
+            }
+            Some(wacore::stats::TransportResourceReport::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn resource_report_callback_runs_without_the_transport_lock() {
+        let client = crate::test_utils::create_test_client().await;
+        let transport: Arc<dyn crate::transport::Transport> = Arc::new(ReenteringTransport {
+            client: Arc::downgrade(&client),
+        });
+        *client.transport.lock().await = Some(transport);
+
+        let report = client.resource_report().await;
+
+        assert!(report.transport.is_some());
     }
 }
 
