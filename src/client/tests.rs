@@ -3914,6 +3914,9 @@ fn client_size_pins_runtime_cache_config_saving() {
     {
         // Count the primary/companion discriminant together with its session handle.
         expected += size_of::<Option<crate::mobile_session::MobileSession>>();
+        // Either reader_drain_owners or mobile_handshake_attempts fits in
+        // existing padding. Together they occupy another aligned word.
+        expected += size_of::<[AtomicU32; 2]>();
     }
     #[cfg(feature = "bench-harness")]
     {
