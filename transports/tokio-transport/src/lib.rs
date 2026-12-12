@@ -324,7 +324,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Transport for WsTranspo
 
     async fn disconnect(&self) {
         let _ = self.shutdown_tx.send(true);
-        if let Some(mut sink) = self.sink.lock().await.take() {
+        // Take the sink in its own statement so the sink guard drops before
+        // the close write. As an `if let` scrutinee the guard temporary
+        // would stay alive across the await, parking concurrent sends and a
+        // second disconnect behind a close the peer may never read.
+        let sink = self.sink.lock().await.take();
+        if let Some(mut sink) = sink {
             let _ = sink
                 .send(Message::close(
                     Some(tokio_websockets::CloseCode::NORMAL_CLOSURE),
@@ -828,6 +833,83 @@ mod tests {
             report.total_bytes(),
             EST_READ_BUFFER_BYTES + EST_WRITE_BUFFER_BYTES + EST_TLS_STATE_BYTES
         );
+    }
+
+    /// A transport over a 1 byte duplex whose peer nobody reads from. A
+    /// masked close frame is longer than the buffer, so the close write
+    /// blocks deterministically mid-frame.
+    fn duplex_transport() -> (Arc<dyn Transport>, WebSocketStream<tokio::io::DuplexStream>) {
+        let (client_io, server_io) = tokio::io::duplex(1);
+        let client_ws = ClientBuilder::new().take_over(client_io);
+        let server_ws = tokio_websockets::ServerBuilder::new().serve(server_io);
+        (from_websocket(client_ws).0, server_ws)
+    }
+
+    fn duplex_raw_peer() -> (Arc<dyn Transport>, tokio::io::DuplexStream) {
+        let (client_io, server_io) = tokio::io::duplex(1);
+        let client_ws = ClientBuilder::new().take_over(client_io);
+        (from_websocket(client_ws).0, server_io)
+    }
+
+    async fn assert_pending<F: Future<Output = ()> + Unpin>(future: &mut F) {
+        std::future::poll_fn(|cx| {
+            assert!(
+                <F as Future>::poll(std::pin::Pin::new(future), cx).is_pending(),
+                "future completed where a blocked write was expected"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+
+    async fn assert_send_closed(transport: &Arc<dyn Transport>) {
+        let error = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            transport.send(Bytes::from_static(b"late")),
+        )
+        .await
+        .expect("send blocked behind the parked close")
+        .unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<TokioTransportError>(),
+            Some(TokioTransportError::SocketClosed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn disconnect_close_write_does_not_hold_the_sink_lock() {
+        const GUARD: std::time::Duration = std::time::Duration::from_secs(5);
+
+        let (transport, _peer) = duplex_transport();
+        let mut close = transport.disconnect();
+        assert_pending(&mut close).await;
+        tokio::time::timeout(GUARD, transport.disconnect())
+            .await
+            .expect("second disconnect blocked behind the parked close");
+        assert_send_closed(&transport).await;
+
+        drop(close);
+        assert_send_closed(&transport).await;
+
+        let (transport, mut peer) = duplex_raw_peer();
+        let mut close = transport.disconnect();
+        assert_pending(&mut close).await;
+        tokio::time::timeout(GUARD, transport.disconnect())
+            .await
+            .expect("second disconnect blocked behind the parked close");
+        let mut frame = Vec::new();
+        let ((), _) = tokio::time::timeout(GUARD, async {
+            tokio::join!(
+                &mut close,
+                tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut frame)
+            )
+        })
+        .await
+        .expect("close never completed after the peer drained");
+        let key = &frame[2..6];
+        assert_eq!(frame.len(), 8, "expected one masked close frame: {frame:?}");
+        assert_eq!(&frame[..2], &[0x88, 0x82]);
+        assert_eq!([frame[6] ^ key[0], frame[7] ^ key[1]], [0x03, 0xE8]);
     }
 
     struct TcpDialer;
