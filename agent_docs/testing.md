@@ -90,6 +90,8 @@ check the compositional property, and explain any changed bound beside the test.
 Do not raise a limit merely to pass CI. Run feature-sensitive client layouts in
 default, plugins/lifecycle and the native feature set printed by xtask. Run the
 32-bit sender-key layout tests on a supported 32-bit target after changing them.
+The client size pin also runs off-PR in `native-platform-smoke.yml`. See the
+[support qualification matrix](support.md) for its scope.
 
 `.github/workflows/binary-size.yml` measures the linked default-feature demo.
 Run `cargo xt ci measure-binary-size --out-dir DIR` and compare with
