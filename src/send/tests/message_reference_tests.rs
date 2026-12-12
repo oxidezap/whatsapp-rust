@@ -1320,3 +1320,89 @@ async fn status_reference_reaction_and_receipts_keep_author_scope() {
         );
     }
 }
+
+#[tokio::test]
+async fn receipt_visibility_reaches_the_wire() {
+    let (client, transport) = crate::test_utils::create_iq_test_client().await;
+    let group: Jid = "120363000000000001@g.us".parse().unwrap();
+    let peer: Jid = "100000000000001@lid".parse().unwrap();
+    let group_info = info(&group, &peer, false);
+    let group_ref = MessageRef::from_info(&group_info).unwrap();
+    client
+        .mark_message_read_with_visibility(&group_ref, crate::ReceiptVisibility::SelfOnly)
+        .await
+        .unwrap();
+    client
+        .mark_message_played_with_visibility(&group_ref, crate::ReceiptVisibility::SelfOnly)
+        .await
+        .unwrap();
+    client.mark_message_read(&group_ref).await.unwrap();
+    client
+        .mark_as_read_with_visibility(
+            &Jid::status_broadcast(),
+            Some(&peer),
+            &["CONTENT_TARGET"],
+            crate::ReceiptVisibility::SelfOnly,
+        )
+        .await
+        .unwrap();
+    let receipts: Vec<_> = transport_nodes(&transport)
+        .into_iter()
+        .filter(|node| node.get().tag == "receipt")
+        .map(|node| {
+            let mut attrs = node.get().attrs();
+            (
+                attrs.optional_jid("to").unwrap(),
+                attrs.optional_string("type").map(|t| t.to_string()),
+                attrs.optional_jid("participant"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        receipts,
+        vec![
+            (group.clone(), Some("read-self".into()), Some(peer.clone())),
+            (
+                group.clone(),
+                Some("played-self".into()),
+                Some(peer.clone())
+            ),
+            (group, Some("read".into()), Some(peer.clone())),
+            (
+                Jid::status_broadcast(),
+                Some("read-self".into()),
+                Some(peer)
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn own_message_refs_are_refused_for_every_visibility() {
+    let (client, _) = crate::test_utils::create_iq_test_client().await;
+    let peer: Jid = "100000000000001@lid".parse().unwrap();
+    let own_info = info(&peer, &peer, true);
+    let own = MessageRef::from_info(&own_info).unwrap();
+    for visibility in [
+        crate::ReceiptVisibility::AccountPrivacy,
+        crate::ReceiptVisibility::Visible,
+        crate::ReceiptVisibility::SelfOnly,
+    ] {
+        assert!(matches!(
+            client
+                .mark_message_read_with_visibility(&own, visibility)
+                .await,
+            Err(crate::ReceiptError::MessageRef(
+                MessageRefError::ExpectedIncoming
+            ))
+        ));
+        assert!(matches!(
+            client
+                .mark_message_played_with_visibility(&own, visibility)
+                .await,
+            Err(crate::ReceiptError::MessageRef(
+                MessageRefError::ExpectedIncoming
+            ))
+        ));
+    }
+}
