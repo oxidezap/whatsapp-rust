@@ -5,6 +5,40 @@ use diesel::sql_types::{BigInt, Binary, Bool, Integer, Nullable, Text};
 use diesel::sqlite::Sqlite;
 
 #[derive(QueryId)]
+pub(crate) struct UpsertReceivedTcToken<'a> {
+    pub jid: &'a str,
+    pub token: &'a [u8],
+    pub token_timestamp: i64,
+    pub device_id: i32,
+    pub updated_at: i64,
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertReceivedTcToken<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertReceivedTcToken<'_> {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        out.push_sql("INSERT INTO tc_tokens (jid, token, token_timestamp, sender_timestamp, device_id, updated_at) VALUES (");
+        out.push_bind_param::<Text, _>(self.jid)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Binary, _>(self.token)?;
+        out.push_sql(", ");
+        out.push_bind_param::<BigInt, _>(&self.token_timestamp)?;
+        out.push_sql(", NULL, ");
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<BigInt, _>(&self.updated_at)?;
+        // A sender-only placeholder accepts the first real token at any timestamp.
+        out.push_sql(
+            ") ON CONFLICT (jid, device_id) DO UPDATE SET \
+             token = excluded.token, token_timestamp = excluded.token_timestamp, \
+             updated_at = excluded.updated_at \
+             WHERE length(tc_tokens.token) = 0 OR excluded.token_timestamp >= tc_tokens.token_timestamp",
+        );
+        Ok(())
+    }
+}
+
+#[derive(QueryId)]
 pub(crate) struct UpsertChatLabel<'a> {
     pub device_id: i32,
     pub label: &'a wacore::types::labels::ChatLabel,
