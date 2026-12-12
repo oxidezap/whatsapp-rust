@@ -7754,6 +7754,183 @@ mod tests {
         );
     }
 
+    /// Exact SKDM recipient devices of the message stanza at `index`.
+    /// Panics on a `<to>` without a `jid`, so a missing attribute cannot
+    /// pass as an omitted recipient.
+    async fn stanza_skdm_targets(
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        index: usize,
+    ) -> Vec<Jid> {
+        let stanza = crate::test_utils::decode_sent_iq(transport, index).await;
+        let stanza = stanza.get();
+        assert_eq!(stanza.tag, "message");
+        assert!(stanza.get_optional_child("enc").is_some(), "enc node");
+        stanza
+            .get_optional_child_by_tag(&["participants"])
+            .expect("SKDM participants node")
+            .get_children_by_tag("to")
+            .map(|to| {
+                assert!(
+                    to.get_optional_child("enc").is_some(),
+                    "every SKDM <to> carries enc"
+                );
+                to.attrs()
+                    .required_jid("jid")
+                    .expect("every SKDM <to> carries a jid")
+            })
+            .collect()
+    }
+
+    /// A fresh client over a backend the seed client populated resolves a
+    /// LID group from the durable rows alone. Client recreation is not a
+    /// physical file reopen: a new client is built over the same SQLite
+    /// backend, with only the original group metadata reinserted.
+    #[tokio::test]
+    async fn reopened_client_sends_lid_group_from_durable_sqlite_rows() {
+        use std::collections::HashSet;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        fn assert_targets(targets: &[Jid], expected: &[Jid]) {
+            let pair = |jids: &[Jid]| (jids.len(), jids.iter().cloned().collect::<HashSet<_>>());
+            assert_eq!(pair(targets), pair(expected), "{targets:?} != {expected:?}");
+        }
+
+        let record = |user: &str, devices: &[u16]| DeviceListRecord {
+            user: user.into(),
+            devices: devices.iter().map(|d| DeviceInfo::new(*d, None)).collect(),
+            timestamp: wacore::time::now_secs(),
+            phash: None,
+            raw_id: None,
+        };
+
+        let fixture = GroupSendFixture::new_lid(4).await;
+        let seed_client = &fixture.client;
+        let seed_pm = &seed_client.persistence_manager;
+        let companion = fixture.add_own_companion(1).await;
+        let group = fixture.group.clone();
+        let own_lid = fixture.own_sending.clone();
+        let backend = seed_pm.backend();
+        let group_info = seed_client
+            .get_group_cache()
+            .get(&group)
+            .await
+            .expect("seed metadata");
+        let member_pns: Vec<String> = group_info
+            .participants
+            .iter()
+            .map(|m| {
+                group_info
+                    .phone_jid_for_lid_user(&m.user)
+                    .expect("mapped")
+                    .user
+                    .to_string()
+            })
+            .collect();
+        let snapshot = seed_pm.get_device_snapshot();
+        let own_pn_user = snapshot.pn.as_ref().expect("own pn").user.to_string();
+
+        let mut records = vec![record(&own_pn_user, &[0, 1])];
+        records.extend(member_pns.iter().map(|pn| record(pn, &[0])));
+        backend
+            .update_device_lists(records)
+            .await
+            .expect("persist PN-keyed lists");
+
+        fixture.send_text("cold").await;
+        let cold = stanza_skdm_targets(&fixture.transport, 0).await;
+        let mut expected_cold: Vec<Jid> = group_info.participants.clone();
+        expected_cold.push(companion.clone());
+        assert_targets(&cold, &expected_cold);
+
+        let rows = seed_pm
+            .get_sender_key_devices(&group.to_string())
+            .await
+            .expect("rows");
+        let marks = crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&rows);
+        for member in &group_info.participants {
+            assert_eq!(
+                marks.device_has_key(&member.user, 0),
+                Some(true),
+                "{member}"
+            );
+        }
+        seed_client
+            .signal_cache
+            .flush(backend.as_ref())
+            .await
+            .expect("flush signal");
+        seed_pm.flush().await.expect("flush device identity");
+        drop(fixture);
+
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(backend).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        for pn in member_pns.iter().chain(std::iter::once(&own_pn_user)) {
+            assert!(
+                client.device_registry_cache.get(pn).await.is_none(),
+                "registry cache starts cold at the persisted PN key {pn}"
+            );
+        }
+        client
+            .get_group_cache()
+            .insert(group.clone(), Arc::clone(&group_info))
+            .await;
+
+        let send = |text: &'static str| {
+            let client = Arc::clone(&client);
+            let transport = Arc::clone(&transport);
+            let group = group.clone();
+            async move {
+                let index = transport.sent_count();
+                client
+                    .send_message(group, wa::Message::text(text))
+                    .await
+                    .expect("group send reaches the wire");
+                stanza_skdm_targets(&transport, index).await
+            }
+        };
+
+        // Cold memo, warm store. Read the memo passively: resolving here
+        // could repopulate a missing memo and prime the stable send.
+        let targets = send("cold memo").await;
+        assert_targets(&targets, std::slice::from_ref(&companion));
+        let memo = client
+            .group_devices_memo
+            .get(&group)
+            .await
+            .expect("memo stored by the first send");
+        let mut expected_resolved = expected_cold.clone();
+        expected_resolved.push(own_lid.clone());
+        assert_targets(memo.devices.devices(), &expected_resolved);
+
+        let before = client.device_memo_stats();
+        let targets = send("stable").await;
+        assert_targets(&targets, std::slice::from_ref(&companion));
+        let window = client.device_memo_stats().since(&before);
+        assert_eq!(window.group_devices.hits, 1, "{window}");
+        assert_eq!(window.skdm_targets.hits, 1, "{window}");
+
+        // One member gains a paired device. Only that device and the
+        // companion are targeted; stable peers are not retransmitted to.
+        let changed_device = group_info.participants[0].with_device(1);
+        client
+            .update_device_list(record(&member_pns[0], &[0, 1]))
+            .await
+            .expect("persist change");
+        crate::test_utils::seed_peer_session(&client, &changed_device).await;
+        let targets = send("changed member").await;
+        assert_targets(&targets, &[changed_device, companion.clone()]);
+
+        let targets = send("settled").await;
+        assert_targets(&targets, std::slice::from_ref(&companion));
+        let before = client.device_memo_stats();
+        let targets = send("stable again").await;
+        assert_targets(&targets, std::slice::from_ref(&companion));
+        let window = client.device_memo_stats().since(&before);
+        assert_eq!(window.group_devices.hits, 1, "{window}");
+        assert_eq!(window.skdm_targets.hits, 1, "{window}");
+    }
+
     /// The server-paced shape: the client receives from the group and answers,
     /// which is what a group bot does and what the external profile's harness
     /// drove. If handling an inbound message writes device topology, a memo
