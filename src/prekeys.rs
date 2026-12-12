@@ -43,6 +43,11 @@ const COLD_IDENTITY_BATCH_SIZE: usize = 100;
 /// the refresh that asked for it to reach that member.
 const PARKED_IDENTITY_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Cover a burst of group sends while limiting how long a recovered
+/// contact can go without a fresh single lookup. Batches always retry.
+const GROUP_IDENTITY_MISS_TTL: std::time::Duration = std::time::Duration::from_secs(60);
+const GROUP_IDENTITY_MISS_CAPACITY: u64 = 1024;
+
 /// Total time a group refresh may spend on speculative identity batches,
 /// admission included, before falling through to the per-member path. The
 /// batch is an optimization over lookups that still run afterwards, so a
@@ -273,6 +278,16 @@ pub(crate) struct AdvBootstrapRegistry {
     /// them. Taken once; a primary-identity change for that account (or
     /// its alias) since the batch, or the TTL, discards them.
     parked: std::sync::Mutex<std::collections::HashMap<Jid, ParkedIdentityKey>>,
+    group_misses: std::sync::OnceLock<Box<GroupIdentityMisses>>,
+}
+
+type GroupIdentityMisses = crate::portable_cache::SyncTtlCache<Jid, GroupIdentityMiss>;
+
+#[derive(Clone, Copy)]
+struct GroupIdentityMiss {
+    generation: u64,
+    primary_epoch: u64,
+    mapping_epoch: u64,
 }
 
 struct ParkedIdentityKey {
@@ -290,6 +305,7 @@ impl Default for AdvBootstrapRegistry {
             flights: Default::default(),
             queries: async_lock::Semaphore::new(ADV_BOOTSTRAP_CONCURRENCY),
             parked: Default::default(),
+            group_misses: Default::default(),
         }
     }
 }
@@ -403,6 +419,10 @@ impl AdvBootstrapRegistry {
         let parked = self.parked.lock().unwrap_or_else(|p| p.into_inner());
         size_of::<Self>()
             + 2 * size_of::<usize>()
+            + self.group_misses.get().map_or(0, |misses| {
+                size_of::<GroupIdentityMisses>()
+                    + misses.memory_stats(|jid, _| jid.heap_bytes()).bytes as usize
+            })
             + wacore::stats::hash_table_bytes(
                 flights.capacity(),
                 size_of::<((u64, Jid), Arc<AdvBootstrapFlight>)>(),
@@ -676,7 +696,7 @@ fn is_missing_primary(error: &AdvIdentityQueryError) -> bool {
 /// an identity-query fallback. Authentication failures, throttling and
 /// server faults keep their verdict instead.
 fn bundle_query_fallback(error: &AdvIdentityQueryError) -> bool {
-    is_missing_primary(error)
+    bundle_query_refused(error)
         || matches!(
             error,
             AdvIdentityQueryError::Iq(iq)
@@ -684,7 +704,18 @@ fn bundle_query_fallback(error: &AdvIdentityQueryError) -> bool {
                     **iq,
                     crate::request::IqError::ParseError(_)
                         | crate::request::IqError::UnexpectedResponseType { .. }
-                        | crate::request::IqError::ServerError {
+                )
+        )
+}
+
+fn bundle_query_refused(error: &AdvIdentityQueryError) -> bool {
+    is_missing_primary(error)
+        || matches!(
+            error,
+            AdvIdentityQueryError::Iq(iq)
+                if matches!(
+                    **iq,
+                    crate::request::IqError::ServerError {
                             code: 400 | 403 | 404 | 406,
                             backoff: None,
                             ..
@@ -783,6 +814,54 @@ impl Client {
         self.inbound_queues().adv_bootstrap()
     }
 
+    /// Consult misses before claiming a shared flight. A retry or incoming
+    /// message joining a group flight must never inherit a cached rejection.
+    async fn group_identity_missing(&self, primary: &Jid, generation: u64) -> bool {
+        let registry = self.adv_bootstrap();
+        let Some(miss) = registry
+            .group_misses
+            .get()
+            .and_then(|cache| cache.with(|entries| entries.get(primary).copied()))
+        else {
+            return false;
+        };
+        let alias = self.device_list_identity_alias(primary).await;
+        let users =
+            std::iter::once(primary.user.as_str()).chain(alias.iter().map(|jid| jid.user.as_str()));
+        let target = alias.as_ref().filter(|jid| jid.is_lid()).unwrap_or(primary);
+        miss.generation == generation
+            && self
+                .lid_pn_cache
+                .identity_continuity
+                .unchanged_for(Some(miss.mapping_epoch), users.clone())
+            && self
+                .signal_cache
+                .identity_continuity
+                .unchanged_primary_for(Some(miss.primary_epoch), users)
+            && registry
+                .parked_identity_epoch(target, generation, self.runtime.monotonic_time())
+                .is_none()
+    }
+
+    fn remember_group_identity_miss(&self, primary: &Jid, miss: GroupIdentityMiss) {
+        self.adv_bootstrap()
+            .group_misses
+            .get_or_init(|| {
+                Box::new(
+                    GroupIdentityMisses::new(
+                        GROUP_IDENTITY_MISS_CAPACITY,
+                        Some(GROUP_IDENTITY_MISS_TTL),
+                    )
+                    .on_runtime(&self.runtime),
+                )
+            })
+            .with(|entries| {
+                entries.remove(primary);
+                entries.prune_expired_if_full();
+                entries.insert_absent(primary.clone(), miss);
+            });
+    }
+
     /// Read a fresh, signed primary key without publishing a trust change.
     pub(crate) async fn fetch_adv_account_identity(
         &self,
@@ -831,6 +910,7 @@ impl Client {
     async fn query_account_identity_key(
         &self,
         primary: &Jid,
+        group: Option<GroupIdentityMiss>,
     ) -> Result<QueriedAccountIdentity, AdvIdentityQueryError> {
         if let Some(queried) = self.take_parked_account_identity(primary).await {
             return Ok(queried);
@@ -851,6 +931,12 @@ impl Client {
                             parked_epoch,
                         }),
                         Err(fallback) => {
+                            if let Some(miss) = group
+                                && is_missing_primary(&fallback)
+                                && bundle_query_refused(&error)
+                            {
+                                self.remember_group_identity_miss(primary, miss);
+                            }
                             log::debug!(
                                 "identity-query fallback for {} also failed: {fallback:?}; \
                                  returning its verdict over the bundle error {error:?}",
@@ -1346,7 +1432,7 @@ impl Client {
                         // concurrent sends, not just within this call; the
                         // per-call buffer below only caps this call's fan-in.
                         let _query = self.adv_bootstrap().queries.acquire().await;
-                        let result = self.query_account_identity_key(&primary).await;
+                        let result = self.query_account_identity_key(&primary, None).await;
                         (primary, result)
                     })
                     .buffer_unordered(ADV_BOOTSTRAP_CONCURRENCY)
@@ -1567,6 +1653,15 @@ impl Client {
         &self,
         jid: &Jid,
     ) -> Result<[u8; 32], AdvBootstrapError> {
+        self.ensure_adv_account_identity_for_refresh(jid, false)
+            .await
+    }
+
+    pub(crate) async fn ensure_adv_account_identity_for_refresh(
+        &self,
+        jid: &Jid,
+        group_refresh: bool,
+    ) -> Result<[u8; 32], AdvBootstrapError> {
         use wacore::types::jid::JidExt;
         let generation = self.connection_generation.load(Ordering::Acquire);
         let shutdown = self.connection_shutdown_signal();
@@ -1585,12 +1680,25 @@ impl Client {
                 if let Some(identity) = cached {
                     return Ok(identity);
                 }
+                // Installing the first key does not change its retirement
+                // epoch. Keep the primary lock through the miss decision.
+                if group_refresh && self.group_identity_missing(&primary, generation).await {
+                    ensure_adv_bootstrap_scope(&self.connection_generation, generation, &shutdown)?;
+                    return Err(AdvBootstrapError::Query(
+                        AdvPrimaryBundleError::Missing.into(),
+                    ));
+                }
             }
             loop {
                 match self.adv_bootstrap().claim(generation, &primary) {
                     Ok(lease) => {
                         let result = self
-                            .bootstrap_adv_account_identity(&primary, generation, &shutdown)
+                            .bootstrap_adv_account_identity(
+                                &primary,
+                                generation,
+                                &shutdown,
+                                group_refresh,
+                            )
                             .await
                             .map_err(Arc::new);
                         ensure_adv_bootstrap_scope(
@@ -1640,6 +1748,7 @@ impl Client {
         primary: &Jid,
         generation: u64,
         shutdown: &wacore::runtime::ShutdownSignal,
+        group_refresh: bool,
     ) -> Result<[u8; 32], AdvBootstrapError> {
         use wacore::types::jid::JidExt;
         let query = self.adv_bootstrap().queries.acquire().await;
@@ -1652,7 +1761,21 @@ impl Client {
             return Ok(identity);
         }
         let epoch = self.signal_cache.identity_continuity.primary_snapshot();
-        let queried = self.query_account_identity_key(primary).await?;
+        // Snapshot before either IQ. A mapping learned during the final
+        // refusal must not be mistaken for an alias we already queried.
+        let group = if group_refresh && let Some(primary_epoch) = epoch {
+            self.lid_pn_cache
+                .identity_continuity
+                .snapshot()
+                .map(|mapping_epoch| GroupIdentityMiss {
+                    generation,
+                    primary_epoch,
+                    mapping_epoch,
+                })
+        } else {
+            None
+        };
+        let queried = self.query_account_identity_key(primary, group).await?;
         let key = queried.key;
         let queried_alias = queried.alias;
         let epoch = queried.parked_epoch.unwrap_or(epoch);

@@ -3160,7 +3160,10 @@ impl Client {
         };
         let identity = match cached {
             Ok(Some(identity)) => Ok(identity),
-            Ok(None) => self.ensure_adv_account_identity(&user).await,
+            Ok(None) => {
+                self.ensure_adv_account_identity_for_refresh(&user, mode.is_group())
+                    .await
+            }
             Err(error) => Err(error),
         };
         let prepared = match identity {

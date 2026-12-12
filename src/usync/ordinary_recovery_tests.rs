@@ -3763,6 +3763,35 @@ async fn group_refresh_anchor_lookups_overlap_and_keep_the_unavailable_members_d
 }
 
 #[tokio::test]
+async fn group_refresh_reuses_only_a_definitive_missing_identity() {
+    let (client, transport) = create_iq_test_client().await;
+    let cold = Jid::lid("100000000000410");
+    let response = migration_response(&cold);
+    for _ in 0..2 {
+        let prepare = client
+            .prepare_device_list_identities(&response, DeviceListApplyMode::StrictGroupRefresh);
+        tokio::pin!(prepare);
+        loop {
+            tokio::select! {
+                result = &mut prepare => {
+                    assert!(matches!(result.unwrap().as_slice(), [(_, PreparedAccountIdentity::Rejected)]));
+                    break;
+                }
+                iq = decode_sent_iq(&transport, transport.sent_count()) => {
+                    let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+                    answer_iq(&client, &id, &NodeBuilder::new("iq")
+                        .attr("type", "error")
+                        .children([NodeBuilder::new("error").attr("code", "400").build()])
+                        .build()).await;
+                }
+            }
+        }
+    }
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
 async fn group_refresh_anchor_request_errors_and_strict_missing_bundles_abort_publication() {
     for mode in [
         DeviceListApplyMode::GroupRefresh,
