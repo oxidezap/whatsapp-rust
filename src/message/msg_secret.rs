@@ -284,34 +284,90 @@ impl Client {
         }
     }
 
+    /// Whether a secret edit was authored inside its processing window
+    /// (AB-prop duration, newsletter fixed, note-to-self forever exempt).
+    async fn secret_edit_within_window(&self, info: &MessageInfo, parent_ts: i64) -> bool {
+        let chat = &info.source.chat;
+        let note_to_self = {
+            let device = self.persistence_manager.get_device_snapshot();
+            [device.pn.as_ref(), device.lid.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|own| edit_revoke::same_user(own, chat))
+        };
+        let (window, note_to_self_forever) = self.edit_window(chat, note_to_self).await;
+        let edit_ts = info.timestamp.as_secs();
+        if !note_to_self_forever && edit_ts >= parent_ts.saturating_add(window) {
+            log::debug!(
+                "[msg:{}] secret edit authored outside the {window}s window (editTs={edit_ts}, parentTs={parent_ts}); dropping",
+                info.id
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Outlined: the own-identity snapshot and verdict setup belong to
+    /// the rare secret-edit candidate, not the materialization frame
+    /// every secret envelope carries.
+    #[inline(never)]
+    fn secret_edit_validated(
+        &self,
+        msg: &wa::Message,
+        inner: &wa::Message,
+        info: &MessageInfo,
+        sender_alt: Option<&Jid>,
+    ) -> bool {
+        let device = self.persistence_manager.get_device_snapshot();
+        matches!(
+            edit_revoke::secret_edit_verdict(
+                msg,
+                inner,
+                info,
+                sender_alt,
+                [device.pn.as_ref(), device.lid.as_ref()],
+            ),
+            edit_revoke::SecretEditVerdict::Validated
+        )
+    }
+
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.decrypt_secret", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), msg_id = %info.id)))]
-    pub(crate) async fn maybe_decrypt_secret_encrypted_message(
+    pub(super) async fn decrypt_secret_envelope(
         self: &Arc<Self>,
         msg: &wa::Message,
         info: &Arc<MessageInfo>,
-    ) -> Option<wa::Message> {
+        env: crate::features::message_edit::SecretEncrypted<'_>,
+    ) -> Result<Option<wa::Message>, edit_revoke::RejectReason> {
         use crate::features::message_edit::{self, SecretEncKind};
 
-        let env = message_edit::extract_secret_encrypted(msg)?;
-        let target_id = env.target_id()?;
+        let Some(target_id) = env.target_id() else {
+            return Ok(None);
+        };
 
-        let my_jid = self.own_jid_for_secret_encrypted(info).await?;
+        let Some(my_jid) = self.own_jid_for_secret_encrypted(info).await else {
+            return Ok(None);
+        };
         let original_sender = match env.original_sender_for_dispatch(
             info.source.is_from_me,
             &info.source.sender,
             &my_jid,
         ) {
             Ok(jid) => jid,
-            Err(_) => return None,
+            Err(_) => return Ok(None),
         };
 
         let backend = self.persistence_manager.backend();
         let chat_for_lookup = info.source.chat.to_non_ad_string();
         let original_sender_str = original_sender.to_non_ad_string();
-        let fallback_original_sender = self
-            .alternate_msg_secret_jid(&backend, &original_sender)
-            .await
-            .unwrap_or_default();
+        let needs_alias =
+            env.kind == SecretEncKind::MessageEdit && edit_revoke::needs_group_alias(info);
+        let fallback_original_sender = if needs_alias {
+            self.known_history_recipient_alias(&original_sender).await
+        } else {
+            self.alternate_msg_secret_jid(&original_sender)
+                .await
+                .unwrap_or_default()
+        };
 
         // Look up the secret AND the parent's event time (for the edit window
         // check below): write-behind buffer first (a not-yet-flushed capture
@@ -389,17 +445,22 @@ impl Client {
                     .await
                 {
                     Some(found) => (found.secret.to_vec(), found.message_ts_or_zero()),
-                    None => return None,
+                    None => return Ok(None),
                 }
             }
         };
 
-        let fallback_editor = match info.source.sender_alt.clone() {
-            Some(jid) => Some(jid),
-            None => self
-                .alternate_msg_secret_jid(&backend, &info.source.sender)
+        let cached_editor;
+        let fallback_editor = if let Some(alt) = &info.source.sender_alt {
+            Some(alt)
+        } else if needs_alias {
+            fallback_original_sender.as_ref()
+        } else {
+            cached_editor = self
+                .alternate_msg_secret_jid(&info.source.sender)
                 .await
-                .unwrap_or_default(),
+                .unwrap_or_default();
+            cached_editor.as_ref()
         };
 
         let mut inner = match message_edit::decrypt_secret_encrypted(
@@ -432,7 +493,7 @@ impl Client {
                 }
 
                 if decrypted.is_none()
-                    && let Some(fallback_editor) = fallback_editor.as_ref()
+                    && let Some(fallback_editor) = fallback_editor
                 {
                     match message_edit::decrypt_secret_encrypted(
                         env.enc_payload,
@@ -450,7 +511,7 @@ impl Client {
 
                 if decrypted.is_none()
                     && let (Some(fallback_original), Some(fallback_editor)) =
-                        (fallback_original_sender.as_ref(), fallback_editor.as_ref())
+                        (fallback_original_sender.as_ref(), fallback_editor)
                 {
                     match message_edit::decrypt_secret_encrypted(
                         env.enc_payload,
@@ -474,7 +535,7 @@ impl Client {
                             info.id,
                             env.kind
                         );
-                        return None;
+                        return Ok(None);
                     }
                 }
             }
@@ -508,23 +569,44 @@ impl Client {
         }
 
         // Mirror WA Web `ProcessEditProtocolMsgs`: drop a MESSAGE_EDIT authored
-        // outside the parent's edit-processing window (editTs >= parentTs + 20m).
-        // The check is on authored time, not "now", so a validly-authored edit
-        // still applies after an offline delivery gap. Only enforceable when we
-        // know the parent's event time; resolver-supplied secrets carry none
-        // (parent_ts == 0), so we stay permissive there.
+        // outside the parent's edit-processing window. The window is the
+        // `message_edit_window_duration_seconds` AB prop (1200s fallback, 30d
+        // for newsletters), exempting note-to-self when its forever prop is
+        // on. The check is on authored time, not "now", so a validly-authored
+        // edit still applies after an offline delivery gap. Only enforceable
+        // when we know the parent's event time; resolver-supplied secrets
+        // carry none (parent_ts == 0), so we stay permissive there.
         if env.kind == SecretEncKind::MessageEdit && parent_ts > 0 {
-            let edit_ts = info.timestamp.as_secs();
-            if edit_ts >= parent_ts + wacore::msg_secret::EDIT_PROCESSING_WINDOW_SECS {
-                log::debug!(
-                    "[msg:{}] secret edit authored outside the {}s window (editTs={edit_ts}, parentTs={parent_ts}); dropping",
-                    info.id,
-                    wacore::msg_secret::EDIT_PROCESSING_WINDOW_SECS
-                );
-                return None;
+            // Type-erased box, as in dispatch authorization: a concrete
+            // `Pin<Box<F>>` poll would inline the AB-prop snapshot state
+            // machine into this materialization frame. `BoxFuture`
+            // keeps the `Send` bound off wasm32, where it cannot hold.
+            let within_window: wacore::runtime::BoxFuture<'_, bool> =
+                Box::pin(self.secret_edit_within_window(info, parent_ts));
+            if !within_window.await {
+                return Err(edit_revoke::RejectReason::OutsideWindow);
             }
         }
 
+        // Check the original shape before rewrapping can strip a conflicting
+        // wrapper and before a replacement becomes visible to the next edit.
+        if env.kind == SecretEncKind::MessageEdit {
+            let sender_alt = if needs_alias {
+                fallback_editor
+            } else {
+                info.source.sender_alt.as_ref()
+            };
+            if !self.secret_edit_validated(msg, &inner, info, sender_alt) {
+                return Err(edit_revoke::RejectReason::DivergentSecretEdit);
+            }
+            if !inner
+                .protocol_message
+                .as_option()
+                .is_some_and(|p| p.edited_message.is_set())
+            {
+                return Err(edit_revoke::RejectReason::MissingEditContent);
+            }
+        }
         if let Some(secret_bytes) = inner
             .message_context_info
             .as_option()
@@ -545,7 +627,7 @@ impl Client {
                 SecretEncKind::EncComment => (
                     info.id.as_str(),
                     &info.source.sender,
-                    fallback_editor.as_ref(),
+                    fallback_editor,
                     wacore::msg_secret::RetentionClass::Text,
                 ),
                 _ => (
@@ -555,10 +637,10 @@ impl Client {
                     wacore::msg_secret::RetentionClass::PollEvent,
                 ),
             };
-            let message_ts = if parent_ts > 0 && env.kind != SecretEncKind::EncComment {
-                u64::try_from(parent_ts).ok()
-            } else {
+            let message_ts = if env.kind == SecretEncKind::EncComment {
                 u64::try_from(info.timestamp.as_secs()).ok()
+            } else {
+                u64::try_from(parent_ts).ok().filter(|ts| *ts > 0)
             };
             // Primary + LID/PN alternate in one batch so both survive together.
             let mut entries = Vec::with_capacity(2);
@@ -588,19 +670,11 @@ impl Client {
         }
 
         if env.kind != SecretEncKind::MessageEdit {
-            return Some(inner);
+            return Ok(Some(inner));
         }
-
-        match message_edit::rewrap_as_legacy_edit(inner) {
-            Some(rewrapped) => Some(rewrapped),
-            None => {
-                log::warn!(
-                    "[msg:{}] decrypted MESSAGE_EDIT missing protocol_message.edited_message",
-                    info.id
-                );
-                None
-            }
-        }
+        message_edit::rewrap_as_legacy_edit(inner)
+            .map(Some)
+            .ok_or(edit_revoke::RejectReason::MissingEditContent)
     }
 
     /// Decrypt and dispatch a `<enc type="msmsg">` bot reply. Looks up the
@@ -791,10 +865,7 @@ impl Client {
         let secret = match store_secret {
             Some(s) => s,
             None => {
-                let alternate = match self
-                    .alternate_msg_secret_jid(&backend, &target_sender)
-                    .await
-                {
+                let alternate = match self.alternate_msg_secret_jid(&target_sender).await {
                     Ok(jid) => jid.map(|j| j.to_non_ad_string()),
                     Err(e) => {
                         // The resolver still gets its chance without the
@@ -1039,9 +1110,8 @@ impl Client {
     /// `lid_pn_mapping` store and retry. Returns `Ok(None)` when no mapping
     /// is known or the alternate row is absent — the caller treats that as
     /// a terminal miss.
-    pub(crate) async fn alternate_msg_secret_jid(
+    async fn alternate_msg_secret_jid(
         &self,
-        _backend: &Arc<dyn crate::store::traits::Backend>,
         primary_sender: &Jid,
     ) -> Result<Option<Jid>, crate::store::error::StoreError> {
         // Cache-aside, like every other LID<->PN question the client asks:
@@ -1053,8 +1123,9 @@ impl Client {
             wacore_binary::Server::Pn => false,
             _ => return Ok(None),
         };
-        let entry = self
-            .get_lid_pn_entry_by_user(&primary_sender.user, is_lid)
+        let InboundWork { work, poll } = self.secret_alias_entry(&primary_sender.user, is_lid);
+        let mut work = std::pin::pin!(work);
+        let entry = std::future::poll_fn(move |cx| poll(work.as_mut(), cx))
             .await
             .map_err(|e| crate::store::error::StoreError::Database(e.into()))?;
         Ok(entry.map(|entry| {
@@ -1066,6 +1137,22 @@ impl Client {
         }))
     }
 
+    // Bind the mapping lookup here so downstream callers share the same
+    // cache-miss code without boxing a future for every secret envelope.
+    #[inline(never)]
+    fn secret_alias_entry<'a>(
+        &'a self,
+        user: &'a str,
+        is_lid: bool,
+    ) -> InboundWork<
+        impl Future<Output = wacore::store::error::Result<Option<crate::lid_pn_cache::LidPnEntry>>> + 'a,
+    > {
+        InboundWork {
+            work: self.get_lid_pn_entry_by_user(user, is_lid),
+            poll: Future::poll,
+        }
+    }
+
     async fn alternate_msg_secret_lookup(
         &self,
         backend: &Arc<dyn crate::store::traits::Backend>,
@@ -1073,10 +1160,7 @@ impl Client {
         primary_sender: &Jid,
         target_id: &str,
     ) -> Result<Option<Vec<u8>>, crate::store::error::StoreError> {
-        let Some(alternate) = self
-            .alternate_msg_secret_jid(backend, primary_sender)
-            .await?
-        else {
+        let Some(alternate) = self.alternate_msg_secret_jid(primary_sender).await? else {
             return Ok(None);
         };
         let alternate_str = alternate.to_non_ad_string();
@@ -1164,7 +1248,7 @@ impl Client {
             Some(s) => s,
             None => {
                 let alternate = self
-                    .alternate_msg_secret_jid(&backend, &author)
+                    .alternate_msg_secret_jid(&author)
                     .await
                     .ok()
                     .flatten()

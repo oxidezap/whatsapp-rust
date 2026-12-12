@@ -3427,35 +3427,6 @@ impl Client {
         slot: PlaintextSlot<'_>,
         info: &Arc<MessageInfo>,
     ) -> Result<PlaintextHandleOutcome, PlaintextHandleError> {
-        let origin = raw_pending::DeliveryOrigin {
-            stanza: slot.producer,
-            position: slot.index,
-        };
-        let mut future = std::pin::pin!(self.handle_decrypted_plaintext_retained(
-            enc_type,
-            padded_plaintext,
-            padding_version,
-            slot,
-            info,
-        ));
-        let result = std::future::poll_fn(|cx| poll_inbound_phase(future.as_mut(), cx)).await;
-        if result.as_ref().is_ok_and(|outcome| !outcome.dispatched) {
-            // Successful protocol-only processing has no consumer delivery.
-            // Recoverable errors and cancellation keep raw ownership; the
-            // terminal padding/decode checks release only their rejected slot.
-            self.finish_retained_raw(origin);
-        }
-        result
-    }
-
-    async fn handle_decrypted_plaintext_retained(
-        self: &Arc<Self>,
-        enc_type: &'static str,
-        padded_plaintext: bytes::Bytes,
-        padding_version: u8,
-        slot: PlaintextSlot<'_>,
-        info: &Arc<MessageInfo>,
-    ) -> Result<PlaintextHandleOutcome, PlaintextHandleError> {
         let PlaintextSlot {
             index: enc_index,
             annotations,
@@ -3703,6 +3674,9 @@ impl Client {
                 "[msg:{}] Skipping event dispatch for sender key distribution message",
                 ObservedId::new(info.id.as_str())
             );
+            // This protocol-only slot never enters the commit path. Failed or
+            // canceled processing leaves its retained plaintext for replay.
+            self.finish_retained_raw(origin);
             Ok(PlaintextHandleOutcome {
                 skdm_only: true,
                 ..Default::default()
@@ -3714,7 +3688,14 @@ impl Client {
             let producer = self
                 .inbound_journal_enabled()
                 .then(|| DispatchKey::new(stanza_origin));
-            let pre_decrypted = match self.probe_message_dispatch(info, &msg, producer).await {
+            let (delivered, commit_state) = match self
+                .probe_message_dispatch(info, &msg, producer)
+                .await
+            {
+                ProbeOutcome::Rejected => {
+                    self.drop_rejected_edit_revoke(info, Some(origin), receipt.as_ref());
+                    (true, Some(InboundCommitState::Durable))
+                }
                 ProbeOutcome::Suppress { decrypted } => {
                     // The event is a duplicate; the message secret it carries may not
                     // be. Capture is write-behind and can drop an entry when its
@@ -3731,37 +3712,59 @@ impl Client {
                     // survived replays instead of being acked, which dispatches the
                     // message again: that is the documented at-least-once shape, not a
                     // suppression, so it is not counted as one.
-                    let (replayed, commit_state) =
-                        if self.inbound_journal_enabled() && carrier.is_some() {
-                            // A consumer claim does not prove that this raw occurrence
-                            // is stored. Commit it directly instead of recursively
-                            // replaying the raw entry that is currently being prepared.
-                            let state = self
-                                .commit_or_batch_pending(
-                                    raw_pending::PendingDelivery {
-                                        item: wacore::types::events::InboundMessage::builder()
-                                            .message(decrypted.unwrap_or_else(|| Arc::new(msg)))
-                                            .info(Arc::clone(info))
-                                            .build(),
-                                        carrier,
-                                        origin: Some(raw_pending::DeliveryOrigin {
-                                            stanza: stanza_origin,
-                                            position: enc_index,
-                                        }),
-                                        retention: None,
-                                        receipt: receipt.clone(),
-                                        storage_sender: None,
-                                        consumer_claimed: true,
-                                    },
-                                    app_state_key_share_job.is_some(),
-                                )
-                                .await;
-                            (matches!(state, InboundCommitState::Durable), Some(state))
-                        } else if receipt.as_ref().is_some_and(|scope| scope.defer()) {
-                            (false, None)
-                        } else {
-                            (self.ack_or_replay_to_hook(info).await, None)
-                        };
+                    let (replayed, commit_state) = if self.inbound_journal_enabled()
+                        && carrier.is_some()
+                    {
+                        // A consumer claim does not prove that this raw occurrence
+                        // is stored. Commit it directly instead of recursively
+                        // replaying the raw entry that is currently being prepared.
+                        match self
+                            .establish_edit_origin(&msg, decrypted.as_deref(), info)
+                            .await
+                        {
+                            Ok(edit_origin) => {
+                                let state = self
+                                    .commit_or_batch_pending(
+                                        raw_pending::PendingDelivery {
+                                            item: wacore::types::events::InboundMessage::builder()
+                                                .message(decrypted.unwrap_or_else(|| Arc::new(msg)))
+                                                .info(Arc::clone(info))
+                                                .maybe_edit_origin(edit_origin)
+                                                .build(),
+                                            carrier,
+                                            origin: Some(origin),
+                                            retention: None,
+                                            receipt: receipt.clone(),
+                                            storage_sender: None,
+                                            consumer_claimed: true,
+                                            receipt_pending: false,
+                                        },
+                                        app_state_key_share_job.is_some(),
+                                    )
+                                    .await;
+                                (matches!(state, InboundCommitState::Durable), Some(state))
+                            }
+                            // The same verdict live dispatch drops on:
+                            // this occurrence must not reach the journal
+                            // under a provenance it never established.
+                            Err(reason) => {
+                                log::debug!(
+                                    "[msg:{}] dropping suppressed duplicate edit/revoke rejected on establishment: {reason:?}",
+                                    info.id
+                                );
+                                self.drop_rejected_edit_revoke(
+                                    info,
+                                    Some(origin),
+                                    receipt.as_ref(),
+                                );
+                                (false, None)
+                            }
+                        }
+                    } else if receipt.as_ref().is_some_and(|scope| scope.defer()) {
+                        (false, None)
+                    } else {
+                        (self.ack_or_replay_to_hook(info).await, None)
+                    };
                     if !replayed {
                         self.duplicate_dispatch_suppressed
                             .fetch_add(1, Ordering::Relaxed);
@@ -3771,73 +3774,35 @@ impl Client {
                             ObservedId::new(info.id.as_str())
                         );
                     }
-                    // The event is a duplicate; the key share is not. Our phone asking
-                    // again is what it does when it did not get the keys, so the first
-                    // delivery's send having been scheduled is no reason to skip this
-                    // one. Sending them twice costs a stanza; not sending them leaves
-                    // the requester without app-state keys until it changes request id.
-                    if let Some((requester, request)) = app_state_key_share_job {
-                        match commit_state {
-                            Some(InboundCommitState::Durable | InboundCommitState::Buffered)
-                            | None => {
-                                self.schedule_app_state_sync_key_share(requester, request, None);
-                            }
-                            Some(InboundCommitState::Deferred(Some(ticket))) => {
-                                self.schedule_app_state_sync_key_share(
-                                    requester,
-                                    request,
-                                    Some(ticket),
-                                );
-                            }
-                            Some(
-                                InboundCommitState::Deferred(None) | InboundCommitState::Failed,
-                            ) => {
-                                warn!(
-                                    "[msg:{}] Deferring app-state key-share until durable retry",
-                                    ObservedId::new(info.id.as_str())
-                                );
-                            }
-                        }
-                    }
-                    return Ok(PlaintextHandleOutcome {
-                        dispatched: true,
-                        delivered: replayed,
-                        ..Default::default()
-                    });
+                    (replayed, commit_state)
                 }
-                ProbeOutcome::Proceed { decrypted } => decrypted,
+                ProbeOutcome::Proceed { decrypted } => {
+                    let state = self
+                        .dispatch_shared_message_with_carrier(
+                            Arc::new(msg),
+                            info,
+                            app_state_key_share_job.is_some(),
+                            decrypted,
+                            carrier,
+                            (Some(origin), receipt),
+                        )
+                        .await;
+                    (matches!(state, InboundCommitState::Durable), Some(state))
+                }
             };
-            // Only messages entering dispatch need an outer message Arc. Avoid
-            // that allocation for SKDM carriers and suppressed resends; dispatch
-            // still carries the event's final handle rather than a Message.
-            let commit_state = self
-                .dispatch_shared_message_with_carrier(
-                    Arc::new(msg),
-                    info,
-                    app_state_key_share_job.is_some(),
-                    pre_decrypted,
-                    carrier,
-                    (
-                        Some(raw_pending::DeliveryOrigin {
-                            stanza: stanza_origin,
-                            position: enc_index,
-                        }),
-                        receipt,
-                    ),
-                )
-                .await;
-            let delivered = matches!(commit_state, InboundCommitState::Durable);
+            // A duplicate message can still be a fresh request for keys the
+            // phone never received. A queued commit must finish before reply.
             if let Some((requester, request)) = app_state_key_share_job {
                 match commit_state {
-                    InboundCommitState::Durable | InboundCommitState::Buffered => {
+                    Some(InboundCommitState::Durable | InboundCommitState::Buffered) | None => {
                         self.schedule_app_state_sync_key_share(requester, request, None);
                     }
-                    InboundCommitState::Deferred(Some(ticket)) => {
+                    Some(InboundCommitState::Deferred(Some(ticket))) => {
                         self.schedule_app_state_sync_key_share(requester, request, Some(ticket));
                     }
-                    InboundCommitState::Deferred(None) | InboundCommitState::Failed => {
+                    Some(InboundCommitState::Deferred(None) | InboundCommitState::Failed) => {
                         warn!(
-                            "[msg:{}] Deferring app-state key-share recovery to the requester's retry because the inbound request was not durable",
+                            "[msg:{}] Deferring app-state key-share until durable retry",
                             ObservedId::new(info.id.as_str())
                         );
                     }

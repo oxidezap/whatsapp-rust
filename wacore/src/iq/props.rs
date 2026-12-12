@@ -752,6 +752,8 @@ pub const WATCHED: &[abprops::AbProp] = &[
     abprops::web::PQ_BATCH_UPLOAD_SIZE,
     abprops::web::PQ_MAX_KEYS_ON_SERVER,
     abprops::web::GROUP_HISTORY_SEND_AFTER_JOIN,
+    abprops::web::MESSAGE_EDIT_WINDOW_DURATION_SECONDS,
+    abprops::web::MESSAGE_YOURSELF_EDIT_WINDOW_IS_FOREVER_ENABLED,
     stale::PRIVACY_TOKEN_ONLY_CHECK_LID,
     stale::PROFILE_PIC_PRIVACY_TOKEN,
 ];

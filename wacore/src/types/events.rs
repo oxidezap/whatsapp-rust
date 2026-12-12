@@ -2,7 +2,7 @@ use crate::stanza::BusinessSubscription;
 use crate::time::Timestamp;
 use crate::types::call::{CallEndedElsewhere, IncomingCall, MissedCall};
 use crate::types::chat_theme::ChatTheme;
-use crate::types::message::MessageInfo;
+use crate::types::message::{MessageEditOrigin, MessageInfo};
 use crate::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use bytes::Bytes;
 use portable_atomic::{AtomicU64, Ordering};
@@ -1608,6 +1608,23 @@ pub struct InboundMessage {
     /// threading link, so it surfaces here. Boxed: rare.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment_target: Option<Box<wa::MessageKey>>,
+    /// Set when `message` is a message edit: whether it was authenticated
+    /// by the parent's message secret or arrived as a legacy protocol edit
+    /// authorized from the envelope. `None` for non-edits, and for an edit
+    /// replayed from a journal row written before this marker existed:
+    /// that origin is unknown, not legacy-authorized, so the consumer
+    /// must not apply it on this marker's say-so.
+    ///
+    /// Legacy edits/revokes are dropped before dispatch when the envelope
+    /// proves them unauthorized (wrong author, admin action outside
+    /// group/newsletter, forwarded, outside the window when the parent
+    /// time is retained). What only a message store can prove remains the
+    /// consumer's obligation before applying one: that the parent exists
+    /// with that author, type and forwarded flag, its exact event time for
+    /// the window when it was not retained here, and the sender's current
+    /// admin standing for an admin edit/revoke.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_origin: Option<MessageEditOrigin>,
 }
 
 impl InboundMessage {
