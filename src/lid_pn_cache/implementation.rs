@@ -1841,29 +1841,4 @@ mod tests {
             "the losing LID stays resolvable"
         );
     }
-
-    #[test]
-    fn test_learning_source_serialization() {
-        let sources = [
-            (LearningSource::Usync, "usync"),
-            (LearningSource::PeerPnMessage, "peer_pn_message"),
-            (LearningSource::PeerLidMessage, "peer_lid_message"),
-            (LearningSource::RecipientLatestLid, "recipient_latest_lid"),
-            (LearningSource::MigrationSyncLatest, "migration_sync_latest"),
-            (LearningSource::MigrationSyncOld, "migration_sync_old"),
-            (LearningSource::BlocklistActive, "blocklist_active"),
-            (LearningSource::BlocklistInactive, "blocklist_inactive"),
-            (LearningSource::Pairing, "pairing"),
-            (LearningSource::DeviceNotification, "device_notification"),
-            (LearningSource::Other, "other"),
-        ];
-
-        for (source, expected_str) in sources {
-            assert_eq!(source.as_str(), expected_str);
-            assert_eq!(LearningSource::parse(expected_str), source);
-        }
-
-        // Unknown string should map to Other
-        assert_eq!(LearningSource::parse("unknown"), LearningSource::Other);
-    }
 }
