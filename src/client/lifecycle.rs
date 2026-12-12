@@ -715,7 +715,9 @@ impl Client {
             #[cfg(test)]
             fail_next_device_list_write: AtomicBool::new(false),
 
-            pending_retries: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            pending_retries: Arc::new(std::sync::Mutex::new(
+                crate::retry::PendingRetries::default(),
+            )),
 
             history_payload_ids: Default::default(),
 

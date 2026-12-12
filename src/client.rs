@@ -2372,7 +2372,7 @@ pub struct Client {
     #[cfg(test)]
     pub(crate) fail_next_device_list_write: AtomicBool,
 
-    pub(crate) pending_retries: Arc<std::sync::Mutex<HashSet<String>>>,
+    pub(crate) pending_retries: Arc<std::sync::Mutex<crate::retry::PendingRetries>>,
 
     /// Message IDs of sent group-history bundles and notices with their
     /// payload kind (see [`crate::retry::HistoryPayloadRegistry`}). Lets
@@ -2412,7 +2412,8 @@ pub struct Client {
 
     /// Per-chat outbound resend rate limiter: bounds the aggregate resend rate
     /// to a chat (the anti-abuse signal) so a PN to LID fan-out cannot storm into
-    /// AccountLocked. Throttled devices still recover via the fresh-SKDM mark.
+    /// AccountLocked. For a found message, admission precedes every repair
+    /// step; a cache miss installs and marks without spending budget.
     pub(crate) resend_rate_limiter: crate::resend_rate_limiter::ResendRateLimiter,
 
     /// Dispatch-once gate for `UndecryptableMessage`: a server resend of a
@@ -3162,6 +3163,13 @@ fn fibonacci_backoff(attempt: u32) -> Duration {
 pub(crate) fn release_after_burst<T: Eq + std::hash::Hash>(set: &mut HashSet<T>) {
     if set.capacity() > 32 && set.len() * 4 < set.capacity() {
         set.shrink_to(set.len() * 2);
+    }
+}
+
+/// [`release_after_burst`] for the coalescing retry table.
+pub(crate) fn release_after_burst_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>) {
+    if map.capacity() > 32 && map.len() * 4 < map.capacity() {
+        map.shrink_to(map.len() * 2);
     }
 }
 

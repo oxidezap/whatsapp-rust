@@ -646,7 +646,7 @@ pub enum PairwiseRetryError {
     #[error("retry message ID must not be empty")]
     MissingMessageId,
     #[error(
-        "retry count {0} must be in 1..{max}",
+        "retry count {0} must be below {max}",
         max = crate::protocol::retry::MAX_RETRY_COUNT
     )]
     InvalidRetryCount(u8),
@@ -782,7 +782,10 @@ where
     if message_id.is_empty() {
         return Err(PairwiseRetryError::MissingMessageId);
     }
-    if !(1..crate::protocol::retry::MAX_RETRY_COUNT).contains(&retry_count) {
+    // `0` is WA Web's missing-attribute count and resends like any other
+    // admitted receipt count; the public retransmission API keeps its own
+    // stricter 1.. check before reaching this builder.
+    if retry_count >= crate::protocol::retry::MAX_RETRY_COUNT {
         return Err(PairwiseRetryError::InvalidRetryCount(retry_count));
     }
     validate_pairwise_retry_route(&destination, &encryption_jid)?;

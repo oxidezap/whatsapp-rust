@@ -2461,7 +2461,7 @@ mod group_retry {
     async fn invalid_retry_identity_is_rejected_before_ratchet_advance() {
         let cases = [
             ("", 1, "message ID"),
-            ("retry-count-zero", 0, "retry count"),
+            ("retry-count-over-max", 255, "retry count"),
             (
                 "retry-count-max",
                 crate::protocol::retry::MAX_RETRY_COUNT,
