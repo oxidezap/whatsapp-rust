@@ -3514,6 +3514,38 @@ impl CallRegistry {
         })
     }
 
+    /// The audio codec this side receives with, as the `<accept>` answer must state it.
+    ///
+    /// The answer tells the caller what to send, so it has to name a codec even when the caller's
+    /// own default is the other one: a peer that hears nothing from this side keeps MLOW on and
+    /// sends its SplitRed redundancy on PT 121, which a standard-Opus receiver can only discard as
+    /// an unexpected payload type. `<accept>` is the one stanza that states the callee's choice, so
+    /// silence in it is not neutral, it is consent to the caller's default.
+    ///
+    /// Keyed on the negotiated RTP profile, not the codec inside it: the escape profile carries
+    /// standard Opus in MLOW's container, so its answer is still [`MediaAudioCodec::Mlow`]: a peer
+    /// that writes native Opus on the same payload type cannot parse those bytes either.
+    ///
+    /// [`MediaAudioCodec::Mlow`]: crate::voip_control::MediaAudioCodec::Mlow
+    #[must_use]
+    pub fn answer_audio_codec(
+        &self,
+        call_id: &str,
+    ) -> Option<crate::voip_control::MediaAudioCodec> {
+        use crate::voip_control::MediaAudioCodec as AudioCodec;
+
+        let format = self
+            .active_calls()
+            .get(call_id)
+            .and_then(|entry| entry.session.audio_format)?;
+        let local_mlow = format.rtp_profile == crate::voip_control::MediaAudioRtpProfile::Mlow;
+        Some(if local_mlow {
+            AudioCodec::Mlow
+        } else {
+            AudioCodec::Opus
+        })
+    }
+
     /// Caller side: deliver what the callee's `<accept>` taught us — the answering device's LID and
     /// the codec its capability selects — so the drive loop applies both before media flows.
     ///
@@ -8372,6 +8404,46 @@ mod tests {
             None,
             "a peer that announced nothing resets nothing"
         );
+    }
+
+    // The `<accept>` answer names the codec this side receives with, whatever the caller's own
+    // default is. Read as a capability query instead, a locally chosen standard-Opus call answers
+    // nothing, and a caller inside the MLOW rollout keeps MLOW on: it sends SplitRed on PT 121 and
+    // every packet is discarded as an unexpected payload type.
+    #[test]
+    fn the_answer_names_the_codec_this_side_receives_with() {
+        use crate::voip_control::MediaAudioCodec as AudioCodec;
+        use crate::voip_control::MediaAudioFormat as AudioFormat;
+
+        let reg = CallRegistry::new();
+        let mut standard_opus = session("OPUS");
+        standard_opus.audio_format = Some(AudioFormat::OPUS_16KHZ_60MS);
+        reg.insert(standard_opus);
+        assert_eq!(
+            reg.answer_audio_codec("OPUS"),
+            Some(AudioCodec::Opus),
+            "a standard-Opus session answers Opus even though the caller's default is MLOW"
+        );
+
+        let mut mlow = session("MLOW");
+        mlow.audio_format = Some(AudioFormat::MLOW_16KHZ_60MS);
+        reg.insert(mlow);
+        assert_eq!(reg.answer_audio_codec("MLOW"), Some(AudioCodec::Mlow));
+
+        // The escape profile carries Opus inside MLOW's container, so the container is what the
+        // answer names: a peer that writes native Opus on the same payload type cannot parse them.
+        let mut escape = session("ESCAPE");
+        escape.audio_format = Some(AudioFormat::OPUS_MLOW_16KHZ_60MS);
+        reg.insert(escape);
+        assert_eq!(reg.answer_audio_codec("ESCAPE"), Some(AudioCodec::Mlow));
+    }
+
+    #[test]
+    fn a_call_with_no_negotiated_format_finds_no_answer() {
+        let reg = CallRegistry::new();
+        reg.insert(session("CID"));
+        assert_eq!(reg.answer_audio_codec("CID"), None);
+        assert_eq!(reg.answer_audio_codec("UNKNOWN"), None);
     }
 
     // A consumer that deliberately configured native Opus must not be dragged back to MLow just
