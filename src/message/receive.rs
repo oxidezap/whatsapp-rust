@@ -3855,10 +3855,10 @@ impl Client {
             // The probe may have already materialized a secret envelope while
             // fingerprinting; hand it to dispatch instead of resolving the
             // parent secret a second time.
-            let pre_decrypted = match self
-                .probe_message_dispatch(info, &msg, Some(DispatchKey::new(stanza_origin)))
-                .await
-            {
+            let producer = self
+                .inbound_journal_enabled()
+                .then(|| DispatchKey::new(stanza_origin));
+            let pre_decrypted = match self.probe_message_dispatch(info, &msg, producer).await {
                 ProbeOutcome::Suppress { decrypted } => {
                     // The event is a duplicate; the message secret it carries may not
                     // be. Capture is write-behind and can drop an entry when its
