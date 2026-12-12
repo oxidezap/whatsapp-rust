@@ -142,6 +142,23 @@ impl<'a> AppStateSettings<'a> {
             .send_app_state_action(&schemas::DISABLE_LINK_PREVIEWS, &[], &value)
             .await
     }
+
+    /// Set "Keep chats archived" for this account and its linked devices.
+    ///
+    /// This changes how new messages affect archived chats. Existing chats
+    /// stay where they are. The incoming
+    /// [`UnarchiveChatsSettingUpdate`] reports the inverse flag.
+    pub async fn set_keep_chats_archived(&self, keep: bool) -> Result<(), AppStateError> {
+        let mut value = wa::SyncActionValue::default();
+        value
+            .unarchive_chats_setting
+            .get_or_insert_default()
+            .unarchive_chats = Some(!keep);
+        value.timestamp = Some(self.client.runtime.wall_time_millis());
+        self.client
+            .send_app_state_action(&schemas::UNARCHIVE_CHATS_SETTING, &[], &value)
+            .await
+    }
 }
 
 impl Client {
@@ -353,6 +370,48 @@ mod tests {
             AppStateDispatchOutcome::Malformed("UnarchiveChatsSettingUpdate")
         );
         assert!(events.is_empty());
+    }
+
+    #[tokio::test]
+    async fn keep_chats_archived_round_trips_the_inverse_wire_flag() {
+        let schema = &schemas::UNARCHIVE_CHATS_SETTING;
+        assert_eq!(schema.collection.as_str(), "regular_low");
+        assert_eq!(schema.version, 4);
+        assert_eq!(schema.value_field, Some("unarchiveChatsSetting"));
+        assert_eq!(schema.module, "WAWebArchiveSettingSync");
+
+        for (keep, unarchive) in [(true, false), (false, true)] {
+            let mutation = capture("regular_low", move |client| async move {
+                client
+                    .app_state_settings()
+                    .set_keep_chats_archived(keep)
+                    .await
+            })
+            .await;
+            assert_eq!(mutation.index, ["setting_unarchiveChats"]);
+            assert_eq!(mutation.operation, wa::syncd_mutation::SyncdOperation::Set);
+            let value = mutation.action_value.as_ref().unwrap();
+            assert_eq!(
+                value
+                    .unarchive_chats_setting
+                    .as_option()
+                    .unwrap()
+                    .unarchive_chats,
+                Some(unarchive)
+            );
+            let (outcome, events) = run(&mutation);
+            assert_eq!(
+                outcome,
+                AppStateDispatchOutcome::Event("UnarchiveChatsSettingUpdate")
+            );
+            assert_eq!(events.len(), 1);
+            let Event::UnarchiveChatsSettingUpdate(update) = &*events[0] else {
+                panic!("expected UnarchiveChatsSettingUpdate");
+            };
+            assert_eq!(update.unarchive_chats, unarchive);
+            assert_eq!(update.action.unarchive_chats, Some(unarchive));
+            assert_eq!(Some(update.timestamp.as_millis()), value.timestamp);
+        }
     }
 
     #[test]
