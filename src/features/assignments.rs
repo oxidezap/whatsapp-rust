@@ -18,7 +18,7 @@ use waproto::whatsapp as wa;
 #[derive(Clone, Serialize, Deserialize)]
 struct Agent {
     name: String,
-    device_id: i32,
+    device_id: Option<i32>,
     deleted: bool,
 }
 
@@ -76,7 +76,7 @@ fn parse(m: &Mutation) -> Option<Change> {
             key.clone(),
             Some(Agent {
                 name: a.name.clone().unwrap_or_default(),
-                device_id: a.device_id.unwrap_or(-1),
+                device_id: a.device_id,
                 deleted: a.is_deleted.unwrap_or_default(),
             }),
         ));
@@ -122,7 +122,7 @@ impl ChatAssignments<'_> {
 
     fn describe(&self, id: &str, a: &Agent) -> BusinessAgent {
         let me = self.0.persistence_manager.get_device_snapshot();
-        let name = if a.device_id == 0 && !me.push_name.is_empty() {
+        let name = if a.device_id == Some(0) && !me.push_name.is_empty() {
             &me.push_name
         } else {
             &a.name
@@ -130,13 +130,13 @@ impl ChatAssignments<'_> {
         BusinessAgent::builder()
             .id(id.to_owned())
             .name(name.clone())
-            .device_id(a.device_id)
+            .maybe_device_id(a.device_id)
             .deleted(a.deleted)
             .is_me(
                 me.pn
                     .as_ref()
                     .or(me.lid.as_ref())
-                    .is_some_and(|jid| i32::from(jid.device) == a.device_id),
+                    .is_some_and(|jid| Some(i32::from(jid.device)) == a.device_id),
             )
             .build()
     }
@@ -270,16 +270,18 @@ impl ChatAssignments<'_> {
             .persistence_manager
             .backend()
             .save_business_directory(&bytes)
-            .await?;
-        if replace {
-            let mut old = live.take().unwrap_or_default();
-            let previous = old.previous.take().unwrap_or_else(|| Box::new(old));
-            *live = Some(Directory {
-                previous: Some(previous),
-                ..Default::default()
-            });
-        }
-        Ok(())
+            .await
+    }
+
+    // Until the cursor commits, reads keep the view it still describes.
+    pub(crate) async fn publish_replacement(&self) {
+        let mut live = self.directory().lock().await;
+        let mut old = live.take().unwrap_or_default();
+        let previous = old.previous.take().unwrap_or_else(|| Box::new(old));
+        *live = Some(Directory {
+            previous: Some(previous),
+            ..Default::default()
+        });
     }
 
     // Diff only after all committed pages have dispatched, including a recovery or 409.
@@ -473,6 +475,9 @@ mod tests {
             .persist(&batch, replace)
             .await
             .unwrap();
+        if replace {
+            client.chat_assignments().publish_replacement().await;
+        }
         let total = batch.len();
         for (n, m) in batch.iter_mut().enumerate() {
             client
@@ -563,7 +568,7 @@ mod tests {
         sync(&client, vec![agent("a", None, true)], false).await;
         let agents = api.agents().await.unwrap();
         assert!(agents[0].deleted);
-        assert_eq!(agents[0].device_id, -1);
+        assert_eq!(agents[0].device_id, None);
         let mut remove = agent("a", None, false);
         remove.operation = SyncdOperation::Remove;
         remove.action_value = None;
@@ -687,6 +692,84 @@ mod tests {
                 .filter(|e| matches!(&***e,Event::DeviceAgentUpdate(a) if a.agent.is_none()))
                 .count(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn uncommitted_replacement_keeps_the_view() {
+        let client = crate::test_utils::create_test_client().await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(peer, Some("a"))],
+            false,
+        )
+        .await;
+        recorder.0.lock().unwrap().clear();
+        // The cursor commit that follows this save fails.
+        api.persist(&[], true).await.unwrap();
+        api.finish_snapshot().await;
+        assert!(recorder.0.lock().unwrap().is_empty());
+        assert!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_rebuild_clears_the_directory() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                chat("peer@s.whatsapp.net", Some("a")),
+            ],
+            false,
+        )
+        .await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let server = async {
+            let request = crate::test_utils::decode_sent_iq(&transport, 0).await;
+            let id = request.get().attrs().optional_string("id").unwrap();
+            let response = crate::client::batch_result(&id, &[("regular", None)]);
+            crate::test_utils::answer_iq(&client, &id, &response).await;
+        };
+        let (result, ()) = tokio::join!(
+            client.process_app_state_sync_task(schemas::WAPatchName::Regular, true),
+            server
+        );
+        result.unwrap();
+        let api = client.chat_assignments();
+        assert!(api.agents().await.unwrap().is_empty());
+        assert!(api.load().await.unwrap().chats.is_empty());
+        assert_eq!(
+            recorder
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| matches!(
+                    &***e,
+                    Event::ChatAssignmentUpdate(_) | Event::DeviceAgentUpdate(_)
+                ))
+                .count(),
+            2
         );
     }
 
