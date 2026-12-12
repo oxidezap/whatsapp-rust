@@ -1088,6 +1088,32 @@ fn download_capacity(downloadable: &dyn Downloadable) -> usize {
 }
 
 struct CancelDownloadOnDrop(Option<DownloadBudget>);
+
+impl CancelDownloadOnDrop {
+    fn for_memory(
+        http: &dyn HttpClient,
+        downloadable: &dyn Downloadable,
+        limits: DownloadLimits,
+    ) -> Result<Self, DownloadPolicyError> {
+        if !limits.is_bounded() {
+            return Ok(Self(None));
+        }
+        if !http.supports_streaming()
+            && !(downloadable.is_encrypted() && http.supports_async_streaming())
+        {
+            return Err(DownloadPolicyError::StreamingRequired);
+        }
+        Ok(Self(Some(DownloadBudget::new(limits))))
+    }
+
+    fn for_attempt(&self, downloadable: &dyn Downloadable) -> ExpectedMediaHashes {
+        ExpectedMediaHashes {
+            budget: self.0.clone(),
+            ..ExpectedMediaHashes::from_downloadable(downloadable)
+        }
+    }
+}
+
 impl Drop for CancelDownloadOnDrop {
     fn drop(&mut self) {
         if let Some(budget) = &self.0 {
@@ -1172,15 +1198,7 @@ impl MediaDownloader {
         downloadable: &dyn Downloadable,
         limits: DownloadLimits,
     ) -> Result<Vec<u8>, MediaDownloadError> {
-        if limits.is_bounded()
-            && !self.http_client.supports_streaming()
-            && !(downloadable.is_encrypted() && self.http_client.supports_async_streaming())
-        {
-            return Err(DownloadPolicyError::StreamingRequired.into());
-        }
-        let budget = limits.is_bounded().then(|| DownloadBudget::new(limits));
-        let _cancel = CancelDownloadOnDrop(budget.clone());
-        let budget = &budget;
+        let download = &CancelDownloadOnDrop::for_memory(&*self.http_client, downloadable, limits)?;
 
         let capacity = limits.plaintext_capacity(download_capacity(downloadable) as u64) as usize;
         download_media_with_retry(
@@ -1195,10 +1213,7 @@ impl MediaDownloader {
                     &self.http_client,
                     &self.runtime,
                     &request,
-                    ExpectedMediaHashes {
-                        budget: budget.clone(),
-                        ..ExpectedMediaHashes::from_downloadable(downloadable)
-                    },
+                    download.for_attempt(downloadable),
                     capacity,
                 )
                 .await
@@ -1238,8 +1253,7 @@ impl MediaDownloader {
             .into());
         }
         let budget = limits.is_bounded().then(|| DownloadBudget::new(limits));
-        let _cancel = CancelDownloadOnDrop(budget.clone());
-        let budget = &budget;
+        let download = &CancelDownloadOnDrop(budget);
 
         download_to_writer_with_retry(
             NO_MEDIA_CONN_REFRESH,
@@ -1255,10 +1269,7 @@ impl MediaDownloader {
                     &self.http_client,
                     &self.runtime,
                     &request,
-                    ExpectedMediaHashes {
-                        budget: budget.clone(),
-                        ..ExpectedMediaHashes::from_downloadable(downloadable)
-                    },
+                    download.for_attempt(downloadable),
                     writer,
                 )
                 .await
@@ -1304,15 +1315,7 @@ impl Client {
             ClientDownloadError::Preparation(BoxedErrorSource::new(error.into()))
         })?;
         let media_http = &media_http;
-        if limits.is_bounded()
-            && !self.http_client.supports_streaming()
-            && !(downloadable.is_encrypted() && self.http_client.supports_async_streaming())
-        {
-            return Err(DownloadPolicyError::StreamingRequired.into());
-        }
-        let budget = limits.is_bounded().then(|| DownloadBudget::new(limits));
-        let _cancel = CancelDownloadOnDrop(budget.clone());
-        let budget = &budget;
+        let download = &CancelDownloadOnDrop::for_memory(&*self.http_client, downloadable, limits)?;
 
         // Each attempt owns a fresh buffer, so failed hosts cannot leave a stale
         // tail behind a shorter retry. Streaming clients decrypt directly into a
@@ -1329,10 +1332,7 @@ impl Client {
                     media_http,
                     runtime,
                     &request,
-                    ExpectedMediaHashes {
-                        budget: budget.clone(),
-                        ..ExpectedMediaHashes::from_downloadable(downloadable)
-                    },
+                    download.for_attempt(downloadable),
                     capacity,
                 )
                 .await
@@ -1524,8 +1524,7 @@ impl Client {
             }
         };
         let media_http = &media_http;
-        let _cancel = CancelDownloadOnDrop(budget.clone());
-        let budget = &budget;
+        let download = &CancelDownloadOnDrop(budget);
 
         download_to_writer_with_retry(
             client_refresh_budget(downloadable),
@@ -1538,10 +1537,7 @@ impl Client {
                     media_http,
                     &self.runtime,
                     &request,
-                    ExpectedMediaHashes {
-                        budget: budget.clone(),
-                        ..ExpectedMediaHashes::from_downloadable(downloadable)
-                    },
+                    download.for_attempt(downloadable),
                     writer,
                     std::convert::identity,
                 )
