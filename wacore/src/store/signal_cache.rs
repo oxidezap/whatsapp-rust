@@ -37,6 +37,10 @@ pub enum SenderKeyCacheError {
 /// matching the identity-IQ chunk a group refresh already asks in.
 const BOOTSTRAP_IDENTITY_BATCH_SIZE: usize = 100;
 
+/// Previous anchor per address a batch bootstrap persist resolved,
+/// `None` where no anchor was stored yet.
+type PreviousAnchors = Vec<(Arc<str>, Option<Arc<[u8]>>)>;
+
 /// One first-contact anchor in a batch persist: the primary address the
 /// key anchors, the alias it was authenticated under when that differs,
 /// and the identity epoch authentication started in. The epoch is
@@ -2929,7 +2933,7 @@ impl SignalStoreCache {
         // before any anchor is written.
         // Vec, not HashMap: a refresh batch is a few hundred entries
         // and the linear scans stay cheaper than hashing every address.
-        let mut previous: Vec<(Arc<str>, Option<Arc<[u8]>>)> = Vec::new();
+        let mut previous: PreviousAnchors = Vec::new();
         let mut misses: Vec<Arc<str>> = Vec::new();
         for write in writes {
             for address in write.addresses() {
