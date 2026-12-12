@@ -513,16 +513,10 @@ impl<'a> Newsletter<'a> {
             }))
             .await?;
 
-        let data = response
-            .data
-            .ok_or_else(|| NewsletterError::InvalidRequest("missing data".into()))?;
-        let newsletter = &data["xwa2_newsletter_create"];
-        if newsletter.is_null() {
-            return Err(NewsletterError::InvalidRequest(
-                "newsletter creation failed".into(),
-            ));
-        }
-        parse_newsletter_metadata(newsletter)
+        let newsletter = take_data_field_or(response.data, "xwa2_newsletter_create", || {
+            "newsletter creation failed".to_string()
+        })?;
+        parse_newsletter_metadata(&newsletter)
     }
 
     /// Join (subscribe to) a newsletter.
@@ -537,17 +531,10 @@ impl<'a> Newsletter<'a> {
             }))
             .await?;
 
-        let data = response
-            .data
-            .ok_or_else(|| NewsletterError::InvalidRequest("missing data".into()))?;
-        let newsletter = &data["xwa2_newsletter_join_v2"];
-        if newsletter.is_null() {
-            return Err(NewsletterError::InvalidRequest(format!(
-                "failed to join newsletter: {}",
-                jid
-            )));
-        }
-        parse_newsletter_metadata(newsletter)
+        let newsletter = take_data_field_or(response.data, "xwa2_newsletter_join_v2", || {
+            format!("failed to join newsletter: {jid}")
+        })?;
+        parse_newsletter_metadata(&newsletter)
     }
 
     /// Leave (unsubscribe from) a newsletter.
@@ -560,15 +547,9 @@ impl<'a> Newsletter<'a> {
             }))
             .await?;
 
-        let data = response
-            .data
-            .ok_or_else(|| NewsletterError::InvalidRequest("missing data".into()))?;
-        if data["xwa2_newsletter_leave_v2"].is_null() {
-            return Err(NewsletterError::InvalidRequest(format!(
-                "failed to leave newsletter: {}",
-                jid
-            )));
-        }
+        take_data_field_or(response.data, "xwa2_newsletter_leave_v2", || {
+            format!("failed to leave newsletter: {jid}")
+        })?;
         Ok(())
     }
 
@@ -772,14 +753,9 @@ impl<'a> Newsletter<'a> {
             ))
             .await?;
 
-        let data = response
-            .data
-            .ok_or_else(|| NewsletterError::InvalidRequest("missing data".into()))?;
-        if data["xwa2_newsletter_update_user_setting"].is_null() {
-            return Err(NewsletterError::InvalidRequest(format!(
-                "failed to update newsletter user setting: {jid}"
-            )));
-        }
+        take_data_field_or(response.data, "xwa2_newsletter_update_user_setting", || {
+            format!("failed to update newsletter user setting: {jid}")
+        })?;
         Ok(())
     }
 
@@ -797,17 +773,10 @@ impl<'a> Newsletter<'a> {
             ))
             .await?;
 
-        let data = response
-            .data
-            .ok_or_else(|| NewsletterError::InvalidRequest("missing data".into()))?;
-        let newsletter = &data["xwa2_newsletter"];
-        if newsletter.is_null() {
-            return Err(NewsletterError::InvalidRequest(format!(
-                "newsletter not found for invite: {}",
-                invite_code
-            )));
-        }
-        parse_newsletter_metadata(newsletter)
+        let newsletter = take_data_field_or(response.data, "xwa2_newsletter", || {
+            format!("newsletter not found for invite: {invite_code}")
+        })?;
+        parse_newsletter_metadata(&newsletter)
     }
 
     // ─── Live updates ───────────────────────────────────────────────────
@@ -1186,12 +1155,22 @@ fn take_data_field(
     data: Option<serde_json::Value>,
     field: &str,
 ) -> Result<serde_json::Value, NewsletterError> {
+    take_data_field_or(data, field, || {
+        format!("newsletter response missing {field}")
+    })
+}
+
+/// [`take_data_field`] with the caller's own message for a missing or `null`
+/// field, built only on that failure path.
+fn take_data_field_or(
+    data: Option<serde_json::Value>,
+    field: &str,
+    missing_field: impl FnOnce() -> String,
+) -> Result<serde_json::Value, NewsletterError> {
     let mut data = data.ok_or_else(|| NewsletterError::InvalidRequest("missing data".into()))?;
     match data.get_mut(field).map(serde_json::Value::take) {
         Some(value) if !value.is_null() => Ok(value),
-        _ => Err(NewsletterError::InvalidRequest(format!(
-            "newsletter response missing {field}"
-        ))),
+        _ => Err(NewsletterError::InvalidRequest(missing_field())),
     }
 }
 
@@ -2384,6 +2363,35 @@ mod tests {
             take_data_field(None, "xwa2_newsletter_delete_v2"),
             Err(NewsletterError::InvalidRequest(_))
         ));
+    }
+
+    #[test]
+    fn take_data_field_or_keeps_the_callers_message_for_a_missing_field() {
+        let message = |data| {
+            take_data_field_or(data, "xwa2_newsletter_join_v2", || {
+                "failed to join newsletter: 120363000000000001@newsletter".to_string()
+            })
+            .expect_err("no usable payload")
+        };
+        for data in [
+            Some(json!({ "xwa2_newsletter_join_v2": null })),
+            Some(json!({})),
+            Some(json!([1])),
+        ] {
+            assert!(
+                matches!(message(data), NewsletterError::InvalidRequest(ref text) if text == "failed to join newsletter: 120363000000000001@newsletter")
+            );
+        }
+        assert!(
+            matches!(message(None), NewsletterError::InvalidRequest(ref text) if text == "missing data")
+        );
+        let ok = take_data_field_or(
+            Some(json!({ "xwa2_newsletter_join_v2": { "id": "1" } })),
+            "xwa2_newsletter_join_v2",
+            || panic!("the message is only built on the failure path"),
+        )
+        .expect("join payload");
+        assert_eq!(ok["id"], "1");
     }
 
     #[test]
