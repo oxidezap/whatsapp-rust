@@ -11,9 +11,61 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use anyhow::{Result, bail};
 use async_trait::async_trait;
 use bytes::Bytes;
+
+pub type RelayResult<T> = Result<T, RelayTransportError>;
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RelayTransportErrorKind {
+    #[error("relay transport does not support reconnecting to {0}")]
+    ReconnectUnsupported(SocketAddr),
+    #[error("tapped transport was built without a runtime and cannot rewrap {0}")]
+    TapRuntimeUnavailable(SocketAddr),
+    #[error("relay media channel closed")]
+    Closed,
+    #[error("{0}")]
+    Adapter(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+pub struct RelayTransportError(Box<RelayTransportErrorKind>);
+
+impl RelayTransportError {
+    pub fn new(kind: RelayTransportErrorKind) -> Self {
+        Self(Box::new(kind))
+    }
+
+    pub fn adapter(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::from_boxed(Box::new(error))
+    }
+
+    pub fn from_boxed(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        Self::new(RelayTransportErrorKind::Adapter(error))
+    }
+
+    pub fn kind(&self) -> &RelayTransportErrorKind {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for RelayTransportError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&*self.0, formatter)
+    }
+}
+
+impl std::fmt::Debug for RelayTransportError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, formatter)
+    }
+}
+
+impl std::error::Error for RelayTransportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
 
 /// Why a relay media channel ended. The relay is a datagram pipe with no close handshake, so the
 /// set is smaller than the WebSocket `wacore::net::DisconnectReason`.
@@ -67,7 +119,18 @@ pub enum RelayTransportEvent {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait RelayTransport: crate::sync_marker::MaybeSendSync {
     /// Send one packet to the relay.
-    async fn send(&self, data: Bytes) -> Result<()>;
+    async fn send(&self, data: Bytes) -> RelayResult<()>;
+
+    /// Bytes this channel has accepted but not yet put on the wire, when it can tell.
+    ///
+    /// A transport without retransmission or backpressure (a data channel with `maxRetransmits:
+    /// 0`) queues everything it is handed, so a send rate above the link's shows up here first.
+    /// Past a small backlog the driver drops queued video whole and waits for a keyframe, rather
+    /// than leaving the transport to drop single packets and break every frame until the next
+    /// one. The default, 0, means the transport does not know and nothing is shed on its account.
+    fn send_backlog(&self) -> usize {
+        0
+    }
 
     /// Close the channel.
     async fn disconnect(&self);
@@ -106,11 +169,13 @@ pub trait RelayTransport: crate::sync_marker::MaybeSendSync {
     async fn reconnect(
         &self,
         endpoint: SocketAddr,
-    ) -> Result<(
+    ) -> RelayResult<(
         Arc<dyn RelayTransport>,
         async_channel::Receiver<RelayTransportEvent>,
     )> {
-        bail!("relay transport does not support reconnecting to {endpoint}")
+        Err(RelayTransportError::new(
+            RelayTransportErrorKind::ReconnectUnsupported(endpoint),
+        ))
     }
 }
 
@@ -125,21 +190,16 @@ pub trait RelayTransport: crate::sync_marker::MaybeSendSync {
 /// Both are derived rather than invented, and *which* credential is which matters: the relay block
 /// carries two separately indexed token sets and swapping them is a call that will not connect.
 ///
-/// - `ice_ufrag` is [`token_to_ice_ufrag`](crate::voip::relay_parse::token_to_ice_ufrag) of the
-///   selected endpoint's `<auth_token>`, indexed by its `auth_token_id`.
+/// - `ice_ufrag` is [`endpoint_ice_ufrag`](crate::voip_control::relay_parse::endpoint_ice_ufrag)
+///   of the selected endpoint's tokens; its doc says which token it picks and why.
 /// - `ice_pwd` is the relay `<key>` in the ASCII base64 form it arrived in -- the same bytes the
 ///   engine keys STUN MESSAGE-INTEGRITY with.
-///
-/// The `<token>` beside them, indexed by `token_id`, is the STUN *allocation* credential and goes
-/// on the wire as `RELAY-TOKEN`. It is never a ufrag. A ufrag built from it is refused at the
-/// browser's first connectivity check, which surfaces as a call that will not connect rather than
-/// as anything resembling a bad credential -- so it is worth naming here rather than leaving to be
-/// inferred from a neighbouring field name.
 #[derive(Clone)]
 pub struct RelayEndpointParams {
     /// Where the relay is.
     pub addr: SocketAddr,
-    /// `a=ice-ufrag` for a synthetic SDP answer.
+    /// `a=ice-ufrag` for a synthetic SDP answer. Credential material: with no auth token it is
+    /// the relay allocation token.
     pub ice_ufrag: String,
     /// `a=ice-pwd` for a synthetic SDP answer. Live credential material.
     pub ice_pwd: String,
@@ -148,7 +208,7 @@ pub struct RelayEndpointParams {
 impl RelayEndpointParams {
     /// Build the dial parameters from a session spec.
     ///
-    /// `ice_ufrag` is `token_to_ice_ufrag` of the selected endpoint's `<auth_token>`, and `ice_pwd`
+    /// `ice_ufrag` is `endpoint_ice_ufrag` of the selected endpoint's tokens, and `ice_pwd`
     /// is the relay `<key>` in the ASCII base64 form it arrived in, lossy-decoded because a call is
     /// not worth failing over a non-UTF-8 byte. A native dialer ignores both; a browser cannot build
     /// an `RTCPeerConnection` without them.
@@ -158,19 +218,19 @@ impl RelayEndpointParams {
             .ok()?;
         Some(Self {
             addr,
-            ice_ufrag: super::relay_parse::token_to_ice_ufrag(&spec.auth_token),
+            ice_ufrag: super::relay_parse::endpoint_ice_ufrag(&spec.auth_token, &spec.relay_token),
             ice_pwd: String::from_utf8_lossy(&spec.integrity_key).into_owned(),
         })
     }
 }
 
-// Manual Debug: `ice_pwd` is the relay key, and this struct is the kind of thing a `{:?}` in a
+// Manual Debug: `ice_pwd` is the relay key and `ice_ufrag` may be the relay token, and this struct is the kind of thing a `{:?}` in a
 // transport implementation reaches for. Matches the redaction `RelayData` and `CallConfig` apply.
 impl core::fmt::Debug for RelayEndpointParams {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("RelayEndpointParams")
             .field("addr", &self.addr)
-            .field("ice_ufrag", &self.ice_ufrag)
+            .field("ice_ufrag", &"[redacted]")
             .field("ice_pwd", &"[redacted]")
             .finish()
     }
@@ -196,7 +256,10 @@ pub trait RelayTransportProvider: crate::sync_marker::MaybeSendSync {
     /// Async because a platform may have to ask for something before it can build one -- a browser
     /// creating an `RTCPeerConnection` is a call into JS. Failing here fails the call with the
     /// reason, which is the honest answer for a page whose browser has no WebRTC at all.
-    async fn factory(&self, relay: &RelayEndpointParams) -> Result<Arc<dyn RelayTransportFactory>>;
+    async fn factory(
+        &self,
+        relay: &RelayEndpointParams,
+    ) -> RelayResult<Arc<dyn RelayTransportFactory>>;
 }
 
 /// Creates a [`RelayTransport`] connected to a relay endpoint, returning it alongside a push stream
@@ -207,8 +270,91 @@ pub trait RelayTransportFactory: crate::sync_marker::MaybeSendSync {
     /// Connect to the relay and return the channel plus its event stream.
     async fn connect(
         &self,
-    ) -> Result<(
+    ) -> RelayResult<(
         Arc<dyn RelayTransport>,
         async_channel::Receiver<RelayTransportEvent>,
     )>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    fn spec_with_tokens(
+        relay_token: Vec<u8>,
+        auth_token: Vec<u8>,
+    ) -> super::super::MediaSessionSpec {
+        use super::super::{
+            CallDirection, MediaAudioFormat, MediaAudioIo, MediaAudioSpec, MediaSessionKey,
+            MediaSessionSpec,
+        };
+        MediaSessionSpec::builder()
+            .key(
+                MediaSessionKey::builder()
+                    .call_id("cid".into())
+                    .generation(1)
+                    .build(),
+            )
+            .direction(CallDirection::Incoming)
+            .self_lid("1:0@lid".into())
+            .peer_lid("2:0@lid".into())
+            .call_key(vec![0xAB; 32])
+            .ssrc(1)
+            .audio(
+                MediaAudioSpec::builder()
+                    .format(MediaAudioFormat::MLOW_16KHZ_60MS)
+                    .io(MediaAudioIo::Pcm)
+                    .build(),
+            )
+            .relay_token(relay_token)
+            .auth_token(auth_token)
+            .relay_ip("198.51.100.9".into())
+            .relay_port(3480)
+            .integrity_key(b"EBESExQVFhcYGRobHB0eHw==".to_vec())
+            .warp_mi_tag_len(4)
+            .enable_media(true)
+            .enable_video(false)
+            .enable_sframe(false)
+            .build()
+    }
+
+    // WA Web's synthetic SDP uses `authToken ?? token` for a=ice-ufrag
+    // (WAWebVoipRelayConnectionUtils, USE_AUTH_TOKEN_FOR_ICE=true).
+    #[test]
+    fn ice_ufrag_falls_back_to_the_relay_token_only_without_an_auth_token() {
+        let with_auth = RelayEndpointParams::from_spec(&spec_with_tokens(
+            vec![0x11, 0x22, 0x33],
+            vec![0xaa, 0xbb, 0xcc],
+        ))
+        .expect("endpoint");
+        assert_eq!(with_auth.ice_ufrag, "qrvM");
+
+        let without_auth =
+            RelayEndpointParams::from_spec(&spec_with_tokens(vec![0x11, 0x22, 0x33], Vec::new()))
+                .expect("endpoint");
+        assert_eq!(without_auth.ice_ufrag, "ESIz");
+    }
+
+    #[test]
+    fn debug_redacts_both_ice_credentials() {
+        let params =
+            RelayEndpointParams::from_spec(&spec_with_tokens(vec![0x11, 0x22, 0x33], Vec::new()))
+                .expect("endpoint");
+        let debug = format!("{params:?}");
+        assert!(!debug.contains(&params.ice_ufrag), "{debug}");
+        assert!(!debug.contains(&params.ice_pwd), "{debug}");
+        assert!(debug.contains("198.51.100.9:3480"), "{debug}");
+    }
+
+    #[test]
+    fn relay_error_is_one_pointer_and_preserves_adapter_cause() {
+        assert_eq!(size_of::<RelayTransportError>(), size_of::<usize>());
+        let error = RelayTransportError::adapter(std::io::Error::other("synthetic relay failure"));
+        let adapter = error.source().and_then(|source| source.source()).unwrap();
+        assert_eq!(
+            adapter.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::Other
+        );
+    }
 }

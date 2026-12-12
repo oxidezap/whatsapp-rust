@@ -29,6 +29,18 @@ pub struct ShutdownReport {
     pub message_secrets: SecretFlushReport,
 }
 
+impl ShutdownReport {
+    /// Whether all reported drains completed and no persistence failure was observed.
+    pub fn is_clean(&self) -> bool {
+        self.inbound == DrainOutcome::Completed
+            && self.outbound == DrainOutcome::Completed
+            && self.signal_settle == DrainOutcome::Completed
+            && self.device.is_ok()
+            && self.message_secrets.failed_batches == 0
+            && self.message_secrets.first_error.is_none()
+    }
+}
+
 /// Observations from [`Client::logout`], not a credential-deletion report or
 /// a join of the run loop, callbacks or backend owners.
 #[derive(Debug)]
@@ -68,7 +80,7 @@ pub enum DeregistrationSkipReason {
     /// No phone-number identity was available for the companion request.
     MissingIdentity {
         /// The original identity lookup error.
-        source: anyhow::Error,
+        source: ClientError,
     },
 }
 
@@ -166,11 +178,36 @@ impl Drop for Client {
 }
 
 impl Client {
+    #[cfg(feature = "mobile-core")]
+    pub(crate) fn primary_mobile_session(&self) -> Option<&Arc<crate::RegisteredMobileSession>> {
+        self.mobile_session
+            .as_ref()
+            .and_then(|session| session.primary())
+    }
+
+    #[cfg(feature = "mobile-core")]
+    pub(crate) fn mobile_companion_session(&self) -> Option<&Arc<crate::MobileCompanionSession>> {
+        self.mobile_session
+            .as_ref()
+            .and_then(|session| session.companion())
+    }
+
+    pub(crate) fn is_native_mobile(&self) -> bool {
+        #[cfg(feature = "mobile-core")]
+        {
+            self.mobile_session.is_some()
+        }
+        #[cfg(not(feature = "mobile-core"))]
+        {
+            false
+        }
+    }
+
     /// Whether this client was explicitly configured as a registered mobile primary.
     pub fn is_mobile_primary(&self) -> bool {
         #[cfg(feature = "mobile-core")]
         {
-            self.mobile_session.is_some()
+            self.primary_mobile_session().is_some()
         }
         #[cfg(not(feature = "mobile-core"))]
         {
@@ -561,6 +598,12 @@ impl Client {
         let sent_frame_tap = Arc::new(SentFrameTap::new(core.event_bus.clone()));
         let stream_waiter_count = Arc::new(AtomicUsize::new(0));
         let runtime_cache_config = RuntimeCacheConfig::from(&cache_config);
+        let snapshot = persistence_manager.get_device_snapshot();
+        let mobile_bootstrap_pending = snapshot.pn.is_some()
+            && snapshot.mobile_session.as_ref().is_some_and(|binding| {
+                binding.role == wacore::store::StoredMobileRole::Companion
+                    && !binding.companion_bootstrap_complete
+            });
         let this = Self {
             runtime: runtime.clone(),
             core,
@@ -568,6 +611,7 @@ impl Client {
                 persistence_manager.backend_lease(),
                 runtime.clone(),
             ),
+            wasa: std::sync::OnceLock::new(),
             persistence_manager: persistence_manager.clone(),
             media_conn: RwLock::new(None),
             media_conn_flight: Arc::new(std::sync::Mutex::new(None)),
@@ -609,11 +653,20 @@ impl Client {
             node_waiter_count: Arc::new(AtomicUsize::new(0)),
             sent_node_waiters: Arc::new(std::sync::Mutex::new(Vec::new())),
             sent_node_waiter_count: Arc::new(AtomicUsize::new(0)),
-            unique_id: format!("{}.{}", unique_id_bytes[0], unique_id_bytes[1]),
-            id_counter: Arc::new(AtomicU64::new(0)),
+            request_utils: wacore::request::RequestUtils::new(format!(
+                "{}.{}",
+                unique_id_bytes[0], unique_id_bytes[1]
+            )),
             unified_session: crate::unified_session::UnifiedSessionManager::new(),
 
-            signal_cache: Arc::new(crate::store::signal_cache::SignalStoreCache::new()),
+            signal_cache: {
+                let signal_cache: Arc<crate::store::signal_cache::SignalStoreCache> =
+                    Arc::new(cache_config.signal_cache_max_entries.map_or_else(
+                        crate::store::signal_cache::SignalStoreCache::new,
+                        crate::store::signal_cache::SignalStoreCache::with_max_entries,
+                    ));
+                signal_cache
+            },
             message_processing_semaphore: std::sync::Mutex::new(MessagePermitSemaphore::drain(
                 offline_drain_permits,
             )),
@@ -662,11 +715,11 @@ impl Client {
             #[cfg(test)]
             fail_next_device_list_write: AtomicBool::new(false),
 
-            pending_retries: Arc::new(std::sync::Mutex::new(HashSet::new())),
-
-            history_payload_ids: Arc::new(std::sync::Mutex::new(
-                crate::retry::HistoryPayloadRegistry::default(),
+            pending_retries: Arc::new(std::sync::Mutex::new(
+                crate::retry::PendingRetries::default(),
             )),
+
+            history_payload_ids: Default::default(),
 
             pending_lid_refreshes: Arc::new(std::sync::Mutex::new(HashSet::new())),
 
@@ -709,12 +762,17 @@ impl Client {
             pause_generation: AtomicU64::new(0),
             connection_publish: Mutex::new(()),
 
-            needs_initial_full_sync: Arc::new(app_state::BootstrapGate::new(false)),
+            needs_initial_full_sync: Arc::new(app_state::BootstrapGate::new(
+                mobile_bootstrap_pending,
+            )),
 
             app_state_processor: std::sync::OnceLock::new(),
             app_state_key_requests: Mutex::new(HashMap::new()),
             app_state_syncing: app_state::SyncInFlight::new(),
             app_state_send_lock: Mutex::new(()),
+            #[cfg(test)]
+            app_state_send_wait_checkpoint: std::sync::Mutex::new(None),
+            catalog_owner_token: std::sync::OnceLock::new(),
             snapshot_recovery: std::sync::OnceLock::new(),
             initial_keys_synced_notifier: Arc::new(event_listener::Event::new()),
             initial_app_state_keys_received: AtomicBool::new(false),
@@ -808,7 +866,6 @@ impl Client {
             skdm_warm_memo: Cache::builder()
                 .max_capacity(cache_config.group_devices_memo_capacity)
                 .build(),
-            stanza_router: Self::create_stanza_router(),
             unsupported_ib_warnings: AtomicU8::new(0),
             synchronous_ack: false,
             http_client,
@@ -817,6 +874,7 @@ impl Client {
             skip_history_sync: AtomicBool::new(false),
             ab_props_fetch: AtomicBool::new(true),
             automatic_presence: AtomicBool::new(true),
+            pq_follow_server: AtomicBool::new(false),
             wanted_pre_key_count: AtomicUsize::new(crate::prekeys::DEFAULT_WANTED_PRE_KEY_COUNT),
             cache_config: runtime_cache_config,
             self_weak: std::sync::OnceLock::new(),
@@ -1430,6 +1488,9 @@ impl Client {
         // left it stale for the next connection, misclassifying the next genuine
         // disconnect as intentional and swallowing its Disconnected event.
         let intentional = self.consume_intentional_session_disconnect();
+        // Consumed on every exit, like intentional above: a close cause left
+        // standing would be inherited by the next connection.
+        let close_cause = self.take_close_cause();
         // Some(reason) = unexpected disconnect worth a `Disconnected` event; the
         // reason distinguishes a routine server recycle from a real failure so
         // consumers don't have to.
@@ -1462,8 +1523,18 @@ impl Client {
         } else {
             match loop_result {
                 Ok(node_io::ReadLoopExit::Expected) => {
-                    debug!("Message loop exited gracefully (expected disconnect).");
-                    None
+                    if close_cause == wacore::session_engine::lifecycle::CloseCause::Unexpected
+                        && !self.expected_session_disconnect(Ordering::Relaxed)
+                        && !intentional
+                    {
+                        // The loop exits through the per-connection shutdown
+                        // the stream-error handler fired, but a 5xx close is
+                        // unexpected: report it instead of swallowing it.
+                        Some(DisconnectReason::Unknown)
+                    } else {
+                        debug!("Message loop exited gracefully (expected disconnect).");
+                        None
+                    }
                 }
                 Ok(node_io::ReadLoopExit::ServerRecycle(reason)) => {
                     if self.expected_session_disconnect(Ordering::Relaxed) || intentional {
@@ -1548,7 +1619,7 @@ impl Client {
             .get_device_snapshot()
             .mobile_session
             .is_some()
-            != self.is_mobile_primary()
+            != self.is_native_mobile()
         {
             return Err(ConnectError::InvalidSessionRole);
         }
@@ -1582,7 +1653,18 @@ impl Client {
         let attempt = self.begin_connection_attempt()?;
         let _guard = scopeguard::guard(attempt, |ticket| self.finish_connection_attempt(ticket));
         #[cfg(feature = "mobile-core")]
-        if let Some(session) = &self.mobile_session {
+        if self.is_native_mobile() {
+            let flush = self.persistence_manager.flush().fuse();
+            let shutdown = self.shutdown_signal();
+            let stopped = wacore::runtime::wait_for_shutdown(&shutdown).fuse();
+            futures::pin_mut!(flush, stopped);
+            futures::select_biased! {
+                _ = stopped => return Err(ConnectError::Shutdown),
+                result = flush => result.map_err(ConnectError::Persistence)?,
+            }
+        }
+        #[cfg(feature = "mobile-core")]
+        if let Some(session) = self.primary_mobile_session() {
             self.ensure_primary_app_state_key(session.app_state_key())
                 .await?;
         }
@@ -1642,7 +1724,7 @@ impl Client {
         // Without this, a dead network blocks on the OS TCP SYN timeout (~60-75s).
         // Version fetch is also wrapped so a hung HTTP request doesn't block connect().
         let version_future = rt_timeout(&*self.runtime, TRANSPORT_CONNECT_TIMEOUT, async {
-            if self.is_mobile_primary() {
+            if self.is_native_mobile() {
                 return Ok(None);
             }
             crate::version::resolve_and_update_version_on(
@@ -1669,7 +1751,7 @@ impl Client {
             result
         };
 
-        if self.is_mobile_primary() {
+        if self.is_native_mobile() {
             debug!("Connecting registered mobile transport with explicit application version");
         } else {
             debug!("Connecting WebSocket and fetching latest client version in parallel...");
@@ -1692,11 +1774,13 @@ impl Client {
         };
 
         let version_fallback = match version_result {
-            Ok(resolved) => resolved.map_err(ConnectError::Version)?,
+            Ok(resolved) => resolved.map_err(|error| {
+                ConnectError::Version(wacore::error::BoxedErrorSource::new(error))
+            })?,
             // A source that hangs until the timeout is unreachable, just more
             // slowly, so it settles for the same fallback a refused one does
             // rather than failing the connect a blocked host would survive.
-            Err(_) if self.is_mobile_primary() => {
+            Err(_) if self.is_native_mobile() => {
                 return Err(ConnectError::Timeout {
                     stage: ConnectStage::VersionFetch,
                     timeout: TRANSPORT_CONNECT_TIMEOUT,
@@ -1749,14 +1833,14 @@ impl Client {
                                 ),
                             )
                         })?;
-                    return handshake::do_mobile_handshake(
+                    return handshake::do_mobile_handshake_for_session(
                         self.runtime.clone(),
                         &self.persistence_manager,
                         transport.clone(),
                         &mut transport_events,
                         crate::socket::noise_socket::SendObservers::with_stats(self.stats.clone())
                             .with_sent_frames(self.sent_frame_tap.clone()),
-                        session,
+                        session.view(),
                         attempt,
                     )
                     .await;
@@ -1904,7 +1988,8 @@ impl Client {
                     .persistence_manager
                     .get_device_snapshot()
                     .mobile_session
-                    .is_some()
+                    .as_ref()
+                    .is_some_and(|binding| binding.role == wacore::store::StoredMobileRole::Primary)
             {
                 DeregistrationOutcome::NotAttempted(DeregistrationSkipReason::MobilePrimary)
             } else if !self.is_socket_connected() {
@@ -2101,6 +2186,31 @@ impl Client {
         // releases one backoff of a redial that already failed, which is
         // still the immediate retry the caller asked for.
         self.immediate_reconnect_notifier.notify(usize::MAX);
+    }
+
+    /// Recycle a connection the watchdog declared dead. Unlike
+    /// [`reconnect_immediately`](Self::reconnect_immediately) this is not an
+    /// expected disconnect: the expected flag stays clear and the immediate
+    /// notifier stays silent, so the run loop serves the reconnect backoff
+    /// instead of clearing it. A server that accepts the handshake and then
+    /// silences would otherwise cycle every watchdog period forever with no
+    /// Fibonacci growth — WA Web returns to its retry loop here.
+    pub(crate) async fn recycle_connection_unexpected(self: &Arc<Self>, generation: u64) {
+        // The probe that declared this connection dead awaited without
+        // observing shutdown, so by now the reader may already have ended
+        // it — or a newer connection may own the client. Either way this
+        // watchdog's verdict names a connection that is gone: marking the
+        // close cause or tearing down would land on the wrong connection.
+        if self.connection_generation.load(Ordering::Acquire) != generation
+            || self.connection_shutdown_signal().is_fired()
+        {
+            return;
+        }
+        // Before the teardown, so the run loop cannot sample the backoff
+        // while this connection still reads as stable.
+        self.forfeit_stable_connection();
+        self.mark_unexpected_close();
+        self.teardown_for_reconnect().await;
     }
 
     async fn teardown_for_reconnect(self: &Arc<Self>) {
@@ -3095,10 +3205,14 @@ mod tests {
 
     #[test]
     fn connect_chain_includes_the_source_behind_the_top_message() {
-        let e = ConnectError::Version(anyhow::anyhow!("dns failure").context("fetching sw.js"));
+        let e = ConnectError::Transport(
+            anyhow::anyhow!("dns failure")
+                .context("fetching sw.js")
+                .into_boxed_dyn_error(),
+        );
         assert_eq!(
             connect_chain(&e),
-            "failed to resolve app version: fetching sw.js: dns failure"
+            "failed to open transport: fetching sw.js: dns failure"
         );
         assert_eq!(connect_chain(&ConnectError::Paused), "client is paused");
     }
@@ -3106,24 +3220,27 @@ mod tests {
     #[test]
     fn connect_chain_keeps_a_cause_that_extends_its_wrapper() {
         // The cause adds text to the wrapper's message: it must survive.
-        let e = ConnectError::Version(
+        let e = ConnectError::Transport(
             anyhow::anyhow!("proxy connect failed: connection refused")
-                .context("proxy connect failed"),
+                .context("proxy connect failed")
+                .into_boxed_dyn_error(),
         );
         assert_eq!(
             connect_chain(&e),
-            "failed to resolve app version: proxy connect failed: connection refused"
+            "failed to open transport: proxy connect failed: connection refused"
         );
     }
 
     #[test]
     fn connect_chain_skips_a_cause_the_wrapper_already_prints() {
-        let e = ConnectError::Version(
-            anyhow::anyhow!("dns failure").context("lookup failed: dns failure"),
+        let e = ConnectError::Transport(
+            anyhow::anyhow!("dns failure")
+                .context("lookup failed: dns failure")
+                .into_boxed_dyn_error(),
         );
         assert_eq!(
             connect_chain(&e),
-            "failed to resolve app version: lookup failed: dns failure"
+            "failed to open transport: lookup failed: dns failure"
         );
     }
 
@@ -3765,7 +3882,7 @@ mod tests {
         match &report.deregistration {
             DeregistrationOutcome::NotAttempted(DeregistrationSkipReason::MissingIdentity {
                 source,
-            }) => assert!(source.downcast_ref::<ClientError>().is_some()),
+            }) => assert!(matches!(source, ClientError::NotLoggedIn)),
             other => panic!("unexpected deregistration: {other:?}"),
         }
         assert!(transport.sent().is_empty(), "no identity means no IQ");
@@ -3941,16 +4058,19 @@ mod tests {
     impl crate::transport::TransportFactory for ParkedConnect {
         async fn create_transport(
             &self,
-        ) -> Result<(
-            Arc<dyn crate::transport::Transport>,
-            async_channel::Receiver<crate::transport::TransportEvent>,
-        )> {
+        ) -> Result<
+            (
+                Arc<dyn crate::transport::Transport>,
+                async_channel::Receiver<crate::transport::TransportEvent>,
+            ),
+            crate::transport::TransportError,
+        > {
             let _ = self.entered.send(()).await;
             let _ = self.release.recv().await;
             // No socket is ever opened: what these tests are about is the
             // branch the loop takes once an attempt has ended, and a failed
             // attempt reaches it by the same route a dropped connection does.
-            Err(anyhow::anyhow!("this factory never opens a transport"))
+            Err("this factory never opens a transport".into())
         }
     }
 
@@ -4042,10 +4162,13 @@ mod tests {
     impl crate::transport::TransportFactory for AbandonedDial {
         async fn create_transport(
             &self,
-        ) -> Result<(
-            Arc<dyn crate::transport::Transport>,
-            async_channel::Receiver<crate::transport::TransportEvent>,
-        )> {
+        ) -> Result<
+            (
+                Arc<dyn crate::transport::Transport>,
+                async_channel::Receiver<crate::transport::TransportEvent>,
+            ),
+            crate::transport::TransportError,
+        > {
             self.entered.send(()).await.expect("observe dial");
             self.release.recv().await.expect("release dial");
             let (events, receiver) = async_channel::bounded(1);
@@ -4163,7 +4286,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::http::HttpClient for ShutdownConnectHttp {
-        async fn execute(&self, _: crate::http::HttpRequest) -> Result<crate::http::HttpResponse> {
+        async fn execute(
+            &self,
+            _: crate::http::HttpRequest,
+        ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
             self.0.send("version").await.unwrap();
             std::future::pending().await
         }
@@ -4178,7 +4304,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::transport::Transport for ShutdownConnectTransport {
-        async fn send(&self, _: bytes::Bytes) -> Result<()> {
+        async fn send(&self, _: bytes::Bytes) -> Result<(), crate::transport::TransportError> {
             self.entered.send("handshake").await.unwrap();
             if self.pending_send {
                 std::future::pending::<()>().await;
@@ -4206,10 +4332,13 @@ mod tests {
     impl crate::transport::TransportFactory for ShutdownConnectFactory {
         async fn create_transport(
             &self,
-        ) -> Result<(
-            Arc<dyn crate::transport::Transport>,
-            async_channel::Receiver<crate::transport::TransportEvent>,
-        )> {
+        ) -> Result<
+            (
+                Arc<dyn crate::transport::Transport>,
+                async_channel::Receiver<crate::transport::TransportEvent>,
+            ),
+            crate::transport::TransportError,
+        > {
             self.transport.entered.send("transport").await.unwrap();
             if self.pending_dial {
                 std::future::pending::<()>().await;
@@ -4476,7 +4605,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::transport::Transport for SuccessfulHandshakeTransport {
-        async fn send(&self, data: bytes::Bytes) -> Result<()> {
+        async fn send(&self, data: bytes::Bytes) -> Result<(), crate::transport::TransportError> {
             use wacore::libsignal::protocol::KeyPair;
             use wacore_binary::consts::{NOISE_PATTERN_XX, WA_CONN_HEADER};
             use waproto::whatsapp as wa;
@@ -4515,7 +4644,7 @@ mod tests {
                     hello.ephemeral = Some(ephemeral.public_key.public_key_bytes().to_vec());
                     hello.r#static = Some(encrypted_static);
                     hello.payload = Some(payload);
-                    response.server_hello = buffa::MessageField::some(hello);
+                    response.server_hello = waproto::protobuf::MessageField::some(hello);
                     *state = Some((noise, ephemeral));
                     Some(waproto::codec::handshake_message_to_vec(&response))
                 } else {
@@ -4530,7 +4659,9 @@ mod tests {
                         noise.decrypt(&finish.payload.expect("encrypted client payload"))?;
                     #[allow(clippy::disallowed_methods)]
                     let _payload =
-                        <wa::ClientPayload as buffa::Message>::decode_from_slice(&payload)?;
+                        <wa::ClientPayload as waproto::protobuf::Message>::decode_from_slice(
+                            &payload,
+                        )?;
                     let _ciphers = noise.finish()?;
                     None
                 }
@@ -4563,10 +4694,13 @@ mod tests {
     impl crate::transport::TransportFactory for SuccessfulHandshakeDial {
         async fn create_transport(
             &self,
-        ) -> Result<(
-            Arc<dyn crate::transport::Transport>,
-            async_channel::Receiver<crate::transport::TransportEvent>,
-        )> {
+        ) -> Result<
+            (
+                Arc<dyn crate::transport::Transport>,
+                async_channel::Receiver<crate::transport::TransportEvent>,
+            ),
+            crate::transport::TransportError,
+        > {
             Ok((self.transport.clone(), self.events.clone()))
         }
     }
@@ -5815,6 +5949,49 @@ mod tests {
     /// and the loop is parked at the cap: a host watchdog or a user's
     /// "Reconnect" lands there after any long outage. With nothing to tear
     /// down, only the backoff racing the request can keep that promise.
+    /// The watchdog's recycle is a failure, not an expected disconnect:
+    /// marking it expected would clear the backoff and let a
+    /// handshake-then-silence server cycle at watchdog period forever.
+    #[tokio::test]
+    async fn watchdog_recycle_does_not_mark_the_disconnect_expected() {
+        let client = crate::test_utils::create_test_client().await;
+        client.set_authenticated_at_for_test(wacore::time::Instant::now());
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        client.recycle_connection_unexpected(generation).await;
+        assert!(
+            !client.expected_session_disconnect(Ordering::Relaxed),
+            "watchdog recycle must leave the reconnect backoff in place"
+        );
+        assert_eq!(
+            client.authenticated_at_for_test(),
+            None,
+            "a silenced connection must not read as stable uptime"
+        );
+        assert_eq!(
+            client.close_cause(),
+            wacore::session_engine::lifecycle::CloseCause::Unexpected,
+            "watchdog recycle must report as an unexpected disconnect"
+        );
+        assert_eq!(
+            client.take_close_cause(),
+            wacore::session_engine::lifecycle::CloseCause::Unexpected
+        );
+        assert_eq!(
+            client.close_cause(),
+            wacore::session_engine::lifecycle::CloseCause::Unmarked,
+            "the close cause is consumed, not inherited by the next connection"
+        );
+        // A watchdog verdict for a retired generation marks nothing.
+        client
+            .recycle_connection_unexpected(generation.wrapping_add(1))
+            .await;
+        assert_eq!(
+            client.close_cause(),
+            wacore::session_engine::lifecycle::CloseCause::Unmarked,
+            "a stale watchdog must not mark the next connection"
+        );
+    }
+
     #[tokio::test]
     async fn reconnect_immediately_interrupts_the_reconnect_backoff() {
         let client = crate::test_utils::create_test_client().await;
@@ -5923,7 +6100,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::transport::Transport for ParkedDisconnect {
-        async fn send(&self, _data: bytes::Bytes) -> Result<()> {
+        async fn send(&self, _data: bytes::Bytes) -> Result<(), crate::transport::TransportError> {
             Ok(())
         }
 

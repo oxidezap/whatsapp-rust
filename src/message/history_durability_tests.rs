@@ -32,7 +32,7 @@ impl HistorySyncDurabilityHook for RecordingHistory {
         key: &HistorySyncKey,
         metadata: &HistorySyncMetadata<'_>,
         notification: &[u8],
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.notifications.fetch_add(1, Ordering::SeqCst);
         if self.require_journal.load(Ordering::SeqCst) {
             assert!(
@@ -64,14 +64,15 @@ impl HistorySyncDurabilityHook for RecordingHistory {
                 .as_ref()
                 .map(Vec::len)
         );
-        anyhow::ensure!(
-            self.fail.load(Ordering::SeqCst) != 1,
-            "notification failure"
-        );
+        if self.fail.load(Ordering::SeqCst) == 1 {
+            return Err("notification failure".into());
+        }
         {
             let mut records = self.records.lock().unwrap();
             if let Some((_, previous)) = records.iter().find(|(previous, _)| previous == key) {
-                anyhow::ensure!(previous == notification, "conflicting notification");
+                if previous != notification {
+                    return Err("conflicting notification".into());
+                }
             } else {
                 records.push((key.clone(), notification.to_vec()));
             }
@@ -88,7 +89,7 @@ impl HistorySyncDurabilityHook for RecordingHistory {
         key: &HistorySyncKey,
         metadata: &HistorySyncMetadata<'_>,
         compressed: &[u8],
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.chunks.fetch_add(1, Ordering::SeqCst);
         {
             let records = self.records.lock().unwrap();
@@ -106,7 +107,9 @@ impl HistorySyncDurabilityHook for RecordingHistory {
             self.chunk_entered.notify_one();
             self.chunk_gate.notified().await;
         }
-        anyhow::ensure!(self.fail.load(Ordering::SeqCst) != 2, "chunk failure");
+        if self.fail.load(Ordering::SeqCst) == 2 {
+            return Err("chunk failure".into());
+        }
         Ok(())
     }
 }
@@ -258,9 +261,9 @@ async fn receive(
 ) -> bool {
     let mut protocol = wa::message::ProtocolMessage::default();
     protocol.r#type = Some(wa::message::protocol_message::Type::HistorySyncNotification);
-    protocol.history_sync_notification = buffa::MessageField::some(notification);
+    protocol.history_sync_notification = waproto::protobuf::MessageField::some(notification);
     let mut message = wa::Message::default();
-    message.protocol_message = buffa::MessageField::some(protocol);
+    message.protocol_message = waproto::protobuf::MessageField::some(protocol);
     client
         .handle_decrypted_plaintext(
             "msg",
@@ -306,9 +309,9 @@ async fn companion_history_cannot_reach_durability_hook() {
     source.source.sender.device = 7;
     let mut protocol = wa::message::ProtocolMessage::default();
     protocol.r#type = Some(wa::message::protocol_message::Type::HistorySyncNotification);
-    protocol.history_sync_notification = buffa::MessageField::some(notification());
+    protocol.history_sync_notification = waproto::protobuf::MessageField::some(notification());
     let mut message = wa::Message::default();
-    message.protocol_message = buffa::MessageField::some(protocol);
+    message.protocol_message = waproto::protobuf::MessageField::some(protocol);
     client
         .commit_history_sync_carrier(
             &source,
@@ -876,7 +879,7 @@ impl crate::http::HttpClient for BufferedHistoryHttp {
     async fn execute(
         &self,
         request: crate::http::HttpRequest,
-    ) -> anyhow::Result<crate::http::HttpResponse> {
+    ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
         assert!(request.url.contains("cdn.example.invalid"));
         Ok(crate::http::HttpResponse::new(200, self.0.clone()))
     }
@@ -1344,8 +1347,8 @@ async fn durable_history_reconnect_keeps_parked_replay_accounted() {
 async fn durable_history_intake_retains_unknown_notification_fields() {
     fn nested(field: u32, body: &[u8]) -> Bytes {
         let mut wire = Vec::new();
-        buffa::encoding::encode_varint(u64::from(field) << 3 | 2, &mut wire);
-        buffa::encoding::encode_varint(body.len() as u64, &mut wire);
+        waproto::protobuf::encoding::encode_varint(u64::from(field) << 3 | 2, &mut wire);
+        waproto::protobuf::encoding::encode_varint(body.len() as u64, &mut wire);
         wire.extend_from_slice(body);
         Bytes::from(wire)
     }

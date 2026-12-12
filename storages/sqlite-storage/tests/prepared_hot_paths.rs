@@ -139,6 +139,32 @@ async fn token_unique_lookup_round_trips_bound_values_and_device_scope_after_reo
 }
 
 #[tokio::test]
+async fn single_session_batch_insert_and_update_survive_reopen() {
+    let fixture = Fixture::new();
+    let address: Arc<str> = "12025550113@s.whatsapp.net.0".into();
+    let first = Bytes::from_static(b"first");
+    let updated = Bytes::from_static(b"updated");
+    {
+        let db = fixture.open().await;
+        let store = db.store(1);
+        store
+            .put_sessions_batch(&[(address.clone(), first.clone())])
+            .await
+            .unwrap();
+        assert_eq!(store.get_session(&address).await.unwrap(), Some(first));
+        store
+            .put_sessions_batch(&[(address.clone(), updated.clone())])
+            .await
+            .unwrap();
+    }
+    let db = fixture.open().await;
+    assert_eq!(
+        db.store(1).get_session(&address).await.unwrap(),
+        Some(updated)
+    );
+}
+
+#[tokio::test]
 async fn singleton_and_bulk_secret_merges_match_and_survive_reopen() {
     let fixture = Fixture::new();
     let mut expected = Vec::new();
@@ -256,6 +282,12 @@ async fn failed_secret_and_prekey_writes_roll_back_without_partial_changes() {
             .await
             .is_err()
     );
+    // Fail in the second chunk after the first one has executed.
+    let mut batch = (0..100)
+        .map(|i| secret(&format!("row-{i}"), 200, 200, 2))
+        .collect::<Vec<_>>();
+    batch.push(secret("reject", 0, 0, 2));
+    assert!(store.put_msg_secrets(batch).await.is_err());
     assert!(
         store
             .store_prekeys_batch(

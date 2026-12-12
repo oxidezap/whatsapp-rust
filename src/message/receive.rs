@@ -7,6 +7,26 @@ use wacore::telemetry::LiveAdmissionRefusal;
 use wacore_binary::diagnostics::{ObservedId, ProtocolText};
 use wacore_binary::jid::ObservedJid;
 
+#[derive(Debug, thiserror::Error)]
+enum CompanionCertificateError {
+    #[error("companion message omits ADV certificate")]
+    Missing,
+    #[error("companion message ADV validation failed")]
+    Invalid,
+}
+
+#[derive(Debug)]
+enum CompanionAccountRecheckError {
+    StaleGeneration,
+    Unavailable,
+    Rejected(usize),
+}
+
+enum RetainedFlushFailure {
+    Reconnected,
+    Undurable,
+}
+
 /// Parsed session envelope with explicit retry/ownership semantics.
 ///
 /// Pre-key payloads are the large history-sync path and can safely donate
@@ -86,8 +106,17 @@ async fn decrypt_session_message(
     signal_address: &wacore::libsignal::protocol::ProtocolAddress,
     adapter: &mut crate::store::signal_adapter::SignalProtocolStoreAdapter,
     rng: &mut LazyStdRng,
-    crypto_provider: Option<Arc<dyn wacore::libsignal::crypto::SymmetricCryptoProvider>>,
+    client: &Client,
 ) -> Result<DecryptionResult, SignalProtocolError> {
+    let _kyber_guard = if matches!(
+        message,
+        ParsedSessionMessage::Consumable(message) if message.has_kyber_prekey()
+    ) {
+        Some(client.signal_cache.lock_kyber_receive().await)
+    } else {
+        None
+    };
+    let crypto_provider = client.runtime.crypto_provider();
     match (message, crypto_provider.as_deref()) {
         (ParsedSessionMessage::Retained(message), Some(provider)) => {
             wacore::libsignal::protocol::message_decrypt_with_provider(
@@ -146,6 +175,23 @@ async fn decrypt_session_message(
     }
 }
 
+fn wasa_receive_commit_failed(error: &SignalProtocolError) -> bool {
+    matches!(
+        error,
+        SignalProtocolError::ApplicationCallbackError(msg_secret::WASA_RECEIVE_COMMIT, _)
+    )
+}
+
+/// A durable anchor failure leaves the receive uncommitted and the
+/// ciphertext unjudged, so the stanza must stay recoverable instead of
+/// taking the terminal catch-all NACK.
+fn pq_anchor_write_failed(error: &SignalProtocolError) -> bool {
+    matches!(
+        error,
+        SignalProtocolError::BackendError("load account anchor" | "store account anchor", _)
+    )
+}
+
 pub(super) struct PlaintextSlot<'a> {
     pub index: usize,
     pub annotations: EncNodeAnnotations<'a>,
@@ -196,6 +242,46 @@ struct GroupBatchOutcome {
     needs_device_sync: bool,
 }
 
+#[derive(thiserror::Error)]
+enum CompanionValidationError {
+    #[error("{0}")]
+    Store(#[from] wacore::store::error::StoreError),
+    #[error("{0}")]
+    CachedAdv(#[from] crate::prekeys::CachedAdvIdentityError),
+    #[error("{0}")]
+    AdvBootstrap(#[from] crate::prekeys::AdvBootstrapError),
+    #[error("{0}")]
+    Certificate(#[from] CompanionCertificateError),
+    #[error("companion account identity unavailable after locking")]
+    AccountIdentityUnavailableAfterLock,
+}
+
+impl std::fmt::Debug for CompanionValidationError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+#[derive(thiserror::Error)]
+pub(crate) enum PlaintextHandleError {
+    #[error("{0}")]
+    Padding(#[from] wacore::messages::PaddingError),
+    #[error("{0}")]
+    Decode(#[from] wacore::messages::PlaintextDecodeError),
+    #[error("{0}")]
+    InvalidEncIndex(#[from] std::num::TryFromIntError),
+    #[error("{0}")]
+    Signal(#[from] crate::features::SignalError),
+}
+
+impl std::fmt::Debug for PlaintextHandleError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 impl Client {
     async fn preseed_sender_retry_count(&self, info: &MessageInfo, sender_count: u8) {
         if sender_count == 0 {
@@ -212,13 +298,25 @@ impl Client {
         );
     }
 
+    /// The session a pairwise message decrypts in. A status scope wins;
+    /// otherwise an `<enc session_type="pq">` selects the PQ session
+    /// (`WAWebHandleMsg`). Decryption is not gated on the PQ policy, so a
+    /// peer that used one of our Kyber keys can always reach us.
     async fn incoming_signal_address(
         &self,
         info: &MessageInfo,
         sender: &Jid,
+        payloads: &[EncPayload],
     ) -> wacore::libsignal::protocol::ProtocolAddress {
         let ordinary = sender.to_protocol_address();
         if !info.uses_status_session(3) {
+            if payloads
+                .iter()
+                .any(|payload| payload.session_type.as_deref() == Some("pq"))
+                && let Some(pq) = wacore::types::jid::pq_session_address(&ordinary)
+            {
+                return pq;
+            }
             return ordinary;
         }
         let state = self
@@ -238,7 +336,7 @@ impl Client {
         sender: &Jid,
         certificate: Option<&[u8]>,
         identity: &[u8; 32],
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), CompanionValidationError> {
         self.validate_incoming_companion_identity_at_address(
             sender,
             &sender.to_protocol_address(),
@@ -255,7 +353,7 @@ impl Client {
         address: &wacore::libsignal::protocol::ProtocolAddress,
         certificate: Option<&[u8]>,
         identity: &[u8; 32],
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), CompanionValidationError> {
         self.validate_incoming_companion_identity_inner(
             sender,
             address,
@@ -328,7 +426,7 @@ impl Client {
         certificate: Option<&[u8]>,
         identity: &[u8; 32],
         account_locked: bool,
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), CompanionValidationError> {
         let backend = self
             .persistence_manager
             .get_device_snapshot()
@@ -352,14 +450,11 @@ impl Client {
             // stale ordinary identity cannot authorize rolling this scope back.
             Some(_) => {}
         }
-        let certificate = certificate
-            .ok_or_else(|| anyhow::anyhow!("companion message omits ADV certificate"))?;
+        let certificate = certificate.ok_or(CompanionCertificateError::Missing)?;
         let primary = if account_locked {
             self.cached_adv_account_identity(sender)
                 .await?
-                .ok_or_else(|| {
-                    anyhow::anyhow!("companion account identity unavailable after locking")
-                })?
+                .ok_or(CompanionValidationError::AccountIdentityUnavailableAfterLock)?
         } else {
             self.ensure_adv_account_identity(sender).await?
         };
@@ -370,20 +465,39 @@ impl Client {
             sender,
         ) != wacore::adv::AdvValidation::Valid
         {
-            anyhow::bail!("companion message ADV validation failed");
+            return Err(CompanionCertificateError::Invalid.into());
         }
         Ok(())
     }
 
-    /// Recheck prekeys after cold bootstrap and fence every companion decrypt:
-    /// even a regular msg saves identity before committing its session checkout.
+    #[cfg(test)]
     async fn lock_incoming_companion_account(
         &self,
         sender: &Jid,
         address: &wacore::libsignal::protocol::ProtocolAddress,
         certificate: Option<&[u8]>,
         payloads: &[EncPayload],
-    ) -> anyhow::Result<IncomingAccountFence> {
+    ) -> Result<IncomingAccountFence, CompanionAccountRecheckError> {
+        self.recheck_incoming_companion_account(
+            sender,
+            address,
+            certificate,
+            payloads,
+            self.connection_generation.load(Ordering::Acquire),
+        )
+        .await
+    }
+
+    /// Recheck prekeys after cold bootstrap and fence every companion decrypt:
+    /// even a regular msg saves identity before committing its session checkout.
+    async fn recheck_incoming_companion_account(
+        &self,
+        sender: &Jid,
+        address: &wacore::libsignal::protocol::ProtocolAddress,
+        certificate: Option<&[u8]>,
+        payloads: &[EncPayload],
+        lane_generation: u64,
+    ) -> Result<IncomingAccountFence, CompanionAccountRecheckError> {
         if sender.device == 0 || payloads.is_empty() {
             return Ok(IncomingAccountFence {
                 address: Some(address.clone()),
@@ -391,20 +505,34 @@ impl Client {
             });
         }
         let guard = self.lock_companion_account(sender).await;
+        if self.connection_generation.load(Ordering::Acquire) != lane_generation {
+            return Err(CompanionAccountRecheckError::StaleGeneration);
+        }
         for payload in payloads
             .iter()
             .filter(|payload| payload.enc_type == EncType::PreKeyMessage)
         {
             if let Ok(message) = PreKeySignalMessage::try_from(payload.ciphertext.clone()) {
                 let identity = *message.identity_key().public_key().public_key_bytes();
-                self.validate_incoming_companion_identity_inner(
-                    sender,
-                    address,
-                    certificate,
-                    &identity,
-                    true,
-                )
-                .await?;
+                let validation = self
+                    .validate_incoming_companion_identity_inner(
+                        sender,
+                        address,
+                        certificate,
+                        &identity,
+                        true,
+                    )
+                    .await;
+                if self.connection_generation.load(Ordering::Acquire) != lane_generation {
+                    return Err(CompanionAccountRecheckError::StaleGeneration);
+                }
+                validation.map_err(|error| {
+                    if matches!(error, CompanionValidationError::Certificate(_)) {
+                        CompanionAccountRecheckError::Rejected(payload.enc_index)
+                    } else {
+                        CompanionAccountRecheckError::Unavailable
+                    }
+                })?;
             }
         }
         Ok(IncomingAccountFence {
@@ -548,7 +676,7 @@ impl Client {
                 // rejected attributes or eagerly formatting identifiers.
                 log::warn!(
                     "Failed to parse message info: {}; {}",
-                    wacore::diagnostics::ErrorSummary(error.as_ref()),
+                    wacore::diagnostics::ErrorSummary(&error),
                     crate::logging::StanzaSummary::from(nr)
                 );
                 self.spawn_stanza_nack(nr, NackReason::ParsingError, None);
@@ -901,6 +1029,7 @@ impl Client {
             session_payloads,
             group_payloads,
             bot_payloads,
+            had_custom_handler,
             max_sender_retry_count,
             decrypt_fail_mode: if has_hide_fail {
                 crate::types::events::DecryptFailMode::Hide
@@ -924,17 +1053,94 @@ impl Client {
         group_payloads: &[EncPayload],
         bot_payloads: &[EncPayload],
     ) {
-        for payload in session_payloads
-            .iter()
-            .chain(group_payloads)
-            .chain(bot_payloads)
-        {
+        self.report_abandoned_payloads(
+            info,
+            session_payloads
+                .iter()
+                .chain(group_payloads)
+                .chain(bot_payloads),
+            None,
+        );
+    }
+
+    fn flush_retained_before_decrypt<'a>(
+        self: &'a Arc<Self>,
+        processing_permit: &'a mut Option<async_lock::SemaphoreGuardArc>,
+        lane_generation: u64,
+    ) -> impl Future<Output = (PermitSuspension, bool)> + 'a {
+        self.with_stanza_permit_suspended(processing_permit, lane_generation, move || {
+            self.commit_inbound_batch_quiesced(Some(lane_generation))
+        })
+    }
+
+    fn check_retained_flush(
+        &self,
+        (suspension, durable): (PermitSuspension, bool),
+        info: &Arc<MessageInfo>,
+        payloads: [&[EncPayload]; 3],
+    ) -> Result<(), RetainedFlushFailure> {
+        if suspension == PermitSuspension::Reconnected {
+            let [session, group, bot] = payloads;
+            self.report_stanza_not_attempted(info, session, group, bot);
+            return Err(RetainedFlushFailure::Reconnected);
+        }
+        if !durable {
+            wacore::telemetry::live_admission_refused(LiveAdmissionRefusal::RetainedWrite);
+            return Err(RetainedFlushFailure::Undurable);
+        }
+        Ok(())
+    }
+
+    fn report_abandoned_payloads<'a>(
+        &self,
+        info: &Arc<MessageInfo>,
+        payloads: impl Iterator<Item = &'a EncPayload>,
+        rejected: Option<usize>,
+    ) {
+        for payload in payloads {
+            let reason = if rejected == Some(payload.enc_index) {
+                EncDecryptFailureReason::UntrustedIdentity
+            } else {
+                EncDecryptFailureReason::NotAttempted
+            };
             self.report_enc_decrypt_failure(
                 info,
                 payload.enc_index,
                 payload.enc_type.as_wire_str(),
-                EncDecryptFailureReason::NotAttempted,
+                reason,
             );
+        }
+    }
+
+    async fn report_companion_account_recheck_failure(
+        &self,
+        info: &Arc<MessageInfo>,
+        payloads: [&[EncPayload]; 3],
+        failure: CompanionAccountRecheckError,
+        lane_generation: u64,
+        decrypt_fail_mode: crate::types::events::DecryptFailMode,
+    ) {
+        let rejected = match failure {
+            CompanionAccountRecheckError::Rejected(index)
+                if self.connection_generation.load(Ordering::Acquire) == lane_generation =>
+            {
+                Some(index)
+            }
+            _ => None,
+        };
+        self.report_abandoned_payloads(info, payloads.into_iter().flatten(), rejected);
+        // Report an authentication failure locally. This path leaves the
+        // stanza queued, including when local state could not be read.
+        if rejected.is_some()
+            && self.connection_generation.load(Ordering::Acquire) == lane_generation
+        {
+            self.dispatch_undecryptable_event(
+                Arc::clone(info),
+                false,
+                crate::types::events::UnavailableType::Unknown,
+                decrypt_fail_mode,
+            )
+            .await;
         }
     }
 
@@ -956,6 +1162,7 @@ impl Client {
             session_payloads,
             group_payloads,
             bot_payloads,
+            had_custom_handler,
             max_sender_retry_count,
             decrypt_fail_mode,
             ack_recipient,
@@ -1046,7 +1253,7 @@ impl Client {
         let signal_address = if session_payloads.is_empty() {
             sender_encryption_jid.to_protocol_address()
         } else {
-            self.incoming_signal_address(&info, &sender_encryption_jid)
+            self.incoming_signal_address(&info, &sender_encryption_jid, &session_payloads)
                 .await
         };
 
@@ -1117,23 +1324,14 @@ impl Client {
             log::warn!(
                 "Companion prekey message with an unverifiable ADV identity; requesting retry"
             );
-            for abandoned in session_payloads
-                .iter()
-                .chain(&group_payloads)
-                .chain(&bot_payloads)
-            {
-                let reason = if abandoned.enc_index == invalid_companion_enc {
-                    EncDecryptFailureReason::UntrustedIdentity
-                } else {
-                    EncDecryptFailureReason::NotAttempted
-                };
-                self.report_enc_decrypt_failure(
-                    &info,
-                    abandoned.enc_index,
-                    abandoned.enc_type.as_wire_str(),
-                    reason,
-                );
-            }
+            self.report_abandoned_payloads(
+                &info,
+                session_payloads
+                    .iter()
+                    .chain(&group_payloads)
+                    .chain(&bot_payloads),
+                Some(invalid_companion_enc),
+            );
             // Otherwise a sender-echoed count is lost after a restart or
             // eviction and the retry cap restarts at 1.
             self.preseed_sender_retry_count(&info, max_sender_retry_count)
@@ -1150,6 +1348,7 @@ impl Client {
 
         let stanza_origin = raw_pending::StanzaOrigin::new();
         let mut receipt_producer = None;
+        // A pre-decrypt flush can release the permit before any ratchet advances.
         if self.inbound_journal_enabled()
             && self.inbound_commit_batch.is_active()
             && self.inbound_commit_batch.has_entries()
@@ -1158,26 +1357,17 @@ impl Client {
                 .live_retention
                 .has_owned_for_message(&info)
         {
-            // Pre-decrypt: this stanza has no ratchet advances of its own yet,
-            // so releasing its permit for the quiesced flush exposes nothing.
-            let (suspension, durable) = self
-                .with_stanza_permit_suspended(
-                    &mut processing_permit,
-                    lane_generation,
-                    self.commit_inbound_batch_quiesced(Some(lane_generation)),
-                )
+            let flush = self
+                .flush_retained_before_decrypt(&mut processing_permit, lane_generation)
                 .await;
-            if suspension == PermitSuspension::Reconnected {
-                self.report_stanza_not_attempted(
+            if self
+                .check_retained_flush(
+                    flush,
                     &info,
-                    &session_payloads,
-                    &group_payloads,
-                    &bot_payloads,
-                );
-                return;
-            }
-            if !durable {
-                wacore::telemetry::live_admission_refused(LiveAdmissionRefusal::RetainedWrite);
+                    [&session_payloads, &group_payloads, &bot_payloads],
+                )
+                .is_err()
+            {
                 return;
             }
         }
@@ -1208,24 +1398,17 @@ impl Client {
                 return;
             }
             if self.inbound_commit_batch.is_active() && self.inbound_commit_batch.has_entries() {
-                let (suspension, durable) = self
-                    .with_stanza_permit_suspended(
-                        &mut processing_permit,
-                        lane_generation,
-                        self.commit_inbound_batch_quiesced(Some(lane_generation)),
-                    )
+                let flush = self
+                    .flush_retained_before_decrypt(&mut processing_permit, lane_generation)
                     .await;
-                if suspension == PermitSuspension::Reconnected {
-                    self.report_stanza_not_attempted(
+                if self
+                    .check_retained_flush(
+                        flush,
                         &info,
-                        &session_payloads,
-                        &group_payloads,
-                        &bot_payloads,
-                    );
-                    return;
-                }
-                if !durable {
-                    wacore::telemetry::live_admission_refused(LiveAdmissionRefusal::RetainedWrite);
+                        [&session_payloads, &group_payloads, &bot_payloads],
+                    )
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -1260,25 +1443,17 @@ impl Client {
                 && self.inbound_commit_batch.is_active()
                 && self.inbound_commit_batch.has_entries()
             {
-                let (suspension, durable) = self
-                    .with_stanza_permit_suspended(
-                        &mut processing_permit,
-                        lane_generation,
-                        self.commit_inbound_batch_quiesced(Some(lane_generation)),
-                    )
+                let flush = self
+                    .flush_retained_before_decrypt(&mut processing_permit, lane_generation)
                     .await;
-                if suspension == PermitSuspension::Reconnected {
-                    self.report_stanza_not_attempted(
-                        &info,
-                        &session_payloads,
-                        &group_payloads,
-                        &bot_payloads,
-                    );
-                    return;
-                }
-                if !durable {
-                    wacore::telemetry::live_admission_refused(LiveAdmissionRefusal::RetainedWrite);
-                    log::warn!("Live pending batch flush failed before decrypt");
+                if let Err(error) = self.check_retained_flush(
+                    flush,
+                    &info,
+                    [&session_payloads, &group_payloads, &bot_payloads],
+                ) {
+                    if let RetainedFlushFailure::Undurable = error {
+                        log::warn!("Live pending batch flush failed before decrypt");
+                    }
                     return;
                 }
                 admission = self.inbound_commit_batch.live_retention.reserve_with_info(
@@ -1334,20 +1509,26 @@ impl Client {
 
         let session_outcome = if !is_group_sender && !session_payloads_empty {
             let account_fence = match self
-                .lock_incoming_companion_account(
+                .recheck_incoming_companion_account(
                     &sender_encryption_jid,
                     &signal_address,
                     device_identity.as_deref(),
                     &session_payloads,
+                    lane_generation,
                 )
                 .await
             {
                 Ok(fence) => fence,
-                Err(_) => {
-                    log::warn!(
-                        "Dropping companion session batch after account validation failed for {}",
-                        sender_encryption_jid.observe()
-                    );
+                Err(failure) => {
+                    log::debug!("Companion account recheck stopped decryption: {failure:?}");
+                    self.report_companion_account_recheck_failure(
+                        &info,
+                        [&session_payloads, &group_payloads, &bot_payloads],
+                        failure,
+                        lane_generation,
+                        decrypt_fail_mode,
+                    )
+                    .await;
                     return;
                 }
             };
@@ -1557,9 +1738,20 @@ impl Client {
         group_outcome.retry_reason = group_outcome
             .retry_reason
             .filter(|_| bot_payloads.is_empty());
+        // A stanza of bot payloads alone has nothing else to stand for it in
+        // the chat when they fail to open.
+        let bot_placeholder =
+            (session_payloads_empty && group_payloads.is_empty() && !had_custom_handler)
+                .then_some(decrypt_fail_mode);
         for payload in bot_payloads {
             // Keep the bot-only decrypt frame out of every chat lane future.
-            Box::pin(self.handle_msmsg_payload_in_scope(&info, payload, stanza_origin)).await;
+            Box::pin(self.handle_msmsg_payload_in_scope(
+                &info,
+                payload,
+                stanza_origin,
+                bot_placeholder,
+            ))
+            .await;
         }
 
         // A failing sibling cannot acknowledge content whose commit still owns
@@ -1700,7 +1892,7 @@ impl Client {
         let fence = self
             .lock_incoming_companion_account(
                 sender,
-                &self.incoming_signal_address(info, sender).await,
+                &self.incoming_signal_address(info, sender, &payloads).await,
                 None,
                 &payloads,
             )
@@ -1828,6 +2020,36 @@ impl Client {
         outcome
     }
 
+    fn defer_wasa_root_receive(
+        &self,
+        info: &Arc<MessageInfo>,
+        outcome: &mut SessionBatchOutcome,
+        enc_index: usize,
+        enc_type: &'static str,
+        error: SignalProtocolError,
+        remaining: &[EncPayload],
+    ) {
+        self.report_enc_decrypt_failure(
+            info,
+            enc_index,
+            enc_type,
+            EncDecryptFailureReason::StorageFailure,
+        );
+        warn!("Deferring receive after failed WASA root persistence: {error}");
+        self.defer_receive_tail(info, outcome, remaining);
+    }
+
+    fn defer_receive_tail(
+        &self,
+        info: &Arc<MessageInfo>,
+        outcome: &mut SessionBatchOutcome,
+        remaining: &[EncPayload],
+    ) {
+        outcome.had_failure = true;
+        outcome.recovery_deferred = true;
+        self.report_stanza_not_attempted(info, remaining, &[], &[]);
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn decrypt_session_enc_batch_with_origin(
         self: Arc<Self>,
@@ -1845,8 +2067,26 @@ impl Client {
         Option<wacore::telemetry::Timer>,
     ) {
         let (stanza_origin, mut account_fence) = scope;
-        if payloads.is_empty() {
+        let Some(first) = payloads.first() else {
             return (SessionBatchOutcome::default(), Vec::new(), None);
+        };
+        let pq = first.session_type.as_deref() == Some("pq");
+        if payloads
+            .iter()
+            .skip(1)
+            .any(|payload| (payload.session_type.as_deref() == Some("pq")) != pq)
+        {
+            log::warn!("Ignoring a pairwise stanza with mixed Signal session scopes");
+            self.report_stanza_not_attempted(info, &payloads, &[], &[]);
+            self.spawn_nack(info, NackReason::ParsingError, None);
+            return (
+                SessionBatchOutcome {
+                    had_failure: true,
+                    ..SessionBatchOutcome::default()
+                },
+                Vec::new(),
+                None,
+            );
         }
 
         // Acquire a per-sender session lock to prevent race conditions when
@@ -1858,7 +2098,7 @@ impl Client {
         let signal_address = match &account_fence.address {
             Some(address) => address.clone(),
             None => {
-                self.incoming_signal_address(info, sender_encryption_jid)
+                self.incoming_signal_address(info, sender_encryption_jid, &payloads)
                     .await
             }
         };
@@ -1867,6 +2107,19 @@ impl Client {
         // plaintext drain below); it's also dropped around calls into
         // `try_pn_to_lid_migration_decrypt` because that function's migration loop
         // re-enters this same mutex (non-reentrant).
+        // A primary PQ receive can update the ordinary account anchor.
+        // Acquire that lock before the scoped session lock, as on PQ installs.
+        let pq_primary_anchor = (sender_encryption_jid.device == 0
+            && signal_address.name().ends_with("_pq"))
+        .then(|| sender_encryption_jid.to_protocol_address());
+        if let Some(anchor) = &pq_primary_anchor {
+            account_fence.guard = Some(
+                self.session_lock_for(anchor.as_str())
+                    .await
+                    .lock_arc()
+                    .await,
+            );
+        }
         let session_mutex = self.session_lock_for(signal_address.as_str()).await;
         let mut session_guard: Option<async_lock::MutexGuardArc<()>> =
             Some(session_mutex.lock_arc().await);
@@ -1987,12 +2240,22 @@ impl Client {
             };
 
             let decrypt_res = {
+                adapter.session_store.2 = (info.source.is_from_me
+                    && self.cache_config.msg_secret_policy.persists())
+                .then(|| {
+                    Arc::new(msg_secret::WasaReceiveCommit::new(
+                        &self,
+                        info,
+                        padding_version,
+                    ))
+                        as Arc<dyn wacore::libsignal::protocol::ReceivePlaintextCommit>
+                });
                 let decrypt_res = decrypt_session_message(
                     &mut parsed_message,
                     &signal_address,
                     &mut adapter,
                     &mut rng,
-                    self.runtime.crypto_provider(),
+                    &self,
                 );
                 #[cfg(feature = "tracing")]
                 let decrypt_res = tracing::Instrument::instrument(
@@ -2016,6 +2279,47 @@ impl Client {
                         (enc_index, enc_type, padding_version),
                         &plaintext,
                     );
+                    if let Some(anchor) = &pq_primary_anchor
+                        && decrypted.identity_change.is_changed()
+                    {
+                        self.signal_cache.delete_session(anchor).await;
+                    } else if pq_primary_anchor.is_none()
+                        && sender_encryption_jid.device == 0
+                        && decrypted.identity_change.is_changed()
+                    {
+                        // The mirror image: an authenticated classic
+                        // replacement retires a PQ primary session still
+                        // bound to the previous identity, while one already
+                        // established for the new identity stays.
+                        let current = match decrypted.identity_change.keys() {
+                            Some((_, current)) => Some(current),
+                            None => {
+                                let backend = self
+                                    .persistence_manager
+                                    .get_device_snapshot()
+                                    .backend
+                                    .clone();
+                                match self
+                                    .signal_cache
+                                    .get_identity(&signal_address, &*backend)
+                                    .await
+                                {
+                                    Ok(Some(bytes)) => {
+                                        wacore::libsignal::protocol::PublicKey::from_djb_public_key_bytes(
+                                            &bytes,
+                                        )
+                                        .ok()
+                                        .map(wacore::libsignal::protocol::IdentityKey::new)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        };
+                        if let Some(current) = current {
+                            self.retire_stale_pq_primary_session(&signal_address, &current)
+                                .await;
+                        }
+                    }
                     #[cfg(test)]
                     self.inbound_commit_batch
                         .live_retention
@@ -2023,16 +2327,19 @@ impl Client {
                         .await;
                     // The checkout commit already coupled consumed-prekey deletion
                     // intent to this session. Cancellation after staging cannot lose it.
-                    if decrypted.identity_change.is_changed() && !local_identity_reacted {
-                        local_identity_reacted = true;
-                        self.react_to_local_identity_change(
-                            sender_encryption_jid,
-                            decrypted.identity_change,
-                        );
+                    if !local_identity_reacted {
+                        let change = decrypted.identity_change;
+                        if change.is_changed() {
+                            local_identity_reacted = true;
+                            self.react_to_local_identity_change(sender_encryption_jid, change);
+                        }
                     }
                     // Decrypt succeeded (the ratchet advanced); defer the
                     // plaintext handling until the lock is dropped.
                     outcome.decrypted = true;
+                    if deferred.is_empty() && payloads_iter.as_slice().is_empty() {
+                        deferred.reserve_exact(1);
+                    }
                     defer_plaintext(
                         &mut deferred,
                         enc_type,
@@ -2044,6 +2351,28 @@ impl Client {
                             session_type: session_type.as_deref(),
                         },
                     );
+                }
+                Err(e) if wasa_receive_commit_failed(&e) => {
+                    self.defer_wasa_root_receive(
+                        info,
+                        &mut outcome,
+                        enc_index,
+                        enc_type,
+                        e,
+                        payloads_iter.as_slice(),
+                    );
+                    break;
+                }
+                Err(e) if pq_primary_anchor.is_some() && pq_anchor_write_failed(&e) => {
+                    self.report_enc_decrypt_failure(
+                        info,
+                        enc_index,
+                        enc_type,
+                        EncDecryptFailureReason::StorageFailure,
+                    );
+                    log::warn!("Deferring primary PQ receive after anchor store failure: {e}");
+                    self.defer_receive_tail(info, &mut outcome, payloads_iter.as_slice());
+                    break;
                 }
                 Err(e) => {
                     // Handle DuplicatedMessage: This is expected when messages are redelivered during reconnection
@@ -2115,42 +2444,37 @@ impl Client {
                             // A companion in another lane can hold a permit
                             // while waiting on this account lock. Release both
                             // locks before waiting for the full permit pool.
-                            let account_identity = if account_fence.guard.is_some() {
-                                Some(
-                                    self.cached_adv_account_identity(sender_encryption_jid)
-                                        .await
-                                        .ok()
-                                        .flatten(),
-                                )
-                            } else {
-                                None
-                            };
+                            let account_identity =
+                                if pq_primary_anchor.is_none() && account_fence.guard.is_some() {
+                                    Some(
+                                        self.cached_adv_account_identity(sender_encryption_jid)
+                                            .await
+                                            .ok()
+                                            .flatten(),
+                                    )
+                                } else {
+                                    None
+                                };
                             drop(session_guard.take());
                             account_fence.guard = None;
-                            let self_for_work = Arc::clone(&self);
                             let (suspension, flushed) = self
                                 .with_stanza_permit_suspended(
                                     permit_slot,
                                     lane_generation,
-                                    async move {
-                                        if !self_for_work
-                                            .commit_inbound_batch_holding_permit()
-                                            .await
-                                        {
+                                    || async {
+                                        if !self.commit_inbound_batch_holding_permit().await {
                                             return false;
                                         }
                                         // Flush immediately so the backend is
                                         // updated BEFORE the retry decrypt:
                                         // `is_trusted_identity` reads the
                                         // backend, not the cache.
-                                        if self_for_work
-                                            .connection_generation
-                                            .load(Ordering::Acquire)
+                                        if self.connection_generation.load(Ordering::Acquire)
                                             != lane_generation
                                         {
                                             return false;
                                         }
-                                        self_for_work.flush_signal_cache().await.is_ok()
+                                        self.flush_signal_cache().await.is_ok()
                                     },
                                 )
                                 .await;
@@ -2182,6 +2506,13 @@ impl Client {
                                 if previous.is_none() || current.ok().flatten() != previous {
                                     account_valid = false;
                                 }
+                            } else if let Some(anchor) = &pq_primary_anchor {
+                                account_fence.guard = Some(
+                                    self.session_lock_for(anchor.as_str())
+                                        .await
+                                        .lock_arc()
+                                        .await,
+                                );
                             }
                             session_guard = Some(session_mutex.lock_arc().await);
                             if !account_valid
@@ -2251,7 +2582,7 @@ impl Client {
                             &signal_address,
                             &mut adapter,
                             &mut rng,
-                            self.runtime.crypto_provider(),
+                            &self,
                         )
                         .await;
 
@@ -2273,13 +2604,15 @@ impl Client {
                                 // identity was deleted+flushed before the retry),
                                 // but mirror the main-decode gate so a concurrent
                                 // re-save can't drop the signal.
-                                if decrypted.identity_change.is_changed() && !local_identity_reacted
-                                {
-                                    local_identity_reacted = true;
-                                    self.react_to_local_identity_change(
-                                        sender_encryption_jid,
-                                        decrypted.identity_change,
-                                    );
+                                if !local_identity_reacted {
+                                    let change = decrypted.identity_change;
+                                    if change.is_changed() {
+                                        local_identity_reacted = true;
+                                        self.react_to_local_identity_change(
+                                            sender_encryption_jid,
+                                            change,
+                                        );
+                                    }
                                 }
                                 // Decrypt succeeded after the identity retry;
                                 // defer plaintext handling until the lock drops.
@@ -2295,6 +2628,17 @@ impl Client {
                                         session_type: session_type.as_deref(),
                                     },
                                 );
+                            }
+                            Err(retry_err) if wasa_receive_commit_failed(&retry_err) => {
+                                self.defer_wasa_root_receive(
+                                    info,
+                                    &mut outcome,
+                                    enc_index,
+                                    enc_type,
+                                    retry_err,
+                                    payloads_iter.as_slice(),
+                                );
+                                break;
                             }
                             Err(retry_err) => {
                                 // Handle DuplicatedMessage in retry path: This commonly happens during reconnection
@@ -2348,6 +2692,14 @@ impl Client {
                                         }
                                         MigrationDecryptResult::Duplicate => {
                                             outcome.duplicate = true;
+                                        }
+                                        MigrationDecryptResult::Deferred => {
+                                            self.defer_receive_tail(
+                                                info,
+                                                &mut outcome,
+                                                payloads_iter.as_slice(),
+                                            );
+                                            break;
                                         }
                                         MigrationDecryptResult::NotDecrypted(
                                             terminal,
@@ -2445,11 +2797,19 @@ impl Client {
 
                         continue;
                     }
-                    // Try PN→LID session migration before sending retry receipt
-                    if let SignalProtocolError::SessionNotFound(_) = e {
-                        // `Some` only when a migration ran and its retry decrypt
-                        // failed: then that failure is the terminal one, not the
-                        // error that opened the migration.
+
+                    // A fresh LID session may hide the PN ratchet, which can still
+                    // decrypt a prekey message after its one-time key was consumed.
+                    let migration_retry = match e {
+                        SignalProtocolError::SessionNotFound(_) => Some(RetryReason::NoSession),
+                        SignalProtocolError::BadMac(_) => Some(RetryReason::BadMac),
+                        SignalProtocolError::InvalidMessage(_, _) => {
+                            Some(RetryReason::InvalidMessage)
+                        }
+                        SignalProtocolError::InvalidPreKeyId => Some(RetryReason::InvalidKeyId),
+                        _ => None,
+                    };
+                    if let Some(opening_reason) = migration_retry {
                         let migration = {
                             let mut future = std::pin::pin!(self.try_pn_to_lid_migration_decrypt(
                                 sender_encryption_jid,
@@ -2473,7 +2833,7 @@ impl Client {
                             ));
                             std::future::poll_fn(|cx| poll_inbound_phase(future.as_mut(), cx)).await
                         };
-                        let (terminal, retry_reason) = match migration {
+                        let (terminal, retry_override) = match migration {
                             MigrationDecryptResult::Decrypted => {
                                 outcome.decrypted = true;
                                 continue;
@@ -2482,26 +2842,52 @@ impl Client {
                                 outcome.duplicate = true;
                                 continue;
                             }
+                            MigrationDecryptResult::Deferred => {
+                                self.defer_receive_tail(
+                                    info,
+                                    &mut outcome,
+                                    payloads_iter.as_slice(),
+                                );
+                                break;
+                            }
                             MigrationDecryptResult::NotDecrypted(reason, retry) => (reason, retry),
                         };
 
-                        debug!(
-                            "[msg:{}] No session found for {} message from {}. Sending retry receipt to request session establishment.",
-                            ObservedId::new(info.id.as_str()),
-                            enc_type,
-                            info.source.sender.observe()
-                        );
+                        match opening_reason {
+                            RetryReason::NoSession => debug!(
+                                "[msg:{}] No session found for {} message from {}. Sending retry receipt to request session establishment.",
+                                ObservedId::new(info.id.as_str()),
+                                enc_type,
+                                info.source.sender.observe()
+                            ),
+                            RetryReason::InvalidKeyId => log::debug!(
+                                "[msg:{}] Decryption failed for {} message from {} due to InvalidPreKeyId. \
+                                 Sender is using a prekey we don't have (likely session established while offline). \
+                                 Sending retry receipt with fresh prekeys.",
+                                ObservedId::new(info.id.as_str()),
+                                enc_type,
+                                info.source.sender.observe()
+                            ),
+                            _ => log::log!(
+                                decrypt_fail_log_level(decrypt_fail_mode),
+                                "[msg:{}] Decryption failed for {} message from {} due to {opening_reason:?}. \
+                                 Sending retry receipt.",
+                                ObservedId::new(info.id.as_str()),
+                                enc_type,
+                                info.source.sender.observe()
+                            ),
+                        }
                         outcome.had_failure = true;
                         self.report_enc_decrypt_failure(
                             info,
                             enc_index,
                             enc_type,
-                            terminal.unwrap_or(EncDecryptFailureReason::NoSession),
+                            terminal.unwrap_or_else(|| session_error_reason(&e)),
                         );
                         outcome.undecryptable |= self
                             .handle_decrypt_failure(
                                 info,
-                                retry_reason.unwrap_or(RetryReason::NoSession),
+                                retry_override.unwrap_or(opening_reason),
                                 decrypt_fail_mode,
                                 ack_recipient,
                             )
@@ -2509,168 +2895,23 @@ impl Client {
                         continue;
                     } else if matches!(
                         e,
-                        SignalProtocolError::BadMac(_) | SignalProtocolError::InvalidMessage(_, _)
+                        SignalProtocolError::InvalidSignedPreKeyId
+                            | SignalProtocolError::InvalidKyberPreKeyId
                     ) {
-                        // whatsmeow migrates PN sessions before decrypt; a fresh
-                        // LID record can otherwise shadow the sender's PN ratchet.
-                        // `Some` only when a migration ran and its retry decrypt
-                        // failed: then that failure is the terminal one, not the
-                        // error that opened the migration.
-                        let migration = {
-                            let mut future = std::pin::pin!(self.try_pn_to_lid_migration_decrypt(
-                                sender_encryption_jid,
-                                &signal_address,
-                                &mut parsed_message,
-                                &mut adapter,
-                                &mut rng,
-                                enc_type,
-                                padding_version,
-                                enc_index,
-                                EncNodeAnnotations {
-                                    state: state.as_deref(),
-                                    session_type: session_type.as_deref(),
-                                },
-                                info,
-                                &session_mutex,
-                                &mut session_guard,
-                                &mut account_fence,
-                                &mut deferred,
-                                stanza_origin,
-                            ));
-                            std::future::poll_fn(|cx| poll_inbound_phase(future.as_mut(), cx)).await
-                        };
-                        let (terminal, retry_reason) = match migration {
-                            MigrationDecryptResult::Decrypted => {
-                                outcome.decrypted = true;
-                                continue;
-                            }
-                            MigrationDecryptResult::Duplicate => {
-                                outcome.duplicate = true;
-                                continue;
-                            }
-                            MigrationDecryptResult::NotDecrypted(reason, retry) => (reason, retry),
-                        };
-
-                        // WAWebMsgProcessingDecryptionHandler classifies both as
-                        // SignalRetryable -> sendRetryReceipt only, with no delete.
-                        let (reason, label, failure) =
-                            if matches!(e, SignalProtocolError::BadMac(_)) {
-                                (
-                                    RetryReason::BadMac,
-                                    "BadMac",
-                                    EncDecryptFailureReason::BadMac,
-                                )
-                            } else {
-                                (
-                                    RetryReason::InvalidMessage,
-                                    "InvalidMessage",
-                                    EncDecryptFailureReason::InvalidMessage,
-                                )
-                            };
-                        log::log!(
-                            decrypt_fail_log_level(decrypt_fail_mode),
-                            "[msg:{}] Decryption failed for {} message from {} due to {label}. \
-                             Sending retry receipt.",
-                            ObservedId::new(info.id.as_str()),
-                            enc_type,
-                            info.source.sender.observe()
-                        );
-
-                        outcome.had_failure = true;
-                        self.report_enc_decrypt_failure(
-                            info,
-                            enc_index,
-                            enc_type,
-                            terminal.unwrap_or(failure),
-                        );
-                        outcome.undecryptable |= self
-                            .handle_decrypt_failure(
-                                info,
-                                retry_reason.unwrap_or(reason),
-                                decrypt_fail_mode,
-                                ack_recipient,
-                            )
-                            .await;
-                        continue;
-                    } else if matches!(e, SignalProtocolError::InvalidPreKeyId) {
-                        // InvalidPreKeyId on a PreKeyMessage can also mean the
-                        // session exists under a PN address (legacy migration).
-                        // Migrating lets Signal use the existing ratchet state
-                        // instead of looking up the consumed one-time prekey.
-                        // `Some` only when a migration ran and its retry decrypt
-                        // failed: then that failure is the terminal one, not the
-                        // error that opened the migration.
-                        let migration = {
-                            let mut future = std::pin::pin!(self.try_pn_to_lid_migration_decrypt(
-                                sender_encryption_jid,
-                                &signal_address,
-                                &mut parsed_message,
-                                &mut adapter,
-                                &mut rng,
-                                enc_type,
-                                padding_version,
-                                enc_index,
-                                EncNodeAnnotations {
-                                    state: state.as_deref(),
-                                    session_type: session_type.as_deref(),
-                                },
-                                info,
-                                &session_mutex,
-                                &mut session_guard,
-                                &mut account_fence,
-                                &mut deferred,
-                                stanza_origin,
-                            ));
-                            std::future::poll_fn(|cx| poll_inbound_phase(future.as_mut(), cx)).await
-                        };
-                        let (terminal, retry_reason) = match migration {
-                            MigrationDecryptResult::Decrypted => {
-                                outcome.decrypted = true;
-                                continue;
-                            }
-                            MigrationDecryptResult::Duplicate => {
-                                outcome.duplicate = true;
-                                continue;
-                            }
-                            MigrationDecryptResult::NotDecrypted(reason, retry) => (reason, retry),
-                        };
-
-                        log::debug!(
-                            "[msg:{}] Decryption failed for {} message from {} due to InvalidPreKeyId. \
-                             Sender is using a prekey we don't have (likely session established while offline). \
-                             Sending retry receipt with fresh prekeys.",
-                            ObservedId::new(info.id.as_str()),
-                            enc_type,
-                            info.source.sender.observe()
-                        );
-
-                        // Send retry receipt with fresh prekeys
-                        outcome.had_failure = true;
-                        self.report_enc_decrypt_failure(
-                            info,
-                            enc_index,
-                            enc_type,
-                            terminal.unwrap_or(EncDecryptFailureReason::UnknownPreKey),
-                        );
-                        outcome.undecryptable |= self
-                            .handle_decrypt_failure(
-                                info,
-                                retry_reason.unwrap_or(RetryReason::InvalidKeyId),
-                                decrypt_fail_mode,
-                                ack_recipient,
-                            )
-                            .await;
-                        continue;
-                    } else if matches!(e, SignalProtocolError::InvalidSignedPreKeyId) {
                         // WA Web classifies this as SignalRetryable; the catch-all
                         // nack would permanently drop the stanza from the offline
-                        // queue. Mirrors the sibling InvalidPreKeyId arm.
+                        // queue. Mirrors the sibling InvalidPreKeyId arm. A
+                        // missing Kyber prekey ends the same way in WA Web
+                        // (`WASignalCipher` falls back to a classic derivation
+                        // that cannot match), and skips the PN migration: that
+                        // only moves classic sessions.
                         log::debug!(
-                            "[msg:{}] Decryption failed for {} message from {} due to InvalidSignedPreKeyId. \
-                             Sender used a signed prekey we've rotated out. Sending retry receipt with fresh prekeys.",
+                            "[msg:{}] Decryption failed for {} message from {} due to {:?}. \
+                             Sender used a prekey we no longer hold. Sending retry receipt with fresh prekeys.",
                             ObservedId::new(info.id.as_str()),
                             enc_type,
-                            info.source.sender.observe()
+                            info.source.sender.observe(),
+                            e
                         );
 
                         outcome.had_failure = true;
@@ -3162,7 +3403,7 @@ impl Client {
         enc_index: usize,
         annotations: EncNodeAnnotations<'_>,
         info: &Arc<MessageInfo>,
-    ) -> Result<PlaintextHandleOutcome, anyhow::Error> {
+    ) -> Result<PlaintextHandleOutcome, PlaintextHandleError> {
         self.handle_decrypted_plaintext_in_scope(
             enc_type,
             padded_plaintext.into(),
@@ -3185,7 +3426,7 @@ impl Client {
         padding_version: u8,
         slot: PlaintextSlot<'_>,
         info: &Arc<MessageInfo>,
-    ) -> Result<PlaintextHandleOutcome, anyhow::Error> {
+    ) -> Result<PlaintextHandleOutcome, PlaintextHandleError> {
         let origin = raw_pending::DeliveryOrigin {
             stanza: slot.producer,
             position: slot.index,
@@ -3214,7 +3455,7 @@ impl Client {
         padding_version: u8,
         slot: PlaintextSlot<'_>,
         info: &Arc<MessageInfo>,
-    ) -> Result<PlaintextHandleOutcome, anyhow::Error> {
+    ) -> Result<PlaintextHandleOutcome, PlaintextHandleError> {
         let PlaintextSlot {
             index: enc_index,
             annotations,
@@ -3255,6 +3496,14 @@ impl Client {
             .inbound_journal_enabled()
             .then(|| u32::try_from(enc_index).map(|index| (Some(index), source.clone())))
             .transpose()?;
+        // Recognize canonical SKDM carriers without walking every decoded field.
+        // The owned decoder still validates the complete message below.
+        const SKDM_TAG: u32 = (waproto::tags::message::SENDER_KEY_DISTRIBUTION_MESSAGE << 3) | 2;
+        let skdm_carrier = source
+            .first()
+            .is_some_and(|&byte| u32::from(byte) == SKDM_TAG)
+            && wacore::messages::has_only_sender_key_distribution_top_level_fields(&source)
+                .unwrap_or(false);
         let (original_msg, history_sync_taken) =
             wacore::messages::decode_unpadded_detached_history_sync(source)
                 .inspect_err(|_| self.finish_retained_raw(origin))?;
@@ -3296,7 +3545,7 @@ impl Client {
         // is nested inside device_sent_message.message and must be
         // extracted before protocol checks or dispatch.
         let mut msg = wacore::messages::unwrap_device_sent(original_msg);
-        let skdm_only = wacore::messages::is_sender_key_distribution_only(&mut msg);
+        let skdm_only = skdm_carrier || wacore::messages::is_sender_key_distribution_only(&mut msg);
 
         if info.source.chat.is_group()
             && let Some(protocol) = msg.protocol_message.as_option()
@@ -3462,10 +3711,10 @@ impl Client {
             // The probe may have already materialized a secret envelope while
             // fingerprinting; hand it to dispatch instead of resolving the
             // parent secret a second time.
-            let pre_decrypted = match self
-                .probe_message_dispatch(info, &msg, Some(DispatchKey::new(stanza_origin)))
-                .await
-            {
+            let producer = self
+                .inbound_journal_enabled()
+                .then(|| DispatchKey::new(stanza_origin));
+            let pre_decrypted = match self.probe_message_dispatch(info, &msg, producer).await {
                 ProbeOutcome::Suppress { decrypted } => {
                     // The event is a duplicate; the message secret it carries may not
                     // be. Capture is write-behind and can drop an entry when its
@@ -3633,8 +3882,11 @@ impl Client {
         stanza_origin: raw_pending::StanzaOrigin,
     ) -> MigrationDecryptResult {
         // Ordinary PN/LID migration has no scoped-session contract. Never use
-        // its default-session ratchet to recover a split status session.
+        // its default-session ratchet to recover a split status or PQ
+        // session: it moves only the classic session, and the retry would
+        // still read the scoped address.
         if signal_address.name().ends_with("_status")
+            || signal_address.name().ends_with("_pq")
             || !parsed_message.is_available()
             || !sender_jid.is_lid()
         {
@@ -3697,15 +3949,7 @@ impl Client {
             return MigrationDecryptResult::NotDecrypted(None, None);
         }
 
-        match decrypt_session_message(
-            parsed_message,
-            signal_address,
-            adapter,
-            rng,
-            self.runtime.crypto_provider(),
-        )
-        .await
-        {
+        match decrypt_session_message(parsed_message, signal_address, adapter, rng, self).await {
             // PN→LID migration re-addresses an existing peer; the LID address gets
             // the identity for the first time (NewOrUnchanged), so no local
             // identity-change reaction is warranted here.
@@ -3741,6 +3985,16 @@ impl Client {
                 );
                 MigrationDecryptResult::Duplicate
             }
+            Err(error) if wasa_receive_commit_failed(&error) => {
+                self.report_enc_decrypt_failure(
+                    info,
+                    enc_index,
+                    enc_type,
+                    EncDecryptFailureReason::StorageFailure,
+                );
+                warn!("Deferring receive after failed WASA root persistence: {error}");
+                MigrationDecryptResult::Deferred
+            }
             Err(retry_err) => {
                 log::warn!(
                     "[msg:{}] Decryption still failed after PN→LID migration: {retry_err:?}",
@@ -3762,7 +4016,7 @@ impl Client {
         &self,
         lid: &Jid,
         pn: &str,
-    ) -> anyhow::Result<Option<[u8; 32]>> {
+    ) -> Result<Option<[u8; 32]>, crate::prekeys::CachedAdvIdentityError> {
         if let Some(identity) = self.cached_adv_account_identity(lid).await? {
             return Ok(Some(identity));
         }
@@ -3807,10 +4061,11 @@ impl Client {
             .await;
     }
 
+    #[inline(never)]
     pub(crate) async fn parse_message_info(
         &self,
         node: &NodeRef<'_>,
-    ) -> Result<MessageInfo, anyhow::Error> {
+    ) -> Result<MessageInfo, wacore::messages::MessageInfoError> {
         // Per-message path: borrow pn/lid from the snapshot, no lock, no clones.
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let default_jid = Jid::default();
@@ -3926,6 +4181,111 @@ mod hosted_adv_tests;
 mod adv_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn companion_recheck_reports_only_current_generation_certificate_rejections() {
+        use crate::test_utils::{TestEventCollector, create_iq_test_client};
+        let (client, transport) = create_iq_test_client().await;
+        let collector = Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(collector.clone());
+        let _forwarding = client.acquire_enc_decrypt_failed_forwarding();
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        let payloads = [EncType::PreKeyMessage, EncType::Message].map(|enc_type| EncPayload {
+            ciphertext: Default::default(),
+            enc_type,
+            padding_version: 2,
+            enc_index: usize::from(enc_type != EncType::PreKeyMessage),
+            state: None,
+            session_type: None,
+        });
+        for (id, failure, lane_generation, rejected) in [
+            (
+                "unavailable",
+                CompanionAccountRecheckError::Unavailable,
+                generation,
+                false,
+            ),
+            (
+                "stale",
+                CompanionAccountRecheckError::Rejected(0),
+                generation.wrapping_add(1),
+                false,
+            ),
+            (
+                "rejected",
+                CompanionAccountRecheckError::Rejected(0),
+                generation,
+                true,
+            ),
+        ] {
+            let info = Arc::new(MessageInfo {
+                id: id.into(),
+                ..Default::default()
+            });
+            client
+                .report_companion_account_recheck_failure(
+                    &info,
+                    [&payloads, &[], &[]],
+                    failure,
+                    lane_generation,
+                    crate::types::events::DecryptFailMode::Show,
+                )
+                .await;
+            let events = collector.events();
+            let reasons: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &**event {
+                    Event::EncDecryptFailed(event) if event.info.id == id => Some(event.reason),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                reasons,
+                [
+                    if rejected {
+                        EncDecryptFailureReason::UntrustedIdentity
+                    } else {
+                        EncDecryptFailureReason::NotAttempted
+                    },
+                    EncDecryptFailureReason::NotAttempted,
+                ]
+            );
+            assert_eq!(
+                events.iter().filter(|event| matches!(&***event, Event::UndecryptableMessage(event) if event.info.id == id)).count(),
+                usize::from(rejected),
+            );
+        }
+        assert_eq!(transport.sent_count(), 0);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn companion_recheck_rejects_a_generation_change_while_waiting_for_the_account_lock() {
+        let client = crate::test_utils::create_test_client().await;
+        let sender = Jid::pn_device("12025550129", 7);
+        let address = sender.to_protocol_address();
+        let account_guard = client.lock_companion_account(&sender).await;
+        let payloads = [EncPayload {
+            ciphertext: Default::default(),
+            enc_type: EncType::Message,
+            padding_version: 2,
+            enc_index: 0,
+            state: None,
+            session_type: None,
+        }];
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        let mut recheck = std::pin::pin!(client.recheck_incoming_companion_account(
+            &sender, &address, None, &payloads, generation,
+        ));
+        assert!(futures::poll!(&mut recheck).is_pending());
+        client.connection_generation.fetch_add(1, Ordering::AcqRel);
+        drop(account_guard);
+        assert!(matches!(
+            recheck.await,
+            Err(CompanionAccountRecheckError::StaleGeneration)
+        ));
+        client.signal_shutdown_sync();
+    }
+
     /// Real parsable Signal envelopes and a valid ADV certificate; crypto
     /// failure is sufficient for the lock-lifetime test and changes no trust.
     fn companion_payload_fixture() -> (Vec<EncPayload>, Vec<u8>, [u8; 32]) {
@@ -4005,6 +4365,7 @@ mod adv_tests {
                             session_payloads: payloads,
                             group_payloads: vec![],
                             bot_payloads: vec![],
+                            had_custom_handler: false,
                             max_sender_retry_count: 0,
                             decrypt_fail_mode: crate::types::events::DecryptFailMode::Show,
                             ack_recipient: None,

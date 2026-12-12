@@ -151,6 +151,31 @@ impl Client {
             .transition(Ordering::SeqCst, |state| state.reset_backoff());
     }
 
+    pub(crate) fn mark_unexpected_close(&self) {
+        self.session_state
+            .transition(Ordering::SeqCst, |state| state.mark_unexpected_close());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close_cause(&self) -> wacore::session_engine::lifecycle::CloseCause {
+        use wacore::session_engine::lifecycle::CloseCause;
+        if self.session_state.status.load(Ordering::Acquire) & SessionState::UNEXPECTED_CLOSE != 0 {
+            CloseCause::Unexpected
+        } else {
+            CloseCause::Unmarked
+        }
+    }
+
+    pub(crate) fn take_close_cause(&self) -> wacore::session_engine::lifecycle::CloseCause {
+        self.session_state
+            .transition(Ordering::SeqCst, |state| state.take_close_cause())
+    }
+
+    pub(crate) fn forfeit_stable_connection(&self) {
+        self.session_state
+            .transition(Ordering::SeqCst, |state| state.forfeit_stability_anchor());
+    }
+
     pub(crate) fn reconnect_errors(&self, ordering: Ordering) -> u32 {
         self.session_state.reconnect_errors.load(ordering)
     }

@@ -363,7 +363,7 @@ pub struct MockHttpClient;
 
 #[async_trait::async_trait]
 impl HttpClient for MockHttpClient {
-    async fn execute(&self, _request: HttpRequest) -> Result<HttpResponse, anyhow::Error> {
+    async fn execute(&self, _request: HttpRequest) -> Result<HttpResponse, crate::http::HttpError> {
         Ok(HttpResponse::new(200, Vec::new()))
     }
 }
@@ -373,8 +373,10 @@ pub struct FailingMockHttpClient;
 
 #[async_trait::async_trait]
 impl HttpClient for FailingMockHttpClient {
-    async fn execute(&self, _request: HttpRequest) -> Result<HttpResponse, anyhow::Error> {
-        Err(anyhow::anyhow!("Not implemented"))
+    async fn execute(&self, _request: HttpRequest) -> Result<HttpResponse, crate::http::HttpError> {
+        Err(crate::http::HttpError::adapter(std::io::Error::other(
+            "Not implemented",
+        )))
     }
 }
 
@@ -716,8 +718,20 @@ pub(crate) async fn create_iq_test_client_with_runtime_and_config(
     Arc<Client>,
     Arc<crate::transport::mock::CapturingMockTransport>,
 ) {
+    create_iq_test_client_with_http(backend, runtime, config, Arc::new(MockHttpClient)).await
+}
+
+#[cfg(test)]
+pub(crate) async fn create_iq_test_client_with_http(
+    backend: Arc<dyn Backend>,
+    runtime: Arc<dyn wacore::runtime::Runtime>,
+    config: crate::cache_config::CacheConfig,
+    http: Arc<dyn HttpClient>,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+) {
     use crate::transport::mock::CapturingMockTransportFactory;
-    use wacore::handshake::NoiseCipher;
 
     let pm = Arc::new(
         PersistenceManager::new(backend)
@@ -731,12 +745,22 @@ pub(crate) async fn create_iq_test_client_with_runtime_and_config(
         .with_cache_config(config)
         .with_persistence_manager(pm)
         .with_transport_factory_arc(Arc::new(factory))
-        .with_http_client_arc(Arc::new(MockHttpClient))
+        .with_http_client_arc(http)
         .build()
         .await
         .expect("test client should build")
         .into_parts();
 
+    install_iq_test_socket(&client, transport.clone());
+    (client, transport)
+}
+
+#[cfg(test)]
+pub(crate) fn install_iq_test_socket(
+    client: &Arc<Client>,
+    transport: Arc<crate::transport::mock::CapturingMockTransport>,
+) {
+    use wacore::handshake::NoiseCipher;
     // Wired to the client's own observers like the real socket is, so per-frame
     // bookkeeping and sent-frame forwarding are part of what tests observe.
     let noise_socket = crate::socket::NoiseSocket::with_observers(
@@ -751,8 +775,18 @@ pub(crate) async fn create_iq_test_client_with_runtime_and_config(
     client.set_connected_for_test(true);
     client.set_driver_running_for_test(true, std::sync::atomic::Ordering::Release);
     client.enter_live_mode_for_tests();
+}
 
-    (client, transport)
+#[cfg(test)]
+pub(crate) fn authenticate_iq_test_client(client: &Client) {
+    use std::sync::atomic::Ordering;
+
+    client.set_logged_in_for_test(true, Ordering::Relaxed);
+    client.authenticated_generation.store(
+        client.connection_generation.load(Ordering::SeqCst),
+        Ordering::SeqCst,
+    );
+    assert!(client.can_reach_server());
 }
 
 /// Buffers what the client announced, so a test can assert that a branch's log
@@ -1010,7 +1044,9 @@ pub(crate) async fn answer_iq(
         // This fixture already holds a tree, so use the same replay delivery
         // as the receive path does for streaming IQs with a raw observer.
         ResponseWaiter::Stream(sink) => sink(StreamedResponse::Node(&delivered)),
-        ResponseWaiter::Phash(_) | ResponseWaiter::GroupPhash(_, _) => {
+        ResponseWaiter::Phash(_)
+        | ResponseWaiter::GroupPhash(_, _)
+        | ResponseWaiter::StatusSkdm(_) => {
             panic!("answer_iq received a message acknowledgement waiter for {request_id}");
         }
     }
@@ -1036,6 +1072,7 @@ async fn primary_client_with_factory_and_app_state_policy(
         factory,
         app_state_policy,
         wacore::send::PrimaryDeviceIdentityPolicy::Omit,
+        None,
     )
     .await
 }
@@ -1046,6 +1083,10 @@ async fn primary_client_with_factory_and_identity_policy(
     factory: Arc<dyn crate::transport::TransportFactory>,
     app_state_policy: Option<crate::MobileAppStatePolicy>,
     identity_policy: wacore::send::PrimaryDeviceIdentityPolicy,
+    approval: Option<(
+        Arc<dyn crate::mobile_primary::CompanionApprovalHandler>,
+        std::time::Duration,
+    )>,
 ) -> Arc<Client> {
     use crate::{ClockedRuntime, RegisteredMobileSession};
     use wacore::mobile::{
@@ -1127,6 +1168,10 @@ async fn primary_client_with_factory_and_identity_policy(
         Some(policy) => session.with_app_state_policy(policy),
         None => session,
     };
+    let session = match approval {
+        Some((handler, timeout)) => session.with_approval_challenges(handler, timeout).unwrap(),
+        None => session,
+    };
     persistence.flush().await.unwrap();
     Client::builder()
         .with_runtime_arc(runtime)
@@ -1155,6 +1200,7 @@ pub(crate) async fn primary_startup_client_with_identity_policy(
         Arc::new(MockTransportFactory::new()),
         None,
         policy,
+        None,
     )
     .await
 }
@@ -1176,6 +1222,29 @@ pub(crate) async fn create_primary_iq_test_client_with_backend(
     Arc<crate::transport::mock::CapturingMockTransport>,
 ) {
     create_primary_iq_test_client_with_app_state_policy(backend, None).await
+}
+
+#[cfg(all(test, feature = "mobile-core"))]
+pub(crate) async fn create_primary_iq_test_client_with_approval(
+    backend: Arc<dyn Backend>,
+    handler: Arc<dyn crate::mobile_primary::CompanionApprovalHandler>,
+    timeout: std::time::Duration,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+) {
+    let factory = crate::transport::mock::CapturingMockTransportFactory::new();
+    let transport = factory.transport();
+    let client = primary_client_with_factory_and_identity_policy(
+        backend,
+        Arc::new(factory),
+        None,
+        wacore::send::PrimaryDeviceIdentityPolicy::Omit,
+        Some((handler, timeout)),
+    )
+    .await;
+    install_iq_test_socket(&client, transport.clone());
+    (client, transport)
 }
 
 #[cfg(all(test, feature = "mobile-core"))]
@@ -1214,7 +1283,7 @@ pub(crate) fn synthetic_serialized_session(
     remote_registration: u32,
     base: Option<&[u8]>,
 ) -> Vec<u8> {
-    use buffa::Message as _;
+    use waproto::protobuf::Message as _;
     let mut session = waproto::whatsapp::SessionStructure::default();
     session.session_version = Some(3);
     let mut local = vec![5];
@@ -1229,6 +1298,6 @@ pub(crate) fn synthetic_serialized_session(
     session.remote_registration_id = Some(remote_registration);
     session.alice_base_key = base.map(<[u8]>::to_vec);
     let mut record = waproto::whatsapp::RecordStructure::default();
-    record.current_session = buffa::MessageField::some(session);
+    record.current_session = waproto::protobuf::MessageField::some(session);
     record.encode_to_vec()
 }

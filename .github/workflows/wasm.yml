@@ -17,13 +17,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  SCCACHE_GHA_ENABLED: "true"
-  RUSTC_WRAPPER: "sccache"
-  # The target dir is restored fresh each run (Swatinem cache), so incremental
-  # state is always cold and only bloats artifacts; worse, sccache refuses to
-  # cache incremental compilations, so leaving it on excludes the workspace
-  # crates from caching entirely.
-  CARGO_INCREMENTAL: "0"
 
 jobs:
   wasm:
@@ -42,18 +35,14 @@ jobs:
         uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20
         with:
           tool: wasm-bindgen-cli@0.2.129
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-      # Cache the target dir too: sccache can't cache proc-macros, build scripts
-      # or bins (linker-output crate types), and those recompile every run.
-      # Swatinem restores them; sccache still fills in after a Cargo.lock change.
-      - name: Cache Rust build (registry + target)
-        uses: Swatinem/rust-cache@v2
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          cache-targets: "true"
+          cache-generation: rust-ci-wasm
+          incremental: 'false'
       # The host test invokes rustc for WASM cfg checks; do not cross-compile the test itself.
       - name: Run native fixture cfg probe
-        run: cargo test -p whatsapp-rust --test native_test_support_cfg -- --ignored
+        run: mbx test --locked -p whatsapp-xtask --test native_test_support_cfg -- --ignored
       # Mirrors how whatsapp-rust-bridge consumes the crate: lib only (the
       # binary pulls tokio/sqlite), no default features. Guards against code
       # reachable from wasm regressing on tokio/std-only APIs.
@@ -63,16 +52,16 @@ jobs:
         env:
           RUSTFLAGS: '--cfg getrandom_backend="wasm_js"'
         run: >
-          cargo build -p whatsapp-rust --lib --release
+          mbx build -p whatsapp-rust --lib --release
           --target wasm32-unknown-unknown
           --no-default-features
       - name: Build and execute isolated API consumers for wasm32
         env:
-          CARGO_BUILD_JOBS: "1"
+          CARGO_BUILD_JOBS: "2"
         run: |
           # The hosted image supplies a matching Chrome/ChromeDriver pair.
           export CHROMEDRIVER="${CHROMEWEBDRIVER}/chromedriver"
-          cargo xt ci consumers run --lane wasm --toolchain 1.100.0
+          mbx xt ci consumers run --lane wasm --toolchain 1.100.0
       # The SQLite store reaches wasm through `storages/sqlite-storage/src/pool.rs`,
       # which swaps r2d2 and tokio's blocking pool for a single connection behind a
       # lock. Both of those type-check on wasm and only fail when a thread is actually
@@ -83,14 +72,14 @@ jobs:
         env:
           RUSTFLAGS: '--cfg getrandom_backend="wasm_js"'
         run: >
-          cargo build -p whatsapp-rust-sqlite-storage --lib --release
+          mbx build -p whatsapp-rust-sqlite-storage --lib --release
           --target wasm32-unknown-unknown
           --no-default-features --features js
       # r2d2's pool and tokio's `spawn_blocking` both panic on a page, and both
       # compile there, so nothing but this check keeps them from creeping back into
       # the store once the shim exists.
       - name: Guard sqlite-storage's platform shim
-        run: cargo xt ci workflow guard-sqlite-shim
+        run: mbx xt ci workflow guard-sqlite-shim
       # The sans-IO VoIP core (wacore::voip: the CallEngine, the portable run_call driver,
       # the RelayTransport seam, the MLow codec, SRTP/SFrame crypto) must stay wasm-buildable
       # so a browser front end can drive 1:1 calls.
@@ -98,7 +87,7 @@ jobs:
         env:
           RUSTFLAGS: '--cfg getrandom_backend="wasm_js"'
         run: >
-          cargo build -p wacore --lib --release
+          mbx build -p wacore --lib --release
           --target wasm32-unknown-unknown
           --no-default-features --features "voip,js"
       # And the half above it: signaling, the facade, `CallHandle` -- everything a consumer
@@ -111,13 +100,13 @@ jobs:
         env:
           RUSTFLAGS: '--cfg getrandom_backend="wasm_js"'
         run: >
-          cargo build -p whatsapp-rust --lib --release
+          mbx build -p whatsapp-rust --lib --release
           --target wasm32-unknown-unknown
           --no-default-features --features voip-mlow
       - name: Build instance-clock VoIP runtime for wasm32 (release)
         env:
           RUSTFLAGS: '--cfg getrandom_backend="wasm_js"'
         run: >
-          cargo build -p whatsapp-rust --lib --release
+          mbx build -p whatsapp-rust --lib --release
           --target wasm32-unknown-unknown
           --no-default-features --features voip-mlow,instance-clock

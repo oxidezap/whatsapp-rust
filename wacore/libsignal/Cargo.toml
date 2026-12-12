@@ -1,6 +1,6 @@
 [package]
 name = "wacore-libsignal"
-version = "0.7.0"
+version = "0.8.0"
 edition.workspace = true
 authors = ["João Lucas <jlucaso@hotmail.com>"]
 license = "MIT AND BSD-3-Clause"
@@ -30,15 +30,18 @@ thiserror.workspace = true
 async-trait.workspace = true
 async-lock.workspace = true
 portable-atomic.workspace = true
-chrono = { workspace = true, features = ["now"] }
 hex.workspace = true
 itoa.workspace = true
+libcrux-ml-kem.workspace = true
 wacore-binary.workspace = true
 # Only the opt-in legacy wire enums use the derive macro.
 wacore-derive = { workspace = true, optional = true }
 waproto.workspace = true
-buffa.workspace = true
 log.workspace = true
+
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+# PQXDH's portable path must reproduce the same public key from stored seeds.
+ml-kem = { version = "=0.3.7", default-features = false, features = ["zeroize", "hazmat"] }
 
 [dev-dependencies]
 syn = { version = "3.0", features = ["full", "visit"] }
@@ -60,4 +63,8 @@ harness = false
 
 [[bench]]
 name = "curve_benchmark"
+harness = false
+
+[[bench]]
+name = "x3dh_benchmark"
 harness = false

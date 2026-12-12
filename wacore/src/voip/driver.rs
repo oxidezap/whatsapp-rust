@@ -151,7 +151,7 @@ struct DroppedMedia {
     packets: u32,
 }
 
-type RelaySendFuture = Fuse<BoxFuture<'static, anyhow::Result<()>>>;
+type RelaySendFuture = Fuse<BoxFuture<'static, crate::voip::transport::RelayResult<()>>>;
 
 /// The drive loop's engine-deadline timer. `Runtime::sleep` hands back an owned `'static` future, so
 /// the armed sleep outlives the iteration that armed it.
@@ -570,6 +570,35 @@ fn shed_to_cap(
         if dropped_video {
             awaiting_video_keyframe.set(discard_video_until_keyframe(queue, &mut dropped));
         }
+    }
+    dropped
+}
+
+/// Transport backlog past which queued video waits for the next keyframe instead of joining it:
+/// WhatsApp's own `vid_rc.sctp_buffer_high_threshold_bytes`. A channel that neither retransmits
+/// nor pushes back only grows this backlog when the send rate is above the link's, and every
+/// packet queued behind it, audio included, arrives that much later.
+const TRANSPORT_VIDEO_CONGESTION_BYTES: usize = 15_000;
+
+/// Drops every queued video access unit not yet started, whole, while the transport is congested,
+/// and holds video until the next IDR: a delta decoded across a dropped unit is garbage, while an
+/// access unit already partly sent finishes, since cutting it would break it for the receiver.
+fn shed_video_for_congestion(
+    queue: &mut VecDeque<SendBatch>,
+    awaiting_video_keyframe: &mut SendKeyframeGate,
+) -> DroppedMedia {
+    let mut dropped = DroppedMedia::default();
+    let mut dropped_video = false;
+    queue.retain(|batch| {
+        let shed = !batch.started && batch.kind.is_video();
+        if shed {
+            dropped_video |= batch.kind == SendBatchKind::Video;
+            record_drop(&mut dropped, batch);
+        }
+        !shed
+    });
+    if dropped_video {
+        awaiting_video_keyframe.raise();
     }
     dropped
 }
@@ -1038,6 +1067,17 @@ async fn run_call_with_clock_and_wallclock(
                 }
             }
         }
+        if transport.send_backlog() > TRANSPORT_VIDEO_CONGESTION_BYTES {
+            let dropped = shed_video_for_congestion(&mut send_queue, &mut awaiting_video_keyframe);
+            if dropped.packets != 0 {
+                reset_video_fec |= dropped.video_access_units != 0;
+                let _ = channels.events.try_send(CallEvent::OutboundMediaDropped {
+                    video_access_units: dropped.video_access_units,
+                    packets: dropped.packets,
+                });
+            }
+        }
+
         if reset_video_fec {
             reset_video_fec = false;
             eng.reset_video_fec();
@@ -1082,8 +1122,11 @@ async fn run_call_with_clock_and_wallclock(
             // Either requirement keeps the request owed: an IDR the engine no
             // longer needs can still be the one the send queue is holding the
             // picture for, and cancelling on the engine's flag alone would
-            // leave every delta dropped with nobody asked for a keyframe.
-            eng.video_keyframe_required() || send_queue_needs_keyframe.is_some(),
+            // leave every delta dropped with nobody asked for a keyframe. A peer's
+            // PLI owes an IDR too, though it gates nothing.
+            eng.video_keyframe_required()
+                || eng.video_keyframe_requested_by_peer()
+                || send_queue_needs_keyframe.is_some(),
         );
 
         // The terminal event above must reach the consumer before transport teardown.
@@ -1146,7 +1189,7 @@ async fn run_call_with_clock_and_wallclock(
                 data
             };
             let t = transport.clone();
-            let fut: BoxFuture<'static, anyhow::Result<()>> =
+            let fut: BoxFuture<'static, crate::voip::transport::RelayResult<()>> =
                 Box::pin(async move { t.send(data).await });
             sending.future = fut.fuse();
             sending.kind = Some(kind);
@@ -1388,6 +1431,10 @@ async fn run_call_with_clock_and_wallclock(
                             Ok(_) => true,
                             Err(error) => {
                                 if is_fatal_group_update_error(&error) {
+                                    log::warn!(
+                                        "voip: ending group media on transaction {}: {error}",
+                                        update.transaction_id
+                                    );
                                     break 'drive;
                                 }
                                 let _ = channels.events.try_send(
@@ -1566,7 +1613,12 @@ async fn run_call_with_clock_and_wallclock(
                 }
                 // The channel is already open by the time we run; Connected is a redundant confirm.
                 Ok(RelayTransportEvent::Connected) => {}
-                Ok(RelayTransportEvent::Disconnected(_)) | Err(_) => {
+                Ok(RelayTransportEvent::Disconnected(reason)) => {
+                    log::warn!("voip: relay channel closed: {reason:?}");
+                    close_reason = MediaCloseReason::RelayDisconnected;
+                    break 'drive;
+                }
+                Err(_) => {
                     close_reason = MediaCloseReason::RelayDisconnected;
                     break 'drive;
                 }
@@ -1743,7 +1795,7 @@ mod tests {
     }
     #[async_trait]
     impl RelayTransport for RecordingTransport {
-        async fn send(&self, data: Bytes) -> anyhow::Result<()> {
+        async fn send(&self, data: Bytes) -> crate::voip::transport::RelayResult<()> {
             if let Some(answers) = &self.allocate_answers
                 && stun::stun_message_type(&data) == Some(stun::MSG_ALLOCATE_REQUEST)
                 && let Some(transaction_id) = stun::stun_transaction_id(&data)
@@ -1783,7 +1835,7 @@ mod tests {
 
     #[async_trait]
     impl RelayTransport for HangingReconnectTransport {
-        async fn send(&self, _data: Bytes) -> anyhow::Result<()> {
+        async fn send(&self, _data: Bytes) -> crate::voip::transport::RelayResult<()> {
             Ok(())
         }
 
@@ -1794,7 +1846,7 @@ mod tests {
         async fn reconnect(
             &self,
             _endpoint: std::net::SocketAddr,
-        ) -> anyhow::Result<(
+        ) -> crate::voip::transport::RelayResult<(
             Arc<dyn RelayTransport>,
             async_channel::Receiver<RelayTransportEvent>,
         )> {
@@ -1838,7 +1890,7 @@ mod tests {
 
     #[async_trait]
     impl RelayTransport for HangingDisconnectTransport {
-        async fn send(&self, _data: Bytes) -> anyhow::Result<()> {
+        async fn send(&self, _data: Bytes) -> crate::voip::transport::RelayResult<()> {
             Ok(())
         }
 
@@ -1850,7 +1902,7 @@ mod tests {
 
     #[async_trait]
     impl RelayTransport for ReconnectTransport {
-        async fn send(&self, data: Bytes) -> anyhow::Result<()> {
+        async fn send(&self, data: Bytes) -> crate::voip::transport::RelayResult<()> {
             self.sent.lock().unwrap().push(data);
             Ok(())
         }
@@ -1860,16 +1912,16 @@ mod tests {
         async fn reconnect(
             &self,
             endpoint: std::net::SocketAddr,
-        ) -> anyhow::Result<(
+        ) -> crate::voip::transport::RelayResult<(
             Arc<dyn RelayTransport>,
             async_channel::Receiver<RelayTransportEvent>,
         )> {
             self.reconnects.lock().unwrap().push(endpoint);
-            self.replacement
-                .lock()
-                .unwrap()
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("replacement already consumed"))
+            self.replacement.lock().unwrap().take().ok_or_else(|| {
+                crate::voip::transport::RelayTransportError::adapter(std::io::Error::other(
+                    "replacement already consumed",
+                ))
+            })
         }
     }
 
@@ -2316,6 +2368,67 @@ mod tests {
 
         let dropped = enqueue_batch(&mut queue, &mut awaiting_keyframe, video(true));
         assert_eq!(dropped.video_access_units, 0);
+        assert_eq!(queue.len(), 1);
+        assert!(!awaiting_keyframe.awaiting());
+    }
+
+    #[test]
+    fn congestion_sheds_queued_video_whole_and_waits_for_a_keyframe() {
+        let batch = |kind, started, keyframe| SendBatch {
+            packets: VecDeque::from([Bytes::from_static(b"one"), Bytes::from_static(b"two")]),
+            bytes: 6,
+            kind,
+            started,
+            video_keyframe: keyframe,
+            repairable: false,
+        };
+        let mut queue = VecDeque::from([
+            // Already partly on the wire: cutting it would break it for the receiver.
+            batch(SendBatchKind::Video, true, false),
+            batch(SendBatchKind::Media, false, false),
+            batch(SendBatchKind::Video, false, false),
+            batch(SendBatchKind::VideoRetransmission, false, false),
+            batch(SendBatchKind::Video, false, true),
+        ]);
+        let mut awaiting_keyframe = SendKeyframeGate::default();
+
+        let dropped = shed_video_for_congestion(&mut queue, &mut awaiting_keyframe);
+        assert_eq!(
+            dropped.video_access_units, 2,
+            "both queued access units go, whole"
+        );
+        assert_eq!(dropped.packets, 6);
+        assert_eq!(
+            queue.iter().map(|batch| batch.kind).collect::<Vec<_>>(),
+            [SendBatchKind::Video, SendBatchKind::Media],
+            "audio and the started access unit stay"
+        );
+        assert!(awaiting_keyframe.awaiting());
+
+        let dropped = enqueue_batch(
+            &mut queue,
+            &mut awaiting_keyframe,
+            batch(SendBatchKind::Video, false, false),
+        );
+        assert_eq!(
+            dropped.video_access_units, 1,
+            "a delta after the cut cannot decode"
+        );
+        let dropped = enqueue_batch(
+            &mut queue,
+            &mut awaiting_keyframe,
+            batch(SendBatchKind::Video, false, true),
+        );
+        assert_eq!(dropped.video_access_units, 0);
+        assert!(!awaiting_keyframe.awaiting());
+    }
+
+    #[test]
+    fn congestion_without_queued_video_holds_nothing() {
+        let mut queue = VecDeque::from([SendBatch::packet(Bytes::from_static(b"audio"))]);
+        let mut awaiting_keyframe = SendKeyframeGate::default();
+        let dropped = shed_video_for_congestion(&mut queue, &mut awaiting_keyframe);
+        assert_eq!(dropped.packets, 0);
         assert_eq!(queue.len(), 1);
         assert!(!awaiting_keyframe.awaiting());
     }
@@ -2941,11 +3054,13 @@ mod tests {
     }
     #[async_trait]
     impl RelayTransport for FailAfterTransport {
-        async fn send(&self, data: Bytes) -> anyhow::Result<()> {
+        async fn send(&self, data: Bytes) -> crate::voip::transport::RelayResult<()> {
             let mut s = self.sent.lock().unwrap();
             s.push(data);
             if s.len() > self.fail_after {
-                anyhow::bail!("send failure (test terminator)");
+                return Err(crate::voip::transport::RelayTransportError::adapter(
+                    std::io::Error::other("send failure (test terminator)"),
+                ));
             }
             Ok(())
         }
@@ -3100,7 +3215,7 @@ mod tests {
     }
     #[async_trait]
     impl RelayTransport for FakeRelay {
-        async fn send(&self, data: Bytes) -> anyhow::Result<()> {
+        async fn send(&self, data: Bytes) -> crate::voip::transport::RelayResult<()> {
             self.sent.lock().unwrap().push(data.clone());
             if stun::stun_message_type(&data) != Some(stun::MSG_ALLOCATE_REQUEST) {
                 return Ok(());
@@ -3282,7 +3397,7 @@ mod tests {
         struct WedgedSend;
         #[async_trait]
         impl RelayTransport for WedgedSend {
-            async fn send(&self, _data: Bytes) -> anyhow::Result<()> {
+            async fn send(&self, _data: Bytes) -> crate::voip::transport::RelayResult<()> {
                 // A congested SCTP / dead link: this write never completes.
                 futures::future::pending().await
             }
@@ -4109,7 +4224,7 @@ mod tests {
         }
         #[async_trait]
         impl RelayTransport for TimedRelay {
-            async fn send(&self, packet: Bytes) -> anyhow::Result<()> {
+            async fn send(&self, packet: Bytes) -> crate::voip::transport::RelayResult<()> {
                 let video = parse_rtp_header(&packet)
                     .is_some_and(|h| h.payload_type == RTP_PAYLOAD_TYPE_H264);
                 // The relay answers the Allocate: our video waits for it.
@@ -4582,10 +4697,11 @@ mod tests {
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let probe = DropProbe(cancelled.clone());
-        let future: BoxFuture<'static, anyhow::Result<()>> = Box::pin(async move {
-            let _probe = probe;
-            futures::future::pending().await
-        });
+        let future: BoxFuture<'static, crate::voip::transport::RelayResult<()>> =
+            Box::pin(async move {
+                let _probe = probe;
+                futures::future::pending().await
+            });
         let mut sending = InFlightSend {
             future: future.fuse(),
             kind: Some(SendBatchKind::Media),
@@ -4808,7 +4924,7 @@ mod tests {
 
     #[async_trait]
     impl RelayTransport for ScheduleRelay {
-        async fn send(&self, data: Bytes) -> anyhow::Result<()> {
+        async fn send(&self, data: Bytes) -> crate::voip::transport::RelayResult<()> {
             self.sent
                 .lock()
                 .unwrap()
@@ -5081,23 +5197,23 @@ mod tests {
 
     #[async_trait]
     impl RelayTransport for ClockedReconnectTransport {
-        async fn send(&self, _data: Bytes) -> anyhow::Result<()> {
+        async fn send(&self, _data: Bytes) -> crate::voip::transport::RelayResult<()> {
             Ok(())
         }
         async fn disconnect(&self) {}
         async fn reconnect(
             &self,
             _endpoint: std::net::SocketAddr,
-        ) -> anyhow::Result<ReplacementRelay> {
+        ) -> crate::voip::transport::RelayResult<ReplacementRelay> {
             *self.migration.lock().unwrap() = Some((
                 self.clock.load(Ordering::Relaxed),
                 self.arms.lock().unwrap().len(),
             ));
-            self.replacement
-                .lock()
-                .unwrap()
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("one reconnect only"))
+            self.replacement.lock().unwrap().take().ok_or_else(|| {
+                crate::voip::transport::RelayTransportError::adapter(std::io::Error::other(
+                    "one reconnect only",
+                ))
+            })
         }
     }
 

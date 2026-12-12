@@ -28,6 +28,66 @@ pub fn status_session_address(address: &ProtocolAddress) -> Option<ProtocolAddre
     }))
 }
 
+/// The post-quantum (PQXDH) session of a LID device. `WAWebSignalAddress`
+/// appends `_pq` only to a plain `@lid` address; PN, hosted and bot
+/// addresses have no PQ namespace, so this returns `None` for them.
+pub fn pq_session_address(address: &ProtocolAddress) -> Option<ProtocolAddress> {
+    if !address.name().ends_with("@lid") || is_hosted_lid_name(address.name()) {
+        return None;
+    }
+    Some(ProtocolAddress::from_writer(address.device_id(), |name| {
+        name.push_str(address.name());
+        name.push_str("_pq");
+    }))
+}
+
+/// The PQ session a 1:1 send may use for `device`, as
+/// `WAWebPQSessionScope.resolvePqSendScope` allows it: a LID device that is
+/// neither hosted nor a bot.
+pub fn pq_send_address(device: &Jid) -> Option<ProtocolAddress> {
+    use wacore_binary::JidExt as _;
+    if device.is_bot() || device.is_hosted() {
+        return None;
+    }
+    pq_session_address(&device.to_protocol_address())
+}
+
+/// Whether `address` is the PQ session of its ordinary LID address, as
+/// selected by [`pq_send_address`]: the send-side scope that decides the
+/// `session_type="pq"` marker, never the ciphertext version byte.
+pub fn is_pq_session_address(address: &ProtocolAddress) -> bool {
+    address.name().ends_with("_pq")
+        && scoped_session_base_name(address.name())
+            .is_some_and(|ordinary| ordinary.ends_with("@lid"))
+}
+
+/// Recover the ordinary name of a status or PQ session address.
+pub fn scoped_session_base_name(name: &str) -> Option<&str> {
+    if let Some(ordinary) = name.strip_suffix("_pq") {
+        let jid = ordinary.parse::<Jid>().ok()?;
+        return (jid.server == Server::Lid && !is_hosted_lid_name(ordinary)).then_some(ordinary);
+    }
+    status_session_base_name(name)
+}
+
+/// A hosted device (device 99) on the plain LID server. It has no PQ
+/// namespace, so [`pq_session_address`] and [`scoped_session_base_name`]
+/// must agree on it: cleanup creates scoped names with one and parses them
+/// back with the other.
+fn is_hosted_lid_name(name: &str) -> bool {
+    name.parse::<Jid>().is_ok_and(|jid| jid.device == 99)
+}
+
+/// Every scoped session address of an ordinary one: status, then PQ.
+/// Cleanup that retires a device's sessions or identities must cover these.
+pub fn scoped_session_addresses(
+    address: &ProtocolAddress,
+) -> impl Iterator<Item = ProtocolAddress> + use<> {
+    status_session_address(address)
+        .into_iter()
+        .chain(pq_session_address(address))
+}
+
 /// WA Web's Signal address format uses the legacy `c.us` server
 /// instead of `s.whatsapp.net`.
 #[inline]
@@ -146,11 +206,7 @@ pub fn adv_account_jid(jid: &Jid) -> Jid {
 
 /// Group hosted namespaces with their account family solely for lock ordering.
 fn account_server(server: Server) -> Server {
-    match server {
-        Server::Hosted => Server::Pn,
-        Server::HostedLid => Server::Lid,
-        server => server,
-    }
+    server.user_server()
 }
 
 /// Consistent ordering for deadlock-free multi-lock acquisition.
@@ -285,6 +341,38 @@ pub fn observe_protocol_address(addr: &ProtocolAddress) -> String {
 mod tests {
     use super::*;
     use std::str::FromStr;
+
+    /// `WAWebPQSessionScope` keeps PQ sessions apart under `<lid>_pq`, only
+    /// for plain LID devices that are neither hosted nor bots.
+    #[test]
+    fn pq_sessions_live_beside_plain_lid_sessions_only() {
+        let lid = Jid::lid("100000000000180").with_device(3);
+        let pq = pq_send_address(&lid).expect("a LID device has a PQ session");
+        assert_eq!(
+            pq.name(),
+            format!("{}_pq", lid.to_protocol_address().name())
+        );
+        assert_eq!(pq.device_id(), lid.to_protocol_address().device_id());
+        assert_eq!(
+            scoped_session_base_name(pq.name()),
+            Some(lid.to_protocol_address().name())
+        );
+        assert!(
+            scoped_session_addresses(&lid.to_protocol_address()).any(|address| address == pq),
+            "session cleanup must reach the PQ session"
+        );
+
+        let pn = Jid::pn("12025550180").with_device(3);
+        assert!(pq_send_address(&pn).is_none());
+        assert!(pq_session_address(&pn.to_protocol_address()).is_none());
+        let hosted = Jid::lid("100000000000180").with_device_hosting(99, true);
+        assert!(pq_send_address(&hosted).is_none());
+        let hosted_name = format!("{}_pq", hosted.to_protocol_address().name());
+        assert!(scoped_session_base_name(&hosted_name).is_none());
+        assert!(pq_session_address(&hosted.to_protocol_address()).is_none());
+        // A `_pq` suffix on a PN name is not a PQ session.
+        assert!(scoped_session_base_name("12025550180@c.us_pq").is_none());
+    }
 
     /// ADV anchors collapse hosting, but Signal namespaces remain distinct and account locks sort first.
     #[test]

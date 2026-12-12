@@ -2,40 +2,52 @@
 
 use super::*;
 use crate::stats::UnkeyableDevice;
-use anyhow::Context;
+use smallvec::SmallVec;
 use std::borrow::Cow;
 use wacore_binary::node::{Attrs, AttrsVec, NodeContent};
 
 /// Caller must hold `SenderKeyStore::sender_key_lock` for `sender_key_name`
 /// across the surrounding SKDM creation + this encrypt, so a concurrent send
 /// can't split the key between the SKDM and the skmsg.
-#[cfg_attr(
-    feature = "tracing",
-    tracing::instrument(name = "wa.send.encrypt_group", level = "debug", skip_all, err(Debug))
-)]
 pub async fn encrypt_group_message<S, R>(
     sender_key_store: &mut S,
     sender_key_name: &SenderKeyName,
     plaintext: &[u8],
     csprng: &mut R,
-) -> Result<SerializedCiphertext>
+) -> Result<SerializedCiphertext, crate::libsignal::protocol::SignalProtocolError>
 where
     S: SenderKeyStore + ?Sized,
     R: Rng + CryptoRng,
 {
-    // Delegate to the libsignal primitive so the sender-key advance, the wire
-    // gate, and the iteration lease live in exactly one place. `.context` keeps
-    // the concrete SignalProtocolError as the source, so callers can still
-    // downcast NoSenderKeyState to clear stale tracking and retry with SKDM
-    // redistribution.
-    crate::libsignal::protocol::group_encrypt_serialized(
+    encrypt_group_message_expected(sender_key_store, sender_key_name, plaintext, csprng, None).await
+}
+
+/// [`encrypt_group_message`] with a warm send's chain-identity expectation,
+/// validated against the record the encrypt already loads.
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(name = "wa.send.encrypt_group", level = "debug", skip_all, err(Debug))
+)]
+pub(super) async fn encrypt_group_message_expected<S, R>(
+    sender_key_store: &mut S,
+    sender_key_name: &SenderKeyName,
+    plaintext: &[u8],
+    csprng: &mut R,
+    expected: Option<SenderChainIdentity>,
+) -> Result<SerializedCiphertext, crate::libsignal::protocol::SignalProtocolError>
+where
+    S: SenderKeyStore + ?Sized,
+    R: Rng + CryptoRng,
+{
+    crate::libsignal::protocol::group_encrypt_serialized_with_provider_expected(
+        &crate::libsignal::crypto::RustCryptoProvider,
         sender_key_store,
         sender_key_name,
         plaintext,
         csprng,
+        expected,
     )
     .await
-    .context("group encrypt failed")
 }
 
 /// Object-safe `SessionStore` that can clone itself into an owned box. The
@@ -82,15 +94,25 @@ pub struct SignalStores<'a> {
     pub signed_prekey_store: &'a (dyn crate::libsignal::protocol::SignedPreKeyStore + Send + Sync),
 }
 
-/// Check if an anyhow error is a 406 "not-acceptable" server error (device unregistered).
-/// Uses typed downcast to `ServerErrorCode` — the shared error type that the
-/// `SendContextResolver` impl wraps server errors in.
 /// The `<error code>` the server attaches to a device it no longer knows.
 pub(crate) const UNREGISTERED_DEVICE_CODE: u16 = 406;
 
-pub(crate) fn is_device_unregistered_error(err: &anyhow::Error) -> bool {
-    crate::request::ServerErrorCode::from_anyhow(err)
-        .is_some_and(|e| e.code == UNREGISTERED_DEVICE_CODE)
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum SessionSetupError {
+    #[error("{0}")]
+    Signal(#[from] crate::libsignal::protocol::SignalProtocolError),
+    #[error("{0}")]
+    Resolver(#[from] crate::client::context::SendContextError),
+}
+
+impl SessionSetupError {
+    pub fn server_error(&self) -> Option<&crate::request::ServerErrorCode> {
+        match self {
+            Self::Resolver(error) => error.server_error(),
+            Self::Signal(_) => None,
+        }
+    }
 }
 
 pub struct EncryptResult {
@@ -106,7 +128,7 @@ pub struct EncryptResult {
 
 pub(crate) struct EncryptAttempt {
     pub result: EncryptResult,
-    pub first_error: Option<anyhow::Error>,
+    pub first_error: Option<Box<DeviceEncryptionError>>,
     /// Devices the encrypt fan-out itself dropped, excluding the ones already
     /// accounted for during session setup. See [`unkeyed_at_encrypt`].
     pub unkeyed_at_encrypt: u64,
@@ -119,6 +141,9 @@ pub struct EncryptedDevice {
     /// `pkmsg` or `msg`.
     pub enc_type: &'static str,
     pub is_prekey: bool,
+    /// The session scope selected for this device was its PQ session; the
+    /// `<enc>` carries `session_type="pq"` only then.
+    pub pq_session: bool,
     pub ciphertext: Vec<u8>,
 }
 
@@ -142,7 +167,30 @@ pub struct EncryptForDevicesRaw {
 
 struct RawEncryptAttempt {
     result: EncryptForDevicesRaw,
-    first_error: Option<anyhow::Error>,
+    first_error: Option<Box<DeviceEncryptionError>>,
+}
+
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum DeviceEncryptionError {
+    #[error("failed to encrypt for {address}: {}", crate::diagnostics::ErrorSummary(.source))]
+    Encrypt {
+        address: String,
+        #[source]
+        source: crate::libsignal::protocol::SignalProtocolError,
+    },
+    #[error("failed to process pre-key bundle for {address}: {}", crate::diagnostics::ErrorSummary(.source))]
+    SessionSetup {
+        address: String,
+        #[source]
+        source: crate::libsignal::protocol::SignalProtocolError,
+    },
+    #[error("{0}")]
+    Resolver(#[from] crate::client::context::SendContextError),
+    #[error("spawned task did not produce a result (panic or runtime shutdown)")]
+    TaskCanceled,
+    #[error("no recipient device produced a ciphertext")]
+    NoCiphertext,
 }
 
 /// Explicit primary wire profiles from the pinned reference clients. Neither profile
@@ -164,10 +212,20 @@ pub enum SenderIdentityRole {
     MobilePrimary(PrimaryDeviceIdentityPolicy),
     Unknown,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum DeviceIdentityError {
+    #[error("unknown sending identity role")]
+    UnknownRole,
+    #[error("pkmsg requires <device-identity> but no ADV account is present")]
+    MissingAccount,
+}
+
 impl SenderIdentityRole {
-    pub fn validate(self) -> Result<()> {
+    pub fn validate(self) -> Result<(), DeviceIdentityError> {
         if self == Self::Unknown {
-            bail!("unknown sending identity role");
+            return Err(DeviceIdentityError::UnknownRole);
         }
         Ok(())
     }
@@ -180,7 +238,7 @@ pub fn needs_device_identity_for_role(
     includes_prekey: bool,
     account: Option<&wa::ADVSignedDeviceIdentity>,
     role: SenderIdentityRole,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Vec<u8>>, DeviceIdentityError> {
     role.validate()?;
     if !includes_prekey {
         return Ok(None);
@@ -191,9 +249,7 @@ pub fn needs_device_identity_for_role(
             Ok(account.map(waproto::codec::adv_signed_device_identity_to_vec))
         }
         SenderIdentityRole::Companion => {
-            let acc = account.ok_or_else(|| {
-                anyhow!("pkmsg requires <device-identity> but no ADV account is present")
-            })?;
+            let acc = account.ok_or(DeviceIdentityError::MissingAccount)?;
             Ok(Some(waproto::codec::adv_signed_device_identity_to_vec(acc)))
         }
         SenderIdentityRole::Unknown => unreachable!("validated above"),
@@ -210,7 +266,7 @@ pub fn needs_device_identity_for_role(
 pub fn needs_device_identity(
     includes_prekey: bool,
     account: Option<&wa::ADVSignedDeviceIdentity>,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Option<Vec<u8>>, DeviceIdentityError> {
     needs_device_identity_for_role(includes_prekey, account, SenderIdentityRole::Companion)
 }
 
@@ -240,7 +296,7 @@ enum SessionOutcome {
     Dropped {
         jid: Jid,
         reason: Option<UnkeyableDevice>,
-        error: Option<anyhow::Error>,
+        error: Option<Box<DeviceEncryptionError>>,
     },
 }
 
@@ -248,6 +304,7 @@ enum SessionOutcome {
 struct EncryptOneResult {
     enc_type: &'static str,
     is_prekey: bool,
+    pq_session: bool,
     ciphertext: Vec<u8>,
 }
 
@@ -269,7 +326,7 @@ struct Spawned<T> {
 }
 
 impl<T> Future for Spawned<T> {
-    type Output = std::result::Result<T, SpawnCanceled>;
+    type Output = Result<T, SpawnCanceled>;
 
     fn poll(
         mut self: std::pin::Pin<&mut Self>,
@@ -314,7 +371,7 @@ impl<T> Drop for Spawned<T> {
 fn spawn_oneshot<F, T>(
     rt: &dyn Runtime,
     fut: F,
-) -> impl Future<Output = std::result::Result<T, SpawnCanceled>> + Send + 'static
+) -> impl Future<Output = Result<T, SpawnCanceled>> + Send + 'static
 where
     F: Future<Output = T> + Send + 'static,
     T: Send + 'static,
@@ -333,7 +390,7 @@ where
 fn spawn_oneshot<F, T>(
     rt: &dyn Runtime,
     fut: F,
-) -> impl Future<Output = std::result::Result<T, SpawnCanceled>> + 'static
+) -> impl Future<Output = Result<T, SpawnCanceled>> + 'static
 where
     F: Future<Output = T> + 'static,
     T: 'static,
@@ -348,18 +405,13 @@ where
     }
 }
 
-/// Encrypt padded plaintext for each device JID, producing participant `<to>` nodes.
-///
-/// Encrypt the plaintext for one device's Signal session. Shared by the
-/// single-device fast path and the parallel fan-out so both behave identically.
 async fn encrypt_one_device(
     plaintext: &[u8],
     addr: &ProtocolAddress,
     session_store: &mut dyn crate::libsignal::protocol::SessionStore,
     identity_store: &mut dyn crate::libsignal::protocol::IdentityKeyStore,
-    device_jid: Jid,
     crypto_provider: Option<std::sync::Arc<dyn crate::libsignal::crypto::SymmetricCryptoProvider>>,
-) -> (Jid, Result<Option<EncryptOneResult>>) {
+) -> Result<Option<EncryptOneResult>, Box<DeviceEncryptionError>> {
     let encrypted = if let Some(provider) = crypto_provider {
         crate::libsignal::protocol::message_encrypt_serialized_with_provider(
             &*provider,
@@ -377,42 +429,35 @@ async fn encrypt_one_device(
             identity_store,
         )
         .await
-    };
-    match encrypted {
-        Ok(encrypted_payload) => {
-            let (enc_type, is_prekey) = match encrypted_payload.message_type() {
-                crate::libsignal::protocol::CiphertextMessageType::Whisper => {
-                    (stanza::ENC_TYPE_MSG, false)
-                }
-                crate::libsignal::protocol::CiphertextMessageType::PreKey => {
-                    (stanza::ENC_TYPE_PKMSG, true)
-                }
-                _ => return (device_jid, Ok(None)),
-            };
-            (
-                device_jid,
-                Ok(Some(EncryptOneResult {
-                    enc_type,
-                    is_prekey,
-                    ciphertext: encrypted_payload.into_serialized(),
-                })),
-            )
-        }
-        Err(error) => (
-            device_jid,
-            Err(anyhow::Error::new(error).context(format!("failed to encrypt for {addr}"))),
-        ),
     }
+    .map_err(|source| {
+        Box::new(DeviceEncryptionError::Encrypt {
+            address: addr.to_string(),
+            source,
+        })
+    })?;
+    let (enc_type, is_prekey) = match encrypted.message_type() {
+        crate::libsignal::protocol::CiphertextMessageType::Whisper => (stanza::ENC_TYPE_MSG, false),
+        crate::libsignal::protocol::CiphertextMessageType::PreKey => (stanza::ENC_TYPE_PKMSG, true),
+        _ => return Ok(None),
+    };
+    Ok(Some(EncryptOneResult {
+        enc_type,
+        is_prekey,
+        pq_session: crate::types::jid::is_pq_session_address(addr),
+        ciphertext: encrypted.into_serialized(),
+    }))
 }
 
 /// Append one encrypt result to the raw fan-out output: an [`EncryptedDevice`]
 /// on success, a logged skip on failure. Node-agnostic so both the message
 /// `<to>` map and the voip offer share it.
 fn push_raw_result(
-    (device_jid, res): (Jid, Result<Option<EncryptOneResult>>),
+    device_jid: &Jid,
+    res: Result<Option<EncryptOneResult>, Box<DeviceEncryptionError>>,
     devices: &mut Vec<EncryptedDevice>,
     includes_prekey_message: &mut bool,
-    first_error: &mut Option<anyhow::Error>,
+    first_error: &mut Option<Box<DeviceEncryptionError>>,
     already_counted: &[Jid],
     unkeyed_at_encrypt: &mut u64,
 ) {
@@ -420,9 +465,10 @@ fn push_raw_result(
         Ok(Some(one)) => {
             *includes_prekey_message |= one.is_prekey;
             devices.push(EncryptedDevice {
-                device_jid,
+                device_jid: device_jid.clone(),
                 enc_type: one.enc_type,
                 is_prekey: one.is_prekey,
+                pq_session: one.pq_session,
                 ciphertext: one.ciphertext,
             });
         }
@@ -432,7 +478,7 @@ fn push_raw_result(
             // A device session setup already gave up on was counted there;
             // counting it again here would report one drop as two. The list is
             // empty on every send that keyed everyone, so this is a no-op scan.
-            if !already_counted.contains(&device_jid) {
+            if !already_counted.contains(device_jid) {
                 *unkeyed_at_encrypt += 1;
             }
             if first_error.is_none() {
@@ -458,8 +504,9 @@ fn encrypted_device_to_participant_node(
     // decrypt failures, so the builder's empty default spilled to the heap
     // mid-insert; the count is known here, so the one allocation that case
     // still needs is made once, at the right size.
+    let pq = one.pq_session;
     let mut enc_attrs = AttrsVec::with_capacity(
-        2 + usize::from(mediatype.is_some()) + usize::from(hide_decrypt_fail),
+        2 + usize::from(mediatype.is_some()) + usize::from(hide_decrypt_fail) + usize::from(pq),
     );
     enc_attrs.push((Cow::Borrowed("v"), stanza::ENC_VERSION.into()));
     enc_attrs.push((Cow::Borrowed("type"), one.enc_type.into()));
@@ -470,6 +517,12 @@ fn encrypted_device_to_participant_node(
     }
     if hide_decrypt_fail {
         enc_attrs.push((Cow::Borrowed("decrypt-fail"), "hide".into()));
+    }
+    if pq {
+        enc_attrs.push((
+            Cow::Borrowed("session_type"),
+            stanza::PQ_SESSION_TYPE.into(),
+        ));
     }
     let enc_node = Node {
         tag: Cow::Borrowed("enc"),
@@ -507,7 +560,7 @@ pub async fn encrypt_for_devices(
     plaintext_to_encrypt: &[u8],
     hide_decrypt_fail: bool,
     mediatype: Option<&str>,
-) -> Result<EncryptResult> {
+) -> Result<EncryptResult, SessionSetupError> {
     let plan = ensure_sessions_for_devices(runtime, stores, resolver, devices).await?;
     let attempt = encrypt_for_devices_with_sessions_detailed(
         runtime,
@@ -518,7 +571,7 @@ pub async fn encrypt_for_devices(
         mediatype,
         plan,
     )
-    .await?;
+    .await;
     report_encrypt_drops(resolver, attempt.unkeyed_at_encrypt);
     Ok(attempt.result)
 }
@@ -564,7 +617,7 @@ pub struct EncryptFanoutSummary {
     /// when every device produced a node. Already collected for the group
     /// path's detailed attempt, so a caller that turns "nothing encrypted"
     /// into an error can name the cause instead of reporting a bare count.
-    pub first_error: Option<anyhow::Error>,
+    pub first_error: Option<Box<DeviceEncryptionError>>,
 }
 
 /// [`encrypt_for_devices`] for a caller that already owns the buffer the nodes
@@ -588,10 +641,18 @@ pub async fn encrypt_for_devices_into(
     mediatype: Option<&str>,
     participant_nodes: &mut Vec<Node>,
     signal_addresses: Option<&[Jid]>,
-) -> Result<EncryptFanoutSummary> {
-    let plan =
-        ensure_sessions_for_devices_resolved(runtime, stores, resolver, devices, signal_addresses)
-            .await?;
+    pq_fanout: bool,
+) -> Result<EncryptFanoutSummary, SessionSetupError> {
+    let plan = ensure_sessions_for_devices_scoped(
+        runtime,
+        stores,
+        resolver,
+        devices,
+        signal_addresses,
+        crate::client::context::SessionLockGuard::none(),
+        pq_fanout,
+    )
+    .await?;
     let RawEncryptAttempt {
         result: raw,
         first_error,
@@ -602,7 +663,7 @@ pub async fn encrypt_for_devices_into(
         plaintext_to_encrypt,
         plan,
     )
-    .await?;
+    .await;
     report_encrypt_drops(resolver, raw.unkeyed_at_encrypt);
 
     let encrypted_devices = raw.devices.len();
@@ -659,7 +720,7 @@ pub struct SessionPlan {
     /// of formatting every device a second time. Empty for plans that predate
     /// the memo ([`SessionPlan::assume_ready`]); consumers fall back to
     /// rendering per device when the lengths disagree.
-    effective_addresses: Vec<ProtocolAddress>,
+    effective_addresses: SmallVec<[ProtocolAddress; 1]>,
     /// Fingerprint of the exact device identities the memo was rendered from.
     /// Length alone cannot prove the memo belongs to this list — same length,
     /// different devices would silently encrypt to stale sessions — so the
@@ -677,7 +738,7 @@ pub struct SessionPlan {
     /// device that merely lacked a bundle or failed session setup, refreshing
     /// unrelated users for no reason.
     pub rejected_devices: Vec<Jid>,
-    first_error: Option<anyhow::Error>,
+    first_error: Option<Box<DeviceEncryptionError>>,
     /// Devices this plan already gave up on, and already counted. The encrypt
     /// fan-out skips them when tallying its own drops, so one dropped device is
     /// never reported as both a session-setup drop and an encrypt drop.
@@ -700,7 +761,7 @@ impl SessionPlan {
             session_guard: crate::client::context::SessionLockGuard::none(),
             device_count,
             encryption_overrides: Vec::new(),
-            effective_addresses: Vec::new(),
+            effective_addresses: SmallVec::new(),
             device_fingerprint: 0,
             had_unregistered_device: false,
             rejected_devices: Vec::new(),
@@ -723,12 +784,12 @@ async fn has_session_or_report(
     addr: &ProtocolAddress,
     resolver: &dyn SendContextResolver,
     devices: &[Jid],
-) -> Result<bool> {
+) -> Result<bool, crate::libsignal::protocol::SignalProtocolError> {
     match wacore_libsignal::protocol::has_session(session_store, addr).await {
         Ok(present) => Ok(present),
         Err(error) => {
             resolver.on_unkeyable_devices(UnkeyableDevice::SessionLookup, devices.len() as u64);
-            Err(error.into())
+            Err(error)
         }
     }
 }
@@ -809,7 +870,7 @@ pub async fn ensure_sessions_for_devices(
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     devices: &[Jid],
-) -> Result<SessionPlan> {
+) -> Result<SessionPlan, SessionSetupError> {
     ensure_sessions_for_devices_resolved(runtime, stores, resolver, devices, None).await
 }
 
@@ -823,7 +884,7 @@ pub async fn ensure_sessions_for_devices_resolved(
     resolver: &dyn SendContextResolver,
     devices: &[Jid],
     signal_addresses: Option<&[Jid]>,
-) -> Result<SessionPlan> {
+) -> Result<SessionPlan, SessionSetupError> {
     ensure_sessions_for_devices_guarded(
         runtime,
         stores,
@@ -843,7 +904,33 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
     devices: &[Jid],
     signal_addresses: Option<&[Jid]>,
     session_guard: crate::client::context::SessionLockGuard,
-) -> Result<SessionPlan> {
+) -> Result<SessionPlan, SessionSetupError> {
+    ensure_sessions_for_devices_scoped(
+        runtime,
+        stores,
+        resolver,
+        devices,
+        signal_addresses,
+        session_guard,
+        false,
+    )
+    .await
+}
+
+/// [`ensure_sessions_for_devices_guarded`] for a 1:1 fan-out that may use
+/// PQ sessions. With `pq_fanout`, a device's existing PQ session wins over
+/// its classic one (`WAWebPQSessionScope.resolvePqSendScope`). Sessions this
+/// fan-out creates itself stay classic: the host builds PQ sessions before
+/// the fan-out, from bundles fetched with `pqsupport`.
+async fn ensure_sessions_for_devices_scoped(
+    runtime: &dyn Runtime,
+    stores: &mut SignalStores<'_>,
+    resolver: &dyn SendContextResolver,
+    devices: &[Jid],
+    signal_addresses: Option<&[Jid]>,
+    session_guard: crate::client::context::SessionLockGuard,
+    pq_fanout: bool,
+) -> Result<SessionPlan, SessionSetupError> {
     // A list that is not parallel to `devices` cannot be indexed by device;
     // resolving per device is always correct, so that is the fallback in
     // every build rather than a debug-only assertion that would make a
@@ -870,7 +957,7 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
     // mapping lookup (a boxed `async_trait` call into an async-locked cache) N
     // extra times. A caller-resolved address that equals the device is "no
     // upgrade", the same answer the lookup gives.
-    let mut lid_upgrades: Vec<Option<Cow<'_, Jid>>> = Vec::with_capacity(devices.len());
+    let mut lid_upgrades = SmallVec::<[Option<Cow<'_, Jid>>; 1]>::with_capacity(devices.len());
     for (idx, device_jid) in devices.iter().enumerate() {
         lid_upgrades.push(match signal_addresses {
             Some(addrs) => {
@@ -889,12 +976,17 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
     // probes under, with the LID upgrades appended after (their positions in
     // `lid_addr_of`). The probe loop and the encrypt fan-out both consume these
     // renders, so no device formats its address twice per send anymore.
-    let mut candidates: Vec<ProtocolAddress> =
-        Vec::with_capacity(devices.len() + lid_upgrades.iter().filter(|u| u.is_some()).count());
+    let mut candidates = SmallVec::<[ProtocolAddress; 2]>::with_capacity(
+        devices.len()
+            + lid_upgrades
+                .iter()
+                .filter(|upgrade| upgrade.is_some())
+                .count(),
+    );
     for device_jid in devices.iter() {
         candidates.push(device_jid.to_protocol_address());
     }
-    let mut lid_addr_of: Vec<Option<usize>> = Vec::with_capacity(devices.len());
+    let mut lid_addr_of = SmallVec::<[Option<usize>; 1]>::with_capacity(devices.len());
     for upgrade in &lid_upgrades {
         match upgrade {
             Some(lid_jid) => {
@@ -915,9 +1007,28 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
 
     // The effective encryption address per device, parallel to `devices`: the
     // single render the encrypt fan-out reuses.
-    let mut effective_addresses: Vec<ProtocolAddress> = Vec::with_capacity(devices.len());
+    let mut effective_addresses = SmallVec::with_capacity(devices.len());
 
     for (idx, device_jid) in devices.iter().enumerate() {
+        if pq_fanout {
+            let encryption_jid = lid_upgrades[idx].as_deref().unwrap_or(device_jid);
+            if let Some(pq_address) = crate::types::jid::pq_send_address(encryption_jid)
+                && has_session_or_report(stores.session_store, &pq_address, resolver, devices)
+                    .await?
+            {
+                if let Some(lid_jid) = lid_upgrades[idx].as_deref() {
+                    record_encryption_override(
+                        &mut encryption_overrides,
+                        devices.len(),
+                        idx,
+                        lid_jid.clone(),
+                    );
+                }
+                effective_addresses.push(pq_address);
+                continue;
+            }
+        }
+
         // WhatsApp Web's SignalAddress.toString() normalizes PN → LID before
         // creating signal addresses. We do the same: check LID session FIRST.
         // This prevents using stale PN sessions when a newer LID session exists.
@@ -1022,7 +1133,10 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
                 server_named = outcome.rejected;
                 outcome.bundles
             }
-            Err(e) if is_device_unregistered_error(&e) => {
+            Err(e)
+                if e.server_error()
+                    .is_some_and(|server| server.code == UNREGISTERED_DEVICE_CODE) =>
+            {
                 // No server prekeys for these devices this round; the next send
                 // re-fetches. Debug, not warn — a batch 406 would otherwise flood the log.
                 log::debug!(
@@ -1042,7 +1156,7 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
                 // Best-effort callers still skip these devices, while a required
                 // distribution can surface the typed server failure without
                 // reconstructing it or reducing the source chain to a string.
-                first_error = Some(e);
+                first_error = Some(Box::new(DeviceEncryptionError::Resolver(e)));
                 std::collections::HashMap::new()
             }
             Err(e) => {
@@ -1055,7 +1169,7 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
                     UnkeyableDevice::FetchFailed,
                     jids_for_fetch.len() as u64,
                 );
-                return Err(e);
+                return Err(e.into());
             }
         };
 
@@ -1137,6 +1251,16 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
                         continue;
                     };
 
+                    // These sessions are classic; a Kyber key the server sent
+                    // anyway must not turn one into a PQXDH session.
+                    let classic;
+                    let bundle = if bundle.has_kyber_pre_key() {
+                        classic = bundle.clone().without_kyber_pre_key();
+                        &classic
+                    } else {
+                        bundle
+                    };
+
                     // No UntrustedIdentity recovery: WA Web's isTrustedIdentity is
                     // unconditional Ok(true) (TOFU), and save_identity inside
                     // process_prekey_bundle persists rotations transparently.
@@ -1161,9 +1285,10 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
                             Err(error) => SessionOutcome::Dropped {
                                 jid: lookup_jid,
                                 reason: Some(UnkeyableDevice::SessionSetup),
-                                error: Some(anyhow::Error::new(error).context(format!(
-                                    "failed to process pre-key bundle for {addr}"
-                                ))),
+                                error: Some(Box::new(DeviceEncryptionError::SessionSetup {
+                                    address: addr.to_string(),
+                                    source: error,
+                                })),
                             },
                         },
                     );
@@ -1175,7 +1300,7 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
         while let Some((chunk_len, spawn_result)) = in_flight.next().await {
             let outcomes = match spawn_result {
                 Ok(outcomes) => outcomes,
-                Err(error) => {
+                Err(_) => {
                     // The task took the devices' identities with it, so these
                     // drops cannot join `unkeyed_devices` — and must not be
                     // counted here either, or the encrypt fan-out (which will
@@ -1184,7 +1309,7 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
                         "Session-establishment task did not deliver a result; skipping {chunk_len} device(s)."
                     );
                     if first_error.is_none() {
-                        first_error = Some(anyhow::Error::new(error));
+                        first_error = Some(Box::new(DeviceEncryptionError::TaskCanceled));
                     }
                     continue;
                 }
@@ -1252,8 +1377,8 @@ pub async fn encrypt_for_devices_with_sessions(
     hide_decrypt_fail: bool,
     mediatype: Option<&str>,
     plan: SessionPlan,
-) -> Result<EncryptResult> {
-    Ok(encrypt_for_devices_with_sessions_detailed(
+) -> EncryptResult {
+    encrypt_for_devices_with_sessions_detailed(
         runtime,
         stores,
         devices,
@@ -1262,11 +1387,11 @@ pub async fn encrypt_for_devices_with_sessions(
         mediatype,
         plan,
     )
-    .await?
-    .result)
+    .await
+    .result
 }
 
-#[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.encrypt_fanout", level = "debug", skip_all, fields(count = devices.len()), err(Debug)))]
+#[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.encrypt_fanout", level = "debug", skip_all, fields(count = devices.len())))]
 pub(crate) async fn encrypt_for_devices_with_sessions_detailed(
     runtime: &dyn Runtime,
     stores: &mut SignalStores<'_>,
@@ -1275,7 +1400,7 @@ pub(crate) async fn encrypt_for_devices_with_sessions_detailed(
     hide_decrypt_fail: bool,
     mediatype: Option<&str>,
     plan: SessionPlan,
-) -> Result<EncryptAttempt> {
+) -> EncryptAttempt {
     let RawEncryptAttempt {
         result: raw,
         first_error,
@@ -1286,7 +1411,7 @@ pub(crate) async fn encrypt_for_devices_with_sessions_detailed(
         plaintext_to_encrypt,
         plan,
     )
-    .await?;
+    .await;
     let unkeyed_at_encrypt = raw.unkeyed_at_encrypt;
 
     // Map each ciphertext to the message path's `<to><enc>` node, preserving the
@@ -1307,7 +1432,7 @@ pub(crate) async fn encrypt_for_devices_with_sessions_detailed(
         ));
     }
 
-    Ok(EncryptAttempt {
+    EncryptAttempt {
         result: EncryptResult {
             participant_nodes,
             includes_prekey_message: raw.includes_prekey_message,
@@ -1319,7 +1444,7 @@ pub(crate) async fn encrypt_for_devices_with_sessions_detailed(
         },
         first_error,
         unkeyed_at_encrypt,
-    })
+    }
 }
 
 /// Node-agnostic core of the encrypt fan-out: pairwise-encrypt
@@ -1335,26 +1460,26 @@ pub async fn encrypt_for_devices_with_sessions_raw(
     devices: &[Jid],
     plaintext_to_encrypt: &[u8],
     plan: SessionPlan,
-) -> Result<EncryptForDevicesRaw> {
-    Ok(encrypt_for_devices_with_sessions_raw_detailed(
+) -> EncryptForDevicesRaw {
+    encrypt_for_devices_with_sessions_raw_detailed(
         runtime,
         stores,
         devices,
         plaintext_to_encrypt,
         plan,
     )
-    .await?
-    .result)
+    .await
+    .result
 }
 
-#[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.encrypt_fanout_raw", level = "debug", skip_all, fields(count = devices.len()), err(Debug)))]
+#[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.encrypt_fanout_raw", level = "debug", skip_all, fields(count = devices.len())))]
 async fn encrypt_for_devices_with_sessions_raw_detailed(
     runtime: &dyn Runtime,
     stores: &mut SignalStores<'_>,
     devices: &[Jid],
     plaintext_to_encrypt: &[u8],
     plan: SessionPlan,
-) -> Result<RawEncryptAttempt> {
+) -> RawEncryptAttempt {
     debug_assert_eq!(
         plan.device_count,
         devices.len(),
@@ -1400,11 +1525,11 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
                 &addr,
                 &mut *stores.session_store,
                 &mut *stores.identity_store,
-                device.clone(),
                 runtime.crypto_provider(),
             )
             .await;
             push_raw_result(
+                device,
                 res,
                 &mut encrypted,
                 &mut includes_prekey_message,
@@ -1414,14 +1539,27 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
             );
         }
     } else {
-        // One task per chunk, not per device: the per-device fan-out allocated a
-        // task + oneshot + two store clones for every recipient. Same parallelism,
-        // spawns bounded by ENCRYPT_FANOUT_CONCURRENCY. Wire order is irrelevant
-        // (phash sorts before hashing on both ends).
-        let plaintext_arc: std::sync::Arc<[u8]> = std::sync::Arc::from(plaintext_to_encrypt);
-
         let total = devices.len();
         let num_chunks = ENCRYPT_FANOUT_CONCURRENCY.min(total);
+        // Only Signal addresses cross the task boundary. The wire JIDs can differ
+        // after a LID upgrade and stay with the caller until each chunk returns.
+        struct EncryptBatch {
+            plaintext: Vec<u8>,
+            addresses: Vec<ProtocolAddress>,
+        }
+        let addresses = if effective_addresses.len() == total {
+            effective_addresses.into_vec()
+        } else {
+            (0..total)
+                .map(|idx| {
+                    encrypt_address_at(&effective_addresses, &encryption_overrides, devices, idx)
+                })
+                .collect()
+        };
+        let batch = std::sync::Arc::new(EncryptBatch {
+            plaintext: plaintext_to_encrypt.to_vec(),
+            addresses,
+        });
 
         let mut in_flight: FuturesUnordered<_> = FuturesUnordered::new();
         // Index partitioning gives exactly num_chunks slices (keeps the configured
@@ -1429,48 +1567,26 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
         for chunk_idx in 0..num_chunks {
             let chunk_start = chunk_idx * total / num_chunks;
             let chunk_end = (chunk_idx + 1) * total / num_chunks;
-            // The 'static task can't borrow devices/encryption_overrides.
-            let jobs: Vec<(ProtocolAddress, Jid)> = (chunk_start..chunk_end)
-                .map(|idx| {
-                    (
-                        encrypt_address_at(
-                            &effective_addresses,
-                            &encryption_overrides,
-                            devices,
-                            idx,
-                        ),
-                        devices[idx].clone(),
-                    )
-                })
-                .collect();
-            let plaintext = plaintext_arc.clone();
+            let chunk_devices = &devices[chunk_start..chunk_end];
+            let batch = batch.clone();
             // clone_box shares the Arc-backed backend, so the sequential ratchet
             // advances persist despite one clone serving the whole chunk.
             let mut session_store = stores.session_store.clone_box();
             let crypto_provider = runtime.crypto_provider();
             let mut identity_store = stores.identity_store.clone_box();
 
-            // The chunk's countable size rides along so a chunk that never
-            // delivers reports exactly how many devices it took down with it,
-            // instead of leaving the count to an estimate. Devices session setup
-            // already gave up on are excluded here for the same reason the
-            // per-device branch excludes them: they are counted once, there.
-            let chunk_countable = jobs
-                .iter()
-                .filter(|(_, device_jid)| !unkeyed_devices.contains(device_jid))
-                .count() as u64;
             let task_guard = session_guard.clone();
             let task = spawn_oneshot(runtime, async move {
                 let _session_guard = task_guard;
-                let mut out = Vec::with_capacity(jobs.len());
-                for (addr, device_jid) in jobs {
+                let addresses = &batch.addresses[chunk_start..chunk_end];
+                let mut out = Vec::with_capacity(addresses.len());
+                for addr in addresses {
                     out.push(
                         encrypt_one_device(
-                            &plaintext,
-                            &addr,
+                            &batch.plaintext,
+                            addr,
                             &mut *session_store,
                             &mut *identity_store,
-                            device_jid,
                             crypto_provider.clone(),
                         )
                         .await,
@@ -1478,13 +1594,16 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
                 }
                 out
             });
-            in_flight.push(async move { (chunk_countable, task.await) });
+            in_flight.push(async move { (chunk_devices, task.await) });
         }
-        while let Some((chunk_countable, spawn_result)) = in_flight.next().await {
+        while let Some((chunk_devices, spawn_result)) = in_flight.next().await {
             match spawn_result {
                 Ok(results) => {
-                    for res in results {
+                    // A failure occupies its slot so later ciphertexts keep their JIDs.
+                    assert_eq!(chunk_devices.len(), results.len());
+                    for (device, res) in chunk_devices.iter().zip(results) {
                         push_raw_result(
+                            device,
                             res,
                             &mut encrypted,
                             &mut includes_prekey_message,
@@ -1494,22 +1613,24 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
                         );
                     }
                 }
-                Err(error) => {
-                    // A whole chunk drops (not one device); its members stay
-                    // un-warm and are re-targeted next send.
+                Err(_) => {
+                    let chunk_countable = chunk_devices
+                        .iter()
+                        .filter(|device| !unkeyed_devices.contains(device))
+                        .count() as u64;
                     log::warn!(
                         "Encrypt chunk did not deliver a result; {chunk_countable} further device(s) skipped this send."
                     );
                     unkeyed_at_encrypt += chunk_countable;
                     if first_error.is_none() {
-                        first_error = Some(anyhow::Error::new(error));
+                        first_error = Some(Box::new(DeviceEncryptionError::TaskCanceled));
                     }
                 }
             }
         }
     }
 
-    Ok(RawEncryptAttempt {
+    RawEncryptAttempt {
         result: EncryptForDevicesRaw {
             devices: encrypted,
             includes_prekey_message,
@@ -1518,7 +1639,7 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
             unkeyed_at_encrypt,
         },
         first_error,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -1526,6 +1647,35 @@ mod participant_node_tests {
     use super::{EncryptedDevice, encrypted_device_to_participant_node};
     use wacore_binary::Jid;
     use wacore_binary::node::NodeContent;
+
+    /// The marker follows the session scope selected for the send: a
+    /// version-4 ciphertext from a classic session at the ordinary address
+    /// carries none, and a PQ-scoped send carries it.
+    #[test]
+    fn pq_scope_marks_the_enc_node_not_the_version_byte() {
+        let session_type = |pq_session: bool, ciphertext: Vec<u8>| {
+            let one = EncryptedDevice {
+                device_jid: Jid::lid_device("100000000000001".to_owned(), 3),
+                enc_type: "pkmsg",
+                is_prekey: true,
+                pq_session,
+                ciphertext,
+            };
+            let to_node = encrypted_device_to_participant_node(one, Some("image"), true);
+            let Some(NodeContent::Nodes(children)) = to_node.content else {
+                panic!("a `<to>` node carries its `<enc>` child");
+            };
+            children[0]
+                .as_node_ref()
+                .attrs()
+                .optional_string("session_type")
+                .map(|value| value.into_owned())
+        };
+        assert_eq!(session_type(true, vec![0x44, 1, 2]).as_deref(), Some("pq"));
+        assert_eq!(session_type(false, vec![0x44, 1, 2]), None);
+        assert_eq!(session_type(false, vec![0x33, 1, 2]), None);
+        assert_eq!(session_type(false, vec![]), None);
+    }
 
     /// The per-device ciphertext is the largest buffer the fan-out touches, and
     /// it is handed straight to the `<enc>` node. `NodeBuilder::bytes` takes an
@@ -1540,6 +1690,7 @@ mod participant_node_tests {
             device_jid: Jid::lid_device("100000000000001".to_owned(), 3),
             enc_type: "msg",
             is_prekey: false,
+            pq_session: false,
             ciphertext,
         };
 
@@ -1746,15 +1897,19 @@ mod sender_identity_role_tests {
     fn explicit_primary_profiles_and_unknown_role_do_not_weaken_companions() {
         let account = wa::ADVSignedDeviceIdentity::default();
         for prekey in [false, true] {
-            assert!(
-                needs_device_identity_for_role(prekey, None, SenderIdentityRole::Unknown).is_err()
-            );
+            assert!(matches!(
+                needs_device_identity_for_role(prekey, None, SenderIdentityRole::Unknown),
+                Err(DeviceIdentityError::UnknownRole)
+            ));
             assert!(
                 needs_device_identity_for_role(prekey, Some(&account), SenderIdentityRole::Unknown)
                     .is_err()
             );
         }
-        assert!(needs_device_identity(true, None).is_err());
+        assert!(matches!(
+            needs_device_identity(true, None),
+            Err(DeviceIdentityError::MissingAccount)
+        ));
         for policy in [
             PrimaryDeviceIdentityPolicy::Omit,
             PrimaryDeviceIdentityPolicy::AttachWhenAvailable,

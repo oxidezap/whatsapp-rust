@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use log::{error, info};
+use log::{error, info, warn};
 use whatsapp_rust::pair_code::PairCodeOptions;
 use whatsapp_rust::prelude::*;
 
@@ -46,7 +46,7 @@ fn main() {
             writeln!(
                 buf,
                 "{} [{:<5}] [{}] - {}",
-                wacore::time::now_utc().format("%H:%M:%S"),
+                wacore::time::now_utc().display_hms(),
                 record.level(),
                 record.target(),
                 record.args()
@@ -54,7 +54,13 @@ fn main() {
         })
         .init();
 
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    if std::env::var_os("TOKIO_WORKER_THREADS").is_none() {
+        // The demo drives one session, so use a small default and honor Tokio's override.
+        let available = std::thread::available_parallelism().map_or(1, |count| count.get());
+        runtime.worker_threads(available.min(2));
+    }
+    let rt = runtime
         .enable_all()
         .build()
         .expect("Failed to build tokio runtime");
@@ -113,6 +119,15 @@ fn main() {
                 if text == PING_TRIGGER {
                     handle_text_ping(&ctx).await;
                 } else if let Some(args) = text.strip_prefix(SEND_TRIGGER) {
+                    // Only the linked account may relay: otherwise any contact could
+                    // make it message arbitrary JIDs on its behalf.
+                    if !ctx.info.source.is_from_me {
+                        warn!(
+                            "Ignoring {SEND_TRIGGER} from {}: not sent by this account",
+                            ctx.info.source.sender
+                        );
+                        return;
+                    }
                     handle_send_command(&ctx, args).await;
                 }
             });
@@ -215,6 +230,7 @@ async fn handle_text_ping(ctx: &MessageContext) {
 }
 
 /// Handles `🦀send <jid> <text>`, relaying text to an arbitrary group or DM JID.
+/// Callers must have checked that the command came from the linked account.
 async fn handle_send_command(ctx: &MessageContext, args: &str) {
     let Some((target, text)) = args.trim_start().split_once(char::is_whitespace) else {
         error!("Usage: {SEND_TRIGGER} <jid> <text>");

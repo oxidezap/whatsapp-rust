@@ -806,6 +806,9 @@ struct VideoPlaneState {
     /// leave a plane that was born requiring an IDR -- every plane is --
     /// waiting for a request nobody ever made.
     keyframe_announced: bool,
+    /// A peer's PLI/FIR is owed an IDR. It never gates deltas; it only keeps the driver retrying
+    /// a request the event queue refused, until an IDR reaches the wire.
+    peer_keyframe_requested: bool,
     /// The peer stream being reassembled and the sequence number its next packet should carry.
     inbound_expected: Option<(u32, u16)>,
     /// A coalesced request that must survive until its throttle expires.
@@ -984,6 +987,17 @@ impl VideoPlaneState {
     }
 }
 
+/// A `<video device_orientation>` as the frame-info rotation bits [`VideoFrame::orientation`]
+/// carries.
+///
+/// The two count quarter turns in opposite directions. WhatsApp's sender writes its
+/// `Rotate90` as bits 3 and `Rotate270` as bits 1 (`tools/oracle-core/tests/video_orientation.rs`),
+/// while the signaling value counts the other way: a phone held still in landscape announced 1 and
+/// stamped its pictures 3 (or the reverse) for a whole call. 0 and 2 read the same either way.
+fn device_orientation_as_frame_rotation(device_orientation: u8) -> u8 {
+    device_orientation.wrapping_neg() & 0x03
+}
+
 /// Hand completed pictures to the application, noting a keyframe that ends a loss.
 fn play_out_video(
     outbox: &mut VecDeque<Output>,
@@ -1005,7 +1019,8 @@ fn play_out_video(
         outbox.push_back(Output::VideoPlayout(VideoFrame {
             data: au,
             keyframe,
-            orientation: orientation.unwrap_or(peer_orientation),
+            orientation: orientation
+                .unwrap_or_else(|| device_orientation_as_frame_rotation(peer_orientation)),
             sender: None,
             device: None,
             pid: None,
@@ -1131,6 +1146,7 @@ fn make_video_plane(
         keyframe_required: true,
         peer_keyframe_asked_at: None,
         keyframe_announced: false,
+        peer_keyframe_requested: false,
         inbound_expected: None,
         peer_keyframe_pending: None,
         inbound_gap_timestamp: None,
@@ -1238,8 +1254,8 @@ pub struct CallEngine {
     foreign_audio_factory: Option<Box<dyn ForeignAudioCodecFactory>>,
     // Media plane (None = control plane only, e.g. esp32).
     media: Option<MediaState>,
-    /// Peer device orientation (0..3, ×90°) from the last `<video device_orientation>`; stamped on
-    /// every reassembled inbound AU so the sink can rotate.
+    /// Peer device orientation (0..3, ×90°) from the last `<video device_orientation>`; stamped,
+    /// as frame rotation bits, on inbound AUs of a stream that has carried no frame metadata.
     peer_video_orientation: u8,
     /// Forward error correction for our video in a 1:1 call. Group calls send none.
     video_fec: VideoFecConfig,
@@ -2116,6 +2132,15 @@ impl CallEngine {
             .is_some_and(|v| v.active && !v.send_gated && v.keyframe_required)
     }
 
+    /// Whether a peer's keyframe request is still waiting for an IDR on a sendable plane. The
+    /// driver keeps retrying an undelivered request while this holds; deltas are not gated on it.
+    pub(crate) fn video_keyframe_requested_by_peer(&self) -> bool {
+        self.media
+            .as_ref()
+            .and_then(|m| m.video.as_ref())
+            .is_some_and(|v| v.active && !v.send_gated && v.peer_keyframe_requested)
+    }
+
     /// The peer picked up.
     ///
     /// Separate from [`rekey_recv`](Self::rekey_recv), which the caller also does on an `<accept>`,
@@ -2176,6 +2201,29 @@ impl CallEngine {
         };
         if !video.keyframe_required || video.keyframe_announced || !video.active || video.send_gated
         {
+            return;
+        }
+        video.keyframe_announced = true;
+        self.outbox
+            .push_back(Output::Event(CallEvent::VideoKeyframeNeeded));
+    }
+
+    /// Passes a peer's PLI/FIR on to the application's encoder, without gating our stream on it.
+    ///
+    /// A peer asks for a keyframe when its own decoder lost sync, and iPhones also ask several times
+    /// a minute on a clean path. Our stream is intact either way, so the deltas that follow still
+    /// decode for every other receiver and for this one once an IDR arrives; dropping them until our
+    /// next IDR froze video for up to a GOP on each request (the whole stream when the source cannot
+    /// make an IDR on demand). `keyframe_required` stays for breaks on our side only.
+    fn announce_peer_keyframe_request(&mut self) {
+        let Some(video) = self.media.as_mut().and_then(|media| media.video.as_mut()) else {
+            return;
+        };
+        if !video.active || video.send_gated {
+            return;
+        }
+        video.peer_keyframe_requested = true;
+        if video.keyframe_announced {
             return;
         }
         video.keyframe_announced = true;
@@ -2460,10 +2508,15 @@ impl CallEngine {
         }
     }
 
-    /// Record the peer's device orientation (0..3, ×90°) from a `<video>` stanza; stamped on every
-    /// subsequently reassembled inbound AU.
+    /// Record the peer's device orientation (0..3, ×90°) from a `<video>` stanza.
     pub fn set_peer_video_orientation(&mut self, orientation: u8) {
-        self.peer_video_orientation = orientation & 0x03;
+        let orientation = orientation & 0x03;
+        if self.peer_video_orientation != orientation
+            && let Some(video) = self.media.as_mut().and_then(|media| media.video.as_mut())
+        {
+            video.pipe.clear_frame_orientation();
+        }
+        self.peer_video_orientation = orientation;
     }
 
     /// Record orientation for one authenticated group participant/device.
@@ -2471,9 +2524,13 @@ impl CallEngine {
         let Some(group) = self.group.as_mut() else {
             return;
         };
-        group
-            .video_orientations
-            .insert(participant, orientation & 0x03);
+        let orientation = orientation & 0x03;
+        group.registry.signaling_orientation_changed(
+            &participant,
+            orientation,
+            &group.video_orientations,
+        );
+        group.video_orientations.insert(participant, orientation);
     }
 
     /// Begin the media session with separate monotonic and Unix clocks. RTCP scheduling must not
@@ -3131,10 +3188,8 @@ impl CallEngine {
             };
             if let Some(video_ssrc) = video_ssrc
                 && requests_keyframe(&summary.feedback, video_ssrc)
-                && let Some(video) = self.media.as_mut().and_then(|media| media.video.as_mut())
             {
-                video.keyframe_required = true;
-                self.announce_video_keyframe();
+                self.announce_peer_keyframe_request();
             }
             if let Some((sender, ntp_seconds, ntp_fraction)) =
                 parse_sender_report_timing(&participant.payload)
@@ -3185,10 +3240,9 @@ impl CallEngine {
             };
             if let Some(video_ssrc) = video_ssrc
                 && requests_keyframe(&summary.feedback, video_ssrc)
-                && let Some(video) = m.video.as_mut()
+                && m.video.is_some()
             {
                 newly_needs_keyframe = true;
-                video.keyframe_required = true;
             }
             // How much of our video the peer reports lost sets how much FEC follows it.
             if let Some(video_ssrc) = video_ssrc
@@ -3240,7 +3294,7 @@ impl CallEngine {
         // After the media borrow ends: the peer's RTCP asked for a keyframe, and
         // only the application's encoder can make one.
         if newly_needs_keyframe {
-            self.announce_video_keyframe();
+            self.announce_peer_keyframe_request();
         }
         self.outbox.push_back(Output::Event(event));
     }
@@ -4029,7 +4083,8 @@ impl CallEngine {
                 self.outbox.push_back(Output::VideoPlayout(VideoFrame {
                     data: access_unit,
                     keyframe,
-                    orientation: frame_orientation.unwrap_or(orientation),
+                    orientation: frame_orientation
+                        .unwrap_or_else(|| device_orientation_as_frame_rotation(orientation)),
                     sender: Some(video.user_jid.clone()),
                     device: Some(video.device_jid.clone()),
                     pid: video.pid,
@@ -4578,6 +4633,9 @@ impl CallEngine {
         let packets = v.pipe.protect_video_captured(au, now, captured);
         if packets.is_empty() {
             return;
+        }
+        if v.peer_keyframe_requested && au_has_idr(au) {
+            v.peer_keyframe_requested = false;
         }
         v.keyframe_required = false;
         v.keyframe_announced = false;
@@ -10153,7 +10211,8 @@ mod tests {
         for has_frame_info in [true, false] {
             let (mut eng, epoch) = group_engine(true);
             let peer_device = PEER_LID.parse::<Jid>().expect("peer JID");
-            eng.set_participant_video_orientation(peer_device.clone(), 2);
+            // Signaling's 1 is frame rotation 3.
+            eng.set_participant_video_orientation(peer_device.clone(), 1);
             let mut peer = group_peer_video(&epoch);
             let packet = peer
                 .protect_video(&video_au(100))
@@ -10175,7 +10234,7 @@ mod tests {
                 device: Some(device),
                 pid: Some(2),
                 ..
-            }) if *sender == peer_user && *device == peer_device && *orientation == if has_frame_info { 0 } else { 2 }
+            }) if *sender == peer_user && *device == peer_device && *orientation == if has_frame_info { 0 } else { 3 }
         )));
         }
     }
@@ -12136,7 +12195,7 @@ mod tests {
     }
 
     #[test]
-    fn authenticated_group_pli_requires_a_new_idr() {
+    fn authenticated_group_pli_asks_for_an_idr_without_gating_deltas() {
         use crate::voip::e2e_srtp::{derive_srtcp_keys_from_raw, protect_srtcp};
 
         let (mut eng, epoch) = group_engine(true);
@@ -12160,19 +12219,36 @@ mod tests {
             derive_srtcp_keys_from_raw(&epoch, &peer_id).expect("peer group SRTCP keys");
         let protected = protect_srtcp(&peer_keys, peer_audio_ssrc, 0, &pli);
         eng.handle_input(3, Input::RelayPacket(&protected));
-        let _ = drain(&mut eng);
+        assert!(
+            drain(&mut eng)
+                .0
+                .iter()
+                .any(|o| matches!(o, Output::Event(CallEvent::VideoKeyframeNeeded))),
+            "a PLI asks the application for an IDR"
+        );
+        assert!(
+            eng.video_keyframe_requested_by_peer(),
+            "the request stays owed, so the driver can retry one the event queue refused"
+        );
 
+        // Our stream is intact, so the deltas keep going: gating them on a PLI froze group video
+        // for a whole GOP on each of the periodic PLIs real peers send.
         eng.handle_input(4, Input::VideoFrame(&video_delta_au(100)));
         assert_eq!(
             count_transmits(&drain(&mut eng).0),
-            0,
-            "PLI must suppress dependent group AUs"
+            1,
+            "a peer PLI must not suppress dependent group AUs"
+        );
+        assert!(!eng.video_keyframe_required());
+        assert!(
+            eng.video_keyframe_requested_by_peer(),
+            "a delta does not answer a keyframe request"
         );
         eng.handle_input(5, Input::VideoFrame(&video_au(100)));
-        assert_eq!(
-            count_transmits(&drain(&mut eng).0),
-            1,
-            "the next IDR must recover group transmission"
+        assert_eq!(count_transmits(&drain(&mut eng).0), 1);
+        assert!(
+            !eng.video_keyframe_requested_by_peer(),
+            "the IDR answers the request"
         );
     }
 
@@ -12942,7 +13018,10 @@ mod tests {
         eng.set_peer_video_orientation(3);
         let mut peer = peer_video_pipe();
         let key: Vec<u8> = (0..32).collect();
-        for has_frame_info in [true, false, true] {
+        // The signaling value stands in only until the stream carries frame metadata; after that
+        // a picture without it keeps the last rotation the stream carried.
+        // Signaling's 3 is frame rotation 1: the two count turns in opposite directions.
+        for (has_frame_info, expected) in [(false, 1), (true, 0), (false, 0)] {
             let packet = peer.protect_video(&video_au(100)).pop().unwrap();
             let packet = if has_frame_info {
                 packet
@@ -12959,7 +13038,188 @@ mod tests {
                 })
                 .collect();
             assert_eq!(frames.len(), 1);
-            assert_eq!(frames[0].orientation, if has_frame_info { 0 } else { 3 });
+            assert_eq!(
+                frames[0].orientation, expected,
+                "frame info: {has_frame_info}"
+            );
+        }
+    }
+
+    #[test]
+    fn signaling_change_replaces_held_frame_rotation() {
+        for group in [true, false] {
+            let (mut eng, key, mut peer) = if group {
+                let (eng, epoch, peer) = group_with_video_source();
+                (eng, epoch.to_vec(), peer)
+            } else {
+                let mut eng = engine(true);
+                assert!(eng.enable_video());
+                let mut peer = peer_video_pipe();
+                let packet = peer.protect_video(&video_au(100)).pop().unwrap();
+                eng.handle_input(1, Input::RelayPacket(&packet));
+                let _ = drain(&mut eng);
+                (eng, (0..32).collect(), peer)
+            };
+            if group {
+                eng.set_participant_video_orientation(PEER_LID.parse().unwrap(), 1);
+            } else {
+                eng.set_peer_video_orientation(1);
+            }
+            let packet = peer.protect_video(&video_au(100)).pop().unwrap();
+            let packet = without_video_frame_info(&packet, &key);
+            eng.handle_input(2, Input::RelayPacket(&packet));
+            let frames: Vec<_> = drain(&mut eng)
+                .0
+                .into_iter()
+                .filter_map(|output| match output {
+                    Output::VideoPlayout(frame) => Some(frame),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].orientation, 3, "group={group}");
+            let packet = peer.protect_video(&video_au(100)).pop().unwrap();
+            eng.handle_input(3, Input::RelayPacket(&packet));
+            let _ = drain(&mut eng);
+            if group {
+                eng.set_participant_video_orientation(PEER_LID.parse().unwrap(), 1);
+            } else {
+                eng.set_peer_video_orientation(1);
+            }
+            let packet = peer.protect_video(&video_au(100)).pop().unwrap();
+            let packet = without_video_frame_info(&packet, &key);
+            eng.handle_input(4, Input::RelayPacket(&packet));
+            let frames: Vec<_> = drain(&mut eng)
+                .0
+                .into_iter()
+                .filter_map(|output| match output {
+                    Output::VideoPlayout(frame) => Some(frame),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].orientation, 0, "group={group}");
+        }
+    }
+
+    #[test]
+    fn signaling_change_keeps_unfinished_picture_rotation() {
+        for (group, explicit) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (mut eng, key, mut peer) = if group {
+                let (eng, epoch) = group_engine(true);
+                (eng, epoch.to_vec(), group_peer_video(&epoch))
+            } else {
+                let mut eng = engine(true);
+                assert!(eng.enable_video());
+                (eng, (0..32).collect(), peer_video_pipe())
+            };
+            let previous = peer.protect_video(&video_au(100)).pop().unwrap();
+            eng.handle_input(0, Input::RelayPacket(&previous));
+            let _ = drain(&mut eng);
+            let packets = peer.protect_video(&video_au(3000));
+            assert!(packets.len() > 1);
+            let first = if explicit {
+                packets[0].clone()
+            } else {
+                without_video_frame_info(&packets[0], &key)
+            };
+            eng.handle_input(1, Input::RelayPacket(&first));
+            assert!(
+                drain(&mut eng)
+                    .0
+                    .iter()
+                    .all(|o| !matches!(o, Output::VideoPlayout(_)))
+            );
+            if group {
+                eng.set_participant_video_orientation(PEER_LID.parse().unwrap(), 1);
+            } else {
+                eng.set_peer_video_orientation(1);
+            }
+            let mut frames = Vec::new();
+            for packet in &packets[1..] {
+                let packet = without_video_frame_info(packet, &key);
+                eng.handle_input(2, Input::RelayPacket(&packet));
+                frames.extend(
+                    drain(&mut eng)
+                        .0
+                        .into_iter()
+                        .filter_map(|output| match output {
+                            Output::VideoPlayout(frame) => Some(frame),
+                            _ => None,
+                        }),
+                );
+            }
+            assert_eq!(frames.len(), 1, "group={group}");
+            assert_eq!(
+                frames[0].orientation,
+                if explicit { 0 } else { 3 },
+                "group={group}, explicit={explicit}"
+            );
+            let next = peer.protect_video(&video_au(100)).pop().unwrap();
+            let next = without_video_frame_info(&next, &key);
+            eng.handle_input(3, Input::RelayPacket(&next));
+            let frames: Vec<_> = drain(&mut eng)
+                .0
+                .into_iter()
+                .filter_map(|output| match output {
+                    Output::VideoPlayout(frame) => Some(frame),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].orientation, 3, "group={group}");
+        }
+    }
+
+    #[test]
+    fn rotation_received_after_signaling_is_held_for_the_next_picture() {
+        for group in [false, true] {
+            let (mut eng, key, mut peer) = if group {
+                let (eng, epoch) = group_engine(true);
+                (eng, epoch.to_vec(), group_peer_video(&epoch))
+            } else {
+                let mut eng = engine(true);
+                assert!(eng.enable_video());
+                (eng, (0..32).collect(), peer_video_pipe())
+            };
+            let packets = peer.protect_video(&video_au(3000));
+            assert!(packets.len() > 2);
+            let first = without_video_frame_info(&packets[0], &key);
+            eng.handle_input(1, Input::RelayPacket(&first));
+            let _ = drain(&mut eng);
+            if group {
+                eng.set_participant_video_orientation(PEER_LID.parse().unwrap(), 1);
+            } else {
+                eng.set_peer_video_orientation(1);
+            }
+            let mut frames = Vec::new();
+            for (i, packet) in packets.iter().enumerate().skip(1) {
+                let packet = if i == 1 {
+                    packet.clone()
+                } else {
+                    without_video_frame_info(packet, &key)
+                };
+                eng.handle_input(2, Input::RelayPacket(&packet));
+                frames.extend(drain(&mut eng).0.into_iter().filter_map(|o| match o {
+                    Output::VideoPlayout(frame) => Some(frame),
+                    _ => None,
+                }));
+            }
+            assert_eq!(frames.len(), 1, "group={group}");
+            assert_eq!(frames[0].orientation, 0, "group={group}");
+            let next = peer.protect_video(&video_au(100)).pop().unwrap();
+            let next = without_video_frame_info(&next, &key);
+            eng.handle_input(3, Input::RelayPacket(&next));
+            let frames: Vec<_> = drain(&mut eng)
+                .0
+                .into_iter()
+                .filter_map(|o| match o {
+                    Output::VideoPlayout(frame) => Some(frame),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(frames.len(), 1, "group={group}");
+            assert_eq!(frames[0].orientation, 0, "group={group}");
         }
     }
 
@@ -12974,7 +13234,7 @@ mod tests {
         let keys = e2e_srtp::derive_e2e_keys(&key, &ssrc::format_e2e_srtp_participant_id(PEER_LID))
             .unwrap();
         let au = video_au(100);
-        for info in [Some(3u8), Some(0), None] {
+        for info in [None, Some(3u8), Some(0)] {
             let packet = peer.protect_video(&au).pop().unwrap();
             let mut header = parse_rtp_header(&packet).unwrap();
             let start = rtp::rtp_header_byte_length(&packet).unwrap();
@@ -12999,7 +13259,8 @@ mod tests {
                 .collect();
             assert_eq!(frames.len(), 1);
             assert_eq!(frames[0].data, au);
-            assert_eq!(frames[0].orientation, info.unwrap_or(1));
+            // Signaling's 1 is frame rotation 3.
+            assert_eq!(frames[0].orientation, info.unwrap_or(3));
         }
     }
 

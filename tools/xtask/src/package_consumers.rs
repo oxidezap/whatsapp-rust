@@ -8,6 +8,8 @@ use xtask_support::{capture, run as execute};
 
 use crate::consumers::{self, Lane};
 
+const CRATES_IO_MAX_ARCHIVE_BYTES: usize = 10 * 1024 * 1024;
+
 #[derive(Debug)]
 struct Package {
     version: semver::Version,
@@ -45,6 +47,29 @@ fn published(meta: &Value) -> Result<BTreeMap<String, Package>> {
     }
     ensure!(!packages.is_empty(), "no published packages");
     Ok(packages)
+}
+
+fn shared_release_version(packages: &BTreeMap<String, Package>) -> Result<semver::Version> {
+    let version = &packages
+        .get("whatsapp-rust")
+        .context("release is missing the whatsapp-rust package")?
+        .version;
+    for (name, package) in packages {
+        ensure!(
+            package.version == *version,
+            "{name} is at {}, expected release version {version}",
+            package.version
+        );
+    }
+    Ok(version.clone())
+}
+
+pub(super) fn release_version(root: &Path) -> Result<semver::Version> {
+    let meta = metadata(root)?;
+    let packages = published(&meta)?;
+    let version = shared_release_version(&packages)?;
+    publication_order(&meta, &packages)?;
+    Ok(version)
 }
 
 // Check build dependencies too: a package that builds only inside this workspace
@@ -277,6 +302,11 @@ fn run_staged(
         let archive = artifacts.join("package").join(format!("{stem}.crate"));
         let bytes = std::fs::read(&archive)
             .with_context(|| format!("missing package {}", archive.display()))?;
+        ensure!(
+            bytes.len() <= CRATES_IO_MAX_ARCHIVE_BYTES,
+            "{stem} is {} bytes, above the crates.io limit of {CRATES_IO_MAX_ARCHIVE_BYTES} bytes",
+            bytes.len()
+        );
         println!(
             "artifact {stem}: {}",
             xtask_support::hash_input(archive.to_str().context("archive path")?, false)?
@@ -373,13 +403,39 @@ fn run_staged(
             toolchain: Some(toolchain.into()),
             manifest: None,
             dry_run: false,
+            expected_head: None,
         },
+        None,
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_preflight_rejects_an_adapter_left_on_the_previous_version() {
+        let mut meta = serde_json::json!({
+            "packages": [
+                {"name": "whatsapp-rust", "version": "0.8.0", "manifest_path": "/checkout/Cargo.toml"},
+                {"name": "whatsapp-rust-tokio-transport", "version": "0.7.0", "manifest_path": "/checkout/transports/tokio-transport/Cargo.toml"},
+                {"name": "whatsapp-xtask", "version": "0.1.0", "manifest_path": "/checkout/tools/xtask/Cargo.toml", "publish": []}
+            ]
+        });
+        let err = shared_release_version(&published(&meta).unwrap()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "whatsapp-rust-tokio-transport is at 0.7.0, expected release version 0.8.0"
+        );
+        meta["packages"][1]["version"] = "0.8.0".into();
+        assert_eq!(
+            shared_release_version(&published(&meta).unwrap())
+                .unwrap()
+                .to_string(),
+            "0.8.0"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlinked_checkout_and_stage_accept_packages_but_reject_checkout_escape() {

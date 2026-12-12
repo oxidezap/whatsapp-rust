@@ -6,16 +6,68 @@
 //! call-terminate (SIG-14), call-ack (SIG-07). The `<offer>` child order is
 //! server-enforced; a mis-ordered offer is rejected with error 439.
 
-use anyhow::{Result, anyhow};
 use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{Jid, Node, NodeRef};
 
 use crate::time::from_secs;
-use crate::types::call::{CallAction, CallActionTag, CallAudioCodec, IncomingCall, VideoState};
+use crate::types::call::{
+    CallAction, CallActionTag, CallAudioCodec, ElsewhereOutcome, IncomingCall, VideoState,
+};
 
-pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>> {
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum CallParseError {
+    #[error("expected <call>, got <{actual}>")]
+    UnexpectedTag { actual: String },
+    #[error("<call> missing 'from' attribute")]
+    MissingFrom,
+    #[error("<call> invalid 't' attribute")]
+    InvalidTimestamp,
+    #[error("<call> 't'={0} out of range")]
+    TimestampOutOfRange(i64),
+    #[error("<call> missing 't' attribute")]
+    MissingTimestamp,
+    #[error("<{node}> attrs: {source}")]
+    Attributes {
+        node: &'static str,
+        #[source]
+        source: crate::error::BoxedErrorSource<wacore_binary::BinaryError>,
+    },
+    #[error("<audio> missing 'enc': {0}")]
+    MissingAudioEncoding(#[source] crate::error::BoxedErrorSource<wacore_binary::BinaryError>),
+    #[error("<audio enc={encoding}> missing or invalid 'rate'")]
+    InvalidAudioRate { encoding: String },
+    #[error("<audio enc={encoding}> 'rate'={rate} overflows u32")]
+    AudioRateOverflow { encoding: String, rate: u64 },
+    #[error("<{node}> missing 'call-id': {source}")]
+    MissingCallId {
+        node: String,
+        #[source]
+        source: crate::error::BoxedErrorSource<wacore_binary::BinaryError>,
+    },
+    #[error("<{node}> missing 'call-creator'")]
+    MissingCallCreator { node: String },
+    #[error("<video> missing or non-numeric 'state'")]
+    InvalidVideoState,
+    #[error("<mute_v2> missing or invalid 'mute-state'")]
+    InvalidMuteState,
+    #[error("{0}")]
+    Group(#[source] crate::error::BoxedErrorSource<super::group_call::GroupCallParseError>),
+}
+
+impl From<super::group_call::GroupCallParseError> for CallParseError {
+    fn from(error: super::group_call::GroupCallParseError) -> Self {
+        Self::Group(crate::error::BoxedErrorSource::new(error))
+    }
+}
+
+debug_as_display!(CallParseError);
+
+pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>, CallParseError> {
     if node.tag != "call" {
-        return Err(anyhow!("expected <call>, got <{}>", node.tag));
+        return Err(CallParseError::UnexpectedTag {
+            actual: node.tag.to_string(),
+        });
     }
 
     // Find a known action child first so unknown/future actions short-circuit
@@ -33,7 +85,7 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>> {
     let mut attrs = node.attrs();
     let from = attrs
         .optional_jid("from")
-        .ok_or_else(|| anyhow!("<call> missing 'from' attribute"))?;
+        .ok_or(CallParseError::MissingFrom)?;
     // whatsmeow doesn't require an id on <call>, and the signaling-only actions (transport,
     // relaylatency) can arrive without one. Only the offer-ack consumes stanza_id and real offers
     // always carry it, so default a missing id to empty rather than rejecting the whole stanza --
@@ -55,20 +107,51 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>> {
     let timestamp = if node.get_attr("t").is_some() {
         let ts = attrs
             .optional_unix_time("t")
-            .ok_or_else(|| anyhow!("<call> invalid 't' attribute"))?;
-        Some(from_secs(ts).ok_or_else(|| anyhow!("<call> 't'={ts} out of range"))?)
+            .ok_or(CallParseError::InvalidTimestamp)?;
+        Some(from_secs(ts).ok_or(CallParseError::TimestampOutOfRange(ts))?)
     } else if action_tag == CallActionTag::EncRekey {
         None
     } else {
-        return Err(anyhow!("<call> missing 't' attribute"));
+        return Err(CallParseError::MissingTimestamp);
     };
     // Server-set presence flag marking an offline-queue replay (WA Web `hasAttr("offline")`), the
-    // same idiom we already use for messages/receipts. NOT the `e` attr, which is an offer timestamp.
+    // same idiom we already use for messages/receipts. Informational: WA Web does not gate ringing
+    // on it.
     let offline = attrs.optional_string("offline").is_some();
+    // Seconds spent in the offline queue (WA Web `maybeAttrTime("e")`, kept as `queuedMs`).
+    // Read leniently: it only decides whether a replayed offer still rings, so a malformed value
+    // is treated as absent (WA Web's default of 0) instead of failing the whole stanza.
+    let queued_secs = attrs
+        .optional_string("e")
+        .and_then(|secs| secs.parse::<u64>().ok());
 
-    attrs.finish().map_err(|e| anyhow!("<call> attrs: {e}"))?;
+    attrs
+        .finish()
+        .map_err(|source| CallParseError::Attributes {
+            node: "call",
+            source: crate::error::BoxedErrorSource::new(source),
+        })?;
 
     let is_offer = action_tag == CallActionTag::Offer;
+    // WA Web's offer parser reads `is_call_ended` and its route marks such an offer stale, so it
+    // never rings (`WAWebVoipCallOfferStanzaParser`, `WAWebVoipIncomingOfferRoute`). The same
+    // parser keeps the `terminate_reason` that says how the call ended -- on the <offer> itself,
+    // or on its <terminate_hint> child when one is present -- and WA Web's stale-offer call log
+    // maps `accepted_elsewhere` / `rejected_elsewhere` to those outcomes rather than missed
+    // (`WAWebVoipStaleOfferMissedCallFieldstats`). Dropping it would report a call another of
+    // this account's devices answered as missed, which the live <terminate> form avoids.
+    let call_ended = is_offer
+        && child
+            .attrs()
+            .optional_string("is_call_ended")
+            .is_some_and(|value| value == "1");
+    let terminate_reason = call_ended
+        .then(|| match child.get_optional_child("terminate_hint") {
+            Some(hint) => hint.attrs().optional_string("terminate_reason"),
+            None => child.attrs().optional_string("terminate_reason"),
+        })
+        .flatten()
+        .map(|reason| reason.into_owned());
     let caller_username = if is_offer {
         child
             .attrs()
@@ -119,6 +202,9 @@ pub fn parse_call_stanza(node: &NodeRef<'_>) -> Result<Option<IncomingCall>> {
         .maybe_recipient(recipient)
         .maybe_timestamp(timestamp)
         .offline(offline)
+        .call_ended(call_ended)
+        .maybe_terminate_reason(terminate_reason)
+        .maybe_queued_secs(queued_secs)
         .action(action)
         .maybe_relay_latency(relay_latency)
         .maybe_caller_username(caller_username)
@@ -264,30 +350,59 @@ fn parse_video_orientation(node: &NodeRef<'_>) -> Option<u8> {
         .filter(|orientation| *orientation <= 3)
 }
 
-fn parse_audio_codec(node: &NodeRef<'_>) -> Result<CallAudioCodec> {
+fn parse_audio_codec(node: &NodeRef<'_>) -> Result<CallAudioCodec, CallParseError> {
     let mut a = node.attrs();
     let enc = a
         .required_string("enc")
-        .map_err(|e| anyhow!("<audio> missing 'enc': {e}"))?
+        .map_err(|source| {
+            CallParseError::MissingAudioEncoding(crate::error::BoxedErrorSource::new(source))
+        })?
         .into_owned();
     let rate_raw = a
         .optional_u64("rate")
-        .ok_or_else(|| anyhow!("<audio enc={enc}> missing or invalid 'rate'"))?;
-    let rate = u32::try_from(rate_raw)
-        .map_err(|_| anyhow!("<audio enc={enc}> 'rate'={rate_raw} overflows u32"))?;
-    a.finish().map_err(|e| anyhow!("<audio> attrs: {e}"))?;
+        .ok_or_else(|| CallParseError::InvalidAudioRate {
+            encoding: enc.clone(),
+        })?;
+    let rate = u32::try_from(rate_raw).map_err(|_| CallParseError::AudioRateOverflow {
+        encoding: enc.clone(),
+        rate: rate_raw,
+    })?;
+    a.finish().map_err(|source| CallParseError::Attributes {
+        node: "audio",
+        source: crate::error::BoxedErrorSource::new(source),
+    })?;
     Ok(CallAudioCodec { enc, rate })
 }
 
-fn parse_action(node: &NodeRef<'_>, action_tag: CallActionTag) -> Result<CallAction> {
+#[inline(never)]
+fn finish_call_attrs(
+    attrs: &mut wacore_binary::AttrParserRef<'_>,
+    node: &'static str,
+) -> Result<(), CallParseError> {
+    attrs.finish().map_err(|source| CallParseError::Attributes {
+        node,
+        source: crate::error::BoxedErrorSource::new(source),
+    })
+}
+
+fn parse_action(
+    node: &NodeRef<'_>,
+    action_tag: CallActionTag,
+) -> Result<CallAction, CallParseError> {
     let mut attrs = node.attrs();
     let call_id = attrs
         .required_string("call-id")
-        .map_err(|e| anyhow!("<{}> missing 'call-id': {e}", node.tag))?
+        .map_err(|source| CallParseError::MissingCallId {
+            node: node.tag.to_string(),
+            source: crate::error::BoxedErrorSource::new(source),
+        })?
         .into_owned();
-    let call_creator = attrs
-        .optional_jid("call-creator")
-        .ok_or_else(|| anyhow!("<{}> missing 'call-creator'", node.tag))?;
+    let call_creator =
+        attrs
+            .optional_jid("call-creator")
+            .ok_or_else(|| CallParseError::MissingCallCreator {
+                node: node.tag.to_string(),
+            })?;
 
     // The group parsers re-read the action identity and finish their own attribute readers because
     // they also own the action-specific attributes.
@@ -325,7 +440,7 @@ fn parse_action(node: &NodeRef<'_>, action_tag: CallActionTag) -> Result<CallAct
                 .unwrap_or(false);
             let group_jid = attrs.optional_jid("group-jid");
 
-            attrs.finish().map_err(|e| anyhow!("<offer> attrs: {e}"))?;
+            finish_call_attrs(&mut attrs, "offer")?;
 
             let children = node.children().unwrap_or_default();
             let is_video = children.iter().any(|c| c.tag == "video");
@@ -333,7 +448,7 @@ fn parse_action(node: &NodeRef<'_>, action_tag: CallActionTag) -> Result<CallAct
                 .iter()
                 .filter(|c| c.tag == "audio")
                 .map(parse_audio_codec)
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<Result<Vec<_>, _>>()?;
 
             CallAction::Offer {
                 call_id,
@@ -350,9 +465,7 @@ fn parse_action(node: &NodeRef<'_>, action_tag: CallActionTag) -> Result<CallAct
         CallActionTag::OfferNotice => {
             let is_video = attrs.optional_string("media").is_some_and(|s| s == "video");
             let is_group = attrs.optional_string("type").is_some_and(|s| s == "group");
-            attrs
-                .finish()
-                .map_err(|e| anyhow!("<offer_notice> attrs: {e}"))?;
+            finish_call_attrs(&mut attrs, "offer_notice")?;
             CallAction::OfferNotice {
                 call_id,
                 call_creator,
@@ -361,16 +474,14 @@ fn parse_action(node: &NodeRef<'_>, action_tag: CallActionTag) -> Result<CallAct
             }
         }
         CallActionTag::PreAccept => {
-            attrs
-                .finish()
-                .map_err(|e| anyhow!("<preaccept> attrs: {e}"))?;
+            finish_call_attrs(&mut attrs, "preaccept")?;
             let audio = node
                 .children()
                 .unwrap_or_default()
                 .iter()
                 .filter(|child| child.tag == "audio")
                 .map(parse_audio_codec)
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<Result<Vec<_>, _>>()?;
             CallAction::PreAccept {
                 call_id,
                 call_creator,
@@ -384,9 +495,7 @@ fn parse_action(node: &NodeRef<'_>, action_tag: CallActionTag) -> Result<CallAct
             let transport_message_type = attrs
                 .optional_string("transport-message-type")
                 .map(|s| s.into_owned());
-            attrs
-                .finish()
-                .map_err(|e| anyhow!("<transport> attrs: {e}"))?;
+            finish_call_attrs(&mut attrs, "transport")?;
             CallAction::Transport {
                 call_id,
                 call_creator,
@@ -394,23 +503,34 @@ fn parse_action(node: &NodeRef<'_>, action_tag: CallActionTag) -> Result<CallAct
                 transport_message_type,
             }
         }
+        CallActionTag::MuteV2 => {
+            let muted = match attrs.optional_string("mute-state").as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => return Err(CallParseError::InvalidMuteState),
+            };
+            finish_call_attrs(&mut attrs, "mute_v2")?;
+            CallAction::MuteV2 {
+                call_id,
+                call_creator,
+                muted,
+            }
+        }
         CallActionTag::RelayLatency => {
-            attrs
-                .finish()
-                .map_err(|e| anyhow!("<relaylatency> attrs: {e}"))?;
+            finish_call_attrs(&mut attrs, "relaylatency")?;
             CallAction::RelayLatency {
                 call_id,
                 call_creator,
             }
         }
         CallActionTag::Accept => {
-            attrs.finish().map_err(|e| anyhow!("<accept> attrs: {e}"))?;
+            finish_call_attrs(&mut attrs, "accept")?;
             let children = node.children().unwrap_or_default();
             let audio = children
                 .iter()
                 .filter(|child| child.tag == "audio")
                 .map(parse_audio_codec)
-                .collect::<Result<Vec<_>>>()?;
+                .collect::<Result<Vec<_>, _>>()?;
             CallAction::Accept {
                 call_id,
                 call_creator,
@@ -422,7 +542,7 @@ fn parse_action(node: &NodeRef<'_>, action_tag: CallActionTag) -> Result<CallAct
             // callee actually declining; dropping it made both look identical and ended calls the
             // peer's other devices were still answering.
             let reason = attrs.optional_string("reason").map(|c| c.into_owned());
-            attrs.finish().map_err(|e| anyhow!("<reject> attrs: {e}"))?;
+            finish_call_attrs(&mut attrs, "reject")?;
             CallAction::Reject {
                 call_id,
                 call_creator,
@@ -433,13 +553,13 @@ fn parse_action(node: &NodeRef<'_>, action_tag: CallActionTag) -> Result<CallAct
             let state_raw = attrs
                 .optional_string("state")
                 .and_then(|s| s.parse::<i32>().ok())
-                .ok_or_else(|| anyhow!("<video> missing or non-numeric 'state'"))?;
+                .ok_or(CallParseError::InvalidVideoState)?;
             let orientation = parse_video_orientation(node);
             let dec = attrs.optional_string("dec").map(|s| s.into_owned());
             // The upgrade-request marker attr and the server-enriched knobs; consumed (their
             // semantics ride on `state`), plus a possible `<voip_settings>` blob child we ignore.
             let _ = attrs.optional_string("voip_settings");
-            attrs.finish().map_err(|e| anyhow!("<video> attrs: {e}"))?;
+            finish_call_attrs(&mut attrs, "video")?;
             CallAction::VideoState {
                 call_id,
                 call_creator,
@@ -458,9 +578,7 @@ fn parse_action(node: &NodeRef<'_>, action_tag: CallActionTag) -> Result<CallAct
             let audio_duration = attrs
                 .optional_u64("audio_duration")
                 .and_then(|v| u32::try_from(v).ok());
-            attrs
-                .finish()
-                .map_err(|e| anyhow!("<terminate> attrs: {e}"))?;
+            finish_call_attrs(&mut attrs, "terminate")?;
             CallAction::Terminate {
                 call_id,
                 call_creator,
@@ -675,6 +793,17 @@ pub const TERMINATE_REASON_ACCEPTED_ELSEWHERE: &str = "accepted_elsewhere";
 pub const TERMINATE_REASON_REJECTED_ELSEWHERE: &str = "rejected_elsewhere";
 pub const TERMINATE_REASON_TIMEOUT: &str = "timeout";
 pub const TERMINATE_REASON_GROUP_CALL_ENDED: &str = "group_call_ended";
+
+/// The elsewhere outcome a terminate reason names, if any. One table for both wire forms of the
+/// same fact -- a live `<terminate reason=...>` dismissing a ringing device and an already-ended
+/// offer's `terminate_reason` -- so the two can never drift into different call-log outcomes.
+pub fn elsewhere_outcome(reason: Option<&str>) -> Option<ElsewhereOutcome> {
+    match reason {
+        Some(TERMINATE_REASON_ACCEPTED_ELSEWHERE) => Some(ElsewhereOutcome::Accepted),
+        Some(TERMINATE_REASON_REJECTED_ELSEWHERE) => Some(ElsewhereOutcome::Rejected),
+        _ => None,
+    }
+}
 
 /// `<reject reason>` wire token for a device that cannot take the call - already in a call, or a
 /// companion that does not do voice at all. It is a statement about ONE DEVICE, not the callee's
@@ -1087,15 +1216,26 @@ pub struct RelayLatencyReportParams<'a> {
     pub devices: &'a [Jid],
 }
 
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RelayLatencyReportError {
+    #[error("too many relay latency entries")]
+    TooManyEntries,
+    #[error("invalid relay latency address length")]
+    InvalidAddressLength,
+}
+
 /// Serialize measurement metadata; this does not select or connect a relay.
-pub fn build_relay_latency_report(p: &RelayLatencyReportParams<'_>) -> Result<Node> {
+pub fn build_relay_latency_report(
+    p: &RelayLatencyReportParams<'_>,
+) -> Result<Node, RelayLatencyReportError> {
     if p.entries.len() > super::relay_latency::MAX_RELAY_LATENCY_ENTRIES {
-        return Err(anyhow!("too many relay latency entries"));
+        return Err(RelayLatencyReportError::TooManyEntries);
     }
     let mut children = Vec::with_capacity(p.entries.len() + 1);
     for entry in p.entries {
         if !matches!(entry.address.len(), 6 | 18) {
-            return Err(anyhow!("invalid relay latency address length"));
+            return Err(RelayLatencyReportError::InvalidAddressLength);
         }
         let mut te = NodeBuilder::new("te")
             .attr(
@@ -1423,6 +1563,24 @@ mod tests {
     use super::*;
     use wacore_binary::builder::NodeBuilder;
     use wacore_binary::{Jid, Server};
+
+    #[test]
+    fn call_parse_errors_expose_boxed_concrete_causes() {
+        let error = CallParseError::MissingAudioEncoding(crate::error::BoxedErrorSource::new(
+            wacore_binary::BinaryError::MissingAttr("enc".into()),
+        ));
+        assert!(
+            std::error::Error::source(&error)
+                .unwrap()
+                .is::<wacore_binary::BinaryError>()
+        );
+        let group = CallParseError::from(super::super::group_call::GroupCallParseError::MissingEnc);
+        assert!(
+            std::error::Error::source(&group)
+                .unwrap()
+                .is::<super::super::group_call::GroupCallParseError>()
+        );
+    }
 
     fn fake_caller_lid() -> Jid {
         Jid::new("111111111111111", Server::Lid)
@@ -1805,7 +1963,7 @@ mod tests {
             let node = rekey_call_node(Some(ts));
             let call = parse_call_stanza(&node.as_node_ref()).unwrap().unwrap();
             assert_eq!(
-                call.timestamp.unwrap().timestamp(),
+                call.timestamp.unwrap().as_secs(),
                 ts.parse::<i64>().unwrap()
             );
             let serialized = serde_json::to_value(&call).unwrap();
@@ -1847,6 +2005,7 @@ mod tests {
                 .children([NodeBuilder::new(tag).build()])
                 .build();
             let error = parse_call_stanza(&node.as_node_ref()).unwrap_err();
+            assert!(matches!(error, CallParseError::MissingTimestamp));
             assert!(error.to_string().contains("missing 't'"), "{tag}: {error}");
         }
         let unknown = NodeBuilder::new("call")
@@ -1879,7 +2038,7 @@ mod tests {
         let call = parse_call_stanza(&as_ref(&node)).unwrap().unwrap();
         assert_eq!(call.stanza_id, "STANZA-ID-0001");
         assert_eq!(call.from, fake_caller_lid());
-        assert_eq!(call.timestamp.unwrap().timestamp(), 1766847151);
+        assert_eq!(call.timestamp.unwrap().as_secs(), 1766847151);
         assert!(!call.offline);
         assert_eq!(call.notify.as_deref(), Some("Test Caller"));
         assert_eq!(call.platform.as_deref(), Some("android"));
@@ -2312,27 +2471,27 @@ mod tests {
         );
         let mut invalid = entries[0].clone();
         invalid.address = vec![0; 7];
-        assert!(
+        assert!(matches!(
             build_relay_latency_report(&RelayLatencyReportParams {
                 call_id: "CID",
                 to: &peer,
                 call_creator: &creator,
                 entries: &[invalid],
                 devices: &[],
-            })
-            .is_err()
-        );
+            }),
+            Err(RelayLatencyReportError::InvalidAddressLength)
+        ));
         let too_many = vec![entries[0].clone(); 9];
-        assert!(
+        assert!(matches!(
             build_relay_latency_report(&RelayLatencyReportParams {
                 call_id: "CID",
                 to: &peer,
                 call_creator: &creator,
                 entries: &too_many,
                 devices: &[],
-            })
-            .is_err()
-        );
+            }),
+            Err(RelayLatencyReportError::TooManyEntries)
+        ));
         let signed = RelayLatencyEntry::builder()
             .kind(RelayLatencyKind::Xpop)
             .latency(PackedRelayLatency::new(u32::MAX))
@@ -2495,21 +2654,126 @@ mod tests {
                 .offline
         );
 
-        // A live offer has no `offline` attr. The `e` attr (an offer timestamp) must NOT be mistaken
+        // A live offer has no `offline` attr. The `e` attr (seconds queued) must NOT be mistaken
         // for the offline flag -- regression guard against the old `optional_string("e")` bug.
         let online_node = NodeBuilder::new("call")
             .attr("from", fake_caller_lid())
             .attr("id", "S")
             .attr("t", "1766847151")
-            .attr("e", "1766847151")
+            .attr("e", "4")
             .children([offer_builder_base().build()])
             .build();
-        assert!(
-            !parse_call_stanza(&as_ref(&online_node))
-                .unwrap()
-                .unwrap()
-                .offline
+        let online = parse_call_stanza(&as_ref(&online_node)).unwrap().unwrap();
+        assert!(!online.offline);
+        assert_eq!(online.queued_secs, Some(4));
+    }
+
+    #[test]
+    fn offer_freshness_follows_queued_seconds_not_offline_flag() {
+        // WA Web: `e` is seconds queued (`queuedMs` in WAWebVoipCallOfferStanzaParser) and an
+        // offer is fresh iff e < 30 s (WAWebVoipIncomingOfferRoute.isFreshIncomingOffer). The
+        // `offline` flag is parsed but does not gate ringing.
+        let offer = |offline: bool, e: Option<&str>| {
+            let mut call = NodeBuilder::new("call")
+                .attr("from", fake_caller_lid())
+                .attr("id", "S")
+                .attr("t", "1766847151");
+            if offline {
+                call = call.attr("offline", "0");
+            }
+            if let Some(e) = e {
+                call = call.attr("e", e);
+            }
+            let node = call.children([offer_builder_base().build()]).build();
+            parse_call_stanza(&as_ref(&node)).unwrap().unwrap()
+        };
+        assert!(!offer(true, Some("3")).queued_too_long());
+        assert!(!offer(true, None).queued_too_long());
+        assert!(!offer(false, Some("29")).queued_too_long());
+        assert!(offer(true, Some("30")).queued_too_long());
+        assert!(offer(false, Some("600")).queued_too_long());
+        // A malformed `e` reads as absent instead of failing the stanza.
+        let malformed = offer(true, Some("soon"));
+        assert_eq!(malformed.queued_secs, None);
+        assert!(!malformed.queued_too_long());
+        assert_eq!(offer(false, Some("-5")).queued_secs, None);
+    }
+
+    #[test]
+    fn ended_offer_flag() {
+        // An offer marked `is_call_ended="1"` is the record of a call that already ended. WA Web's
+        // offer parser reads the flag and its route never rings such an offer; it also keeps the
+        // `terminate_reason`, from the <offer> or its <terminate_hint> child, so ingress can tell
+        // a call another device answered from a missed one.
+        let parse = |offer: NodeBuilder| {
+            let node = NodeBuilder::new("call")
+                .attr("from", fake_caller_lid())
+                .attr("id", "S")
+                .attr("t", "1766847151")
+                .children([offer.build()])
+                .build();
+            parse_call_stanza(&as_ref(&node)).unwrap().unwrap()
+        };
+
+        let ended = parse(
+            offer_builder_base()
+                .attr("is_call_ended", "1")
+                .attr("terminate_reason", "accepted_elsewhere"),
         );
+        assert!(ended.call_ended);
+        assert_eq!(
+            ended.terminate_reason.as_deref(),
+            Some("accepted_elsewhere")
+        );
+
+        // WA Web reads the reason off <terminate_hint> when one is present, over the offer attr.
+        let hinted = parse(
+            offer_builder_base()
+                .attr("is_call_ended", "1")
+                .attr("terminate_reason", "timeout")
+                .children([NodeBuilder::new("terminate_hint")
+                    .attr("terminate_reason", "rejected_elsewhere")
+                    .build()]),
+        );
+        assert_eq!(
+            hinted.terminate_reason.as_deref(),
+            Some("rejected_elsewhere")
+        );
+
+        let reasonless = parse(offer_builder_base().attr("is_call_ended", "1"));
+        assert!(reasonless.call_ended);
+        assert_eq!(reasonless.terminate_reason, None);
+
+        // A live offer carries no terminate reason, whatever attrs it happens to bear.
+        let live = parse(offer_builder_base().attr("terminate_reason", "accepted_elsewhere"));
+        assert!(!live.call_ended);
+        assert_eq!(live.terminate_reason, None);
+    }
+
+    #[test]
+    fn mute_v2_round_trips_through_the_parser() {
+        for muted in [true, false] {
+            let node = build_mute_v2("CID", &fake_caller_lid(), &fake_caller_lid(), "W", muted);
+            let mut node = node;
+            node.attrs.insert("from", fake_caller_lid());
+            node.attrs.insert("t", "1766847151");
+            let call = parse_call_stanza(&as_ref(&node)).unwrap().unwrap();
+            assert!(matches!(
+                call.action,
+                CallAction::MuteV2 { muted: parsed, .. } if parsed == muted
+            ));
+        }
+        let bad = NodeBuilder::new("call")
+            .attr("from", fake_caller_lid())
+            .attr("id", "S")
+            .attr("t", "1766847151")
+            .children([NodeBuilder::new("mute_v2")
+                .attr("call-id", "CID")
+                .attr("call-creator", fake_caller_lid())
+                .attr("mute-state", "2")
+                .build()])
+            .build();
+        assert!(parse_call_stanza(&as_ref(&bad)).is_err());
     }
 
     #[test]

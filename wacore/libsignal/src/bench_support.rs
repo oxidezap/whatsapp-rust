@@ -26,7 +26,7 @@ pub fn take_cached_key(
         Err(error) => return Err(error),
     };
     std::hint::black_box(&plan.message);
-    plan.commit(chain);
+    plan.update.apply(chain);
     Ok(true)
 }
 

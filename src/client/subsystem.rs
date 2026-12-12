@@ -183,6 +183,8 @@ macro_rules! subsystems {
 }
 
 subsystems! {
+    #[cfg(feature = "mobile-core")]
+    mobile_primary_code: crate::mobile_primary::PrimaryCodeLinking,
     #[cfg(feature = "passkey")]
     passkey: crate::passkey::Passkey,
     #[cfg(feature = "voip-control")]

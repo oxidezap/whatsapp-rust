@@ -106,6 +106,31 @@ fn first_mb_in_slice(nal: &[u8]) -> Option<u32> {
     Some((1u32 << leading).wrapping_sub(1).wrapping_add(value))
 }
 
+// Match the unpacker's retained prefix when a length or trailing byte is malformed.
+fn stap_only_later_slices(payload: &[u8]) -> bool {
+    let mut rest = &payload[1..];
+    let mut found = false;
+    while !rest.is_empty() {
+        let Some(length) = rest.get(..2) else {
+            break;
+        };
+        let len = u16::from_be_bytes([length[0], length[1]]) as usize;
+        rest = &rest[2..];
+        if len == 0 || len > rest.len() {
+            break;
+        }
+        let nal = &rest[..len];
+        if !matches!(nal_unit_type(nal), 1 | 2 | NAL_TYPE_IDR)
+            || !first_mb_in_slice(nal).is_some_and(|mb| mb > 0)
+        {
+            return false;
+        }
+        found = true;
+        rest = &rest[len..];
+    }
+    found
+}
+
 /// Iterate the NAL units of an Annex-B buffer (start codes stripped, empty NALs skipped).
 pub fn split_annexb(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     SplitAnnexB { data, pos: 0 }
@@ -432,8 +457,8 @@ pub struct H264DepacketizerStats {
     /// the sender sends one.
     pub packets_completed_timestamp: u32,
     /// Access units that began on the RTP timestamp of the access unit before
-    /// them and were told apart by a later media time offset (see
-    /// [`H264Depacketizer::push_with_time_offset`]). Handed out like any other.
+    /// them and were told apart by a later media time offset or by a packet after
+    /// the preceding marker (see [`H264Depacketizer::push_with_time_offset`]).
     pub access_units_shared_timestamp: u32,
     /// Partial FU-A NALs dropped because a fragment's sequence number skipped.
     pub fu_dropped_sequence_gap: u32,
@@ -461,8 +486,9 @@ pub struct H264DepacketizerStats {
 /// boundary while the picture goes out), and a picture sent on its
 /// predecessor's RTP timestamp by a whole frame interval (about 67 ms at
 /// 15 fps). 8 ms sits below the 16.7 ms interval of 60 fps video, with room
-/// above the observed 1 ms. Expected FU fragments and proven paced slices
-/// override this heuristic while an AU is open.
+/// above the observed 1 ms. The rest of a picture -- its next FU fragment, or a
+/// consecutive later slice -- overrides this heuristic, and so does a packet sent after a
+/// picture's marker.
 const SAME_PICTURE_OFFSET_MS: i32 = 8;
 
 /// H.264's RTP clock, in ticks per millisecond (RFC 6184 §5.1: 90 kHz).
@@ -478,8 +504,11 @@ struct PictureKey {
     /// The offset of the first picture on this RTP timestamp, which the
     /// output timestamp is measured from.
     base_offset: Option<i16>,
-    /// An expected FU fragment proved that this picture's offset varies with pacing.
-    paced: bool,
+    /// The least the output timestamp is moved past the RTP timestamp: one
+    /// tick past the picture before it on the same RTP timestamp, so pictures
+    /// whose offsets say otherwise, or that carry none, still come out in order
+    /// and on timestamps of their own.
+    min_advance: i32,
     /// The sequence number of the picture's latest packet.
     last_seq: u16,
 }
@@ -500,21 +529,35 @@ impl PictureKey {
             timestamp,
             offset,
             base_offset: offset,
-            paced: false,
+            min_advance: 0,
             last_seq: seq,
         }
+    }
+
+    /// The next picture on this one's RTP timestamp, beginning with packet `seq`.
+    fn next_on_timestamp(&self, offset: Option<i16>, seq: u16) -> Self {
+        Self {
+            offset,
+            min_advance: self.advance().saturating_add(1),
+            last_seq: seq,
+            ..*self
+        }
+    }
+
+    /// How far, in RTP ticks, the output timestamp lies past the RTP timestamp.
+    fn advance(&self) -> i32 {
+        let by_offset = match (self.offset, self.base_offset) {
+            (Some(offset), Some(base)) => (i32::from(offset) - i32::from(base)) * H264_TICKS_PER_MS,
+            _ => 0,
+        };
+        by_offset.max(self.min_advance)
     }
 
     /// The access unit's timestamp: its RTP timestamp, moved by its offset
     /// past the first picture that shared it, so two pictures on one RTP
     /// timestamp still reach playout a frame interval apart.
     fn output_timestamp(&self) -> u32 {
-        match (self.offset, self.base_offset) {
-            (Some(offset), Some(base)) => self
-                .timestamp
-                .wrapping_add(((i32::from(offset) - i32::from(base)) * H264_TICKS_PER_MS) as u32),
-            _ => self.timestamp,
-        }
+        self.timestamp.wrapping_add(self.advance() as u32)
     }
 
     fn order(&self, timestamp: u32, offset: Option<i16>) -> PictureOrder {
@@ -681,7 +724,11 @@ impl H264Depacketizer {
     /// that AU's packets, begins a new AU, handed out at its RTP timestamp plus
     /// the offset's advance over the first picture on that timestamp (90 kHz).
     /// Without an offset on both packets, the RTP timestamp alone decides, as
-    /// [`Self::push`] does.
+    /// [`Self::push`] does, with two exceptions that read the sequence number,
+    /// the marker and the payload instead: the rest of a picture (the next FU
+    /// fragment, or a later slice immediately after the picture's latest packet) stays
+    /// in it whatever its offset, and a packet sent after a picture's marker that
+    /// could begin a picture begins the next one.
     pub fn push_with_time_offset(
         &mut self,
         seq: u16,
@@ -691,18 +738,16 @@ impl H264Depacketizer {
         marker: bool,
     ) -> Option<(u32, Vec<u8>)> {
         self.last_packet_picture = None;
-        // The next fragment of the NAL being rebuilt belongs to its picture, whatever its offset
-        // says: a large picture is paced out over more than `SAME_PICTURE_OFFSET_MS`, and a new
-        // picture cannot begin mid-NAL.
-        let continues_fu = self.fu_active
-            && seq == self.fu_next_seq
-            && nal_unit_type(payload) == NAL_TYPE_FU_A
+        // A FU-A fragment after the first, which only continues a NAL.
+        let fu_fragment = nal_unit_type(payload) == NAL_TYPE_FU_A
             && payload.get(1).is_some_and(|header| header & 0x80 == 0);
-        // Once pacing is observed, later slices still belong to this AU after a FU ends.
-        // Require a non-first slice rather than suppressing all offset boundaries: first
-        // slices and parameter sets must still recover a lost marker on a shared timestamp.
+        // The next fragment of the NAL being rebuilt: a new picture cannot begin mid-NAL.
+        let continues_fu = fu_fragment && self.fu_active && seq == self.fu_next_seq;
+        // A slice after a picture's first. First slices and parameter sets are what a picture
+        // begins with, so they still mark a boundary whose marker was lost.
         let later_slice = match nal_unit_type(payload) {
             1 | 2 | NAL_TYPE_IDR => first_mb_in_slice(payload).is_some_and(|mb| mb > 0),
+            NAL_TYPE_STAP_A => stap_only_later_slices(payload),
             NAL_TYPE_FU_A if payload.get(1).is_some_and(|h| h & 0x80 != 0) => {
                 matches!(payload[1] & 0x1f, 1 | 2 | NAL_TYPE_IDR)
                     && first_mb_in_slice(&payload[1..]).is_some_and(|mb| mb > 0)
@@ -710,14 +755,24 @@ impl H264Depacketizer {
             _ => false,
         };
         if let Some(cur) = self.au_picture.as_mut() {
+            // The preceding picture's sequence boundary still applies while this one is open.
+            if let Some(completed) = self.last_completed
+                && completed.timestamp == cur.timestamp
+                && timestamp == cur.timestamp
+                && (seq.wrapping_sub(completed.last_seq) as i16) <= 0
+            {
+                self.stats.packets_completed_timestamp =
+                    self.stats.packets_completed_timestamp.saturating_add(1);
+                return self.pop_ready();
+            }
             let mut order = cur.order(timestamp, offset_ms);
-            if timestamp == cur.timestamp && continues_fu {
-                cur.paced |= order != PictureOrder::Same;
-                order = PictureOrder::Same;
-            } else if timestamp == cur.timestamp
-                && cur.paced
-                && seq == cur.last_seq.wrapping_add(1)
-                && later_slice
+            // The rest of the picture on its timestamp: the next fragment of its NAL, or a slice
+            // immediately after its latest packet. It is the same picture however far its offset
+            // moved. A large picture is paced out over
+            // more than `SAME_PICTURE_OFFSET_MS`, in FU fragments or in slices of their own, and
+            // splitting it there handed the decoder two broken halves.
+            if timestamp == cur.timestamp
+                && (continues_fu || (later_slice && seq == cur.last_seq.wrapping_add(1)))
             {
                 order = PictureOrder::Same;
             }
@@ -739,12 +794,7 @@ impl H264Depacketizer {
                     } else {
                         self.stats.access_units_shared_timestamp =
                             self.stats.access_units_shared_timestamp.saturating_add(1);
-                        PictureKey {
-                            offset: offset_ms,
-                            last_seq: seq,
-                            paced: false,
-                            ..cur
-                        }
+                        cur.next_on_timestamp(offset_ms, seq)
                     };
                     // A timestamp boundary invalidates any partial FU, even when
                     // no complete NAL has reached the access-unit buffer yet.
@@ -776,18 +826,23 @@ impl H264Depacketizer {
                 Some(completed) => match completed.order(timestamp, offset_ms) {
                     PictureOrder::Later => PictureKey::start(timestamp, offset_ms, seq),
                     // Its sequence number must follow the completed AU's packets: one before them
-                    // is a straggler, whatever its offset says.
-                    PictureOrder::LaterShared
-                        if (seq.wrapping_sub(completed.last_seq) as i16) > 0 =>
+                    // is a straggler, whatever its offset says. One after them was sent after the
+                    // picture's marker, so on the same RTP timestamp it is the next picture even
+                    // when its offset is within `SAME_PICTURE_OFFSET_MS` of the last one's, or
+                    // there is none -- unless it carries the inside of a picture, which no picture
+                    // begins with. Read as a straggler, such a picture was discarded whole and the
+                    // pictures that refer to it decoded into blocks until the next keyframe.
+                    order
+                        if (seq.wrapping_sub(completed.last_seq) as i16) > 0
+                            && (order == PictureOrder::LaterShared
+                                || (order == PictureOrder::Same
+                                    && timestamp == completed.timestamp
+                                    && !later_slice
+                                    && !fu_fragment)) =>
                     {
                         self.stats.access_units_shared_timestamp =
                             self.stats.access_units_shared_timestamp.saturating_add(1);
-                        PictureKey {
-                            offset: offset_ms,
-                            last_seq: seq,
-                            paced: false,
-                            ..completed
-                        }
+                        completed.next_on_timestamp(offset_ms, seq)
                     }
                     order => {
                         let counter = if order == PictureOrder::Same {
@@ -1737,8 +1792,10 @@ mod tests {
         }
     }
 
+    // No FU proved this picture paced before its second slice went out 20 ms after its first: a
+    // slice after the first still never begins a picture, so it stays in this one.
     #[test]
-    fn paced_picture_state_ends_at_marker_and_reset() {
+    fn a_later_slice_stays_in_its_picture_after_a_marker_and_a_reset() {
         for reset in [false, true] {
             let mut d = H264Depacketizer::default();
             d.push_with_time_offset(1, 9000, Some(0), &[0x7c, 0x85, 0x80], false);
@@ -1754,13 +1811,258 @@ mod tests {
                 d.push_with_time_offset(3, 9000, Some(first_offset), &[0x41, 0x80], false),
                 None
             );
-            // No FU has demonstrated pacing in this new picture. Keep the offset boundary.
             let output = 9000 + first_offset as u32 * MS;
             assert_eq!(
                 d.push_with_time_offset(4, 9000, Some(first_offset + 20), &[0x41, 0x40], true),
-                Some((output, au_from_nals(&[vec![0x41, 0x80]])))
+                Some((output, au_from_nals(&[vec![0x41, 0x80], vec![0x41, 0x40]])))
+            );
+            assert_eq!(d.take_stats().access_units_without_marker, 0);
+        }
+    }
+
+    /// A slice of a P picture: `first_mb_in_slice` is `mb` (0, 1 or 2), then a body.
+    fn slice(mb: u8, body: u8) -> Vec<u8> {
+        let code = match mb {
+            0 => 0x80,
+            1 => 0x40,
+            2 => 0x60,
+            _ => unreachable!(),
+        };
+        vec![0x41, code, body, body]
+    }
+
+    // A picture of three slices, each a packet of its own, paced out 10 ms apart: the slices
+    // after the first were split off into pictures of their own, both halves broken.
+    #[test]
+    fn a_paced_multislice_picture_of_single_nal_slices_stays_one_access_unit() {
+        let slices = [slice(0, 1), slice(1, 2), slice(2, 3)];
+        let mut d = H264Depacketizer::default();
+        let mut got = Vec::new();
+        for (i, s) in slices.iter().enumerate() {
+            got.extend(d.push_with_time_offset(
+                i as u16,
+                9000,
+                Some(12 + 10 * i as i16),
+                s,
+                i == 2,
+            ));
+        }
+        assert_eq!(got, [(9000, au_from_nals(&slices))]);
+        let stats = d.take_stats();
+        assert_eq!(stats.access_units_shared_timestamp, 0);
+        assert_eq!(stats.access_units_without_marker, 0);
+    }
+
+    #[test]
+    fn loss_of_marker_and_first_slice_does_not_merge_pictures() {
+        let mut d = H264Depacketizer::default();
+        let a = slice(1, 1);
+        let b = slice(2, 2);
+        assert_eq!(d.push_with_time_offset(10, 9000, Some(12), &a, false), None);
+        assert_eq!(
+            d.push_with_time_offset(13, 9000, Some(79), &b, true),
+            Some((9000, au_from_nals(&[a])))
+        );
+        assert_eq!(d.pop_ready(), Some((9000 + 67 * MS, au_from_nals(&[b]))));
+    }
+
+    #[test]
+    fn gap_in_paced_picture_respects_offset_boundary() {
+        let mut d = H264Depacketizer::default();
+        let first = slice(0, 1);
+        let last = slice(2, 3);
+        assert_eq!(
+            d.push_with_time_offset(0, 9000, Some(12), &first, false),
+            None
+        );
+        assert_eq!(
+            d.push_with_time_offset(2, 9000, Some(32), &last, true),
+            Some((9000, au_from_nals(&[first])))
+        );
+        assert_eq!(d.pop_ready(), Some((9000 + 20 * MS, au_from_nals(&[last]))));
+    }
+
+    #[test]
+    fn predecessor_packets_do_not_join_open_successor() {
+        for marker_seq in [10u16, u16::MAX] {
+            let mut d = H264Depacketizer::default();
+            let a = slice(0, 1);
+            let b = slice(0, 2);
+            let later = slice(1, 3);
+            let end = slice(2, 4);
+            assert!(
+                d.push_with_time_offset(marker_seq, 9000, Some(12), &a, true)
+                    .is_some()
+            );
+            assert_eq!(
+                d.push_with_time_offset(marker_seq.wrapping_add(2), 9000, Some(12), &b, false),
+                None
+            );
+            assert_eq!(
+                d.push_with_time_offset(
+                    marker_seq.wrapping_sub(1),
+                    9000,
+                    Some(12),
+                    &slice(1, 9),
+                    false
+                ),
+                None
+            );
+            assert_eq!(
+                d.push_with_time_offset(marker_seq.wrapping_add(1), 9000, Some(12), &later, false),
+                None
+            );
+            assert_eq!(
+                d.push_with_time_offset(marker_seq.wrapping_add(3), 9000, Some(12), &end, true),
+                Some((9001, au_from_nals(&[b, later, end])))
             );
         }
+    }
+
+    #[test]
+    fn malformed_stap_later_slice_prefix_cannot_start_picture() {
+        for suffix in [&[0xff][..], &[0, 0], &[0, 5, 1]] {
+            let mut d = H264Depacketizer::default();
+            assert!(
+                d.push_with_time_offset(10, 9000, Some(12), &slice(0, 1), true)
+                    .is_some()
+            );
+            let later = slice(1, 2);
+            let mut stap = vec![0x78];
+            stap.extend_from_slice(&(later.len() as u16).to_be_bytes());
+            stap.extend_from_slice(&later);
+            stap.extend_from_slice(suffix);
+            assert_eq!(
+                d.push_with_time_offset(11, 9000, Some(12), &stap, true),
+                None,
+                "suffix={suffix:?}"
+            );
+            let mut d = H264Depacketizer::default();
+            assert!(
+                d.push_with_time_offset(10, 9000, Some(12), &slice(0, 1), true)
+                    .is_some()
+            );
+            let nals = [vec![0x67, 0x10], slice(0, 3)];
+            let mut stap = vec![0x78];
+            for nal in &nals {
+                stap.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+                stap.extend_from_slice(nal);
+            }
+            stap.extend_from_slice(suffix);
+            assert_eq!(
+                d.push_with_time_offset(11, 9000, Some(12), &stap, true),
+                Some((9001, au_from_nals(&nals))),
+                "suffix={suffix:?}"
+            );
+            assert_eq!(d.take_stats().payload_unusable, 1);
+        }
+    }
+
+    #[test]
+    fn later_slice_only_stap_cannot_start_shared_timestamp_picture() {
+        let mut d = H264Depacketizer::default();
+        assert!(
+            d.push_with_time_offset(10, 9000, Some(12), &slice(0, 1), true)
+                .is_some()
+        );
+        let later = slice(1, 2);
+        let mut stap = vec![0x78];
+        stap.extend_from_slice(&(later.len() as u16).to_be_bytes());
+        stap.extend_from_slice(&later);
+        assert_eq!(
+            d.push_with_time_offset(12, 9000, Some(12), &stap, true),
+            None
+        );
+        let mut starts = vec![0x78];
+        for nal in [&[0x67, 0x10][..], &slice(0, 3)] {
+            starts.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+            starts.extend_from_slice(nal);
+        }
+        assert!(
+            d.push_with_time_offset(13, 9000, Some(12), &starts, true)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn post_marker_packet_with_older_offset_is_discarded() {
+        let mut d = H264Depacketizer::default();
+        assert!(
+            d.push_with_time_offset(10, 9000, Some(12), &slice(0, 1), true)
+                .is_some()
+        );
+        assert_eq!(
+            d.push_with_time_offset(11, 9000, Some(-50), &slice(0, 2), true),
+            None
+        );
+        assert_eq!(d.take_stats().packets_stale_timestamp, 1);
+    }
+
+    // A picture sent after its predecessor's marker on the predecessor's RTP timestamp, with an
+    // offset within `SAME_PICTURE_OFFSET_MS` of it, or with none at all. It was read as a late
+    // packet of the completed picture and discarded whole, and every picture after it referred to
+    // a picture the decoder never had.
+    #[test]
+    fn a_picture_after_the_marker_on_its_timestamp_is_kept() {
+        for (offsets, advance) in [
+            ((Some(12), Some(15)), 3 * MS),
+            ((Some(12), Some(12)), 1),
+            ((Some(12), Some(5)), 1),
+            ((None, None), 1),
+        ] {
+            let mut d = H264Depacketizer::default();
+            let a = slice(0, 1);
+            assert_eq!(
+                d.push_with_time_offset(10, 9000, offsets.0, &a, true),
+                Some((9000, au_from_nals(std::slice::from_ref(&a))))
+            );
+            let b = [slice(0, 2), slice(1, 3)];
+            assert_eq!(
+                d.push_with_time_offset(11, 9000, offsets.1, &b[0], false),
+                None
+            );
+            assert_eq!(
+                d.push_with_time_offset(12, 9000, offsets.1, &b[1], true),
+                Some((9000 + advance, au_from_nals(&b))),
+                "{offsets:?}"
+            );
+            // And the picture after it on the same timestamp is placed after it in turn.
+            let c = slice(0, 4);
+            assert_eq!(
+                d.push_with_time_offset(13, 9000, offsets.1, &c, true),
+                Some((9000 + advance + 1, au_from_nals(std::slice::from_ref(&c))))
+            );
+            let stats = d.take_stats();
+            assert_eq!(stats.packets_completed_timestamp, 0, "{offsets:?}");
+            assert_eq!(stats.packets_stale_timestamp, 0, "{offsets:?}");
+            assert_eq!(stats.access_units_shared_timestamp, 2, "{offsets:?}");
+        }
+    }
+
+    // Only a packet that could begin a picture begins one after the marker: the inside of a
+    // picture, and anything sent before the marker, are still the completed picture's.
+    #[test]
+    fn after_the_marker_the_inside_of_a_picture_and_stragglers_are_still_discarded() {
+        let mut d = H264Depacketizer::default();
+        assert!(
+            d.push_with_time_offset(10, 9000, Some(12), &slice(0, 1), true)
+                .is_some()
+        );
+        assert_eq!(
+            d.push_with_time_offset(11, 9000, Some(12), &slice(1, 2), true),
+            None
+        );
+        assert_eq!(
+            d.push_with_time_offset(12, 9000, Some(12), &[0x7c, 0x41, 3], true),
+            None
+        );
+        assert_eq!(
+            d.push_with_time_offset(9, 9000, Some(12), &slice(0, 3), false),
+            None
+        );
+        let stats = d.take_stats();
+        assert_eq!(stats.packets_completed_timestamp, 3);
+        assert_eq!(stats.access_units_shared_timestamp, 0);
     }
 
     // The pattern an iPhone sender produced: a new picture on the previous picture's RTP
@@ -1870,8 +2172,9 @@ mod tests {
         let mut d = H264Depacketizer::default();
         let a = nal(1, 30);
         assert_eq!(d.push_with_time_offset(10, 9000, Some(12), &a, false), None);
-        // The marker packet of the first picture is lost.
-        let b = nal(1, 25);
+        // The marker packet of the first picture is lost. The next picture begins with its first
+        // slice: a later one would be the rest of this picture.
+        let b = slice(0, 2);
         assert_eq!(
             d.push_with_time_offset(12, 9000, Some(79), &b, true),
             Some((9000, au_from_nals(std::slice::from_ref(&a))))

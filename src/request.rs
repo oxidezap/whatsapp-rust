@@ -23,6 +23,18 @@ pub use wacore::request::{InfoQuery, InfoQueryType, RequestUtils};
 pub(crate) const DEFAULT_IQ_TIMEOUT: Duration = Duration::from_secs(75);
 const IQ_ID_ATTR: &str = "id";
 const IQ_TAG: &str = "iq";
+type IqAttributes = &'static [(&'static str, &'static str)];
+
+fn with_iq_attributes(mut node: Node, attributes: IqAttributes) -> Node {
+    for &(name, value) in attributes {
+        if !matches!(name, "id" | "xmlns" | "type" | "to" | "target")
+            && !node.attrs.contains_key(name)
+        {
+            node.attrs.insert(name, value);
+        }
+    }
+    node
+}
 
 /// Type-erased send future handed to [`Client::send_and_wait_iq`]. Boxing it
 /// keeps that function non-generic so it isn't re-monomorphized per `IqSpec`.
@@ -147,6 +159,28 @@ impl std::fmt::Debug for RejectionStanza {
     }
 }
 
+/// Failure to encode or validate an IQ request.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum IqEncodeError {
+    #[error("{0}")]
+    Binary(#[from] wacore_binary::error::BinaryError),
+    #[error("{0}")]
+    UsyncValidation(#[from] wacore::iq::usync::UsyncValidationError),
+    #[error("direct IQ encoder did not preserve the request ID")]
+    RequestIdMismatch,
+    #[error("contextual IQ contracts require execute, not execute_streaming")]
+    StreamingContextUnsupported,
+}
+
+#[derive(Debug, Error)]
+enum IqInputError {
+    #[error("expected an <iq> stanza, got <{0}>")]
+    UnexpectedTag(String),
+    #[error("decoded response has no root node")]
+    MissingRoot,
+}
+
 #[derive(Error)]
 #[non_exhaustive]
 pub enum IqError {
@@ -161,7 +195,7 @@ pub enum IqError {
     // Boxed to break the `ClientError::Iq(IqError)` <-> `IqError::ClientState`
     // type cycle (both would otherwise be infinitely sized).
     #[error("client state prevented send: {0}")]
-    ClientState(#[source] Box<ClientError>),
+    ClientState(#[source] wacore::error::BoxedErrorSource<ClientError>),
     #[error("received disconnect node during IQ wait: {}", wacore_binary::diagnostics::NodeSummary::from(.0.as_ref()))]
     Disconnected(Box<Node>),
     #[error("received a server error response: code={code}, text={}, class={:?}, backoff={backoff:?}", wacore_binary::diagnostics::ProtocolText::new(.text), .error_type.as_deref().map(wacore_binary::diagnostics::ProtocolText::new))]
@@ -190,10 +224,10 @@ pub enum IqError {
     Unclassified(#[source] wacore::request::IqError),
     #[error("IQ request ID is already in flight: {}", wacore_binary::diagnostics::ObservedId::new(.0))]
     DuplicateRequestId(String),
-    #[error("failed to encode IQ request: {}", wacore::diagnostics::ErrorSummary(.0.as_ref()))]
-    EncodeError(#[source] anyhow::Error),
+    #[error("failed to encode IQ request: {}", wacore::diagnostics::ErrorSummary(.0))]
+    EncodeError(#[source] IqEncodeError),
     #[error("failed to parse IQ response: {}", wacore::diagnostics::ErrorSummary(.0.as_ref()))]
-    ParseError(#[from] anyhow::Error),
+    ParseError(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 // The disconnect stanza stays on the public error for programmatic handling,
@@ -228,7 +262,7 @@ impl std::fmt::Debug for IqError {
                 .finish(),
             Self::EncodeError(value) => f
                 .debug_tuple("EncodeError")
-                .field(&wacore::diagnostics::ErrorSummary(value.as_ref()))
+                .field(&wacore::diagnostics::ErrorSummary(value))
                 .finish(),
             Self::ParseError(value) => f
                 .debug_tuple("ParseError")
@@ -328,7 +362,7 @@ impl IqError {
 
 impl Client {
     pub(crate) fn generate_request_id(&self) -> String {
-        self.get_request_utils().generate_request_id()
+        self.request_utils.generate_request_id()
     }
 
     /// Generate a content identifier in the WhatsApp protocol format.
@@ -349,10 +383,6 @@ impl Client {
         // Associated function on purpose: building a RequestUtils here cloned
         // the unique id per message, and the derivation never reads it.
         RequestUtils::message_id_at(device_snapshot.pn.as_ref(), unix_secs)
-    }
-
-    fn get_request_utils(&self) -> RequestUtils {
-        RequestUtils::with_counter(self.unique_id.clone(), self.id_counter.clone())
     }
 
     /// Sends a custom IQ (Info/Query) stanza to the WhatsApp server.
@@ -412,7 +442,60 @@ impl Client {
         &self,
         query: InfoQuery<'_>,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
-        self.send_iq_inner(query, IqResponsePolicy::Raw).await
+        self.send_iq_inner(query, IqResponsePolicy::Raw, &[]).await
+    }
+
+    pub(crate) async fn send_iq_in_scope(
+        &self,
+        query: InfoQuery<'_>,
+        guard: &crate::client::BoundConnection<'_>,
+    ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
+        self.send_iq_in_scope_tracked(query, guard, &std::sync::atomic::AtomicBool::new(false))
+            .await
+    }
+
+    pub(crate) async fn send_iq_in_scope_tracked(
+        &self,
+        query: InfoQuery<'_>,
+        guard: &crate::client::BoundConnection<'_>,
+        attempted: &std::sync::atomic::AtomicBool,
+    ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
+        if !std::ptr::eq(self, guard.client) {
+            return Err(IqError::NotConnected);
+        }
+        let (timeout, req_id, node) = self.prepare_iq_node(query, &[]);
+        let send = self.send_and_wait_iq(
+            req_id,
+            timeout,
+            Box::pin(async {
+                guard
+                    .ensure_current()
+                    .map_err(|_| ClientError::StaleConnectionGeneration)?;
+                let socket = guard
+                    .socket
+                    .upgrade()
+                    .ok_or(ClientError::StaleConnectionGeneration)?;
+                // Once enqueue may have begun, cancellation cannot prove the
+                // peer did not receive bytes. The generation rejection occurs
+                // synchronously before enqueue and is safe to classify as unsent.
+                attempted.store(true, Ordering::Release);
+                let result = self
+                    .send_node_observed_in_scope(node, None, guard.generation, socket)
+                    .await;
+                if matches!(result, Err(ClientError::StaleConnectionGeneration)) {
+                    attempted.store(false, Ordering::Release);
+                }
+                result
+            }),
+            None,
+            IqResponsePolicy::Raw,
+        );
+        let shutdown = wacore::runtime::wait_for_shutdown(&guard.shutdown);
+        futures::pin_mut!(send, shutdown);
+        futures::select_biased! {
+            result = send.fuse() => result,
+            _ = shutdown.fuse() => Err(IqError::NotConnected),
+        }
     }
 
     // Typed execution defers only the outcome counter until its parser finishes;
@@ -439,18 +522,12 @@ impl Client {
         &self,
         query: InfoQuery<'_>,
         policy: IqResponsePolicy,
+        attributes: IqAttributes,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
         #[cfg(feature = "tracing")]
         self.record_identity_on_current_span("wa.iq", module_path!());
 
-        let iq_timeout = query.timeout.unwrap_or(DEFAULT_IQ_TIMEOUT);
-        let req_id = query
-            .id
-            .clone()
-            .unwrap_or_else(|| self.generate_request_id());
-
-        let request_utils = self.get_request_utils();
-        let node = request_utils.build_iq_node(query, Some(req_id.clone()));
+        let (iq_timeout, req_id, node) = self.prepare_iq_node(query, attributes);
 
         self.send_and_wait_iq(
             req_id,
@@ -460,6 +537,23 @@ impl Client {
             policy,
         )
         .await
+    }
+
+    fn prepare_iq_node(
+        &self,
+        mut query: InfoQuery<'_>,
+        attributes: IqAttributes,
+    ) -> (Duration, String, Node) {
+        let timeout = query.timeout.unwrap_or(DEFAULT_IQ_TIMEOUT);
+        let req_id = query
+            .id
+            .take()
+            .unwrap_or_else(|| self.generate_request_id());
+        let node = with_iq_attributes(
+            RequestUtils::build_iq_node_with_id(query, req_id.as_str().into()),
+            attributes,
+        );
+        (timeout, req_id, node)
     }
 
     /// Sends a fully constructed IQ stanza and waits for its matching response.
@@ -491,10 +585,9 @@ impl Client {
         self.record_identity_on_current_span("wa.iq.node", module_path!());
 
         if node.tag.as_ref() != IQ_TAG {
-            return Err(IqError::ParseError(anyhow::anyhow!(
-                "expected an <iq> stanza, got <{}>",
-                node.tag
-            )));
+            return Err(IqError::ParseError(Box::new(IqInputError::UnexpectedTag(
+                node.tag.to_string(),
+            ))));
         }
 
         let req_id = node
@@ -547,15 +640,20 @@ impl Client {
         let mut prepared = match spec.encode_iq_direct(&req_id, &mut buf) {
             Ok(true) => PreparedIq::Encoded(buf),
             Ok(false) => PreparedIq::Query(Box::new(spec.build_iq())),
-            Err(e) => return Err(IqError::EncodeError(e)),
+            Err(e) => return Err(IqError::EncodeError(e.into())),
         };
 
+        let attributes = spec.additional_iq_attributes();
         let request = if spec.uses_contextual_response() {
             Some(match &mut prepared {
                 PreparedIq::Query(iq) => {
-                    req_id = iq.id.get_or_insert(req_id).clone();
-                    self.get_request_utils()
-                        .build_iq_node((**iq).clone(), Some(req_id.clone()))
+                    if let Some(id) = iq.id.take() {
+                        req_id = id;
+                    }
+                    with_iq_attributes(
+                        RequestUtils::build_iq_node_with_id((**iq).clone(), req_id.as_str().into()),
+                        attributes,
+                    )
                 }
                 PreparedIq::Encoded(bytes) => {
                     let node = wacore_binary::marshal::unmarshal_packed_ref(bytes)
@@ -564,9 +662,7 @@ impl Client {
                         || node.get_attr(IQ_ID_ATTR).map(|v| v.as_str()).as_deref()
                             != Some(req_id.as_str())
                     {
-                        return Err(IqError::EncodeError(anyhow::anyhow!(
-                            "direct IQ encoder did not preserve the request ID"
-                        )));
+                        return Err(IqError::EncodeError(IqEncodeError::RequestIdMismatch));
                     }
                     node.to_owned()
                 }
@@ -581,7 +677,7 @@ impl Client {
             IqResponsePolicy::LegacySpec
         };
         let result = self
-            .execute_prepared(req_id, prepared, policy)
+            .execute_prepared(req_id, prepared, policy, attributes)
             .await
             .and_then(|response| {
                 let parsed = match &request {
@@ -591,9 +687,10 @@ impl Client {
                     None => spec.parse_response(response.get()),
                 };
                 parsed.map_err(|error| {
+                    let error: Box<dyn std::error::Error + Send + Sync> = Box::new(error);
                     // A spec can report a typed rejection embedded in a result IQ.
                     // Attach its original response without changing ordinary parse errors.
-                    match error.downcast_ref::<wacore::request::IqError>() {
+                    match iq_parser_rejection(error.as_ref()) {
                         Some(wacore::request::IqError::ServerError {
                             code,
                             text,
@@ -630,41 +727,43 @@ impl Client {
         S::Response: Send + 'static,
     {
         if spec.uses_contextual_response() || spec.handles_iq_errors() {
-            return Err(IqError::EncodeError(anyhow::anyhow!(
-                "contextual IQ contracts require execute, not execute_streaming"
-            )));
+            return Err(IqError::EncodeError(
+                IqEncodeError::StreamingContextUnsupported,
+            ));
         }
         let req_id = self.generate_request_id();
         let mut buf = Vec::new();
         let prepared = match spec.encode_iq_direct(&req_id, &mut buf) {
             Ok(true) => PreparedIq::Encoded(buf),
             Ok(false) => PreparedIq::Query(Box::new(spec.build_iq())),
-            Err(e) => return Err(IqError::EncodeError(e)),
+            Err(e) => return Err(IqError::EncodeError(e.into())),
         };
 
+        let attributes = spec.additional_iq_attributes();
         let (tx, rx) = futures::channel::oneshot::channel::<Result<S::Response, IqError>>();
-        let request_utils = self.get_request_utils();
         let sink: StreamSink = Box::new(move |response| {
             let outcome = match response {
                 StreamedResponse::Stream(stream) => consume_streamed(&spec, stream),
-                StreamedResponse::Node(node) => match request_utils.parse_iq_response(node.get()) {
-                    // One parser for both deliveries: the tree was decoded
-                    // from exactly these node bytes, so a stream over them
-                    // yields what the read loop would have, and the spec's
-                    // tree parser is never compiled into this path.
-                    Ok(()) => {
-                        let bytes = node.backing_bytes();
-                        let mut stream = wacore_binary::NodeStream::from_node_bytes(&bytes);
-                        match stream.open() {
-                            Ok(Some(_)) => consume_streamed(&spec, &mut stream),
-                            Ok(None) => Err(IqError::ParseError(anyhow::anyhow!(
-                                "decoded response has no root node"
-                            ))),
-                            Err(e) => Err(IqError::ParseError(e.into())),
+                StreamedResponse::Node(node) => {
+                    match RequestUtils::parse_iq_response_node(node.get()) {
+                        // One parser for both deliveries: the tree was decoded
+                        // from exactly these node bytes, so a stream over them
+                        // yields what the read loop would have, and the spec's
+                        // tree parser is never compiled into this path.
+                        Ok(()) => {
+                            let bytes = node.backing_bytes();
+                            let mut stream = wacore_binary::NodeStream::from_node_bytes(&bytes);
+                            match stream.open() {
+                                Ok(Some(_)) => consume_streamed(&spec, &mut stream),
+                                Ok(None) => {
+                                    Err(IqError::ParseError(Box::new(IqInputError::MissingRoot)))
+                                }
+                                Err(e) => Err(IqError::ParseError(e.into())),
+                            }
                         }
+                        Err(e) => Err(IqError::from_response(e, node)),
                     }
-                    Err(e) => Err(IqError::from_response(e, node)),
-                },
+                }
             };
             // A receiver gone away is a cancelled request; nothing to report.
             let _ = tx.send(outcome);
@@ -676,12 +775,12 @@ impl Client {
                 Box::pin(async move { self.send_raw_bytes(buf).await }),
             ),
             PreparedIq::Query(iq) => {
-                let mut iq = *iq;
+                let iq = *iq;
                 let timeout = iq.timeout.unwrap_or(DEFAULT_IQ_TIMEOUT);
-                iq.id = Some(req_id.clone());
-                let node = self
-                    .get_request_utils()
-                    .build_iq_node(iq, Some(req_id.clone()));
+                let node = with_iq_attributes(
+                    RequestUtils::build_iq_node_with_id(iq, req_id.as_str().into()),
+                    attributes,
+                );
                 (timeout, Box::pin(async move { self.send_node(node).await }))
             }
         };
@@ -708,6 +807,7 @@ impl Client {
         req_id: String,
         prepared: PreparedIq,
         policy: IqResponsePolicy,
+        attributes: IqAttributes,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
         match prepared {
             // Direct-encode fast path: skip the Node tree for hot IQ specs
@@ -730,7 +830,7 @@ impl Client {
                 if iq.id.is_none() {
                     iq.id = Some(req_id);
                 }
-                self.send_iq_inner(iq, policy).await
+                self.send_iq_inner(iq, policy, attributes).await
             }
         }
     }
@@ -773,10 +873,7 @@ impl Client {
                 {
                     return Ok(response_node);
                 }
-                match self
-                    .get_request_utils()
-                    .parse_iq_response(response_node.get())
-                {
+                match self.request_utils.parse_iq_response(response_node.get()) {
                     Ok(()) => Ok(response_node),
                     Err(e) => Err(IqError::from_response(e, &response_node)),
                 }
@@ -881,7 +978,9 @@ impl Client {
                 // The send future only ever yields the transport/state errors
                 // above; any other (incl. future #[non_exhaustive]) variant is
                 // surfaced as a client-state failure.
-                other => Err(IqError::ClientState(Box::new(other))),
+                other => Err(IqError::ClientState(wacore::error::BoxedErrorSource::new(
+                    other,
+                ))),
             };
         }
 
@@ -897,6 +996,31 @@ impl Client {
 #[path = "request_context_tests.rs"]
 mod context_tests;
 
+fn iq_parser_rejection<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a wacore::request::IqError> {
+    // Brent's cycle detection reads each link once and does not cap valid chains.
+    let mut checkpoint = error;
+    let mut window = 1usize;
+    let mut remaining = window;
+    let mut cause = error;
+    loop {
+        if let Some(rejection) = cause.downcast_ref::<wacore::request::IqError>() {
+            return Some(rejection);
+        }
+        cause = cause.source()?;
+        if std::ptr::eq(cause, checkpoint) {
+            return None;
+        }
+        remaining -= 1;
+        if remaining == 0 {
+            checkpoint = cause;
+            window = window.saturating_mul(2);
+            remaining = window;
+        }
+    }
+}
+
 /// Run `spec` over a stream positioned inside the `<iq type="result">` root
 /// and close the stream out: the trailer is what says every inflated byte was
 /// the one the peer sent, and a tree decode validates it too.
@@ -904,9 +1028,13 @@ fn consume_streamed<S: IqStreamSpec>(
     spec: &S,
     stream: &mut wacore_binary::NodeStream<'_>,
 ) -> Result<S::Response, IqError> {
-    spec.consume_response(stream)
-        .and_then(|parsed| stream.finish().map(|()| parsed).map_err(Into::into))
-        .map_err(IqError::ParseError)
+    let parsed = spec
+        .consume_response(stream)
+        .map_err(|error| IqError::ParseError(Box::new(error)))?;
+    stream
+        .finish()
+        .map_err(|error| IqError::ParseError(error.into()))?;
+    Ok(parsed)
 }
 
 /// The IQ outcome counter, recorded once per request at the point its final
@@ -921,11 +1049,90 @@ fn record_iq_outcome<T>(result: &Result<T, IqError>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{IQ_ID_ATTR, IQ_TAG, IqError, ResponseWaiterGuard};
+    use super::{Duration, IQ_ID_ATTR, IQ_TAG, IqError, ResponseWaiterGuard};
     use crate::client::{ResponseWaiter, ResponseWaiterMap};
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
     use wacore_binary::builder::NodeBuilder;
+
+    #[test]
+    fn iq_parser_rejection_handles_wrapped_and_cyclic_sources() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("wrapper")]
+        struct Wrapped(#[source] Box<dyn std::error::Error + Send + Sync>);
+
+        let mut rejection: Box<dyn std::error::Error + Send + Sync> =
+            Box::new(wacore::request::IqError::ServerError {
+                code: 403,
+                text: String::new(),
+                error_type: None,
+                backoff: None,
+            });
+        for _ in 0..48 {
+            rejection = Box::new(Wrapped(rejection));
+        }
+        assert!(matches!(
+            super::iq_parser_rejection(rejection.as_ref()),
+            Some(wacore::request::IqError::ServerError { code: 403, .. })
+        ));
+
+        #[derive(Debug)]
+        struct Cyclic(std::cell::Cell<usize>);
+
+        impl std::fmt::Display for Cyclic {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("cyclic source")
+            }
+        }
+
+        impl std::error::Error for Cyclic {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                let calls = self.0.get();
+                assert!(calls < 3, "self-cycle was not detected");
+                self.0.set(calls + 1);
+                Some(self)
+            }
+        }
+
+        assert!(super::iq_parser_rejection(&Cyclic(0.into())).is_none());
+    }
+
+    #[tokio::test]
+    async fn typed_catalog_iq_sends_smax_id_on_the_root() {
+        use crate::test_utils::{answer_iq, create_iq_test_client, decode_sent_iq};
+        use wacore::iq::business::{CatalogNonceRequestSpec, CatalogNonceStatus};
+
+        let (client, transport) = create_iq_test_client().await;
+        let request = async {
+            let result = client.execute(CatalogNonceRequestSpec).await.unwrap();
+            assert!(matches!(result, Some(CatalogNonceStatus::Success)));
+        };
+        let server = async {
+            let sent = decode_sent_iq(&transport, 0).await;
+            let mut attrs = sent.attrs();
+            assert_eq!(attrs.optional_string("smax_id").as_deref(), Some("118"));
+            assert_eq!(
+                attrs.optional_string("xmlns").as_deref(),
+                Some("fb:thrift_iq")
+            );
+            assert_eq!(
+                attrs.optional_string("to").as_deref(),
+                Some("s.whatsapp.net")
+            );
+            let id = attrs.optional_string("id").unwrap();
+            let reply = NodeBuilder::new("iq")
+                .attr("id", id.as_ref())
+                .attr("type", "result")
+                .children([NodeBuilder::new("result").attr("status", "Success").build()])
+                .build();
+            answer_iq(&client, id.as_ref(), &reply).await;
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(request, server)
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn streaming_rejects_contextual_or_error_handling_specs_before_sending() {
@@ -935,10 +1142,11 @@ mod tests {
         }
         impl wacore::iq::spec::IqSpec for GuardedSpec {
             type Response = ();
+            type Error = std::convert::Infallible;
             fn build_iq(&self) -> super::InfoQuery<'static> {
                 unreachable!("a contextual contract must not build a streaming request")
             }
-            fn parse_response(&self, _: &wacore_binary::NodeRef<'_>) -> anyhow::Result<()> {
+            fn parse_response(&self, _: &wacore_binary::NodeRef<'_>) -> Result<(), Self::Error> {
                 unreachable!("a contextual contract must not reach the legacy parser")
             }
             fn uses_contextual_response(&self) -> bool {
@@ -952,7 +1160,7 @@ mod tests {
             fn consume_response(
                 &self,
                 _: &mut wacore_binary::NodeStream<'_>,
-            ) -> anyhow::Result<()> {
+            ) -> Result<(), Self::Error> {
                 unreachable!("a contextual contract must not reach the stream parser")
             }
         }
@@ -965,6 +1173,50 @@ mod tests {
             assert!(client.response_waiters_guard().is_empty());
             assert_eq!(client.stream_waiter_count.load(Ordering::Acquire), 0);
         }
+    }
+
+    #[test]
+    fn generating_a_request_id_allocates_only_its_output() {
+        let requests = super::RequestUtils::new("255.255".into());
+        assert_eq!(
+            crate::test_alloc::min_live((i64::MAX, 1), || requests.generate_request_id()).1,
+            1,
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_iq_node_reuses_the_supplied_request_id_allocation() {
+        let client = crate::test_utils::create_test_client().await;
+        let mut query = super::InfoQuery::get(
+            "ping",
+            wacore_binary::Jid::new("", wacore_binary::Server::Pn),
+            None,
+        );
+        let id = String::from("supplied-request-id");
+        let original = id.as_ptr();
+        query.id = Some(id);
+        let (_, request_id, node) = client.prepare_iq_node(query, &[]);
+        assert_eq!(request_id.as_ptr(), original);
+        let node = node.as_node_ref();
+        assert_eq!(
+            node.get_attr(IQ_ID_ATTR)
+                .map(|value| value.as_str())
+                .as_deref(),
+            Some(request_id.as_str()),
+        );
+    }
+
+    #[tokio::test]
+    async fn validating_a_successful_iq_response_does_not_allocate() {
+        let client = crate::test_utils::create_test_client().await;
+        let response = NodeBuilder::new(IQ_TAG).attr("type", "result").build();
+        let response = response.as_node_ref();
+        assert_eq!(
+            crate::test_alloc::min_live((0, 0), || {
+                client.request_utils.parse_iq_response(&response)
+            }),
+            (0, 0)
+        );
     }
 
     #[tokio::test]

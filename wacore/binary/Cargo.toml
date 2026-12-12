@@ -1,6 +1,6 @@
 [package]
 name = "wacore-binary"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version.workspace = true
 authors = ["João Lucas <jlucaso@hotmail.com>"]
@@ -26,15 +26,13 @@ smallvec = { workspace = true }
 smoothutf8 = { workspace = true }
 stable_deref_trait = "1.2.1"
 yoke = { workspace = true }
+# The derive crate avoids yoke's transitive ZeroFrom derive.
+yoke-derive = { workspace = true }
 zlib-rs = { workspace = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
 siphasher = "1.0"
-
-[build-dependencies]
-serde = { workspace = true, features = ["alloc"] }
-serde_json = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 siphasher = "1.0"

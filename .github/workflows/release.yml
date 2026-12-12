@@ -8,8 +8,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  SCCACHE_GHA_ENABLED: "true"
-  RUSTC_WRAPPER: "sccache"
 
 concurrency:
   group: release
@@ -23,8 +21,6 @@ jobs:
   preflight:
     name: Preflight
     runs-on: ubuntu-latest
-    env:
-      RUSTC_WRAPPER: ""
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
@@ -35,9 +31,16 @@ jobs:
         with:
           toolchain: 1.100.0
 
-      - name: Extract and validate version
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-release-preflight
+          backend: local
+          incremental: 'false'
+
+      - name: Validate workspace release versions
         id: version
-        run: cargo xt ci workflow release-version
+        run: mbx xt ci workflow release-version
   validate:
     name: Validate
     uses: ./.github/workflows/main.yml
@@ -48,6 +51,9 @@ jobs:
 
   validate-compatibility:
     name: Validate release contracts and packaged consumers
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/supply-chain.yml
     with:
       release-check: true
@@ -78,11 +84,13 @@ jobs:
         with:
           tool: cargo-release@0.25.20
 
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-      - uses: Swatinem/rust-cache@v2
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          cache-targets: "false"
+          cache-generation: rust-release
+          backend: local
+          incremental: 'false'
+          wrap-cargo: 'true'
 
       - name: Publish workspace crates
         env:
@@ -93,8 +101,6 @@ jobs:
     name: Create GitHub Release
     needs: [preflight, publish]
     runs-on: ubuntu-latest
-    env:
-      RUSTC_WRAPPER: ""
     steps:
       - uses: actions/checkout@v7
         with:
@@ -104,15 +110,22 @@ jobs:
         with:
           toolchain: 1.100.0
 
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-release-github
+          backend: local
+          incremental: 'false'
+
       - name: Create tag
         env:
           RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
-        run: cargo xt ci workflow release-tag
+        run: mbx xt ci workflow release-tag
       - name: Create GitHub Release
         env:
           RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: cargo xt ci workflow github-release
+        run: mbx xt ci workflow github-release
   # The tag pushed above with GITHUB_TOKEN can't trigger docker.yml's tag event,
   # so invoke it directly and pass the version for the :X.Y.Z image tag.
   publish-docker:

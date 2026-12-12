@@ -390,8 +390,7 @@ impl Chain {
                 .ok_or(Error::Duplicate)?;
             return Ok(ChainAdvance {
                 message: self.skipped[position].clone(),
-                consumed: Some(position),
-                advanced: None,
+                update: ChainUpdate::Consume(position),
             });
         }
         if index - self.index > future_limit {
@@ -413,8 +412,11 @@ impl Chain {
         *next_key = advanced;
         Ok(ChainAdvance {
             message,
-            consumed: None,
-            advanced: Some((next_index, *next_key, skipped)),
+            update: ChainUpdate::Advance {
+                index: next_index,
+                key: next_key,
+                skipped,
+            },
         })
     }
     pub(crate) fn push_skipped(&mut self, key: MessageKey) {
@@ -435,28 +437,33 @@ impl Chain {
 }
 pub(crate) struct ChainAdvance {
     pub message: MessageKey,
-    consumed: Option<usize>,
-    advanced: Option<(u32, [u8; 32], Vec<MessageKey>)>,
+    pub update: ChainUpdate,
 }
-impl ChainAdvance {
-    pub fn commit(mut self, chain: &mut Chain) {
-        if let Some(position) = self.consumed {
-            chain.skipped.swap_remove_back(position);
-        }
-        if let Some((index, mut key, skipped)) = self.advanced.take() {
-            chain.index = index;
-            chain.key = key;
-            key.zeroize();
-            for message in skipped {
-                chain.push_skipped(message);
+pub(crate) enum ChainUpdate {
+    Consume(usize),
+    Advance {
+        index: u32,
+        key: zeroize::Zeroizing<[u8; 32]>,
+        skipped: Vec<MessageKey>,
+    },
+}
+impl ChainUpdate {
+    pub fn apply(self, chain: &mut Chain) {
+        match self {
+            Self::Consume(position) => {
+                chain.skipped.swap_remove_back(position);
             }
-        }
-    }
-}
-impl Drop for ChainAdvance {
-    fn drop(&mut self) {
-        if let Some((_, key, _)) = &mut self.advanced {
-            key.zeroize();
+            Self::Advance {
+                index,
+                key,
+                skipped,
+            } => {
+                chain.index = index;
+                chain.key = *key;
+                for message in skipped {
+                    chain.push_skipped(message);
+                }
+            }
         }
     }
 }
@@ -469,12 +476,27 @@ pub struct PendingPreKey {
     pub kyber_pre_key_id: Option<u32>,
     pub kyber_ciphertext: Option<Vec<u8>>,
 }
-#[derive(Clone, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct SessionState {
     pub metadata: Arc<SessionMetadata>,
     pub sender: Option<Chain>,
     pub receivers: Vec<Chain>,
     pub pending_pre_key: Option<Arc<PendingPreKey>>,
+}
+impl Clone for SessionState {
+    fn clone(&self) -> Self {
+        // Clone a single receiver without the slice clone loop.
+        let receivers = match self.receivers.as_slice() {
+            [receiver] => vec![receiver.clone()],
+            receivers => receivers.to_vec(),
+        };
+        Self {
+            metadata: Arc::clone(&self.metadata),
+            sender: self.sender.clone(),
+            receivers,
+            pending_pre_key: self.pending_pre_key.clone(),
+        }
+    }
 }
 /// Session identity and ratchet metadata change at setup or a DH transition,
 /// while message-counter updates keep sharing the same immutable snapshot.
@@ -598,6 +620,11 @@ impl ArchivedSessions {
     pub fn insert(&mut self, index: usize, value: ArchivedSession) {
         Arc::make_mut(self.0.get_or_insert_with(|| Arc::new(Vec::new()))).insert(index, value);
     }
+    pub(crate) fn push_latest(&mut self, value: ArchivedSession) {
+        let items = Arc::make_mut(self.0.get_or_insert_with(|| Arc::new(Vec::new())));
+        items.truncate(MAX_ARCHIVED_SESSIONS - 1);
+        items.insert(0, value);
+    }
     pub fn remove(&mut self, index: usize) -> ArchivedSession {
         let value = Arc::make_mut(self.0.as_mut().expect("archive index must exist")).remove(index);
         if self.is_empty() {
@@ -676,13 +703,9 @@ impl SessionRecord {
     }
     pub fn install(&mut self, state: SessionState) {
         if let Some(old) = self.current.replace(state) {
-            self.previous.insert(
-                0,
-                ArchivedSession {
-                    bytes: crate::engine::codec::encode_session_state(&old).into(),
-                },
-            );
-            self.previous.truncate(MAX_ARCHIVED_SESSIONS);
+            self.previous.push_latest(ArchivedSession {
+                bytes: crate::engine::codec::encode_session_state(&old).into(),
+            });
         }
         self.reservation.reset_chain();
     }
@@ -729,6 +752,26 @@ pub struct SignedPreKeyRecord {
     pub key_pair: KeyPair,
     pub signature: [u8; 64],
     pub timestamp: u64,
+}
+/// IDs travel in three bytes and WhatsApp refuses `2^24 - 1` itself
+/// (`WASignalPQTypes.PQ_PRE_KEY_NON_INCLUSIVE_UPPER_BORDER`).
+pub const KYBER_PRE_KEY_ID_LIMIT: u32 = (1 << 24) - 1;
+/// A signed ML-KEM-1024 prekey. `seed` is the FIPS 203 decapsulation seed
+/// `d || z`; `signature` is the identity key's XEdDSA signature over the raw
+/// 1568-byte encapsulation key. One-time keys are deleted after use;
+/// last-resort keys stay on the server and survive use.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KyberPreKeyRecord {
+    pub id: u32,
+    pub seed: [u8; 64],
+    pub signature: [u8; 64],
+    pub timestamp: u64,
+    pub last_resort: bool,
+}
+impl Drop for KyberPreKeyRecord {
+    fn drop(&mut self) {
+        Zeroize::zeroize(&mut self.seed);
+    }
 }
 
 #[cfg(test)]
@@ -885,6 +928,27 @@ mod shared_storage_tests {
         let cloned = archive.clone();
         assert!(Arc::ptr_eq(&archive.bytes, &cloned.bytes));
         assert_eq!(archive.encoded(), cloned.encoded());
+    }
+
+    #[test]
+    fn full_archive_reuses_the_oldest_slot_without_changing_the_snapshot() {
+        let make = |tag| ArchivedSession {
+            bytes: Arc::from([8u8, tag].as_slice()),
+        };
+        let original: ArchivedSessions = (0..MAX_ARCHIVED_SESSIONS as u8)
+            .map(make)
+            .collect::<Vec<_>>()
+            .into();
+        let mut updated = original.clone();
+        updated.push_latest(make(255));
+
+        assert_eq!(updated.capacity(), MAX_ARCHIVED_SESSIONS);
+        assert_eq!(updated.first().unwrap().encoded(), &[8, 255]);
+        assert!(updated[1..] == original[..MAX_ARCHIVED_SESSIONS - 1]);
+        assert_eq!(
+            original.last().unwrap().encoded()[1] as usize,
+            MAX_ARCHIVED_SESSIONS - 1
+        );
     }
 
     #[test]

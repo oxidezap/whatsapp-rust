@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! Synthetic workloads through public protocol ports. No timing or old engine dependency.
 use async_trait::async_trait;
-#[cfg(feature = "bench-internals")]
-use buffa::Message as _;
 use futures::executor::block_on;
 use rand::{SeedableRng, rngs::StdRng};
 use std::{
@@ -12,6 +10,8 @@ use std::{
     hint::black_box,
 };
 use wacore_libsignal::protocol::*;
+#[cfg(feature = "bench-internals")]
+use waproto::protobuf::Message as _;
 #[cfg(feature = "bench-internals")]
 mod access;
 
@@ -86,6 +86,10 @@ pub enum Case {
     #[cfg(feature = "legacy-session-interop")]
     ImportBudget8000,
 }
+#[cfg(feature = "bench-internals")]
+const IDENTITY_COMPARISONS: usize = 4096;
+const ROOT_UPDATES: usize = 4096;
+
 pub const CASES: &[Case] = &[
     Case::Establish,
     #[cfg(feature = "bench-internals")]
@@ -850,6 +854,15 @@ impl Fixture {
                 ) {
                     this.session = Some(SessionRecord::deserialize(&this.stored).unwrap());
                 }
+                // Building the backlog frees thousands of small chunks into
+                // glibc's fastbins, which glibc only merges
+                // (`malloc_consolidate`) on the next request too large for the
+                // small bins. Without this, that request is whichever large
+                // allocation the measured decode happens to make first, so the
+                // row swings by about 20% with unrelated heap-layout changes.
+                // 100 KiB is above the small-bin and tcache limits and below
+                // the 128 KiB mmap threshold pinned in the CodSpeed workflow.
+                drop(black_box(Vec::<u8>::with_capacity(100 * 1024)));
             }
             #[cfg(feature = "legacy-session-interop")]
             Case::ImportDefault0
@@ -1059,11 +1072,17 @@ impl Fixture {
         match case {
             Case::Establish => self.alice.establish(&self.bob),
             #[cfg(feature = "bench-internals")]
+            // One comparison is a few dozen instructions, and CodSpeed's
+            // simulation measures a single iteration: alone it was ~95%
+            // simulated cache misses, whose count follows the runner CPU.
             Case::SameIdentity | Case::DifferentIdentity => {
-                assert_eq!(
-                    access::same_identity(self.state.as_ref().unwrap()),
-                    matches!(case, Case::SameIdentity)
-                );
+                let state = self.state.as_ref().unwrap();
+                for _ in 0..IDENTITY_COMPARISONS {
+                    assert_eq!(
+                        access::same_identity(black_box(state)),
+                        matches!(case, Case::SameIdentity)
+                    );
+                }
             }
 
             Case::EncryptFirst | Case::EncryptSubsequent => {
@@ -1138,12 +1157,15 @@ impl Fixture {
                         .unwrap(),
                 );
             }
+            // One update is a 32-byte copy, so a single call was ~95%
+            // simulated cache misses, whose count follows the runner CPU.
             Case::RootUpdate => {
-                self.state
-                    .as_mut()
-                    .unwrap()
-                    .set_root_key(&RootKey::new([73; 32]));
-                black_box(self.state.as_ref().unwrap());
+                let state = self.state.as_mut().unwrap();
+                let key = RootKey::new([73; 32]);
+                for _ in 0..ROOT_UPDATES {
+                    black_box(&mut *state).set_root_key(black_box(&key));
+                }
+                black_box(&*state);
             }
             Case::RejectPreKey256 => {
                 for _ in 0..256 {

@@ -1,7 +1,7 @@
 use crate::client::context::{GroupRoutingInfo, SendContextResolver};
 use crate::libsignal::protocol::{
     CiphertextMessage, IdentityChange, ProtocolAddress, SenderKeyStore, SerializedCiphertext,
-    UsePQRatchet, message_encrypt, process_prekey_bundle,
+    UsePQRatchet, process_prekey_bundle,
 };
 use crate::libsignal::store::sender_key_name::SenderKeyName;
 use crate::messages::MessageUtils;
@@ -13,7 +13,6 @@ use crate::runtime::{AbortHandle, Runtime};
 use crate::types::jid::JidExt;
 use crate::types::jid::make_sender_key_name_for_jid;
 use crate::types::message::PeerMessageOptions;
-use anyhow::{Result, anyhow, bail};
 use futures::stream::{FuturesUnordered, StreamExt};
 use rand::{CryptoRng, Rng};
 use std::collections::HashSet;
@@ -35,6 +34,11 @@ pub(crate) mod stanza {
     pub const ENC_TYPE_PKMSG: &str = "pkmsg";
     pub const ENC_TYPE_SKMSG: &str = "skmsg";
     pub const MSG_TYPE_PAY: &str = "pay";
+    /// `<enc session_type>` of a message encrypted in a PQ session. The
+    /// marker follows the session scope selected for the send, not the
+    /// ciphertext version byte: a classic session stored at the ordinary
+    /// address also produces version-4 ciphertexts and must not be marked.
+    pub const PQ_SESSION_TYPE: &str = "pq";
 }
 
 /// Type-safe `<message type="...">` value for the send-time override.
@@ -61,6 +65,7 @@ impl StanzaType {
     }
 }
 
+mod chat_theme;
 mod classify;
 mod dm;
 mod encrypt;
@@ -69,6 +74,7 @@ mod peer;
 mod resolved_devices;
 mod status;
 
+pub use chat_theme::*;
 pub use classify::*;
 #[cfg(test)]
 pub(crate) use dm::partition_dm_devices;
@@ -78,6 +84,16 @@ pub use group::*;
 pub use peer::*;
 pub use resolved_devices::{DmSignalAddressing, ResolvedDmDevices, ResolvedGroupDevices};
 pub use status::*;
+
+debug_as_display!(
+    DeviceEncryptionError,
+    SessionSetupError,
+    SessionPreflightError,
+    PairwiseRetryError,
+    PeerStanzaError,
+    DmStanzaError,
+    GroupStanzaError,
+);
 
 #[cfg(test)]
 mod tests;

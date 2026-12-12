@@ -34,6 +34,14 @@ const TTI_RENEWAL_DIVISOR: u32 = 16;
 /// Coordination entries may all be pinned. Bound each insertion's scan work
 /// rather than repeatedly walking the growing map without finding a victim.
 const GUARDED_EVICTION_PROBES: usize = 64;
+fn expiry_cutoff(now: Instant, duration: Option<Duration>) -> Option<Instant> {
+    let duration = duration?;
+    if duration.is_zero() {
+        // Zero also expires stamps ahead of the clock because elapsed time saturates.
+        return Some(Instant::ZERO + Duration::MAX);
+    }
+    (now.saturating_duration_since(Instant::ZERO) >= duration).then(|| now - duration)
+}
 
 /// One table slot: the key, its hash, and the entry fields inline.
 ///
@@ -67,29 +75,16 @@ struct Slot<K, V> {
     hash: u64,
 }
 
-/// One table slot for a cache that can neither evict nor expire: only the key,
-/// its hash, and the value. Chosen at construction (see `assemble`), never per
-/// entry, so the managed path pays nothing for it and this path stores no
-/// timestamps, sequence numbers, or CLOCK bits.
-///
-/// Field order follows the flattened [`Slot`]: payload first, then the key so a
-/// narrow key reuses the tail padding ahead of `hash`.
-struct PlainSlot<K, V> {
-    value: V,
-    key: K,
-    hash: u64,
-}
-
+/// An unbounded cache needs neither eviction metadata nor stored hashes.
+/// HashMap rehashes existing keys when rebuilding its table.
 struct PlainInner<K, V, S> {
-    hasher: S,
-    table: HashTable<PlainSlot<K, V>>,
+    table: HashMap<K, V, S>,
 }
 
 impl<K, V, S> PlainInner<K, V, S> {
     fn new(hasher: S) -> Self {
         Self {
-            hasher,
-            table: HashTable::new(),
+            table: HashMap::with_hasher(hasher),
         }
     }
 
@@ -99,11 +94,11 @@ impl<K, V, S> PlainInner<K, V, S> {
     }
 
     fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
-        self.table.iter().map(|slot| (&slot.key, &slot.value))
+        self.table.iter()
     }
 
     fn structural_bytes(&self) -> usize {
-        wacore::stats::hash_table_bytes(self.table.capacity(), size_of::<PlainSlot<K, V>>())
+        wacore::stats::hash_table_bytes(self.table.capacity(), size_of::<(K, V)>())
     }
 
     fn clear(&mut self) {
@@ -116,26 +111,15 @@ where
     K: Hash + Eq,
     S: BuildHasher,
 {
-    #[inline]
-    fn hash_of<Q: Hash + ?Sized>(&self, key: &Q) -> u64 {
-        self.hasher.hash_one(key)
-    }
-
-    /// Table probes below stay out of line: under fat LTO they would otherwise
-    /// inline into every [`PortableCache`] future that dispatches on [`Storage`]
-    /// (`get`, `insert`, `upsert_with_by_ref`, `insert_and_return`, `remove`),
-    /// stamping the hashbrown probe per caller instead of per table. Same
-    /// reason [`expiry_walk`] stays out of line.
+    // Leave each table probe out of line so fat LTO does not stamp it into
+    // every PortableCache future that dispatches on Storage.
     #[inline(never)]
     fn get<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let hash = self.hash_of(key);
-        self.table
-            .find(hash, |slot| slot.key.borrow() == key)
-            .map(|slot| &slot.value)
+        self.table.get(key)
     }
 
     #[inline(never)]
@@ -144,10 +128,7 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let hash = self.hash_of(key);
-        self.table
-            .find_mut(hash, |slot| slot.key.borrow() == key)
-            .map(|slot| &mut slot.value)
+        self.table.get_mut(key)
     }
 
     #[inline(never)]
@@ -156,30 +137,12 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let hash = self.hash_of(key);
-        let (slot, _) = self
-            .table
-            .find_entry(hash, |slot| slot.key.borrow() == key)
-            .ok()?
-            .remove();
-        Some(slot.value)
+        self.table.remove(key)
     }
 
     #[inline(never)]
-    fn insert_new(&mut self, key: K, value: V) {
-        let hash = self.hash_of(&key);
-        insert_slot(&mut self.table, hash, PlainSlot { value, key, hash });
-    }
-
-    /// Replace-or-insert shared by `insert` and `insert_and_return` so the
-    /// get-then-insert sequence compiles once per table, not per caller.
-    #[inline(never)]
-    fn insert_or_replace(&mut self, key: K, value: V) {
-        if let Some(slot) = self.get_mut(&key) {
-            *slot = value;
-        } else {
-            self.insert_new(key, value);
-        }
+    fn insert(&mut self, key: K, value: V) {
+        self.table.insert(key, value);
     }
 }
 
@@ -226,37 +189,10 @@ where
     }
 }
 
-/// The hash a table slot was inserted with, read back when its table grows so
-/// growth never re-hashes a key. Both slot kinds carry it; the shared
-/// [`insert_slot`] tail reads it through this trait so the two `insert_unique`
-/// call sites compile from one definition instead of one per insert path.
-trait StoredHash {
-    fn stored_hash(&self) -> u64;
-}
-
-impl<K, V> StoredHash for Slot<K, V> {
-    #[inline]
-    fn stored_hash(&self) -> u64 {
-        self.hash
-    }
-}
-
-impl<K, V> StoredHash for PlainSlot<K, V> {
-    #[inline]
-    fn stored_hash(&self) -> u64 {
-        self.hash
-    }
-}
-
-/// Growth tail shared by [`PlainInner::insert_new`] and
-/// [`CacheInner::insert_new`]: grow the table when needed and insert the slot.
-/// Out of line so each `<K, V>` table carries its hashbrown growth chain once,
-/// not once per insert entry point (`insert`, `upsert_with_by_ref`,
-/// `insert_and_return`); a new cache instantiates one copy for its slot type
-/// however many paths insert into it.
+// Keep the hashbrown growth path out of each managed insert call site.
 #[inline(never)]
-fn insert_slot<T: StoredHash>(table: &mut HashTable<T>, hash: u64, slot: T) {
-    table.insert_unique(hash, slot, |existing| existing.stored_hash());
+fn insert_slot<K, V>(table: &mut HashTable<Slot<K, V>>, hash: u64, slot: Slot<K, V>) {
+    table.insert_unique(hash, slot, |existing| existing.hash);
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -668,17 +604,15 @@ impl<K: Hash + Eq + Clone, V: Clone> SyncTtlCache<K, V> {
 
     pub(crate) fn run_pending_tasks(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let now = self.entry_time();
-        let expired: Vec<_> = inner
-            .iter()
-            .filter(|(_, entry)| {
-                self.ttl
-                    .is_some_and(|ttl| now.saturating_duration_since(entry.inserted_at) >= ttl)
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in expired {
-            inner.remove_key(&key);
+        if let Some(cutoff) = expiry_cutoff(self.entry_time(), self.ttl) {
+            let CacheInner { table, order, .. } = &mut *inner;
+            table.retain(|slot| {
+                if slot.inserted_at > cutoff {
+                    return true;
+                }
+                order.remove(&slot.seq);
+                false
+            });
         }
         inner.shrink_if_empty();
     }
@@ -894,11 +828,8 @@ where
     /// absent), evicting the oldest entries first if at capacity. Assigns and
     /// records the FIFO sequence.
     ///
-    /// Stays out of line like [`PlainInner::insert_new`]: under fat LTO this
-    /// would otherwise inline into every managed insert path (`insert`,
-    /// `upsert_with_by_ref`, `insert_and_return`, plus the synchronous
-    /// [`SyncTtlGuard::insert_absent`](SyncTtlGuard::insert_absent)), stamping the eviction
-    /// prologue and the hashbrown growth call per caller instead of per table.
+    /// Keep this out of line under fat LTO so the eviction code and hashbrown
+    /// growth call compile once per table.
     #[inline(never)]
     fn insert_new(
         &mut self,
@@ -1448,69 +1379,76 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let (value, renew_at) = {
-            let guard = self.inner.read().await;
-            match &*guard {
-                Storage::Plain(inner) => {
-                    return inner.get(key).cloned();
+        enum Update {
+            Expire { seq: u64, inserted_at: Instant },
+            Renew,
+        }
+
+        let (value, update) = {
+            let guard = match self.inner.try_read() {
+                Some(guard) => guard,
+                None => self.inner.read().await,
+            };
+            let inner = match &*guard {
+                Storage::Plain(inner) => return inner.get(key).cloned(),
+                Storage::Managed(inner) => inner,
+            };
+            let entry = inner.get(key)?;
+            let now = self.entry_time();
+            if self.is_expired(entry, now) {
+                (
+                    None,
+                    Some((
+                        now,
+                        Update::Expire {
+                            seq: entry.seq,
+                            inserted_at: entry.inserted_at,
+                        },
+                    )),
+                )
+            } else {
+                if inner.track_order {
+                    entry
+                        .referenced
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
-                Storage::Managed(inner) => {
-                    let entry = inner.get(key)?;
-                    // Read the clock after the lookup: a miss has no timestamp to
-                    // compare, and lookups that miss are a large share of the calls
-                    // (every negative registry probe, every warm-up).
-                    let now = self.entry_time();
-                    if self.is_expired(entry, now) {
-                        // Identity of the entry judged expired: `seq` moves if the slot
-                        // was re-inserted, `inserted_at` if the value was rewritten in
-                        // place. Removing without it could drop a replacement written
-                        // while the guard was down and judge it by a stale `now`.
-                        let observed = (entry.seq, entry.inserted_at);
-                        drop(guard);
-                        let mut wguard = self.inner.write().await;
-                        let Storage::Managed(managed) = &mut *wguard else {
-                            return None;
-                        };
-                        if let Some(e) = managed.get(key)
-                            && (e.seq, e.inserted_at) == observed
-                            && self.is_expired(e, now)
-                        {
-                            managed.remove_key(key);
-                        }
-                        return None;
-                    }
-                    if inner.track_order {
-                        entry
-                            .referenced
-                            .store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    (
-                        entry.value.clone(),
-                        self.needs_tti_renewal(entry, now).then_some(now),
-                    )
-                }
+                (
+                    Some(entry.value.clone()),
+                    self.needs_tti_renewal(entry, now)
+                        .then_some((now, Update::Renew)),
+                )
             }
         };
 
-        if let Some(now) = renew_at {
+        if let Some((now, update)) = update {
             let mut guard = self.inner.write().await;
             let Storage::Managed(managed) = &mut *guard else {
-                return Some(value);
+                return value;
             };
-            // Re-decide under the lock: the key may have been invalidated (the
-            // miss leaves it that way) or already refreshed by a racing renewal
-            // or insert, whose newer stamp this lookup must leave alone.
-            if let Some(entry) = managed.get_mut(key)
-                && self.needs_tti_renewal(entry, now)
-            {
-                entry.last_accessed_at = now;
-                #[cfg(test)]
-                self.tti_renewals
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            match update {
+                Update::Expire { seq, inserted_at } => {
+                    // A replacement may have arrived while the read lock was down.
+                    if let Some(entry) = managed.get(key)
+                        && (entry.seq, entry.inserted_at) == (seq, inserted_at)
+                        && self.is_expired(entry, now)
+                    {
+                        managed.remove_key(key);
+                    }
+                }
+                Update::Renew => {
+                    if let Some(entry) = managed.get_mut(key)
+                        && self.needs_tti_renewal(entry, now)
+                    {
+                        entry.last_accessed_at = now;
+                        #[cfg(test)]
+                        self.tti_renewals
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
             }
         }
 
-        Some(value)
+        value
     }
 
     pub async fn insert(&self, key: K, value: V) {
@@ -1527,7 +1465,7 @@ where
         };
         match &mut *guard {
             Storage::Plain(inner) => {
-                inner.insert_or_replace(key, value);
+                inner.insert(key, value);
             }
             Storage::Managed(inner) => {
                 if let Some(entry) = inner.get_mut(&key) {
@@ -1576,7 +1514,7 @@ where
                 if let Some(slot) = current {
                     *slot = next;
                 } else if self.capacity_limit() != Some(0) {
-                    inner.insert_new(key.to_owned(), next);
+                    inner.insert(key.to_owned(), next);
                 }
                 result
             }
@@ -1624,7 +1562,7 @@ where
         match &mut *guard {
             Storage::Plain(inner) => {
                 let ret = value.clone();
-                inner.insert_or_replace(key, value);
+                inner.insert(key, value);
                 ret
             }
             Storage::Managed(inner) => {
@@ -2015,7 +1953,14 @@ where
             let Storage::Managed(managed) = &mut *guard else {
                 return;
             };
-            managed.retain_unexpired(|entry| self.is_expired(entry, now));
+            let ttl_cutoff = expiry_cutoff(now, self.ttl);
+            let tti_cutoff = expiry_cutoff(now, self.tti);
+            if ttl_cutoff.is_some() || tti_cutoff.is_some() {
+                managed.retain_unexpired(|entry| {
+                    ttl_cutoff.is_some_and(|cutoff| entry.inserted_at <= cutoff)
+                        || tti_cutoff.is_some_and(|cutoff| entry.last_accessed_at <= cutoff)
+                });
+            }
         }
 
         // Clean up init locks not actively held. `get()`, not `init_locks()`: a
@@ -2803,6 +2748,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sweep_cutoff_matches_elapsed_expiry() {
+        let ns = Duration::from_nanos;
+        let stamps = [
+            Instant::ZERO,
+            Instant::ZERO + ns(1),
+            Instant::ZERO + ns(100),
+            Instant::ZERO + Duration::MAX,
+        ];
+        let durations = [
+            None,
+            Some(Duration::ZERO),
+            Some(ns(1)),
+            Some(ns(99)),
+            Some(ns(100)),
+            Some(ns(u64::MAX)),
+            Some(Duration::MAX),
+        ];
+
+        for now in stamps {
+            for duration in durations {
+                let cutoff = expiry_cutoff(now, duration);
+                for stamp in stamps {
+                    assert_eq!(
+                        cutoff.is_some_and(|cutoff| stamp <= cutoff),
+                        duration.is_some_and(|duration| {
+                            now.saturating_duration_since(stamp) >= duration
+                        }),
+                        "{now:?} {stamp:?} {duration:?}",
+                    );
+                }
+            }
+        }
+    }
+
     /// The renewal tolerance is a hard boundary, pinned against a supplied
     /// instant so it does not depend on wall-clock timing.
     #[test]
@@ -3324,16 +3304,16 @@ mod tests {
         assert!(plain.get("k1").await.is_none());
         plain.clear().await;
         assert_eq!(plain.entry_count(), 0);
-        // Budget: key + hash + value with no metadata tail. Smaller still
+        // Budget: key and value with no stored hash or metadata tail. Smaller still
         // satisfies that; larger means metadata crept in. Rebaseline per
         // [layout asserts](../agent_docs/testing.md).
         assert!(
-            size_of::<PlainSlot<String, u32>>() <= 40,
-            "plain slot grew to {} B (budget 40)",
-            size_of::<PlainSlot<String, u32>>()
+            size_of::<(String, u32)>() <= 32,
+            "plain slot grew to {} B (budget 32)",
+            size_of::<(String, u32)>()
         );
         assert!(
-            size_of::<Slot<String, u32>>() > size_of::<PlainSlot<String, u32>>(),
+            size_of::<Slot<String, u32>>() > size_of::<(String, u32)>(),
             "managed slot must cost more than the plain slot"
         );
     }
@@ -4011,6 +3991,30 @@ fn instance_clock_policy_keeps_default_config_footprint() {
 mod instance_clock_tests {
     use super::*;
     use wacore::time::{Clock, VirtualClock};
+
+    #[test]
+    fn sync_ttl_sweep_keeps_live_order_records() {
+        let clock = Arc::new(VirtualClock::new(0, Instant::ZERO).unwrap());
+        let mut cache = SyncTtlCache::new(256, Some(Duration::from_secs(5)));
+        cache.clock = Some(clock.clone());
+        for key in 0..224 {
+            cache.insert(key, key);
+        }
+        clock.advance(Duration::from_secs(4)).unwrap();
+        for key in 224..256 {
+            cache.insert(key, key);
+        }
+
+        clock.advance(Duration::from_secs(1)).unwrap();
+        cache.run_pending_tasks();
+        let inner = cache.inner.lock().unwrap();
+        assert_eq!(inner.table.len(), 32);
+        assert_eq!(inner.order.len(), 32);
+        for key in 224..256 {
+            let slot = inner.get(&key).unwrap();
+            assert_eq!(inner.order.get(&slot.seq), Some(&slot.hash));
+        }
+    }
 
     #[tokio::test]
     async fn independent_cache_clocks_expire_only_their_own_entries() {

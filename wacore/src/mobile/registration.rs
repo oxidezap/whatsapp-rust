@@ -31,6 +31,20 @@ pub enum RegistrationOperation {
     SubmitCode,
     SubmitChallenge,
     SubmitPin,
+    SubmitConsent,
+}
+
+/// The step requested by the server after verification. A request for a parent
+/// or a step the client does not recognize requires separate host handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationConsentRequirement {
+    DateOfBirth,
+    AppStoreAge,
+    ParentOrGuardian,
+    Unspecified,
+    Unrecognized,
 }
 
 /// Host-supplied identity for one persisted workflow, independent of account keys.
@@ -84,6 +98,7 @@ pub enum RegistrationStage {
     Verified,
     Registered,
     Rejected,
+    AwaitingConsent(RegistrationConsentRequirement),
 }
 
 /// Semantic outcomes supplied by a separately qualified response parser.
@@ -95,9 +110,15 @@ pub enum RegistrationOutcome {
     NeedsCode,
     NeedsChallenge,
     NeedsPin,
-    RetryAfter { delay_ms: u64 },
+    RetryAfter {
+        delay_ms: u64,
+    },
     Verified,
     Rejected,
+    NeedsConsent {
+        requirement: RegistrationConsentRequirement,
+        delay_ms: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -240,6 +261,7 @@ impl RegistrationWorkflow {
                     | RegistrationStage::AwaitingCode
                     | RegistrationStage::AwaitingChallenge
                     | RegistrationStage::AwaitingPin
+                    | RegistrationStage::AwaitingConsent(_)
             )
         {
             return Err(RegistrationError::InvalidCheckpoint);
@@ -275,6 +297,14 @@ impl RegistrationWorkflow {
 
     pub fn stage(&self) -> RegistrationStage {
         self.checkpoint.stage
+    }
+
+    /// Identifies the current consent prompt, including after a durable restore.
+    pub fn pending_consent_token(&self) -> Option<AttemptToken> {
+        matches!(self.stage(), RegistrationStage::AwaitingConsent(_)).then_some(AttemptToken {
+            sequence: self.checkpoint.attempts,
+            context: self.context,
+        })
     }
 
     /// Accept the caller's explicit declaration that a code was requested elsewhere.
@@ -359,18 +389,21 @@ impl RegistrationWorkflow {
     ) -> Result<(), RegistrationError> {
         self.check_time(now_ms)?;
         self.pending_operation(token)?;
-        let retry_not_before_ms = if let RegistrationOutcome::RetryAfter { delay_ms } = outcome {
-            now_ms
+        let retry_not_before_ms = match outcome {
+            RegistrationOutcome::RetryAfter { delay_ms }
+            | RegistrationOutcome::NeedsConsent { delay_ms, .. } => now_ms
                 .checked_add(delay_ms)
-                .ok_or(RegistrationError::TimestampOverflow)?
-        } else {
-            0
+                .ok_or(RegistrationError::TimestampOverflow)?,
+            _ => 0,
         };
         self.checkpoint.stage = match outcome {
             RegistrationOutcome::Ready => RegistrationStage::Ready,
             RegistrationOutcome::NeedsCode => RegistrationStage::AwaitingCode,
             RegistrationOutcome::NeedsChallenge => RegistrationStage::AwaitingChallenge,
             RegistrationOutcome::NeedsPin => RegistrationStage::AwaitingPin,
+            RegistrationOutcome::NeedsConsent { requirement, .. } => {
+                RegistrationStage::AwaitingConsent(requirement)
+            }
             RegistrationOutcome::RetryAfter { .. } => self.checkpoint.retry_stage,
             RegistrationOutcome::Verified => RegistrationStage::Verified,
             RegistrationOutcome::Rejected => RegistrationStage::Rejected,
@@ -410,12 +443,13 @@ impl RegistrationWorkflow {
     /// clock update invalidates an older write's token. This scopes completion;
     /// it does not prove or perform a storage write.
     pub fn pending_persistence(&self) -> Option<RegistrationCommitToken> {
-        (self.checkpoint.stage == RegistrationStage::Verified).then_some(RegistrationCommitToken {
+        let (checkpoint_time_ms, sequence, context) = self.persistence_binding()?;
+        Some(RegistrationCommitToken {
             attempt: AttemptToken {
-                sequence: self.checkpoint.attempts,
-                context: self.context,
+                sequence,
+                context: *context,
             },
-            checkpoint_time_ms: self.checkpoint.last_time_ms,
+            checkpoint_time_ms,
         })
     }
 
@@ -425,14 +459,25 @@ impl RegistrationWorkflow {
         &mut self,
         token: RegistrationCommitToken,
     ) -> Result<(), RegistrationError> {
-        if self.checkpoint.stage != RegistrationStage::Verified {
+        let Some((checkpoint_time_ms, sequence, context)) = self.persistence_binding() else {
             return Err(RegistrationError::InvalidTransition);
-        }
-        if self.pending_persistence() != Some(token) {
+        };
+        if token.checkpoint_time_ms != checkpoint_time_ms
+            || token.attempt.sequence != sequence
+            || &token.attempt.context != context
+        {
             return Err(RegistrationError::StaleCompletion);
         }
         self.checkpoint.stage = RegistrationStage::Registered;
         Ok(())
+    }
+
+    fn persistence_binding(&self) -> Option<(u64, u32, &[u8; 32])> {
+        (self.checkpoint.stage == RegistrationStage::Verified).then_some((
+            self.checkpoint.last_time_ms,
+            self.checkpoint.attempts,
+            &self.context,
+        ))
     }
 
     fn pending_operation(
@@ -488,6 +533,12 @@ fn allows(stage: RegistrationStage, operation: RegistrationOperation) -> bool {
         ) | (
             RegistrationStage::AwaitingPin,
             RegistrationOperation::SubmitPin
+        ) | (
+            RegistrationStage::AwaitingConsent(
+                RegistrationConsentRequirement::DateOfBirth
+                    | RegistrationConsentRequirement::AppStoreAge
+            ),
+            RegistrationOperation::SubmitConsent
         )
     )
 }

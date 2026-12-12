@@ -660,8 +660,8 @@ pub struct MediaStats {
     #[builder(default)]
     pub video_rtp_completed_timestamp: u32,
     /// Access units that began on the RTP timestamp of the one before them and were told apart by
-    /// the sender's later media time offset: pictures that would otherwise have been discarded as
-    /// late packets of their predecessor.
+    /// a later media time offset or a packet after the preceding marker: pictures that would
+    /// otherwise have been discarded as late packets of their predecessor.
     #[builder(default)]
     pub video_access_units_shared_timestamp: u32,
     /// Partially reassembled FU-A NALs dropped because a fragment's sequence number skipped.

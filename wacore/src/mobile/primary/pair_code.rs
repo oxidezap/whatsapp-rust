@@ -84,50 +84,75 @@ pub fn prepare_primary_hello(
     salt: &[u8; 32],
     iv: &[u8; 16],
 ) -> Result<PrimaryHello, PrimaryLinkError> {
-    if pairing_code.len() > 16 {
-        return Err(PrimaryLinkError::InvalidInput("pairing code"));
+    CompanionPairingCode::parse(pairing_code)?.prepare_primary_hello(
+        wrapped_companion_ephemeral,
+        primary_ephemeral,
+        salt,
+        iv,
+    )
+}
+
+/// Validated eight-character code. Its normalized text is zeroized on drop and
+/// cannot be formatted or serialized through this type.
+pub struct CompanionPairingCode(Zeroizing<String>);
+
+impl CompanionPairingCode {
+    pub fn parse(input: &str) -> Result<Self, PrimaryLinkError> {
+        if input.len() > 16 {
+            return Err(PrimaryLinkError::InvalidInput("pairing code"));
+        }
+        let code = Zeroizing::new(
+            input
+                .chars()
+                .filter(|value| *value != '-')
+                .map(|value| value.to_ascii_uppercase())
+                .collect::<String>(),
+        );
+        if !PairCodeUtils::validate_code(&code) {
+            return Err(PrimaryLinkError::InvalidInput("pairing code"));
+        }
+        Ok(Self(code))
     }
-    let code = Zeroizing::new(
-        pairing_code
-            .chars()
-            .filter(|c| *c != '-')
-            .map(|c| c.to_ascii_uppercase())
-            .collect::<String>(),
-    );
-    const ALPHABET: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTVWXYZ";
-    if code.len() != 8 || !code.bytes().all(|b| ALPHABET.contains(&b)) {
-        return Err(PrimaryLinkError::InvalidInput("pairing code"));
+
+    pub fn prepare_primary_hello(
+        &self,
+        wrapped_companion_ephemeral: &[u8],
+        primary_ephemeral: &KeyPair,
+        salt: &[u8; 32],
+        iv: &[u8; 16],
+    ) -> Result<PrimaryHello, PrimaryLinkError> {
+        let code = &self.0;
+        if primary_ephemeral.private_key.public_key()? != primary_ephemeral.public_key {
+            return Err(PrimaryLinkError::InvalidInput(
+                "ephemeral key-pair mismatch",
+            ));
+        }
+        let companion =
+            PairCodeUtils::decrypt_primary_ephemeral_pub(wrapped_companion_ephemeral, code)
+                .map_err(|_| PrimaryLinkError::Authentication)?;
+        let companion = PublicKey::from_djb_public_key_bytes(&companion)?;
+        let shared_ephemeral = Zeroizing::new(
+            primary_ephemeral
+                .private_key
+                .calculate_agreement(&companion)
+                .map_err(|_| PrimaryLinkError::Authentication)?,
+        );
+        if bool::from(shared_ephemeral.as_ref().ct_eq(&[0; 32])) {
+            return Err(PrimaryLinkError::Authentication);
+        }
+        let key = Zeroizing::new(PairCodeUtils::derive_key(code, salt));
+        let mut ciphertext = [0; 32];
+        ciphertext.copy_from_slice(primary_ephemeral.public_key.public_key_bytes());
+        Aes256Ctr::new((&*key).into(), iv.into()).apply_keystream(&mut ciphertext);
+        let mut wrapped_ephemeral = [0; 80];
+        wrapped_ephemeral[..32].copy_from_slice(salt);
+        wrapped_ephemeral[32..48].copy_from_slice(iv);
+        wrapped_ephemeral[48..].copy_from_slice(&ciphertext);
+        Ok(PrimaryHello {
+            wrapped_ephemeral,
+            shared_ephemeral,
+        })
     }
-    if primary_ephemeral.private_key.public_key()? != primary_ephemeral.public_key {
-        return Err(PrimaryLinkError::InvalidInput(
-            "ephemeral key-pair mismatch",
-        ));
-    }
-    let companion =
-        PairCodeUtils::decrypt_primary_ephemeral_pub(wrapped_companion_ephemeral, &code)
-            .map_err(|_| PrimaryLinkError::Authentication)?;
-    let companion = PublicKey::from_djb_public_key_bytes(&companion)?;
-    let shared_ephemeral = Zeroizing::new(
-        primary_ephemeral
-            .private_key
-            .calculate_agreement(&companion)
-            .map_err(|_| PrimaryLinkError::Authentication)?,
-    );
-    if bool::from(shared_ephemeral.as_ref().ct_eq(&[0; 32])) {
-        return Err(PrimaryLinkError::Authentication);
-    }
-    let key = Zeroizing::new(PairCodeUtils::derive_key(&code, salt));
-    let mut ciphertext = [0; 32];
-    ciphertext.copy_from_slice(primary_ephemeral.public_key.public_key_bytes());
-    Aes256Ctr::new((&*key).into(), iv.into()).apply_keystream(&mut ciphertext);
-    let mut wrapped_ephemeral = [0; 80];
-    wrapped_ephemeral[..32].copy_from_slice(salt);
-    wrapped_ephemeral[32..48].copy_from_slice(iv);
-    wrapped_ephemeral[48..].copy_from_slice(&ciphertext);
-    Ok(PrimaryHello {
-        wrapped_ephemeral,
-        shared_ephemeral,
-    })
 }
 
 #[cfg(test)]

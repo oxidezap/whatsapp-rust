@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use crate::time::Timestamp;
 use serde::Serialize;
 use wacore_binary::Jid;
 
@@ -249,6 +249,14 @@ pub enum CallAction {
         call_creator: Jid,
         screen_share: ScreenShare,
     },
+    /// The sender's microphone state, `mute-state="1"` muted and `"0"` open. The same shape this
+    /// crate sends from `set_muted`.
+    #[wire = "mute_v2"]
+    MuteV2 {
+        call_id: String,
+        call_creator: Jid,
+        muted: bool,
+    },
 }
 
 impl CallAction {
@@ -264,7 +272,8 @@ impl CallAction {
             | Self::RelayLatency { call_id, .. }
             | Self::VideoState { call_id, .. }
             | Self::RaiseHand { call_id, .. }
-            | Self::ScreenShare { call_id, .. } => call_id,
+            | Self::ScreenShare { call_id, .. }
+            | Self::MuteV2 { call_id, .. } => call_id,
             Self::GroupUpdate { update } => &update.call_id,
             Self::EncRekey { rekey } => &rekey.call_id,
             Self::WaitingRoomUpdate { room } => &room.call_id,
@@ -283,7 +292,8 @@ impl CallAction {
             | Self::RelayLatency { call_creator, .. }
             | Self::VideoState { call_creator, .. }
             | Self::RaiseHand { call_creator, .. }
-            | Self::ScreenShare { call_creator, .. } => call_creator,
+            | Self::ScreenShare { call_creator, .. }
+            | Self::MuteV2 { call_creator, .. } => call_creator,
             Self::GroupUpdate { update } => &update.call_creator,
             Self::EncRekey { rekey } => &rekey.call_creator,
             Self::WaitingRoomUpdate { room } => &room.call_creator,
@@ -312,11 +322,31 @@ pub struct IncomingCall {
     /// Server timestamp, absent on mid-call `enc_rekey` stanzas that omit `t`.
     /// Key rotation is ordered by its transaction id and does not need a date.
     #[serde(
-        with = "chrono::serde::ts_seconds_option",
+        with = "crate::time::serde_seconds_option",
         skip_serializing_if = "Option::is_none"
     )]
-    pub timestamp: Option<DateTime<Utc>>,
+    pub timestamp: Option<Timestamp>,
     pub offline: bool,
+    /// The `<offer>` carried `is_call_ended="1"`: the server's record of a call that has already
+    /// ended, not a live one. WA Web routes it as stale and never rings it
+    /// (`WAWebVoipIncomingOfferRoute`).
+    #[builder(default)]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub call_ended: bool,
+    /// Why the already-ended offer ended: the `<offer>`'s `terminate_reason`, or the one on its
+    /// `<terminate_hint>` child when present (WA Web's offer parser reads the hint first).
+    /// `accepted_elsewhere`/`rejected_elsewhere` mean another of this account's devices dealt
+    /// with the call, so ingress surfaces [`CallEndedElsewhere`] instead of a missed call --
+    /// the same outcome the live `<terminate reason=...>` form produces. `None` on a live
+    /// offer and when the server attached no reason.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub terminate_reason: Option<String>,
+    /// Seconds the stanza waited in the server's offline queue: the `<call>`
+    /// wrapper's `e` attribute. WA Web reads it as a time and names the parsed
+    /// value `queuedMs` (`WAWebVoipCallOfferStanzaParser`); it is not a
+    /// timestamp. `None` when absent, which WA Web treats as zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued_secs: Option<u64>,
     pub action: CallAction,
     /// Peer measurements retained as metadata, never as trusted transport destinations.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -371,8 +401,9 @@ pub struct IncomingCall {
 }
 
 /// A call that must NOT ring: surfaced instead of [`IncomingCall`] so a consumer cannot auto-accept
-/// it. Currently this is an offer the server replayed from the offline queue on reconnect (the
-/// `<call>` carried the `offline` attribute) -- the call is long dead (no relay, not connectable).
+/// it. This is an offer that sat in the server's offline queue for 30 s or more (the `<call>` `e`
+/// attribute) -- the call is long dead (no relay, not connectable) --, an offer already marked
+/// `is_call_ended="1"`, or a group `offer_notice` replayed from the offline queue.
 /// Mirrors WA Web's `cancel_call` + `missed_call` path for `offerReceivedWhileOffline`.
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
@@ -380,15 +411,15 @@ pub struct MissedCall {
     pub from: Jid,
     /// The call id (from the `<offer>` action); distinct from the `<call>` stanza id.
     pub call_id: String,
-    #[serde(with = "chrono::serde::ts_seconds")]
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "crate::time::serde_seconds")]
+    pub timestamp: Timestamp,
     pub reason: MissedReason,
 }
 
 impl MissedCall {
     /// Construct a missed-call event. `#[non_exhaustive]` blocks the struct literal cross-crate, so
     /// this is how the high-level crate builds one.
-    pub fn new(from: Jid, call_id: String, timestamp: DateTime<Utc>, reason: MissedReason) -> Self {
+    pub fn new(from: Jid, call_id: String, timestamp: Timestamp, reason: MissedReason) -> Self {
         Self {
             from,
             call_id,
@@ -403,25 +434,34 @@ impl MissedCall {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum MissedReason {
-    /// The offer was replayed from the offline queue on reconnect (server-set `offline` attribute).
+    /// The offer waited in the offline queue for 30 s or more (the `<call>`
+    /// `e` attribute), so it is no longer live; or a group `offer_notice`
+    /// replayed from the offline queue.
     Offline,
     /// A `<terminate>` arrived for an incoming call we never answered (the peer gave up). Mirrors WA
     /// Web's "missed" call-log outcome for an unanswered call.
     Remote,
+    /// The offer arrived already marked ended (`is_call_ended="1"`), so it was never live here,
+    /// and its `terminate_reason` did not say another device dealt with it (that is
+    /// [`CallEndedElsewhere`]).
+    Ended,
 }
 
-/// An incoming call we were ringing for was resolved on ANOTHER of our devices (multi-device): the
-/// caller dismissed this device with a `<terminate reason="accepted_elsewhere"|"rejected_elsewhere">`.
-/// Distinct from [`MissedCall`] (a genuinely unanswered call) so a consumer can render "answered on
-/// another device" instead of a missed call. Mirrors WA Web's AcceptedElsewhere / Rejected outcomes.
+/// An incoming call was resolved on ANOTHER of our devices (multi-device). Two wire forms carry
+/// the same fact: the caller dismisses a device we were ringing on with a
+/// `<terminate reason="accepted_elsewhere"|"rejected_elsewhere">`, or the offer itself arrives
+/// already ended (`is_call_ended="1"`) with that `terminate_reason` -- the record of a call
+/// another device dealt with while this one was offline. Distinct from [`MissedCall`] (a
+/// genuinely unanswered call) so a consumer can render "answered on another device" instead of
+/// a missed call. Mirrors WA Web's AcceptedElsewhere / Rejected outcomes.
 #[derive(Debug, Clone, Serialize)]
 #[non_exhaustive]
 pub struct CallEndedElsewhere {
     pub from: Jid,
     /// The call id (from the `<offer>` action); distinct from the `<call>` stanza id.
     pub call_id: String,
-    #[serde(with = "chrono::serde::ts_seconds")]
-    pub timestamp: DateTime<Utc>,
+    #[serde(with = "crate::time::serde_seconds")]
+    pub timestamp: Timestamp,
     pub outcome: ElsewhereOutcome,
 }
 
@@ -431,7 +471,7 @@ impl CallEndedElsewhere {
     pub fn new(
         from: Jid,
         call_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         outcome: ElsewhereOutcome,
     ) -> Self {
         Self {
@@ -443,7 +483,7 @@ impl CallEndedElsewhere {
     }
 }
 
-/// Which terminal outcome another of our devices reached for a call we were ringing for.
+/// Which terminal outcome another of our devices reached for an incoming call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
@@ -454,7 +494,28 @@ pub enum ElsewhereOutcome {
     Rejected,
 }
 
+/// The first queued time at which an offer no longer rings.
+/// `WAWebVoipIncomingOfferRoute.isFreshIncomingOffer` compares the queued time
+/// against 30 000 ms.
+const STALE_OFFER_QUEUED_SECS: u64 = 30;
+
 impl IncomingCall {
+    /// Whether this offer sat in the offline queue too long to ring. This is
+    /// the queued-time half of WA Web's freshness test; the server's
+    /// `offline` flag alone does not decide it, so an offer replayed a few
+    /// seconds after reconnect still rings there.
+    pub fn queued_too_long(&self) -> bool {
+        self.queued_secs
+            .is_some_and(|secs| secs >= STALE_OFFER_QUEUED_SECS)
+    }
+
+    /// Whether this offer must not ring: the server marked it
+    /// `is_call_ended`, or it waited too long in the offline queue
+    /// ([`Self::queued_too_long`]).
+    pub fn is_stale_offer(&self) -> bool {
+        self.call_ended || self.queued_too_long()
+    }
+
     /// Attach the exact ringing generation to a dispatched offer.
     #[doc(hidden)]
     pub fn set_ringing_generation(&mut self, generation: u64) {
@@ -508,7 +569,7 @@ impl IncomingCall {
     pub fn new_for_test(
         from: Jid,
         stanza_id: String,
-        timestamp: DateTime<Utc>,
+        timestamp: Timestamp,
         action: CallAction,
     ) -> Self {
         Self::builder()

@@ -3,13 +3,15 @@ use async_trait::async_trait;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use wacore::net::TransportFactory;
-use whatsapp_rust_tokio_transport::{BoxedStream, StreamDialer, TokioWebSocketTransportFactory};
+use whatsapp_rust_tokio_transport::{
+    BoxedStream, Connector, StreamDialer, TokioTransportError, TokioWebSocketTransportFactory,
+};
 
 struct RecordingDialer(Arc<Mutex<Vec<(String, u16)>>>);
 
 #[async_trait]
 impl StreamDialer for RecordingDialer {
-    async fn dial(&self, host: &str, port: u16) -> anyhow::Result<BoxedStream> {
+    async fn dial(&self, host: &str, port: u16) -> Result<BoxedStream, TokioTransportError> {
         self.0.lock().unwrap().push((host.into(), port));
         Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "dial sentinel").into())
     }
@@ -27,12 +29,22 @@ async fn url_destinations_and_typed_dial_errors() {
         let factory: Box<dyn TransportFactory> = Box::new(
             TokioWebSocketTransportFactory::new()
                 .with_url(url)
+                .with_connector(Connector::Plain)
                 .with_dialer(RecordingDialer(calls.clone())),
         );
         let error = factory.create_transport().await.err().unwrap();
-        assert_eq!(
-            error.downcast_ref::<std::io::Error>().unwrap().kind(),
-            std::io::ErrorKind::ConnectionRefused
+        let Some(TokioTransportError::Dial(dial)) = error.downcast_ref::<TokioTransportError>()
+        else {
+            panic!("expected dial error: {error}");
+        };
+        let TokioTransportError::Io(io) = dial.as_ref() else {
+            panic!("expected I/O error: {dial}");
+        };
+        assert_eq!(io.kind(), std::io::ErrorKind::ConnectionRefused);
+        assert!(
+            std::error::Error::source(dial.as_ref())
+                .and_then(|source| source.downcast_ref::<std::io::Error>())
+                .is_some()
         );
         assert_eq!(
             *calls.lock().unwrap(),
@@ -64,6 +76,7 @@ async fn invalid_urls_and_origin_never_invoke_the_dialer() {
     }
     let calls = Arc::new(Mutex::new(Vec::new()));
     let factory = TokioWebSocketTransportFactory::new()
+        .with_url("ws://relay.example/ws/chat")
         .with_origin("bad\r\nheader")
         .with_dialer(RecordingDialer(calls.clone()));
     assert!(factory.create_transport().await.is_err());
@@ -74,7 +87,7 @@ struct LocalDialer(std::net::SocketAddr);
 
 #[async_trait]
 impl StreamDialer for LocalDialer {
-    async fn dial(&self, host: &str, port: u16) -> anyhow::Result<BoxedStream> {
+    async fn dial(&self, host: &str, port: u16) -> Result<BoxedStream, TokioTransportError> {
         assert_eq!(host, "relay.example");
         assert_eq!(port, self.0.port());
         Ok(Box::new(tokio::net::TcpStream::connect(self.0).await?))
@@ -128,7 +141,7 @@ impl Drop for DropFlag {
 
 #[async_trait]
 impl StreamDialer for WaitingDialer {
-    async fn dial(&self, _: &str, _: u16) -> anyhow::Result<BoxedStream> {
+    async fn dial(&self, _: &str, _: u16) -> Result<BoxedStream, TokioTransportError> {
         let _stream = tokio::net::TcpStream::connect(self.addr).await?;
         let _flag = DropFlag(self.dropped.clone());
         self.ready.notify_one();
@@ -142,11 +155,13 @@ async fn transport_timeout_cancels_an_in_progress_dial() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let ready = Arc::new(tokio::sync::Notify::new());
-        let factory = TokioWebSocketTransportFactory::new().with_dialer(WaitingDialer {
-            addr: listener.local_addr().unwrap(),
-            ready: ready.clone(),
-            dropped: dropped.clone(),
-        });
+        let factory = TokioWebSocketTransportFactory::new()
+            .with_url("ws://relay.example/ws/chat")
+            .with_dialer(WaitingDialer {
+                addr: listener.local_addr().unwrap(),
+                ready: ready.clone(),
+                dropped: dropped.clone(),
+            });
         let mut connection = Box::pin(factory.create_transport());
         tokio::select! {
             _ = &mut connection => panic!("pending dial completed"),
@@ -186,7 +201,10 @@ async fn failed_upgrade_preserves_source_and_closes_the_stream() {
         };
         let client = async {
             let error = factory.create_transport().await.err().unwrap();
-            assert!(error.downcast_ref::<tokio_websockets::Error>().is_some());
+            assert!(matches!(
+                error.downcast_ref::<TokioTransportError>(),
+                Some(TokioTransportError::Connect(_))
+            ));
         };
         tokio::join!(server, client);
     })

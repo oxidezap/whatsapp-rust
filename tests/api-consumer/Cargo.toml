@@ -15,7 +15,8 @@ resolver = "3"
 default = []
 core = ["dep:anyhow"]
 contracts = []
-sdk = ["dep:whatsapp-rust"]
+sdk-deps = ["dep:whatsapp-rust", "dep:anyhow", "anyhow/std"]
+sdk = ["sdk-deps"]
 native = ["sdk", "whatsapp-rust/tokio-runtime", "dep:tokio", "dep:anyhow", "anyhow/std", "dep:async-channel", "dep:async-trait"]
 native-default = ["native", "whatsapp-rust/default"]
 event-fixtures = ["native", "whatsapp-rust/bench-harness"]
@@ -27,13 +28,14 @@ mobile-transport-native = ["mobile-core", "whatsapp-rust/mobile-transport-native
 voip-control = ["sdk", "whatsapp-rust/voip-control"]
 voip-runtime = ["voip-control", "whatsapp-rust/voip-runtime"]
 voip-mlow = ["voip-control", "whatsapp-rust/voip-mlow"]
-requests = ["sdk"]
+requests = ["sdk-deps"]
 js = ["wacore/js"]
 runtime-execution = ["voip-control", "js", "dep:wasm-bindgen-test"]
 sqlite = ["sdk", "whatsapp-rust/sqlite-storage", "dep:whatsapp-rust-sqlite-storage", "dep:tokio"]
 wasm-execution = ["sqlite", "js", "whatsapp-rust-sqlite-storage/test-util", "dep:getrandom", "dep:rand", "dep:portable-atomic", "dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-test"]
 
 proto-owned-literal = ["sdk"]
+proto-untrusted-owned-view = ["sdk"]
 proto-view-literal = ["sdk"]
 proto-exhaustive-enum = ["sdk"]
 proto-exhaustive-oneof = ["sdk"]
@@ -78,6 +80,7 @@ group-action-exact-pattern = []
 group-action-exhaustive = []
 
 [dependencies]
+waproto = { path = "../../waproto", default-features = false }
 anyhow = { version = "1", default-features = false, optional = true }
 async-trait = { version = "0.1.91", optional = true }
 rand = { version = "0.10", optional = true }
@@ -144,7 +147,7 @@ required-features = ["sdk"]
 [[bin]]
 name = "requests_probe"
 path = "src/requests/size_probe.rs"
-required-features = ["sdk"]
+required-features = ["sdk-deps"]
 
 [[bin]]
 name = "voip_control"

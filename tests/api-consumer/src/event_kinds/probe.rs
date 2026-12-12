@@ -14,6 +14,7 @@ fn disposition(kind: EventKind) -> Option<bool> {
         | PairingQrCode
         | PairingCode
         | PairingCodeRefresh
+        | CompanionCodeRequest
         | QrScannedWithoutMultidevice
         | ClientOutdated
         | UndecryptableMessage
@@ -44,6 +45,7 @@ fn disposition(kind: EventKind) -> Option<bool> {
         | LabelEditUpdate
         | LabelAssociationUpdate
         | LabelSublistUpdate
+        | FullHistorySyncOnDemandResponse
         | HistorySync
         | OfflineSyncPreview
         | OfflineSyncCompleted
@@ -83,7 +85,11 @@ fn disposition(kind: EventKind) -> Option<bool> {
         | FavoritesUpdate
         | StatusPrivacyUpdate
         | ReachoutTimelockUpdate
-        | UnarchiveChatsSettingUpdate => Some(false),
+        | UnarchiveChatsSettingUpdate
+        | ScheduledMessageRevealed
+        | ScheduledMessagePosted
+        | ChatThemeUpdate
+        | NoteEditUpdate => Some(false),
         _ => None,
     }
 }

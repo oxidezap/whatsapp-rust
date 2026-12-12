@@ -28,8 +28,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   PROTOC_VERSION: '3.25.3'
-  SCCACHE_GHA_ENABLED: 'true'
-  RUSTC_WRAPPER: sccache
   CARGO_INCREMENTAL: '0'
 
 jobs:
@@ -53,25 +51,40 @@ jobs:
         uses: taiki-e/install-action@ed67fa35ac944f3a9b33f12c4dd43b6f31a47e20
         with:
           tool: protoc@${{ env.PROTOC_VERSION }}
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba
-      - name: Cache Rust build (registry + target)
-        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32
+      - name: Set nightly cache path
+        run: printf 'MBX_CACHE_DIR=%s/signal-mbx\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      # The mbx action's GitHub backend does not save on schedule events.
+      - name: Cache nightly compiler objects and Cargo downloads
+        uses: actions/cache@v6
         with:
-          cache-targets: 'true'
+          path: |
+            ${{ env.MBX_CACHE_DIR }}
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: signal-mbx-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            signal-mbx-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-signal-durability
+          backend: local
+          incremental: 'false'
       - name: Run deterministic DM and group matrix
         env:
           SIGNAL_CHAOS_SEED: ${{ inputs.seed || '0x51A6DA7AB1E50001' }}
           SIGNAL_CHAOS_SEEDS: ${{ inputs.seeds || '128' }}
           SIGNAL_CHAOS_STEPS: ${{ inputs.steps || '256' }}
         run: >-
-          cargo test -p wacore --lib signal_durability_chaos_nightly --
+          mbx test -p wacore --lib signal_durability_chaos_nightly --
           --ignored --nocapture
       - name: Run abrupt SQLite restart test
         run: >-
-          cargo test -p whatsapp-rust --test signal_durability_sqlite
+          mbx test -p whatsapp-rust --test signal_durability_sqlite
           signal_durability_sqlite_process_restart --
           --ignored --exact --nocapture
+      - name: Trim nightly compiler cache
+        run: mbx gc --max-size 2GiB
       - name: Preserve failed SQLite fixture
         if: failure()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a

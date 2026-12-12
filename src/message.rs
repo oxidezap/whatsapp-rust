@@ -169,6 +169,7 @@ pub(crate) struct ClassifiedMessage {
     pub session_payloads: Vec<EncPayload>,
     pub group_payloads: Vec<EncPayload>,
     pub bot_payloads: Vec<EncPayload>,
+    pub had_custom_handler: bool,
     pub max_sender_retry_count: u8,
     pub decrypt_fail_mode: crate::types::events::DecryptFailMode,
     /// Stanza `recipient` the parser left off `info` (non-own branches); the
@@ -200,6 +201,7 @@ enum MigrationDecryptResult {
     Decrypted,
     /// Server redelivered an already-processed message.
     Duplicate,
+    Deferred,
     /// Migration didn't apply, or applied and the retry still failed; the
     /// caller sends a retry receipt either way.
     ///
@@ -326,6 +328,65 @@ struct DispatchPayload {
     publication: CachedPublication,
 }
 
+#[derive(Clone)]
+enum DispatchPayloads {
+    Inline(Option<DispatchPayload>),
+    Multiple(Vec<DispatchPayload>),
+}
+
+impl Default for DispatchPayloads {
+    fn default() -> Self {
+        Self::Inline(None)
+    }
+}
+
+impl std::ops::Deref for DispatchPayloads {
+    type Target = [DispatchPayload];
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Inline(payload) => payload.as_slice(),
+            Self::Multiple(payloads) => payloads,
+        }
+    }
+}
+
+impl DispatchPayloads {
+    fn iter_mut(&mut self) -> std::slice::IterMut<'_, DispatchPayload> {
+        match self {
+            Self::Inline(payload) => payload.as_mut_slice().iter_mut(),
+            Self::Multiple(payloads) => payloads.iter_mut(),
+        }
+    }
+
+    fn push(&mut self, payload: DispatchPayload) {
+        match self {
+            Self::Inline(inline) => {
+                if let Some(first) = inline.take() {
+                    *self = Self::Multiple(Vec::from([first, payload]));
+                } else {
+                    *inline = Some(payload);
+                }
+            }
+            Self::Multiple(payloads) => payloads.push(payload),
+        }
+    }
+
+    fn prune(&mut self) {
+        match self {
+            Self::Inline(payload) => {
+                if payload
+                    .as_mut()
+                    .is_some_and(|entry| !entry.publication.compact())
+                {
+                    *payload = None;
+                }
+            }
+            Self::Multiple(payloads) => payloads.retain_mut(|entry| entry.publication.compact()),
+        }
+    }
+}
+
 /// The identity this claim's message carries under the alternate PN/LID
 /// spelling, when its stanza spelled both out.
 ///
@@ -338,7 +399,7 @@ type DispatchAlias = Option<DispatchKey>;
 
 #[derive(Clone, Default)]
 pub(crate) struct DispatchClaim {
-    payloads: smallvec::SmallVec<[DispatchPayload; 1]>,
+    payloads: DispatchPayloads,
     alias: DispatchAlias,
 }
 
@@ -383,8 +444,7 @@ impl Drop for PublicationGuard {
 
 impl DispatchClaim {
     fn prune(&mut self) {
-        self.payloads
-            .retain(|payload| payload.publication.compact());
+        self.payloads.prune();
     }
 
     fn has_deliveries(&self) -> bool {
@@ -489,13 +549,12 @@ const TOKEN_ALLOC_BYTES: usize = 2 * size_of::<usize>() + size_of::<AtomicU8>();
 impl wacore::stats::HeapSize for DispatchClaim {
     /// Heap retained beside the table slot: spilled payloads at their
     /// allocated capacity and tracked publication tokens. Completed payloads
-    /// have no token allocation. The inline
-    /// SmallVec slot and the alias identity live in the slot itself and are
-    /// charged with the table.
+    /// have no token allocation. The inline payload and the alias identity
+    /// live in the slot itself and are charged with the table.
     fn heap_bytes(&self) -> usize {
         let mut bytes = 0;
-        if self.payloads.spilled() {
-            bytes += self.payloads.capacity() * size_of::<DispatchPayload>();
+        if let DispatchPayloads::Multiple(payloads) = &self.payloads {
+            bytes += payloads.capacity() * size_of::<DispatchPayload>();
         }
         bytes += self
             .payloads
@@ -543,8 +602,8 @@ impl MessageDispatch {
     /// another protobuf sink (the latter costs an entire encode tree).
     #[inline(never)]
     pub(crate) fn fingerprint_encoded(encoded: &[u8], has_skdm: bool) -> DispatchFingerprint {
-        use buffa::encoding::{Tag, WireType, skip_field_depth};
         use sha2::{Digest, Sha256};
+        use waproto::protobuf::encoding::{Tag, WireType, skip_field_depth};
         if !has_skdm {
             return Self::truncate(Sha256::digest(encoded).into());
         }
@@ -555,7 +614,7 @@ impl MessageDispatch {
             let Ok(tag) = Tag::decode(&mut remaining) else {
                 return Self::truncate(Sha256::digest(encoded).into());
             };
-            if skip_field_depth(tag, &mut remaining, buffa::RECURSION_LIMIT).is_err() {
+            if skip_field_depth(tag, &mut remaining, waproto::protobuf::RECURSION_LIMIT).is_err() {
                 // A malformed encoding cannot justify discarding bytes.
                 return Self::truncate(Sha256::digest(encoded).into());
             }
@@ -757,9 +816,9 @@ fn session_error_reason(e: &SignalProtocolError) -> EncDecryptFailureReason {
         SignalProtocolError::SessionNotFound(_) => EncDecryptFailureReason::NoSession,
         SignalProtocolError::BadMac(_) => EncDecryptFailureReason::BadMac,
         SignalProtocolError::InvalidMessage(_, _) => EncDecryptFailureReason::InvalidMessage,
-        SignalProtocolError::InvalidPreKeyId | SignalProtocolError::InvalidSignedPreKeyId => {
-            EncDecryptFailureReason::UnknownPreKey
-        }
+        SignalProtocolError::InvalidPreKeyId
+        | SignalProtocolError::InvalidSignedPreKeyId
+        | SignalProtocolError::InvalidKyberPreKeyId => EncDecryptFailureReason::UnknownPreKey,
         SignalProtocolError::UntrustedIdentity(_) => EncDecryptFailureReason::UntrustedIdentity,
         other => signal_error_reason(other),
     }

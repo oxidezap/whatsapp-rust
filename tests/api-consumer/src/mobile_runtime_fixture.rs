@@ -99,12 +99,16 @@ struct SuppliedHttp {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl HttpClient for SuppliedHttp {
-    async fn execute(&self, request: HttpRequest) -> anyhow::Result<HttpResponse> {
+    async fn execute(
+        &self,
+        request: HttpRequest,
+    ) -> Result<HttpResponse, whatsapp_rust::http::HttpError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let durable = self
             .backend
             .load()
-            .await?
+            .await
+            .map_err(whatsapp_rust::http::HttpError::adapter)?
             .expect("keys durable before HTTP");
         let binding = durable
             .mobile_session
@@ -115,16 +119,20 @@ impl HttpClient for SuppliedHttp {
                 .registration_checkpoint
                 .as_ref()
                 .expect("durable reservation"),
-        )?;
+        )
+        .map_err(whatsapp_rust::http::HttpError::adapter)?;
         let identity = whatsapp_rust::mobile::RegistrationIdentity::from_public_keys(
             durable.identity_key.public_key.public_key_bytes(),
             durable.noise_key.public_key.public_key_bytes(),
         );
         let restored = whatsapp_rust::mobile::RegistrationWorkflow::restore(
             checkpoint,
-            super::mock_environment(4443)?.binding(),
+            super::mock_environment(4443)
+                .map_err(whatsapp_rust::http::HttpError::adapter)?
+                .binding(),
             identity,
-        )?;
+        )
+        .map_err(whatsapp_rust::http::HttpError::adapter)?;
         assert!(matches!(
             restored.stage(),
             RegistrationStage::OutcomeUnknown { .. }
@@ -159,20 +167,15 @@ impl MobileEphemeralKeyProvider for NoConnectionEntropy {
     }
 }
 
-/// Execute lookup, explicit SMS, verification, in-memory backend reload and session handoff.
-/// Fabricated replies do not establish server acceptance or process-crash persistence.
-pub async fn exercise_durable_registration() -> Result<(), Box<dyn std::error::Error>> {
-    let mut rng = rand::rngs::StdRng::seed_from_u64(773);
+fn supplied_keys(seed: u64) -> Result<MobileDeviceKeys, Box<dyn std::error::Error>> {
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let identity = KeyPair::generate(&mut rng);
     let noise = KeyPair::generate(&mut rng);
     let prekey = KeyPair::generate(&mut rng);
     let signature = identity
         .private_key
         .calculate_signature(&prekey.public_key.serialize(), &mut rng)?;
-    let noise_public = *noise.public_key.public_key_bytes();
-    let identity_public = *identity.public_key.public_key_bytes();
-    let prekey_public = *prekey.public_key.public_key_bytes();
-    let keys = MobileDeviceKeys {
+    Ok(MobileDeviceKeys {
         registration_id: 123,
         noise_key: noise,
         identity_key: identity,
@@ -180,7 +183,17 @@ pub async fn exercise_durable_registration() -> Result<(), Box<dyn std::error::E
         signed_pre_key_id: 1,
         signed_pre_key_signature: signature,
         adv_secret_key: [6; 32],
-    };
+    })
+}
+
+/// Execute lookup, explicit SMS, verification, in-memory backend reload and session handoff.
+/// Fabricated replies do not establish server acceptance or process-crash persistence.
+pub async fn exercise_durable_registration() -> Result<(), Box<dyn std::error::Error>> {
+    let keys = supplied_keys(773)?;
+    let noise_public = *keys.noise_key.public_key.public_key_bytes();
+    let identity_public = *keys.identity_key.public_key.public_key_bytes();
+    let prekey_public = *keys.signed_pre_key.public_key.public_key_bytes();
+    let signature = keys.signed_pre_key_signature;
     let header = RegistrationHeaderProfile::new(
         RegistrationPlatform::Android,
         &RegistrationAppVersion::new(&[2, 26, 1, 7])?,
@@ -360,5 +373,62 @@ pub async fn exercise_durable_registration() -> Result<(), Box<dyn std::error::E
     .with_primary_identity_policy(PrimaryDeviceIdentityPolicy::Omit);
     assert_eq!(session.username(), 99910000001);
     assert!(!session.encode_payload()?.is_empty());
+    Ok(())
+}
+
+pub async fn exercise_native_companion() -> Result<(), Box<dyn std::error::Error>> {
+    use whatsapp_rust::MobileCompanionSession;
+    use whatsapp_rust::wacore::companion_reg::CompanionQrPlatform;
+    use whatsapp_rust::waproto::{codec, whatsapp as wa};
+    let keys = supplied_keys(774)?;
+    let identity = whatsapp_rust::mobile::RegistrationIdentity::from_public_keys(
+        keys.identity_key.public_key.public_key_bytes(),
+        keys.noise_key.public_key.public_key_bytes(),
+    );
+    let profile = MobileLoginProfile::new(
+        MobilePlatform::Android,
+        MobileAppVersion::parse("2.26.1.7")?,
+        MobileDevice::builder()
+            .manufacturer("Synthetic".into())
+            .device("Fixture".into())
+            .os_version("15".into())
+            .os_build_number("fixture".into())
+            .phone_id(INSTALLATION.into())
+            .locale_language("en".into())
+            .locale_country("ZZ".into())
+            .build(),
+    )?;
+    let mut props = wa::DeviceProps::default();
+    props.os = Some("Synthetic Android".into());
+    props.platform_type = Some(wa::device_props::PlatformType::ANDROID_PHONE);
+    let mut version = wa::device_props::AppVersion::default();
+    version.primary = Some(2);
+    version.secondary = Some(26);
+    version.tertiary = Some(1);
+    version.quaternary = Some(7);
+    props.version = whatsapp_rust::waproto::protobuf::MessageField::some(version);
+    let session = MobileCompanionSession::builder()
+        .environment(super::mock_environment(4443)?)
+        .profile(profile)
+        .options(MobileLoginOptions::default())
+        .identity(identity)
+        .device_props(props)
+        .qr_platform(CompanionQrPlatform::ANDROID_PHONE)
+        .prologue(MobileNoisePrologue::new(3))
+        .ephemeral_keys(Arc::new(NoConnectionEntropy))
+        .build()?;
+    let clock: Arc<dyn Clock> = Arc::new(VirtualClock::new(1000, Instant::ZERO)?);
+    let backend = Arc::new(InMemoryBackend::new().with_clock(clock));
+    session.provision(backend.clone(), keys.clone()).await?;
+    let restored = backend.load().await?.expect("durable companion namespace");
+    assert_eq!(
+        restored.mobile_session.as_ref().expect("mobile role").role,
+        wacore::store::StoredMobileRole::Companion
+    );
+    assert!(restored.pn.is_none());
+    let payload = codec::client_payload_decode(&session.encode_payload(&restored)?)?;
+    assert!(payload.device_pairing_data.is_set());
+    assert_eq!(payload.username, None);
+    assert!(session.provision(backend, keys).await.is_err());
     Ok(())
 }

@@ -8,22 +8,24 @@ use crate::MessageRef;
 use crate::appstate_sync::Mutation;
 use crate::client::Client;
 use crate::client::{AppStateDispatchOutcome, fingerprint_id, redact_jid};
-use anyhow::Result;
 use log::debug;
 use thiserror::Error;
 use wacore::appstate::schemas::{self, IndexPart, Schema};
+#[cfg(debug_assertions)]
+use wacore::types::events::app_state::AppStateEventContext;
+#[cfg(not(debug_assertions))]
 use wacore::types::events::{
-    ArchiveUpdate, ClearChatUpdate, ContactRemoved, ContactUpdate, DeleteChatUpdate,
-    DeleteMessageForMeUpdate, Event, LockChatUpdate, MarkChatAsReadUpdate, MuteUpdate, PinUpdate,
-    StarUpdate, UserStatusMuteUpdate,
+    ArchiveUpdate, ClearChatUpdate, ContactUpdate, DeleteChatUpdate, DeleteMessageForMeUpdate,
+    LockChatUpdate, MarkChatAsReadUpdate, MuteUpdate, PinUpdate, StarUpdate, UserStatusMuteUpdate,
 };
+use wacore::types::events::{ContactRemoved, Event};
 use wacore_binary::Jid;
 use waproto::whatsapp as wa;
 
 /// Error returned by app-state (syncd) requests — the shared failure domain of
 /// chat actions ([`ChatActions`]), labels ([`crate::Labels`]) and re-syncs
 /// ([`crate::Client::resync_app_state`]).
-#[derive(Debug, Error)]
+#[derive(Error)]
 #[non_exhaustive]
 pub enum AppStateError {
     /// The mutation arguments are invalid (e.g. a past mute timestamp, a
@@ -36,9 +38,26 @@ pub enum AppStateError {
     /// could be sent or answered.
     #[error("no usable connection for the app-state request")]
     NotConnected,
+    /// The connection captured by a guarded operation has retired. A patch
+    /// already sent on that connection may still have been accepted.
+    #[error("the connection bound to the app-state request has retired")]
+    StaleConnection,
     /// Encoding, key lookup, or sending the app-state patch failed.
     #[error("{0}")]
-    Internal(#[from] anyhow::Error),
+    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl From<crate::client::AppStateSyncFailure> for AppStateError {
+    fn from(error: crate::client::AppStateSyncFailure) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
+impl std::fmt::Debug for AppStateError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 /// WA Web uses `-1` for indefinite mute.
@@ -111,7 +130,7 @@ pub fn message_range<'a>(
             .into_iter()
             .map(|(reference, ts)| {
                 let mut proto = wa::sync_action_value::SyncActionMessage::default();
-                proto.key = buffa::MessageField::some(reference.to_raw_key());
+                proto.key = waproto::protobuf::MessageField::some(reference.to_raw_key());
                 proto.timestamp = Some(ts);
                 proto
             })
@@ -157,7 +176,7 @@ pub(crate) fn dispatch_chat_mutation_outcome(
 }
 
 pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
-    now: impl FnOnce() -> chrono::DateTime<chrono::Utc>,
+    now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
     m: &mut Mutation,
     event_full_sync: bool,
@@ -214,20 +233,40 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
         return AppStateDispatchOutcome::Skipped("missing-jid");
     };
 
+    #[cfg(debug_assertions)]
+    let context = AppStateEventContext {
+        timestamp: time,
+        action_timestamp,
+        from_full_sync: event_full_sync,
+    };
+
+    macro_rules! chat_event {
+        ($event:ident, $method:ident, [$($setter:ident($value:expr)),+], $action:expr) => {{
+            #[cfg(debug_assertions)]
+            {
+                context.$method($($value,)+ $action)
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                Event::$event(
+                    $event::builder()
+                        $(.$setter($value))+
+                        .timestamp(time)
+                        .maybe_action_timestamp(action_timestamp)
+                        .action($action)
+                        .from_full_sync(event_full_sync)
+                        .build(),
+                )
+            }
+        }};
+    }
+
     match kind.as_str() {
         "mute" => {
             if let Some(val) = &mut m.action_value
                 && let Some(act) = val.mute_action.take()
             {
-                event_bus.dispatch(Event::MuteUpdate(
-                    MuteUpdate::builder()
-                        .jid(jid)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
-                ));
+                event_bus.dispatch(chat_event!(MuteUpdate, mute, [jid(jid)], Box::new(act)));
                 AppStateDispatchOutcome::Event("MuteUpdate")
             } else {
                 AppStateDispatchOutcome::Malformed("MuteUpdate")
@@ -237,15 +276,7 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             if let Some(val) = &mut m.action_value
                 && let Some(act) = val.pin_action.take()
             {
-                event_bus.dispatch(Event::PinUpdate(
-                    PinUpdate::builder()
-                        .jid(jid)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
-                ));
+                event_bus.dispatch(chat_event!(PinUpdate, pin, [jid(jid)], Box::new(act)));
                 AppStateDispatchOutcome::Event("PinUpdate")
             } else {
                 AppStateDispatchOutcome::Malformed("PinUpdate")
@@ -255,14 +286,11 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             if let Some(val) = &mut m.action_value
                 && let Some(act) = val.archive_chat_action.take()
             {
-                event_bus.dispatch(Event::ArchiveUpdate(
-                    ArchiveUpdate::builder()
-                        .jid(jid)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    ArchiveUpdate,
+                    archive,
+                    [jid(jid)],
+                    Box::new(act)
                 ));
                 AppStateDispatchOutcome::Event("ArchiveUpdate")
             } else {
@@ -282,17 +310,16 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             if let Some(val) = &mut m.action_value
                 && let Some(act) = val.star_action.take()
             {
-                event_bus.dispatch(Event::StarUpdate(
-                    StarUpdate::builder()
-                        .chat_jid(jid)
-                        .maybe_participant_jid(participant_jid)
-                        .message_id(message_id)
-                        .from_me(from_me)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    StarUpdate,
+                    star,
+                    [
+                        chat_jid(jid),
+                        maybe_participant_jid(participant_jid),
+                        message_id(message_id),
+                        from_me(from_me)
+                    ],
+                    Box::new(act)
                 ));
                 AppStateDispatchOutcome::Event("StarUpdate")
             } else {
@@ -314,14 +341,11 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             if let Some(val) = &mut m.action_value
                 && let Some(act) = val.contact_action.take()
             {
-                event_bus.dispatch(Event::ContactUpdate(
-                    ContactUpdate::builder()
-                        .jid(jid)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    ContactUpdate,
+                    contact,
+                    [jid(jid)],
+                    Box::new(act)
                 ));
                 AppStateDispatchOutcome::Event("ContactUpdate")
             } else {
@@ -332,14 +356,11 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             if let Some(val) = &mut m.action_value
                 && let Some(act) = val.mark_chat_as_read_action.take()
             {
-                event_bus.dispatch(Event::MarkChatAsReadUpdate(
-                    MarkChatAsReadUpdate::builder()
-                        .jid(jid)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    MarkChatAsReadUpdate,
+                    mark_as_read,
+                    [jid(jid)],
+                    Box::new(act)
                 ));
                 AppStateDispatchOutcome::Event("MarkChatAsReadUpdate")
             } else {
@@ -352,15 +373,11 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             {
                 // delete_media is in index[2], not in the proto (which only has messageRange)
                 let delete_media = m.index.get(2).is_none_or(|v| v != "0");
-                event_bus.dispatch(Event::DeleteChatUpdate(
-                    DeleteChatUpdate::builder()
-                        .jid(jid)
-                        .delete_media(delete_media)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    DeleteChatUpdate,
+                    delete_chat,
+                    [jid(jid), delete_media(delete_media)],
+                    Box::new(act)
                 ));
                 AppStateDispatchOutcome::Event("DeleteChatUpdate")
             } else {
@@ -376,16 +393,15 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
                 // builder encodes both as "1"/"0".
                 let delete_starred = m.index.get(2).is_some_and(|v| v == "1");
                 let delete_media = m.index.get(3).is_some_and(|v| v == "1");
-                event_bus.dispatch(Event::ClearChatUpdate(
-                    ClearChatUpdate::builder()
-                        .jid(jid)
-                        .delete_starred(delete_starred)
-                        .delete_media(delete_media)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    ClearChatUpdate,
+                    clear_chat,
+                    [
+                        jid(jid),
+                        delete_starred(delete_starred),
+                        delete_media(delete_media)
+                    ],
+                    Box::new(act)
                 ));
                 AppStateDispatchOutcome::Event("ClearChatUpdate")
             } else {
@@ -398,14 +414,11 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
                 && let Some(act) = val.lock_chat_action.as_option()
                 && act.locked.is_some()
             {
-                event_bus.dispatch(Event::LockChatUpdate(
-                    LockChatUpdate::builder()
-                        .jid(jid)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act.clone()))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    LockChatUpdate,
+                    lock,
+                    [jid(jid)],
+                    Box::new(act.clone())
                 ));
                 AppStateDispatchOutcome::Event("LockChatUpdate")
             } else {
@@ -416,15 +429,11 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             if let Some(val) = &mut m.action_value
                 && let Some(act) = val.user_status_mute_action.take()
             {
-                event_bus.dispatch(Event::UserStatusMuteUpdate(
-                    UserStatusMuteUpdate::builder()
-                        .jid(jid)
-                        .muted(act.muted.unwrap_or(false))
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    UserStatusMuteUpdate,
+                    mute_status,
+                    [jid(jid), muted(act.muted.unwrap_or(false))],
+                    Box::new(act)
                 ));
                 AppStateDispatchOutcome::Event("UserStatusMuteUpdate")
             } else {
@@ -442,17 +451,16 @@ pub(crate) fn dispatch_chat_mutation_outcome_with_clock(
             if let Some(val) = &mut m.action_value
                 && let Some(act) = val.delete_message_for_me_action.take()
             {
-                event_bus.dispatch(Event::DeleteMessageForMeUpdate(
-                    DeleteMessageForMeUpdate::builder()
-                        .chat_jid(jid)
-                        .maybe_participant_jid(participant_jid)
-                        .message_id(message_id)
-                        .from_me(from_me)
-                        .timestamp(time)
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(act))
-                        .from_full_sync(event_full_sync)
-                        .build(),
+                event_bus.dispatch(chat_event!(
+                    DeleteMessageForMeUpdate,
+                    delete_message_for_me,
+                    [
+                        chat_jid(jid),
+                        maybe_participant_jid(participant_jid),
+                        message_id(message_id),
+                        from_me(from_me)
+                    ],
+                    Box::new(act)
                 ));
                 AppStateDispatchOutcome::Event("DeleteMessageForMeUpdate")
             } else {
@@ -524,18 +532,18 @@ fn is_valid_contact_id(jid: &Jid) -> bool {
     jid.is_pn() && jid.device == 0
 }
 
-pub(crate) fn build_action_index(schema: &Schema, args: &[&str]) -> Result<Vec<u8>> {
+pub(crate) fn build_action_index(schema: &Schema, args: &[&str]) -> Result<Vec<u8>, AppStateError> {
     let non_literal = schema
         .index_parts
         .iter()
         .filter(|p| !matches!(p, IndexPart::Literal { .. }))
         .count();
     if args.len() != non_literal {
-        anyhow::bail!(
+        return Err(AppStateError::InvalidRequest(format!(
             "index args for action '{}': expected {non_literal}, got {}",
             schema.name,
             args.len()
-        );
+        )));
     }
     let mut parts: Vec<&str> = Vec::with_capacity(schema.index_parts.len());
     let mut it = args.iter();
@@ -545,7 +553,68 @@ pub(crate) fn build_action_index(schema: &Schema, args: &[&str]) -> Result<Vec<u
             _ => parts.push(it.next().expect("arg count checked above")),
         }
     }
-    Ok(serde_json::to_vec(&parts)?)
+    serde_json::to_vec(&parts).map_err(|e| AppStateError::Internal(Box::new(e)))
+}
+
+/// The claim preamble shared by the single-key `Set` dispatchers (quick
+/// replies, stickers, notes): operation and command gate, the index id, and
+/// the mutation timestamp conversion.
+pub(crate) enum IndexedSetClaim<'a> {
+    /// Not a `Set` for any command this dispatcher owns.
+    Unclaimed,
+    /// The command matched but the index carries no usable id.
+    Skipped(&'static str),
+    Claimed {
+        /// The matched command (`index[0]`).
+        command: &'a str,
+        /// The index id, owned because the dispatch branch must release the
+        /// borrow on the mutation to take its action value.
+        id: String,
+        /// The wire timestamp when carried and representable, the
+        /// dispatcher's clock otherwise. Absence must not read as the epoch.
+        timestamp: wacore::time::Timestamp,
+        /// The wire timestamp converted without a fallback: `None` when
+        /// absent or unrepresentable, explicit zero stays `Some` epoch.
+        action_timestamp: Option<wacore::time::Timestamp>,
+    },
+}
+
+pub(crate) fn claim_indexed_set_mutation<'a>(
+    m: &'a Mutation,
+    commands: &[&str],
+    missing_reason: &'static str,
+    missing_log: &'static str,
+    now: impl FnOnce() -> wacore::time::Timestamp,
+) -> IndexedSetClaim<'a> {
+    if m.operation != wa::syncd_mutation::SyncdOperation::Set {
+        return IndexedSetClaim::Unclaimed;
+    }
+    let Some(command) = m
+        .index
+        .first()
+        .map(String::as_str)
+        .filter(|c| commands.contains(c))
+    else {
+        return IndexedSetClaim::Unclaimed;
+    };
+    // An empty id addresses nothing, and WA Web's own handlers reject it, so
+    // it is the missing case rather than a claimable key.
+    let Some(id) = m.index.get(1).filter(|id| !id.is_empty()).cloned() else {
+        log::warn!("{}", missing_log);
+        return IndexedSetClaim::Skipped(missing_reason);
+    };
+    let action_timestamp = m
+        .action_value
+        .as_ref()
+        .and_then(|v| v.timestamp)
+        .and_then(wacore::time::from_millis);
+    let timestamp = action_timestamp.unwrap_or_else(now);
+    IndexedSetClaim::Claimed {
+        command,
+        id,
+        timestamp,
+        action_timestamp,
+    }
 }
 
 /// Access via `client.chat_actions()`.
@@ -657,7 +726,7 @@ impl<'a> ChatActions<'a> {
         );
         let value = {
             let mut proto = wa::SyncActionValue::default();
-            proto.mark_chat_as_read_action = buffa::MessageField::some({
+            proto.mark_chat_as_read_action = waproto::protobuf::MessageField::some({
                 let mut proto = wa::sync_action_value::MarkChatAsReadAction::default();
                 proto.read = Some(read);
                 proto.message_range = message_range.into();
@@ -682,7 +751,7 @@ impl<'a> ChatActions<'a> {
         let delete_media_str = if delete_media { "1" } else { "0" };
         let value = {
             let mut proto = wa::SyncActionValue::default();
-            proto.delete_chat_action = buffa::MessageField::some({
+            proto.delete_chat_action = waproto::protobuf::MessageField::some({
                 let mut proto = wa::sync_action_value::DeleteChatAction::default();
                 proto.message_range = message_range.into();
                 proto
@@ -751,7 +820,7 @@ impl<'a> ChatActions<'a> {
         let delete_media_str = bool_str(options.media == MediaDeletion::Delete);
         let value = {
             let mut proto = wa::SyncActionValue::default();
-            proto.clear_chat_action = buffa::MessageField::some({
+            proto.clear_chat_action = waproto::protobuf::MessageField::some({
                 let mut proto = wa::sync_action_value::ClearChatAction::default();
                 proto.message_range = message_range.into();
                 proto
@@ -775,7 +844,7 @@ impl<'a> ChatActions<'a> {
         debug!("Setting userStatusMute for {} -> {muted}", redact_jid(jid));
         let value = {
             let mut proto = wa::SyncActionValue::default();
-            proto.user_status_mute_action = buffa::MessageField::some({
+            proto.user_status_mute_action = waproto::protobuf::MessageField::some({
                 let mut proto = wa::sync_action_value::UserStatusMuteAction::default();
                 proto.muted = Some(muted);
                 proto
@@ -799,7 +868,7 @@ impl<'a> ChatActions<'a> {
         let (chat, participant) = message_key_owned(target);
         let value = {
             let mut proto = wa::SyncActionValue::default();
-            proto.delete_message_for_me_action = buffa::MessageField::some({
+            proto.delete_message_for_me_action = waproto::protobuf::MessageField::some({
                 let mut proto = wa::sync_action_value::DeleteMessageForMeAction::default();
                 proto.delete_media = Some(delete_media);
                 proto.message_timestamp = message_timestamp;
@@ -847,7 +916,7 @@ impl<'a> ChatActions<'a> {
         debug!("Saving contact {}", redact_jid(jid));
         let value = {
             let mut proto = wa::SyncActionValue::default();
-            proto.contact_action = buffa::MessageField::some({
+            proto.contact_action = waproto::protobuf::MessageField::some({
                 let mut proto = wa::sync_action_value::ContactAction::default();
                 proto.full_name = full_name;
                 proto.first_name = first_name;
@@ -886,8 +955,9 @@ impl<'a> ChatActions<'a> {
         debug!("Removing contact {}", redact_jid(jid));
         let value = {
             let mut proto = wa::SyncActionValue::default();
-            proto.contact_action =
-                buffa::MessageField::some(wa::sync_action_value::ContactAction::default());
+            proto.contact_action = waproto::protobuf::MessageField::some(
+                wa::sync_action_value::ContactAction::default(),
+            );
             proto.timestamp = Some(self.client.runtime.wall_time_millis());
             proto
         };
@@ -905,7 +975,7 @@ impl<'a> ChatActions<'a> {
     ) -> Result<(), AppStateError> {
         let value = {
             let mut proto = wa::SyncActionValue::default();
-            proto.archive_chat_action = buffa::MessageField::some({
+            proto.archive_chat_action = waproto::protobuf::MessageField::some({
                 let mut proto = wa::sync_action_value::ArchiveChatAction::default();
                 proto.archived = Some(archived);
                 proto.message_range = message_range.into();
@@ -923,7 +993,7 @@ impl<'a> ChatActions<'a> {
     async fn send_pin_mutation(&self, jid: &Jid, pinned: bool) -> Result<(), AppStateError> {
         let value = {
             let mut proto = wa::SyncActionValue::default();
-            proto.pin_action = buffa::MessageField::some({
+            proto.pin_action = waproto::protobuf::MessageField::some({
                 let mut proto = wa::sync_action_value::PinAction::default();
                 proto.pinned = Some(pinned);
                 proto
@@ -951,7 +1021,7 @@ impl<'a> ChatActions<'a> {
         };
         let value = {
             let mut proto = wa::SyncActionValue::default();
-            proto.mute_action = buffa::MessageField::some({
+            proto.mute_action = waproto::protobuf::MessageField::some({
                 let mut proto = wa::sync_action_value::MuteAction::default();
                 proto.muted = Some(muted);
                 proto.mute_end_timestamp = mute_end;
@@ -969,7 +1039,7 @@ impl<'a> ChatActions<'a> {
     async fn send_lock_mutation(&self, jid: &Jid, locked: bool) -> Result<(), AppStateError> {
         let value = {
             let mut proto = wa::SyncActionValue::default();
-            proto.lock_chat_action = buffa::MessageField::some({
+            proto.lock_chat_action = waproto::protobuf::MessageField::some({
                 let mut proto = wa::sync_action_value::LockChatAction::default();
                 proto.locked = Some(locked);
                 proto
@@ -991,7 +1061,7 @@ impl<'a> ChatActions<'a> {
         let (chat, participant) = message_key_owned(target);
         let value = {
             let mut proto = wa::SyncActionValue::default();
-            proto.star_action = buffa::MessageField::some({
+            proto.star_action = waproto::protobuf::MessageField::some({
                 let mut proto = wa::sync_action_value::StarAction::default();
                 proto.starred = Some(starred);
                 proto
@@ -1020,8 +1090,7 @@ impl Client {
     }
 
     /// Encode a single app-state mutation (stamped with the action schema
-    /// `version`) and send it as a patch on `collection`. Shared by the
-    /// chat-action and label features.
+    /// `version`) and send it as a patch on `collection` for chat actions.
     pub(crate) async fn send_app_state_mutation(
         &self,
         collection: &str,
@@ -1030,32 +1099,99 @@ impl Client {
         version: i32,
         operation: wa::syncd_mutation::SyncdOperation,
     ) -> Result<(), AppStateError> {
+        self.send_app_state_mutation_in_scope(collection, index, value, version, operation, None)
+            .await
+            .map(|_| ())
+    }
+
+    pub(crate) async fn send_app_state_mutation_in_scope(
+        &self,
+        collection: &str,
+        index: &[u8],
+        value: &wa::SyncActionValue,
+        version: i32,
+        operation: wa::syncd_mutation::SyncdOperation,
+        guard: Option<&crate::client::BoundConnection<'_>>,
+    ) -> Result<crate::client::PatchSendOutcome, AppStateError> {
+        if let Some(guard) = guard {
+            guard
+                .ensure_current()
+                .map_err(|_| AppStateError::StaleConnection)?;
+        }
+        let mutations = self
+            .encode_app_state_mutations(std::iter::once((index, value, version, operation)))
+            .await;
+        if let Some(guard) = guard {
+            guard
+                .ensure_current()
+                .map_err(|_| AppStateError::StaleConnection)?;
+        }
+        let mutations = mutations?;
+        self.send_encoded_app_state_mutations(collection, mutations, guard)
+            .await
+    }
+
+    pub(crate) async fn encode_app_state_mutations<'a>(
+        &self,
+        actions: impl ExactSizeIterator<
+            Item = (
+                &'a [u8],
+                &'a wa::SyncActionValue,
+                i32,
+                wa::syncd_mutation::SyncdOperation,
+            ),
+        > + Send,
+    ) -> Result<Vec<wa::SyncdMutation>, AppStateError> {
         use rand::Rng;
         use wacore::appstate::encode::encode_record;
-
         let proc = self.get_app_state_processor();
         let key_id = proc
             .backend
             .get_latest_sync_key_id()
             .await
-            .map_err(|e| anyhow::anyhow!(e))?
+            .map_err(|e| AppStateError::Internal(Box::new(e)))?
             .ok_or_else(|| {
                 AppStateError::InvalidRequest("no app state sync key available".into())
             })?;
         let keys = proc
             .get_app_state_key(&key_id)
             .await
-            .map_err(|e| AppStateError::Internal(e.into()))?;
+            .map_err(|e| AppStateError::Internal(Box::new(e)))?;
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let mut mutations = Vec::with_capacity(actions.len());
+        for (index, value, version, operation) in actions {
+            let mut iv = [0u8; 16];
+            rng.fill_bytes(&mut iv);
+            let (mutation, _) =
+                encode_record(operation, index, value, &keys, &key_id, &iv, version);
+            mutations.push(mutation);
+        }
+        Ok(mutations)
+    }
 
-        let mut iv = [0u8; 16];
-        rand::make_rng::<rand::rngs::StdRng>().fill_bytes(&mut iv);
-
-        let (mutation, _) = encode_record(operation, index, value, &keys, &key_id, &iv, version);
-
-        // This cold metadata transaction must not expose its recovery future's
-        // nested layout through every public action and downstream host.
-        Box::pin(self.send_app_state_patch(collection, vec![mutation])).await?;
-        Ok(())
+    pub(crate) async fn send_encoded_app_state_mutations(
+        &self,
+        collection: &str,
+        mutations: Vec<wa::SyncdMutation>,
+        guard: Option<&crate::client::BoundConnection<'_>>,
+    ) -> Result<crate::client::PatchSendOutcome, AppStateError> {
+        // Keep the metadata transaction out of public action future layouts.
+        let result =
+            Box::pin(self.send_app_state_patch_in_scope(collection, mutations, guard)).await;
+        match result {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                if guard.is_some() && error.is_stale_connection() {
+                    return Err(AppStateError::StaleConnection);
+                }
+                if let Some(guard) = guard {
+                    guard
+                        .ensure_current()
+                        .map_err(|_| AppStateError::StaleConnection)?;
+                }
+                Err(error.into())
+            }
+        }
     }
 
     /// Send any app-state (syncd) `Set` action, driven by a generated
@@ -1694,7 +1830,7 @@ mod registry_tests {
             operation: wa::syncd_mutation::SyncdOperation::SET,
             action_value: Some({
                 let mut proto = wa::SyncActionValue::default();
-                proto.contact_action = buffa::MessageField::some({
+                proto.contact_action = waproto::protobuf::MessageField::some({
                     let mut proto = wa::sync_action_value::ContactAction::default();
                     proto.full_name = Some("Alex Doe".into());
                     proto
@@ -1768,7 +1904,7 @@ mod registry_tests {
                 operation: wa::syncd_mutation::SyncdOperation::SET,
                 action_value: Some({
                     let mut proto = wa::SyncActionValue::default();
-                    proto.lock_chat_action = buffa::MessageField::some({
+                    proto.lock_chat_action = waproto::protobuf::MessageField::some({
                         let mut proto = wa::sync_action_value::LockChatAction::default();
                         proto.locked = Some(locked);
                         proto
@@ -1823,7 +1959,7 @@ mod registry_tests {
                     operation: wa::syncd_mutation::SyncdOperation::SET,
                     action_value: Some({
                         let mut value = wa::SyncActionValue::default();
-                        value.lock_chat_action = buffa::MessageField::some(
+                        value.lock_chat_action = waproto::protobuf::MessageField::some(
                             wa::sync_action_value::LockChatAction::default(),
                         );
                         value
@@ -1853,38 +1989,43 @@ mod registry_tests {
                 proto
             }),
         };
-        let range = || buffa::MessageField::some(message_range(1_700_000_000_000, None, vec![]));
+        let range = || {
+            waproto::protobuf::MessageField::some(message_range(1_700_000_000_000, None, vec![]))
+        };
         let message_key = ["120363000000000042@g.us", "MSGID", "0", CHAT];
         vec![
             set(&["mute", CHAT], {
                 let mut proto = wa::SyncActionValue::default();
-                proto.mute_action = buffa::MessageField::some(sav::MuteAction::default());
+                proto.mute_action =
+                    waproto::protobuf::MessageField::some(sav::MuteAction::default());
                 proto
             }),
             set(&["pin_v1", CHAT], {
                 let mut proto = wa::SyncActionValue::default();
-                proto.pin_action = buffa::MessageField::some(sav::PinAction::default());
+                proto.pin_action = waproto::protobuf::MessageField::some(sav::PinAction::default());
                 proto
             }),
             set(&["pin", CHAT], {
                 let mut proto = wa::SyncActionValue::default();
-                proto.pin_action = buffa::MessageField::some(sav::PinAction::default());
+                proto.pin_action = waproto::protobuf::MessageField::some(sav::PinAction::default());
                 proto
             }),
             set(&["archive", CHAT], {
                 let mut proto = wa::SyncActionValue::default();
                 proto.archive_chat_action =
-                    buffa::MessageField::some(sav::ArchiveChatAction::default());
+                    waproto::protobuf::MessageField::some(sav::ArchiveChatAction::default());
                 proto
             }),
             set(&[&["star"][..], &message_key].concat(), {
                 let mut proto = wa::SyncActionValue::default();
-                proto.star_action = buffa::MessageField::some(sav::StarAction::default());
+                proto.star_action =
+                    waproto::protobuf::MessageField::some(sav::StarAction::default());
                 proto
             }),
             set(&["contact", CHAT], {
                 let mut proto = wa::SyncActionValue::default();
-                proto.contact_action = buffa::MessageField::some(sav::ContactAction::default());
+                proto.contact_action =
+                    waproto::protobuf::MessageField::some(sav::ContactAction::default());
                 proto
             }),
             Mutation {
@@ -1894,18 +2035,18 @@ mod registry_tests {
             set(&["markChatAsRead", CHAT], {
                 let mut proto = wa::SyncActionValue::default();
                 proto.mark_chat_as_read_action =
-                    buffa::MessageField::some(sav::MarkChatAsReadAction::default());
+                    waproto::protobuf::MessageField::some(sav::MarkChatAsReadAction::default());
                 proto
             }),
             set(&["mark_chat_as_read", CHAT], {
                 let mut proto = wa::SyncActionValue::default();
                 proto.mark_chat_as_read_action =
-                    buffa::MessageField::some(sav::MarkChatAsReadAction::default());
+                    waproto::protobuf::MessageField::some(sav::MarkChatAsReadAction::default());
                 proto
             }),
             set(&["deleteChat", CHAT, "1"], {
                 let mut proto = wa::SyncActionValue::default();
-                proto.delete_chat_action = buffa::MessageField::some({
+                proto.delete_chat_action = waproto::protobuf::MessageField::some({
                     let mut proto = sav::DeleteChatAction::default();
                     proto.message_range = range();
                     proto
@@ -1914,7 +2055,7 @@ mod registry_tests {
             }),
             set(&["clearChat", CHAT, "0", "1"], {
                 let mut proto = wa::SyncActionValue::default();
-                proto.clear_chat_action = buffa::MessageField::some({
+                proto.clear_chat_action = waproto::protobuf::MessageField::some({
                     let mut proto = sav::ClearChatAction::default();
                     proto.message_range = range();
                     proto
@@ -1923,7 +2064,7 @@ mod registry_tests {
             }),
             set(&["lock", CHAT], {
                 let mut proto = wa::SyncActionValue::default();
-                proto.lock_chat_action = buffa::MessageField::some({
+                proto.lock_chat_action = waproto::protobuf::MessageField::some({
                     let mut action = sav::LockChatAction::default();
                     action.locked = Some(true);
                     action
@@ -1933,13 +2074,13 @@ mod registry_tests {
             set(&["userStatusMute", CHAT], {
                 let mut proto = wa::SyncActionValue::default();
                 proto.user_status_mute_action =
-                    buffa::MessageField::some(sav::UserStatusMuteAction::default());
+                    waproto::protobuf::MessageField::some(sav::UserStatusMuteAction::default());
                 proto
             }),
             set(&[&["deleteMessageForMe"][..], &message_key].concat(), {
                 let mut proto = wa::SyncActionValue::default();
                 proto.delete_message_for_me_action =
-                    buffa::MessageField::some(sav::DeleteMessageForMeAction::default());
+                    waproto::protobuf::MessageField::some(sav::DeleteMessageForMeAction::default());
                 proto
             }),
         ]
@@ -1948,8 +2089,8 @@ mod registry_tests {
     /// An event's name, `timestamp` and `action_timestamp`.
     type Stamps = (
         &'static str,
-        chrono::DateTime<chrono::Utc>,
-        Option<chrono::DateTime<chrono::Utc>>,
+        wacore::time::Timestamp,
+        Option<wacore::time::Timestamp>,
     );
 
     /// The timestamps of every event the mutations dispatch.
@@ -2004,12 +2145,12 @@ mod registry_tests {
     #[test]
     fn a_missing_timestamp_is_absent_on_every_chat_event() {
         for (event, timestamp, action_timestamp) in dispatched_timestamps(None) {
-            assert_eq!(timestamp, chrono::DateTime::UNIX_EPOCH, "{event}");
+            assert_eq!(timestamp, wacore::time::Timestamp::UNIX_EPOCH, "{event}");
             assert_eq!(action_timestamp, None, "{event}");
         }
     }
 
-    /// A timestamp `DateTime` cannot hold is no more an instant than a missing
+    /// A timestamp `Timestamp` cannot hold is no more an instant than a missing
     /// one, whatever `timestamp` falls back to.
     #[test]
     fn an_out_of_range_timestamp_is_absent_on_every_chat_event() {

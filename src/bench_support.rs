@@ -64,7 +64,7 @@ struct SinkTransport;
 
 #[async_trait::async_trait]
 impl Transport for SinkTransport {
-    async fn send(&self, _data: bytes::Bytes) -> Result<(), anyhow::Error> {
+    async fn send(&self, _data: bytes::Bytes) -> Result<(), crate::transport::TransportError> {
         Ok(())
     }
 
@@ -77,7 +77,10 @@ struct SinkTransportFactory;
 impl TransportFactory for SinkTransportFactory {
     async fn create_transport(
         &self,
-    ) -> Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>), anyhow::Error> {
+    ) -> Result<
+        (Arc<dyn Transport>, async_channel::Receiver<TransportEvent>),
+        crate::transport::TransportError,
+    > {
         let (_tx, rx) = async_channel::bounded(1);
         Ok((Arc::new(SinkTransport), rx))
     }
@@ -87,7 +90,7 @@ struct NoopHttpClient;
 
 #[async_trait::async_trait]
 impl HttpClient for NoopHttpClient {
-    async fn execute(&self, _request: HttpRequest) -> Result<HttpResponse, anyhow::Error> {
+    async fn execute(&self, _request: HttpRequest) -> Result<HttpResponse, crate::http::HttpError> {
         Ok(HttpResponse::new(200, Vec::new()))
     }
 }
@@ -622,6 +625,9 @@ pub struct DmSendHarness {
     runtime: tokio::runtime::Runtime,
     client: Arc<Client>,
     to: Jid,
+    to_string: String,
+    quoted_message: wa::Message,
+    edit_target_id: crate::MessageId,
 }
 
 impl DmSendHarness {
@@ -631,10 +637,16 @@ impl DmSendHarness {
             .build()
             .expect("current-thread runtime");
         let (client, to) = runtime.block_on(build_dm_fixture(peer_devices, addressing));
+        let to_string = to.to_string();
+        let quoted_message = wa::Message::text("ping");
+        let edit_target_id = crate::MessageId::new("3EB0123456789ABCDEF0").expect("valid id");
         Self {
             runtime,
             client,
             to,
+            to_string,
+            quoted_message,
+            edit_target_id,
         }
     }
 
@@ -646,6 +658,41 @@ impl DmSendHarness {
                 .send_message(self.to.clone(), wa::Message::text("bench"))
                 .await
                 .expect("offline DM send must reach the sink");
+        });
+    }
+
+    /// One warm DM reply quoting a received message, measuring the exact callback-to-send path:
+    /// context building, quoted context info generation, and dispatch through `client.send()`.
+    pub fn warm_reply_quoting(&self) {
+        self.runtime.block_on(async {
+            let quote = wacore::proto_helpers::build_quote_context(
+                "3EB0123456789ABCDEF0",
+                &self.to_string,
+                &self.quoted_message,
+            );
+            self.client
+                .send(crate::SendRequest::new(
+                    &self.to,
+                    wa::Message::text_with_context("pong", quote),
+                ))
+                .await
+                .expect("offline DM reply must reach the sink");
+        });
+    }
+
+    /// One warm DM message edit, measuring the protocol message wrap,
+    /// cryptographic recipient packaging, and dispatch through `client.edit_message()`.
+    pub fn warm_edit(&self) {
+        self.runtime.block_on(async {
+            let target = crate::MessageRef::new(&self.to, self.edit_target_id.clone(), None, true)
+                .expect("valid target");
+            self.client
+                .edit_message(crate::EditRequest::new(
+                    target,
+                    wa::Message::text("edited bench content"),
+                ))
+                .await
+                .expect("offline DM edit must reach the sink");
         });
     }
 
@@ -941,6 +988,32 @@ impl ReceiveHarness {
                 .flush(&*self.client.runtime, std::time::Duration::from_secs(5))
                 .await;
         })
+    }
+
+    /// Let the coalesced Signal-cache flush armed by the previous receive run
+    /// to completion, outside any measured region.
+    ///
+    /// Every successful receive arms the 25 ms flush worker. On this
+    /// current-thread runtime that worker only runs inside a later `block_on`,
+    /// so whether its flush lands in the next measured [`Self::receive`]
+    /// depends on how much real time passed in between. Call this from a
+    /// benchmark's untimed input setup, after building the stanza, so every
+    /// measured receive starts with the worker idle: it still pays to arm a
+    /// new worker, but never the previous receive's flush.
+    pub fn settle_signal_flush(&self) {
+        self.runtime
+            .block_on(settle_signal_flush_worker(&self.client));
+        // The settled flush frees many small chunks into glibc's fastbins, and
+        // glibc only merges them (`malloc_consolidate`) and sorts the merged
+        // chunks into bins on the next request too large for the small bins.
+        // Without this, that request is the measured receive's spawn of a new
+        // flush worker, which then pays for cleaning up the previous flush's
+        // garbage: up to +250 µs on `dm_receive` under the MALLOC_* settings
+        // pinned in the CodSpeed workflow. A 100 KiB request is above the
+        // small-bin and tcache limits, below the 128 KiB mmap threshold, and
+        // matches no free chunk exactly, so glibc consolidates and walks the
+        // whole unsorted bin here, outside the measured region.
+        drop(std::hint::black_box(Vec::<u8>::with_capacity(100 * 1024)));
     }
 
     /// Receive a burst of stanzas within a single runtime entry (`block_on`),
@@ -1856,8 +1929,8 @@ impl InboundQueueHarness {
     /// The receiver deliberately never polls. Admission must finish without it.
     pub fn saturate(&self) -> usize {
         let budgets = crate::inbound_queue::QueueBudgets::default();
-        let (queue_tx, rx) = async_channel::bounded(crate::inbound_queue::CHAT_QUEUE_ITEMS);
-        let rx = crate::inbound_queue::DrainingReceiver(rx);
+        let (queue_tx, rx) =
+            crate::inbound_queue::ChatQueueSender::bounded(crate::inbound_queue::CHAT_QUEUE_ITEMS);
         let lane = ChatLane {
             generation: 0,
             queue_tx,
@@ -1866,14 +1939,18 @@ impl InboundQueueHarness {
             byte_budget: Arc::new(crate::inbound_queue::ByteBudget::new(
                 crate::inbound_queue::CHAT_BYTES,
             )),
-            global_budget: Arc::clone(&budgets.chat),
-            work: Arc::clone(&budgets.work),
         };
+        let enqueue = lane
+            .enqueue_lock
+            .try_lock()
+            .expect("exclusive benchmark enqueue");
         let accepted = self
             .nodes
             .iter()
             .filter(|node| {
                 lane.try_enqueue_scoped(
+                    &budgets,
+                    &enqueue,
                     Arc::clone(node),
                     wacore::runtime::ShutdownSignal::never(),
                     None,

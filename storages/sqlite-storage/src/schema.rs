@@ -23,6 +23,8 @@ diesel::table! {
         name -> Text,
         state_data -> Binary,
         device_id -> Integer,
+        label_version -> Nullable<BigInt>,
+        label_flags -> Nullable<Integer>,
     }
 }
 
@@ -62,31 +64,7 @@ diesel::table! {
         id -> Integer,
         lid -> Text,
         pn -> Text,
-        registration_id -> Integer,
-        noise_key -> Binary,
-        identity_key -> Binary,
-        signed_pre_key -> Binary,
-        signed_pre_key_id -> Integer,
-        signed_pre_key_signature -> Binary,
-        adv_secret_key -> Binary,
-        account -> Nullable<Binary>,
         push_name -> Text,
-        app_version_primary -> Integer,
-        app_version_secondary -> Integer,
-        app_version_tertiary -> BigInt,
-        app_version_last_fetched_ms -> BigInt,
-        edge_routing_info -> Nullable<Binary>,
-        props_hash -> Nullable<Text>,
-        next_pre_key_id -> Integer,
-        nct_salt -> Nullable<Binary>,
-        server_has_prekeys -> Bool,
-        server_cert_chain -> Nullable<Binary>,
-        login_counter -> Integer,
-        first_unupload_pre_key_id -> Integer,
-        lid_migrated -> Bool,
-        last_signed_pre_key_rotation_ms -> BigInt,
-        read_receipts_disabled -> Bool,
-        server_client_expiration -> Nullable<Text>,
         status_privacy -> Nullable<Binary>,
         mobile_session_binding -> Nullable<Binary>,
     }
@@ -108,6 +86,28 @@ diesel::table! {
         learning_source -> Text,
         updated_at -> BigInt,
         device_id -> Integer,
+    }
+}
+
+diesel::table! {
+    kyber_prekeys (id, device_id) {
+        id -> Integer,
+        record -> Binary,
+        last_resort -> Bool,
+        uploaded -> Bool,
+        created_at -> BigInt,
+        device_id -> Integer,
+    }
+}
+
+diesel::table! {
+    kyber_state (device_id) {
+        device_id -> Integer,
+        next_key_id -> Integer,
+        migrated -> Bool,
+        set_start -> Nullable<Integer>,
+        set_max_keys -> Nullable<Integer>,
+        set_batch -> Nullable<Integer>,
     }
 }
 
@@ -198,6 +198,18 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    wasa_active_roots (device_id, bot_jid) {
+        device_id -> Integer,
+        bot_jid -> Text,
+        root_id -> Nullable<Text>,
+        sender_jid -> Nullable<Text>,
+        epoch -> Nullable<BigInt>,
+        live_ts -> Nullable<BigInt>,
+        root_history -> Text,
+    }
+}
+
 diesel::allow_tables_to_appear_in_same_query!(
     app_state_keys,
     app_state_mutation_macs,
@@ -207,6 +219,8 @@ diesel::allow_tables_to_appear_in_same_query!(
     device_registry,
     group_metadata,
     identities,
+    kyber_prekeys,
+    kyber_state,
     lid_pn_mapping,
     msg_secrets,
     pending_inbound_messages,
@@ -217,4 +231,5 @@ diesel::allow_tables_to_appear_in_same_query!(
     sessions,
     signed_prekeys,
     tc_tokens,
+    wasa_active_roots,
 );

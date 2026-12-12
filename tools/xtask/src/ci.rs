@@ -2,12 +2,18 @@
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
 use serde_json::{Value, json};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use xtask_support::{capture, write};
 
 #[derive(Subcommand)]
 pub enum Task {
+    /// Adapt the shared retention harness to the checked-out base interfaces.
+    AdaptRetentionHarness {
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
     /// Compare process-isolated connected retention against matched baseline executables.
     SessionRetention {
         #[arg(long)]
@@ -38,6 +44,21 @@ pub enum Task {
         lane: super::consumers::Lane,
         #[arg(long)]
         toolchain: String,
+        /// Delegate only preparing native/MSRV checkout consumers to their CI owner.
+        #[arg(long, value_enum, default_value = "local")]
+        preparing_consumers: super::compatibility::PreparingConsumers,
+        /// Cargo build job limit for locally executed checkout consumers.
+        #[arg(long)]
+        checkout_build_jobs: Option<NonZeroUsize>,
+    },
+    /// Verify the exact-head API host result after delegated preparing qualification.
+    CompatibilityOwnerResult {
+        #[arg(long, value_enum)]
+        lane: super::consumers::Lane,
+        #[arg(long)]
+        toolchain: String,
+        #[arg(long, value_enum, default_value = "local")]
+        preparing_consumers: super::compatibility::PreparingConsumers,
     },
     /// Qualify existing consumers against packaged crates outside this checkout.
     PackageConsumers {
@@ -60,6 +81,8 @@ pub enum Task {
     TestWaprotoFeatures,
     /// Run combined compatible features for each package, keeping the first failure.
     TestFeaturePackages { packages: Vec<String> },
+    /// Check each feature of every package independently, keeping the first failure.
+    CheckFeaturePackages { packages: Vec<String> },
     /// Publishable workspace crates as a JSON array.
     FeatureMatrixCrates {
         #[arg(long)]
@@ -225,6 +248,9 @@ fn timed_report(
 
 pub fn run(root: &Path, task: Task) -> Result<u8> {
     match task {
+        Task::AdaptRetentionHarness { root: target } => {
+            super::retention_harness::run(target.as_deref().unwrap_or(root))?
+        }
         Task::SessionRetention {
             base_executable,
             head_executable,
@@ -245,7 +271,7 @@ pub fn run(root: &Path, task: Task) -> Result<u8> {
                 },
             )?;
         }
-        Task::Consumers { task } => return super::consumers::run(root, task),
+        Task::Consumers { task } => return super::consumers::run(root, task, None),
         Task::CompatibilityControls { lane, toolchain } => {
             super::compatibility::controls(root, lane, &toolchain)?;
             return Ok(0);
@@ -254,11 +280,33 @@ pub fn run(root: &Path, task: Task) -> Result<u8> {
             release,
             lane,
             toolchain,
+            preparing_consumers,
+            checkout_build_jobs,
         } => {
-            return super::compatibility::run(root, release, lane, &toolchain);
+            return super::compatibility::run(
+                root,
+                release,
+                lane,
+                &toolchain,
+                preparing_consumers,
+                checkout_build_jobs,
+            );
         }
         Task::PackageConsumers { lane, toolchain } => {
             return super::package_consumers::run(root, lane, &toolchain);
+        }
+        Task::CompatibilityOwnerResult {
+            lane,
+            toolchain,
+            preparing_consumers,
+        } => {
+            super::compatibility::verify_preparing_consumers(
+                root,
+                lane,
+                &toolchain,
+                preparing_consumers,
+            )?;
+            return Ok(0);
         }
         Task::Workflow { task } => super::workflow::run_task(root, task)?,
         Task::TestWaprotoFeatures => {
@@ -304,6 +352,30 @@ pub fn run(root: &Path, task: Task) -> Result<u8> {
             }
             return Ok(status);
         }
+        Task::CheckFeaturePackages { packages } => {
+            ensure!(!packages.is_empty(), "at least one package is required");
+            let mut status = 0;
+            for package in packages {
+                println!("::group::Feature check ({package})");
+                let result = Command::new("cargo")
+                    .args([
+                        "hack",
+                        "check",
+                        "--each-feature",
+                        "--no-dev-deps",
+                        "-p",
+                        &package,
+                    ])
+                    .current_dir(root)
+                    .status();
+                println!("::endgroup::");
+                let rc = xtask_support::exit_code(result?);
+                if status == 0 {
+                    status = rc;
+                }
+            }
+            return Ok(status);
+        }
         Task::FeatureMatrixCrates {
             github_output: output,
         } => {
@@ -321,11 +393,29 @@ pub fn run(root: &Path, task: Task) -> Result<u8> {
                 })
                 .collect::<Result<Vec<_>>>()?;
             names.sort();
-            let text = serde_json::to_string(&names)?;
             if output {
-                github_output("crates", &text)?;
+                // Each crate keeps its own cargo-hack invocation. These
+                // shorter checks can share a runner and its artifact cache.
+                let (short, separate): (Vec<_>, Vec<_>) = names.into_iter().partition(|name| {
+                    matches!(
+                        name.as_str(),
+                        "wacore-appstate"
+                            | "wacore-binary"
+                            | "wacore-derive"
+                            | "wacore-libsignal"
+                            | "wacore-noise"
+                    )
+                });
+                let mut shards: Vec<_> = separate
+                    .into_iter()
+                    .map(|name| json!({ "name": name, "crates": [&name] }))
+                    .collect();
+                if !short.is_empty() {
+                    shards.push(json!({ "name": "wacore support", "crates": short }));
+                }
+                github_output("shards", &serde_json::to_string(&shards)?)?;
             } else {
-                println!("{text}");
+                println!("{}", serde_json::to_string(&names)?);
             }
         }
         Task::TestFeatures { package } => {

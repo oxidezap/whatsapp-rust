@@ -3,18 +3,18 @@ pub mod preparation;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow};
 use async_lock::Mutex;
 use async_trait::async_trait;
 use thiserror::Error;
 
+use crate::appstate::expand_app_state_keys;
 use crate::appstate::hash::HashState;
 use crate::appstate::hash::generate_index_mac;
 use crate::appstate::keys::ExpandedAppStateKeys;
-use crate::appstate::patch_decode::{CollectionSyncError, PatchList, WAPatchName};
+use crate::appstate::patch_decode::{CollectionSyncError, PatchList, PatchSnapshot, WAPatchName};
 use crate::appstate::processor::AppStateMutationMAC;
-use crate::appstate::{collect_key_id_refs_from_patch_list, expand_app_state_keys};
-use crate::store::traits::Backend;
+use crate::store::traits::{Backend, WasaAppStateRevision};
+use crate::types::labels::{ChatLabel, ChatLabelMembership, LabelCommit, LabelMutationOp};
 use waproto::whatsapp as wa;
 
 // Re-export Mutation from appstate for convenience
@@ -31,7 +31,7 @@ pub struct CommittedMutationsError {
     state: HashState,
     collection: WAPatchName,
     #[source]
-    source: anyhow::Error,
+    source: AppStateProcessingError,
 }
 
 impl std::fmt::Debug for CommittedMutationsError {
@@ -48,7 +48,14 @@ impl std::fmt::Debug for CommittedMutationsError {
 
 impl CommittedMutationsError {
     /// Split the committed work from the error that stopped the next patch.
-    pub fn into_parts(self) -> (Vec<Mutation>, HashState, WAPatchName, anyhow::Error) {
+    pub fn into_parts(
+        self,
+    ) -> (
+        Vec<Mutation>,
+        HashState,
+        WAPatchName,
+        AppStateProcessingError,
+    ) {
         (self.mutations, self.state, self.collection, self.source)
     }
 }
@@ -62,7 +69,7 @@ impl CommittedMutationsError {
 pub struct CommittedPatchListsError {
     results: Vec<(Vec<Mutation>, HashState, PatchList)>,
     #[source]
-    source: anyhow::Error,
+    source: AppStateProcessingError,
 }
 
 impl std::fmt::Debug for CommittedPatchListsError {
@@ -77,17 +84,22 @@ impl std::fmt::Debug for CommittedPatchListsError {
 
 impl CommittedPatchListsError {
     /// Split the committed collection results from the later error.
-    pub fn into_parts(self) -> (Vec<(Vec<Mutation>, HashState, PatchList)>, anyhow::Error) {
+    pub fn into_parts(
+        self,
+    ) -> (
+        Vec<(Vec<Mutation>, HashState, PatchList)>,
+        AppStateProcessingError,
+    ) {
         (self.results, self.source)
     }
 }
 
 fn committed_mutations_error(
-    source: anyhow::Error,
+    source: AppStateProcessingError,
     mutations: Vec<Mutation>,
     state: &HashState,
     collection: WAPatchName,
-) -> anyhow::Error {
+) -> AppStateProcessingError {
     if mutations.is_empty() {
         source
     } else {
@@ -123,6 +135,21 @@ pub trait AppStateMutationPersistence: crate::sync_marker::MaybeSendSync {
     ) -> crate::store::error::Result<()> {
         Ok(())
     }
+
+    /// Persist validated `wasa_root_secret` mutations before advancing the collection cursor.
+    /// The default preserves compatibility with adapters that ignore WASA root secrets.
+    async fn persist_wasa_root_secrets(
+        &self,
+        _updates: Vec<WasaRootMutation>,
+    ) -> crate::store::error::Result<()> {
+        Ok(())
+    }
+}
+
+pub struct WasaRootMutation {
+    pub bot: wacore_binary::Jid,
+    pub revision: WasaAppStateRevision,
+    pub action: wa::sync_action_value::WASARootSecretAction,
 }
 
 /// Return a complete `status_privacy` SET action with a mode.
@@ -178,6 +205,141 @@ pub fn pn_for_lid_chat_pair(m: &Mutation) -> Option<(wacore_binary::Jid, wacore_
     (lid.is_lid() && pn.is_pn() && valid_user(&lid) && valid_user(&pn)).then_some((lid, pn))
 }
 
+/// Extract a validated `wasa_root_secret` SET action along with the bot JID it targets.
+pub fn wasa_root_secret_action(
+    m: &Mutation,
+) -> Option<(
+    wacore_binary::Jid,
+    &wa::sync_action_value::WASARootSecretAction,
+)> {
+    let [command, bot] = m.index.as_slice() else {
+        return None;
+    };
+    if command != crate::appstate::schemas::WASA_ROOT_SECRET.name
+        || m.operation != wa::syncd_mutation::SyncdOperation::Set
+    {
+        return None;
+    }
+    let bot_jid: wacore_binary::Jid = bot.parse().ok()?;
+    if bot_jid.server != wacore_binary::Server::Bot || bot_jid.user.is_empty() {
+        return None;
+    }
+    let action = m
+        .action_value
+        .as_ref()?
+        .wasa_root_secret_action
+        .as_option()?;
+    Some((bot_jid.to_non_ad(), action))
+}
+
+fn ordered_wasa_root_mutations(mutations: &[Mutation], version: u64) -> Vec<WasaRootMutation> {
+    let mut bots = HashSet::new();
+    let mut updates: Vec<_> = mutations
+        .iter()
+        .enumerate()
+        .rev()
+        .filter_map(|(index, mutation)| {
+            let (bot, action) = wasa_root_secret_action(mutation)?;
+            // A snapshot at this version describes the same final root state as
+            // the last patch mutation for this bot. Earlier aliases of the same
+            // bot still need their own position when a write fails mid-patch.
+            let revision = if bots.insert(bot.clone()) {
+                WasaAppStateRevision::complete(version)
+            } else {
+                WasaAppStateRevision::mutation(version, index as u64)
+            };
+            Some(WasaRootMutation {
+                bot,
+                revision,
+                action: action.clone(),
+            })
+        })
+        .collect();
+    updates.reverse();
+    updates
+}
+
+/// Extract ordered chat label definitions and membership operations from
+/// validated `regular` app-state mutations.
+#[inline(never)]
+pub fn extract_label_ops(mutations: &[Mutation]) -> Vec<LabelMutationOp> {
+    use waproto::protobuf::Enumeration as _;
+
+    let mut ops = Vec::new();
+    for m in mutations {
+        if m.operation != wa::syncd_mutation::SyncdOperation::Set {
+            continue;
+        }
+        let action_timestamp_ms = m.action_value.as_ref().and_then(|v| v.timestamp);
+        match m.index.as_slice() {
+            [kind, label_id]
+                if kind == crate::appstate::schemas::LABEL_EDIT.name && !label_id.is_empty() =>
+            {
+                let Some(action) = m
+                    .action_value
+                    .as_ref()
+                    .and_then(|v| v.label_edit_action.as_option())
+                else {
+                    continue;
+                };
+                if action.deleted == Some(true) {
+                    ops.push(LabelMutationOp::DeleteLabel {
+                        label_id: label_id.clone(),
+                    });
+                } else {
+                    let mut label = ChatLabel::new(
+                        label_id.clone(),
+                        action.name.as_deref().unwrap_or_default().to_string(),
+                    );
+                    label.color = action.color;
+                    label.predefined_id = action.predefined_id;
+                    label.order_index = action.order_index;
+                    label.is_active = action.is_active;
+                    label.list_type = action.r#type.map(|t| t.to_i32());
+                    label.is_immutable = action.is_immutable;
+                    label.mute_end_time_ms = action.mute_end_time_ms;
+                    label.action_timestamp_ms = action_timestamp_ms;
+                    ops.push(LabelMutationOp::UpsertLabel(label));
+                }
+            }
+            [kind, label_id, chat_jid]
+                if kind == crate::appstate::schemas::LABEL_JID.name && !label_id.is_empty() =>
+            {
+                let Ok(chat_jid) = chat_jid.parse::<wacore_binary::Jid>() else {
+                    continue;
+                };
+                let Some(action) = m
+                    .action_value
+                    .as_ref()
+                    .and_then(|v| v.label_association_action.as_option())
+                else {
+                    continue;
+                };
+                if action.labeled.unwrap_or(false) {
+                    let mut membership = ChatLabelMembership::new(label_id.clone(), chat_jid);
+                    membership.action_timestamp_ms = action_timestamp_ms;
+                    ops.push(LabelMutationOp::UpsertMembership(membership));
+                } else {
+                    ops.push(LabelMutationOp::RemoveMembership {
+                        label_id: label_id.clone(),
+                        chat_jid,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    ops
+}
+
+fn regular_label_commit<'a>(
+    collection_name: &str,
+    replace: bool,
+    ops: &'a [LabelMutationOp],
+) -> Option<LabelCommit<'a>> {
+    (collection_name == WAPatchName::Regular.as_str()).then_some(LabelCommit { replace, ops })
+}
+
 /// Index MAC carried by a mutation's record, if present.
 fn mutation_index_mac(m: &wa::SyncdMutation) -> Option<&[u8]> {
     m.record.as_option()?.index.as_option()?.blob.as_deref()
@@ -202,9 +364,8 @@ pub type IndexMac = [u8; 32];
 ///
 /// Small patches dedup with a linear scan; larger patches sort + dedup the
 /// inline arrays in place. Either way the only allocation is the returned `Vec`
-/// itself: the comparator touches contiguous 32-byte elements (never re-walking
-/// the boxed record/index/blob `MessageField` chain, the part buffa makes
-/// pricier than prost's `Option` derefs).
+/// itself: the comparator touches contiguous 32-byte elements without repeatedly
+/// traversing the boxed record/index/blob `MessageField` chain.
 pub fn collect_unique_index_macs(mutations: &[wa::SyncdMutation]) -> Vec<IndexMac> {
     if mutations.len() <= MAC_DEDUP_SCAN_LIMIT {
         let mut out: Vec<IndexMac> = Vec::with_capacity(mutations.len());
@@ -225,6 +386,189 @@ pub fn collect_unique_index_macs(mutations: &[wa::SyncdMutation]) -> Vec<IndexMa
     macs
 }
 
+#[derive(Error)]
+#[non_exhaustive]
+pub enum AppStatePreparationErrorKind {
+    #[error("{0}")]
+    Validation(#[source] crate::appstate::validation::ValidationError),
+    #[error("{0}")]
+    SnapshotIntegrity(#[source] crate::appstate::validation::ValidationError),
+    #[error("{0}")]
+    ExternalBlob(#[source] ExternalBlobError),
+    #[error("download external snapshot for {name:?}")]
+    DownloadSnapshot {
+        name: WAPatchName,
+        #[source]
+        source: ExternalBlobError,
+    },
+    #[error("decode external snapshot for {name:?}")]
+    DecodeSnapshot {
+        name: WAPatchName,
+        #[source]
+        source: waproto::protobuf::DecodeError,
+    },
+    #[error("download external mutations for {name:?} v{version}")]
+    DownloadMutations {
+        name: WAPatchName,
+        version: u64,
+        #[source]
+        source: ExternalBlobError,
+    },
+    #[error("decode external mutations for {name:?} v{version}")]
+    DecodeMutations {
+        name: WAPatchName,
+        version: u64,
+        #[source]
+        source: waproto::protobuf::DecodeError,
+    },
+}
+
+debug_as_display!(AppStatePreparationErrorKind);
+
+pub struct AppStatePreparationError(Box<AppStatePreparationErrorKind>);
+
+impl AppStatePreparationError {
+    pub fn new(kind: AppStatePreparationErrorKind) -> Self {
+        Self(Box::new(kind))
+    }
+
+    pub fn kind(&self) -> &AppStatePreparationErrorKind {
+        &self.0
+    }
+
+    pub fn into_kind(self) -> AppStatePreparationErrorKind {
+        *self.0
+    }
+
+    pub fn validation_error(&self) -> Option<&crate::appstate::validation::ValidationError> {
+        match self.kind() {
+            AppStatePreparationErrorKind::Validation(error)
+            | AppStatePreparationErrorKind::SnapshotIntegrity(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<crate::appstate::validation::ValidationError> for AppStatePreparationError {
+    fn from(error: crate::appstate::validation::ValidationError) -> Self {
+        Self::new(AppStatePreparationErrorKind::Validation(error))
+    }
+}
+
+impl From<ExternalBlobError> for AppStatePreparationError {
+    fn from(error: ExternalBlobError) -> Self {
+        Self::new(AppStatePreparationErrorKind::ExternalBlob(error))
+    }
+}
+
+impl std::fmt::Display for AppStatePreparationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        display_error_chain(&*self.0, formatter)
+    }
+}
+
+debug_as_display!(AppStatePreparationError);
+
+impl std::error::Error for AppStatePreparationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
+#[derive(Error)]
+#[non_exhaustive]
+pub enum AppStateProcessingErrorKind {
+    #[error("{0}")]
+    Preparation(#[source] AppStatePreparationError),
+    #[error("{0}")]
+    Store(#[source] crate::store::error::StoreError),
+    #[error("{0}")]
+    Sync(#[source] AppStateSyncError),
+    #[error("{0}")]
+    AppState(#[source] crate::appstate::AppStateError),
+    #[error("{0}")]
+    CommittedMutations(#[source] CommittedMutationsError),
+    #[error("{0}")]
+    CommittedPatchLists(#[source] CommittedPatchListsError),
+}
+
+debug_as_display!(AppStateProcessingErrorKind);
+
+pub struct AppStateProcessingError(Box<AppStateProcessingErrorKind>);
+
+impl AppStateProcessingError {
+    pub fn new(kind: AppStateProcessingErrorKind) -> Self {
+        Self(Box::new(kind))
+    }
+
+    pub fn kind(&self) -> &AppStateProcessingErrorKind {
+        &self.0
+    }
+
+    pub fn into_kind(self) -> AppStateProcessingErrorKind {
+        *self.0
+    }
+
+    pub fn preparation_error(&self) -> Option<&AppStatePreparationError> {
+        match self.kind() {
+            AppStateProcessingErrorKind::Preparation(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+macro_rules! processing_error_from {
+    ($($source:ty => $variant:ident),+ $(,)?) => {
+        $(impl From<$source> for AppStateProcessingError {
+            fn from(error: $source) -> Self {
+                Self::new(AppStateProcessingErrorKind::$variant(error))
+            }
+        })+
+    };
+}
+
+processing_error_from!(
+    AppStatePreparationError => Preparation,
+    crate::store::error::StoreError => Store,
+    AppStateSyncError => Sync,
+    crate::appstate::AppStateError => AppState,
+    CommittedMutationsError => CommittedMutations,
+    CommittedPatchListsError => CommittedPatchLists,
+);
+
+impl std::fmt::Display for AppStateProcessingError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        display_error_chain(&*self.0, formatter)
+    }
+}
+
+fn display_error_chain(
+    error: &(dyn std::error::Error + 'static),
+    formatter: &mut std::fmt::Formatter<'_>,
+) -> std::fmt::Result {
+    write!(formatter, "{error}")?;
+    if formatter.alternate() {
+        let mut source = error.source();
+        for _ in 0..16 {
+            let Some(cause) = source else { return Ok(()) };
+            write!(formatter, ": {cause}")?;
+            source = cause.source();
+        }
+        if source.is_some() {
+            formatter.write_str(": ...")?;
+        }
+    }
+    Ok(())
+}
+
+debug_as_display!(AppStateProcessingError);
+
+impl std::error::Error for AppStateProcessingError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
+    }
+}
+
 /// Mutation count at or below which [`collect_unique_index_macs`] dedups with a
 /// linear scan instead of a sort; above it the sort wins despite allocating
 /// every MAC before deduping.
@@ -241,7 +585,7 @@ struct PatchListProgress {
 /// Validate collection metadata before admitting external downloads.
 /// Large lists belong on a blocking worker, as in [`AppStateProcessor::prepare_patch_list`].
 #[inline(never)]
-pub fn validate_patch_list_metadata(pl: &PatchList) -> Result<()> {
+pub fn validate_patch_list_metadata(pl: &PatchList) -> Result<(), AppStatePreparationError> {
     #[cfg(all(test, not(target_arch = "wasm32")))]
     prepared_validation_tests::METADATA_VALIDATION_CALLS.with(|calls| calls.set(calls.get() + 1));
     let name = pl.name;
@@ -261,21 +605,35 @@ pub fn validate_patch_list_metadata(pl: &PatchList) -> Result<()> {
 }
 
 #[inline(never)]
-fn validate_snapshot_for_processing(collection: &str, snapshot: &wa::SyncdSnapshot) -> Result<()> {
-    crate::appstate::validation::validate_snapshot(collection, snapshot).map_err(|error| {
+fn validate_snapshot_for_processing(
+    collection: &str,
+    snapshot: &PatchSnapshot,
+) -> Result<(), AppStatePreparationError> {
+    let result = match snapshot {
+        PatchSnapshot::Owned(snapshot) => {
+            crate::appstate::validation::validate_snapshot(collection, snapshot)
+        }
+        PatchSnapshot::Downloaded(snapshot) => {
+            crate::appstate::validation::validate_snapshot_view(collection, snapshot.view())
+        }
+    };
+    result.map_err(|error| {
         if matches!(
             error.metric.as_deref(),
             Some("MISSING_SNAPSHOT_MAC" | "MISSING_SNAPSHOT_KEY_ID")
         ) {
-            anyhow::Error::new(error).context(crate::appstate::AppStateError::SnapshotMACMissing)
+            AppStatePreparationError::new(AppStatePreparationErrorKind::SnapshotIntegrity(error))
         } else {
-            anyhow::Error::new(error)
+            error.into()
         }
     })
 }
 
 #[cfg(test)]
-fn download_external_blobs(pl: &mut PatchList, download: &BlobDownloadFn<'_>) -> Result<()> {
+fn download_external_blobs(
+    pl: &mut PatchList,
+    download: &BlobDownloadFn<'_>,
+) -> Result<(), AppStatePreparationError> {
     validate_patch_list_metadata(pl)?;
     decode_external_blobs(pl, download, true)
 }
@@ -285,16 +643,25 @@ fn decode_external_blobs(
     pl: &mut PatchList,
     download: &BlobDownloadFn<'_>,
     validate: bool,
-) -> Result<()> {
+) -> Result<(), AppStatePreparationError> {
     let name = pl.name;
     let collection = name.as_str();
     if pl.snapshot.is_none()
         && let Some(ext) = &pl.snapshot_ref
     {
-        let data =
-            download(ext).with_context(|| format!("download external snapshot for {name:?}"))?;
-        let snapshot = waproto::codec::syncd_snapshot_decode(&data)
-            .with_context(|| format!("decode external snapshot for {name:?}"))?;
+        let data = download(ext).map_err(|source| {
+            AppStatePreparationError::new(AppStatePreparationErrorKind::DownloadSnapshot {
+                name,
+                source,
+            })
+        })?;
+        let snapshot = wa::SyncdSnapshotOwnedView::decode(data).map_err(|source| {
+            AppStatePreparationError::new(AppStatePreparationErrorKind::DecodeSnapshot {
+                name,
+                source,
+            })
+        })?;
+        let snapshot = PatchSnapshot::Downloaded(snapshot);
         if validate {
             validate_snapshot_for_processing(collection, &snapshot)?;
         }
@@ -308,10 +675,21 @@ fn decode_external_blobs(
                 .as_option()
                 .and_then(|x| x.version)
                 .unwrap_or(0);
-            let data = download(ext)
-                .with_context(|| format!("download external mutations for {name:?} v{v}"))?;
-            let ext_mutations = waproto::codec::syncd_mutations_decode(&data)
-                .with_context(|| format!("decode external mutations for {name:?} v{v}"))?;
+            let data = download(ext).map_err(|source| {
+                AppStatePreparationError::new(AppStatePreparationErrorKind::DownloadMutations {
+                    name,
+                    version: v,
+                    source,
+                })
+            })?;
+            let ext_mutations =
+                waproto::codec::syncd_mutations_decode(&data).map_err(|source| {
+                    AppStatePreparationError::new(AppStatePreparationErrorKind::DecodeMutations {
+                        name,
+                        version: v,
+                        source,
+                    })
+                })?;
             if validate {
                 for mutation in &ext_mutations.mutations {
                     crate::appstate::validation::validate_mutation(collection, mutation)?;
@@ -319,12 +697,12 @@ fn decode_external_blobs(
             }
             patch.mutations = ext_mutations.mutations;
             // The validated external arm omits exitCode.
-            patch.exit_code = buffa::MessageField::none();
+            patch.exit_code = waproto::protobuf::MessageField::none();
             // Consumed: the reference is what marks a patch as still external,
             // so leaving it would make the next pass (`missing_key_ids_after_inline`
             // runs before `process_one_patch_list`) download and decode the
             // blob — routinely multi-MB — a second time.
-            patch.external_mutations = buffa::MessageField::none();
+            patch.external_mutations = waproto::protobuf::MessageField::none();
         }
     }
     if validate {
@@ -351,7 +729,7 @@ fn decode_external_blobs(
 #[derive(Debug)]
 pub struct MetadataValidatedPatchList {
     list: PatchList,
-    error: Option<anyhow::Error>,
+    error: Option<AppStatePreparationError>,
 }
 impl MetadataValidatedPatchList {
     /// Validate an owned list. Large collections belong on a blocking worker.
@@ -376,7 +754,7 @@ impl MetadataValidatedPatchList {
 #[derive(Debug)]
 pub struct PreparedPatchList {
     list: PatchList,
-    error: Option<anyhow::Error>,
+    error: Option<AppStatePreparationError>,
 }
 impl PreparedPatchList {
     pub fn list(&self) -> &PatchList {
@@ -387,22 +765,113 @@ impl PreparedPatchList {
     }
 }
 
+#[derive(Error)]
+#[non_exhaustive]
+pub enum ExternalBlobError {
+    #[error("external blob has no directPath")]
+    MissingDirectPath,
+    #[error("external blob not pre-downloaded: {0}")]
+    NotPrefetched(String),
+    #[error("{0}")]
+    Download(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+debug_as_display!(ExternalBlobError);
+
+impl ExternalBlobError {
+    pub fn download(error: impl std::error::Error + Send + Sync + 'static) -> Self {
+        Self::Download(Box::new(error))
+    }
+}
+
 /// External-blob resolver as a trait object, so the large download/decode/apply
 /// bodies below instantiate once instead of per closure type. Returns `Bytes`
 /// so a resolver serving from a prefetch map hands out a refcount instead of
 /// copying the blob.
-pub type BlobDownloadFn<'a> =
-    dyn Fn(&wa::ExternalBlobReference) -> Result<bytes::Bytes> + Send + Sync + 'a;
+pub type BlobDownloadFn<'a> = dyn Fn(&wa::ExternalBlobReference) -> Result<bytes::Bytes, ExternalBlobError>
+    + Send
+    + Sync
+    + 'a;
+
+/// Reason a SyncdSnapshotRecovery payload was refused.
+#[derive(Error)]
+#[non_exhaustive]
+pub enum SnapshotRecoveryError {
+    #[error("snapshot recovery names no collection")]
+    MissingCollectionName,
+    #[error("snapshot recovery is for {found}, not the {expected} that was asked for")]
+    CollectionMismatch { found: String, expected: String },
+    #[error("snapshot recovery for {collection} carries no version")]
+    MissingVersion { collection: String },
+    #[error("snapshot recovery for {collection} carries no ltHash")]
+    MissingLtHash { collection: String },
+    #[error("snapshot recovery for {collection} carries a {actual}-byte ltHash, not 128")]
+    InvalidLtHashLength { collection: String, actual: usize },
+    #[error("recovery record {record_index} of {collection} carries no key id")]
+    MissingRecordKeyId {
+        collection: String,
+        record_index: usize,
+    },
+    #[error("recovery record {record_index} of {collection} carries no value")]
+    MissingRecordValue {
+        collection: String,
+        record_index: usize,
+    },
+    #[error("recovery record {record_index} of {collection} carries no action value")]
+    MissingRecordActionValue {
+        collection: String,
+        record_index: usize,
+    },
+    #[error("recovery record {record_index} of {collection} carries no MAC")]
+    MissingRecordMac {
+        collection: String,
+        record_index: usize,
+    },
+    #[error("recovery record {record_index} of {collection} carries a {actual}-byte MAC, not 32")]
+    InvalidRecordMacLength {
+        collection: String,
+        record_index: usize,
+        actual: usize,
+    },
+    #[error("recovery record {record_index} of {collection} carries no index")]
+    MissingRecordIndex {
+        collection: String,
+        record_index: usize,
+    },
+    #[error("recovery record {record_index} of {collection} has an unreadable index: {error}")]
+    UnreadableRecordIndex {
+        collection: String,
+        record_index: usize,
+        error: String,
+    },
+    #[error("recovery record {record_index} of {collection} carries an empty index")]
+    EmptyRecordIndex {
+        collection: String,
+        record_index: usize,
+    },
+}
+
+impl std::fmt::Debug for SnapshotRecoveryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum AppStateSyncError {
     #[error("app state key not found: {0}")]
     KeyNotFound(String),
-    #[error("store error")]
+    #[error("{0}")]
     Store(#[from] crate::store::error::StoreError),
     #[error("{0}")]
-    Other(#[from] anyhow::Error),
+    SnapshotRecovery(#[from] SnapshotRecoveryError),
+    #[error("external blob was not resolved")]
+    ExternalBlobNotResolved,
+    #[error("no app state sync key available")]
+    NoSyncKeyAvailable,
+    #[error("{0}")]
+    AppState(#[from] crate::appstate::AppStateError),
 }
 
 /// One outstanding ask, and the id the answer will carry back.
@@ -550,7 +1019,12 @@ impl AppStateProcessor {
         self
     }
 
-    async fn persist_mutation_effects(&self, mutations: &[Mutation]) -> Result<()> {
+    async fn persist_mutation_effects(
+        &self,
+        collection: &str,
+        version: u64,
+        mutations: &[Mutation],
+    ) -> Result<(), crate::store::error::StoreError> {
         let Some(persistence) = self.mutation_persistence.as_ref() else {
             return Ok(());
         };
@@ -564,6 +1038,12 @@ impl AppStateProcessor {
             .collect();
         if !mappings.is_empty() {
             persistence.persist_lid_pn_mappings(mappings).await?;
+        }
+        if collection == WAPatchName::RegularHigh.as_str() {
+            let updates = ordered_wasa_root_mutations(mutations, version);
+            if !updates.is_empty() {
+                persistence.persist_wasa_root_secrets(updates).await?;
+            }
         }
         Ok(())
     }
@@ -825,7 +1305,7 @@ impl AppStateProcessor {
     pub async fn get_app_state_key(
         &self,
         key_id: &[u8],
-    ) -> std::result::Result<Arc<ExpandedAppStateKeys>, AppStateSyncError> {
+    ) -> Result<Arc<ExpandedAppStateKeys>, AppStateSyncError> {
         use base64::Engine;
         use base64::engine::general_purpose::STANDARD_NO_PAD;
         if let Some(cached) = self.key_cache.lock().await.get(key_id) {
@@ -874,25 +1354,29 @@ impl AppStateProcessor {
         recovery: wa::SyncdSnapshotRecovery,
         expected_collection: &str,
         still_current: &(dyn Fn() -> bool + Send + Sync),
-    ) -> Result<RecoveryOutcome> {
+    ) -> Result<RecoveryOutcome, AppStateSyncError> {
         // The response says which collection it is, and the request said which
         // one was asked for. WA Web compares the two and refuses on mismatch;
         // so does this, because the reply is not correlated by anything else.
         let name = recovery
             .collection_name
             .as_deref()
-            .ok_or_else(|| anyhow!("snapshot recovery names no collection"))?;
+            .ok_or(SnapshotRecoveryError::MissingCollectionName)?;
         if name != expected_collection {
-            return Err(anyhow!(
-                "snapshot recovery is for {name}, not the {expected_collection} that was asked for"
-            ));
+            return Err(SnapshotRecoveryError::CollectionMismatch {
+                found: name.to_string(),
+                expected: expected_collection.to_string(),
+            }
+            .into());
         }
 
         let version = recovery
             .version
             .as_option()
             .and_then(|v| v.version)
-            .ok_or_else(|| anyhow!("snapshot recovery for {name} carries no version"))?;
+            .ok_or_else(|| SnapshotRecoveryError::MissingVersion {
+                collection: name.to_string(),
+            })?;
 
         // Asked here, before the ltHash is read and before a single record is
         // looked at. Nothing waits for this reply, so the collection can have
@@ -918,26 +1402,30 @@ impl AppStateProcessor {
             });
         }
 
-        let lthash = recovery
-            .collection_lthash
-            .as_deref()
-            .ok_or_else(|| anyhow!("snapshot recovery for {name} carries no ltHash"))?;
-        let hash: [u8; 128] = lthash.try_into().map_err(|_| {
-            anyhow!(
-                "snapshot recovery for {name} carries a {}-byte ltHash, not 128",
-                lthash.len()
-            )
+        let lthash = recovery.collection_lthash.as_deref().ok_or_else(|| {
+            SnapshotRecoveryError::MissingLtHash {
+                collection: name.to_string(),
+            }
         })?;
+        let hash: [u8; 128] =
+            lthash
+                .try_into()
+                .map_err(|_| SnapshotRecoveryError::InvalidLtHashLength {
+                    collection: name.to_string(),
+                    actual: lthash.len(),
+                })?;
 
         // The keys first, because looking one up may reach the store and the
         // work below may not. Distinct ids only: a collection is usually keyed
         // by one or two, and the cache behind this makes a repeat cheap anyway.
         let mut keys_by_id: HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>> = HashMap::new();
         for (i, record) in recovery.mutation_records.iter().enumerate() {
-            let key_id = record
-                .key_id
-                .as_deref()
-                .ok_or_else(|| anyhow!("recovery record {i} of {name} carries no key id"))?;
+            let key_id = record.key_id.as_deref().ok_or_else(|| {
+                SnapshotRecoveryError::MissingRecordKeyId {
+                    collection: name.to_string(),
+                    record_index: i,
+                }
+            })?;
             if !keys_by_id.contains_key(key_id) {
                 let keys = self.get_app_state_key(key_id).await?;
                 keys_by_id.insert(key_id.to_vec(), keys);
@@ -1006,7 +1494,10 @@ impl AppStateProcessor {
                     continue;
                 }
                 let action = record.value.into_option().ok_or_else(|| {
-                    anyhow!("recovery record {i} of {owned_name} carries no value")
+                    SnapshotRecoveryError::MissingRecordValue {
+                        collection: owned_name.clone(),
+                        record_index: i,
+                    }
                 })?;
                 // The payload itself, not just the envelope around it. A record
                 // whose `SyncActionData` omits its value produces a mutation
@@ -1016,19 +1507,28 @@ impl AppStateProcessor {
                 // update is gone. The snapshot path does not count a value-less
                 // record as part of the collection either.
                 if action.value.is_unset() {
-                    return Err(anyhow!(
-                        "recovery record {i} of {owned_name} carries no action value"
-                    ));
+                    return Err(SnapshotRecoveryError::MissingRecordActionValue {
+                        collection: owned_name.clone(),
+                        record_index: i,
+                    });
                 }
-                let key_id = record.key_id.ok_or_else(|| {
-                    anyhow!("recovery record {i} of {owned_name} carries no key id")
-                })?;
+                let key_id =
+                    record
+                        .key_id
+                        .ok_or_else(|| SnapshotRecoveryError::MissingRecordKeyId {
+                            collection: owned_name.clone(),
+                            record_index: i,
+                        })?;
                 // The record's own MAC is the value MAC the store keeps: the
                 // primary sends what it computed over the encrypted form, so
                 // nothing here has to re-encrypt a record to arrive at it.
-                let value_mac = record
-                    .mac
-                    .ok_or_else(|| anyhow!("recovery record {i} of {owned_name} carries no MAC"))?;
+                let value_mac =
+                    record
+                        .mac
+                        .ok_or_else(|| SnapshotRecoveryError::MissingRecordMac {
+                            collection: owned_name.clone(),
+                            record_index: i,
+                        })?;
                 // The store keeps this as a value MAC and a later patch
                 // subtracts it from the ltHash to overwrite or remove the index.
                 // A MAC of the wrong length would be subtracted just the same,
@@ -1036,14 +1536,19 @@ impl AppStateProcessor {
                 // collection behind another MAC failure -- the very thing this
                 // recovery exists to end.
                 if value_mac.len() != 32 {
-                    return Err(anyhow!(
-                        "recovery record {i} of {owned_name} carries a {}-byte MAC, not 32",
-                        value_mac.len()
-                    ));
+                    return Err(SnapshotRecoveryError::InvalidRecordMacLength {
+                        collection: owned_name.clone(),
+                        record_index: i,
+                        actual: value_mac.len(),
+                    });
                 }
-                let index = action.index.ok_or_else(|| {
-                    anyhow!("recovery record {i} of {owned_name} carries no index")
-                })?;
+                let index =
+                    action
+                        .index
+                        .ok_or_else(|| SnapshotRecoveryError::MissingRecordIndex {
+                            collection: owned_name.clone(),
+                            record_index: i,
+                        })?;
                 let keys = keys_by_id
                     .get(&key_id)
                     .expect("every key id was fetched above");
@@ -1060,7 +1565,11 @@ impl AppStateProcessor {
                 // losing a record is exactly the failure this recovery exists to
                 // end, and every other field here is already required.
                 let parsed_index: Vec<String> = serde_json::from_slice(&index).map_err(|e| {
-                    anyhow!("recovery record {i} of {owned_name} has an unreadable index: {e}")
+                    SnapshotRecoveryError::UnreadableRecordIndex {
+                        collection: owned_name.clone(),
+                        record_index: i,
+                        error: e.to_string(),
+                    }
                 })?;
                 // `[]` parses, and then names nothing:
                 // `dispatch_app_state_mutation` returns early on an empty index,
@@ -1068,9 +1577,10 @@ impl AppStateProcessor {
                 // committed and the version written -- the same silent loss the
                 // unreadable index above is refused for, one step further along.
                 if parsed_index.is_empty() {
-                    return Err(anyhow!(
-                        "recovery record {i} of {owned_name} carries an empty index"
-                    ));
+                    return Err(SnapshotRecoveryError::EmptyRecordIndex {
+                        collection: owned_name.clone(),
+                        record_index: i,
+                    });
                 }
 
                 mutations.push(Mutation {
@@ -1082,7 +1592,7 @@ impl AppStateProcessor {
                     operation: wa::syncd_mutation::SyncdOperation::SET,
                 });
             }
-            Ok::<_, anyhow::Error>((mutations, macs))
+            Ok((mutations, macs))
         })
         .await?;
 
@@ -1093,17 +1603,17 @@ impl AppStateProcessor {
             return Ok(RecoveryOutcome::Retired);
         }
 
-        // Same order the snapshot path commits in, and for the same reason: the
-        // version goes last, so a store error part-way leaves a collection that
-        // will be recovered again rather than one whose version says it is
-        // current over MACs that are gone.
-        self.backend.clear_mutation_macs(name).await?;
-        if !macs.is_empty() {
-            self.backend.put_mutation_macs(name, version, &macs).await?;
-        }
-        self.persist_mutation_effects(&mutations).await?;
+        // Commit MACs, labels, and version atomically so a store failure cannot leave
+        // the next sync thinking a baseline landed over stale MACs or stale labels.
+        let label_ops = if name == WAPatchName::Regular.as_str() {
+            extract_label_ops(&mutations)
+        } else {
+            Vec::new()
+        };
+        self.persist_mutation_effects(name, version, &mutations)
+            .await?;
         self.backend
-            .set_version(
+            .commit_snapshot_with_labels(
                 name,
                 HashState {
                     version,
@@ -1115,6 +1625,8 @@ impl AppStateProcessor {
                     mac_mismatch_fatal: false,
                     ..Default::default()
                 },
+                &macs,
+                regular_label_commit(name, true, &label_ops),
             )
             .await?;
 
@@ -1154,8 +1666,8 @@ impl AppStateProcessor {
     async fn prefetch_keys(
         &self,
         pl: &PatchList,
-    ) -> Result<HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>> {
-        let key_ids = collect_key_id_refs_from_patch_list(pl.snapshot.as_ref(), &pl.patches);
+    ) -> Result<HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>, AppStateSyncError> {
+        let key_ids = pl.key_id_refs();
         let mut keys = HashMap::with_capacity(key_ids.len());
         for key_id in key_ids {
             match self.get_app_state_key(key_id).await {
@@ -1163,7 +1675,7 @@ impl AppStateProcessor {
                     keys.insert(key_id.to_vec(), expanded);
                 }
                 Err(AppStateSyncError::KeyNotFound(_)) => {}
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             }
         }
         Ok(keys)
@@ -1173,14 +1685,14 @@ impl AppStateProcessor {
     /// then decoding and applying it.
     ///
     /// If a later patch fails after earlier mutations were committed, the error
-    /// downcasts to [`CommittedMutationsError`].
+    /// contains [`AppStateProcessingErrorKind::CommittedMutations`].
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.process_parsed", level = "debug", skip_all, fields(name = ?pl.name), err(Debug)))]
     pub async fn process_parsed_patch_list(
         &self,
         pl: PatchList,
         download: &BlobDownloadFn<'_>,
         validate_macs: bool,
-    ) -> Result<(Vec<Mutation>, HashState, PatchList)> {
+    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         let prepared = self.prepare_patch_list(pl, download).await;
         self.process_prepared_patch_list(prepared, validate_macs)
             .await
@@ -1244,7 +1756,7 @@ impl AppStateProcessor {
                 Err(error) => {
                     return PreparedPatchList {
                         list: pl,
-                        error: Some(error),
+                        error: Some(error.into()),
                     };
                 }
             }
@@ -1258,7 +1770,9 @@ impl AppStateProcessor {
                 blobs
                     .get(position.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
                     .cloned()
-                    .ok_or_else(|| anyhow!("external blob was not resolved"))
+                    .ok_or_else(|| {
+                        ExternalBlobError::download(AppStateSyncError::ExternalBlobNotResolved)
+                    })
             };
             let error = decode_external_blobs(&mut pl, &resolver, true).err();
             PreparedPatchList { list: pl, error }
@@ -1270,10 +1784,22 @@ impl AppStateProcessor {
         &self,
         prepared: PreparedPatchList,
         validate_macs: bool,
-    ) -> Result<(Vec<Mutation>, HashState, PatchList)> {
+    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
+        self.process_prepared_patch_list_tracking_baseline(prepared, validate_macs, None)
+            .await
+    }
+
+    /// Record whether any page in this task committed a fresh baseline.
+    #[doc(hidden)]
+    pub async fn process_prepared_patch_list_tracking_baseline(
+        &self,
+        prepared: PreparedPatchList,
+        validate_macs: bool,
+        baseline_established: Option<&mut bool>,
+    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         let PreparedPatchList { list, error } = prepared;
         if let Some(error) = error {
-            return Err(error);
+            return Err(error.into());
         }
         if list.error.is_some() {
             let state = self
@@ -1283,13 +1809,18 @@ impl AppStateProcessor {
                 .unwrap_or_default();
             return Ok((Vec::new(), state, list));
         }
-        Box::pin(self.process_patch_list(list, validate_macs)).await
+        Box::pin(self.process_patch_list_tracking_baseline(
+            list,
+            validate_macs,
+            baseline_established,
+        ))
+        .await
     }
 
     /// Process already-parsed patch lists and download any external blobs.
     ///
     /// If a later collection fails after earlier collections were committed,
-    /// the error downcasts to [`CommittedPatchListsError`]. Its results still
+    /// the error contains [`AppStateProcessingErrorKind::CommittedPatchLists`]. Its results still
     /// require dispatch. The source retains any [`CommittedMutationsError`]
     /// raised within the failed collection.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.process_lists", level = "debug", skip_all, fields(count = patch_lists.len()), err(Debug)))]
@@ -1298,7 +1829,7 @@ impl AppStateProcessor {
         patch_lists: Vec<PatchList>,
         download: &BlobDownloadFn<'_>,
         validate_macs: bool,
-    ) -> Result<Vec<(Vec<Mutation>, HashState, PatchList)>> {
+    ) -> Result<Vec<(Vec<Mutation>, HashState, PatchList)>, AppStateProcessingError> {
         let mut results = Vec::with_capacity(patch_lists.len());
 
         for pl in patch_lists {
@@ -1328,7 +1859,7 @@ impl AppStateProcessor {
         pl: PatchList,
         download: &BlobDownloadFn<'_>,
         validate_macs: bool,
-    ) -> Result<(Vec<Mutation>, HashState, PatchList)> {
+    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         let prepared = self.prepare_patch_list(pl, download).await;
         self.process_one_prepared_patch_list(prepared, validate_macs)
             .await
@@ -1338,7 +1869,7 @@ impl AppStateProcessor {
         &self,
         prepared: PreparedPatchList,
         validate_macs: bool,
-    ) -> Result<(Vec<Mutation>, HashState, PatchList)> {
+    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         let PreparedPatchList {
             list: mut pl,
             error,
@@ -1357,16 +1888,14 @@ impl AppStateProcessor {
         // patch (silent data loss). Mark the collection retryable and skip it, so
         // the caller re-fetches it instead of persisting partial state.
         if let Some(e) = error {
-            if matches!(
-                e.downcast_ref::<crate::appstate::AppStateError>(),
-                Some(
-                    crate::appstate::AppStateError::SnapshotMACMissing
-                        | crate::appstate::AppStateError::SnapshotMACMismatch
-                )
-            ) {
-                return Err(e);
+            if matches!(e.kind(), AppStatePreparationErrorKind::SnapshotIntegrity(_)) {
+                return Err(e.into());
             }
-            log::warn!(target: "AppState", "App-state preparation failed for {:?}, will refetch: {e:#}", pl.name);
+            if let Some(cause) = std::error::Error::source(e.kind()) {
+                log::warn!(target: "AppState", "App-state preparation failed for {:?}, will refetch: {e}: {cause}", pl.name);
+            } else {
+                log::warn!(target: "AppState", "App-state preparation failed for {:?}, will refetch: {e}", pl.name);
+            }
             pl.error = Some(CollectionSyncError::Retry {
                 code: 0,
                 text: e.to_string(),
@@ -1379,20 +1908,31 @@ impl AppStateProcessor {
             return Ok((Vec::new(), state, pl));
         }
 
-        Box::pin(self.process_patch_list(pl, validate_macs)).await
+        Box::pin(self.process_patch_list_tracking_baseline(pl, validate_macs, None)).await
     }
 
     /// Process one patch list whose external blobs have already been inlined.
     ///
     /// If a later patch fails after earlier mutations were committed, the error
-    /// downcasts to [`CommittedMutationsError`]. Its mutations still require
+    /// contains [`AppStateProcessingErrorKind::CommittedMutations`]. Its mutations still require
     /// dispatch, and its state is the last committed cursor.
+    pub fn process_patch_list(
+        &self,
+        pl: PatchList,
+        validate_macs: bool,
+    ) -> impl Future<Output = Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError>> + '_
+    {
+        // An async wrapper would retain another PatchList across the await.
+        self.process_patch_list_tracking_baseline(pl, validate_macs, None)
+    }
+
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.process_list", level = "debug", skip_all, fields(name = ?pl.name), err(Debug)))]
-    pub async fn process_patch_list(
+    async fn process_patch_list_tracking_baseline(
         &self,
         mut pl: PatchList,
         validate_macs: bool,
-    ) -> Result<(Vec<Mutation>, HashState, PatchList)> {
+        mut baseline_established: Option<&mut bool>,
+    ) -> Result<(Vec<Mutation>, HashState, PatchList), AppStateProcessingError> {
         // Arc so each blocking closure's handoff is a refcount bump, not a map copy.
         let keys_map = Arc::new(self.prefetch_keys(&pl).await?);
 
@@ -1401,11 +1941,6 @@ impl AppStateProcessor {
             .get_version(pl.name.as_str())
             .await?
             .unwrap_or_default();
-        let mut progress = Box::new(PatchListProgress {
-            committed_state: state.clone(),
-            state,
-            new_mutations: Vec::new(),
-        });
         let collection = pl.name;
         let collection_name = pl.name.as_str();
 
@@ -1416,16 +1951,32 @@ impl AppStateProcessor {
         // roll the collection backward. No-op on the benign first-sync path, where snapshots
         // are requested only at version 0.
         let snapshot_fresh = pl.snapshot.as_ref().is_some_and(|snapshot| {
-            let snapshot_version = snapshot.version.as_option().and_then(|v| v.version).unwrap_or(0);
-            if snapshot_is_stale(progress.state.version, snapshot_version) {
+            let snapshot_version = snapshot.version().unwrap_or(0);
+            if snapshot_is_stale(state.version, snapshot_version) {
                 log::warn!(
                     target: "AppState",
                     "Skipping stale snapshot for {collection_name}: incoming v{snapshot_version} <= persisted v{}",
-                    progress.state.version
+                    state.version
                 );
                 return false;
             }
             true
+        });
+        // A discarded snapshot alone carries no progress for an unfinished replay.
+        if !snapshot_fresh && pl.snapshot.is_some() && pl.patches.is_empty() {
+            if !state.bootstrapped && !pl.has_more_patches && pl.error.is_none() {
+                pl.error = Some(CollectionSyncError::Retry {
+                    code: 0,
+                    text: "stale snapshot left bootstrap incomplete".into(),
+                });
+            }
+            return Ok((Vec::new(), state, pl));
+        }
+
+        let mut progress = Box::new(PatchListProgress {
+            committed_state: state.clone(),
+            state,
+            new_mutations: Vec::new(),
         });
         if snapshot_fresh && let Some(snapshot) = pl.snapshot.take() {
             Box::pin(self.apply_patch_list_snapshot(
@@ -1436,6 +1987,9 @@ impl AppStateProcessor {
                 validate_macs,
             ))
             .await?;
+            if let Some(established) = baseline_established.as_deref_mut() {
+                *established = true;
+            }
         }
 
         // WA Web AntiTampering: an unsynced collection (empty ltHash) can only be
@@ -1445,7 +1999,8 @@ impl AppStateProcessor {
         // the version so the next sync no longer requests a snapshot. Mark the
         // collection retryable instead; the version stays 0, so the refetch re-requests
         // a snapshot. (whatsmeow/WA Web force a snapshot re-sync here.)
-        if progress.state.version == 0 && progress.state.hash == [0u8; 128] {
+        let starts_at_genesis = progress.state.version == 0 && progress.state.hash == [0u8; 128];
+        if starts_at_genesis {
             let first_version = pl
                 .patches
                 .first()
@@ -1482,15 +2037,17 @@ impl AppStateProcessor {
         }
 
         let patches = std::mem::take(&mut pl.patches);
-        let mut processed_patches = Vec::with_capacity(patches.len());
-        for patch in patches {
+        let patch_count = patches.len();
+        let mut processed_patches = Vec::with_capacity(patch_count);
+        for (idx, patch) in patches.into_iter().enumerate() {
+            let final_page = !pl.has_more_patches && idx + 1 == patch_count;
             match Box::pin(self.apply_patch_list_patch(
                 patch,
                 collection_name,
                 keys_map.clone(),
                 &mut progress,
                 validate_macs,
-                !pl.has_more_patches,
+                final_page,
             ))
             .await
             {
@@ -1506,13 +2063,23 @@ impl AppStateProcessor {
             }
         }
         pl.patches = processed_patches;
+        if starts_at_genesis
+            && patch_count != 0
+            && let Some(established) = baseline_established.as_deref_mut()
+        {
+            *established = true;
+        }
 
         // Handle case where we only have a snapshot and no patches
         if pl.patches.is_empty() && pl.snapshot.is_some() {
             progress.state.bootstrapped |= !pl.has_more_patches;
             if let Err(error) = self
                 .backend
-                .set_version(collection_name, progress.state.clone())
+                .set_version_with_labels(
+                    collection_name,
+                    progress.state.clone(),
+                    regular_label_commit(collection_name, false, &[]),
+                )
                 .await
             {
                 return Err(committed_mutations_error(
@@ -1554,10 +2121,18 @@ impl AppStateProcessor {
             //
             // A collection already marked is skipped: every sync of a quiet one
             // ends here, and has nothing to record.
+            let empty_genesis = progress.state.version == 0 && progress.state.hash == [0u8; 128];
             progress.state.bootstrapped = true;
             self.backend
-                .set_version(collection_name, progress.state.clone())
+                .set_version_with_labels(
+                    collection_name,
+                    progress.state.clone(),
+                    regular_label_commit(collection_name, empty_genesis, &[]),
+                )
                 .await?;
+            if empty_genesis && let Some(established) = baseline_established {
+                *established = true;
+            }
         }
 
         Ok((progress.new_mutations, progress.state, pl))
@@ -1580,7 +2155,7 @@ impl AppStateProcessor {
         &self,
         collection_name: &str,
         mutations: Vec<wa::SyncdMutation>,
-    ) -> Result<(Vec<u8>, u64)> {
+    ) -> Result<(Vec<u8>, u64), AppStateSyncError> {
         use crate::appstate::hash::generate_patch_mac;
 
         // Get active key
@@ -1588,7 +2163,7 @@ impl AppStateProcessor {
             .backend
             .get_latest_sync_key_id()
             .await?
-            .ok_or_else(|| anyhow!("No app state sync key available"))?;
+            .ok_or(AppStateSyncError::NoSyncKeyAvailable)?;
         let keys = self.get_app_state_key(&key_id).await?;
 
         // Get current hash state — save base version for the caller
@@ -1626,7 +2201,7 @@ impl AppStateProcessor {
         let mut patch = {
             let mut proto = wa::SyncdPatch::default();
             proto.snapshot_mac = Some(snapshot_mac);
-            proto.key_id = buffa::MessageField::some({
+            proto.key_id = waproto::protobuf::MessageField::some({
                 let mut proto = wa::KeyId::default();
                 proto.id = Some(key_id.clone());
                 proto
@@ -1645,8 +2220,11 @@ impl AppStateProcessor {
         Ok((patch_bytes, base_version))
     }
 
-    pub async fn get_missing_key_ids(&self, pl: &PatchList) -> Result<Vec<Vec<u8>>> {
-        let key_ids = collect_key_id_refs_from_patch_list(pl.snapshot.as_ref(), &pl.patches);
+    pub async fn get_missing_key_ids(
+        &self,
+        pl: &PatchList,
+    ) -> crate::store::error::Result<Vec<Vec<u8>>> {
+        let key_ids = pl.key_id_refs();
         let mut missing = Vec::with_capacity(key_ids.len());
         for id in key_ids {
             if self.backend.get_sync_key(id).await?.is_none() {
@@ -1658,12 +2236,12 @@ impl AppStateProcessor {
 
     async fn apply_patch_list_snapshot(
         &self,
-        snapshot: wa::SyncdSnapshot,
+        snapshot: PatchSnapshot,
         pl: &mut PatchList,
         keys_map: Arc<HashMap<Vec<u8>, Arc<ExpandedAppStateKeys>>>,
         progress: &mut PatchListProgress,
         validate_macs: bool,
-    ) -> Result<()> {
+    ) -> Result<(), AppStateProcessingError> {
         let collection_name = pl.name.as_str();
         let collection_name_owned = collection_name.to_string();
 
@@ -1683,35 +2261,36 @@ impl AppStateProcessor {
         // Carried as itself rather than flattened to a string: a snapshot MAC
         // that does not match is the one error with an answer -- asking the
         // primary for the collection -- and a caller can only tell it apart
-        // from a missing key or a bad decode by downcasting to it.
-        .map_err(anyhow::Error::new)?;
+        // from a missing key or a bad decode by matching its variant.
+        ?;
 
         let (snapshot, snapshot_state, snapshot_result) = result.into_parts();
         pl.snapshot = Some(snapshot);
         progress.state = snapshot_state;
 
-        // A snapshot is a fresh baseline, so wipe the collection's prior mutation
-        // MACs first, even when the snapshot has none. Leftover
-        // index->value entries would corrupt the next patch's ltHash.
-        //
-        // Commit the version LAST. If clear/put fails on a transient store error,
-        // an already-advanced version would make the retry treat this same snapshot
-        // as stale (snapshot_is_stale) and skip it, stranding the old MACs forever.
-        self.backend.clear_mutation_macs(collection_name).await?;
-        if !snapshot_result.mutation_macs.is_empty() {
-            self.backend
-                .put_mutation_macs(
-                    collection_name,
-                    progress.state.version,
-                    &snapshot_result.mutation_macs,
-                )
-                .await?;
-        }
-        progress.state.bootstrapped |= !pl.has_more_patches;
-        self.persist_mutation_effects(&snapshot_result.mutations)
-            .await?;
+        // A snapshot is a fresh baseline, so replace MACs, materialized labels, and
+        // collection version together (or fallback in order with version last).
+        let label_ops = if collection_name == WAPatchName::Regular.as_str() {
+            extract_label_ops(&snapshot_result.mutations)
+        } else {
+            Vec::new()
+        };
+        // Only mark bootstrapped on the snapshot itself when no patches remain in this response;
+        // otherwise the last trailing patch commits completeness after all patches land.
+        progress.state.bootstrapped |= !pl.has_more_patches && pl.patches.is_empty();
+        self.persist_mutation_effects(
+            collection_name,
+            progress.state.version,
+            &snapshot_result.mutations,
+        )
+        .await?;
         self.backend
-            .set_version(collection_name, progress.state.clone())
+            .commit_snapshot_with_labels(
+                collection_name,
+                progress.state.clone(),
+                &snapshot_result.mutation_macs,
+                regular_label_commit(collection_name, true, &label_ops),
+            )
             .await?;
         // Snapshot owns the whole collection: move its Vec into the empty
         // accumulator rather than extend, which would allocate + copy a second
@@ -1733,7 +2312,7 @@ impl AppStateProcessor {
         progress: &mut PatchListProgress,
         validate_macs: bool,
         final_page: bool,
-    ) -> Result<wa::SyncdPatch> {
+    ) -> Result<wa::SyncdPatch, AppStateProcessingError> {
         let need_db_lookup = collect_unique_index_macs(&patch.mutations);
 
         // Fetch previous value MACs in one backend round-trip instead of a
@@ -1766,19 +2345,29 @@ impl AppStateProcessor {
         .await;
         let mut prepared = match processed {
             Ok(prepared) => prepared,
-            Err(error) => return Err(anyhow!("{}", error)),
+            Err(error) => return Err(AppStateSyncError::AppState(error).into()),
         };
         if final_page {
             prepared.mark_bootstrapped();
         }
-        self.persist_mutation_effects(&prepared.result().mutations)
-            .await?;
+        let label_ops = if collection_name == WAPatchName::Regular.as_str() {
+            extract_label_ops(&prepared.result().mutations)
+        } else {
+            Vec::new()
+        };
+        self.persist_mutation_effects(
+            collection_name,
+            prepared.result().state.version,
+            &prepared.result().mutations,
+        )
+        .await?;
         self.backend
-            .commit_patch(
+            .commit_patch_with_labels(
                 collection_name,
                 prepared.result().state.clone(),
                 &prepared.result().removed_index_macs,
                 &prepared.result().added_macs,
+                regular_label_commit(collection_name, false, &label_ops),
             )
             .await?;
         Ok(preparation::publish_patch(
@@ -1802,12 +2391,12 @@ impl AppStateProcessor {
         &self,
         pl: &mut PatchList,
         download: &BlobDownloadFn<'_>,
-    ) -> Result<Vec<Vec<u8>>> {
+    ) -> Result<Vec<Vec<u8>>, AppStateProcessingError> {
         // Check the original metadata before inlining can erase conflicting
         // inline mutations. Owned runtime callers use blocking preparation.
         validate_patch_list_metadata(pl)?;
         decode_external_blobs(pl, download, false)?;
-        self.get_missing_key_ids(pl).await
+        Ok(self.get_missing_key_ids(pl).await?)
     }
 }
 
@@ -1891,8 +2480,10 @@ mod external_blob_tests {
         // A referenced blob that fails to download must error, not be swallowed
         // (which would apply an empty patch and advance the version).
         let mut pl = pl_with_snapshot_ref(Some(valid_reference("/blob")));
-        let download = |_: &wa::ExternalBlobReference| -> Result<bytes::Bytes> {
-            Err(anyhow!("simulated failure"))
+        let download = |_: &wa::ExternalBlobReference| -> Result<bytes::Bytes, ExternalBlobError> {
+            Err(ExternalBlobError::download(std::io::Error::other(
+                "simulated failure",
+            )))
         };
         let error = download_external_blobs(&mut pl, &download).unwrap_err();
         assert!(format!("{error:#}").contains("simulated failure"));
@@ -1903,7 +2494,7 @@ mod external_blob_tests {
         // Download succeeds but the bytes aren't a valid SyncdSnapshot: the decode
         // error must propagate too, not just download errors.
         let mut pl = pl_with_snapshot_ref(Some(valid_reference("/blob")));
-        let download = |_: &wa::ExternalBlobReference| -> Result<bytes::Bytes> {
+        let download = |_: &wa::ExternalBlobReference| -> Result<bytes::Bytes, ExternalBlobError> {
             Ok(bytes::Bytes::from_static(&[0xFF, 0xFF, 0xFF]))
         };
         let error = download_external_blobs(&mut pl, &download).unwrap_err();
@@ -1921,8 +2512,10 @@ mod external_blob_tests {
             snapshot_ref: None,
             error: None,
         };
-        let download = |_: &wa::ExternalBlobReference| -> Result<bytes::Bytes> {
-            Err(anyhow!("simulated failure"))
+        let download = |_: &wa::ExternalBlobReference| -> Result<bytes::Bytes, ExternalBlobError> {
+            Err(ExternalBlobError::download(std::io::Error::other(
+                "simulated failure",
+            )))
         };
         let error = download_external_blobs(&mut pl, &download).unwrap_err();
         assert!(format!("{error:#}").contains("simulated failure"));
@@ -1942,7 +2535,7 @@ mod external_blob_tests {
         };
         let fetches = std::sync::atomic::AtomicUsize::new(0);
         // An empty buffer decodes as a `SyncdMutations` with no mutations.
-        let download = |_: &wa::ExternalBlobReference| -> Result<bytes::Bytes> {
+        let download = |_: &wa::ExternalBlobReference| -> Result<bytes::Bytes, ExternalBlobError> {
             fetches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(bytes::Bytes::new())
         };
@@ -1955,8 +2548,9 @@ mod external_blob_tests {
     #[test]
     fn no_external_refs_is_ok() {
         let mut pl = pl_with_snapshot_ref(None);
-        let download =
-            |_: &wa::ExternalBlobReference| -> Result<bytes::Bytes> { Ok(bytes::Bytes::new()) };
+        let download = |_: &wa::ExternalBlobReference| -> Result<bytes::Bytes, ExternalBlobError> {
+            Ok(bytes::Bytes::new())
+        };
         assert!(download_external_blobs(&mut pl, &download).is_ok());
     }
 
@@ -1966,16 +2560,12 @@ mod external_blob_tests {
         let mut patch = valid_external_patch();
         patch.mutations.push(wa::SyncdMutation::default());
         pl.patches.push(patch);
-        let download = |_: &wa::ExternalBlobReference| -> Result<bytes::Bytes> {
+        let download = |_: &wa::ExternalBlobReference| -> Result<bytes::Bytes, ExternalBlobError> {
             panic!("invalid patch reached downloader")
         };
         let error = download_external_blobs(&mut pl, &download).unwrap_err();
         assert_eq!(
-            error
-                .downcast_ref::<crate::appstate::validation::ValidationError>()
-                .unwrap()
-                .metric
-                .as_deref(),
+            error.validation_error().unwrap().metric.as_deref(),
             Some("PATCH_WITH_BOTH_INLINE_AND_EXTERNAL_MUTATIONS")
         );
         assert!(pl.patches[0].external_mutations.is_set());
@@ -1989,9 +2579,9 @@ mod dedup_tests {
     fn mutation(index_mac: &[u8]) -> wa::SyncdMutation {
         {
             let mut proto = wa::SyncdMutation::default();
-            proto.record = buffa::MessageField::some({
+            proto.record = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdRecord::default();
-                proto.index = buffa::MessageField::some({
+                proto.index = waproto::protobuf::MessageField::some({
                     let mut proto = wa::SyncdIndex::default();
                     proto.blob = Some(index_mac.to_vec());
                     proto
@@ -2156,7 +2746,7 @@ mod future_layout_tests {
         };
         let snapshot = {
             let future = processor.apply_patch_list_snapshot(
-                wa::SyncdSnapshot::default(),
+                wa::SyncdSnapshot::default().into(),
                 &mut pl,
                 keys.clone(),
                 &mut progress,
@@ -2254,7 +2844,7 @@ mod prepared_validation_tests {
             name: WAPatchName::Regular,
             has_more_patches: false,
             patches: vec![],
-            snapshot: Some(snapshot),
+            snapshot: Some(snapshot.into()),
             snapshot_ref: None,
             error: None,
         }
@@ -2309,7 +2899,8 @@ mod prepared_validation_tests {
             .unwrap_err();
         assert_eq!(
             error
-                .downcast_ref::<crate::appstate::validation::ValidationError>()
+                .preparation_error()
+                .and_then(AppStatePreparationError::validation_error)
                 .unwrap()
                 .metric
                 .as_deref(),
@@ -2323,7 +2914,8 @@ mod prepared_validation_tests {
             .unwrap_err();
         assert_eq!(
             error
-                .downcast_ref::<crate::appstate::validation::ValidationError>()
+                .preparation_error()
+                .and_then(AppStatePreparationError::validation_error)
                 .unwrap()
                 .metric
                 .as_deref(),
@@ -2363,13 +2955,11 @@ mod prepared_validation_tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(metadata_calls.load(Ordering::SeqCst), 1);
         METADATA_VALIDATION_CALLS.with(|calls| assert_eq!(calls.get(), 0));
+        let Some(PatchSnapshot::Owned(snapshot)) = &prepared.list().snapshot else {
+            panic!("an inline snapshot must preserve its owned records");
+        };
         assert_eq!(
-            prepared.list().snapshot.as_ref().unwrap().records[0]
-                .value
-                .blob
-                .as_ref()
-                .unwrap()
-                .as_ptr() as usize,
+            snapshot.records[0].value.blob.as_ref().unwrap().as_ptr() as usize,
             ptr
         );
         assert!(
@@ -2400,12 +2990,15 @@ mod prepared_validation_tests {
                 .await
                 .unwrap_err();
             assert!(matches!(
-                error.downcast_ref::<crate::appstate::AppStateError>(),
-                Some(crate::appstate::AppStateError::SnapshotMACMissing)
+                error
+                    .preparation_error()
+                    .map(AppStatePreparationError::kind),
+                Some(AppStatePreparationErrorKind::SnapshotIntegrity(_))
             ));
             assert!(
                 error
-                    .downcast_ref::<crate::appstate::validation::ValidationError>()
+                    .preparation_error()
+                    .and_then(AppStatePreparationError::validation_error)
                     .is_some()
             );
             let prepared = processor
@@ -2416,12 +3009,15 @@ mod prepared_validation_tests {
                 .await
                 .unwrap_err();
             assert!(matches!(
-                error.downcast_ref::<crate::appstate::AppStateError>(),
-                Some(crate::appstate::AppStateError::SnapshotMACMissing)
+                error
+                    .preparation_error()
+                    .map(AppStatePreparationError::kind),
+                Some(AppStatePreparationErrorKind::SnapshotIntegrity(_))
             ));
             assert!(
                 error
-                    .downcast_ref::<crate::appstate::validation::ValidationError>()
+                    .preparation_error()
+                    .and_then(AppStatePreparationError::validation_error)
                     .is_some()
             );
         }
@@ -2435,6 +3031,10 @@ mod prepared_validation_tests {
         snapshot.key_id = Default::default();
         let validated = metadata_token(&processor, list(snapshot)).await;
         assert!(!validated.can_download());
+        assert!(matches!(
+            validated.error.as_ref().map(AppStatePreparationError::kind),
+            Some(AppStatePreparationErrorKind::SnapshotIntegrity(_))
+        ));
         let prepared = processor
             .prepare_metadata_validated_patch_list(validated, &|_| panic!("invalid metadata"))
             .await;
@@ -2444,15 +3044,18 @@ mod prepared_validation_tests {
             .unwrap_err();
         assert_eq!(
             error
-                .downcast_ref::<crate::appstate::validation::ValidationError>()
+                .preparation_error()
+                .and_then(AppStatePreparationError::validation_error)
                 .unwrap()
                 .metric
                 .as_deref(),
             Some("MISSING_SNAPSHOT_MAC")
         );
         assert!(matches!(
-            error.downcast_ref::<crate::appstate::AppStateError>(),
-            Some(crate::appstate::AppStateError::SnapshotMACMissing)
+            error
+                .preparation_error()
+                .map(AppStatePreparationError::kind),
+            Some(AppStatePreparationErrorKind::SnapshotIntegrity(_))
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert_eq!(metadata_calls.load(Ordering::SeqCst), 1);
@@ -2470,7 +3073,7 @@ mod prepared_validation_tests {
     #[tokio::test(flavor = "current_thread")]
     #[allow(clippy::disallowed_methods)]
     async fn checked_metadata_still_validates_decoded_content_and_then_batch_versions() {
-        use buffa::Message;
+        use waproto::protobuf::Message;
         let processor = processor(Arc::new(AtomicUsize::new(0)));
         let mut external_snapshot = list(snapshot(false));
         external_snapshot.snapshot = None;
@@ -2492,7 +3095,8 @@ mod prepared_validation_tests {
             .unwrap_err();
         assert_eq!(
             error
-                .downcast_ref::<crate::appstate::validation::ValidationError>()
+                .preparation_error()
+                .and_then(AppStatePreparationError::validation_error)
                 .unwrap()
                 .metric
                 .as_deref(),
@@ -2531,7 +3135,8 @@ mod prepared_validation_tests {
             .unwrap_err();
         assert_eq!(
             error
-                .downcast_ref::<crate::appstate::validation::ValidationError>()
+                .preparation_error()
+                .and_then(AppStatePreparationError::validation_error)
                 .unwrap()
                 .metric
                 .as_deref(),
@@ -2563,7 +3168,7 @@ mod prepared_validation_tests {
     #[tokio::test(flavor = "current_thread")]
     #[allow(clippy::disallowed_methods)]
     async fn preparation_keeps_distinct_references_with_the_same_path_separate() {
-        use buffa::Message;
+        use waproto::protobuf::Message;
         let processor = processor(Arc::new(AtomicUsize::new(0)));
         let mut pl = PatchList {
             name: WAPatchName::Regular,
@@ -2617,5 +3222,50 @@ mod prepared_validation_tests {
                 Some(&[(position + 1) as u8][..])
             );
         }
+    }
+
+    #[test]
+    fn wasa_root_secret_action_rejects_non_bot_jids() {
+        let mut act = wa::sync_action_value::WASARootSecretAction::default();
+        act.secrets =
+            vec![wa::sync_action_value::wasa_root_secret_action::RootSecretEntry::default()];
+        let mut val = wa::SyncActionValue::default();
+        val.wasa_root_secret_action = waproto::protobuf::MessageField::some(act);
+
+        for invalid_jid in ["12345@s.whatsapp.net", "12345@lid", "@bot", "not-a-jid"] {
+            let m = Mutation {
+                index: vec!["wasa_root_secret".into(), invalid_jid.into()],
+                operation: wa::syncd_mutation::SyncdOperation::Set,
+                action_value: Some(val.clone()),
+            };
+            assert!(
+                wasa_root_secret_action(&m).is_none(),
+                "expected non-bot JID {invalid_jid} to be rejected"
+            );
+        }
+
+        let valid = Mutation {
+            index: vec!["wasa_root_secret".into(), "1807055946647697@bot".into()],
+            operation: wa::syncd_mutation::SyncdOperation::Set,
+            action_value: Some(val),
+        };
+        let (bot, _) = wasa_root_secret_action(&valid).expect("valid @bot JID should parse");
+        assert_eq!(bot.server, wacore_binary::Server::Bot);
+        assert_eq!(bot.user, "1807055946647697");
+
+        let mut other = valid.clone();
+        other.index[1] = "1807055946647698@bot".into();
+        let ordered = ordered_wasa_root_mutations(&[valid.clone(), other, valid], 12);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|update| update.revision)
+                .collect::<Vec<_>>(),
+            vec![
+                WasaAppStateRevision::mutation(12, 0),
+                WasaAppStateRevision::complete(12),
+                WasaAppStateRevision::complete(12),
+            ]
+        );
     }
 }

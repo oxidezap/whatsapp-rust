@@ -1,6 +1,6 @@
 use super::{make_group_message_info, make_placeholder_response, make_web_msg};
 use crate::client::Client;
-use buffa::Message as _;
+use waproto::protobuf::Message as _;
 use std::sync::Arc;
 use wacore::types::events::{ChannelEventHandler, InboundMessage};
 use wacore::types::jid::JidExt as _;
@@ -320,7 +320,7 @@ async fn cancelled_caller_does_not_undo_a_transport_accepted_retry() {
     }
     #[async_trait::async_trait]
     impl crate::transport::Transport for RetainedWrite {
-        async fn send(&self, bytes: bytes::Bytes) -> anyhow::Result<()> {
+        async fn send(&self, bytes: bytes::Bytes) -> Result<(), crate::transport::TransportError> {
             crate::transport::Transport::send(self.capture.as_ref(), bytes).await?;
             self.entered.send(()).await.unwrap();
             self.release.recv().await.unwrap();
@@ -647,4 +647,95 @@ async fn gate_enumeration_requires_matching_id_generation_and_source() {
             )
             .await
     );
+}
+
+fn placeholder_response_with_message(
+    info: &MessageInfo,
+    message: wa::Message,
+) -> PlaceholderResponse {
+    let mut web = make_web_msg(
+        &info.source.chat.to_string(),
+        info.source.is_from_me,
+        &info.id,
+        Some(&info.source.sender.to_string()),
+    );
+    web.message = waproto::protobuf::MessageField::some(message);
+    let mut response = PlaceholderResponse::default();
+    response.web_message_info_bytes = Some(web.encode_to_vec());
+    response
+}
+
+/// A recovered `CHAT_THEME_SETTING` must publish the typed `ChatThemeUpdate`
+/// next to the generic delivery. Recovery bypasses the commit batcher, so no
+/// other path emits it; a duplicate response still publishes neither.
+#[tokio::test]
+async fn recovered_chat_theme_setting_publishes_the_typed_event_once() {
+    recovered_chat_theme_setting_publishes(false).await;
+}
+
+/// A self-sent theme recovered over PDO can still be wrapped in
+/// `device_sent_message` — recovery does not unwrap it the way the ordinary
+/// receive path does — and must publish the same typed event.
+#[tokio::test]
+async fn recovered_device_sent_chat_theme_setting_publishes_the_typed_event_once() {
+    recovered_chat_theme_setting_publishes(true).await;
+}
+
+async fn recovered_chat_theme_setting_publishes(device_sent: bool) {
+    use wacore::types::chat_theme::{ChatTheme, ChatWallpaper};
+    use wacore::types::events::Event;
+
+    let (client, info) = client_with_session().await;
+    // A device-sent setting was sent by this account, so the fixture must
+    // carry that identity too, not just the wrapper.
+    let info = if device_sent {
+        let mut info = (*info).clone();
+        info.source.is_from_me = true;
+        Arc::new(info)
+    } else {
+        info
+    };
+    let request_id = send_automatic(&client, &info).await;
+    let (handler, rx) = ChannelEventHandler::new();
+    client.core.event_bus.subscribe_handler(handler).detach();
+
+    let theme = ChatTheme::color_scheme("Emerald").with_wallpaper(ChatWallpaper::Stock {
+        stock_image_id: "00002".into(),
+        dim_level: Some(0.5),
+    });
+    let setting = wacore::send::build_chat_theme_message(&theme, 1_766_847_151_123).unwrap();
+    let setting = if device_sent {
+        wacore::messages::wrap_device_sent(setting, info.source.chat.to_string())
+    } else {
+        setting
+    };
+    let response = placeholder_response_with_message(&info, setting);
+
+    for _ in 0..2 {
+        client
+            .handle_placeholder_resend_response(&response, &request_id)
+            .await;
+    }
+
+    let mut updates = Vec::new();
+    let mut message_ids = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        match &*event {
+            Event::ChatThemeUpdate(update) => updates.push((**update).clone()),
+            Event::Messages(_) => {
+                message_ids.extend(event.messages().map(|m| m.info.id.to_string()))
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(message_ids, ["RECOVER_CONTENT"], "one generic delivery");
+    assert_eq!(updates.len(), 1, "the recovered setting publishes once");
+    let update = &updates[0];
+    assert_eq!(update.chat, info.source.chat);
+    assert_eq!(update.sender, info.source.sender);
+    assert_eq!(update.message_id.as_str(), "RECOVER_CONTENT");
+    assert_eq!(update.setting_timestamp_ms, Some(1_766_847_151_123));
+    assert!(!update.clear_theme);
+    assert_eq!(update.theme.as_ref(), Some(&theme));
+    assert_eq!(update.is_from_me, device_sent);
 }

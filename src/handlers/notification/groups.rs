@@ -46,9 +46,15 @@ pub(crate) fn handle_server_sync_notification(client: &Arc<Client>, nr: &NodeRef
         let generation = client
             .connection_generation
             .load(std::sync::atomic::Ordering::Acquire);
+        // A notification can own a collection the post-login sync skips.
+        // Include it in the benchmark drain even before its first poll.
+        #[cfg(feature = "bench-harness")]
+        let startup = client.bench_startup.begin_background();
         client
             .runtime
             .spawn(Box::pin(async move {
+                #[cfg(feature = "bench-harness")]
+                let _startup = startup;
                 if client_clone
                     .connection_generation
                     .load(std::sync::atomic::Ordering::Acquire)
@@ -196,16 +202,23 @@ pub(crate) async fn handle_group_notification(
         // addParticipantInfo / removeParticipantInfo pattern and avoids a
         // group metadata IQ round-trip.
         match &action {
-            GroupNotificationAction::Add { participants, .. } => {
+            GroupNotificationAction::Add { participants, .. }
+            | GroupNotificationAction::Promote { participants, .. } => {
                 let Some(metadata) = scope
                     .run(client, client.lock_group_metadata(&notification.group_jid))
                     .await
                 else {
                     return false;
                 };
-                let Some(current) = scope.run(client, metadata.current()).await else {
-                    return false;
+                let current = match scope.run(client, metadata.current_or_persisted()).await {
+                    Some(Ok(current)) => current,
+                    Some(Err(err)) => {
+                        warn!(target: "Client/Group", "Failed to load group metadata from storage; ACK withheld: {err}");
+                        return false;
+                    }
+                    None => return false,
                 };
+                let is_add = matches!(action, GroupNotificationAction::Add { .. });
                 if let Some(info) = current {
                     let mut info = Arc::unwrap_or_clone(info);
                     info.add_participants(
@@ -213,20 +226,23 @@ pub(crate) async fn handle_group_notification(
                             .iter()
                             .map(|p| (&p.jid, p.phone_number.as_ref())),
                     );
-                    metadata.publish_scoped(Arc::new(info), Some(scope)).await;
+                    if let Err(err) = metadata.publish_scoped(Arc::new(info), Some(scope)).await {
+                        warn!(target: "Client/Group", "Failed to persist group metadata on {}; ACK withheld: {err}", action.tag_name());
+                        return false;
+                    }
                     debug!(
                         target: "Client/Group",
-                        "Patched group cache for {}: added {} participants",
-                        notification.group_jid.observe(), participants.len()
+                        "Patched group cache for {}: {} {} participants",
+                        notification.group_jid.observe(),
+                        if is_add { "added" } else { "promoted" },
+                        participants.len()
                     );
-                } else {
-                    // Cache expired: can't patch in place, so drop the now-stale blob.
+                } else if is_add {
                     debug!(
                         target: "Client/Group",
-                        "Group cache expired for {}: invalidating persisted metadata (add)",
+                        "No group metadata found for {}: skipping in-place patch (add)",
                         notification.group_jid.observe()
                     );
-                    metadata.invalidate_scoped(Some(scope)).await;
                 }
             }
             GroupNotificationAction::Remove { participants, .. } => {
@@ -237,29 +253,36 @@ pub(crate) async fn handle_group_notification(
                 else {
                     return false;
                 };
-                let Some(current) = scope.run(client, metadata.current()).await else {
-                    return false;
+                let current = match scope.run(client, metadata.current_or_persisted()).await {
+                    Some(Ok(current)) => current,
+                    Some(Err(err)) => {
+                        warn!(target: "Client/Group", "Failed to load group metadata from storage; ACK withheld: {err}");
+                        return false;
+                    }
+                    None => return false,
                 };
                 if !scope.is_current(client) {
                     return false;
                 }
+                let mut publish_err = None;
                 if let Some(info) = current {
                     let mut info = Arc::unwrap_or_clone(info);
                     info.remove_participants(&users);
-                    metadata.publish(Arc::new(info)).await;
+                    if let Err(err) = metadata.publish_scoped(Arc::new(info), Some(scope)).await {
+                        warn!(target: "Client/Group", "Failed to persist group metadata on remove: {err}");
+                        publish_err = Some(err);
+                    }
                     debug!(
                         target: "Client/Group",
                         "Patched group cache for {}: removed {} participants",
                         notification.group_jid.observe(), participants.len()
                     );
                 } else {
-                    // Cache expired: can't patch in place, so drop the now-stale blob.
                     debug!(
                         target: "Client/Group",
-                        "Group cache expired for {}: invalidating persisted metadata (remove)",
+                        "No group metadata found for {}: skipping in-place patch (remove)",
                         notification.group_jid.observe()
                     );
-                    metadata.invalidate().await;
                 }
                 if let Err(error) = metadata
                     .rotate_sender_key_on_participant_remove(&users)
@@ -268,6 +291,38 @@ pub(crate) async fn handle_group_notification(
                     warn!(target: "Client/Group", "Sender-key retirement failed; ACK withheld: {error}");
                     return false;
                 }
+                if let Some(err) = publish_err {
+                    warn!(target: "Client/Group", "Failed to persist group metadata on remove; ACK withheld: {err}");
+                    return false;
+                }
+            }
+            GroupNotificationAction::Demote { .. } => {
+                // Roles changed; participant set and routing info remain valid.
+                debug!(
+                    target: "Client/Group",
+                    "Group demote notification for {}: participant routing unchanged",
+                    notification.group_jid.observe()
+                );
+            }
+            GroupNotificationAction::MembershipApprovalMode { enabled, .. } => {
+                debug!(
+                    target: "Client/Group",
+                    "Group membership approval mode changed for {} to {enabled}: retaining cached metadata",
+                    notification.group_jid.observe()
+                );
+            }
+            GroupNotificationAction::Locked { .. }
+            | GroupNotificationAction::Unlocked
+            | GroupNotificationAction::Announce
+            | GroupNotificationAction::NotAnnounce
+            | GroupNotificationAction::Ephemeral { .. }
+            | GroupNotificationAction::MemberAddMode { .. } => {
+                debug!(
+                    target: "Client/Group",
+                    "Group setting updated ({}) for {}: retaining cached metadata",
+                    action.tag_name(),
+                    notification.group_jid.observe()
+                );
             }
             GroupNotificationAction::Modify { .. } => {
                 // A participant changed number / migrated PN<->LID. WA Web
@@ -569,6 +624,8 @@ pub(crate) fn handle_mex_notification(client: &Arc<Client>, node: &NodeRef<'_>) 
         }
     };
 
+    super::scheduled::dispatch(&client.core.event_bus, &op_name, &payload);
+
     let mut attrs = node.attrs();
     let from = attrs.optional_jid("from");
     let stanza_id = attrs.optional_string("id").map(|s| s.into_owned());
@@ -852,7 +909,16 @@ mod tests {
 
         let node = server_sync_node(&[("regular", 1)]);
         let node_ref = node.as_node_ref();
+        #[cfg(feature = "bench-harness")]
+        tokio::time::timeout(Duration::from_secs(5), client.bench_startup.wait())
+            .await
+            .expect("client setup must finish before the notification");
         handle_server_sync_notification(&client, &node_ref);
+        #[cfg(feature = "bench-harness")]
+        {
+            assert_eq!(client.bench_startup.pending(), 1);
+            assert_eq!(client.bench_startup.pending_before_offline(), 0);
+        }
 
         // The engine asks the server exactly what the direct-call harness
         // answers with an empty collection result, which counts as synced.
@@ -864,7 +930,13 @@ mod tests {
             .expect("every IQ carries an id")
             .into_owned();
         let response = batch_result(&id, &[("regular", None)]);
+        #[cfg(feature = "bench-harness")]
+        assert_eq!(client.bench_startup.pending(), 1);
         crate::test_utils::answer_iq(&client, &id, &response).await;
+        #[cfg(feature = "bench-harness")]
+        tokio::time::timeout(Duration::from_secs(5), client.bench_startup.wait())
+            .await
+            .expect("the notification task must finish after applying the response");
 
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {

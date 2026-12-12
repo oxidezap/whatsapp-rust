@@ -10,19 +10,28 @@ use wacore::libsignal::protocol::{
 };
 use wacore::message_processing::EncType;
 use wacore::messages::MessageUtils;
-use wacore::types::jid::{JidExt, make_sender_key_name};
+use wacore::types::jid::{JidExt, make_sender_key_name, pq_session_address};
 use wacore_binary::Node;
 use wacore_binary::{Jid, JidExt as _};
 
 use crate::client::Client;
 
 /// Error returned by the low-level Signal protocol operations.
-#[derive(Debug, Error)]
+#[derive(Error)]
 #[non_exhaustive]
 pub enum SignalError {
     /// A Signal protocol primitive (encrypt/decrypt/session) failed.
     #[error("{0}")]
     Protocol(#[from] SignalProtocolError),
+    /// Failed to establish a session before encrypting for devices.
+    #[error("{0}")]
+    SessionSetup(#[from] wacore::send::SessionSetupError),
+    #[error("{0}")]
+    Store(#[from] wacore::store::error::StoreError),
+    #[error("{0}")]
+    SenderKeyCache(#[from] wacore::store::signal_cache::SenderKeyCacheError),
+    #[error("session check failed: {0}")]
+    SessionCheck(#[source] wacore::store::error::StoreError),
     /// The requested operation is not valid for this input (e.g. a sender-key
     /// or message-secret envelope passed to the pairwise decrypt path).
     #[error("unsupported signal operation: {0}")]
@@ -32,15 +41,34 @@ pub enum SignalError {
     InvalidInput(String),
     /// Catch-all for internal failures (device resolution, cache flush).
     #[error("{0}")]
-    Internal(#[from] anyhow::Error),
+    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl std::fmt::Debug for SignalError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 impl From<crate::client::SignalMaintenanceError> for SignalError {
     fn from(err: crate::client::SignalMaintenanceError) -> Self {
         match err {
             crate::client::SignalMaintenanceError::Signal(e) => SignalError::Protocol(e),
-            other => SignalError::Internal(other.into()),
+            other => SignalError::Internal(Box::new(other)),
         }
+    }
+}
+
+impl From<crate::usync::DeviceSyncError> for SignalError {
+    fn from(err: crate::usync::DeviceSyncError) -> Self {
+        Self::Internal(Box::new(err))
+    }
+}
+
+impl From<crate::client::SessionEnsureError> for SignalError {
+    fn from(err: crate::client::SessionEnsureError) -> Self {
+        Self::Internal(Box::new(err))
     }
 }
 
@@ -281,10 +309,27 @@ impl<'a> Signal<'a> {
 
     async fn delete_pairwise_state_at(&self, jid: &Jid) {
         let address = jid.to_protocol_address();
+        let pq = pq_session_address(&address);
+        let _account_guard = self.client.lock_companion_account(jid).await;
         let lock = self.client.session_lock_for(address.as_str()).await;
         let _guard = lock.lock().await;
-        self.client.signal_cache.delete_session(&address).await;
-        self.client.signal_cache.delete_identity(&address).await;
+        let _pq_guard = if let Some(address) = &pq {
+            Some(
+                self.client
+                    .session_lock_for(address.as_str())
+                    .await
+                    .lock_arc()
+                    .await,
+            )
+        } else {
+            None
+        };
+        for address in std::iter::once(&address).chain(pq.as_ref()) {
+            self.client
+                .signal_cache
+                .delete_pairwise_state(address)
+                .await;
+        }
     }
 
     /// Install a supplied pairwise pre-key bundle and durably expose the new
@@ -398,7 +443,10 @@ impl<'a> Signal<'a> {
         )
         .begin_commit();
         drop(chain_guard);
-        let confirmation = self.client.confirm_signal_state_pre_wire().await?;
+        let confirmation = self
+            .client
+            .confirm_signal_state_pre_wire_for_sender_key(sender_key_name.cache_key())
+            .await?;
         Ok(distribution.confirm(confirmation).into_payload())
     }
 
@@ -519,7 +567,7 @@ impl<'a> Signal<'a> {
 
         // Same pre-wire gate as the send path: the caller transmits these
         // bytes, so a raised lease must be durable before they leave here.
-        let confirmation = self.client.confirm_signal_state_pre_wire().await?;
+        let confirmation = self.client.confirm_signal_state_pre_wire(None).await?;
 
         let (_, is_prekey, bytes) =
             wacore::send::extract_ciphertext(encrypted.confirm(confirmation).into_payload())
@@ -532,7 +580,7 @@ impl<'a> Signal<'a> {
         Ok((enc_type, bytes.into_vec()))
     }
 
-    /// Decrypt a Signal protocol message from a sender.
+    /// Decrypt a classic Signal protocol message from a sender.
     ///
     /// Returns raw padded plaintext. Use [`MessageUtils::unpad_message_ref`]
     /// with the stanza's `v` attribute if WhatsApp message unpadding is needed.
@@ -547,7 +595,13 @@ impl<'a> Signal<'a> {
     ) -> Result<Vec<u8>, SignalError> {
         let parsed = match enc_type {
             EncType::PreKeyMessage => {
-                CiphertextMessage::PreKeySignalMessage(PreKeySignalMessage::try_from(ciphertext)?)
+                let message = PreKeySignalMessage::try_from(ciphertext)?;
+                if message.kyber_pre_key_id().is_some() {
+                    return Err(SignalError::Unsupported(
+                        "PQ prekey messages require the scoped message receive path".into(),
+                    ));
+                }
+                CiphertextMessage::PreKeySignalMessage(message)
             }
             EncType::Message => {
                 CiphertextMessage::SignalMessage(SignalMessage::try_from(ciphertext)?)
@@ -599,7 +653,11 @@ impl<'a> Signal<'a> {
         group_jid: &Jid,
         plaintext: &[u8],
     ) -> Result<(Option<Vec<u8>>, Vec<u8>), SignalError> {
-        let own_jid = self.client.get_own_jid_for_group(group_jid).await?;
+        let own_jid = self
+            .client
+            .get_own_jid_for_group(group_jid)
+            .await
+            .map_err(|e| SignalError::Internal(e.into()))?;
         let sender_addr = own_jid.to_protocol_address();
         let sender_key_name = make_sender_key_name(group_jid, &sender_addr);
 
@@ -667,7 +725,10 @@ impl<'a> Signal<'a> {
         // The durability gate can need the processing permit, whose holder may
         // need this chain lock.
         drop(_chain_guard);
-        let confirmation = self.client.confirm_signal_state_pre_wire().await?;
+        let confirmation = self
+            .client
+            .confirm_signal_state_pre_wire_for_sender_key(sender_key_name.cache_key())
+            .await?;
 
         let ciphertext = ciphertext.confirm(confirmation).into_payload();
         if let Some(distribution) = &skdm_bytes {
@@ -730,7 +791,7 @@ impl<'a> Signal<'a> {
             .signal_cache
             .has_session(&signal_addr, &*device_snapshot.backend)
             .await
-            .map_err(|e| SignalError::Internal(e.context("session check failed")))?;
+            .map_err(SignalError::SessionCheck)?;
         if exists || !self.migrate_legacy_pairwise_state(jid, &resolved).await? {
             return Ok(exists);
         }
@@ -738,7 +799,7 @@ impl<'a> Signal<'a> {
             .signal_cache
             .has_session(&signal_addr, &*device_snapshot.backend)
             .await
-            .map_err(|e| SignalError::Internal(e.context("session check failed")))
+            .map_err(SignalError::SessionCheck)
     }
 
     /// Delete Signal sessions and identity keys for the given JIDs.
@@ -746,6 +807,8 @@ impl<'a> Signal<'a> {
     /// Matches WA Web's `deleteRemoteSession` which removes both session
     /// and identity as a paired operation. Changes are flushed to the
     /// persistent backend before returning.
+    ///
+    /// Eligible LID devices have both their ordinary and PQ state removed.
     ///
     /// When a supplied PN JID resolves to LID, both namespace representations
     /// are removed so legacy PN state cannot be migrated back after deletion.
@@ -804,7 +867,7 @@ impl<'a> Signal<'a> {
             )
             .begin_commit()
         };
-        let confirmation = self.client.confirm_signal_state_pre_wire().await?;
+        let confirmation = self.client.confirm_signal_state_pre_wire(None).await?;
 
         let result = result.confirm(confirmation).into_payload();
         Ok((result.participant_nodes, result.includes_prekey_message))
@@ -1014,6 +1077,76 @@ impl Signal<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn direct_pairwise_decrypt_accepts_classic_v4_messages() {
+        use wacore::libsignal::engine::{RustCrypto, codec};
+        use wacore::libsignal::protocol::{IdentityKey, SessionRecord};
+
+        let (sender, _) = crate::test_utils::create_iq_test_client().await;
+        let (receiver, _) = crate::test_utils::create_iq_test_client().await;
+        let peer = Jid::lid("100000000000089");
+        let recipient = Jid::lid("100000000000090");
+        let address = recipient.to_protocol_address();
+        let device = receiver.persistence_manager.get_device_snapshot();
+        let bundle = PreKeyBundle::new(
+            device.registration_id,
+            1.into(),
+            None,
+            device.signed_pre_key_id.into(),
+            device.signed_pre_key.public_key,
+            device.signed_pre_key_signature.to_vec(),
+            IdentityKey::new(device.identity_key.public_key),
+        )
+        .unwrap();
+        sender
+            .signal()
+            .install_prekey_bundle(&recipient, &bundle)
+            .await
+            .unwrap();
+        let stored = sender
+            .persistence_manager
+            .backend_ref()
+            .get_session(address.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut record = codec::decode_session_record(&RustCrypto, &stored).unwrap();
+        record.current.as_mut().unwrap().version = 4;
+        sender
+            .signal_cache
+            .put_session(
+                &address,
+                SessionRecord::deserialize(&codec::encode_session_record(&record)).unwrap(),
+            )
+            .await;
+
+        let (kind, wire) = sender
+            .signal()
+            .encrypt_message(&recipient, b"classic v4")
+            .await
+            .unwrap();
+        assert_eq!(kind, EncType::PreKeyMessage);
+        let plaintext = receiver
+            .signal()
+            .decrypt_message(&peer, kind, &wire)
+            .await
+            .unwrap();
+        assert_eq!(plaintext, b"classic v4");
+
+        let (_, wire) = sender
+            .signal()
+            .encrypt_message(&recipient, b"next")
+            .await
+            .unwrap();
+        let wrapper = PreKeySignalMessage::try_from(wire.as_slice()).unwrap();
+        let plaintext = receiver
+            .signal()
+            .decrypt_message(&peer, EncType::Message, wrapper.message().serialized())
+            .await
+            .unwrap();
+        assert_eq!(plaintext, b"next");
+    }
 
     /// Gate the real cold session read after encryption/decryption has taken
     /// its guards, so recovery cannot retire the account during identity writes.
@@ -1685,8 +1818,7 @@ mod tests {
                 None,
                 SessionPlan::assume_ready(devices.len()),
             )
-            .await
-            .unwrap();
+            .await;
             assert_eq!(result.encrypted_devices.len(), devices.len());
             assert_eq!(
                 provider.encrypts.load(Ordering::Relaxed) - before,
@@ -2275,28 +2407,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_sessions_removes_legacy_and_resolved_namespaces() {
+    async fn delete_sessions_removes_legacy_resolved_and_scoped_state() {
         let (client, backend) = memory_client().await;
         let pn = Jid::pn_device("15550002005", 5);
         let lid = Jid::lid_device("100000000000005", 5);
         seed_legacy_pn_session_with_mapping(&client, &pn, &lid, 4247).await;
         let pn_address = pn.to_protocol_address();
         let lid_address = lid.to_protocol_address();
-
-        assert!(
+        let pq_address = pq_session_address(&lid_address).unwrap();
+        let session = backend
+            .get_session(pn_address.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        let identity = backend
+            .load_identity(pn_address.as_str())
+            .await
+            .unwrap()
+            .unwrap();
+        let addresses = [pn_address, lid_address, pq_address];
+        for address in &addresses[1..] {
             backend
-                .get_session(pn_address.as_str())
+                .put_session(address.as_str(), &session)
                 .await
-                .unwrap()
-                .is_some()
-        );
-        assert!(
+                .unwrap();
             backend
-                .load_identity(pn_address.as_str())
+                .put_identity(address.as_str(), identity)
                 .await
-                .unwrap()
-                .is_some()
-        );
+                .unwrap();
+        }
 
         client
             .signal()
@@ -2304,13 +2443,14 @@ mod tests {
             .await
             .expect("delete both known namespaces");
 
-        for address in [&pn_address, &lid_address] {
+        for address in &addresses {
             assert!(
                 backend
                     .get_session(address.as_str())
                     .await
                     .unwrap()
-                    .is_none()
+                    .is_none(),
+                "session remained at {address:?}"
             );
             assert!(
                 backend

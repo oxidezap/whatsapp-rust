@@ -19,13 +19,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   PROTOC_VERSION: '3.25.3'
-  SCCACHE_GHA_ENABLED: "true"
-  RUSTC_WRAPPER: "sccache"
-  # The target dir is restored fresh each run (Swatinem cache), so incremental
-  # state is always cold and only bloats artifacts; worse, sccache refuses to
-  # cache incremental compilations, so leaving it on excludes the workspace
-  # crates from caching entirely.
-  CARGO_INCREMENTAL: "0"
 
 jobs:
   e2e:
@@ -44,7 +37,7 @@ jobs:
       mock-server:
         # Generated from .github/bartender-image.txt by
         # cargo xt ci sync-bartender-image.
-        image: ghcr.io/whiskeysockets-devtools/bartender@sha256:56cbabbc2bba22a3306bfdf7bf02f0fbd6041483a7cac8b0c6217ac4cfa58f75
+        image: ghcr.io/whiskeysockets-devtools/bartender@sha256:091d3aa86e0f0dfa5f8d9e02211e267352ff9690a33685b88240606a97606d0d
         credentials:
           username: ${{ github.actor }}
           password: ${{ secrets.BARTENDER_GHCR_TOKEN }}
@@ -69,17 +62,12 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-nextest
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-      # Cache the target dir too: sccache can't cache proc-macros, build scripts
-      # or bins (linker-output crate types), and those recompile every run.
-      # Swatinem restores them; sccache still fills in after a Cargo.lock change.
-      - name: Cache Rust build (registry + target)
-        uses: Swatinem/rust-cache@v2
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          cache-targets: "true"
+          cache-generation: rust-ci-e2e
       - name: Wait for mock server
-        run: cargo xt ci workflow wait-for-mock
+        run: mbx xt ci workflow wait-for-mock
       # The `e2e` nextest profile (.config/nextest.toml) carries the hang guard.
       # No `--nocapture`: nextest captures per test and replays the output of the
       # failures only, so a red run is readable instead of 25 interleaved logs.
@@ -89,7 +77,7 @@ jobs:
           RUST_LOG: info
           NEXTEST_PROFILE: e2e
           TEST_TIMINGS_DIR: ${{ runner.temp }}/test-timings
-        run: cargo xt ci nextest-timed e2e -- -p e2e-tests
+        run: mbx xt ci nextest-timed e2e -- -p e2e-tests
       - name: Publish test timings
         if: always()
         uses: actions/upload-artifact@v7

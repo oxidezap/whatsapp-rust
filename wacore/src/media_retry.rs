@@ -10,37 +10,95 @@
 //! Reference: WAWebCryptoMediaRetry, WAWebSendServerErrorReceiptJob,
 //! WAWebHandleMediaRetryNotification.
 
-use anyhow::{Result, anyhow};
-use buffa::MessageView;
 use rand::Rng;
 use wacore_binary::Jid;
 use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{Node, NodeContentRef, NodeRef};
 use wacore_libsignal::crypto::{aes_256_gcm_decrypt, aes_256_gcm_encrypt};
+use waproto::protobuf::MessageView;
 use waproto::whatsapp as wa;
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum MediaRetryError {
+    #[error("HKDF expand failed: {0}")]
+    Key(#[source] crate::crypto::CryptoError),
+    #[error("AES-GCM encrypt failed: {0}")]
+    Encrypt(#[source] wacore_libsignal::crypto::CryptoProviderError),
+    #[error("AES-GCM decrypt failed: {0}")]
+    Decrypt(#[source] wacore_libsignal::crypto::CryptoProviderError),
+    #[error("Invalid IV length")]
+    InvalidIv,
+    #[error("notification missing 'id' attribute")]
+    MissingId,
+    #[error("notification has neither <error> nor <encrypt> child")]
+    MissingEncrypt,
+    #[error("missing enc_p in encrypt node")]
+    MissingCiphertext,
+    #[error("missing enc_iv in encrypt node")]
+    MissingIv,
+    #[error("protobuf decode failed: {0}")]
+    Decode(#[source] waproto::protobuf::DecodeError),
+    #[error("encrypted media retry notification missing stanza ID")]
+    MissingStanzaId,
+    #[error("stanza ID mismatch: expected {expected}, got {actual}")]
+    StanzaIdMismatch { expected: String, actual: String },
+    #[error("SUCCESS result but no directPath")]
+    MissingDirectPath,
+}
 
 const MEDIA_RETRY_HKDF_INFO: &str = "WhatsApp Media Retry Notification";
 const ENC_IV_SIZE: usize = 12;
 
 /// Result of a media retry request.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum MediaRetryResult {
     /// Server re-uploaded the media; new path available.
     Success {
         direct_path: String,
+        /// Optional per-message secret carried in
+        /// `MediaRetryNotification.messageSecret` (field 4), if populated
+        /// by the primary device.
+        ///
+        /// WhatsApp Web (`WAWebHandleMediaRetryNotification`) does not consume
+        /// this field and decrypts re-uploaded media with the original
+        /// `media_key`; surfaced verbatim for callers that inspect or persist
+        /// notification fields.
+        message_secret: Option<Vec<u8>>,
     },
     GeneralError,
     NotFound,
     DecryptionError,
 }
 
+impl std::fmt::Debug for MediaRetryResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Success {
+                direct_path,
+                message_secret,
+            } => f
+                .debug_struct("Success")
+                .field("direct_path", direct_path)
+                .field(
+                    "message_secret",
+                    &message_secret.as_ref().map(|_| "[REDACTED]"),
+                )
+                .finish(),
+            Self::GeneralError => f.write_str("GeneralError"),
+            Self::NotFound => f.write_str("NotFound"),
+            Self::DecryptionError => f.write_str("DecryptionError"),
+        }
+    }
+}
+
 /// Derive a 32-byte AES-256-GCM key from a media key using HKDF-SHA256.
 ///
 /// WA Web: `WACryptoHkdf.extractAndExpand(mediaKey, "WhatsApp Media Retry Notification", 32)`
-fn derive_media_retry_key(media_key: &[u8]) -> Result<[u8; 32]> {
+fn derive_media_retry_key(media_key: &[u8]) -> Result<[u8; 32], MediaRetryError> {
     let mut key = [0u8; 32];
     crate::crypto::hkdf_sha256_into(media_key, None, MEDIA_RETRY_HKDF_INFO.as_bytes(), &mut key)
-        .map_err(|e| anyhow!("HKDF expand failed: {e}"))?;
+        .map_err(MediaRetryError::Key)?;
     Ok(key)
 }
 
@@ -60,7 +118,7 @@ fn get_bytes_content_ref<'a>(node: &'a NodeRef<'_>) -> Option<&'a [u8]> {
 pub fn encrypt_media_retry_receipt(
     media_key: &[u8],
     stanza_id: &str,
-) -> Result<(Vec<u8>, [u8; ENC_IV_SIZE])> {
+) -> Result<(Vec<u8>, [u8; ENC_IV_SIZE]), MediaRetryError> {
     let key = derive_media_retry_key(media_key)?;
 
     let mut iv = [0u8; ENC_IV_SIZE];
@@ -75,7 +133,7 @@ pub fn encrypt_media_retry_receipt(
 
     let mut ciphertext = Vec::with_capacity(plaintext.len() + 16);
     aes_256_gcm_encrypt(&key, &iv, stanza_id.as_bytes(), &plaintext, &mut ciphertext)
-        .map_err(|e| anyhow!("AES-GCM encrypt failed: {e}"))?;
+        .map_err(MediaRetryError::Encrypt)?;
 
     Ok((ciphertext, iv))
 }
@@ -90,9 +148,9 @@ pub fn decrypt_media_retry_notification(
     stanza_id: &str,
     iv: &[u8],
     ciphertext: &[u8],
-) -> Result<Vec<u8>> {
+) -> Result<Vec<u8>, MediaRetryError> {
     let key = derive_media_retry_key(media_key)?;
-    let nonce: &[u8; 12] = iv.try_into().map_err(|_| anyhow!("Invalid IV length"))?;
+    let nonce: &[u8; 12] = iv.try_into().map_err(|_| MediaRetryError::InvalidIv)?;
 
     let mut plaintext = Vec::with_capacity(ciphertext.len().saturating_sub(16));
     aes_256_gcm_decrypt(
@@ -102,7 +160,7 @@ pub fn decrypt_media_retry_notification(
         ciphertext,
         &mut plaintext,
     )
-    .map_err(|e| anyhow!("AES-GCM decrypt failed: {e}"))?;
+    .map_err(MediaRetryError::Decrypt)?;
 
     Ok(plaintext)
 }
@@ -190,11 +248,11 @@ pub fn build_history_sync_server_error_receipt(
 pub fn parse_media_retry_notification(
     node: &NodeRef<'_>,
     media_key: &[u8],
-) -> Result<MediaRetryResult> {
+) -> Result<MediaRetryResult, MediaRetryError> {
     let msg_id = node
         .get_attr("id")
         .map(|v| v.as_str())
-        .ok_or_else(|| anyhow!("notification missing 'id' attribute"))?
+        .ok_or(MediaRetryError::MissingId)?
         .into_owned();
 
     // Check for error child first
@@ -214,44 +272,70 @@ pub fn parse_media_retry_notification(
     // Decrypt success response
     let encrypt_node = node
         .get_optional_child_by_tag(&["encrypt"])
-        .ok_or_else(|| anyhow!("notification has neither <error> nor <encrypt> child"))?;
+        .ok_or(MediaRetryError::MissingEncrypt)?;
 
     let enc_p = encrypt_node
         .get_optional_child_by_tag(&["enc_p"])
         .and_then(get_bytes_content_ref)
-        .ok_or_else(|| anyhow!("missing enc_p in encrypt node"))?;
+        .ok_or(MediaRetryError::MissingCiphertext)?;
 
     let enc_iv = encrypt_node
         .get_optional_child_by_tag(&["enc_iv"])
         .and_then(get_bytes_content_ref)
-        .ok_or_else(|| anyhow!("missing enc_iv in encrypt node"))?;
+        .ok_or(MediaRetryError::MissingIv)?;
 
     let plaintext = decrypt_media_retry_notification(media_key, &msg_id, enc_iv, enc_p)?;
-    let notification = wa::MediaRetryNotificationView::decode_view(&plaintext)
-        .map_err(|e| anyhow!("protobuf decode failed: {e}"))?;
+    let projected = waproto::codec::media_retry_success(&plaintext);
+    let notification = if projected.is_none() {
+        Some(
+            wa::MediaRetryNotificationView::decode_view(&plaintext)
+                .map_err(MediaRetryError::Decode)?,
+        )
+    } else {
+        None
+    };
 
     // The encrypted payload must bind to the outer correlation ID, including
     // on error results. Plaintext <error> notifications take the branch above.
-    let returned_id = notification
-        .stanza_id
-        .ok_or_else(|| anyhow!("encrypted media retry notification missing stanza ID"))?;
+    let returned_id = projected
+        .map(|(id, _)| id)
+        .or_else(|| notification.as_ref().and_then(|message| message.stanza_id))
+        .ok_or(MediaRetryError::MissingStanzaId)?;
     if returned_id != msg_id.as_str() {
-        return Err(anyhow!(
-            "stanza ID mismatch: expected {msg_id}, got {returned_id}"
-        ));
+        return Err(MediaRetryError::StanzaIdMismatch {
+            expected: msg_id,
+            actual: returned_id.to_owned(),
+        });
     }
 
     // Check result enum
-    let result_type = notification
-        .result
-        .unwrap_or(wa::media_retry_notification::ResultType::GENERAL_ERROR);
+    let result_type = if projected.is_some() {
+        wa::media_retry_notification::ResultType::SUCCESS
+    } else {
+        notification
+            .as_ref()
+            .and_then(|message| message.result)
+            .unwrap_or(wa::media_retry_notification::ResultType::GENERAL_ERROR)
+    };
     match result_type {
         wa::media_retry_notification::ResultType::SUCCESS => {
-            let direct_path = notification
-                .direct_path
-                .ok_or_else(|| anyhow!("SUCCESS result but no directPath"))?
+            let direct_path = projected
+                .map(|(_, path)| path)
+                .or_else(|| {
+                    notification
+                        .as_ref()
+                        .and_then(|message| message.direct_path)
+                })
+                .ok_or(MediaRetryError::MissingDirectPath)?
                 .to_string();
-            Ok(MediaRetryResult::Success { direct_path })
+            let message_secret = notification
+                .as_ref()
+                .and_then(|message| message.message_secret)
+                .map(|bytes| bytes.to_vec());
+            Ok(MediaRetryResult::Success {
+                direct_path,
+                message_secret,
+            })
         }
         wa::media_retry_notification::ResultType::NOT_FOUND => Ok(MediaRetryResult::NotFound),
         wa::media_retry_notification::ResultType::DECRYPTION_ERROR => {
@@ -269,9 +353,22 @@ mod tests {
     // bundle 034314e49fa571a8e2e8491843a15536326b4a47d1f66ac7704d2332ee1b391e,
     // bytes 1049768..1052840, compares decrypted stanzaId strictly.
     #[test]
+    fn rejects_missing_id_and_invalid_iv_with_typed_errors() {
+        let node = NodeBuilder::new("notification").build();
+        assert!(matches!(
+            parse_media_retry_notification(&node.as_node_ref(), &[0; 32]),
+            Err(MediaRetryError::MissingId)
+        ));
+        assert!(matches!(
+            decrypt_media_retry_notification(&[0; 32], "id", &[0; 11], &[]),
+            Err(MediaRetryError::InvalidIv)
+        ));
+    }
+
+    #[test]
     #[allow(clippy::disallowed_methods)] // Test-only protobuf fixture; no production encode tree.
     fn encrypted_response_requires_matching_stanza_id() {
-        use buffa::Message;
+        use waproto::protobuf::Message;
         let key = [42; 32];
         for id in [Some("MSG"), None, Some("OTHER")] {
             let plaintext = {
@@ -303,11 +400,117 @@ mod tests {
                 .build();
             let result = parse_media_retry_notification(&node.as_node_ref(), &key);
             if id == Some("MSG") {
-                assert!(
-                    matches!(result.unwrap(), MediaRetryResult::Success { direct_path } if direct_path == "/media/test.enc")
-                );
+                assert!(matches!(
+                    result.unwrap(),
+                    MediaRetryResult::Success {
+                        direct_path,
+                        message_secret: None,
+                    } if direct_path == "/media/test.enc"
+                ));
             } else {
                 assert!(result.unwrap_err().to_string().contains("stanza ID"));
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)] // Test-only protobuf fixture; no production encode tree.
+    fn encrypted_response_preserves_and_redacts_message_secret() {
+        use waproto::protobuf::Message;
+        let key = [42; 32];
+        let secret = [0xCD; 32];
+        let plaintext = {
+            let mut proto = wa::MediaRetryNotification::default();
+            proto.stanza_id = Some("MSG".into());
+            proto.direct_path = Some("/v/t62.7118-24/retried.enc?oh=1&oe=2".into());
+            proto.result = Some(wa::media_retry_notification::ResultType::SUCCESS);
+            proto.message_secret = Some(secret.to_vec());
+            proto
+        }
+        .encode_to_vec();
+        let iv = [3; 12];
+        let mut encrypted = Vec::new();
+        aes_256_gcm_encrypt(
+            &derive_media_retry_key(&key).unwrap(),
+            &iv,
+            b"MSG",
+            &plaintext,
+            &mut encrypted,
+        )
+        .unwrap();
+        let node = NodeBuilder::new("notification")
+            .attr("id", "MSG")
+            .children([NodeBuilder::new("encrypt")
+                .children([
+                    NodeBuilder::new("enc_p").bytes(encrypted).build(),
+                    NodeBuilder::new("enc_iv").bytes(iv.to_vec()).build(),
+                ])
+                .build()])
+            .build();
+        let result = parse_media_retry_notification(&node.as_node_ref(), &key).unwrap();
+        let rendered = format!("{result:?}");
+        assert!(rendered.contains("/v/t62.7118-24/retried.enc?oh=1&oe=2"));
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains("205"));
+        assert!(matches!(
+            result,
+            MediaRetryResult::Success {
+                direct_path,
+                message_secret: Some(actual_secret),
+            } if direct_path == "/v/t62.7118-24/retried.enc?oh=1&oe=2"
+                && actual_secret == secret
+        ));
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn encrypted_error_results_and_missing_path_use_fallback() {
+        use wa::media_retry_notification::ResultType;
+        use waproto::protobuf::Message;
+        let key = [42; 32];
+        for result_type in [
+            ResultType::NOT_FOUND,
+            ResultType::DECRYPTION_ERROR,
+            ResultType::GENERAL_ERROR,
+            ResultType::SUCCESS,
+        ] {
+            let mut proto = wa::MediaRetryNotification::default();
+            proto.stanza_id = Some("MSG".into());
+            proto.result = Some(result_type);
+            let plaintext = proto.encode_to_vec();
+            assert!(waproto::codec::media_retry_success(&plaintext).is_none());
+            let iv = [1; 12];
+            let mut encrypted = Vec::new();
+            aes_256_gcm_encrypt(
+                &derive_media_retry_key(&key).unwrap(),
+                &iv,
+                b"MSG",
+                &plaintext,
+                &mut encrypted,
+            )
+            .unwrap();
+            let node = NodeBuilder::new("notification")
+                .attr("id", "MSG")
+                .children([NodeBuilder::new("encrypt")
+                    .children([
+                        NodeBuilder::new("enc_p").bytes(encrypted).build(),
+                        NodeBuilder::new("enc_iv").bytes(iv.to_vec()).build(),
+                    ])
+                    .build()])
+                .build();
+            let actual = parse_media_retry_notification(&node.as_node_ref(), &key);
+            match result_type {
+                ResultType::NOT_FOUND => assert!(matches!(actual, Ok(MediaRetryResult::NotFound))),
+                ResultType::DECRYPTION_ERROR => {
+                    assert!(matches!(actual, Ok(MediaRetryResult::DecryptionError)))
+                }
+                ResultType::GENERAL_ERROR => {
+                    assert!(matches!(actual, Ok(MediaRetryResult::GeneralError)))
+                }
+                ResultType::SUCCESS => {
+                    assert!(matches!(actual, Err(MediaRetryError::MissingDirectPath)))
+                }
+                _ => unreachable!(),
             }
         }
     }

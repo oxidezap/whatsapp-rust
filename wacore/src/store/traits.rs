@@ -9,9 +9,11 @@
 
 use crate::appstate::hash::HashState;
 use crate::store::error::Result;
+use crate::types::labels::{ChatLabelsView, LabelCommit};
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use wacore_appstate::processor::AppStateMutationMAC;
 use wacore_binary::Jid;
@@ -19,6 +21,183 @@ use wacore_binary::Jid;
 /// Inline protocol-sized message secret. The array makes invalid lengths
 /// unrepresentable without a heap allocation or pointer indirection per row.
 pub type MessageSecretBytes = [u8; crate::reporting_token::MESSAGE_SECRET_SIZE];
+
+/// A stored Kyber (ML-KEM-1024) prekey of this device.
+///
+/// `record` is a serialized `KyberPreKeyRecord`: the 64-byte decapsulation
+/// seed, the identity key's signature over the public key, its timestamp and
+/// whether it is the last-resort key. The other fields duplicate what a
+/// backend needs to query without parsing the record.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KyberPreKeyRow {
+    /// Below 2^24 - 1, the 3-byte wire limit.
+    pub id: u32,
+    pub record: Bytes,
+    /// Last-resort keys survive use; one-time keys are deleted after use.
+    pub last_resort: bool,
+    pub uploaded: bool,
+    /// Creation time in milliseconds. IDs wrap, so recency is ordered by this.
+    pub created_at_ms: i64,
+}
+
+impl std::fmt::Debug for KyberPreKeyRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KyberPreKeyRow")
+            .field("id", &self.id)
+            .field("last_resort", &self.last_resort)
+            .field("uploaded", &self.uploaded)
+            .field("created_at_ms", &self.created_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The reserved range and batch size of one persisted Kyber SET.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KyberSetPlan {
+    pub start: u32,
+    pub max_keys: u32,
+    pub batch: u32,
+}
+
+fn kyber_unsupported() -> crate::store::error::StoreError {
+    crate::store::error::StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "backend does not store Kyber prekeys",
+    ))
+}
+
+/// Encoded prekeys with consecutive IDs held in one buffer.
+pub struct PackedPreKeys {
+    pub(crate) first: u32,
+    bytes: Bytes,
+    ends: Box<[u32]>,
+}
+
+impl PackedPreKeys {
+    // A removed record's end is still the next record's start.
+    const REMOVED: u32 = 1 << 31;
+
+    /// Build a batch from the exclusive byte ends of its nonempty records.
+    /// IDs starting at `first` must fit in `u32`.
+    pub fn new(first: u32, bytes: Bytes, ends: Vec<u32>) -> Result<Self> {
+        if ends.is_empty()
+            || ends[0] == 0
+            || ends.last().map(|&end| end as usize) != Some(bytes.len())
+            || bytes.len() >= Self::REMOVED as usize
+            || ends.windows(2).any(|pair| pair[0] >= pair[1])
+            || u32::try_from(ends.len() - 1)
+                .ok()
+                .and_then(|last| first.checked_add(last))
+                .is_none()
+        {
+            return Err(crate::store::error::StoreError::Validation(
+                "invalid packed prekey batch".into(),
+            ));
+        }
+        Ok(Self {
+            first,
+            bytes,
+            ends: ends.into_boxed_slice(),
+        })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    pub(crate) fn get(&self, index: usize) -> Option<Bytes> {
+        Some(self.bytes.slice(self.range(index)?))
+    }
+
+    fn range(&self, index: usize) -> Option<std::ops::Range<usize>> {
+        let end = self.ends[index];
+        if end & Self::REMOVED != 0 {
+            return None;
+        }
+        let start = if index == 0 {
+            0
+        } else {
+            self.ends[index - 1] & !Self::REMOVED
+        };
+        Some(start as usize..end as usize)
+    }
+
+    pub(crate) fn remove(&mut self, index: usize) -> bool {
+        let end = &mut self.ends[index];
+        let removed = *end & Self::REMOVED != 0;
+        *end |= Self::REMOVED;
+        !removed
+    }
+
+    pub(crate) fn compact_sparse_payload(&mut self) {
+        let live_bytes = self.records().map(|(_, record)| record.len()).sum();
+        if live_bytes > self.bytes.len() / 2 {
+            return;
+        }
+        let mut payload = Vec::with_capacity(live_bytes);
+        let mut start = 0;
+        for marker in &mut self.ends {
+            let end = (*marker & !Self::REMOVED) as usize;
+            let removed = *marker & Self::REMOVED;
+            if removed == 0 {
+                payload.extend_from_slice(&self.bytes[start..end]);
+            }
+            *marker = payload.len() as u32 | removed;
+            start = end;
+        }
+        self.bytes = Bytes::from(payload);
+    }
+
+    pub(crate) fn last_present(&self) -> Option<usize> {
+        self.ends.iter().rposition(|end| end & Self::REMOVED == 0)
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.bytes.len() + size_of_val(self.ends.as_ref())
+    }
+
+    /// Borrow the IDs and encoded payloads without creating per-row buffers.
+    pub fn records(&self) -> impl Iterator<Item = (u32, &[u8])> {
+        (0..self.len()).filter_map(|index| {
+            self.range(index)
+                .map(|range| (self.first + index as u32, &self.bytes[range]))
+        })
+    }
+
+    /// Convert this batch to individual ID and encoded-record pairs.
+    pub fn into_records(self) -> Vec<(u32, Bytes)> {
+        let mut records = Vec::with_capacity(self.len());
+        records.extend((0..self.len()).filter_map(|index| {
+            self.get(index)
+                .map(|bytes| (self.first + index as u32, bytes))
+        }));
+        records
+    }
+}
+
+#[cfg(test)]
+mod packed_prekey_tests {
+    use super::*;
+
+    #[test]
+    fn packed_prekeys_reject_invalid_offsets_and_overflowing_ids() {
+        let bytes = Bytes::from_static(b"abc");
+        for ends in [vec![], vec![0, 3], vec![1, 1, 3], vec![2, 1, 3], vec![2]] {
+            assert!(PackedPreKeys::new(1, bytes.clone(), ends).is_err());
+        }
+        assert!(PackedPreKeys::new(u32::MAX, bytes, vec![1, 3]).is_err());
+    }
+
+    #[test]
+    fn packed_prekeys_accept_the_last_representable_id() {
+        let batch =
+            PackedPreKeys::new(u32::MAX - 1, Bytes::from_static(b"abc"), vec![1, 3]).unwrap();
+        assert_eq!(
+            batch.records().collect::<Vec<_>>(),
+            vec![(u32::MAX - 1, &b"a"[..]), (u32::MAX, &b"bc"[..])],
+        );
+    }
+}
 
 pub use crate::types::message_secret::{InvalidMessageSecret, MessageSecret};
 
@@ -605,6 +784,15 @@ pub trait SignalStore: Send + Sync {
     /// Load an identity key for a remote address (always 32 bytes).
     async fn load_identity(&self, address: &str) -> Result<Option<[u8; 32]>>;
 
+    /// Load only the stored identities for the requested addresses.
+    /// Returns `None` when the backend does not provide a batch read.
+    async fn load_identities_batch(
+        &self,
+        _addresses: &[Arc<str>],
+    ) -> Result<Option<Vec<(Arc<str>, [u8; 32])>>> {
+        Ok(None)
+    }
+
     /// Delete an identity key.
     async fn delete_identity(&self, address: &str) -> Result<()>;
 
@@ -634,6 +822,25 @@ pub trait SignalStore: Send + Sync {
             self.put_session(address, session).await?;
         }
         Ok(())
+    }
+
+    /// Whether this backend publishes a session and retires its consumed
+    /// one-time Kyber prekey in a single durable operation.
+    fn supports_atomic_kyber_retirement(&self) -> bool {
+        false
+    }
+
+    /// Publish sessions and retire their consumed one-time Kyber keys in
+    /// one durable operation. A backend that enables Kyber must implement it.
+    async fn put_sessions_and_retire_kyber_prekeys(
+        &self,
+        sessions: &[(Arc<str>, Bytes)],
+        consumed: &[u32],
+    ) -> Result<()> {
+        if !consumed.is_empty() {
+            return Err(kyber_unsupported());
+        }
+        self.put_sessions_batch(sessions).await
     }
 
     /// Load multiple encrypted sessions in a single backend operation.
@@ -704,6 +911,13 @@ pub trait SignalStore: Send + Sync {
             self.store_prekey(*id, record, uploaded).await?;
         }
         Ok(())
+    }
+
+    /// Store a generated batch. Backends without packed storage use their
+    /// existing batch write, including any atomicity guarantees it provides.
+    async fn store_packed_prekeys(&self, keys: PackedPreKeys, uploaded: bool) -> Result<()> {
+        self.store_prekeys_batch(&keys.into_records(), uploaded)
+            .await
     }
 
     /// Load a pre-key by ID.
@@ -784,6 +998,89 @@ pub trait SignalStore: Send + Sync {
             self.delete_sender_key(address).await?;
         }
         Ok(())
+    }
+
+    // --- Kyber PreKey Operations (post-quantum Signal) ---
+    //
+    // A backend that leaves these at their defaults keeps the client classic:
+    // it never uploads Kyber prekeys or starts PQXDH sessions, and a PQXDH
+    // prekey message addressed to it fails like one naming an unknown prekey.
+
+    /// Whether this backend implements every Kyber prekey operation below.
+    fn supports_kyber_prekeys(&self) -> bool {
+        false
+    }
+
+    /// Insert keys, not yet uploaded. Storing the same record again under its
+    /// ID is a no-op; an ID that holds a different key is an error, which can
+    /// only follow an ID counter wrap.
+    async fn store_kyber_prekeys(&self, keys: &[KyberPreKeyRow]) -> Result<()> {
+        let _ = keys;
+        Err(kyber_unsupported())
+    }
+
+    /// Load a Kyber prekey by ID.
+    async fn load_kyber_prekey(&self, id: u32) -> Result<Option<KyberPreKeyRow>> {
+        let _ = id;
+        Ok(None)
+    }
+
+    /// Mark stored keys as uploaded. UPDATE semantics, like
+    /// [`Self::mark_prekeys_uploaded`]: a deleted key stays deleted.
+    async fn mark_kyber_prekeys_uploaded(&self, ids: &[u32]) -> Result<()> {
+        let _ = ids;
+        Err(kyber_unsupported())
+    }
+
+    /// Delete Kyber prekeys: one-time keys after use, and keys the server
+    /// rejected.
+    async fn remove_kyber_prekeys(&self, ids: &[u32]) -> Result<()> {
+        let _ = ids;
+        Err(kyber_unsupported())
+    }
+
+    /// The most recently created last-resort key whose `uploaded` flag
+    /// equals `uploaded`. An uploaded one is what a retry receipt carries; a
+    /// not-uploaded one heads a SET whose outcome was unknown, which the
+    /// client sends again. Ordered by creation time because IDs wrap.
+    async fn load_latest_kyber_last_resort(
+        &self,
+        uploaded: bool,
+    ) -> Result<Option<KyberPreKeyRow>> {
+        let _ = uploaded;
+        Ok(None)
+    }
+
+    /// Advance the persistent ID counter by `count` and return the first
+    /// reserved ID. The counter starts at 1 and wraps below 2^24 - 1, as
+    /// `WAWebUploadPQPrekeysJob` does; reserved IDs are `(start + i) % limit`.
+    async fn reserve_kyber_prekey_ids(&self, count: u32) -> Result<u32> {
+        let _ = count;
+        Err(kyber_unsupported())
+    }
+
+    async fn load_kyber_set_plan(&self) -> Result<Option<KyberSetPlan>> {
+        Ok(None)
+    }
+
+    /// Persist the exact reserved IDs before sending the SET.
+    async fn set_kyber_set_plan(&self, plan: Option<KyberSetPlan>) -> Result<()> {
+        if plan.is_some() {
+            Err(kyber_unsupported())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Whether the Kyber upload completed after the last classic prekey SET.
+    async fn load_pq_migrated(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Record the Kyber upload state. Cleared before every classic SET.
+    async fn set_pq_migrated(&self, migrated: bool) -> Result<()> {
+        let _ = migrated;
+        Err(kyber_unsupported())
     }
 }
 
@@ -884,6 +1181,62 @@ pub trait AppSyncStore: Send + Sync {
 
     /// Get the most recently stored app state sync key ID.
     async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>>;
+
+    /// Atomically commit a patch alongside materialized chat label mutations for
+    /// the `regular` collection. Backends without dedicated label tables may use
+    /// the default delegation to [`Self::commit_patch`].
+    async fn commit_patch_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        removed_index_macs: &[Vec<u8>],
+        added: &[AppStateMutationMAC],
+        _label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
+        self.commit_patch(name, state, removed_index_macs, added)
+            .await
+    }
+
+    /// Atomically commit a snapshot baseline (clearing prior MACs, inserting new
+    /// MACs, updating collection version, and replacing materialized chat labels
+    /// when applicable). Backends must perform this in a single transaction or
+    /// shared lock so snapshot MACs, version state, and label projection commit
+    /// atomically.
+    ///
+    /// For `regular`, `None` invalidates the projection. Pass a replacement
+    /// commit with no operations to record a confirmed empty projection.
+    async fn commit_snapshot_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        mutation_macs: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()>;
+
+    /// Atomically update collection version state alongside materialized label
+    /// state (used when confirming an empty `regular` bootstrap or finalizing a
+    /// snapshot without delta patches).
+    async fn set_version_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        _label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
+        self.set_version(name, state).await
+    }
+
+    /// Read custom chat labels and current memberships anchored at this device's
+    /// verified `regular` collection position.
+    async fn read_chat_labels(&self) -> Result<ChatLabelsView> {
+        Ok(ChatLabelsView::uninitialized())
+    }
+
+    /// Read all persisted chat labels (including predefined, favorites, and
+    /// system lists) and all persisted memberships anchored at this device's
+    /// verified `regular` collection position.
+    async fn read_all_chat_labels(&self) -> Result<ChatLabelsView> {
+        Ok(ChatLabelsView::uninitialized())
+    }
 }
 
 /// Error returned by the default pending-inbound methods so a backend that does
@@ -1119,13 +1472,30 @@ pub trait ProtocolStore: Send + Sync {
     // --- Sent Message Store (retry support, matches WA Web's getMessageTable) ---
 
     /// Store a sent message's serialized payload for retry handling.
-    /// Called after each send_message(); the payload is the protobuf-encoded Message.
+    /// The payload is opaque to the backend. Ordinary sends store a protobuf-encoded
+    /// Message. Scheduled sends prefix it with local retry metadata.
     async fn store_sent_message(
         &self,
         chat_jid: &str,
         message_id: &str,
         payload: &[u8],
     ) -> Result<()>;
+
+    /// Store a scheduled retry record with expiration measured from publication.
+    /// Backends with timestamp-based expiry can use `scheduled_at` as the earliest
+    /// insertion timestamp. Scheduled records require non-consuming reads via
+    /// [`Self::get_sent_message`]. The default checks read support and uses the
+    /// backend's usual expiry policy.
+    async fn store_scheduled_sent_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        payload: &[u8],
+        _scheduled_at: i64,
+    ) -> Result<()> {
+        self.get_sent_message(chat_jid, message_id).await?;
+        self.store_sent_message(chat_jid, message_id, payload).await
+    }
 
     /// Read a sent payload without removing it or refreshing its expiry.
     /// Cancellation, including detached backend I/O, must leave the row unchanged.
@@ -1245,6 +1615,21 @@ pub trait ProtocolStore: Send + Sync {
         Err(unsupported_pending_inbound())
     }
 
+    /// Whether this backend can insert fresh journal rows in one transaction.
+    fn supports_pending_insert_batch(&self) -> bool {
+        false
+    }
+
+    /// Insert rows in order while their keys are absent. Identical revisions
+    /// are idempotent. A conflict leaves that row untouched and commits only the preceding rows.
+    async fn insert_pending_batch_if_missing(
+        &self,
+        _rows: &[(PendingInboundKey<'_>, &PendingInboundPayload)],
+        _max_bytes: usize,
+    ) -> Result<PendingInboundMutation> {
+        Err(unsupported_pending_inbound())
+    }
+
     /// Delete only the exact stored bytes observed by the current owner, in one
     /// atomic operation. Missing expected and stored revisions are a no-op
     /// success; a present expected revision against absence is a conflict.
@@ -1258,6 +1643,19 @@ pub trait ProtocolStore: Send + Sync {
         _lease: PendingInboundLease,
     ) -> Result<PendingInboundMutation> {
         Err(unsupported_pending_inbound())
+    }
+
+    /// Conditionally clean a group of pending rows, retaining the mutation lease.
+    /// An applied result means every revision matched. A conflict leaves that
+    /// row untouched while still deleting the other matching revisions.
+    /// Backends without this operation return `None`.
+    async fn delete_pending_inbound_batch_if(
+        &self,
+        _rows: &[(PendingInboundKey<'_>, PendingInboundRevision)],
+        _max_bytes: usize,
+        _lease: PendingInboundLease,
+    ) -> Result<Option<PendingInboundMutation>> {
+        Ok(None)
     }
 
     /// Batched [`store_pending_inbound`](Self::store_pending_inbound): the
@@ -1345,7 +1743,7 @@ impl std::fmt::Debug for PendingInboundLease {
 /// Immutable replacement bytes and the ownership that accounts for them.
 /// The caller reserves before allocating; the lease must also cover bounded
 /// prior-row scratch. SQLite's internal copies need separate peak accounting.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PendingInboundPayload {
     bytes: Bytes,
     revision: PendingInboundRevision,
@@ -1602,6 +2000,35 @@ pub trait MsgSecretStore: Send + Sync {
     /// with `expires_at = 0` (never) are kept. Returns the number removed so
     /// the keepalive cleanup can log/throttle.
     async fn delete_expired_msg_secrets(&self, cutoff_timestamp: i64) -> Result<u32>;
+
+    /// Whether this backend persists active WASA root pointers.
+    /// Backends that do not override the WASA active-root methods return
+    /// `false` so unrelated AppState syncs are not blocked while direct calls
+    /// to the WASA methods still fail closed.
+    fn supports_wasa_active_root(&self) -> bool {
+        false
+    }
+
+    /// Hydrate the persisted WASA root state together with the validated active
+    /// `MessageSecret` (if an active root is selected) for a `@bot` JID.
+    async fn get_wasa_active_root_with_secret(
+        &self,
+        _bot_jid: &str,
+    ) -> Result<Option<WasaHydratedRoot>> {
+        Err(unsupported_wasa_active_root())
+    }
+
+    /// Atomically apply a WASA root state transition (AppState sync or live
+    /// distribution), upserting listed secrets, retiring removed historical
+    /// WASA roots, and updating the persisted selection/ordering state.
+    async fn apply_wasa_root_update(
+        &self,
+        _bot_jid: &str,
+        _update: &WasaRootUpdate,
+        _now: i64,
+    ) -> Result<WasaApplyResult> {
+        Err(unsupported_wasa_active_root())
+    }
 }
 
 /// Merge two `expires_at` deadlines on key conflict: `0` ("never") wins,
@@ -1619,6 +2046,293 @@ pub fn merge_msg_secret_expiry(existing: i64, incoming: i64) -> i64 {
 /// time. `max` already yields this because every real timestamp is `> 0`.
 pub fn merge_msg_secret_message_ts(existing: i64, incoming: i64) -> i64 {
     existing.max(incoming)
+}
+
+/// Currently selected active WASA root and the `msg_secrets` sender key it was
+/// stored under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaSelectedRoot {
+    pub root_id: String,
+    pub sender_jid: String,
+}
+
+/// Persisted WASA root selection and ordering state per `(device_id, bot_jid)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WasaRootState {
+    pub active: Option<WasaSelectedRoot>,
+    /// Authoritative AppState epoch, if any AppState sync has been applied.
+    pub epoch: Option<i64>,
+    /// Server timestamp (unix seconds) of the newest accepted live
+    /// `RootSecretDistributeMessage`, kept separate from AppState epoch.
+    pub live_ts: Option<i64>,
+    pub history: WasaRootHistory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WasaRootHistory {
+    /// Root IDs and the sender keys of their retained secret rows.
+    pub known: BTreeMap<String, String>,
+    /// Omitted root IDs remain revoked even after the secret is pruned.
+    pub retired: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_app_state: Option<WasaAppStateRevision>,
+}
+
+/// The verified AppState collection version and the progress for one bot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WasaAppStateRevision {
+    version: u64,
+    progress: WasaAppStateProgress,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+enum WasaAppStateProgress {
+    Mutation(u64),
+    Complete,
+}
+
+impl WasaAppStateRevision {
+    pub fn mutation(version: u64, index: u64) -> Self {
+        Self {
+            version,
+            progress: WasaAppStateProgress::Mutation(index),
+        }
+    }
+
+    pub fn complete(version: u64) -> Self {
+        Self {
+            version,
+            progress: WasaAppStateProgress::Complete,
+        }
+    }
+}
+
+/// One validated entry from an AppState `WASARootSecretAction`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaAppStateRootEntry {
+    pub id: String,
+    pub secret: MessageSecret,
+    pub epoch: i64,
+    pub is_active: bool,
+}
+
+/// Input to [`WasaRootState::apply_transition`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WasaRootUpdate {
+    AppState {
+        revision: WasaAppStateRevision,
+        sender_jid: String,
+        entries: Vec<WasaAppStateRootEntry>,
+    },
+    Live {
+        root_id: String,
+        sender_jid: String,
+        secret: MessageSecret,
+        live_ts: i64,
+    },
+}
+
+/// Pure result of [`WasaRootState::apply_transition`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaTransitionOutcome {
+    pub accepted: bool,
+    pub new_state: Option<WasaRootState>,
+    pub upsert_secrets: Vec<(String, String, MessageSecret)>,
+    pub retire_secrets: Vec<(String, String)>,
+    pub active_secret: Option<MessageSecret>,
+}
+
+/// Hydrated WASA root state together with the validated active secret (if any).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaHydratedRoot {
+    pub state: WasaRootState,
+    pub active_secret: Option<MessageSecret>,
+}
+
+/// Result of [`MsgSecretStore::apply_wasa_root_update`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WasaApplyResult {
+    pub accepted: bool,
+    pub hydrated: WasaHydratedRoot,
+}
+
+impl WasaRootState {
+    fn rejected() -> WasaTransitionOutcome {
+        WasaTransitionOutcome {
+            accepted: false,
+            new_state: None,
+            upsert_secrets: Vec::new(),
+            retire_secrets: Vec::new(),
+            active_secret: None,
+        }
+    }
+
+    /// Single shared transition for AppState sync and live `RootSecretDistributeMessage`.
+    ///
+    /// - AppState selects only explicit `is_active` (`Status::ACTIVE`) entries,
+    ///   rejects empty IDs, chooses the first entry on equal epoch (`>`),
+    ///   retains inactive entries still listed, and retires IDs omitted from
+    ///   the previous authoritative list.
+    /// - Removing active selection retains ordering state and retired IDs.
+    /// - AppState `epoch` and live `live_ts` are ordered independently.
+    pub fn apply_transition(
+        existing: Option<&Self>,
+        update: &WasaRootUpdate,
+    ) -> WasaTransitionOutcome {
+        match update {
+            WasaRootUpdate::AppState {
+                revision,
+                sender_jid,
+                entries,
+            } => {
+                let action_max_epoch = entries
+                    .iter()
+                    .filter(|e| !e.id.is_empty())
+                    .map(|e| e.epoch)
+                    .max();
+                let replayed = existing
+                    .and_then(|state| state.history.last_app_state)
+                    .is_some_and(|applied| *revision <= applied);
+                let stale_epoch = existing
+                    .and_then(|s| s.epoch)
+                    .zip(action_max_epoch)
+                    .is_some_and(|(current, incoming)| incoming < current);
+                if replayed || stale_epoch {
+                    return Self::rejected();
+                }
+
+                let mut selected: Option<(&str, i64, &MessageSecret)> = None;
+                let mut upsert_secrets = Vec::with_capacity(entries.len());
+                let mut history = WasaRootHistory {
+                    known: BTreeMap::new(),
+                    retired: existing.map_or_else(BTreeSet::new, |cur| cur.history.retired.clone()),
+                    last_app_state: Some(*revision),
+                };
+
+                for entry in entries {
+                    if entry.id.is_empty() || history.known.contains_key(&entry.id) {
+                        continue;
+                    }
+                    history.known.insert(entry.id.clone(), sender_jid.clone());
+                    history.retired.remove(&entry.id);
+                    upsert_secrets.push((
+                        sender_jid.clone(),
+                        entry.id.clone(),
+                        entry.secret.clone(),
+                    ));
+                    if entry.is_active
+                        && selected
+                            .as_ref()
+                            .is_none_or(|(_, best_epoch, _)| entry.epoch > *best_epoch)
+                    {
+                        selected = Some((&entry.id, entry.epoch, &entry.secret));
+                    }
+                }
+
+                let mut retire_secrets = Vec::new();
+                if let Some(cur) = existing {
+                    for (id, sender) in &cur.history.known {
+                        match history.known.get(id) {
+                            None => {
+                                history.retired.insert(id.clone());
+                                retire_secrets.push((sender.clone(), id.clone()));
+                            }
+                            Some(current_sender) if current_sender != sender => {
+                                retire_secrets.push((sender.clone(), id.clone()));
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+
+                let next_epoch = match (existing.and_then(|s| s.epoch), action_max_epoch) {
+                    (Some(cur), Some(new)) => Some(cur.max(new)),
+                    (None, Some(new)) => Some(new),
+                    (cur, None) => cur,
+                };
+
+                let (active, active_secret) = match selected {
+                    Some((id, _, secret)) => (
+                        Some(WasaSelectedRoot {
+                            root_id: id.to_owned(),
+                            sender_jid: sender_jid.clone(),
+                        }),
+                        Some(secret.clone()),
+                    ),
+                    None => (None, None),
+                };
+
+                let new_state = Self {
+                    active,
+                    epoch: next_epoch,
+                    live_ts: existing.and_then(|s| s.live_ts),
+                    history,
+                };
+
+                WasaTransitionOutcome {
+                    accepted: true,
+                    new_state: Some(new_state),
+                    upsert_secrets,
+                    retire_secrets,
+                    active_secret,
+                }
+            }
+            WasaRootUpdate::Live {
+                root_id,
+                sender_jid,
+                secret,
+                live_ts,
+            } => {
+                if root_id.is_empty() {
+                    return Self::rejected();
+                }
+                if let Some(cur) = existing {
+                    if cur.live_ts.is_some_and(|cur_ts| *live_ts <= cur_ts) {
+                        return Self::rejected();
+                    }
+                    if cur.history.retired.contains(root_id)
+                        || (cur.history.known.contains_key(root_id)
+                            && cur.active.as_ref().is_none_or(|a| a.root_id != *root_id))
+                    {
+                        return Self::rejected();
+                    }
+                }
+
+                let mut history =
+                    existing.map_or_else(WasaRootHistory::default, |s| s.history.clone());
+                let retire_secrets = history
+                    .known
+                    .insert(root_id.clone(), sender_jid.clone())
+                    .filter(|previous_sender| previous_sender != sender_jid)
+                    .map_or_else(Vec::new, |sender| vec![(sender, root_id.clone())]);
+                let new_state = Self {
+                    active: Some(WasaSelectedRoot {
+                        root_id: root_id.clone(),
+                        sender_jid: sender_jid.clone(),
+                    }),
+                    epoch: existing.and_then(|s| s.epoch),
+                    live_ts: Some(*live_ts),
+                    history,
+                };
+
+                WasaTransitionOutcome {
+                    accepted: true,
+                    new_state: Some(new_state),
+                    upsert_secrets: vec![(sender_jid.clone(), root_id.clone(), secret.clone())],
+                    retire_secrets,
+                    active_secret: Some(secret.clone()),
+                }
+            }
+        }
+    }
+}
+
+/// Error returned by the default WASA active-root methods so a backend that
+/// does not override them fails closed instead of silently losing roots.
+fn unsupported_wasa_active_root() -> crate::store::error::StoreError {
+    crate::store::error::StoreError::Validation(
+        "backend does not support persisting active WASA root secrets".to_string(),
+    )
 }
 
 /// Combined storage backend trait.
@@ -1677,5 +2391,102 @@ mod pending_group_metadata_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod wasa_replay_regression {
+    use super::*;
+
+    #[test]
+    fn replayed_app_state_does_not_replace_newer_live_root() {
+        let app = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(1),
+            sender_jid: "100000010@lid".into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "root-a".into(),
+                secret: MessageSecret::from_bytes([1; 32]),
+                epoch: 1,
+                is_active: true,
+            }],
+        };
+        let state = WasaRootState::apply_transition(None, &app)
+            .new_state
+            .unwrap();
+        let live = WasaRootUpdate::Live {
+            root_id: "root-b".into(),
+            sender_jid: "100000010@lid".into(),
+            secret: MessageSecret::from_bytes([2; 32]),
+            live_ts: 100,
+        };
+        let state = WasaRootState::apply_transition(Some(&state), &live)
+            .new_state
+            .unwrap();
+        let replay = WasaRootState::apply_transition(Some(&state), &app);
+        assert!(!replay.accepted);
+    }
+
+    #[test]
+    fn completed_app_state_version_rejects_patch_and_snapshot_replays() {
+        let update = |revision, id: &str| WasaRootUpdate::AppState {
+            revision,
+            sender_jid: "100000010@lid".into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: id.into(),
+                secret: MessageSecret::from_bytes([1; 32]),
+                epoch: 1,
+                is_active: true,
+            }],
+        };
+        let apply = |state: Option<&WasaRootState>, update| {
+            WasaRootState::apply_transition(state, &update)
+                .new_state
+                .unwrap()
+        };
+        let first = update(WasaAppStateRevision::mutation(5, 0), "first");
+        let complete = update(WasaAppStateRevision::complete(5), "final");
+        let state = apply(None, first.clone());
+        assert!(!WasaRootState::apply_transition(Some(&state), &first).accepted);
+        let state = apply(Some(&state), complete.clone());
+        let state = apply(
+            Some(&state),
+            WasaRootUpdate::Live {
+                root_id: "live".into(),
+                sender_jid: "100000010@lid".into(),
+                secret: MessageSecret::from_bytes([2; 32]),
+                live_ts: 100,
+            },
+        );
+        assert!(!WasaRootState::apply_transition(Some(&state), &first).accepted);
+        assert!(!WasaRootState::apply_transition(Some(&state), &complete).accepted);
+        let later = apply(
+            Some(&state),
+            update(WasaAppStateRevision::complete(6), "later"),
+        );
+        assert_eq!(later.active.unwrap().root_id, "later");
+    }
+
+    #[test]
+    fn revoked_live_root_cannot_be_reactivated_by_later_delivery() {
+        let live = |ts| WasaRootUpdate::Live {
+            root_id: "old-live".into(),
+            sender_jid: "100000010@lid".into(),
+            secret: MessageSecret::from_bytes([1; 32]),
+            live_ts: ts,
+        };
+        let state = WasaRootState::apply_transition(None, &live(100))
+            .new_state
+            .unwrap();
+        let revoked = WasaRootState::apply_transition(
+            Some(&state),
+            &WasaRootUpdate::AppState {
+                revision: WasaAppStateRevision::complete(1),
+                sender_jid: "100000010@lid".into(),
+                entries: vec![],
+            },
+        )
+        .new_state
+        .unwrap();
+        assert!(!WasaRootState::apply_transition(Some(&revoked), &live(200)).accepted);
     }
 }

@@ -15,12 +15,12 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use wacore_libsignal::protocol::{KeyPair, PublicKey};
 use wacore_noise::{HandshakeError, HandshakeUtils, NoiseCipher, NoiseHandshake};
+use waproto::protobuf::Message;
 use waproto::whatsapp::{self as wa, client_payload as cp};
 use zeroize::Zeroizing;
 
 const MAX_TEXT: usize = 256;
 const MAX_PAYLOAD: usize = 64 * 1024;
-const MAX_SERVER_HELLO: usize = 128 * 1024;
 const MAX_CERTIFICATE: usize = 16 * 1024;
 
 #[derive(Debug, Error)]
@@ -36,7 +36,7 @@ pub enum MobileSessionError {
     InvalidVersion,
     #[error("invalid mobile primary account identifier")]
     InvalidUsername,
-    #[error("a primary mobile login cannot advertise a companion device number")]
+    #[error("mobile device number does not match the selected session")]
     InvalidDevice,
     #[error("invalid or reused Noise key material")]
     InvalidKeyMaterial,
@@ -49,7 +49,7 @@ pub enum MobileSessionError {
     #[error("mobile server certificate has expired")]
     ExpiredCertificate,
     #[error("{0}")]
-    Protobuf(#[from] buffa::DecodeError),
+    Protobuf(#[from] waproto::protobuf::DecodeError),
     #[error("{0}")]
     Noise(#[from] HandshakeError),
 }
@@ -116,6 +116,18 @@ impl MobileAppVersion {
 impl crate::stats::HeapSize for MobileAppVersion {
     fn heap_bytes(&self) -> usize {
         self.0.capacity() * size_of::<u32>()
+    }
+}
+
+impl core::fmt::Display for MobileAppVersion {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for (index, component) in self.0.iter().enumerate() {
+            if index != 0 {
+                f.write_str(".")?;
+            }
+            write!(f, "{component}")?;
+        }
+        Ok(())
     }
 }
 
@@ -219,7 +231,7 @@ impl MobileLoginProfile {
         }
         let mut user_agent = cp::UserAgent::default();
         user_agent.platform = Some(platform.to_protobuf());
-        user_agent.app_version = buffa::MessageField::some(version.to_protobuf());
+        user_agent.app_version = waproto::protobuf::MessageField::some(version.to_protobuf());
         user_agent.manufacturer = Some(device.manufacturer);
         user_agent.device = Some(device.device);
         user_agent.os_version = Some(device.os_version);
@@ -249,6 +261,25 @@ impl MobileLoginProfile {
         &self.user_agent
     }
 
+    /// Bind stable installation identifiers while permitting version, OS and
+    /// locale updates. Field presence and lengths prevent ambiguous encodings.
+    pub fn companion_installation_binding(&self) -> [u8; 32] {
+        use sha2::{Digest as _, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"whatsapp-rust/mobile-companion-installation/v1");
+        for value in [&self.user_agent.phone_id, &self.user_agent.device_exp_id] {
+            match value {
+                Some(value) => {
+                    hash.update([1]);
+                    hash.update((value.len() as u64).to_be_bytes());
+                    hash.update(value.as_bytes());
+                }
+                None => hash.update([0]),
+            }
+        }
+        hash.finalize().into()
+    }
+
     pub fn build_payload(
         &self,
         username: u64,
@@ -260,12 +291,120 @@ impl MobileLoginProfile {
         if options.device.is_some_and(|device| device != 0) {
             return Err(MobileSessionError::InvalidDevice);
         }
-        if let Some(name) = &options.push_name {
-            text(name, "push_name")?;
-        }
-        let mut payload = wa::ClientPayload::default();
+        let mut payload = self.build_profile_payload(options)?;
         payload.username = Some(username);
-        payload.user_agent = buffa::MessageField::some(self.user_agent.clone());
+        Ok(payload)
+    }
+
+    /// Check native companion properties against this installation's platform
+    /// and complete application version before provisioning credentials.
+    pub fn validate_companion_props(
+        &self,
+        props: &wa::DeviceProps,
+    ) -> Result<(), MobileSessionError> {
+        let native_platform = match self.user_agent.platform {
+            Some(cp::user_agent::Platform::ANDROID | cp::user_agent::Platform::SMB_ANDROID) => {
+                wa::device_props::PlatformType::ANDROID_PHONE
+            }
+            Some(cp::user_agent::Platform::IOS | cp::user_agent::Platform::SMB_IOS) => {
+                wa::device_props::PlatformType::IOS_PHONE
+            }
+            _ => return Err(MobileSessionError::InvalidProfile("companion platform")),
+        };
+        if props.platform_type != Some(native_platform) {
+            return Err(MobileSessionError::InvalidProfile("companion platform"));
+        }
+        text(props.os.as_deref().unwrap_or_default(), "companion OS")?;
+        let version = props
+            .version
+            .as_option()
+            .ok_or(MobileSessionError::InvalidProfile("companion version"))?;
+        let expected = self.version.to_protobuf();
+        if (
+            version.primary,
+            version.secondary,
+            version.tertiary,
+            version.quaternary,
+            version.quinary,
+        ) != (
+            expected.primary,
+            expected.secondary,
+            expected.tertiary,
+            expected.quaternary,
+            expected.quinary,
+        ) {
+            return Err(MobileSessionError::InvalidProfile("companion version"));
+        }
+        if props
+            .try_encoded_len()
+            .map_err(|_| MobileSessionError::SizeLimit)? as usize
+            > MAX_PAYLOAD
+        {
+            return Err(MobileSessionError::SizeLimit);
+        }
+        Ok(())
+    }
+
+    /// Native companion registration and reconnect use the same installation
+    /// profile as primary login, with account identity taken from persisted state.
+    pub fn build_companion_payload(
+        &self,
+        device: &crate::store::Device,
+        props: &wa::DeviceProps,
+        options: &MobileLoginOptions,
+    ) -> Result<wa::ClientPayload, MobileSessionError> {
+        if device
+            .mobile_session
+            .as_ref()
+            .is_some_and(|binding| binding.role == crate::store::StoredMobileRole::Primary)
+        {
+            return Err(MobileSessionError::InvalidProfile(
+                "primary credentials in companion login",
+            ));
+        }
+        self.validate_companion_props(props)?;
+        let mut payload = self.build_profile_payload(options)?;
+        if let Some(jid) = &device.pn {
+            crate::store::validate_mobile_companion_pn(jid)
+                .map_err(|_| MobileSessionError::InvalidDevice)?;
+            if options.device.is_some_and(|id| id != u32::from(jid.device)) {
+                return Err(MobileSessionError::InvalidDevice);
+            }
+            payload.username = Some(
+                jid.user
+                    .parse()
+                    .map_err(|_| MobileSessionError::InvalidUsername)?,
+            );
+            payload.device = Some(u32::from(jid.device));
+        } else {
+            if options.device.is_some_and(|id| id != 0) {
+                return Err(MobileSessionError::InvalidDevice);
+            }
+            let props = waproto::codec::device_props_to_vec(props);
+            // Native versions carry up to five components. The Web build hash
+            // deliberately uses its three-component version on its own path.
+            let hash = crate::crypto::md5_digest(self.version.to_string().as_bytes());
+            payload.device_pairing_data = waproto::protobuf::MessageField::some(
+                device.companion_registration_data(&hash, props),
+            );
+        }
+        if payload
+            .try_encoded_len()
+            .map_err(|_| MobileSessionError::SizeLimit)? as usize
+            > MAX_PAYLOAD
+        {
+            return Err(MobileSessionError::SizeLimit);
+        }
+        Ok(payload)
+    }
+
+    fn build_profile_payload(
+        &self,
+        options: &MobileLoginOptions,
+    ) -> Result<wa::ClientPayload, MobileSessionError> {
+        options.validate()?;
+        let mut payload = wa::ClientPayload::default();
+        payload.user_agent = waproto::protobuf::MessageField::some(self.user_agent.clone());
         payload.passive = options.passive;
         payload.pull = options.pull;
         payload.device = options.device;
@@ -280,13 +419,14 @@ impl MobileLoginProfile {
         payload.product = options.product;
         payload.year_class = options.year_class;
         payload.mem_class = options.mem_class;
-        payload.dns_source = options
-            .dns_source
-            .clone()
-            .map_or_else(buffa::MessageField::default, buffa::MessageField::some);
+        payload.dns_source = options.dns_source.clone().map_or_else(
+            waproto::protobuf::MessageField::default,
+            waproto::protobuf::MessageField::some,
+        );
         payload.traffic_anonymization = options.traffic_anonymization;
         payload.connection_sequence_info = options.connection_sequence_info;
         payload.lid_db_migrated = options.lid_db_migrated;
+        payload.paa_link = options.paa_link;
         Ok(payload)
     }
 
@@ -322,6 +462,7 @@ pub struct MobileLoginOptions {
     traffic_anonymization: Option<cp::TrafficAnonymization>,
     connection_sequence_info: Option<i32>,
     lid_db_migrated: Option<bool>,
+    paa_link: Option<bool>,
 }
 
 impl crate::stats::HeapSize for MobileLoginOptions {
@@ -331,6 +472,18 @@ impl crate::stats::HeapSize for MobileLoginOptions {
 }
 
 impl MobileLoginOptions {
+    /// Validate metadata that does not depend on the assigned device identity.
+    pub fn validate(&self) -> Result<(), MobileSessionError> {
+        if let Some(name) = &self.push_name {
+            text(name, "push_name")?;
+        }
+        Ok(())
+    }
+
+    pub fn device(&self) -> Option<u32> {
+        self.device
+    }
+
     /// Replace only this attempt field; `None` explicitly omits it.
     pub fn with_session_id(mut self, value: Option<i32>) -> Self {
         self.session_id = value;
@@ -550,6 +703,8 @@ pub struct MobileXxHandshakeOutcome {
 }
 
 impl MobileXxHandshake {
+    pub const MAX_SERVER_HELLO_SIZE: usize = 128 * 1024;
+
     pub fn new(
         static_key: KeyPair,
         ephemeral_key: KeyPair,
@@ -591,7 +746,7 @@ impl MobileXxHandshake {
         response: &[u8],
         now_secs: u64,
     ) -> Result<MobileXxHandshakeOutcome, MobileSessionError> {
-        if response.len() > MAX_SERVER_HELLO {
+        if response.len() > Self::MAX_SERVER_HELLO_SIZE {
             return Err(MobileSessionError::SizeLimit);
         }
         let (ephemeral, encrypted_static, encrypted_certificate) =
@@ -659,6 +814,195 @@ mod tests {
             device(),
         )
         .unwrap()
+    }
+
+    fn companion_props(profile: &MobileLoginProfile) -> wa::DeviceProps {
+        let source = profile.app_version().to_protobuf();
+        let mut version = wa::device_props::AppVersion::default();
+        version.primary = source.primary;
+        version.secondary = source.secondary;
+        version.tertiary = source.tertiary;
+        version.quaternary = source.quaternary;
+        version.quinary = source.quinary;
+        let mut props = wa::DeviceProps::default();
+        props.os = Some("Synthetic mobile".into());
+        props.version = waproto::protobuf::MessageField::some(version);
+        props.platform_type = Some(match profile.user_agent().platform {
+            Some(cp::user_agent::Platform::IOS | cp::user_agent::Platform::SMB_IOS) => {
+                wa::device_props::PlatformType::IOS_PHONE
+            }
+            _ => wa::device_props::PlatformType::ANDROID_PHONE,
+        });
+        props
+    }
+
+    #[test]
+    fn native_companion_registration_preserves_keys_and_hashes_the_full_version() {
+        let profile = MobileLoginProfile::new(
+            MobilePlatform::Android,
+            MobileAppVersion::parse("2.26.1.7").unwrap(),
+            device(),
+        )
+        .unwrap();
+        assert_eq!(profile.app_version().to_string(), "2.26.1.7");
+        let device = crate::store::Device::new();
+        let props = companion_props(&profile);
+        let options = MobileLoginOptions::builder()
+            .passive(false)
+            .pull(false)
+            .build();
+        let payload = profile
+            .build_companion_payload(&device, &props, &options)
+            .unwrap();
+        assert!(payload.web_info.is_unset());
+        assert_eq!(payload.username, None);
+        assert_eq!(payload.device, None);
+        assert_eq!(payload.passive, Some(false));
+        assert_eq!(payload.pull, Some(false));
+        let data = payload.device_pairing_data.as_option().unwrap();
+        assert_eq!(
+            data.e_ident.as_deref(),
+            Some(device.identity_key.public_key.public_key_bytes().as_slice())
+        );
+        assert_eq!(
+            data.e_skey_sig.as_deref(),
+            Some(device.signed_pre_key_signature.as_slice())
+        );
+        assert_eq!(
+            data.build_hash.as_deref(),
+            Some(
+                [
+                    0x73, 0xf8, 0x6a, 0xaf, 0x60, 0x7b, 0x63, 0x07, 0xba, 0x7d, 0x55, 0x10, 0x7d,
+                    0x05, 0x2e, 0xa9
+                ]
+                .as_slice()
+            )
+        );
+        assert_eq!(
+            waproto::codec::device_props_decode(data.device_props.as_ref().unwrap()).unwrap(),
+            props
+        );
+        let again = profile
+            .build_companion_payload(&device, &props, &options)
+            .unwrap();
+        assert_eq!(
+            waproto::codec::client_payload_to_vec(&again),
+            waproto::codec::client_payload_to_vec(&payload)
+        );
+    }
+
+    #[test]
+    fn companion_installation_binding_retains_ids_across_legitimate_profile_updates() {
+        let original = profile(MobilePlatform::Android);
+        let mut updated = device();
+        updated.os_version = "2".into();
+        updated.locale_country = "ZZ".into();
+        let upgraded = MobileLoginProfile::new(
+            MobilePlatform::Android,
+            MobileAppVersion::parse("2.26.2.1").unwrap(),
+            updated,
+        )
+        .unwrap();
+        assert_eq!(
+            original.companion_installation_binding(),
+            upgraded.companion_installation_binding()
+        );
+        let mut changed = device();
+        changed.phone_id = "different-installation".into();
+        let changed = MobileLoginProfile::new(
+            MobilePlatform::Android,
+            MobileAppVersion::parse("2.26.1").unwrap(),
+            changed,
+        )
+        .unwrap();
+        assert_ne!(
+            original.companion_installation_binding(),
+            changed.companion_installation_binding()
+        );
+        let mut changed = device();
+        changed.device_exp_id = Some("explicit-exp-id".into());
+        let changed = MobileLoginProfile::new(
+            MobilePlatform::Android,
+            MobileAppVersion::parse("2.26.1").unwrap(),
+            changed,
+        )
+        .unwrap();
+        assert_ne!(
+            original.companion_installation_binding(),
+            changed.companion_installation_binding()
+        );
+    }
+
+    #[test]
+    fn native_companion_reconnect_uses_its_assigned_device_without_registration_data() {
+        let profile = profile(MobilePlatform::Android);
+        let props = companion_props(&profile);
+        let mut device = crate::store::Device::new();
+        crate::store::commands::apply_command_to_device(
+            &mut device,
+            crate::store::DeviceCommand::SetId(Some(
+                "99910000000:7@s.whatsapp.net".parse().unwrap(),
+            )),
+        );
+        let payload = profile
+            .build_companion_payload(&device, &props, &MobileLoginOptions::default())
+            .unwrap();
+        assert_eq!(payload.username, Some(99_910_000_000));
+        assert_eq!(payload.device, Some(7));
+        assert!(payload.device_pairing_data.is_unset());
+        for id in [0, 8] {
+            assert!(matches!(
+                profile.build_companion_payload(
+                    &device,
+                    &props,
+                    &MobileLoginOptions::builder().device(id).build()
+                ),
+                Err(MobileSessionError::InvalidDevice)
+            ));
+        }
+    }
+
+    #[test]
+    fn native_companion_rejects_primary_addresses_profile_drift_and_oversized_props() {
+        let profile = profile(MobilePlatform::Android);
+        let props = companion_props(&profile);
+        for jid in [
+            "99910000000@s.whatsapp.net",
+            "99910000000:1@lid",
+            "09991000000:1@s.whatsapp.net",
+        ] {
+            let mut device = crate::store::Device::new();
+            crate::store::commands::apply_command_to_device(
+                &mut device,
+                crate::store::DeviceCommand::SetId(Some(jid.parse().unwrap())),
+            );
+            assert!(
+                profile
+                    .build_companion_payload(&device, &props, &MobileLoginOptions::default())
+                    .is_err()
+            );
+        }
+        let device = crate::store::Device::new();
+        let mut wrong = props.clone();
+        wrong.platform_type = Some(wa::device_props::PlatformType::CHROME);
+        assert!(
+            profile
+                .build_companion_payload(&device, &wrong, &MobileLoginOptions::default())
+                .is_err()
+        );
+        let mut wrong = props.clone();
+        wrong.version.as_option_mut().unwrap().quaternary = Some(1);
+        assert!(
+            profile
+                .build_companion_payload(&device, &wrong, &MobileLoginOptions::default())
+                .is_err()
+        );
+        let mut oversized = props;
+        oversized.device_name = Some("x".repeat(MAX_PAYLOAD));
+        assert!(matches!(
+            profile.build_companion_payload(&device, &oversized, &MobileLoginOptions::default()),
+            Err(MobileSessionError::SizeLimit)
+        ));
     }
 
     fn push_varint(out: &mut Vec<u8>, mut value: u64) {
@@ -758,6 +1102,23 @@ mod tests {
         assert_eq!(payload.device, Some(0));
         assert_eq!(payload.passive, Some(false));
         assert_eq!(payload.pull, Some(false));
+    }
+
+    #[test]
+    fn paa_link_preserves_absent_false_and_true_on_the_wire() {
+        let profile = profile(MobilePlatform::Android);
+        let baseline = profile
+            .encode_payload(19_990_000_001, &MobileLoginOptions::default())
+            .unwrap();
+        for value in [None, Some(false), Some(true)] {
+            let options = MobileLoginOptions::builder().maybe_paa_link(value).build();
+            let encoded = profile.encode_payload(19_990_000_001, &options).unwrap();
+            let mut expected = baseline.clone();
+            if let Some(value) = value {
+                scalar(&mut expected, 44, u64::from(value));
+            }
+            assert_eq!(encoded, expected);
+        }
     }
 
     #[test]
@@ -1003,7 +1364,7 @@ mod tests {
         server_hello.ephemeral = Some(server_ephemeral.public_key.public_key_bytes().to_vec());
         server_hello.r#static = Some(encrypted_static);
         server_hello.payload = Some(encrypted_certificate);
-        response.server_hello = buffa::MessageField::some(server_hello);
+        response.server_hello = waproto::protobuf::MessageField::some(server_hello);
         (
             waproto::codec::handshake_message_to_vec(&response),
             peer,
@@ -1117,7 +1478,7 @@ mod tests {
             server.ephemeral = Some(low_order.to_vec());
             server.r#static = Some(vec![0; 48]);
             server.payload = Some(vec![0; 16]);
-            message.server_hello = buffa::MessageField::some(server);
+            message.server_hello = waproto::protobuf::MessageField::some(server);
             assert!(matches!(
                 client
                     .receive_server_hello(&waproto::codec::handshake_message_to_vec(&message), 100),
@@ -1148,7 +1509,7 @@ mod tests {
             server.ephemeral = Some(ephemeral.public_key.public_key_bytes().to_vec());
             server.r#static = Some(peer.encrypt(&low_order).unwrap());
             server.payload = Some(vec![0; 16]);
-            message.server_hello = buffa::MessageField::some(server);
+            message.server_hello = waproto::protobuf::MessageField::some(server);
             assert!(matches!(
                 client
                     .receive_server_hello(&waproto::codec::handshake_message_to_vec(&message), 100),

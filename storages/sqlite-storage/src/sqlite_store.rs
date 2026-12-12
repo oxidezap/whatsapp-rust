@@ -4,10 +4,10 @@ use bytes::Bytes;
 use diesel::prelude::*;
 use diesel::r2d2::ConnectionManager;
 use diesel::result::{DatabaseErrorKind, Error as DieselError};
+use diesel::row::NamedRow;
 use diesel::sqlite::SqliteConnection;
-use diesel::upsert::excluded;
-use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 use log::warn;
+use std::error::Error as StdError;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -19,23 +19,57 @@ use wacore::libsignal::protocol::{KeyPair, PrivateKey, PublicKey};
 use wacore::store::Device as CoreDevice;
 use wacore::store::error::{Result, StoreError};
 use wacore::store::traits::*;
+use wacore::types::labels::{
+    ChatLabel, ChatLabelsView, LabelCommit, LabelMutationOp, build_all_chat_labels_view,
+    build_chat_labels_view,
+};
 use wacore_binary::Jid;
 
-/// Internal error type that preserves the Diesel error for structured matching
-/// before converting to `StoreError`. Used in retry loops where we need to
-/// distinguish retriable SQLite lock errors from other failures.
-enum DieselOrStore {
-    Diesel(DieselError),
-    Store(StoreError),
+#[derive(diesel::deserialize::FromSqlRow)]
+#[diesel(sql_type = diesel::sql_types::Binary)]
+struct AppStateIndexMac(Option<[u8; 32]>);
+
+#[cold]
+#[inline(never)]
+pub(crate) fn database_error(error: impl StdError + Send + Sync + 'static) -> StoreError {
+    StoreError::Database(Box::new(error))
 }
 
-impl From<DieselOrStore> for StoreError {
-    fn from(e: DieselOrStore) -> Self {
-        match e {
-            DieselOrStore::Diesel(e) => StoreError::Database(Box::new(e)),
-            DieselOrStore::Store(e) => e,
-        }
+#[cold]
+#[inline(never)]
+pub(crate) fn connection_error(error: impl StdError + Send + Sync + 'static) -> StoreError {
+    StoreError::Connection(Box::new(error))
+}
+
+impl diesel::deserialize::FromSql<diesel::sql_types::Binary, diesel::sqlite::Sqlite>
+    for AppStateIndexMac
+{
+    fn from_sql(
+        mut value: diesel::sqlite::SqliteValue<'_, '_, '_>,
+    ) -> diesel::deserialize::Result<Self> {
+        Ok(Self(value.read_blob().try_into().ok()))
     }
+}
+
+// The boxes keep the worker's result small and become the StoreError sources.
+enum RetryQueryError {
+    Diesel(Box<DieselError>),
+    Checkout(Box<crate::pool::PoolError>),
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let needle_bytes = needle.as_bytes();
+    let needle_len = needle_bytes.len();
+    if haystack.len() < needle_len {
+        return false;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_len)
+        .any(|window| window.eq_ignore_ascii_case(needle_bytes))
 }
 
 /// Check if a Diesel error represents a retriable SQLite lock contention.
@@ -47,10 +81,41 @@ fn is_retriable_sqlite_error(error: &DieselError) -> bool {
     match error {
         DieselError::DatabaseError(DatabaseErrorKind::Unknown, info) => {
             let msg = info.message();
-            msg.contains("locked") || msg.contains("busy")
+            contains_ascii_case_insensitive(msg, "locked")
+                || contains_ascii_case_insensitive(msg, "busy")
         }
         _ => false,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn retry_delay(op: &str, error: RetryQueryError, attempt: u32) -> Result<u64> {
+    const MAX_RETRIES: u32 = 5;
+
+    let error = match error {
+        RetryQueryError::Diesel(error) => error,
+        RetryQueryError::Checkout(error) => return Err(StoreError::Connection(error)),
+    };
+    if !is_retriable_sqlite_error(&error) {
+        return Err(StoreError::Database(error));
+    }
+    if attempt == MAX_RETRIES {
+        return Err(StoreError::RetriesExhausted {
+            op: op.to_owned(),
+            attempts: attempt + 1,
+            source: error,
+        });
+    }
+    let delay = 10u64 << attempt.min(4);
+    if attempt >= 1 {
+        warn!(
+            "{op} busy/locked, retry {}/{} in {delay}ms: {error}",
+            attempt + 1,
+            MAX_RETRIES + 1
+        );
+    }
+    Ok(delay)
 }
 
 /// Back off between SQLite contention retries with the target's real timer.
@@ -66,52 +131,70 @@ pub(crate) async fn retry_backoff(delay_ms: u64) {
     gloo_timers::future::TimeoutFuture::new(delay_ms as u32).await;
 }
 
-const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
-
 pub(crate) type SqlitePool = crate::pool::Pool;
 
-/// Row representation for the `device` table.
-///
-/// Field order must match the column order in `schema::device`.
-/// Using a named struct instead of a positional tuple so fields are
-/// accessed by name, reducing the risk of mix-ups when columns are added.
-#[derive(Queryable, Selectable)]
-#[diesel(table_name = device)]
+#[derive(QueryableByName)]
 #[allow(dead_code)]
 struct DeviceRow {
+    #[diesel(sql_type = diesel::sql_types::Integer)]
     id: i32,
+    #[diesel(sql_type = diesel::sql_types::Text)]
     lid: String,
+    #[diesel(sql_type = diesel::sql_types::Text)]
     pn: String,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
     registration_id: i32,
+    #[diesel(sql_type = diesel::sql_types::Binary)]
     noise_key: Vec<u8>,
+    #[diesel(sql_type = diesel::sql_types::Binary)]
     identity_key: Vec<u8>,
+    #[diesel(sql_type = diesel::sql_types::Binary)]
     signed_pre_key: Vec<u8>,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
     signed_pre_key_id: i32,
+    #[diesel(sql_type = diesel::sql_types::Binary)]
     signed_pre_key_signature: Vec<u8>,
+    #[diesel(sql_type = diesel::sql_types::Binary)]
     adv_secret_key: Vec<u8>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
     account: Option<Vec<u8>>,
+    #[diesel(sql_type = diesel::sql_types::Text)]
     push_name: String,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
     app_version_primary: i32,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
     app_version_secondary: i32,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
     app_version_tertiary: i64,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
     app_version_last_fetched_ms: i64,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
     edge_routing_info: Option<Vec<u8>>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
     props_hash: Option<String>,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
     next_pre_key_id: i32,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
     nct_salt: Option<Vec<u8>>,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
     server_has_prekeys: bool,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
     server_cert_chain: Option<Vec<u8>>,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
     login_counter: i32,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
     first_unupload_pre_key_id: i32,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
     lid_migrated: bool,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
     last_signed_pre_key_rotation_ms: i64,
+    #[diesel(sql_type = diesel::sql_types::Bool)]
     read_receipts_disabled: bool,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
     server_client_expiration: Option<String>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
     status_privacy: Option<Vec<u8>>,
-    #[diesel(
-        select_expression = crate::bounded_mobile_binding::GuardedMobileBindingExpression,
-        select_expression_type = crate::bounded_mobile_binding::GuardedMobileBindingExpression
-    )]
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
     mobile_session_binding: crate::bounded_mobile_binding::GuardedMobileBinding,
 }
 
@@ -137,15 +220,11 @@ pub struct StoredDeviceSummary {
 /// [`crate::SqliteDatabase::reset_device`]. Building the column list twice is how the two
 /// drift as fields are added.
 ///
-/// `id` uses `treat_none_as_default_value`, so `None` drops the column from the
-/// insert entirely and leaves allocation to `device.id`'s `AUTOINCREMENT`.
+/// A NULL id leaves allocation to the `AUTOINCREMENT` primary key.
 /// Choosing the id in Rust instead (`MAX(id) + 1`) races between concurrent
 /// creates and can hand back an id that was deleted, which would make an
 /// `AccountId` resolve to a different person.
-#[derive(Insertable)]
-#[diesel(table_name = device)]
 struct FreshDeviceRow {
-    #[diesel(treat_none_as_default_value = true)]
     id: Option<i32>,
     lid: String,
     pn: String,
@@ -263,10 +342,40 @@ impl FreshDeviceRow {
     }
 
     fn insert(&self, conn: &mut SqliteConnection) -> std::result::Result<(), DieselError> {
-        diesel::insert_into(device::table)
-            .values(self)
-            .execute(conn)
-            .map(|_| ())
+        crate::upsert_queries::DeviceWrite::<false> {
+            id: self.id,
+            lid: &self.lid,
+            pn: &self.pn,
+            registration_id: self.registration_id,
+            noise_key: &self.noise_key,
+            identity_key: &self.identity_key,
+            signed_pre_key: &self.signed_pre_key,
+            signed_pre_key_id: self.signed_pre_key_id,
+            signed_pre_key_signature: &self.signed_pre_key_signature,
+            adv_secret_key: &self.adv_secret_key,
+            account: self.account.as_deref(),
+            push_name: &self.push_name,
+            app_version_primary: self.app_version_primary,
+            app_version_secondary: self.app_version_secondary,
+            app_version_tertiary: self.app_version_tertiary,
+            app_version_last_fetched_ms: self.app_version_last_fetched_ms,
+            edge_routing_info: self.edge_routing_info.as_deref(),
+            props_hash: self.props_hash.as_deref(),
+            next_pre_key_id: self.next_pre_key_id,
+            nct_salt: self.nct_salt.as_deref(),
+            server_has_prekeys: self.server_has_prekeys,
+            server_cert_chain: self.server_cert_chain.as_deref(),
+            login_counter: self.login_counter,
+            first_unupload_pre_key_id: self.first_unupload_pre_key_id,
+            lid_migrated: self.lid_migrated,
+            last_signed_pre_key_rotation_ms: self.last_signed_pre_key_rotation_ms,
+            read_receipts_disabled: self.read_receipts_disabled,
+            server_client_expiration: self.server_client_expiration.as_deref(),
+            status_privacy: self.status_privacy.as_deref(),
+            mobile_session_binding: self.mobile_session_binding.as_deref(),
+        }
+        .execute(conn)
+        .map(|_| ())
     }
 }
 
@@ -306,6 +415,8 @@ const ACCOUNT_SCOPED_TABLES: &[&str] = &[
     "device_registry",
     "group_metadata",
     "identities",
+    "kyber_prekeys",
+    "kyber_state",
     "lid_pn_mapping",
     "msg_secrets",
     "pending_inbound_messages",
@@ -316,7 +427,26 @@ const ACCOUNT_SCOPED_TABLES: &[&str] = &[
     "sessions",
     "signed_prekeys",
     "tc_tokens",
+    "wasa_active_roots",
 ];
+
+const LABEL_ENTRIES_TABLE: &str = "chat_label_entries";
+const CREATE_LABEL_ENTRIES: &str = include_str!("chat_label_entries.sql");
+
+fn label_entries_exist(conn: &mut SqliteConnection) -> std::result::Result<bool, DieselError> {
+    use diesel::sql_types::Bool;
+    diesel::select(diesel::dsl::sql::<Bool>(
+        "EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'chat_label_entries')",
+    ))
+    .get_result(conn)
+}
+
+fn account_scoped_tables(
+    conn: &mut SqliteConnection,
+) -> std::result::Result<impl Iterator<Item = &'static str> + use<>, DieselError> {
+    let labels = label_entries_exist(conn)?.then_some(LABEL_ENTRIES_TABLE);
+    Ok(ACCOUNT_SCOPED_TABLES.iter().copied().chain(labels))
+}
 
 /// Check the indexed account ID without materializing credential BLOBs.
 fn device_row_exists(conn: &mut SqliteConnection, device_id: i32) -> Result<bool> {
@@ -326,7 +456,7 @@ fn device_row_exists(conn: &mut SqliteConnection, device_id: i32) -> Result<bool
         .filter(device::id.eq(device_id))
         .count()
         .get_result(conn)
-        .map_err(|e| StoreError::Database(Box::new(e)))?;
+        .map_err(database_error)?;
     Ok(count > 0)
 }
 
@@ -344,13 +474,12 @@ fn last_insert_rowid(conn: &mut SqliteConnection) -> std::result::Result<i32, Di
 ///
 /// Raw SQL rather than Diesel's query builder because the table list is runtime
 /// data (a `const &[&str]`). The identifiers are compile-time literals from
-/// [`ACCOUNT_SCOPED_TABLES`], never caller input, so interpolating them is not
-/// an injection surface; the id is bound.
+/// [`account_scoped_tables`], and the id is bound.
 fn purge_account_state(
     conn: &mut SqliteConnection,
     device_id: i32,
 ) -> std::result::Result<(), DieselError> {
-    for table in ACCOUNT_SCOPED_TABLES {
+    for table in account_scoped_tables(conn)? {
         diesel::sql_query(format!("DELETE FROM {table} WHERE device_id = ?"))
             .bind::<diesel::sql_types::Integer, _>(device_id)
             .execute(conn)?;
@@ -444,16 +573,12 @@ fn upsert_app_state_version(
     data: &[u8],
     device_id: i32,
 ) -> std::result::Result<(), DieselError> {
-    diesel::insert_into(app_state_versions::table)
-        .values((
-            app_state_versions::name.eq(name),
-            app_state_versions::state_data.eq(data),
-            app_state_versions::device_id.eq(device_id),
-        ))
-        .on_conflict((app_state_versions::name, app_state_versions::device_id))
-        .do_update()
-        .set(app_state_versions::state_data.eq(data))
-        .execute(conn)?;
+    crate::upsert_queries::UpsertAppStateVersion {
+        name,
+        data,
+        device_id,
+    }
+    .execute(conn)?;
     Ok(())
 }
 
@@ -464,35 +589,19 @@ fn insert_app_state_mutation_macs(
     mutations: &[AppStateMutationMAC],
     device_id: i32,
 ) -> std::result::Result<(), DieselError> {
-    let records: Vec<_> = mutations
-        .iter()
-        .map(|m| {
-            (
-                app_state_mutation_macs::name.eq(name),
-                app_state_mutation_macs::version.eq(version as i64),
-                app_state_mutation_macs::index_mac.eq(&m.index_mac),
-                app_state_mutation_macs::value_mac.eq(&m.value_mac),
-                app_state_mutation_macs::device_id.eq(device_id),
-            )
-        })
-        .collect();
-    // SQLite's variable limit is typically 999 or 32766; five columns per
-    // row keeps 100 rows at 500 parameters.
     const CHUNK_SIZE: usize = 100;
-    for chunk in records.chunks(CHUNK_SIZE) {
-        diesel::insert_into(app_state_mutation_macs::table)
-            .values(chunk)
-            .on_conflict((
-                app_state_mutation_macs::name,
-                app_state_mutation_macs::index_mac,
-                app_state_mutation_macs::device_id,
-            ))
-            .do_update()
-            .set((
-                app_state_mutation_macs::version.eq(excluded(app_state_mutation_macs::version)),
-                app_state_mutation_macs::value_mac.eq(excluded(app_state_mutation_macs::value_mac)),
-            ))
-            .execute(conn)?;
+    for chunk in mutations.chunks(CHUNK_SIZE) {
+        let [first, rest @ ..] = chunk else {
+            continue;
+        };
+        crate::upsert_queries::UpsertAppStateMacBatch {
+            name,
+            version: version as i64,
+            device_id,
+            first,
+            rest,
+        }
+        .execute(conn)?;
     }
     Ok(())
 }
@@ -518,13 +627,348 @@ fn delete_app_state_mutation_macs(
     Ok(())
 }
 
-/// Eight bound columns per row keep this below SQLite's default 999-parameter
-/// limit while bounding Diesel's temporary insert-expression allocation.
+#[inline(never)]
+fn clear_sqlite_chat_labels(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+) -> std::result::Result<bool, DieselError> {
+    let exists = label_entries_exist(conn)?;
+    if exists {
+        diesel::sql_query("DELETE FROM chat_label_entries WHERE device_id = ?1")
+            .into_boxed::<diesel::sqlite::Sqlite>()
+            .bind::<diesel::sql_types::Integer, _>(device_id)
+            .execute(conn)?;
+    }
+    Ok(exists)
+}
+
+#[inline(never)]
+fn delete_sqlite_label_projection(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    name: &str,
+) -> std::result::Result<(), DieselError> {
+    clear_sqlite_chat_labels(conn, device_id)?;
+    diesel::sql_query("UPDATE app_state_versions SET label_version = NULL, label_flags = NULL WHERE name = ?1 AND device_id = ?2")
+        .into_boxed::<diesel::sqlite::Sqlite>()
+        .bind::<diesel::sql_types::Text, _>(name)
+        .bind::<diesel::sql_types::Integer, _>(device_id)
+        .execute(conn)?;
+    Ok(())
+}
+
+#[derive(Clone)]
+enum OwnedAppStateMacBatch {
+    None,
+    Patch {
+        removed: Arc<[Vec<u8>]>,
+        added: Arc<[AppStateMutationMAC]>,
+    },
+    Snapshot(Arc<[AppStateMutationMAC]>),
+}
+
+#[derive(diesel::QueryableByName)]
+struct VersionDataRow {
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
+    state_data: Option<Vec<u8>>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
+    label_version: Option<i64>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Integer>)]
+    label_flags: Option<i32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelStorage {
+    Empty,
+    Entries,
+}
+
+impl LabelStorage {
+    fn flags(self, complete: bool) -> i32 {
+        (i32::from(self == Self::Entries) << 1) | i32::from(complete)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StoredLabelState {
+    version: u64,
+    complete: bool,
+    storage: LabelStorage,
+}
+
+impl VersionDataRow {
+    fn hash_state(&self) -> Option<HashState> {
+        crate::wire::decode_hash_state(self.state_data.as_deref()?).ok()
+    }
+
+    fn label_state(&self) -> Option<StoredLabelState> {
+        let flags = self.label_flags?;
+        let storage = match flags {
+            0 | 1 => LabelStorage::Empty,
+            2 | 3 => LabelStorage::Entries,
+            _ => return None,
+        };
+        Some(StoredLabelState {
+            version: self.label_version? as u64,
+            complete: flags & 1 != 0,
+            storage,
+        })
+    }
+}
+
+enum ChatLabelProjectionRow {
+    State(VersionDataRow),
+    Label(ChatLabel),
+    Membership(String, String, Option<i64>),
+}
+
+impl QueryableByName<diesel::sqlite::Sqlite> for ChatLabelProjectionRow {
+    fn build<'a>(
+        row: &impl NamedRow<'a, diesel::sqlite::Sqlite>,
+    ) -> diesel::deserialize::Result<Self> {
+        use diesel::sql_types::{BigInt, Bool, Integer, Nullable, Text};
+
+        // Follow the projection's column order to avoid a name lookup for
+        // every field of every entry.
+        let Some(chat_jid) = row.get_value::<Nullable<Text>, Option<String>, _>(0usize)? else {
+            return VersionDataRow::build(row).map(Self::State);
+        };
+        let label_id = row.get_value::<Text, String, _>(1usize)?;
+        let action_timestamp_ms = row.get_value::<Nullable<BigInt>, Option<i64>, _>(2usize)?;
+        if !chat_jid.is_empty() {
+            return Ok(Self::Membership(label_id, chat_jid, action_timestamp_ms));
+        }
+
+        let mut label = ChatLabel::new(label_id, row.get_value::<Text, String, _>(3usize)?);
+        label.color = row.get_value::<Nullable<Integer>, _, _>(4usize)?;
+        label.predefined_id = row.get_value::<Nullable<Integer>, _, _>(5usize)?;
+        label.order_index = row.get_value::<Nullable<Integer>, _, _>(6usize)?;
+        label.is_active = row.get_value::<Nullable<Bool>, _, _>(7usize)?;
+        label.list_type = row.get_value::<Nullable<Integer>, _, _>(8usize)?;
+        label.is_immutable = row.get_value::<Nullable<Bool>, _, _>(9usize)?;
+        label.mute_end_time_ms = row.get_value::<Nullable<BigInt>, _, _>(10usize)?;
+        label.action_timestamp_ms = action_timestamp_ms;
+        Ok(Self::Label(label))
+    }
+}
+
+enum LabelVersionQuery {
+    Full,
+    ViewProbe,
+}
+
+#[inline(never)]
+fn load_label_version(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    query: LabelVersionQuery,
+) -> QueryResult<Option<VersionDataRow>> {
+    use diesel::sql_types::{Integer, Text};
+
+    let sql = match query {
+        LabelVersionQuery::Full => {
+            "SELECT state_data, label_version, label_flags FROM app_state_versions \
+             WHERE name = ?1 AND device_id = ?2"
+        }
+        LabelVersionQuery::ViewProbe => {
+            "SELECT CASE WHEN label_flags IN (0, 1) THEN state_data END AS state_data, \
+             label_version, label_flags FROM app_state_versions WHERE name = ?1 AND device_id = ?2"
+        }
+    };
+    diesel::sql_query(sql)
+        .into_boxed::<diesel::sqlite::Sqlite>()
+        .bind::<Text, _>(wacore::appstate::schemas::WAPatchName::Regular.as_str())
+        .bind::<Integer, _>(device_id)
+        .get_result(conn)
+        .optional()
+}
+
+#[inline(never)]
+fn read_sqlite_chat_labels(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    custom_only: bool,
+) -> QueryResult<ChatLabelsView> {
+    use diesel::connection::DefaultLoadingMode;
+    use diesel::sql_types::{Integer, Text};
+    use diesel::sqlite::Sqlite;
+
+    // Empty collections may have no entries table. For materialized views the
+    // probe only selects the query, and the compound SELECT reads one snapshot
+    // across independent pools, with one copy of the state blob.
+    let Some(mut version) = load_label_version(conn, device_id, LabelVersionQuery::ViewProbe)?
+    else {
+        return Ok(ChatLabelsView::uninitialized());
+    };
+    let mut raw_labels = Vec::new();
+    let mut raw_memberships = Vec::new();
+    if version
+        .label_state()
+        .is_some_and(|state| state.storage == LabelStorage::Entries)
+    {
+        let rows = diesel::sql_query(
+            "SELECT NULL AS chat_jid, NULL AS label_id, NULL AS action_timestamp_ms, \
+                    NULL AS name, NULL AS color, NULL AS predefined_id, NULL AS order_index, \
+                    NULL AS is_active, NULL AS list_type, NULL AS is_immutable, \
+                    NULL AS mute_end_time_ms, state_data, label_version, label_flags \
+             FROM app_state_versions WHERE name = ?1 AND device_id = ?2 \
+             UNION ALL \
+             SELECT chat_jid, label_id, action_timestamp_ms, name, color, predefined_id, \
+                    order_index, is_active, list_type, is_immutable, mute_end_time_ms, \
+                    NULL, NULL, NULL \
+             FROM chat_label_entries WHERE device_id = ?2",
+        )
+        .into_boxed::<Sqlite>()
+        .bind::<Text, _>(wacore::appstate::schemas::WAPatchName::Regular.as_str())
+        .bind::<Integer, _>(device_id)
+        .load_iter::<ChatLabelProjectionRow, DefaultLoadingMode>(conn)?;
+        let mut current_version = None;
+        for row in rows {
+            match row? {
+                ChatLabelProjectionRow::State(state) => current_version = Some(state),
+                ChatLabelProjectionRow::Label(label) => raw_labels.push(label),
+                ChatLabelProjectionRow::Membership(label_id, chat_jid, action_timestamp_ms) => {
+                    raw_memberships.push((label_id, chat_jid, action_timestamp_ms));
+                }
+            }
+        }
+        let Some(current_version) = current_version else {
+            return Ok(ChatLabelsView::uninitialized());
+        };
+        version = current_version;
+    }
+
+    let Some(label_state) = version.label_state() else {
+        return Ok(ChatLabelsView::uninitialized());
+    };
+    if label_state.storage == LabelStorage::Empty {
+        raw_labels.clear();
+        raw_memberships.clear();
+    }
+    if custom_only {
+        Ok(build_chat_labels_view(
+            version.hash_state().as_ref(),
+            Some((label_state.version, label_state.complete)),
+            raw_labels,
+            raw_memberships,
+        ))
+    } else {
+        Ok(build_all_chat_labels_view(
+            version.hash_state().as_ref(),
+            Some((label_state.version, label_state.complete)),
+            raw_labels,
+            raw_memberships,
+        ))
+    }
+}
+
+#[inline(never)]
+fn apply_sqlite_label_commit(
+    conn: &mut SqliteConnection,
+    name: &str,
+    commit: Option<(bool, &[LabelMutationOp])>,
+    device_id: i32,
+) -> std::result::Result<Option<LabelStorage>, DieselError> {
+    use diesel::connection::SimpleConnection;
+    use diesel::sql_types::{Integer, Text};
+    use diesel::sqlite::Sqlite;
+
+    let Some((replace, ops)) = commit else {
+        return Ok(None);
+    };
+    if name != wacore::appstate::schemas::WAPatchName::Regular.as_str() {
+        return Ok(None);
+    }
+    let (storage, table_exists) = if replace {
+        (
+            LabelStorage::Empty,
+            clear_sqlite_chat_labels(conn, device_id)?,
+        )
+    } else {
+        let prev_row = load_label_version(conn, device_id, LabelVersionQuery::Full)?;
+        let prev_state = prev_row.as_ref().and_then(VersionDataRow::hash_state);
+        if prev_state
+            .as_ref()
+            .is_none_or(|prev| prev.version == 0 && prev.hash == [0; 128])
+        {
+            (
+                LabelStorage::Empty,
+                clear_sqlite_chat_labels(conn, device_id)?,
+            )
+        } else if let Some(meta) = prev_row.as_ref().and_then(VersionDataRow::label_state)
+            && Some(meta.version) == prev_state.as_ref().map(|prev| prev.version)
+        {
+            (meta.storage, meta.storage == LabelStorage::Entries)
+        } else {
+            delete_sqlite_label_projection(conn, device_id, name)?;
+            return Ok(None);
+        }
+    };
+    if storage == LabelStorage::Empty {
+        if !ops.iter().any(|op| {
+            matches!(
+                op,
+                LabelMutationOp::UpsertLabel(_) | LabelMutationOp::UpsertMembership(_)
+            )
+        }) {
+            return Ok(Some(LabelStorage::Empty));
+        }
+        if !table_exists {
+            conn.batch_execute(CREATE_LABEL_ENTRIES)?;
+        }
+    }
+    for op in ops {
+        match op {
+            LabelMutationOp::UpsertLabel(label) => {
+                crate::upsert_queries::UpsertChatLabel { device_id, label }.execute(conn)?;
+            }
+            LabelMutationOp::DeleteLabel { label_id } => {
+                diesel::sql_query(
+                    "DELETE FROM chat_label_entries WHERE device_id = ?1 AND label_id = ?2",
+                )
+                .into_boxed::<Sqlite>()
+                .bind::<Integer, _>(device_id)
+                .bind::<Text, _>(label_id)
+                .execute(conn)?;
+            }
+            LabelMutationOp::UpsertMembership(membership) => {
+                let chat_jid = membership.chat_jid.to_string();
+                crate::upsert_queries::UpsertChatLabelMembership {
+                    device_id,
+                    label_id: &membership.label_id,
+                    chat_jid: &chat_jid,
+                    action_timestamp_ms: membership.action_timestamp_ms,
+                }
+                .execute(conn)?;
+            }
+            LabelMutationOp::RemoveMembership { label_id, chat_jid } => {
+                let chat_jid = chat_jid.to_string();
+                diesel::sql_query(
+                    "DELETE FROM chat_label_entries WHERE device_id = ?1 AND label_id = ?2 AND chat_jid = ?3",
+                )
+                .into_boxed::<Sqlite>()
+                .bind::<Integer, _>(device_id)
+                .bind::<Text, _>(label_id)
+                .bind::<Text, _>(&chat_jid)
+                .execute(conn)?;
+            }
+        }
+    }
+    Ok(Some(LabelStorage::Entries))
+}
+
+/// Six parameters per row and one shared device ID fit SQLite's 999-bind limit.
 const MSG_SECRET_INSERT_CHUNK_SIZE: usize = 100;
 
 /// A read-only closure with its type erased, so the read path monomorphizes
 /// once per return type rather than once per call site.
 type ReadQuery<T> = Box<dyn FnOnce(&mut SqliteConnection) -> Result<T> + Send>;
+
+#[derive(Clone, Copy)]
+enum ReadScope {
+    Query,
+    Snapshot,
+}
 
 /// A unit of work for the write queue, erased for the same reason.
 type BlockingJob<T> = Box<dyn FnOnce() -> Result<T> + Send>;
@@ -1122,7 +1566,57 @@ fn is_shared_cache(database_url: &str) -> bool {
         .is_some_and(|(_, value)| value.eq_ignore_ascii_case("shared"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+#[cfg(target_arch = "wasm32")]
+type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
 impl SqliteStore {
+    async fn insert_sent_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        payload: &[u8],
+        scheduled_at: Option<i64>,
+    ) -> Result<()> {
+        let chat_jid = chat_jid.to_string();
+        let message_id = message_id.to_string();
+        // Arc avoids cloning the full payload bytes on each retry iteration
+        let payload: Arc<Vec<u8>> = Arc::new(payload.to_vec());
+        let device_id = self.device_id;
+        let timestamp = self.insertion_time();
+        self.with_retry("store_sent_message", || {
+            let chat_jid = chat_jid.clone();
+            let message_id = message_id.clone();
+            let payload = Arc::clone(&payload);
+            let timestamp = timestamp.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                if let Some(seconds) = scheduled_at.or_else(|| timestamp.seconds()) {
+                    diesel::replace_into(sent_messages::table)
+                        .values((
+                            sent_messages::chat_jid.eq(&chat_jid),
+                            sent_messages::message_id.eq(&message_id),
+                            sent_messages::payload.eq(payload.as_slice()),
+                            sent_messages::device_id.eq(device_id),
+                            sent_messages::created_at.eq(seconds),
+                        ))
+                        .execute(conn)?;
+                    return Ok(());
+                }
+                diesel::replace_into(sent_messages::table)
+                    .values((
+                        sent_messages::chat_jid.eq(&chat_jid),
+                        sent_messages::message_id.eq(&message_id),
+                        sent_messages::payload.eq(payload.as_slice()),
+                        sent_messages::device_id.eq(device_id),
+                    ))
+                    .execute(conn)?;
+                Ok(())
+            })
+        })
+        .await
+    }
+
     #[cfg(feature = "instance-clock")]
     pub fn with_clock(mut self, clock: Arc<dyn wacore::time::Clock>) -> Self {
         self.clock = Some(clock);
@@ -1243,11 +1737,9 @@ impl SqliteStore {
                     .test_on_check_out(false)
                     .connection_customizer(Box::new(options))
                     .build(manager)
-                    .map_err(|e| StoreError::Connection(Box::new(e)))?;
+                    .map_err(connection_error)?;
 
-                let mut conn = pool
-                    .get()
-                    .map_err(|e| StoreError::Connection(Box::new(e)))?;
+                let mut conn = pool.get().map_err(connection_error)?;
 
                 // auto_vacuum only takes effect if set before the database has
                 // any page at all, and on a populated database SQLite silently
@@ -1266,11 +1758,11 @@ impl SqliteStore {
                     }
                     let page_count: PageCount = diesel::sql_query("PRAGMA page_count;")
                         .get_result(&mut *conn)
-                        .map_err(|e| StoreError::Database(Box::new(e)))?;
+                        .map_err(database_error)?;
                     if page_count.page_count == 0 {
                         diesel::sql_query("PRAGMA auto_vacuum = INCREMENTAL;")
                             .execute(&mut *conn)
-                            .map_err(|e| StoreError::Database(Box::new(e)))?;
+                            .map_err(database_error)?;
                     }
                 }
 
@@ -1284,11 +1776,10 @@ impl SqliteStore {
                 }
                 let journal_mode = diesel::sql_query("PRAGMA journal_mode = WAL;")
                     .get_result::<JournalMode>(&mut *conn)
-                    .map_err(|e| StoreError::Database(Box::new(e)))?
+                    .map_err(database_error)?
                     .journal_mode;
 
-                conn.run_pending_migrations(MIGRATIONS)
-                    .map_err(StoreError::Migration)?;
+                crate::migrations::run_pending(&mut conn)?;
                 // Returned to the pool before the pool is: on the web the
                 // checkout is the only connection there is, and a pool moved
                 // out from under a live one would not compile there.
@@ -1298,7 +1789,7 @@ impl SqliteStore {
             },
         )
         .await
-        .map_err(|e| StoreError::Database(Box::new(e)))??;
+        .map_err(database_error)??;
         if let Some(barrier) = commit_barrier {
             await_barrier_hook(&Some(barrier)).await?;
         }
@@ -1348,7 +1839,7 @@ impl SqliteStore {
                         .test_on_check_out(false)
                         .connection_customizer(Box::new(read_options))
                         .build(manager)
-                        .map_err(|e| StoreError::Connection(Box::new(e)))?;
+                        .map_err(connection_error)?;
                     // Validate every requested native reader at open, as before:
                     // hook or pragma failures must reject the constructor, not
                     // be deferred until the first message after pairing.
@@ -1356,10 +1847,7 @@ impl SqliteStore {
                     {
                         let mut initial = Vec::with_capacity(read_pool_size as usize);
                         for _ in 0..read_pool_size {
-                            initial.push(
-                                pool.get()
-                                    .map_err(|e| StoreError::Connection(Box::new(e)))?,
-                            );
+                            initial.push(pool.get().map_err(connection_error)?);
                         }
                         drop(initial);
                     }
@@ -1367,7 +1855,7 @@ impl SqliteStore {
                 },
             )
             .await
-            .map_err(|e| StoreError::Database(Box::new(e)))??;
+            .map_err(database_error)??;
             Some(ReadPool {
                 pool,
                 semaphore: Arc::new(tokio::sync::Semaphore::new(read_pool_size as usize)),
@@ -1490,10 +1978,10 @@ impl SqliteStore {
         // Erase the closure before the real body: two dozen read methods
         // through a generic body carrying Diesel's transaction machinery
         // monomorphizes per call site, and that is ~90 KiB of .text.
-        self.read_erased(Box::new(f)).await
+        self.read_erased(Box::new(f), ReadScope::Query).await
     }
 
-    async fn read_erased<T: Send + 'static>(&self, f: ReadQuery<T>) -> Result<T> {
+    async fn read_erased<T: Send + 'static>(&self, f: ReadQuery<T>, scope: ReadScope) -> Result<T> {
         // A deferred read transaction is what pins the snapshot, so take one
         // wherever real concurrency sits behind it: reader connections, or a
         // wider write pool on a database where a read transaction cannot lock
@@ -1507,12 +1995,18 @@ impl SqliteStore {
         // the pool wait currently overlaps, which measured ~25% on p50. With a
         // wider pool the permit is the only ordering left.
         let permit = if self.pool.max_size() > 1 {
+            let permits = match scope {
+                ReadScope::Query => 1,
+                // Shared-cache snapshots would lock out writers. Hold the
+                // whole write queue across all the statements instead.
+                ReadScope::Snapshot => self.pool.max_size(),
+            };
             Some(
                 self.db_semaphore
                     .clone()
-                    .acquire_owned()
+                    .acquire_many_owned(permits)
                     .await
-                    .map_err(|e| StoreError::Database(Box::new(e)))?,
+                    .map_err(database_error)?,
             )
         } else {
             None
@@ -1520,13 +2014,11 @@ impl SqliteStore {
         let pool = self.pool.clone();
         crate::pool::spawn_blocking(move || {
             let _permit = permit;
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             f(&mut conn)
         })
         .await
-        .map_err(|e| StoreError::Database(Box::new(e)))?
+        .map_err(database_error)?
     }
 
     /// The write queue: one permit, so two writers can never deadlock on the
@@ -1548,14 +2040,14 @@ impl SqliteStore {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
         let result = crate::pool::spawn_blocking(move || {
             let res = f();
             drop(permit);
             res
         })
         .await
-        .map_err(|e| StoreError::Database(Box::new(e)))??;
+        .map_err(database_error)??;
         Ok(result)
     }
 
@@ -1578,17 +2070,15 @@ impl SqliteStore {
             .clone()
             .acquire_owned()
             .await
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
         let pool = self.pool.clone();
         let (result, permit) = crate::pool::spawn_blocking(move || -> Result<(T, _)> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let result = f(&mut conn)?;
             Ok((result, permit))
         })
         .await
-        .map_err(|e| StoreError::Database(Box::new(e)))??;
+        .map_err(database_error)??;
         self.await_commit_barrier().await?;
         drop(permit);
         Ok(result)
@@ -1603,35 +2093,26 @@ impl SqliteStore {
         max_bytes: usize,
         mutation: OwnedPendingMutation,
     ) -> Result<PendingInboundMutation> {
-        let (chat, sender, id) = (
-            key.chat.to_owned(),
-            key.sender.to_owned(),
-            key.id.to_owned(),
-        );
+        let key = Arc::new(OwnedPendingKey::new(key));
         let device_id = self.device_id;
         let timestamp = self.insertion_time();
         self.with_retry(mutation.operation(), || {
-            let (chat, sender, id) = (chat.clone(), sender.clone(), id.clone());
+            let key = key.clone();
             let mutation = mutation.clone();
+            let _lease = mutation.lease();
             let timestamp = timestamp.clone();
             Box::new(move |conn| {
+                let _lease = _lease;
+                let PendingInboundKey { chat, sender, id } = key.as_key();
                 conn.immediate_transaction(|conn| {
-                    let current = match read_pending_inbound_bounded_row(
-                        conn,
-                        device_id,
-                        &chat,
-                        &sender,
-                        &id,
-                        max_bytes,
-                        mutation.lease(),
+                    let revision = match read_pending_inbound_payload::<HashedPendingPayload>(
+                        conn, device_id, chat, sender, id, max_bytes,
                     )? {
-                        Ok(current) => current,
+                        Ok(current) => {
+                            current.map_or(PendingInboundRevision::missing(), |row| row.0)
+                        }
                         Err(error) => return Ok(Err(error)),
                     };
-                    let revision = current.as_ref().map_or(
-                        PendingInboundRevision::missing(),
-                        PendingInboundRecord::revision,
-                    );
                     // Already-replaced is Applied even if the caller's expected
                     // revision is stale. Delete has no such shortcut.
                     if let OwnedPendingMutation::Replace {
@@ -1650,15 +2131,15 @@ impl SqliteStore {
                             insert_pending_inbound_row(
                                 conn,
                                 device_id,
-                                &chat,
-                                &sender,
-                                &id,
+                                chat,
+                                sender,
+                                id,
                                 payload.bytes(),
                                 &timestamp,
                             )?;
                         }
                         OwnedPendingMutation::Delete(_) => {
-                            delete_pending_inbound_row(conn, device_id, &chat, &sender, &id)?;
+                            delete_pending_inbound_row(conn, device_id, chat, sender, id)?;
                         }
                     }
                     Ok(Ok(PendingInboundMutation::Applied))
@@ -1671,20 +2152,20 @@ impl SqliteStore {
     /// Execute a database operation with semaphore serialization and retry on
     /// transient SQLite lock/busy errors. Mirrors WhatsApp Web's PromiseQueue
     /// pattern that serializes database commits to avoid concurrent write contention.
-    async fn with_retry<F, T>(&self, op_name: &str, make_op: F) -> Result<T>
+    fn with_retry<F, T>(&self, op_name: &str, make_op: F) -> impl Future<Output = Result<T>>
     where
         F: Fn() -> RetryQuery<T> + wacore::sync_marker::MaybeSend,
         T: wacore::sync_marker::MaybeSend + 'static,
     {
-        self.with_retry_inner(op_name, make_op, true).await
+        self.with_retry_inner(op_name, make_op, true)
     }
 
-    async fn with_read_retry<F, T>(&self, op_name: &str, make_op: F) -> Result<T>
+    fn with_read_retry<F, T>(&self, op_name: &str, make_op: F) -> impl Future<Output = Result<T>>
     where
         F: Fn() -> RetryQuery<T> + wacore::sync_marker::MaybeSend,
         T: wacore::sync_marker::MaybeSend + 'static,
     {
-        self.with_retry_inner(op_name, make_op, false).await
+        self.with_retry_inner(op_name, make_op, false)
     }
 
     async fn with_retry_inner<F, T>(
@@ -1712,8 +2193,6 @@ impl SqliteStore {
     where
         T: wacore::sync_marker::MaybeSend + 'static,
     {
-        const MAX_RETRIES: u32 = 5;
-
         let mut attempt = 0;
         loop {
             let permit = self
@@ -1721,7 +2200,7 @@ impl SqliteStore {
                 .clone()
                 .acquire_owned()
                 .await
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
 
             let pool = self.pool.clone();
             let op = make_op();
@@ -1730,8 +2209,8 @@ impl SqliteStore {
                 let result = (|| {
                     let mut conn = pool
                         .get()
-                        .map_err(|e| DieselOrStore::Store(StoreError::Connection(Box::new(e))))?;
-                    op(&mut conn).map_err(DieselOrStore::Diesel)
+                        .map_err(|error| RetryQueryError::Checkout(Box::new(error)))?;
+                    op(&mut conn).map_err(|error| RetryQueryError::Diesel(Box::new(error)))
                 })();
                 (result, permit)
             })
@@ -1748,31 +2227,11 @@ impl SqliteStore {
                     barrier?;
                     return Ok(val);
                 }
-                Ok((Err(DieselOrStore::Diesel(e)), permit)) if is_retriable_sqlite_error(&e) => {
+                Ok((Err(error), permit)) => {
                     drop(permit);
-                    if attempt == MAX_RETRIES {
-                        return Err(StoreError::RetriesExhausted {
-                            op: op_name.to_string(),
-                            attempts: attempt + 1,
-                            source: Box::new(e),
-                        });
-                    }
-                    let delay_ms = 10u64 * (1u64 << attempt.min(4));
-                    // Skip the first transient blip; warn from the second retry on so
-                    // sustained busy/locked contention doesn't go unobserved.
-                    if attempt >= 1 {
-                        warn!(
-                            "{op_name} busy/locked, retry {}/{} in {delay_ms}ms: {e}",
-                            attempt + 1,
-                            MAX_RETRIES + 1
-                        );
-                    }
-                    retry_backoff(delay_ms).await;
+                    // Keep the backoff timer out of the normal operation's future.
+                    Box::pin(retry_backoff(retry_delay(op_name, error, attempt)?)).await;
                     attempt += 1;
-                }
-                Ok((Err(e), permit)) => {
-                    drop(permit);
-                    return Err(e.into());
                 }
                 Err(e) => return Err(StoreError::Database(Box::new(e))),
             }
@@ -1898,79 +2357,40 @@ impl SqliteStore {
             let new_pn = Arc::clone(&new_pn);
 
             Box::new(move |conn: &mut SqliteConnection| {
-                diesel::insert_into(device::table)
-                    .values((
-                        device::id.eq(device_id),
-                        device::lid.eq(&*new_lid),
-                        device::pn.eq(&*new_pn),
-                        device::registration_id.eq(registration_id),
-                        device::noise_key.eq(&*noise_key_data),
-                        device::identity_key.eq(&*identity_key_data),
-                        device::signed_pre_key.eq(&*signed_pre_key_data),
-                        device::signed_pre_key_id.eq(signed_pre_key_id),
-                        device::signed_pre_key_signature.eq(&*signed_pre_key_signature),
-                        device::adv_secret_key.eq(&*adv_secret_key),
-                        device::account.eq(account_data.as_deref()),
-                        device::push_name.eq(&*push_name),
-                        device::app_version_primary.eq(app_version_primary),
-                        device::app_version_secondary.eq(app_version_secondary),
-                        device::app_version_tertiary.eq(app_version_tertiary),
-                        device::app_version_last_fetched_ms.eq(app_version_last_fetched_ms),
-                        device::edge_routing_info.eq(edge_routing_info.as_deref()),
-                        device::props_hash.eq(props_hash.as_deref()),
-                        device::next_pre_key_id.eq(next_pre_key_id),
-                        device::first_unupload_pre_key_id.eq(first_unupload_pre_key_id),
-                        device::server_has_prekeys.eq(server_has_prekeys),
-                        device::nct_salt.eq(nct_salt.as_deref()),
-                        device::mobile_session_binding.eq(mobile_session_binding.as_deref()),
-                        device::status_privacy.eq(status_privacy.as_deref()),
-                        device::server_cert_chain.eq(server_cert_chain.as_deref()),
-                        device::login_counter.eq(login_counter),
-                        device::lid_migrated.eq(lid_migrated),
-                        device::last_signed_pre_key_rotation_ms.eq(last_signed_pre_key_rotation_ms),
-                        device::read_receipts_disabled.eq(read_receipts_disabled),
-                        device::server_client_expiration.eq(server_client_expiration.as_deref()),
-                    ))
-                    .on_conflict(device::id)
-                    .do_update()
-                    .set((
-                        device::lid.eq(excluded(device::lid)),
-                        device::pn.eq(excluded(device::pn)),
-                        device::registration_id.eq(excluded(device::registration_id)),
-                        device::noise_key.eq(excluded(device::noise_key)),
-                        device::identity_key.eq(excluded(device::identity_key)),
-                        device::signed_pre_key.eq(excluded(device::signed_pre_key)),
-                        device::signed_pre_key_id.eq(excluded(device::signed_pre_key_id)),
-                        device::signed_pre_key_signature
-                            .eq(excluded(device::signed_pre_key_signature)),
-                        device::adv_secret_key.eq(excluded(device::adv_secret_key)),
-                        device::account.eq(excluded(device::account)),
-                        device::push_name.eq(excluded(device::push_name)),
-                        device::app_version_primary.eq(excluded(device::app_version_primary)),
-                        device::app_version_secondary.eq(excluded(device::app_version_secondary)),
-                        device::app_version_tertiary.eq(excluded(device::app_version_tertiary)),
-                        device::app_version_last_fetched_ms
-                            .eq(excluded(device::app_version_last_fetched_ms)),
-                        device::edge_routing_info.eq(excluded(device::edge_routing_info)),
-                        device::props_hash.eq(excluded(device::props_hash)),
-                        device::next_pre_key_id.eq(excluded(device::next_pre_key_id)),
-                        device::first_unupload_pre_key_id
-                            .eq(excluded(device::first_unupload_pre_key_id)),
-                        device::server_has_prekeys.eq(excluded(device::server_has_prekeys)),
-                        device::nct_salt.eq(excluded(device::nct_salt)),
-                        device::mobile_session_binding.eq(excluded(device::mobile_session_binding)),
-                        device::status_privacy.eq(excluded(device::status_privacy)),
-                        device::server_cert_chain.eq(excluded(device::server_cert_chain)),
-                        device::login_counter.eq(excluded(device::login_counter)),
-                        device::lid_migrated.eq(excluded(device::lid_migrated)),
-                        device::last_signed_pre_key_rotation_ms
-                            .eq(excluded(device::last_signed_pre_key_rotation_ms)),
-                        device::read_receipts_disabled.eq(excluded(device::read_receipts_disabled)),
-                        device::server_client_expiration
-                            .eq(excluded(device::server_client_expiration)),
-                    ))
-                    .execute(conn)
-                    .map(|_| ())
+                crate::upsert_queries::DeviceWrite::<true> {
+                    id: Some(device_id),
+                    lid: &new_lid,
+                    pn: &new_pn,
+                    registration_id,
+                    noise_key: &noise_key_data,
+                    identity_key: &identity_key_data,
+                    signed_pre_key: &signed_pre_key_data,
+                    signed_pre_key_id,
+                    signed_pre_key_signature: &signed_pre_key_signature,
+                    adv_secret_key: &adv_secret_key,
+                    account: account_data.as_deref(),
+                    push_name: &push_name,
+                    app_version_primary,
+                    app_version_secondary,
+                    app_version_tertiary,
+                    app_version_last_fetched_ms,
+                    edge_routing_info: edge_routing_info.as_deref(),
+                    props_hash: props_hash.as_deref(),
+                    next_pre_key_id,
+                    first_unupload_pre_key_id,
+                    server_has_prekeys,
+                    nct_salt: nct_salt.as_deref(),
+                    mobile_session_binding: mobile_session_binding.as_deref(),
+                    status_privacy: status_privacy.as_deref(),
+                    server_cert_chain: server_cert_chain.as_deref(),
+                    login_counter,
+                    lid_migrated,
+                    last_signed_pre_key_rotation_ms,
+                    read_receipts_disabled,
+                    server_client_expiration: server_client_expiration.as_deref(),
+                }
+                .execute(conn)
+                .map(|_| ())
             })
         })
         .await
@@ -2008,41 +2428,40 @@ impl SqliteStore {
             let push_name = Arc::clone(&push_name);
 
             Box::new(move |conn: &mut SqliteConnection| {
-                diesel::insert_into(device::table)
-                    .values((
-                        device::id.eq(device_id),
-                        device::lid.eq(""),
-                        device::pn.eq(""),
-                        device::registration_id.eq(registration_id),
-                        device::noise_key.eq(&*noise_key_data),
-                        device::identity_key.eq(&*identity_key_data),
-                        device::signed_pre_key.eq(&*signed_pre_key_data),
-                        device::signed_pre_key_id.eq(signed_pre_key_id),
-                        device::signed_pre_key_signature.eq(&*signed_pre_key_signature),
-                        device::adv_secret_key.eq(&*adv_secret_key),
-                        device::account.eq(None::<&[u8]>),
-                        device::push_name.eq(&*push_name),
-                        device::app_version_primary.eq(app_version_primary),
-                        device::app_version_secondary.eq(app_version_secondary),
-                        device::app_version_tertiary.eq(app_version_tertiary),
-                        device::app_version_last_fetched_ms.eq(app_version_last_fetched_ms),
-                        device::edge_routing_info.eq(None::<&[u8]>),
-                        device::props_hash.eq(None::<&str>),
-                        device::next_pre_key_id.eq(next_pre_key_id),
-                        device::first_unupload_pre_key_id.eq(first_unupload_pre_key_id),
-                        device::server_has_prekeys.eq(server_has_prekeys),
-                        device::nct_salt.eq(None::<&[u8]>),
-                        device::mobile_session_binding.eq(None::<&[u8]>),
-                        device::status_privacy.eq(None::<&[u8]>),
-                        device::server_cert_chain.eq(None::<&[u8]>),
-                        device::login_counter.eq(0i32),
-                        device::lid_migrated.eq(false),
-                        device::last_signed_pre_key_rotation_ms.eq(last_signed_pre_key_rotation_ms),
-                        device::read_receipts_disabled.eq(false),
-                        device::server_client_expiration.eq(None::<&str>),
-                    ))
-                    .execute(conn)
-                    .map(|_| device_id)
+                crate::upsert_queries::DeviceWrite::<false> {
+                    id: Some(device_id),
+                    lid: "",
+                    pn: "",
+                    registration_id,
+                    noise_key: &noise_key_data,
+                    identity_key: &identity_key_data,
+                    signed_pre_key: &signed_pre_key_data,
+                    signed_pre_key_id,
+                    signed_pre_key_signature: &signed_pre_key_signature,
+                    adv_secret_key: &adv_secret_key,
+                    account: None::<&[u8]>,
+                    push_name: &push_name,
+                    app_version_primary,
+                    app_version_secondary,
+                    app_version_tertiary,
+                    app_version_last_fetched_ms,
+                    edge_routing_info: None::<&[u8]>,
+                    props_hash: None::<&str>,
+                    next_pre_key_id,
+                    first_unupload_pre_key_id,
+                    server_has_prekeys,
+                    nct_salt: None::<&[u8]>,
+                    mobile_session_binding: None::<&[u8]>,
+                    status_privacy: None::<&[u8]>,
+                    server_cert_chain: None::<&[u8]>,
+                    login_counter: 0i32,
+                    lid_migrated: false,
+                    last_signed_pre_key_rotation_ms,
+                    read_receipts_disabled: false,
+                    server_client_expiration: None::<&str>,
+                }
+                .execute(conn)
+                .map(|_| device_id)
             })
         })
         .await
@@ -2065,7 +2484,7 @@ impl SqliteStore {
             let rows: Vec<Row> =
                 diesel::sql_query("SELECT id, pn, lid, push_name FROM device ORDER BY id ASC")
                     .load(conn)
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                    .map_err(database_error)?;
 
             Ok(rows
                 .into_iter()
@@ -2131,7 +2550,7 @@ impl SqliteStore {
                 ),
             )));
         }
-        for table in ACCOUNT_SCOPED_TABLES {
+        for table in account_scoped_tables(conn)? {
             #[derive(QueryableByName)]
             struct Count {
                 #[diesel(sql_type=diesel::sql_types::BigInt)]
@@ -2227,16 +2646,12 @@ impl SqliteStore {
     }
 
     async fn load_device_data_for_device(&self, device_id: i32) -> Result<Option<CoreDevice>> {
-        use crate::schema::device;
-
         let row = self
             .read_query(move |conn| {
-                device::table
-                    .filter(device::id.eq(device_id))
-                    .select(DeviceRow::as_select())
-                    .first::<DeviceRow>(conn)
+                crate::upsert_queries::LoadDevice { id: device_id }
+                    .get_result::<DeviceRow>(conn)
                     .optional()
-                    .map_err(|e| StoreError::Database(Box::new(e)))
+                    .map_err(database_error)
             })
             .await?;
 
@@ -2395,7 +2810,7 @@ impl SqliteStore {
                     .filter(identities::device_id.eq(device_id)),
             )
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -2412,9 +2827,9 @@ impl SqliteStore {
                 .select(identities::key)
                 .filter(identities::address.eq(address))
                 .filter(identities::device_id.eq(device_id))
-                .first(conn)
+                .get_result(conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(res)
         })
         .await
@@ -2427,13 +2842,15 @@ impl SqliteStore {
     ) -> Result<Option<Vec<u8>>> {
         let address_for_query = address.to_string();
         self.read_query(move |conn| {
+            // A full primary key identifies at most one row. Avoid binding a
+            // LIMIT here so SQLite can reuse the prepared statement.
             let res: Option<Vec<u8>> = sessions::table
                 .select(sessions::record)
                 .filter(sessions::address.eq(address_for_query))
                 .filter(sessions::device_id.eq(device_id))
-                .first(conn)
+                .get_result(conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
 
             Ok(res)
         })
@@ -2476,7 +2893,7 @@ impl SqliteStore {
                     .filter(sessions::device_id.eq(device_id)),
             )
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -2497,7 +2914,7 @@ impl SqliteStore {
                 device_id,
             }
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -2514,9 +2931,9 @@ impl SqliteStore {
                 .select(sender_keys::record)
                 .filter(sender_keys::address.eq(address))
                 .filter(sender_keys::device_id.eq(device_id))
-                .first(conn)
+                .get_result(conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(res)
         })
         .await
@@ -2531,7 +2948,7 @@ impl SqliteStore {
                     .filter(sender_keys::device_id.eq(device_id)),
             )
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -2549,16 +2966,14 @@ impl SqliteStore {
         let key_id = key_id.to_vec();
         let res: Option<Vec<u8>> = self
             .with_semaphore(move || -> Result<Option<Vec<u8>>> {
-                let mut conn = pool
-                    .get()
-                    .map_err(|e| StoreError::Connection(Box::new(e)))?;
+                let mut conn = pool.get().map_err(connection_error)?;
                 let res: Option<Vec<u8>> = app_state_keys::table
                     .select(app_state_keys::key_data)
                     .filter(app_state_keys::key_id.eq(&key_id))
                     .filter(app_state_keys::device_id.eq(device_id))
                     .first(&mut *conn)
                     .optional()
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                    .map_err(database_error)?;
                 Ok(res)
             })
             .await?;
@@ -2602,7 +3017,7 @@ impl SqliteStore {
                 .do_update()
                 .set(app_state_keys::key_data.eq(&data))
                 .execute(conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -2617,9 +3032,7 @@ impl SqliteStore {
         let pool = self.pool.clone();
         let res: Option<Vec<u8>> = self
             .with_semaphore(move || -> Result<Option<Vec<u8>>> {
-                let mut conn = pool
-                    .get()
-                    .map_err(|e| StoreError::Connection(Box::new(e)))?;
+                let mut conn = pool.get().map_err(connection_error)?;
                 // Return the latest key whose blob actually decodes. A legacy bincode
                 // row (or a corrupt one) reads as absent via get_sync_key but still
                 // sits in the table with a possibly lexicographically-higher key_id;
@@ -2631,7 +3044,7 @@ impl SqliteStore {
                     .filter(app_state_keys::device_id.eq(device_id))
                     .order(app_state_keys::key_id.desc())
                     .load(&mut *conn)
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                    .map_err(database_error)?;
                 let res = candidates
                     .into_iter()
                     .find(|(_, data)| crate::wire::decode_app_state_sync_key(data).is_ok())
@@ -2656,7 +3069,7 @@ impl SqliteStore {
                     .filter(app_state_versions::device_id.eq(device_id))
                     .first(conn)
                     .optional()
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                    .map_err(database_error)?;
                 Ok(res)
             })
             .await?;
@@ -2687,15 +3100,37 @@ impl SqliteStore {
         self.with_retry("delete_app_state_version", || {
             let name = name.clone();
             Box::new(move |conn: &mut SqliteConnection| {
-                diesel::delete(
-                    app_state_versions::table
-                        .filter(app_state_versions::name.eq(&name))
-                        .filter(app_state_versions::device_id.eq(device_id)),
-                )
-                .execute(conn)?;
-                Ok(())
+                conn.transaction(|conn| {
+                    diesel::delete(
+                        app_state_versions::table
+                            .filter(app_state_versions::name.eq(&name))
+                            .filter(app_state_versions::device_id.eq(device_id)),
+                    )
+                    .execute(conn)?;
+                    if name == wacore::appstate::schemas::WAPatchName::Regular.as_str() {
+                        clear_sqlite_chat_labels(conn, device_id)?;
+                    }
+                    Ok(())
+                })
             })
         })
+        .await
+    }
+
+    async fn set_app_state_version_with_labels_for_device(
+        &self,
+        name: &str,
+        state: &HashState,
+        label_commit: Option<LabelCommit<'_>>,
+        device_id: i32,
+    ) -> Result<()> {
+        self.write_app_state_for_device(
+            name,
+            state,
+            OwnedAppStateMacBatch::None,
+            label_commit,
+            device_id,
+        )
         .await
     }
 
@@ -2705,16 +3140,12 @@ impl SqliteStore {
         state: HashState,
         device_id: i32,
     ) -> Result<()> {
-        let name = name.to_string();
-        // Behind an `Arc` so a retry attempt clones a refcount, not the
-        // encoded state; same shape as `put_lid_mappings`.
+        let name = name.to_owned();
         let data = Arc::new(crate::wire::encode_hash_state(&state));
         self.with_retry("set_app_state_version", || {
             let name = name.clone();
             let data = Arc::clone(&data);
-            Box::new(move |conn: &mut SqliteConnection| {
-                upsert_app_state_version(conn, &name, &data, device_id)
-            })
+            Box::new(move |conn| upsert_app_state_version(conn, &name, &data, device_id))
         })
         .await
     }
@@ -2772,40 +3203,176 @@ impl SqliteStore {
         .await
     }
 
-    /// One applied patch — version, removed MACs, added MACs — in ONE
-    /// transaction. The three single-purpose writes each cost a permit, a
-    /// `spawn_blocking` and a WAL commit (~65 us each on a file-backed store),
-    /// which for the small patches of a paged incremental sync was 155 us of
-    /// the 270 us a patch took to persist. Committing them together is also
-    /// strictly stronger than either order the sync loop used: the version
-    /// can no longer land without the MACs it pairs with.
-    async fn commit_app_state_patch_for_device(
+    /// Commit collection state, MAC changes, and optional `regular` label
+    /// projections inside one SQLite transaction. Sharing a single `with_retry` +
+    /// `conn.transaction` body across version, patch, and snapshot paths keeps
+    /// binary size bounded while preserving atomic commits.
+    #[inline(never)]
+    fn write_app_state_for_device<'a>(
+        &'a self,
+        name: &str,
+        state: &HashState,
+        mac_batch: OwnedAppStateMacBatch,
+        label_commit: Option<LabelCommit<'_>>,
+        device_id: i32,
+    ) -> StoreFuture<'a, Result<()>> {
+        let name = name.to_string();
+        let version = state.version;
+        let data = Arc::new(crate::wire::encode_hash_state(state));
+        let label_commit = label_commit.map(|c| {
+            let ops = (!c.ops.is_empty()).then(|| Arc::<[LabelMutationOp]>::from(c.ops));
+            (c.replace, ops)
+        });
+        let complete = state.bootstrapped && !state.mac_mismatch_fatal;
+        Box::pin(async move {
+            self.with_retry("commit_app_state", || {
+                let name = name.clone();
+                let data = Arc::clone(&data);
+                let mac_batch = mac_batch.clone();
+                let label_commit = label_commit.clone();
+                Box::new(move |conn: &mut SqliteConnection| {
+                    if label_commit.is_none() && matches!(mac_batch, OwnedAppStateMacBatch::None) {
+                        return upsert_app_state_version(conn, &name, &data, device_id);
+                    }
+                    conn.transaction(|conn| {
+                        let label_storage = apply_sqlite_label_commit(
+                            conn,
+                            &name,
+                            label_commit
+                                .as_ref()
+                                .map(|(replace, ops)| (*replace, ops.as_deref().unwrap_or_default())),
+                            device_id,
+                        )?;
+                        upsert_app_state_version(conn, &name, &data, device_id)?;
+                        if let Some(storage) = label_storage {
+                            use diesel::sql_types::{BigInt, Integer, Text};
+                            diesel::sql_query("UPDATE app_state_versions SET label_version = ?1, label_flags = ?2 WHERE name = ?3 AND device_id = ?4")
+                                .into_boxed::<diesel::sqlite::Sqlite>()
+                                .bind::<BigInt, _>(version as i64)
+                                .bind::<Integer, _>(storage.flags(complete))
+                                .bind::<Text, _>(&name)
+                                .bind::<Integer, _>(device_id)
+                                .execute(conn)?;
+                        }
+                        match &mac_batch {
+                            OwnedAppStateMacBatch::None => Ok(()),
+                            OwnedAppStateMacBatch::Patch { removed, added } => {
+                                delete_app_state_mutation_macs(conn, &name, removed, device_id)?;
+                                insert_app_state_mutation_macs(
+                                    conn, &name, version, added, device_id,
+                                )
+                            }
+                            OwnedAppStateMacBatch::Snapshot(macs) => {
+                                if label_commit.is_none()
+                                    && name == wacore::appstate::schemas::WAPatchName::Regular.as_str()
+                                {
+                                    delete_sqlite_label_projection(conn, device_id, &name)?;
+                                }
+                                diesel::delete(
+                                    app_state_mutation_macs::table
+                                        .filter(app_state_mutation_macs::name.eq(&name))
+                                        .filter(app_state_mutation_macs::device_id.eq(device_id)),
+                                )
+                                .execute(conn)?;
+                                insert_app_state_mutation_macs(
+                                    conn, &name, version, macs, device_id,
+                                )
+                            }
+                        }
+                    })
+                })
+            })
+            .await
+        })
+    }
+
+    async fn commit_app_state_patch_with_labels_for_device(
         &self,
         name: &str,
         state: &HashState,
         removed_index_macs: &[Vec<u8>],
         added: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
         device_id: i32,
     ) -> Result<()> {
-        let name = name.to_string();
-        let version = state.version;
-        let data = Arc::new(crate::wire::encode_hash_state(state));
-        let removed: Arc<[Vec<u8>]> = Arc::from(removed_index_macs);
-        let added: Arc<[AppStateMutationMAC]> = Arc::from(added);
-        self.with_retry("commit_app_state_patch", || {
-            let name = name.clone();
-            let data = Arc::clone(&data);
-            let removed = Arc::clone(&removed);
-            let added = Arc::clone(&added);
-            Box::new(move |conn: &mut SqliteConnection| {
-                conn.transaction(|conn| {
-                    upsert_app_state_version(conn, &name, &data, device_id)?;
-                    delete_app_state_mutation_macs(conn, &name, &removed, device_id)?;
-                    insert_app_state_mutation_macs(conn, &name, version, &added, device_id)
-                })
-            })
-        })
+        self.write_app_state_for_device(
+            name,
+            state,
+            OwnedAppStateMacBatch::Patch {
+                removed: Arc::from(removed_index_macs),
+                added: Arc::from(added),
+            },
+            label_commit,
+            device_id,
+        )
         .await
+    }
+
+    async fn commit_app_state_snapshot_with_labels_for_device(
+        &self,
+        name: &str,
+        state: &HashState,
+        mutation_macs: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+        device_id: i32,
+    ) -> Result<()> {
+        self.write_app_state_for_device(
+            name,
+            state,
+            OwnedAppStateMacBatch::Snapshot(Arc::from(mutation_macs)),
+            label_commit,
+            device_id,
+        )
+        .await
+    }
+
+    #[inline(never)]
+    fn read_chat_labels_for_device_inner(
+        &self,
+        device_id: i32,
+        custom_only: bool,
+    ) -> StoreFuture<'_, Result<ChatLabelsView>> {
+        Box::pin(async move {
+            // Reuse `read_erased::<bool>` so
+            // `ChatLabelsView` doesn't stamp out a fresh `read_erased`/`SharedSqlite::read`
+            // / `BlockingTask` harness copy in .text.
+            let slot: Arc<std::sync::Mutex<Option<ChatLabelsView>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let slot_writer = Arc::clone(&slot);
+            self.read_erased(
+                Box::new(move |conn| -> Result<bool> {
+                    let view = read_sqlite_chat_labels(conn, device_id, custom_only)
+                        .map_err(database_error)?;
+                    let mut guard = slot_writer
+                        .lock()
+                        .map_err(|_| StoreError::Database("chat labels mutex poisoned".into()))?;
+                    *guard = Some(view);
+                    Ok(true)
+                }),
+                ReadScope::Snapshot,
+            )
+            .await?;
+            let mut guard = slot
+                .lock()
+                .map_err(|_| StoreError::Database("chat labels mutex poisoned".into()))?;
+            guard
+                .take()
+                .ok_or_else(|| StoreError::Database("missing chat labels result".into()))
+        })
+    }
+
+    pub fn read_chat_labels_for_device(
+        &self,
+        device_id: i32,
+    ) -> StoreFuture<'_, Result<ChatLabelsView>> {
+        self.read_chat_labels_for_device_inner(device_id, true)
+    }
+
+    pub fn read_all_chat_labels_for_device(
+        &self,
+        device_id: i32,
+    ) -> StoreFuture<'_, Result<ChatLabelsView>> {
+        self.read_chat_labels_for_device_inner(device_id, false)
     }
 
     async fn get_app_state_mutation_mac_for_device(
@@ -2824,7 +3391,7 @@ impl SqliteStore {
                 .filter(app_state_mutation_macs::device_id.eq(device_id))
                 .first(conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(res)
         })
         .await
@@ -2849,7 +3416,7 @@ impl SqliteStore {
             const CHUNK_SIZE: usize = 500;
             for chunk in index_macs.chunks(CHUNK_SIZE) {
                 let chunk_slices: Vec<&[u8]> = chunk.iter().map(|m| m.as_slice()).collect();
-                let rows: Vec<(Vec<u8>, Vec<u8>)> = app_state_mutation_macs::table
+                let rows = app_state_mutation_macs::table
                     .select((
                         app_state_mutation_macs::index_mac,
                         app_state_mutation_macs::value_mac,
@@ -2857,20 +3424,41 @@ impl SqliteStore {
                     .filter(app_state_mutation_macs::name.eq(&name))
                     .filter(app_state_mutation_macs::index_mac.eq_any(chunk_slices))
                     .filter(app_state_mutation_macs::device_id.eq(device_id))
-                    .load(conn)
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                    .load_iter::<(AppStateIndexMac, Vec<u8>), diesel::connection::DefaultLoadingMode>(&mut *conn)
+                    .map_err(database_error)?;
                 // Rows with a non-32-byte index_mac cannot have come from the
                 // 32-byte keys we just queried; skip defensively.
-                out.extend(
-                    rows.into_iter().filter_map(|(k, v)| {
-                        <[u8; 32]>::try_from(k.as_slice()).ok().map(|k| (k, v))
-                    }),
-                );
+                for row in rows {
+                    let (AppStateIndexMac(key), value) = row.map_err(database_error)?;
+                    if let Some(key) = key {
+                        out.insert(key, value);
+                    }
+                }
             }
             Ok(out)
         })
         .await
     }
+}
+
+fn upsert_prekey_batch<'a>(
+    conn: &mut SqliteConnection,
+    records: impl Iterator<Item = (u32, &'a [u8])>,
+    uploaded: bool,
+    device_id: i32,
+) -> QueryResult<()> {
+    conn.transaction(|conn| {
+        for (id, key) in records {
+            crate::upsert_queries::UpsertPrekey {
+                id: id as i32,
+                key,
+                uploaded,
+                device_id,
+            }
+            .execute(conn)?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -2925,6 +3513,44 @@ impl SignalStore for SqliteStore {
         }
     }
 
+    async fn load_identities_batch(
+        &self,
+        addresses: &[Arc<str>],
+    ) -> Result<Option<Vec<(Arc<str>, [u8; 32])>>> {
+        if addresses.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let device_id = self.device_id;
+        let addresses = addresses.to_vec();
+        self.read_query(move |conn| {
+            let mut out = Vec::with_capacity(addresses.len());
+            for chunk in addresses.chunks(ID_PARAM_CHUNK) {
+                let rows = identities::table
+                    .select((identities::address, identities::key))
+                    .filter(
+                        identities::address.eq_any(chunk.iter().map(|address| address.as_ref())),
+                    )
+                    .filter(identities::device_id.eq(device_id))
+                    .load_iter::<(Arc<str>, Vec<u8>), diesel::connection::DefaultLoadingMode>(conn)
+                    .map_err(|error| StoreError::Database(Box::new(error)))?;
+                for row in rows {
+                    let (address, key) =
+                        row.map_err(|error| StoreError::Database(Box::new(error)))?;
+                    let key = key.try_into().map_err(|key: Vec<u8>| {
+                        StoreError::Validation(format!(
+                            "identity key for '{}' has invalid length {} (expected 32)",
+                            address,
+                            key.len()
+                        ))
+                    })?;
+                    out.push((address, key));
+                }
+            }
+            Ok(Some(out))
+        })
+        .await
+    }
+
     async fn delete_identity(&self, address: &str) -> Result<()> {
         self.delete_identity_for_device(address, self.device_id)
             .await
@@ -2977,20 +3603,20 @@ impl SignalStore for SqliteStore {
             return Ok(Vec::new());
         }
         let device_id = self.device_id;
-        let items = Arc::new(addresses.to_vec());
+        let items = addresses.to_vec();
         self.read_query(move |conn| {
             let mut out = Vec::with_capacity(items.len());
             for chunk in items.chunks(ID_PARAM_CHUNK) {
-                let rows: Vec<(String, Vec<u8>)> = sessions::table
+                let rows = sessions::table
                     .select((sessions::address, sessions::record))
                     .filter(sessions::address.eq_any(chunk.iter().map(|a| a.as_ref())))
                     .filter(sessions::device_id.eq(device_id))
-                    .load(conn)
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
-                out.extend(
-                    rows.into_iter()
-                        .map(|(address, record)| (Arc::from(address), Bytes::from(record))),
-                );
+                    .load_iter::<(Arc<str>, Vec<u8>), diesel::connection::DefaultLoadingMode>(conn)
+                    .map_err(database_error)?;
+                for row in rows {
+                    let (address, record) = row.map_err(database_error)?;
+                    out.push((address, Bytes::from(record)));
+                }
             }
             Ok(out)
         })
@@ -3010,7 +3636,7 @@ impl SignalStore for SqliteStore {
                     .filter(sessions::device_id.eq(device_id)),
             ))
             .get_result(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(exists)
         })
         .await
@@ -3048,7 +3674,7 @@ impl SignalStore for SqliteStore {
                 .bind::<diesel::sql_types::Text, _>(user)
                 .load::<AddressRow>(conn)
                 .map(|rows| rows.into_iter().map(|row| row.address).collect())
-                .map_err(|e| StoreError::Database(Box::new(e)))
+                .map_err(database_error)
             })
             .await?;
         // Reuse the existing Vec<String> read pipeline rather than generating
@@ -3067,9 +3693,7 @@ impl SignalStore for SqliteStore {
         // re-check, so a stale absent answer skips a migration nothing retries.
         let pool = self.pool.clone();
         self.with_semaphore(move || -> Result<bool> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let conn = &mut *conn;
             let has_session = diesel::select(diesel::dsl::exists(
                 sessions::table
@@ -3081,7 +3705,7 @@ impl SignalStore for SqliteStore {
                     ),
             ))
             .get_result::<bool>(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             if has_session {
                 return Ok(true);
             }
@@ -3095,7 +3719,7 @@ impl SignalStore for SqliteStore {
                     ),
             ))
             .get_result::<bool>(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(has_identity)
         })
         .await
@@ -3107,16 +3731,31 @@ impl SignalStore for SqliteStore {
     }
 
     async fn put_sessions_batch(&self, sessions: &[(Arc<str>, Bytes)]) -> Result<()> {
-        if sessions.is_empty() {
+        self.put_sessions_and_retire_kyber_prekeys(sessions, &[])
+            .await
+    }
+
+    fn supports_atomic_kyber_retirement(&self) -> bool {
+        true
+    }
+
+    async fn put_sessions_and_retire_kyber_prekeys(
+        &self,
+        sessions: &[(Arc<str>, Bytes)],
+        consumed: &[u32],
+    ) -> Result<()> {
+        if sessions.is_empty() && consumed.is_empty() {
             return Ok(());
         }
 
         let device_id = self.device_id;
         let batch = Arc::new(sessions.to_vec());
+        let consumed = (!consumed.is_empty()).then(|| Arc::<[u32]>::from(consumed));
         self.with_retry("put_sessions_batch", || {
             let batch = batch.clone();
+            let consumed = consumed.clone();
             Box::new(move |conn: &mut SqliteConnection| {
-                conn.transaction(|conn| {
+                let write = |conn: &mut SqliteConnection| {
                     for (address, record) in batch.iter() {
                         crate::upsert_queries::UpsertSession {
                             address: address.as_ref(),
@@ -3125,8 +3764,29 @@ impl SignalStore for SqliteStore {
                         }
                         .execute(conn)?;
                     }
+                    if let Some(consumed) = &consumed {
+                        for ids in consumed.chunks(ID_PARAM_CHUNK) {
+                            diesel::delete(
+                                kyber_prekeys::table
+                                    .filter(kyber_prekeys::device_id.eq(device_id))
+                                    .filter(diesel::dsl::not(kyber_prekeys::last_resort))
+                                    .filter(
+                                        kyber_prekeys::id.eq_any(ids.iter().map(|id| *id as i32)),
+                                    ),
+                            )
+                            .execute(conn)?;
+                        }
+                    }
                     Ok(())
-                })
+                };
+                // SQLite commits a standalone statement atomically, but a
+                // retirement alongside the upsert is a second statement:
+                // the pair only rolls back together in a transaction.
+                if batch.len() == 1 && consumed.is_none() {
+                    write(conn)
+                } else {
+                    conn.transaction(write)
+                }
             })
         })
         .await
@@ -3202,18 +3862,20 @@ impl SignalStore for SqliteStore {
         self.with_retry("store_prekeys_batch", || {
             let batch = batch.clone();
             Box::new(move |conn: &mut SqliteConnection| {
-                conn.transaction(|conn| {
-                    for (id, record) in batch.iter() {
-                        crate::upsert_queries::UpsertPrekey {
-                            id: *id as i32,
-                            key: record.as_ref(),
-                            uploaded,
-                            device_id,
-                        }
-                        .execute(conn)?;
-                    }
-                    Ok(())
-                })
+                let records = batch.iter().map(|(id, bytes)| (*id, bytes.as_ref()));
+                upsert_prekey_batch(conn, records, uploaded, device_id)
+            })
+        })
+        .await
+    }
+
+    async fn store_packed_prekeys(&self, keys: PackedPreKeys, uploaded: bool) -> Result<()> {
+        let device_id = self.device_id;
+        let batch = Arc::new(keys);
+        self.with_retry("store_prekeys_batch", || {
+            let batch = batch.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                upsert_prekey_batch(conn, batch.records(), uploaded, device_id)
             })
         })
         .await
@@ -3226,9 +3888,9 @@ impl SignalStore for SqliteStore {
                 .select(prekeys::key)
                 .filter(prekeys::id.eq(id as i32))
                 .filter(prekeys::device_id.eq(device_id))
-                .first(conn)
+                .get_result(conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(res.map(Bytes::from))
         })
         .await
@@ -3245,16 +3907,16 @@ impl SignalStore for SqliteStore {
             // more ids than SQLite's host-parameter limit.
             let mut out = Vec::with_capacity(ids.len());
             for chunk in ids.chunks(ID_PARAM_CHUNK) {
-                let rows: Vec<(i32, Vec<u8>)> = prekeys::table
+                let rows = prekeys::table
                     .select((prekeys::id, prekeys::key))
                     .filter(prekeys::id.eq_any(chunk))
                     .filter(prekeys::device_id.eq(device_id))
-                    .load(conn)
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
-                out.extend(
-                    rows.into_iter()
-                        .map(|(id, key)| (id as u32, Bytes::from(key))),
-                );
+                    .load_iter::<(i32, Vec<u8>), diesel::connection::DefaultLoadingMode>(conn)
+                    .map_err(database_error)?;
+                for row in rows {
+                    let (id, key) = row.map_err(database_error)?;
+                    out.push((id as u32, Bytes::from(key)));
+                }
             }
             Ok(out)
         })
@@ -3339,7 +4001,7 @@ impl SignalStore for SqliteStore {
                 .filter(prekeys::device_id.eq(device_id))
                 .select(max(prekeys::id))
                 .first(conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(result.unwrap_or(0) as u32)
         })
         .await
@@ -3375,9 +4037,9 @@ impl SignalStore for SqliteStore {
                 .select(signed_prekeys::record)
                 .filter(signed_prekeys::id.eq(id as i32))
                 .filter(signed_prekeys::device_id.eq(device_id))
-                .first(conn)
+                .get_result(conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(res)
         })
         .await
@@ -3390,7 +4052,7 @@ impl SignalStore for SqliteStore {
                 .select((signed_prekeys::id, signed_prekeys::record))
                 .filter(signed_prekeys::device_id.eq(device_id))
                 .load(conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(results
                 .into_iter()
                 .map(|(id, record)| (id as u32, record))
@@ -3483,6 +4145,313 @@ impl SignalStore for SqliteStore {
         })
         .await
     }
+
+    fn supports_kyber_prekeys(&self) -> bool {
+        true
+    }
+
+    async fn store_kyber_prekeys(&self, keys: &[KyberPreKeyRow]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let device_id = self.device_id;
+        let keys = Arc::new(keys.to_vec());
+        self.with_retry("store_kyber_prekeys", || {
+            let keys = keys.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                conn.transaction(|conn| {
+                    for key in keys.iter() {
+                        let inserted = diesel::insert_into(kyber_prekeys::table)
+                            .values((
+                                kyber_prekeys::id.eq(key.id as i32),
+                                kyber_prekeys::record.eq(key.record.as_ref()),
+                                kyber_prekeys::last_resort.eq(key.last_resort),
+                                kyber_prekeys::uploaded.eq(false),
+                                kyber_prekeys::created_at.eq(key.created_at_ms),
+                                kyber_prekeys::device_id.eq(device_id),
+                            ))
+                            .on_conflict_do_nothing()
+                            .execute(conn)?;
+                        if inserted == 0 {
+                            // A resent set stores the same records again; only a
+                            // different key under a wrapped ID is refused.
+                            let existing: Vec<u8> = kyber_prekeys::table
+                                .select(kyber_prekeys::record)
+                                .filter(kyber_prekeys::id.eq(key.id as i32))
+                                .filter(kyber_prekeys::device_id.eq(device_id))
+                                .get_result(conn)?;
+                            if existing != key.record.as_ref() {
+                                return Err(DieselError::QueryBuilderError(Box::new(
+                                    StoreError::InvalidConfig(format!(
+                                        "kyber prekey id {} is still in use",
+                                        key.id
+                                    )),
+                                )));
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            })
+        })
+        .await
+    }
+
+    async fn load_kyber_prekey(&self, id: u32) -> Result<Option<KyberPreKeyRow>> {
+        let device_id = self.device_id;
+        self.read_query(move |conn| {
+            kyber_prekeys::table
+                .select((
+                    kyber_prekeys::id,
+                    kyber_prekeys::record,
+                    kyber_prekeys::last_resort,
+                    kyber_prekeys::uploaded,
+                    kyber_prekeys::created_at,
+                ))
+                .filter(kyber_prekeys::id.eq(id as i32))
+                .filter(kyber_prekeys::device_id.eq(device_id))
+                .get_result::<(i32, Vec<u8>, bool, bool, i64)>(conn)
+                .optional()
+                .map_err(database_error)
+                .map(|row| row.map(kyber_row))
+        })
+        .await
+    }
+
+    async fn mark_kyber_prekeys_uploaded(&self, ids: &[u32]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let device_id = self.device_id;
+        let ids: Vec<i32> = ids.iter().map(|&id| id as i32).collect();
+        self.with_retry("mark_kyber_prekeys_uploaded", move || {
+            let ids = ids.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                conn.transaction(|conn| {
+                    for chunk in ids.chunks(ID_PARAM_CHUNK) {
+                        diesel::update(
+                            kyber_prekeys::table
+                                .filter(kyber_prekeys::id.eq_any(chunk.to_vec()))
+                                .filter(kyber_prekeys::device_id.eq(device_id)),
+                        )
+                        .set(kyber_prekeys::uploaded.eq(true))
+                        .execute(conn)?;
+                    }
+                    Ok(())
+                })
+            })
+        })
+        .await
+    }
+
+    async fn remove_kyber_prekeys(&self, ids: &[u32]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let device_id = self.device_id;
+        let ids: Vec<i32> = ids.iter().map(|&id| id as i32).collect();
+        self.with_retry("remove_kyber_prekeys", move || {
+            let ids = ids.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                conn.transaction(|conn| {
+                    for chunk in ids.chunks(ID_PARAM_CHUNK) {
+                        diesel::delete(
+                            kyber_prekeys::table
+                                .filter(kyber_prekeys::id.eq_any(chunk.to_vec()))
+                                .filter(kyber_prekeys::device_id.eq(device_id)),
+                        )
+                        .execute(conn)?;
+                    }
+                    Ok(())
+                })
+            })
+        })
+        .await
+    }
+
+    async fn load_latest_kyber_last_resort(
+        &self,
+        uploaded: bool,
+    ) -> Result<Option<KyberPreKeyRow>> {
+        let device_id = self.device_id;
+        self.read_query(move |conn| {
+            kyber_prekeys::table
+                .select((
+                    kyber_prekeys::id,
+                    kyber_prekeys::record,
+                    kyber_prekeys::last_resort,
+                    kyber_prekeys::uploaded,
+                    kyber_prekeys::created_at,
+                ))
+                .filter(kyber_prekeys::device_id.eq(device_id))
+                .filter(kyber_prekeys::last_resort)
+                .filter(kyber_prekeys::uploaded.eq(uploaded))
+                .order((kyber_prekeys::created_at.desc(), kyber_prekeys::id.desc()))
+                .first::<(i32, Vec<u8>, bool, bool, i64)>(conn)
+                .optional()
+                .map_err(database_error)
+                .map(|row| row.map(kyber_row))
+        })
+        .await
+    }
+
+    async fn reserve_kyber_prekey_ids(&self, count: u32) -> Result<u32> {
+        const LIMIT: u32 = wacore::libsignal::protocol::KYBER_PRE_KEY_ID_LIMIT;
+        if count == 0 || count >= LIMIT {
+            return Err(StoreError::InvalidConfig(format!(
+                "invalid kyber prekey reservation size {count}"
+            )));
+        }
+        let device_id = self.device_id;
+        self.with_retry("reserve_kyber_prekey_ids", move || {
+            Box::new(move |conn: &mut SqliteConnection| {
+                // SQLite runs one write transaction at a time, so the read and
+                // the advance cannot interleave with another reservation.
+                conn.immediate_transaction(|conn| {
+                    let next: Option<i32> = kyber_state::table
+                        .select(kyber_state::next_key_id)
+                        .filter(kyber_state::device_id.eq(device_id))
+                        .get_result(conn)
+                        .optional()?;
+                    let start = match next {
+                        Some(next) if next > 0 => next as u32,
+                        _ => 1,
+                    };
+                    let advanced = ((start + count) % LIMIT) as i32;
+                    diesel::insert_into(kyber_state::table)
+                        .values((
+                            kyber_state::device_id.eq(device_id),
+                            kyber_state::next_key_id.eq(advanced),
+                            kyber_state::migrated.eq(false),
+                        ))
+                        .on_conflict(kyber_state::device_id)
+                        .do_update()
+                        .set(kyber_state::next_key_id.eq(advanced))
+                        .execute(conn)?;
+                    Ok(start)
+                })
+            })
+        })
+        .await
+    }
+
+    async fn load_kyber_set_plan(&self) -> Result<Option<KyberSetPlan>> {
+        let device_id = self.device_id;
+        self.read_query(move |conn| {
+            let row = kyber_state::table
+                .select((
+                    kyber_state::set_start,
+                    kyber_state::set_max_keys,
+                    kyber_state::set_batch,
+                ))
+                .filter(kyber_state::device_id.eq(device_id))
+                .get_result::<(Option<i32>, Option<i32>, Option<i32>)>(conn)
+                .optional()
+                .map_err(database_error)?;
+            Ok(match row {
+                Some((Some(start), Some(max_keys), Some(batch)))
+                    if start >= 0 && max_keys > 0 && batch > 0 =>
+                {
+                    Some(KyberSetPlan {
+                        start: start as u32,
+                        max_keys: max_keys as u32,
+                        batch: batch as u32,
+                    })
+                }
+                _ => None,
+            })
+        })
+        .await
+    }
+
+    async fn set_kyber_set_plan(&self, plan: Option<KyberSetPlan>) -> Result<()> {
+        let device_id = self.device_id;
+        self.with_retry("set_kyber_set_plan", move || {
+            Box::new(move |conn: &mut SqliteConnection| {
+                // The ID reservation has already created this device's state row.
+                let changed =
+                    diesel::update(kyber_state::table.filter(kyber_state::device_id.eq(device_id)))
+                        .set((
+                            kyber_state::set_start.eq(plan.map(|plan| plan.start as i32)),
+                            kyber_state::set_max_keys.eq(plan.map(|plan| plan.max_keys as i32)),
+                            kyber_state::set_batch.eq(plan.map(|plan| plan.batch as i32)),
+                        ))
+                        .execute(conn)?;
+                if plan.is_some() && changed == 0 {
+                    return Err(diesel::result::Error::NotFound);
+                }
+                Ok(())
+            })
+        })
+        .await
+    }
+
+    async fn load_pq_migrated(&self) -> Result<bool> {
+        let device_id = self.device_id;
+        self.read_query(move |conn| {
+            kyber_state::table
+                .select(kyber_state::migrated)
+                .filter(kyber_state::device_id.eq(device_id))
+                .get_result::<bool>(conn)
+                .optional()
+                .map_err(database_error)
+                .map(|migrated| migrated.unwrap_or(false))
+        })
+        .await
+    }
+
+    async fn set_pq_migrated(&self, migrated: bool) -> Result<()> {
+        let device_id = self.device_id;
+        self.with_retry("set_pq_migrated", move || {
+            Box::new(move |conn: &mut SqliteConnection| {
+                // Every classic SET clears the flag. Without a state row the
+                // device is already not migrated, so clearing writes nothing
+                // and a classic-only account gains no row.
+                if !migrated {
+                    return diesel::update(
+                        kyber_state::table.filter(kyber_state::device_id.eq(device_id)),
+                    )
+                    .set((
+                        kyber_state::migrated.eq(false),
+                        kyber_state::set_start.eq(None::<i32>),
+                        kyber_state::set_max_keys.eq(None::<i32>),
+                        kyber_state::set_batch.eq(None::<i32>),
+                    ))
+                    .execute(conn)
+                    .map(|_| ());
+                }
+                diesel::insert_into(kyber_state::table)
+                    .values((
+                        kyber_state::device_id.eq(device_id),
+                        kyber_state::next_key_id.eq(1),
+                        kyber_state::migrated.eq(true),
+                    ))
+                    .on_conflict(kyber_state::device_id)
+                    .do_update()
+                    .set((
+                        kyber_state::migrated.eq(true),
+                        kyber_state::set_start.eq(None::<i32>),
+                        kyber_state::set_max_keys.eq(None::<i32>),
+                        kyber_state::set_batch.eq(None::<i32>),
+                    ))
+                    .execute(conn)
+                    .map(|_| ())
+            })
+        })
+        .await
+    }
+}
+
+fn kyber_row(
+    (id, record, last_resort, uploaded, created_at_ms): (i32, Vec<u8>, bool, bool, i64),
+) -> KyberPreKeyRow {
+    KyberPreKeyRow {
+        id: id as u32,
+        record: Bytes::from(record),
+        last_resort,
+        uploaded,
+        created_at_ms,
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -3549,11 +4518,12 @@ impl AppSyncStore for SqliteStore {
         removed_index_macs: &[Vec<u8>],
         added: &[AppStateMutationMAC],
     ) -> Result<()> {
-        self.commit_app_state_patch_for_device(
+        self.commit_app_state_patch_with_labels_for_device(
             name,
             &state,
             removed_index_macs,
             added,
+            None,
             self.device_id,
         )
         .await
@@ -3580,6 +4550,65 @@ impl AppSyncStore for SqliteStore {
     async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>> {
         self.get_latest_app_state_sync_key_id_for_device(self.device_id)
             .await
+    }
+
+    async fn commit_patch_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        removed_index_macs: &[Vec<u8>],
+        added: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
+        self.commit_app_state_patch_with_labels_for_device(
+            name,
+            &state,
+            removed_index_macs,
+            added,
+            label_commit,
+            self.device_id,
+        )
+        .await
+    }
+
+    async fn commit_snapshot_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        mutation_macs: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
+        self.commit_app_state_snapshot_with_labels_for_device(
+            name,
+            &state,
+            mutation_macs,
+            label_commit,
+            self.device_id,
+        )
+        .await
+    }
+
+    async fn set_version_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
+        self.set_app_state_version_with_labels_for_device(
+            name,
+            &state,
+            label_commit,
+            self.device_id,
+        )
+        .await
+    }
+
+    async fn read_chat_labels(&self) -> Result<ChatLabelsView> {
+        self.read_chat_labels_for_device(self.device_id).await
+    }
+
+    async fn read_all_chat_labels(&self) -> Result<ChatLabelsView> {
+        self.read_all_chat_labels_for_device(self.device_id).await
     }
 }
 
@@ -3646,20 +4675,85 @@ fn insert_pending_inbound_row(
         .execute(conn)
 }
 
-#[derive(QueryableByName)]
-struct BoundedPendingPayload {
-    #[diesel(sql_type = diesel::sql_types::Text)]
-    storage_type: String,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::BigInt>)]
-    byte_len: Option<i64>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
-    payload: Option<Vec<u8>>,
+fn insert_missing_pending_inbound_row(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+    sender: &str,
+    id: &str,
+    message: &[u8],
+    timestamp: &InsertionTime,
+) -> QueryResult<usize> {
+    #[cfg(feature = "instance-clock")]
+    if let Some(seconds) = timestamp.seconds() {
+        return crate::upsert_queries::InsertMissingPending::<true> {
+            chat,
+            sender,
+            id,
+            message,
+            device_id,
+            timestamp: seconds,
+        }
+        .execute(conn);
+    }
+    let _ = timestamp;
+    crate::upsert_queries::InsertMissingPending::<false> {
+        chat,
+        sender,
+        id,
+        message,
+        device_id,
+        timestamp: 0,
+    }
+    .execute(conn)
 }
 
-#[derive(QueryableByName)]
-struct BoundedPendingSender {
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Text>)]
-    sender: Option<String>,
+#[derive(Queryable)]
+struct BoundedPendingPayload<T = Vec<u8>> {
+    byte_len: Option<i64>,
+    payload: Option<T>,
+}
+
+struct OwnedPendingKey {
+    text: String,
+    chat_end: usize,
+    sender_end: usize,
+}
+
+impl OwnedPendingKey {
+    fn new(key: PendingInboundKey<'_>) -> Self {
+        let chat_end = key.chat.len();
+        let sender_end = chat_end + key.sender.len();
+        let mut text = String::with_capacity(sender_end + key.id.len());
+        text.push_str(key.chat);
+        text.push_str(key.sender);
+        text.push_str(key.id);
+        Self {
+            text,
+            chat_end,
+            sender_end,
+        }
+    }
+
+    fn as_key(&self) -> PendingInboundKey<'_> {
+        let (chat, rest) = self.text.split_at(self.chat_end);
+        let (sender, id) = rest.split_at(self.sender_end - self.chat_end);
+        PendingInboundKey { chat, sender, id }
+    }
+}
+
+#[derive(diesel::deserialize::FromSqlRow)]
+#[diesel(sql_type = diesel::sql_types::Binary)]
+struct HashedPendingPayload(PendingInboundRevision);
+
+impl diesel::deserialize::FromSql<diesel::sql_types::Binary, diesel::sqlite::Sqlite>
+    for HashedPendingPayload
+{
+    fn from_sql(
+        mut value: diesel::sqlite::SqliteValue<'_, '_, '_>,
+    ) -> diesel::deserialize::Result<Self> {
+        Ok(Self(PendingInboundRevision::for_bytes(value.read_blob())))
+    }
 }
 
 fn read_pending_inbound_bounded_row(
@@ -3671,9 +4765,29 @@ fn read_pending_inbound_bounded_row(
     max_bytes: usize,
     lease: PendingInboundLease,
 ) -> QueryResult<Result<Option<PendingInboundRecord>>> {
+    Ok(
+        read_pending_inbound_payload(conn, device_id, chat, sender, id, max_bytes)?
+            .map(|row| row.map(|bytes| PendingInboundRecord::new(bytes, lease))),
+    )
+}
+
+fn read_pending_inbound_payload<T: 'static>(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+    sender: &str,
+    id: &str,
+    max_bytes: usize,
+) -> QueryResult<Result<Option<T>>>
+where
+    BoundedPendingPayload<T>: diesel::deserialize::FromSqlRow<
+            crate::bounded_pending_query::PendingPayloadSql,
+            diesel::sqlite::Sqlite,
+        >,
+{
     // CASE keeps oversized blobs out of the Diesel value buffer. Both length
     // and payload come from one row snapshot, never separate racing queries.
-    let row: Option<BoundedPendingPayload> = crate::bounded_pending_query::BoundedPendingQuery {
+    let row: Option<BoundedPendingPayload<T>> = crate::bounded_pending_query::BoundedPendingQuery {
         max_bytes: i64::try_from(max_bytes).unwrap_or(i64::MAX),
         device_id,
         chat,
@@ -3684,11 +4798,11 @@ fn read_pending_inbound_bounded_row(
     .optional()?;
     Ok(match row {
         None => Ok(None),
-        Some(row) if row.storage_type != "blob" => Err(StoreError::Validation(
+        Some(row) if row.byte_len.is_none() => Err(StoreError::Validation(
             "pending inbound payload is not a BLOB".to_owned(),
         )),
         Some(row) => match row.payload {
-            Some(bytes) => Ok(Some(PendingInboundRecord::new(bytes, lease))),
+            Some(payload) => Ok(Some(payload)),
             None => Err(StoreError::Validation(format!(
                 "pending inbound payload length {:?} exceeds limit {max_bytes}",
                 row.byte_len,
@@ -3731,15 +4845,13 @@ impl ProtocolStore for SqliteStore {
         let device_id = self.device_id;
         let group_jid = group_jid.to_string();
         self.with_semaphore(move || -> Result<Vec<(String, bool)>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let rows: Vec<(String, i32)> = sender_key_devices::table
                 .select((sender_key_devices::device_jid, sender_key_devices::has_key))
                 .filter(sender_key_devices::group_jid.eq(&group_jid))
                 .filter(sender_key_devices::device_id.eq(device_id))
                 .load(&mut *conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(rows
                 .into_iter()
                 .map(|(jid, has_key)| (jid, has_key != 0))
@@ -3765,37 +4877,29 @@ impl ProtocolStore for SqliteStore {
             let group_jid = group_jid.clone();
             let owned_entries = Arc::clone(&owned_entries);
             Box::new(move |conn: &mut SqliteConnection| {
-                let values: Vec<_> = owned_entries
-                    .iter()
-                    .map(|(device_jid, has_key)| {
-                        (
-                            sender_key_devices::group_jid.eq(&group_jid),
-                            sender_key_devices::device_jid.eq(device_jid),
-                            sender_key_devices::has_key.eq(i32::from(*has_key)),
-                            sender_key_devices::device_id.eq(device_id),
-                            sender_key_devices::updated_at.eq(now),
-                        )
-                    })
-                    .collect();
+                if let [(device_jid, has_key)] = owned_entries.as_slice() {
+                    crate::upsert_queries::UpsertSenderKeyStatus {
+                        group_jid: &group_jid,
+                        device_jid,
+                        has_key: i32::from(*has_key),
+                        device_id,
+                        updated_at: now,
+                    }
+                    .execute(conn)?;
+                    return Ok(());
+                }
 
-                const CHUNK_SIZE: usize = 190;
-
+                // Three shared binds plus two per device, within SQLite's 999-variable limit.
+                const CHUNK_SIZE: usize = (999 - 3) / 2;
                 conn.transaction(|conn| {
-                    for chunk in values.chunks(CHUNK_SIZE) {
-                        diesel::insert_into(sender_key_devices::table)
-                            .values(chunk)
-                            .on_conflict((
-                                sender_key_devices::group_jid,
-                                sender_key_devices::device_jid,
-                                sender_key_devices::device_id,
-                            ))
-                            .do_update()
-                            .set((
-                                sender_key_devices::has_key
-                                    .eq(excluded(sender_key_devices::has_key)),
-                                sender_key_devices::updated_at.eq(now),
-                            ))
-                            .execute(conn)?;
+                    for chunk in owned_entries.chunks(CHUNK_SIZE) {
+                        crate::upsert_queries::UpsertSenderKeyStatusBatch {
+                            group_jid: &group_jid,
+                            entries: chunk,
+                            device_id,
+                            updated_at: now,
+                        }
+                        .execute(conn)?;
                     }
                     Ok(())
                 })
@@ -3870,9 +4974,7 @@ impl ProtocolStore for SqliteStore {
         let device_id = self.device_id;
         let lid = lid.to_string();
         self.with_semaphore(move || -> Result<Option<LidPnMappingEntry>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let row: Option<(String, String, i64, String, i64)> = lid_pn_mapping::table
                 .select((
                     lid_pn_mapping::lid,
@@ -3885,7 +4987,7 @@ impl ProtocolStore for SqliteStore {
                 .filter(lid_pn_mapping::device_id.eq(device_id))
                 .first(&mut *conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(row.map(
                 |(lid, phone_number, created_at, learning_source, updated_at)| LidPnMappingEntry {
                     lid,
@@ -3905,9 +5007,7 @@ impl ProtocolStore for SqliteStore {
         let device_id = self.device_id;
         let phone = phone.to_string();
         self.with_semaphore(move || -> Result<Option<LidPnMappingEntry>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let row: Option<(String, String, i64, String, i64)> = lid_pn_mapping::table
                 .select((
                     lid_pn_mapping::lid,
@@ -3921,7 +5021,7 @@ impl ProtocolStore for SqliteStore {
                 .order(lid_pn_mapping::updated_at.desc())
                 .first(&mut *conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(row.map(
                 |(lid, phone_number, created_at, learning_source, updated_at)| LidPnMappingEntry {
                     lid,
@@ -3953,22 +5053,7 @@ impl ProtocolStore for SqliteStore {
             Box::new(move |conn: &mut SqliteConnection| {
                 conn.transaction::<_, DieselError, _>(|conn| {
                     for entry in entries.iter() {
-                        diesel::insert_into(lid_pn_mapping::table)
-                            .values((
-                                lid_pn_mapping::lid.eq(&entry.lid),
-                                lid_pn_mapping::phone_number.eq(&entry.phone_number),
-                                lid_pn_mapping::created_at.eq(entry.created_at),
-                                lid_pn_mapping::learning_source.eq(&entry.learning_source),
-                                lid_pn_mapping::updated_at.eq(entry.updated_at),
-                                lid_pn_mapping::device_id.eq(device_id),
-                            ))
-                            .on_conflict((lid_pn_mapping::lid, lid_pn_mapping::device_id))
-                            .do_update()
-                            .set((
-                                lid_pn_mapping::phone_number.eq(&entry.phone_number),
-                                lid_pn_mapping::learning_source.eq(&entry.learning_source),
-                                lid_pn_mapping::updated_at.eq(entry.updated_at),
-                            ))
+                        crate::upsert_queries::UpsertLidPnMapping { entry, device_id }
                             .execute(conn)?;
                     }
                     Ok(())
@@ -3989,8 +5074,8 @@ impl ProtocolStore for SqliteStore {
         self.with_semaphore(move || -> Result<Vec<LidPnMappingEntry>> {
             let mut conn = pool
                 .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
-            let rows: Vec<(String, String, i64, String, i64)> = lid_pn_mapping::table
+                .map_err(connection_error)?;
+            let rows = lid_pn_mapping::table
                 .select((
                     lid_pn_mapping::lid,
                     lid_pn_mapping::phone_number,
@@ -3999,22 +5084,21 @@ impl ProtocolStore for SqliteStore {
                     lid_pn_mapping::updated_at,
                 ))
                 .filter(lid_pn_mapping::device_id.eq(device_id))
-                .load(&mut *conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
-            Ok(rows
-                .into_iter()
-                .map(
-                    |(lid, phone_number, created_at, learning_source, updated_at)| {
-                        LidPnMappingEntry {
-                            lid,
-                            phone_number,
-                            created_at,
-                            updated_at,
-                            learning_source,
-                        }
-                    },
-                )
-                .collect())
+                .load_iter::<(String, String, i64, String, i64), diesel::connection::DefaultLoadingMode>(&mut *conn)
+                .map_err(database_error)?;
+            let mut entries = Vec::new();
+            for row in rows {
+                let (lid, phone_number, created_at, learning_source, updated_at) =
+                    row.map_err(database_error)?;
+                entries.push(LidPnMappingEntry {
+                    lid,
+                    phone_number,
+                    created_at,
+                    updated_at,
+                    learning_source,
+                });
+            }
+            Ok(entries)
         })
         .await
     }
@@ -4042,7 +5126,7 @@ impl ProtocolStore for SqliteStore {
                 .do_update()
                 .set(base_keys::base_key.eq(&base_key))
                 .execute(conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -4066,7 +5150,7 @@ impl ProtocolStore for SqliteStore {
                 .filter(base_keys::device_id.eq(device_id))
                 .first(conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(stored_key.as_ref() == Some(&current_base_key))
         })
         .await
@@ -4084,7 +5168,7 @@ impl ProtocolStore for SqliteStore {
                     .filter(base_keys::device_id.eq(device_id)),
             )
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -4123,7 +5207,7 @@ impl ProtocolStore for SqliteStore {
                 raw_id: raw_id_i32,
             }
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -4196,16 +5280,14 @@ impl ProtocolStore for SqliteStore {
         let device_id = self.device_id;
         let user = user.to_string();
         self.with_semaphore(move || -> Result<Option<DeviceListRecord>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let row: Option<DeviceRegistryRow> = device_registry::table
                 .select(DEVICE_REGISTRY_COLUMNS)
                 .filter(device_registry::user_id.eq(&user))
                 .filter(device_registry::device_id.eq(device_id))
                 .first(&mut *conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             row.map(device_registry_row_to_record).transpose()
         })
         .await
@@ -4221,9 +5303,7 @@ impl ProtocolStore for SqliteStore {
         let device_id = self.device_id;
         let users: Vec<String> = users.iter().map(|user| user.to_string()).collect();
         self.with_semaphore(move || -> Result<Vec<DeviceListRecord>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let mut records = Vec::with_capacity(users.len());
             for chunk in users.chunks(ID_PARAM_CHUNK) {
                 let rows: Vec<DeviceRegistryRow> = device_registry::table
@@ -4231,7 +5311,7 @@ impl ProtocolStore for SqliteStore {
                     .filter(device_registry::user_id.eq_any(chunk.iter().map(String::as_str)))
                     .filter(device_registry::device_id.eq(device_id))
                     .load(&mut *conn)
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                    .map_err(database_error)?;
                 for row in rows {
                     records.push(device_registry_row_to_record(row)?);
                 }
@@ -4251,7 +5331,7 @@ impl ProtocolStore for SqliteStore {
                     .filter(device_registry::device_id.eq(device_id)),
             )
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -4267,7 +5347,7 @@ impl ProtocolStore for SqliteStore {
                 .filter(group_metadata::device_id.eq(device_id))
                 .first(conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(row)
         })
         .await
@@ -4293,7 +5373,7 @@ impl ProtocolStore for SqliteStore {
                     group_metadata::updated_at.eq(now),
                 ))
                 .execute(conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -4309,7 +5389,7 @@ impl ProtocolStore for SqliteStore {
                     .filter(group_metadata::device_id.eq(device_id)),
             )
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -4325,9 +5405,7 @@ impl ProtocolStore for SqliteStore {
         let device_id = self.device_id;
         let jid = jid.to_string();
         self.with_semaphore(move || -> Result<Option<TcTokenEntry>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             // The full primary key bounds this lookup without Diesel's bound LIMIT.
             let row: Option<(Vec<u8>, i64, Option<i64>)> = tc_tokens::table
                 .select((
@@ -4339,7 +5417,7 @@ impl ProtocolStore for SqliteStore {
                 .filter(tc_tokens::device_id.eq(device_id))
                 .get_result(&mut *conn)
                 .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(
                 row.map(|(token, token_timestamp, sender_timestamp)| TcTokenEntry {
                     token,
@@ -4362,9 +5440,7 @@ impl ProtocolStore for SqliteStore {
         let device_id = self.device_id;
         let wanted = jids.to_vec();
         self.with_semaphore(move || -> Result<Vec<Option<TcTokenEntry>>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
             let mut found: std::collections::HashMap<String, TcTokenEntry> =
                 std::collections::HashMap::with_capacity(wanted.len());
             // Chunked so a large tracked set cannot exceed SQLite's bound-
@@ -4380,7 +5456,7 @@ impl ProtocolStore for SqliteStore {
                     .filter(tc_tokens::jid.eq_any(chunk))
                     .filter(tc_tokens::device_id.eq(device_id))
                     .load(&mut *conn)
-                    .map_err(|e| StoreError::Database(Box::new(e)))?;
+                    .map_err(database_error)?;
                 for (jid, token, token_timestamp, sender_timestamp) in rows {
                     found.insert(
                         jid,
@@ -4421,7 +5497,7 @@ impl ProtocolStore for SqliteStore {
                     tc_tokens::updated_at.eq(now),
                 ))
                 .execute(conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -4437,7 +5513,7 @@ impl ProtocolStore for SqliteStore {
                     .filter(tc_tokens::device_id.eq(device_id)),
             )
             .execute(conn)
-            .map_err(|e| StoreError::Database(Box::new(e)))?;
+            .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -4450,7 +5526,7 @@ impl ProtocolStore for SqliteStore {
                 .select(tc_tokens::jid)
                 .filter(tc_tokens::device_id.eq(device_id))
                 .load(conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(jids)
         })
         .await
@@ -4496,51 +5572,20 @@ impl ProtocolStore for SqliteStore {
         token_timestamp: i64,
     ) -> Result<()> {
         let device_id = self.device_id;
-        let jid = jid.to_string();
-        let token = token.to_vec();
-        let now = self.wall_time_secs();
-        // IMMEDIATE so the read + conditional write is atomic against concurrent
-        // writers (WAL + busy_timeout serialize them): this is the lock-free
-        // newer-wins that lets history-sync and the privacy path converge without
-        // clobbering a fresher token. with_retry rides out transient SQLITE_BUSY.
+        let input = Arc::new((jid.to_owned(), token.to_vec()));
+        let updated_at = self.wall_time_secs();
         self.with_retry("store_received_tc_token", || {
-            let jid = jid.clone();
-            let token = token.clone();
+            let input = Arc::clone(&input);
             Box::new(move |conn: &mut SqliteConnection| {
-                conn.immediate_transaction(|conn| -> QueryResult<()> {
-                    let existing: Option<(Vec<u8>, i64)> = tc_tokens::table
-                        .filter(tc_tokens::jid.eq(&jid))
-                        .filter(tc_tokens::device_id.eq(device_id))
-                        .select((tc_tokens::token, tc_tokens::token_timestamp))
-                        .first(conn)
-                        .optional()?;
-                    let write = match &existing {
-                        Some((existing_token, existing_ts)) => {
-                            existing_token.is_empty() || token_timestamp >= *existing_ts
-                        }
-                        None => true,
-                    };
-                    if write {
-                        diesel::insert_into(tc_tokens::table)
-                            .values((
-                                tc_tokens::jid.eq(&jid),
-                                tc_tokens::token.eq(&token),
-                                tc_tokens::token_timestamp.eq(token_timestamp),
-                                tc_tokens::sender_timestamp.eq(None::<i64>),
-                                tc_tokens::device_id.eq(device_id),
-                                tc_tokens::updated_at.eq(now),
-                            ))
-                            .on_conflict((tc_tokens::jid, tc_tokens::device_id))
-                            .do_update()
-                            .set((
-                                tc_tokens::token.eq(&token),
-                                tc_tokens::token_timestamp.eq(token_timestamp),
-                                tc_tokens::updated_at.eq(now),
-                            ))
-                            .execute(conn)?;
-                    }
-                    Ok(())
-                })
+                crate::upsert_queries::UpsertReceivedTcToken {
+                    jid: &input.0,
+                    token: &input.1,
+                    token_timestamp,
+                    device_id,
+                    updated_at,
+                }
+                .execute(conn)?;
+                Ok(())
             })
         })
         .await
@@ -4585,7 +5630,7 @@ impl ProtocolStore for SqliteStore {
                     tc_tokens::updated_at.eq(now),
                 ))
                 .execute(conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
             Ok(())
         })
         .await
@@ -4597,43 +5642,23 @@ impl ProtocolStore for SqliteStore {
         message_id: &str,
         payload: &[u8],
     ) -> Result<()> {
-        let chat_jid = chat_jid.to_string();
-        let message_id = message_id.to_string();
-        // Arc avoids cloning the full payload bytes on each retry iteration
-        let payload: Arc<Vec<u8>> = Arc::new(payload.to_vec());
-        let device_id = self.device_id;
-        let timestamp = self.insertion_time();
-        self.with_retry("store_sent_message", || {
-            let timestamp = timestamp.clone();
-            let chat_jid = chat_jid.clone();
-            let message_id = message_id.clone();
-            let payload = Arc::clone(&payload);
-            Box::new(move |conn: &mut SqliteConnection| {
-                #[cfg(feature = "instance-clock")]
-                if let Some(seconds) = timestamp.seconds() {
-                    diesel::replace_into(sent_messages::table)
-                        .values((
-                            sent_messages::chat_jid.eq(&chat_jid),
-                            sent_messages::message_id.eq(&message_id),
-                            sent_messages::payload.eq(payload.as_slice()),
-                            sent_messages::device_id.eq(device_id),
-                            sent_messages::created_at.eq(seconds),
-                        ))
-                        .execute(conn)?;
-                    return Ok(());
-                }
-                let _ = timestamp;
-                diesel::replace_into(sent_messages::table)
-                    .values((
-                        sent_messages::chat_jid.eq(&chat_jid),
-                        sent_messages::message_id.eq(&message_id),
-                        sent_messages::payload.eq(payload.as_slice()),
-                        sent_messages::device_id.eq(device_id),
-                    ))
-                    .execute(conn)?;
-                Ok(())
-            })
-        })
+        self.insert_sent_message(chat_jid, message_id, payload, None)
+            .await
+    }
+
+    async fn store_scheduled_sent_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        payload: &[u8],
+        scheduled_at: i64,
+    ) -> Result<()> {
+        self.insert_sent_message(
+            chat_jid,
+            message_id,
+            payload,
+            Some(self.wall_time_secs().max(scheduled_at)),
+        )
         .await
     }
 
@@ -4715,23 +5740,19 @@ impl ProtocolStore for SqliteStore {
     ) -> Result<()> {
         // Row statement shared with store_pending_inbound_batch via
         // insert_pending_inbound_row, so the two write paths cannot diverge.
-        let chat = chat.to_string();
-        let sender = sender.to_string();
-        let id = id.to_string();
-        // Arc avoids cloning the payload bytes on each retry iteration.
-        let message: Arc<Vec<u8>> = Arc::new(message.to_vec());
+        let row = Arc::new((
+            OwnedPendingKey::new(PendingInboundKey { chat, sender, id }),
+            message.to_vec(),
+        ));
         let device_id = self.device_id;
         let timestamp = self.insertion_time();
         self.with_retry("store_pending_inbound", || {
             let timestamp = timestamp.clone();
-            let chat = chat.clone();
-            let sender = sender.clone();
-            let id = id.clone();
-            let message = Arc::clone(&message);
+            let row = Arc::clone(&row);
             Box::new(move |conn: &mut SqliteConnection| {
-                insert_pending_inbound_row(
-                    conn, device_id, &chat, &sender, &id, &message, &timestamp,
-                )?;
+                let (key, message) = row.as_ref();
+                let PendingInboundKey { chat, sender, id } = key.as_key();
+                insert_pending_inbound_row(conn, device_id, chat, sender, id, message, &timestamp)?;
                 Ok(())
             })
         })
@@ -4744,22 +5765,19 @@ impl ProtocolStore for SqliteStore {
         sender: &str,
         id: &str,
     ) -> Result<Option<Vec<u8>>> {
-        let chat = chat.to_string();
-        let sender = sender.to_string();
-        let id = id.to_string();
+        let key = Arc::new(OwnedPendingKey::new(PendingInboundKey { chat, sender, id }));
         let device_id = self.device_id;
         // Retry on SQLITE_BUSY: a transient lock here must not surface as a read
         // failure, which fails closed and forces an unnecessary redelivery.
         self.with_read_retry("get_pending_inbound", || {
-            let chat = chat.clone();
-            let sender = sender.clone();
-            let id = id.clone();
+            let key = Arc::clone(&key);
             Box::new(move |conn: &mut SqliteConnection| {
+                let PendingInboundKey { chat, sender, id } = key.as_key();
                 let row: Option<Vec<u8>> = pending_inbound_messages::table
                     .select(pending_inbound_messages::message)
-                    .filter(pending_inbound_messages::chat.eq(&chat))
-                    .filter(pending_inbound_messages::sender.eq(&sender))
-                    .filter(pending_inbound_messages::id.eq(&id))
+                    .filter(pending_inbound_messages::chat.eq(chat))
+                    .filter(pending_inbound_messages::sender.eq(sender))
+                    .filter(pending_inbound_messages::id.eq(id))
                     .filter(pending_inbound_messages::device_id.eq(device_id))
                     .first(conn)
                     .optional()?;
@@ -4770,16 +5788,13 @@ impl ProtocolStore for SqliteStore {
     }
 
     async fn delete_pending_inbound(&self, chat: &str, sender: &str, id: &str) -> Result<()> {
-        let chat = chat.to_string();
-        let sender = sender.to_string();
-        let id = id.to_string();
+        let key = Arc::new(OwnedPendingKey::new(PendingInboundKey { chat, sender, id }));
         let device_id = self.device_id;
         self.with_retry("delete_pending_inbound", || {
-            let chat = chat.clone();
-            let sender = sender.clone();
-            let id = id.clone();
+            let key = Arc::clone(&key);
             Box::new(move |conn: &mut SqliteConnection| {
-                delete_pending_inbound_row(conn, device_id, &chat, &sender, &id)?;
+                let PendingInboundKey { chat, sender, id } = key.as_key();
+                delete_pending_inbound_row(conn, device_id, chat, sender, id)?;
                 Ok(())
             })
         })
@@ -4792,22 +5807,19 @@ impl ProtocolStore for SqliteStore {
         max_bytes: usize,
         lease: PendingInboundLease,
     ) -> Result<Option<PendingInboundRecord>> {
-        let (chat, sender, id) = (
-            key.chat.to_owned(),
-            key.sender.to_owned(),
-            key.id.to_owned(),
-        );
+        let key = Arc::new(OwnedPendingKey::new(key));
         let device_id = self.device_id;
         self.with_read_retry("read_pending_inbound_bounded", || {
             let lease = lease.clone();
-            let (chat, sender, id) = (chat.clone(), sender.clone(), id.clone());
+            let key = key.clone();
             Box::new(move |conn| {
+                let PendingInboundKey { chat, sender, id } = key.as_key();
                 read_pending_inbound_bounded_row(
                     conn,
                     device_id,
-                    &chat,
-                    &sender,
-                    &id,
+                    chat,
+                    sender,
+                    id,
                     max_bytes,
                     lease.clone(),
                 )
@@ -4827,29 +5839,26 @@ impl ProtocolStore for SqliteStore {
                 "group pending sender exceeds bound".into(),
             ));
         }
-        let (chat, sender, id) = (
-            key.chat.to_owned(),
-            key.sender.to_owned(),
-            key.id.to_owned(),
-        );
+        let key = Arc::new(OwnedPendingKey::new(key));
         let device_id = self.device_id;
         self.with_read_retry("read_pending_inbound_group_bounded", || {
-            let (chat, sender, id, lease) =
-                (chat.clone(), sender.clone(), id.clone(), lease.clone());
+            let key = key.clone();
+            let lease = lease.clone();
             Box::new(move |conn| {
+                let PendingInboundKey { chat, sender, id } = key.as_key();
                 // One read transaction prevents alias discovery and payload
                 // from observing different external-writer snapshots.
                 conn.transaction(|conn| {
-                    let rows: Vec<BoundedPendingSender> =
+                    let rows: Vec<Option<String>> =
                         crate::bounded_pending_query::BoundedPendingSenders {
                             device_id,
-                            chat: &chat,
-                            id: &id,
+                            chat,
+                            id,
                         }
                         .load(conn)?;
                     let physical = match pending_group_sender(
-                        &mut rows.iter().map(|row| row.sender.as_deref()),
-                        &sender,
+                        &mut rows.iter().map(Option::as_deref),
+                        sender,
                     ) {
                         Ok(Some(physical)) => physical,
                         Ok(None) => return Ok(Ok(None)),
@@ -4858,9 +5867,9 @@ impl ProtocolStore for SqliteStore {
                     Ok(read_pending_inbound_bounded_row(
                         conn,
                         device_id,
-                        &chat,
+                        chat,
                         &physical,
-                        &id,
+                        id,
                         max_bytes,
                         lease.clone(),
                     )?
@@ -4897,6 +5906,72 @@ impl ProtocolStore for SqliteStore {
         .await
     }
 
+    fn supports_pending_insert_batch(&self) -> bool {
+        self.commit_barrier.is_none()
+    }
+
+    async fn insert_pending_batch_if_missing(
+        &self,
+        rows: &[(PendingInboundKey<'_>, &PendingInboundPayload)],
+        max_bytes: usize,
+    ) -> Result<PendingInboundMutation> {
+        if !self.supports_pending_insert_batch() {
+            return Err(StoreError::InvalidConfig(
+                "pending insert batch requires local commit".into(),
+            ));
+        }
+        if rows
+            .iter()
+            .any(|(_, payload)| payload.bytes().len() > max_bytes)
+        {
+            return Err(StoreError::Validation(
+                "pending insert batch contains an oversized row".into(),
+            ));
+        }
+        if rows.is_empty() {
+            return Ok(PendingInboundMutation::Applied);
+        }
+        let rows = Arc::new(
+            rows.iter()
+                .map(|(key, payload)| (OwnedPendingKey::new(*key), (*payload).clone()))
+                .collect::<Vec<_>>(),
+        );
+        let device_id = self.device_id;
+        let timestamp = self.insertion_time();
+        self.with_retry("insert_pending_batch_if_missing", || {
+            let rows = rows.clone();
+            let timestamp = timestamp.clone();
+            Box::new(move |conn| {
+                conn.immediate_transaction(|conn| {
+                    for (key, payload) in &*rows {
+                        let PendingInboundKey { chat, sender, id } = key.as_key();
+                        let inserted = insert_missing_pending_inbound_row(
+                            conn,
+                            device_id,
+                            chat,
+                            sender,
+                            id,
+                            payload.bytes(),
+                            &timestamp,
+                        )?;
+                        if inserted == 0 {
+                            let revision = read_pending_inbound_payload::<HashedPendingPayload>(
+                                conn, device_id, chat, sender, id, max_bytes,
+                            )?
+                            .map_err(|error| DieselError::DeserializationError(Box::new(error)))?
+                            .map_or(PendingInboundRevision::missing(), |row| row.0);
+                            if revision != payload.revision() {
+                                return Ok(PendingInboundMutation::Conflict);
+                            }
+                        }
+                    }
+                    Ok(PendingInboundMutation::Applied)
+                })
+            })
+        })
+        .await
+    }
+
     async fn delete_pending_inbound_if(
         &self,
         key: PendingInboundKey<'_>,
@@ -4910,6 +5985,50 @@ impl ProtocolStore for SqliteStore {
             max_bytes,
             OwnedPendingMutation::Delete(lease),
         )
+        .await
+    }
+
+    async fn delete_pending_inbound_batch_if(
+        &self,
+        rows: &[(PendingInboundKey<'_>, PendingInboundRevision)],
+        max_bytes: usize,
+        lease: PendingInboundLease,
+    ) -> Result<Option<PendingInboundMutation>> {
+        // Keep per-row recovery for external commit acknowledgements, which
+        // can fail after a deletion has reached the database.
+        if self.commit_barrier.is_some() || rows.len() < 2 {
+            return Ok(None);
+        }
+        let rows = Arc::new(
+            rows.iter()
+                .map(|(key, revision)| (OwnedPendingKey::new(*key), *revision))
+                .collect::<Vec<_>>(),
+        );
+        let device_id = self.device_id;
+        self.with_retry("delete_pending_inbound_batch_if", || {
+            let rows = rows.clone();
+            let lease = lease.clone();
+            Box::new(move |conn| {
+                let _lease = lease;
+                conn.immediate_transaction(|conn| {
+                    let mut outcome = PendingInboundMutation::Applied;
+                    for (key, expected) in &*rows {
+                        let PendingInboundKey { chat, sender, id } = key.as_key();
+                        let revision = read_pending_inbound_payload::<HashedPendingPayload>(
+                            conn, device_id, chat, sender, id, max_bytes,
+                        )?
+                        .map_err(|error| DieselError::DeserializationError(Box::new(error)))?
+                        .map_or(PendingInboundRevision::missing(), |row| row.0);
+                        if revision != *expected {
+                            outcome = PendingInboundMutation::Conflict;
+                            continue;
+                        }
+                        delete_pending_inbound_row(conn, device_id, chat, sender, id)?;
+                    }
+                    Ok(Some(outcome))
+                })
+            })
+        })
         .await
     }
 
@@ -4935,17 +6054,17 @@ impl ProtocolStore for SqliteStore {
         }
         // One owned copy shared across retry attempts; a single transaction
         // amortizes the WAL commit over the whole batch.
-        let rows: Arc<Vec<(String, String, String, Vec<u8>)>> = Arc::new(
+        let rows = Arc::new(
             rows.iter()
                 .map(|r| {
-                    (
-                        r.chat.to_string(),
-                        r.sender.to_string(),
-                        r.id.to_string(),
-                        r.message.to_vec(),
-                    )
+                    let key = PendingInboundKey {
+                        chat: r.chat,
+                        sender: r.sender,
+                        id: r.id,
+                    };
+                    (OwnedPendingKey::new(key), r.message.to_vec())
                 })
-                .collect(),
+                .collect::<Vec<_>>(),
         );
         let device_id = self.device_id;
         let timestamp = self.insertion_time();
@@ -4959,7 +6078,8 @@ impl ProtocolStore for SqliteStore {
                 // but cost ~4 KiB of extra monomorphized .text against a
                 // 32 KiB per-PR budget — not worth it for microseconds.
                 conn.transaction(|conn| {
-                    for (chat, sender, id, message) in rows.iter() {
+                    for (key, message) in rows.iter() {
+                        let PendingInboundKey { chat, sender, id } = key.as_key();
                         insert_pending_inbound_row(
                             conn, device_id, chat, sender, id, message, &timestamp,
                         )?;
@@ -4975,10 +6095,11 @@ impl ProtocolStore for SqliteStore {
         if keys.is_empty() {
             return Ok(());
         }
-        let keys: Arc<Vec<(String, String, String)>> = Arc::new(
+        let keys = Arc::new(
             keys.iter()
-                .map(|k| (k.chat.to_string(), k.sender.to_string(), k.id.to_string()))
-                .collect(),
+                .copied()
+                .map(OwnedPendingKey::new)
+                .collect::<Vec<_>>(),
         );
         let device_id = self.device_id;
         self.with_retry("delete_pending_inbound_batch", || {
@@ -4988,7 +6109,8 @@ impl ProtocolStore for SqliteStore {
                 // `(chat, sender, id) IN (...)` tuple filter, and the single
                 // transaction already amortizes the WAL commit.
                 conn.transaction(|conn| {
-                    for (chat, sender, id) in keys.iter() {
+                    for key in keys.iter() {
+                        let PendingInboundKey { chat, sender, id } = key.as_key();
                         delete_pending_inbound_row(conn, device_id, chat, sender, id)?;
                     }
                     Ok(())
@@ -5022,53 +6144,11 @@ impl MsgSecretStore for SqliteStore {
                     }
                     let mut stored = 0usize;
                     for chunk in entries.chunks(MSG_SECRET_INSERT_CHUNK_SIZE) {
-                        // Materialize only the expressions used by this SQL
-                        // statement. The previous full-batch Vec doubled the
-                        // transient cost before processing these same chunks.
-                        let records: Vec<_> = chunk
-                            .iter()
-                            .map(|entry| {
-                                (
-                                    msg_secrets::chat.eq(entry.chat.as_ref()),
-                                    msg_secrets::sender.eq(entry.sender.as_ref()),
-                                    msg_secrets::msg_id.eq(entry.msg_id.as_ref()),
-                                    msg_secrets::secret.eq(entry.secret.as_ref()),
-                                    msg_secrets::device_id.eq(device_id),
-                                    msg_secrets::expires_at.eq(entry.expires_at),
-                                    msg_secrets::message_ts.eq(entry.message_ts),
-                                )
-                            })
-                            .collect();
-                        stored += diesel::insert_into(msg_secrets::table)
-                            .values(&records)
-                            .on_conflict((
-                                msg_secrets::chat,
-                                msg_secrets::sender,
-                                msg_secrets::msg_id,
-                                msg_secrets::device_id,
-                            ))
-                            .do_update()
-                            .set((
-                                msg_secrets::secret.eq(excluded(msg_secrets::secret)),
-                                // Keep the later deadline; 0 (never) wins. Mirrors
-                                // merge_msg_secret_expiry so a redelivery or edit
-                                // re-persist never shortens an existing window.
-                                msg_secrets::expires_at.eq(diesel::dsl::sql::<
-                                    diesel::sql_types::BigInt,
-                                >(
-                                    "CASE WHEN msg_secrets.expires_at = 0 \
-                                     OR excluded.expires_at = 0 THEN 0 \
-                                     ELSE MAX(msg_secrets.expires_at, excluded.expires_at) END",
-                                )),
-                                // Parent event time is immutable; keep the known
-                                // (non-zero / later) value across redeliveries.
-                                msg_secrets::message_ts.eq(diesel::dsl::sql::<
-                                    diesel::sql_types::BigInt,
-                                >(
-                                    "MAX(msg_secrets.message_ts, excluded.message_ts)",
-                                )),
-                            ))
-                            .execute(conn)?;
+                        stored += crate::upsert_queries::UpsertMsgSecretBatch {
+                            device_id,
+                            rows: crate::upsert_queries::SecretRows::Messages(chunk),
+                        }
+                        .execute(conn)?;
                     }
                     Ok(stored)
                 })
@@ -5093,18 +6173,9 @@ impl MsgSecretStore for SqliteStore {
         let sender = sender.to_string();
         let msg_id = msg_id.to_string();
         self.with_semaphore(move || -> Result<Option<StoredMessageSecret>> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
-            let row: Option<(Vec<u8>, i64)> = msg_secrets::table
-                .select((msg_secrets::secret, msg_secrets::message_ts))
-                .filter(msg_secrets::chat.eq(&chat))
-                .filter(msg_secrets::sender.eq(&sender))
-                .filter(msg_secrets::msg_id.eq(&msg_id))
-                .filter(msg_secrets::device_id.eq(device_id))
-                .first(&mut *conn)
-                .optional()
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
+            let row = load_msg_secret_row(&mut conn, device_id, &chat, &sender, &msg_id)
+                .map_err(database_error)?;
             row.map(|(secret, message_ts)| {
                 StoredMessageSecret::from_stored_bytes(&secret, message_ts)
             })
@@ -5130,6 +6201,238 @@ impl MsgSecretStore for SqliteStore {
         })
         .await
     }
+
+    fn supports_wasa_active_root(&self) -> bool {
+        true
+    }
+
+    async fn get_wasa_active_root_with_secret(
+        &self,
+        bot_jid: &str,
+    ) -> Result<Option<WasaHydratedRoot>> {
+        let device_id = self.device_id;
+        let bot_jid = bot_jid.to_string();
+        self.read_query(move |conn| -> Result<Option<WasaHydratedRoot>> {
+            let row = load_wasa_root_row(conn, device_id, &bot_jid).map_err(database_error)?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            let state = decode_wasa_root_row(row)?;
+            let active_secret = load_wasa_active_secret(conn, device_id, &bot_jid, &state)?;
+            Ok(Some(WasaHydratedRoot {
+                state,
+                active_secret,
+            }))
+        })
+        .await
+    }
+
+    async fn apply_wasa_root_update(
+        &self,
+        bot_jid: &str,
+        update: &WasaRootUpdate,
+        now: i64,
+    ) -> Result<WasaApplyResult> {
+        let device_id = self.device_id;
+        let bot_jid = bot_jid.to_string();
+        let update = update.clone();
+        self.with_retry("apply_wasa_root_update", || {
+            let bot_jid = bot_jid.clone();
+            let update = update.clone();
+            Box::new(move |conn: &mut SqliteConnection| {
+                conn.immediate_transaction(
+                    |conn| -> std::result::Result<WasaApplyResult, DieselError> {
+                        let existing_row = load_wasa_root_row(conn, device_id, &bot_jid)?;
+                        let existing = existing_row
+                            .map(decode_wasa_root_row)
+                            .transpose()
+                            .map_err(|e| DieselError::DeserializationError(Box::new(e)))?;
+
+                        let outcome = WasaRootState::apply_transition(existing.as_ref(), &update);
+                        if !outcome.accepted {
+                            let state = existing.unwrap_or_default();
+                            let active_secret =
+                                load_wasa_active_secret_diesel(conn, device_id, &bot_jid, &state)?;
+                            return Ok(WasaApplyResult {
+                                accepted: false,
+                                hydrated: WasaHydratedRoot {
+                                    state,
+                                    active_secret,
+                                },
+                            });
+                        }
+
+                        let new_state = outcome.new_state.unwrap_or_default();
+                        for (sender, root_id) in &outcome.retire_secrets {
+                            crate::upsert_queries::DeleteMsgSecret {
+                                device_id,
+                                chat: &bot_jid,
+                                sender,
+                                msg_id: root_id,
+                            }
+                            .execute(conn)?;
+                        }
+
+                        for chunk in outcome.upsert_secrets.chunks(120) {
+                            crate::upsert_queries::UpsertMsgSecretBatch {
+                                device_id,
+                                rows: crate::upsert_queries::SecretRows::Wasa {
+                                    chat: &bot_jid,
+                                    entries: chunk,
+                                    timestamp: &now,
+                                },
+                            }
+                            .execute(conn)?;
+                        }
+
+                        let history_json = serde_json::to_string(&new_state.history)
+                            .map_err(|e| DieselError::SerializationError(Box::new(e)))?;
+                        let (root_id, sender_jid) =
+                            new_state.active.as_ref().map_or((None, None), |active| {
+                                (
+                                    Some(active.root_id.as_str()),
+                                    Some(active.sender_jid.as_str()),
+                                )
+                            });
+
+                        crate::upsert_queries::UpsertWasaRoot {
+                            device_id,
+                            bot_jid: &bot_jid,
+                            root_id,
+                            sender_jid,
+                            epoch: new_state.epoch,
+                            live_ts: new_state.live_ts,
+                            history: &history_json,
+                        }
+                        .execute(conn)?;
+
+                        Ok(WasaApplyResult {
+                            accepted: true,
+                            hydrated: WasaHydratedRoot {
+                                state: new_state,
+                                active_secret: outcome.active_secret,
+                            },
+                        })
+                    },
+                )
+            })
+        })
+        .await
+    }
+}
+
+type WasaRootRow = (
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+    Option<i64>,
+    String,
+);
+
+#[inline(never)]
+fn load_wasa_root_row(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    bot_jid: &str,
+) -> QueryResult<Option<WasaRootRow>> {
+    crate::upsert_queries::LoadWasaRoot { device_id, bot_jid }
+        .get_result(conn)
+        .optional()
+}
+
+fn decode_wasa_root_row(row: WasaRootRow) -> Result<WasaRootState> {
+    let (root_id, sender_jid, epoch, live_ts, history_json) = row;
+    let history = serde_json::from_str(&history_json).map_err(|e| {
+        StoreError::Serialization(
+            format!("invalid wasa_active_roots.root_history JSON: {e}").into(),
+        )
+    })?;
+    let active = match (root_id, sender_jid) {
+        (Some(root_id), Some(sender_jid)) => Some(WasaSelectedRoot {
+            root_id,
+            sender_jid,
+        }),
+        (None, None) => None,
+        _ => {
+            return Err(StoreError::Serialization(
+                "inconsistent partial active root columns in wasa_active_roots"
+                    .to_string()
+                    .into(),
+            ));
+        }
+    };
+    Ok(WasaRootState {
+        active,
+        epoch,
+        live_ts,
+        history,
+    })
+}
+
+#[inline(never)]
+fn load_msg_secret_row(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    chat: &str,
+    sender: &str,
+    msg_id: &str,
+) -> QueryResult<Option<(Vec<u8>, i64)>> {
+    msg_secrets::table
+        .select((msg_secrets::secret, msg_secrets::message_ts))
+        .filter(msg_secrets::chat.eq(chat))
+        .filter(msg_secrets::sender.eq(sender))
+        .filter(msg_secrets::msg_id.eq(msg_id))
+        .filter(msg_secrets::device_id.eq(device_id))
+        .get_result(conn)
+        .optional()
+}
+
+fn load_wasa_active_secret(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    bot_jid: &str,
+    state: &WasaRootState,
+) -> Result<Option<MessageSecret>> {
+    let Some(active) = state.active.as_ref() else {
+        return Ok(None);
+    };
+    let row = load_msg_secret_row(
+        conn,
+        device_id,
+        bot_jid,
+        &active.sender_jid,
+        &active.root_id,
+    )
+    .map_err(database_error)?;
+    row.map(|(bytes, _)| {
+        MessageSecret::try_from(bytes.as_slice()).map_err(|e| {
+            StoreError::Serialization(format!("invalid stored WASA messageSecret: {e}").into())
+        })
+    })
+    .transpose()
+}
+
+fn load_wasa_active_secret_diesel(
+    conn: &mut SqliteConnection,
+    device_id: i32,
+    bot_jid: &str,
+    state: &WasaRootState,
+) -> std::result::Result<Option<MessageSecret>, DieselError> {
+    let Some(active) = state.active.as_ref() else {
+        return Ok(None);
+    };
+    let row = load_msg_secret_row(
+        conn,
+        device_id,
+        bot_jid,
+        &active.sender_jid,
+        &active.root_id,
+    )?;
+    row.map(|(bytes, _)| {
+        MessageSecret::try_from(bytes.as_slice())
+            .map_err(|e| DieselError::DeserializationError(Box::new(e)))
+    })
+    .transpose()
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -5221,9 +6524,7 @@ impl DeviceStore for SqliteStore {
         let extra_data = extra_content.map(|b| b.to_vec());
 
         crate::pool::spawn_blocking(move || -> Result<()> {
-            let mut conn = pool
-                .get()
-                .map_err(|e| StoreError::Connection(Box::new(e)))?;
+            let mut conn = pool.get().map_err(connection_error)?;
 
             let timestamp = timestamp.seconds().unwrap_or_else(wacore::time::now_secs);
 
@@ -5236,7 +6537,7 @@ impl DeviceStore for SqliteStore {
 
             diesel::sql_query(query)
                 .execute(&mut *conn)
-                .map_err(|e| StoreError::Database(Box::new(e)))?;
+                .map_err(database_error)?;
 
             // Save extra content if provided
             if let Some(data) = extra_data {
@@ -5247,7 +6548,7 @@ impl DeviceStore for SqliteStore {
             Ok(())
         })
         .await
-        .map_err(|e| StoreError::Database(Box::new(e)))??;
+        .map_err(database_error)??;
 
         self.await_commit_barrier().await?;
         Ok(())
@@ -5441,6 +6742,16 @@ mod retry_tests {
         );
         assert!(is_retriable_sqlite_error(&busy));
         assert!(is_retriable_sqlite_error(&locked));
+        let mixed_case_busy = DieselError::DatabaseError(
+            DatabaseErrorKind::Unknown,
+            Box::new("database is Busy".to_string()),
+        );
+        let uppercase_locked = DieselError::DatabaseError(
+            DatabaseErrorKind::Unknown,
+            Box::new("DATABASE IS LOCKED".to_string()),
+        );
+        assert!(is_retriable_sqlite_error(&mixed_case_busy));
+        assert!(is_retriable_sqlite_error(&uppercase_locked));
         assert!(!is_retriable_sqlite_error(&syntax));
     }
 
@@ -5456,6 +6767,9 @@ mod retry_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
+
+    const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 
     async fn create_test_store() -> SqliteStore {
         use portable_atomic::AtomicU64;
@@ -5470,6 +6784,332 @@ mod tests {
         SqliteStore::open(&db_name)
             .await
             .expect("Failed to create test store")
+    }
+
+    fn test_kyber_row(id: u32, last_resort: bool, created_at_ms: i64) -> KyberPreKeyRow {
+        KyberPreKeyRow {
+            id,
+            record: Bytes::from(vec![id as u8; 4]),
+            last_resort,
+            uploaded: true,
+            created_at_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn pq_anchor_stays_unchanged_when_durable_write_fails() {
+        use wacore::libsignal::protocol::{IdentityKey, ProtocolAddress, PublicKey};
+        use wacore::store::signal_cache::SignalStoreCache;
+
+        let store = Arc::new(create_test_store().await);
+        let cache = Arc::new(SignalStoreCache::new());
+        let generation = cache.pq_identity_changes().generation();
+        let anchor = ProtocolAddress::new("100000000000007@lid", 1.into());
+        let old = [7u8; 32];
+        let new = [8u8; 32];
+        store.put_identity(anchor.as_str(), old).await.unwrap();
+        {
+            let mut conn = store.pool.get().unwrap();
+            diesel::sql_query(
+                "CREATE TRIGGER reject_pq_anchor BEFORE UPDATE ON identities \
+                 BEGIN SELECT RAISE(ABORT, 'test rollback'); END",
+            )
+            .execute(&mut *conn)
+            .unwrap();
+        }
+        let identity = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&new).unwrap());
+        let backend: Arc<dyn SignalStore> = store.clone();
+        assert!(
+            cache
+                .save_identity_durable(
+                    &anchor,
+                    &identity,
+                    backend.clone(),
+                    generation,
+                    &anchor,
+                    None
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            cache
+                .get_identity(&anchor, &*backend)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(old.as_slice())
+        );
+
+        {
+            let mut conn = store.pool.get().unwrap();
+            diesel::sql_query("DROP TRIGGER reject_pq_anchor")
+                .execute(&mut *conn)
+                .unwrap();
+        }
+        assert!(
+            cache
+                .save_identity_durable(&anchor, &identity, backend, generation, &anchor, None)
+                .await
+                .unwrap()
+                .is_changed()
+        );
+        assert_eq!(
+            store.load_identity(anchor.as_str()).await.unwrap(),
+            Some(new)
+        );
+    }
+
+    #[tokio::test]
+    async fn kyber_retirement_and_session_roll_back_together() {
+        let store = create_test_store().await;
+        store
+            .store_kyber_prekeys(&[test_kyber_row(7, false, 0)])
+            .await
+            .unwrap();
+        {
+            let mut conn = store.pool.get().unwrap();
+            diesel::sql_query(
+                "CREATE TRIGGER reject_retirement BEFORE DELETE ON kyber_prekeys \
+                 BEGIN SELECT RAISE(ABORT, 'test rollback'); END",
+            )
+            .execute(&mut *conn)
+            .unwrap();
+        }
+        let batch = [(
+            Arc::from("100000000000007@lid_pq.1"),
+            Bytes::from_static(b"received session"),
+        )];
+        assert!(
+            store
+                .put_sessions_and_retire_kyber_prekeys(&batch, &[7])
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .get_session(batch[0].0.as_ref())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(store.load_kyber_prekey(7).await.unwrap().is_some());
+
+        {
+            let mut conn = store.pool.get().unwrap();
+            diesel::sql_query("DROP TRIGGER reject_retirement")
+                .execute(&mut *conn)
+                .unwrap();
+        }
+        store
+            .put_sessions_and_retire_kyber_prekeys(&batch, &[7])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_session(batch[0].0.as_ref()).await.unwrap(),
+            Some(batch[0].1.clone())
+        );
+        assert!(store.load_kyber_prekey(7).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_classic_set_clears_the_persisted_kyber_set_plan() {
+        let store = create_test_store().await;
+        let start = store.reserve_kyber_prekey_ids(5).await.unwrap();
+        let plan = KyberSetPlan {
+            start,
+            max_keys: 4,
+            batch: 2,
+        };
+        store.set_kyber_set_plan(Some(plan)).await.unwrap();
+        assert_eq!(store.load_kyber_set_plan().await.unwrap(), Some(plan));
+        store.set_pq_migrated(false).await.unwrap();
+        assert!(store.load_kyber_set_plan().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn kyber_prekeys_store_mark_and_remove_per_device() {
+        // The base store and the first sibling both address device row 1.
+        let base = create_test_store().await;
+        let (_, store) = base.create_sibling_device_impl().await.unwrap();
+        let (_, sibling) = base.create_sibling_device_impl().await.unwrap();
+        assert!(store.supports_kyber_prekeys());
+        store
+            .store_kyber_prekeys(&[test_kyber_row(1, false, 10), test_kyber_row(2, false, 10)])
+            .await
+            .unwrap();
+        let first = store.load_kyber_prekey(1).await.unwrap().unwrap();
+        assert!(!first.uploaded, "a fresh row waits for the server");
+        assert_eq!(first.record.as_ref(), [1; 4]);
+        assert!(sibling.load_kyber_prekey(1).await.unwrap().is_none());
+
+        // The same record again is a no-op; a different record under a live
+        // id rolls back the whole batch.
+        store
+            .store_kyber_prekeys(&[test_kyber_row(1, false, 10)])
+            .await
+            .unwrap();
+        let conflict = KyberPreKeyRow {
+            record: Bytes::from_static(b"other"),
+            ..test_kyber_row(2, false, 10)
+        };
+        assert!(
+            store
+                .store_kyber_prekeys(&[test_kyber_row(3, false, 10), conflict])
+                .await
+                .is_err()
+        );
+        assert!(store.load_kyber_prekey(3).await.unwrap().is_none());
+
+        store.mark_kyber_prekeys_uploaded(&[1]).await.unwrap();
+        assert!(store.load_kyber_prekey(1).await.unwrap().unwrap().uploaded);
+        assert!(!store.load_kyber_prekey(2).await.unwrap().unwrap().uploaded);
+        store.remove_kyber_prekeys(&[1, 2]).await.unwrap();
+        assert!(store.load_kyber_prekey(1).await.unwrap().is_none());
+        // Marking a removed key must not bring it back.
+        store.mark_kyber_prekeys_uploaded(&[2]).await.unwrap();
+        assert!(store.load_kyber_prekey(2).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_latest_uploaded_kyber_last_resort_key_wins_by_creation_time() {
+        let store = create_test_store().await;
+        assert!(
+            store
+                .load_latest_kyber_last_resort(true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store
+            .store_kyber_prekeys(&[
+                test_kyber_row(900, true, 10),
+                test_kyber_row(5, true, 20),
+                test_kyber_row(7, true, 30),
+                test_kyber_row(8, false, 40),
+            ])
+            .await
+            .unwrap();
+        store
+            .mark_kyber_prekeys_uploaded(&[900, 5, 8])
+            .await
+            .unwrap();
+        let latest = store
+            .load_latest_kyber_last_resort(true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.id, 5);
+        let pending = store
+            .load_latest_kyber_last_resort(false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.id, 7);
+    }
+
+    #[tokio::test]
+    async fn clearing_the_pq_migration_writes_no_state_row() {
+        #[derive(diesel::QueryableByName)]
+        struct RowCount {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            n: i64,
+        }
+
+        let store = create_test_store().await;
+        store.set_pq_migrated(false).await.unwrap();
+        assert!(!store.load_pq_migrated().await.unwrap());
+        // Clearing on a classic-only account must not insert a state row:
+        // a migrated=false row would answer the loads above identically.
+        {
+            let mut conn = store.pool.get().unwrap();
+            let count: RowCount =
+                diesel::sql_query("SELECT COUNT(*) AS n FROM kyber_state WHERE device_id = ?")
+                    .bind::<diesel::sql_types::Integer, _>(store.device_id)
+                    .get_result(&mut *conn)
+                    .unwrap();
+            assert_eq!(count.n, 0);
+        }
+        // The ID counter starts at 1 only when no state row exists yet.
+        assert_eq!(store.reserve_kyber_prekey_ids(3).await.unwrap(), 1);
+        store.set_pq_migrated(true).await.unwrap();
+        assert!(store.load_pq_migrated().await.unwrap());
+        store.set_pq_migrated(false).await.unwrap();
+        assert!(!store.load_pq_migrated().await.unwrap());
+        // Setting the flag keeps the counter.
+        assert_eq!(store.reserve_kyber_prekey_ids(1).await.unwrap(), 4);
+    }
+
+    #[tokio::test]
+    async fn kyber_id_reservations_and_migration_state_are_per_device() {
+        // The base store and the first sibling both address device row 1.
+        let base = create_test_store().await;
+        let (_, store) = base.create_sibling_device_impl().await.unwrap();
+        let (_, sibling) = base.create_sibling_device_impl().await.unwrap();
+        let limit = wacore::libsignal::protocol::KYBER_PRE_KEY_ID_LIMIT;
+        assert!(!store.load_pq_migrated().await.unwrap());
+        assert_eq!(store.reserve_kyber_prekey_ids(10).await.unwrap(), 1);
+        assert_eq!(store.reserve_kyber_prekey_ids(5).await.unwrap(), 11);
+        assert!(store.reserve_kyber_prekey_ids(0).await.is_err());
+        assert!(store.reserve_kyber_prekey_ids(limit).await.is_err());
+        assert_eq!(sibling.reserve_kyber_prekey_ids(1).await.unwrap(), 1);
+        assert_eq!(
+            store.reserve_kyber_prekey_ids(limit - 16).await.unwrap(),
+            16
+        );
+        assert_eq!(store.reserve_kyber_prekey_ids(1).await.unwrap(), 1);
+
+        // Reserving ids keeps the migration flag; setting it keeps the ids.
+        store.set_pq_migrated(true).await.unwrap();
+        assert!(store.load_pq_migrated().await.unwrap());
+        assert!(!sibling.load_pq_migrated().await.unwrap());
+        assert_eq!(store.reserve_kyber_prekey_ids(1).await.unwrap(), 2);
+        assert!(store.load_pq_migrated().await.unwrap());
+        store.set_pq_migrated(false).await.unwrap();
+        assert!(!store.load_pq_migrated().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn lid_mapping_upserts_in_order_within_each_device() {
+        let store = create_test_store().await;
+        let (_, first) = store.create_sibling_device_impl().await.unwrap();
+        let (_, sibling) = store.create_sibling_device_impl().await.unwrap();
+        let initial = LidPnMappingEntry {
+            lid: "100000000000001".into(),
+            phone_number: "15550000001".into(),
+            created_at: 10,
+            updated_at: 20,
+            learning_source: "usync".into(),
+        };
+        let replacement = LidPnMappingEntry {
+            phone_number: "15550000002".into(),
+            created_at: 30,
+            updated_at: 40,
+            learning_source: "history_sync".into(),
+            ..initial.clone()
+        };
+
+        sibling.put_lid_mapping(&initial).await.unwrap();
+        first
+            .put_lid_mappings(&[initial.clone(), replacement])
+            .await
+            .unwrap();
+
+        let updated = first.get_lid_mapping(&initial.lid).await.unwrap().unwrap();
+        assert_eq!(updated.phone_number, "15550000002");
+        assert_eq!(updated.created_at, 10);
+        assert_eq!(updated.updated_at, 40);
+        assert_eq!(updated.learning_source, "history_sync");
+
+        let sibling_mapping = sibling
+            .get_lid_mapping(&initial.lid)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sibling_mapping.phone_number, initial.phone_number);
+        assert_eq!(sibling_mapping.created_at, initial.created_at);
+        assert_eq!(sibling_mapping.updated_at, initial.updated_at);
+        assert_eq!(sibling_mapping.learning_source, initial.learning_source);
     }
 
     /// Hosted recovery must never enumerate another account in the same database.
@@ -5820,7 +7460,7 @@ mod tests {
         let key = PendingInboundKey {
             chat,
             sender,
-            id: "LEGACY_ALIAS",
+            id: "LEGACY_ALIAS_é",
         };
         let logical = PendingInboundKey {
             sender: "200@lid",
@@ -5852,6 +7492,13 @@ mod tests {
         );
         assert_eq!(physical, sender);
         assert_eq!(record.bytes(), b"old");
+        let exact = store
+            .read_pending_inbound_bounded(key, 16, record.lease())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact.bytes(), b"old");
+        drop(exact);
         let stale = record.revision();
         drop(record);
         assert!(weak.upgrade().is_none());
@@ -6028,21 +7675,20 @@ mod tests {
             (1, "chat-a", "id-b", Some("500@lid")),
             (1, "huge", "id-a", None),
         ] {
-            let rows: Vec<BoundedPendingSender> =
-                crate::bounded_pending_query::BoundedPendingSenders {
-                    device_id,
-                    chat,
-                    id,
-                }
-                .load(&mut conn)
-                .unwrap();
+            let rows: Vec<Option<String>> = crate::bounded_pending_query::BoundedPendingSenders {
+                device_id,
+                chat,
+                id,
+            }
+            .load(&mut conn)
+            .unwrap();
             assert_eq!(rows.len(), 1);
-            assert_eq!(rows[0].sender.as_deref(), expected);
+            assert_eq!(rows[0].as_deref(), expected);
         }
         assert_eq!(cached.load(Ordering::SeqCst), 1);
         conn.batch_execute("WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<402)
             INSERT INTO pending_inbound_messages SELECT 1, 'many', x || '@lid', 'id-a', x'01' FROM n;").unwrap();
-        let rows: Vec<BoundedPendingSender> = crate::bounded_pending_query::BoundedPendingSenders {
+        let rows: Vec<Option<String>> = crate::bounded_pending_query::BoundedPendingSenders {
             device_id: 1,
             chat: "many",
             id: "id-a",
@@ -6050,10 +7696,7 @@ mod tests {
         .load(&mut conn)
         .unwrap();
         assert_eq!(rows.len(), 401);
-        assert!(
-            pending_group_sender(&mut rows.iter().map(|row| row.sender.as_deref()), "1@lid")
-                .is_err()
-        );
+        assert!(pending_group_sender(&mut rows.iter().map(Option::as_deref), "1@lid").is_err());
     }
 
     #[test]
@@ -6098,7 +7741,6 @@ mod tests {
             }
             .get_result(&mut conn)
             .unwrap();
-            assert_eq!(row.storage_type, "blob");
             assert_eq!(row.byte_len, Some(3));
             assert_eq!(
                 row.payload.as_deref(),
@@ -6106,6 +7748,301 @@ mod tests {
             );
         }
         assert_eq!(cached.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pending_insert_statement_rebinds_keys_and_preserves_conflicts() {
+        use diesel::connection::{InstrumentationEvent, SimpleConnection};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut conn = SqliteConnection::establish(":memory:").unwrap();
+        conn.batch_execute("CREATE TABLE pending_inbound_messages (chat TEXT, sender TEXT, id TEXT, message BLOB, device_id INTEGER, inserted_at INTEGER DEFAULT 77, UNIQUE (chat, sender, id, device_id))").unwrap();
+        let cached = Arc::new(AtomicUsize::new(0));
+        let observed = cached.clone();
+        conn.set_instrumentation(move |event: InstrumentationEvent<'_>| {
+            if let InstrumentationEvent::CacheQuery { .. } = event {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let untimed = |device_id, message| crate::upsert_queries::InsertMissingPending::<false> {
+            chat: "chat",
+            sender: "sender",
+            id: "id",
+            message,
+            device_id,
+            timestamp: 0,
+        };
+        assert_eq!(untimed(1, b"first").execute(&mut conn).unwrap(), 1);
+        assert_eq!(untimed(1, b"replaced").execute(&mut conn).unwrap(), 0);
+        assert_eq!(untimed(2, b"second").execute(&mut conn).unwrap(), 1);
+        let timed = || crate::upsert_queries::InsertMissingPending::<true> {
+            chat: "chat",
+            sender: "sender",
+            id: "id",
+            message: b"timed",
+            device_id: 3,
+            timestamp: 123,
+        };
+        assert_eq!(timed().execute(&mut conn).unwrap(), 1);
+        assert_eq!(timed().execute(&mut conn).unwrap(), 0);
+        assert_eq!(cached.load(Ordering::SeqCst), 2);
+        let rows = pending_inbound_messages::table
+            .select((
+                pending_inbound_messages::device_id,
+                pending_inbound_messages::message,
+                pending_inbound_messages::inserted_at,
+            ))
+            .order(pending_inbound_messages::device_id)
+            .load::<(i32, Vec<u8>, i64)>(&mut conn)
+            .unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                (1, b"first".to_vec(), 77),
+                (2, b"second".to_vec(), 77),
+                (3, b"timed".to_vec(), 123)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_insert_batch_retries_prefix_and_stops_at_conflict() {
+        let store = create_test_store().await;
+        let first = PendingInboundKey {
+            chat: "group@g.us",
+            sender: "200@lid",
+            id: "first",
+        };
+        let second = PendingInboundKey {
+            id: "second",
+            ..first
+        };
+        let third = PendingInboundKey {
+            id: "third",
+            ..first
+        };
+        let payload =
+            PendingInboundPayload::new(Bytes::from_static(b"owned"), pending_test_lease());
+        store
+            .store_pending_inbound(second.chat, second.sender, second.id, b"successor")
+            .await
+            .unwrap();
+
+        let rows = [(first, &payload), (second, &payload), (third, &payload)];
+        for _ in 0..2 {
+            assert_eq!(
+                store
+                    .insert_pending_batch_if_missing(&rows, 16)
+                    .await
+                    .unwrap(),
+                PendingInboundMutation::Conflict,
+            );
+            assert_eq!(
+                store
+                    .get_pending_inbound(first.chat, first.sender, first.id)
+                    .await
+                    .unwrap(),
+                Some(b"owned".to_vec())
+            );
+            assert_eq!(
+                store
+                    .get_pending_inbound(second.chat, second.sender, second.id)
+                    .await
+                    .unwrap(),
+                Some(b"successor".to_vec())
+            );
+            assert_eq!(
+                store
+                    .get_pending_inbound(third.chat, third.sender, third.id)
+                    .await
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(
+            store
+                .insert_pending_batch_if_missing(&[(first, &payload), (third, &payload)], 16)
+                .await
+                .unwrap(),
+            PendingInboundMutation::Applied,
+        );
+        assert_eq!(
+            store
+                .get_pending_inbound(third.chat, third.sender, third.id)
+                .await
+                .unwrap(),
+            Some(b"owned".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_insert_batch_rejects_oversize_before_committing_any_row() {
+        let store = create_test_store().await;
+        let first = PendingInboundKey {
+            chat: "group@g.us",
+            sender: "200@lid",
+            id: "first",
+        };
+        let second = PendingInboundKey {
+            id: "second",
+            ..first
+        };
+        let first_payload =
+            PendingInboundPayload::new(Bytes::from_static(b"a"), pending_test_lease());
+        let second_payload =
+            PendingInboundPayload::new(Bytes::from_static(b"too large"), pending_test_lease());
+        assert!(matches!(
+            store
+                .insert_pending_batch_if_missing(
+                    &[(first, &first_payload), (second, &second_payload)],
+                    1
+                )
+                .await,
+            Err(StoreError::Validation(_)),
+        ));
+        assert_eq!(
+            store
+                .get_pending_inbound(first.chat, first.sender, first.id)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_batch_cleanup_keeps_conflicts_and_deletes_matching_rows() {
+        let store = create_test_store().await;
+        let first = PendingInboundKey {
+            chat: "group@g.us",
+            sender: "200@lid",
+            id: "first",
+        };
+        let second = PendingInboundKey {
+            id: "second",
+            ..first
+        };
+        store
+            .store_pending_inbound(first.chat, first.sender, first.id, b"current")
+            .await
+            .unwrap();
+        store
+            .store_pending_inbound(second.chat, second.sender, second.id, b"owned")
+            .await
+            .unwrap();
+
+        let rows = [
+            (first, PendingInboundRevision::for_bytes(b"old")),
+            (second, PendingInboundRevision::for_bytes(b"owned")),
+        ];
+        assert_eq!(
+            store
+                .delete_pending_inbound_batch_if(&rows, 16, pending_test_lease())
+                .await
+                .unwrap(),
+            Some(PendingInboundMutation::Conflict)
+        );
+        assert_eq!(
+            store
+                .get_pending_inbound(first.chat, first.sender, first.id)
+                .await
+                .unwrap(),
+            Some(b"current".to_vec())
+        );
+        assert_eq!(
+            store
+                .get_pending_inbound(second.chat, second.sender, second.id)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_batch_cleanup_defers_to_per_row_with_commit_barrier() {
+        let mut store = create_test_store().await;
+        let first = PendingInboundKey {
+            chat: "group@g.us",
+            sender: "200@lid",
+            id: "first",
+        };
+        let second = PendingInboundKey {
+            id: "second",
+            ..first
+        };
+        for key in [first, second] {
+            store
+                .store_pending_inbound(key.chat, key.sender, key.id, b"owned")
+                .await
+                .unwrap();
+        }
+        store.commit_barrier = Some(Arc::new(|| Box::pin(async { unreachable!() })));
+        let revision = PendingInboundRevision::for_bytes(b"owned");
+        assert_eq!(
+            store
+                .delete_pending_inbound_batch_if(
+                    &[(first, revision), (second, revision)],
+                    16,
+                    pending_test_lease(),
+                )
+                .await
+                .unwrap(),
+            None,
+        );
+        for key in [first, second] {
+            assert!(
+                store
+                    .get_pending_inbound(key.chat, key.sender, key.id)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_batch_cleanup_rolls_back_on_oversized_row() {
+        let store = create_test_store().await;
+        let first = PendingInboundKey {
+            chat: "group@g.us",
+            sender: "200@lid",
+            id: "first",
+        };
+        let second = PendingInboundKey {
+            id: "second",
+            ..first
+        };
+        store
+            .store_pending_inbound(first.chat, first.sender, first.id, b"a")
+            .await
+            .unwrap();
+        store
+            .store_pending_inbound(second.chat, second.sender, second.id, b"oversized")
+            .await
+            .unwrap();
+        let rows = [
+            (first, PendingInboundRevision::for_bytes(b"a")),
+            (second, PendingInboundRevision::for_bytes(b"oversized")),
+        ];
+        assert!(
+            store
+                .delete_pending_inbound_batch_if(&rows, 1, pending_test_lease())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            store
+                .get_pending_inbound(first.chat, first.sender, first.id)
+                .await
+                .unwrap(),
+            Some(b"a".to_vec())
+        );
+        assert_eq!(
+            store
+                .get_pending_inbound(second.chat, second.sender, second.id)
+                .await
+                .unwrap(),
+            Some(b"oversized".to_vec())
+        );
     }
 
     #[tokio::test]
@@ -6294,11 +8231,21 @@ mod tests {
                 .await
                 .is_err()
         );
-        store.with_read_retry("verify_malformed_pending_unchanged", || Box::new(|conn| {
-            let row: BoundedPendingPayload = diesel::sql_query("SELECT typeof(message) AS storage_type, NULL AS byte_len, NULL AS payload FROM pending_inbound_messages WHERE id = 'oversized'").get_result(conn)?;
-            assert_eq!(row.storage_type, "text");
-            Ok(())
-        })).await.unwrap();
+        store
+            .with_read_retry("verify_malformed_pending_unchanged", || {
+                Box::new(|conn| {
+                    let storage_type = pending_inbound_messages::table
+                        .filter(pending_inbound_messages::id.eq("oversized"))
+                        .select(diesel::dsl::sql::<diesel::sql_types::Text>(
+                            "typeof(message)",
+                        ))
+                        .get_result::<String>(conn)?;
+                    assert_eq!(storage_type, "text");
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -7257,6 +9204,45 @@ mod tests {
         store.put_sender_keys_batch(&[]).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn identity_batch_reads_only_scoped_hits_and_rejects_invalid_lengths() {
+        let store = create_test_store().await;
+        let sibling = store.share_for_device(2);
+        let hits: Arc<str> = Arc::from("15550001000.1");
+        let missing: Arc<str> = Arc::from("15550001001.1");
+        let invalid: Arc<str> = Arc::from("15550001002.1");
+        store.put_identity(&hits, [1; 32]).await.unwrap();
+        sibling.put_identity(&hits, [2; 32]).await.unwrap();
+        sibling.put_identity(&missing, [3; 32]).await.unwrap();
+        assert_eq!(
+            store
+                .load_identities_batch(&[missing, hits.clone()])
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![(hits.clone(), [1; 32])],
+        );
+        let key = invalid.clone();
+        let device_id = store.device_id;
+        store
+            .write_blocking(move |conn| {
+                crate::upsert_queries::UpsertIdentity {
+                    address: &key,
+                    key: &[1; 4],
+                    device_id,
+                }
+                .execute(conn)
+                .map_err(|error| StoreError::Database(Box::new(error)))?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            store.load_identities_batch(&[hits, invalid]).await,
+            Err(StoreError::Validation(_))
+        ));
+    }
+
     /// The batch read is one query for the whole fan-out: hits come back keyed
     /// as requested, misses are omitted (never returned empty), and an empty
     /// request short-circuits without touching the database.
@@ -7532,6 +9518,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sender_key_status_batch_keeps_scope_and_last_duplicate_across_chunks() {
+        let store = create_test_store().await;
+        let sibling = store.share_for_device(2);
+        let group = "120363000000000042@g.us";
+        let devices: Vec<_> = (0..512)
+            .map(|i| format!("155500{i:06}@s.whatsapp.net"))
+            .collect();
+        let mut entries: Vec<_> = devices
+            .iter()
+            .enumerate()
+            .map(|(i, jid)| (jid.as_str(), i % 2 != 0))
+            .collect();
+        entries.push((&devices[0], true));
+
+        sibling
+            .set_sender_key_status(group, &[(&devices[0], false)])
+            .await
+            .unwrap();
+        store.set_sender_key_status(group, &entries).await.unwrap();
+
+        let loaded: std::collections::HashMap<_, _> = store
+            .get_sender_key_devices(group)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(loaded.len(), devices.len());
+        for (i, device) in devices.iter().enumerate() {
+            assert_eq!(loaded.get(device), Some(&(i == 0 || i % 2 != 0)));
+        }
+        assert_eq!(
+            sibling.get_sender_key_devices(group).await.unwrap(),
+            vec![(devices[0].clone(), false)]
+        );
+    }
+
+    #[tokio::test]
     async fn test_sender_key_devices_clear() {
         let store = create_test_store().await;
 
@@ -7729,6 +9752,23 @@ mod tests {
         let e = store.get_tc_token("c@lid").await.unwrap().unwrap();
         assert_eq!(e.token, vec![3, 3, 3]);
         assert_eq!(e.token_timestamp, 7000);
+
+        store
+            .touch_tc_token_sender_timestamp("c@lid", 8000)
+            .await
+            .unwrap();
+        store
+            .store_received_tc_token("c@lid", &[0, 5], 7000)
+            .await
+            .unwrap();
+        store
+            .store_received_tc_token("c@lid", &[6], 6999)
+            .await
+            .unwrap();
+        let e = store.get_tc_token("c@lid").await.unwrap().unwrap();
+        assert_eq!(e.token, vec![0, 5]);
+        assert_eq!(e.token_timestamp, 7000);
+        assert_eq!(e.sender_timestamp, Some(8000));
 
         // A byte-less placeholder never blocks the first real token, even when
         // that token's timestamp is older than the placeholder's sender epoch.
@@ -8030,6 +10070,25 @@ mod tests {
         store.remove_prekeys_batch(&[]).await.expect("empty ok");
     }
 
+    #[tokio::test]
+    async fn packed_prekeys_persist_each_record_at_its_id() {
+        let store = create_test_store().await;
+        let batch = PackedPreKeys::new(8, Bytes::from_static(b"abCDEf"), vec![2, 5, 6]).unwrap();
+        store.store_packed_prekeys(batch, false).await.unwrap();
+        assert_eq!(
+            store.load_prekey(8).await.unwrap().as_deref(),
+            Some(&b"ab"[..])
+        );
+        assert_eq!(
+            store.load_prekey(9).await.unwrap().as_deref(),
+            Some(&b"CDE"[..])
+        );
+        assert_eq!(
+            store.load_prekey(10).await.unwrap().as_deref(),
+            Some(&b"f"[..])
+        );
+    }
+
     /// Round-trips the prekey watermarks through the SQLite schema: save with
     /// both counters set, reopen on the same db, load and compare. Exercises
     /// the `2026-06-10-000000_add_first_unupload_pk_id` migration and the
@@ -8144,6 +10203,17 @@ mod tests {
 
         let mut conn = SqliteConnection::establish(":memory:").unwrap();
         conn.run_pending_migrations(MIGRATIONS).unwrap();
+        // Revert migrations newer than the mobile-session-binding migration so
+        // `revert_last_migration` targets `20261105000000` regardless of later
+        // schema additions.
+        while conn
+            .applied_migrations()
+            .unwrap()
+            .iter()
+            .any(|v| v.to_string().as_str() > "20261105000000")
+        {
+            conn.revert_last_migration(MIGRATIONS).unwrap();
+        }
         for id in [141, 142] {
             let mut source = CoreDevice::new();
             if with_mobile && id == 142 {
@@ -8668,9 +10738,9 @@ mod tests {
             .unwrap();
         let action = {
             let mut proto_ = waproto::whatsapp::sync_action_value::StatusPrivacyAction::default();
-            proto_.mode = Some(buffa::EnumValue::Unknown(99));
+            proto_.mode = Some(waproto::protobuf::EnumValue::Unknown(99));
             proto_.user_jid = vec!["120363000000000042@lid".into()];
-            proto_.modes = vec![buffa::EnumValue::Unknown(100)];
+            proto_.modes = vec![waproto::protobuf::EnumValue::Unknown(100)];
             proto_
         };
         apply_command_to_device(&mut device, DeviceCommand::SetStatusPrivacy(action.clone()));
@@ -9391,6 +11461,246 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wasa_app_state_replay_preserves_live_root_after_sqlite_reopen() {
+        use wacore::store::traits::WasaAppStateRevision;
+
+        let db = read_routing_tests::TempDb::new("wasa-replay");
+        let url = db.url();
+        let store = SqliteStore::open(&url).await.unwrap();
+        store.create_new_device().await.unwrap();
+        let bot = "1807055946647697@bot";
+        let sender = "100000010@lid";
+        let app_state = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(12),
+            sender_jid: sender.into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "root-a".into(),
+                secret: MessageSecret::from_bytes([1; 32]),
+                epoch: 1,
+                is_active: true,
+            }],
+        };
+        assert!(
+            store
+                .apply_wasa_root_update(bot, &app_state, 100)
+                .await
+                .unwrap()
+                .accepted
+        );
+        let live = WasaRootUpdate::Live {
+            root_id: "root-b".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([2; 32]),
+            live_ts: 200,
+        };
+        assert!(
+            store
+                .apply_wasa_root_update(bot, &live, 200)
+                .await
+                .unwrap()
+                .accepted
+        );
+        drop(store);
+
+        let store = SqliteStore::open(&url).await.unwrap();
+        let replay = store
+            .apply_wasa_root_update(bot, &app_state, 300)
+            .await
+            .unwrap();
+        assert!(!replay.accepted);
+        assert_eq!(replay.hydrated.state.active.unwrap().root_id, "root-b");
+        assert_eq!(
+            replay
+                .hydrated
+                .active_secret
+                .as_ref()
+                .map(MessageSecret::as_bytes),
+            Some(&[2; 32])
+        );
+        assert!(
+            store
+                .get_msg_secret(bot, sender, "root-b")
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn wasa_active_root_round_trip_sqlite() {
+        let store = create_test_store().await;
+        assert!(store.supports_wasa_active_root());
+        store.create_new_device().await.expect("device row");
+        let bot = "1807055946647697@bot";
+        let fallback_pn = "5511999999999@s.whatsapp.net";
+        let lid = "100000010@lid";
+        assert_eq!(
+            store.get_wasa_active_root_with_secret(bot).await.unwrap(),
+            None
+        );
+
+        // Unrelated prompt secret for the same bot must survive WASA reconciliation.
+        store
+            .put_msg_secrets(vec![MsgSecretEntry::new(
+                &bot.parse().unwrap(),
+                &lid.parse().unwrap(),
+                "PROMPT-SQLITE-1",
+                [0x88; 32],
+                1_900_000_000,
+                100,
+            )])
+            .await
+            .unwrap();
+
+        // Fallback PN write from live distribution must hydrate cleanly later.
+        let live_100 = WasaRootUpdate::Live {
+            root_id: "root-live-100".into(),
+            sender_jid: fallback_pn.into(),
+            secret: MessageSecret::from_bytes([0x11; 32]),
+            live_ts: 100,
+        };
+        let res = store
+            .apply_wasa_root_update(bot, &live_100, 100)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        let hydrated = store
+            .get_wasa_active_root_with_secret(bot)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            hydrated
+                .state
+                .active
+                .as_ref()
+                .map(|a| (a.root_id.as_str(), a.sender_jid.as_str())),
+            Some(("root-live-100", fallback_pn))
+        );
+        assert_eq!(
+            hydrated.active_secret.as_ref().map(|s| s.as_bytes()),
+            Some(&[0x11; 32])
+        );
+
+        // Older/equal live resend must not overwrite.
+        let live_old = WasaRootUpdate::Live {
+            root_id: "root-live-90".into(),
+            sender_jid: lid.into(),
+            secret: MessageSecret::from_bytes([0x12; 32]),
+            live_ts: 90,
+        };
+        assert!(
+            !store
+                .apply_wasa_root_update(bot, &live_old, 101)
+                .await
+                .unwrap()
+                .accepted
+        );
+
+        // AppState epoch=42 supersedes live and preserves live_ts=100.
+        let app_42 = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(42),
+            sender_jid: lid.into(),
+            entries: vec![
+                WasaAppStateRootEntry {
+                    id: "root-app-42".into(),
+                    secret: MessageSecret::from_bytes([0x42; 32]),
+                    epoch: 42,
+                    is_active: true,
+                },
+                WasaAppStateRootEntry {
+                    id: "root-app-inactive".into(),
+                    secret: MessageSecret::from_bytes([0x41; 32]),
+                    epoch: 41,
+                    is_active: false,
+                },
+            ],
+        };
+        let res = store
+            .apply_wasa_root_update(bot, &app_42, 200)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(res.hydrated.state.epoch, Some(42));
+        assert_eq!(res.hydrated.state.live_ts, Some(100));
+        assert!(
+            store
+                .get_msg_secret(bot, fallback_pn, "root-live-100")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Revocation (all inactive) clears active selection while retaining epoch & live_ts,
+        // retires omitted WASA IDs, and leaves unrelated prompt secrets untouched.
+        let revoke = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(43),
+            sender_jid: lid.into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "root-app-42".into(),
+                secret: MessageSecret::from_bytes([0x42; 32]),
+                epoch: 43,
+                is_active: false,
+            }],
+        };
+        let res = store
+            .apply_wasa_root_update(bot, &revoke, 300)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(res.hydrated.state.active, None);
+        assert_eq!(res.hydrated.active_secret, None);
+        assert_eq!(res.hydrated.state.epoch, Some(43));
+        assert_eq!(res.hydrated.state.live_ts, Some(100));
+        assert!(
+            store
+                .get_msg_secret(bot, lid, "root-app-inactive")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_msg_secret(bot, lid, "PROMPT-SQLITE-1")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // After restart (fresh hydration), replayed old live (ts=90) or old AppState (epoch=42)
+        // must be rejected and cannot restore revoked root.
+        let hydrated_after_revoke = store
+            .get_wasa_active_root_with_secret(bot)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hydrated_after_revoke.state.active, None);
+        assert_eq!(hydrated_after_revoke.state.epoch, Some(43));
+        assert_eq!(hydrated_after_revoke.state.live_ts, Some(100));
+        assert!(
+            hydrated_after_revoke
+                .state
+                .history
+                .retired
+                .contains("root-live-100")
+        );
+        assert!(
+            !store
+                .apply_wasa_root_update(bot, &live_old, 301)
+                .await
+                .unwrap()
+                .accepted
+        );
+        assert!(
+            !store
+                .apply_wasa_root_update(bot, &app_42, 302)
+                .await
+                .unwrap()
+                .accepted
+        );
+    }
+
+    #[tokio::test]
     async fn named_secret_read_reports_unknown_and_invalid_persisted_data() {
         let store = create_test_store().await;
         store
@@ -9873,7 +12183,7 @@ mod read_routing_tests {
                 lid: "111@lid".to_string(),
                 phone_number: "559990000002".to_string(),
                 created_at: 1,
-                updated_at: 1,
+                updated_at: 2,
                 learning_source: "test".to_string(),
             })
             .await
@@ -9886,7 +12196,15 @@ mod read_routing_tests {
                 .unwrap()
                 .is_some()
         );
-        assert_eq!(store.get_all_lid_mappings().await.unwrap().len(), 1);
+        let mappings = store.get_all_lid_mappings().await.unwrap();
+        let [mapping] = mappings.as_slice() else {
+            panic!("expected exactly one stored LID-PN mapping");
+        };
+        assert_eq!(mapping.lid, "111@lid");
+        assert_eq!(mapping.phone_number, "559990000002");
+        assert_eq!(mapping.created_at, 1);
+        assert_eq!(mapping.updated_at, 2);
+        assert_eq!(mapping.learning_source, "test");
 
         store.save_base_key(ADDR, "m1", &[1, 2, 3]).await.unwrap();
         assert!(
@@ -10873,7 +13191,11 @@ mod lifecycle_tests {
     /// type. `pragma_table_info` is what makes this track the real schema, so a
     /// column added later is covered without editing the helper.
     fn seed_account_scoped_rows(conn: &mut SqliteConnection, device_id: i32) {
-        for table in ACCOUNT_SCOPED_TABLES {
+        use diesel::connection::SimpleConnection;
+
+        conn.batch_execute(CREATE_LABEL_ENTRIES)
+            .expect("create label entries");
+        for table in account_scoped_tables(conn).expect("account tables") {
             #[derive(QueryableByName)]
             struct Column {
                 #[diesel(sql_type = diesel::sql_types::Text)]
@@ -10929,8 +13251,8 @@ mod lifecycle_tests {
     fn scoped_row_counts(store: &SqliteStore, device_id: i32) -> Vec<(String, i64)> {
         let pool = store.pool.clone();
         let mut conn = pool.get().expect("a connection");
-        ACCOUNT_SCOPED_TABLES
-            .iter()
+        account_scoped_tables(&mut conn)
+            .expect("account tables")
             .map(|table| {
                 #[derive(QueryableByName)]
                 struct Count {
@@ -10944,7 +13266,7 @@ mod lifecycle_tests {
                 .get_result::<Count>(&mut *conn)
                 .unwrap_or_else(|e| panic!("count {table}: {e}"))
                 .n;
-                ((*table).to_string(), n)
+                (table.to_string(), n)
             })
             .collect()
     }
@@ -10967,6 +13289,9 @@ mod lifecycle_tests {
 
         let pool = store.pool.clone();
         let mut conn = pool.get().expect("a connection");
+        use diesel::connection::SimpleConnection;
+        conn.batch_execute(CREATE_LABEL_ENTRIES)
+            .expect("create label entries");
         let found: Vec<TableName> = diesel::sql_query(
             "SELECT m.name AS name FROM sqlite_master AS m \
              WHERE m.type = 'table' \
@@ -10979,9 +13304,9 @@ mod lifecycle_tests {
         .expect("schema scan");
 
         let found: HashSet<String> = found.into_iter().map(|t| t.name).collect();
-        let listed: HashSet<String> = ACCOUNT_SCOPED_TABLES
-            .iter()
-            .map(|t| (*t).to_string())
+        let listed: HashSet<String> = account_scoped_tables(&mut conn)
+            .expect("account tables")
+            .map(str::to_owned)
             .collect();
         assert_eq!(
             found, listed,

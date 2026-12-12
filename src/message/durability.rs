@@ -198,7 +198,7 @@ impl Client {
                                     self.inbound_commit_batch.live_retention.receipt_for(info);
                                 Ok(delivery)
                             })
-                            .collect::<anyhow::Result<Vec<_>>>()
+                            .collect::<Result<Vec<_>, raw_pending::RawPendingError>>()
                     }) {
                         Ok(replay) => replay,
                         Err(error) => {
@@ -258,13 +258,13 @@ mod tests {
             &self,
             _client: Arc<Client>,
             batch: &[InboundMessage],
-        ) -> anyhow::Result<()> {
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             self.messages.fetch_add(batch.len(), Ordering::SeqCst);
             if self.succeed.load(Ordering::SeqCst) {
                 Ok(())
             } else {
-                Err(anyhow::anyhow!("commit failed"))
+                Err("commit failed".into())
             }
         }
     }
@@ -526,8 +526,8 @@ mod tests {
         let mut inner = wa::Message::default();
         inner.conversation = Some("synthetic DSM delivery".into());
         let mut dsm = wa::message::DeviceSentMessage::default();
-        dsm.message = buffa::MessageField::some(inner);
-        message.device_sent_message = buffa::MessageField::some(dsm);
+        dsm.message = waproto::protobuf::MessageField::some(inner);
+        message.device_sent_message = waproto::protobuf::MessageField::some(dsm);
         raw_origin_fixture("raw_dsm", message, true).await;
     }
 
@@ -539,8 +539,8 @@ mod tests {
         protocol.r#type = Some(wa::message::protocol_message::Type::HISTORY_SYNC_NOTIFICATION);
         let mut history = wa::message::HistorySyncNotification::default();
         history.initial_hist_bootstrap_inline_payload = Some(vec![7; 128]);
-        protocol.history_sync_notification = buffa::MessageField::some(history);
-        message.protocol_message = buffa::MessageField::some(protocol);
+        protocol.history_sync_notification = waproto::protobuf::MessageField::some(history);
+        message.protocol_message = waproto::protobuf::MessageField::some(protocol);
         // A peer history notification is detached but rejected by the self-only
         // gate, so this fixture cannot download or acknowledge real history.
         raw_origin_fixture("raw_history", message, false).await;
@@ -558,7 +558,7 @@ mod tests {
             &self,
             _: Arc<Client>,
             batch: &[InboundMessage],
-        ) -> anyhow::Result<()> {
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             self.attempted
                 .lock()
                 .unwrap()
@@ -570,7 +570,7 @@ mod tests {
                         .to_owned()
                 }));
             if !self.succeed.load(Ordering::SeqCst) {
-                return Err(anyhow::anyhow!("synthetic consumer unavailable"));
+                return Err("synthetic consumer unavailable".into());
             }
             self.observed
                 .lock()

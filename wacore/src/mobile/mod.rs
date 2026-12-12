@@ -15,9 +15,9 @@ pub use environment::{
     RegistrationEndpoint, TcpEndpoint,
 };
 pub use registration::{
-    AttemptToken, RegistrationCheckpoint, RegistrationCommitToken, RegistrationError,
-    RegistrationIdentity, RegistrationOperation, RegistrationOutcome, RegistrationPolicy,
-    RegistrationRunId, RegistrationStage, RegistrationWorkflow,
+    AttemptToken, RegistrationCheckpoint, RegistrationCommitToken, RegistrationConsentRequirement,
+    RegistrationError, RegistrationIdentity, RegistrationOperation, RegistrationOutcome,
+    RegistrationPolicy, RegistrationRunId, RegistrationStage, RegistrationWorkflow,
 };
 pub use session::{
     MobileAppVersion, MobileCertificateExpiryPolicy, MobileDevice, MobileLoginOptions,

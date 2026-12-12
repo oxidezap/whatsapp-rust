@@ -73,9 +73,12 @@ Boolean arguments mean `false = InMemoryBackend`, `true = file-backed SQLite`.
   Registration happens before spawn under `bench-harness`, with RAII completion
   on return or cancellation. Empty IQ waiters alone cannot establish this barrier:
   initialization may be unpolled or awaiting SQLite before its next query.
-  Only the explicit production cache sweep and settling are timed. Maintenance
-  rejects pending/new initialization and checks the synthetic wire's initialization
-  IQ count; it never waits for startup inside this timed region. Periodic keepalive
+  Setup also runs one checked maintenance pass, so the lazy per-lock allocations
+  of the first sweep are not timed. Only 256 back-to-back production cache sweeps
+  are timed: a single sweep was mostly simulated cold-cache misses, which follow
+  the runner CPU. Settling and the check that rejects pending/new initialization
+  (including the synthetic wire's initialization IQ count) run when the input is
+  dropped; nothing waits for startup inside this timed region. Periodic keepalive
   and other session-long workers are deliberately not part of the startup barrier.
 * Both use fresh fixtures; graceful shutdown/database cleanup is outside timing.
   Shutdown/database cleanup errors fail the fixture. `AllocProfiler` supplies
@@ -223,3 +226,69 @@ numerator and denominator. This preserves exact half-byte medians for even
 repeat counts without rounding the regression decision through floating point.
 Schema version 3 also records and checks the shared probe's SHA-256. The digest
 covers the driver, allocation counter and lock warmup; mismatched sources fail.
+
+## Cold startup, first DM and SQLite flush
+
+The CodSpeed `cold_startup_to_ready` case starts from fresh memory storage.
+It includes synthetic device provisioning, Noise XX, login, initial offline
+completion and the join of finite startup tasks. It uses a synthetic peer
+without real network latency.
+
+The `first_inbound_dm` case prepares a connected receiver and an encrypted prekey
+message before measurement. The receiver enters with no session for that sender.
+The measured path includes the Noise read loop, Signal session establishment,
+durability hook, plaintext dispatch and the delivery receipt observed on the wire.
+It uses a signed prekey without a one-time key. Both cases use paused Tokio time.
+
+```sh
+cargo bench -p whatsapp-rust --features bench-harness --bench connected_idle -- cold_startup_to_ready
+cargo bench -p whatsapp-rust --features bench-harness --bench connected_idle -- first_inbound_dm
+```
+
+The standalone SQLite probe reports wall-clock microseconds for first DM receive,
+explicit Signal flush, and reopening and reading back the written session. It
+requires the peer session to be absent on disk before the explicit flush, then
+compares the saved record byte for byte after closing the client and reopening
+the database. The probe opens a private file with `synchronous=FULL`. The flush
+time includes scheduling and transaction work alongside the filesystem sync.
+Crash-restart recovery is covered separately by `tests/signal_durability_sqlite.rs`.
+
+```sh
+cargo run --release -p whatsapp-rust --features bench-harness --example sqlite_first_dm
+```
+
+On Linux, collect raw sync syscall timings from a separate trace. Use the
+`first DM Signal flush started` and `first DM Signal flush completed` messages
+to locate calls in that phase. Use the untraced run for elapsed timings.
+
+```sh
+RUST_LOG=whatsapp_rust::bench_support::connected_idle=debug \
+  strace -f -yy -T -s 256 -e trace=write,fsync,fdatasync target/release/examples/sqlite_first_dm
+```
+
+## Server-paced offline replay
+
+`connected_idle::offline_replay` runs 1,527 encrypted 256-byte group texts in
+32 chats with the real reader, durability hook and receipt paths. The fixture
+waits for each client pull request before sending seven full pages and one
+partial terminal page. It checks publication order
+per chat, the three full durable snapshots and the 327-message terminal
+snapshot, and one delivery receipt per message. Memory uses the in-memory
+backend. SQLite uses a fresh file with the standard settings.
+
+The native timing example reports the interval between the first and last
+pull requests, first and last durable publication, and arrival of the final
+receipt. Publication and receipt timestamps start at the preview. The
+request interval includes the seven production 100 ms continuations. Use the
+separate CodSpeed Simulation result for CPU work. The replay releases the
+post-login startup tasks at the end of the backlog, so the simulation also
+includes that ready transition and its initialization work. Divide its total by eight
+for the mean work per requested page, including the partial page.
+
+```sh
+cargo run --release --example offline_replay_timing \
+  --features bench-harness,sqlite-storage-bundled -- sqlite
+cargo codspeed build -m simulation -p whatsapp-rust \
+  --features bench-harness,sqlite-storage-bundled --bench connected_idle
+cargo codspeed run -p whatsapp-rust --bench connected_idle -- offline_replay
+```

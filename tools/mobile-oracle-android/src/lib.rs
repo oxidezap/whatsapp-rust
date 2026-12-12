@@ -15,7 +15,22 @@ use std::{
     path::Path,
 };
 
+mod client_payload;
 mod scenarios;
+
+const CONFIGURATION_LIMIT: usize = 64 * 1024;
+
+fn read_configuration(reader: impl Read) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(CONFIGURATION_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= CONFIGURATION_LIMIT,
+        "configuration size budget"
+    );
+    Ok(bytes)
+}
 
 fn digest(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
@@ -25,12 +40,14 @@ fn hash_file(path: &Path, limit: u64) -> Result<String> {
         path.is_file() && path.metadata()?.len() <= limit,
         "file budget"
     );
-    let mut file = File::open(path)?;
+    hash_reader(File::open(path)?, limit)
+}
+fn hash_reader(mut reader: impl Read, limit: u64) -> Result<String> {
     let mut h = Sha256::new();
     let mut bytes = [0u8; 16384];
     let mut total = 0;
     loop {
-        let n = file.read(&mut bytes)?;
+        let n = reader.read(&mut bytes)?;
         if n == 0 {
             break;
         }
@@ -176,8 +193,8 @@ fn run(env: &mut Env<'_>, args: JObjectArray<'_, JString<'_>>) -> Result<Value> 
     );
     let path = args.get_element(env, 0)?.try_to_string(env)?;
     let path = private_path(&path)?;
-    ensure!(path.metadata()?.len() <= 65536, "configuration size budget");
-    let config: Value = serde_json::from_slice(&std::fs::read(path)?)?;
+    let config_bytes = read_configuration(File::open(path)?)?;
+    let config: Value = serde_json::from_slice(&config_bytes)?;
     let scenario = required(&config, "scenario")?;
     let mut calls = Calls { env };
     let vm_key = calls.s("java.vm.name")?;
@@ -210,6 +227,7 @@ fn run(env: &mut Env<'_>, args: JObjectArray<'_, JString<'_>>) -> Result<Value> 
         "decompress" => scenarios::superpack(&mut calls, &config, true)?,
         "curve" => scenarios::curve(&mut calls, &config)?,
         "form" => scenarios::form(&mut calls, &apk)?,
+        "client-payload" => client_payload::run(&mut calls, &config, &apk)?,
         _ => bail!("unknown offline scenario"),
     };
     if scenario == "crypto" {
@@ -228,6 +246,8 @@ fn run(env: &mut Env<'_>, args: JObjectArray<'_, JString<'_>>) -> Result<Value> 
         report["dex_sha256"] = json!(hex::encode(h.finalize()));
     }
     report["driver"] = json!("rust_jni");
+    report["apk_sha256"] = json!(required(&config, "apk_sha256")?);
+    report["configuration_sha256"] = json!(digest(&config_bytes));
     report["schema_version"] = json!(1);
     report["stubs"] = json!([]);
     report["application_lifecycle"] = json!("not_run");
@@ -276,5 +296,20 @@ impl std::error::Error for NativeError {}
 impl From<jni::errors::Error> for NativeError {
     fn from(error: jni::errors::Error) -> Self {
         Self(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configuration_read_enforces_the_limit_on_consumed_bytes() {
+        let exact = vec![b' '; CONFIGURATION_LIMIT];
+        assert_eq!(read_configuration(exact.as_slice()).unwrap(), exact);
+        let mut over = std::io::Cursor::new(vec![b' '; CONFIGURATION_LIMIT + 32]);
+        assert!(read_configuration(&mut over).is_err());
+        assert_eq!(over.position(), CONFIGURATION_LIMIT as u64 + 1);
+        assert!(read_configuration(std::io::repeat(b' ')).is_err());
     }
 }

@@ -16,8 +16,10 @@ permissions:
   id-token: write # for OpenID Connect authentication with CodSpeed
 
 concurrency:
-  group: codspeed-${{ github.head_ref || github.run_id }}
-  cancel-in-progress: true
+  # Let an active push publish a baseline while newer pushes replace the pending run.
+  # Manual backtests stay independent.
+  group: codspeed-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: never
@@ -52,41 +54,56 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.0
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-connected-retention
+          incremental: 'false'
+          save-on-pull-request: 'true'
+      - name: Check connected retention inputs
+        id: inputs
+        env:
+          BASE_REVISION: ${{ github.event.pull_request.base.sha }}
+          HEAD_REVISION: ${{ github.event.pull_request.head.sha }}
+        run: mbx xt ci workflow connected-retention-inputs
       - uses: taiki-e/install-action@v2
+        if: steps.inputs.outputs.measure == 'true'
         with:
           tool: protoc@${{ env.PROTOC_VERSION }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: connected-retention
-          cache-targets: "true"
       - name: Build library revisions with a shared measurement harness
+        if: steps.inputs.outputs.measure == 'true'
         env:
           BASE_REVISION: ${{ github.event.pull_request.base.sha }}
           HEAD_REVISION: ${{ github.event.pull_request.head.sha }}
         run: |
           mkdir -p .retention-out/results/harness/connected_idle .retention-out/results/harness/fixture
-          cargo build --locked -p whatsapp-xtask
+          mbx build --locked -p whatsapp-xtask
           cp target/debug/whatsapp-xtask .retention-out/compare
           cp examples/connected_idle.rs .retention-out/results/harness/
           cp examples/connected_idle/allocator.rs examples/connected_idle/process_locks.rs .retention-out/results/harness/connected_idle/
-          cp src/bench_support.rs src/bench_support/connected_idle.rs src/bench_support/connected_idle/util.rs .retention-out/results/harness/fixture/
+          cp src/bench_support.rs src/bench_support/connected_idle.rs src/bench_support/connected_idle/{util,ping_pong,offline_replay}.rs .retention-out/results/harness/fixture/
           git checkout --detach "$BASE_REVISION"
           cp .retention-out/results/harness/connected_idle.rs examples/connected_idle.rs
           cp .retention-out/results/harness/connected_idle/*.rs examples/connected_idle/
           cp .retention-out/results/harness/fixture/bench_support.rs src/bench_support.rs
           cp .retention-out/results/harness/fixture/connected_idle.rs src/bench_support/connected_idle.rs
-          cp .retention-out/results/harness/fixture/util.rs src/bench_support/connected_idle/util.rs
+          cp .retention-out/results/harness/fixture/{util,ping_pong,offline_replay}.rs src/bench_support/connected_idle/
+          .retention-out/compare ci adapt-retention-harness
           cargo add -p whatsapp-rust --dev --target 'cfg(not(target_arch = "wasm32"))' parking_lot@=0.13.0
           cargo add -p whatsapp-rust --dev --target 'cfg(not(target_arch = "wasm32"))' --rename parking_lot_012 parking_lot@=0.12.5
-          git diff -- Cargo.toml Cargo.lock examples/connected_idle.rs examples/connected_idle/allocator.rs examples/connected_idle/process_locks.rs src/bench_support.rs src/bench_support/connected_idle.rs src/bench_support/connected_idle/util.rs > .retention-out/results/base-harness.patch
-          cargo build --locked --release -p whatsapp-rust --no-default-features --features bench-harness,sqlite-storage-bundled --example connected_idle
+          git diff -- Cargo.toml Cargo.lock examples/connected_idle.rs examples/connected_idle/allocator.rs examples/connected_idle/process_locks.rs src/http.rs src/transport.rs src/types/durability_hook.rs src/bench_support.rs src/bench_support/connected_idle.rs src/bench_support/connected_idle/{util,ping_pong,offline_replay}.rs > .retention-out/results/base-harness.patch
+          if ! git ls-files --error-unmatch -- src/bench_support/connected_idle/offline_replay.rs >/dev/null 2>&1; then
+            git diff --no-index -- /dev/null src/bench_support/connected_idle/offline_replay.rs >> .retention-out/results/base-harness.patch || test "$?" -eq 1
+          fi
+          mbx build --locked --release -p whatsapp-rust --no-default-features --features bench-harness,sqlite-storage-bundled --example connected_idle
           cp target/release/examples/connected_idle .retention-out/base
-          git restore -- Cargo.toml Cargo.lock examples/connected_idle.rs examples/connected_idle src/bench_support.rs src/bench_support/connected_idle.rs src/bench_support/connected_idle/util.rs
-          git clean -f -- examples/connected_idle/process_locks.rs
+          git restore -- Cargo.toml Cargo.lock examples/connected_idle.rs examples/connected_idle src/http.rs src/transport.rs src/types/durability_hook.rs src/bench_support.rs src/bench_support/connected_idle.rs src/bench_support/connected_idle
+          git clean -f -- examples/connected_idle/process_locks.rs src/bench_support/connected_idle/{ping_pong,offline_replay}.rs
           git checkout --detach "$HEAD_REVISION"
-          cargo build --locked --release -p whatsapp-rust --no-default-features --features bench-harness,sqlite-storage-bundled --example connected_idle
+          mbx build --locked --release -p whatsapp-rust --no-default-features --features bench-harness,sqlite-storage-bundled --example connected_idle
           cp target/release/examples/connected_idle .retention-out/head
       - name: Compare connected requested heap on the same host
+        if: steps.inputs.outputs.measure == 'true'
         env:
           BASE_REVISION: ${{ github.event.pull_request.base.sha }}
           HEAD_REVISION: ${{ github.event.pull_request.head.sha }}
@@ -98,7 +115,7 @@ jobs:
           --head-revision "$HEAD_REVISION"
           --repeats 3 --out-dir .retention-out/results
       - name: Preserve retention measurements and failures
-        if: always()
+        if: ${{ always() && steps.inputs.outputs.measure == 'true' }}
         uses: actions/upload-artifact@v7
         with:
           name: connected-retention
@@ -108,9 +125,10 @@ jobs:
   benchmarks:
     name: Run CodSpeed benchmarks (${{ matrix.shard.name }})
     runs-on: ubuntu-24.04
-    # The SDK shard needs headroom for a full build, measurement and result
-    # upload. Keep bounded jobs so infrastructure stalls cannot run indefinitely.
-    timeout-minutes: ${{ matrix.shard.client && 50 || 25 }}
+    # Shards need sufficient headroom for full build, measurement under Valgrind,
+    # and result upload. The client and core shards compile heavy benchmarks and run
+    # VoIP/MLow/Signal under emulation. Bounded jobs ensure infrastructure stalls cannot run indefinitely.
+    timeout-minutes: ${{ (matrix.shard.client || matrix.shard.name == 'core') && 50 || 35 }}
     strategy:
       # One shard failing must not cancel the other: CodSpeed merges shards
       # into a single run, and a cancelled shard leaves it incomplete.
@@ -136,33 +154,14 @@ jobs:
             features: --features wacore-libsignal/legacy-session-interop,wacore-libsignal/bench-internals
           # The client crate's own benchmarks. Its fixture needs crate-private
           # internals a bench target cannot otherwise reach, so it builds with
-          # the non-default `bench-harness` feature. Dedicated shards rather than a
-          # third package on an existing one: this is the only package that compiles
-          # the full client dependency tree (Diesel/SQLite, rustls, tokio), so
-          # folding it in would serialize that build behind benchmarks that do
-          # not need it. Partition Cargo's complete target inventory so new
-          # benchmarks remain covered without increasing per-runner memory use.
-          # Unlike `integration-benchmarks` below it needs no mock
-          # server — the fixture drives the send path over a sink transport.
-          # `features` is separate from `packages` because only
-          # `cargo codspeed build` accepts it — `cargo codspeed run` rejects
-          # `--features` outright ("unexpected argument"), since by then the
-          # benchmark binaries are already built and it only selects among them.
-          - name: client-0
+          # the non-default `bench-harness` feature. Keep the full client
+          # build on one runner so the benchmarks share their dependency
+          # artifacts. The integration job still owns the mock-server setup.
+          - name: client
             client: true
-            index: 0
             packages: -p whatsapp-rust
             features: --features bench-harness
-            # A successful SDK build peaked above 12 GiB RSS on a 15 GiB runner.
-            # Serialize its thin-LTO compiler/linker processes to leave memory
-            # headroom without changing codegen or the benchmark workloads.
-            build_flags: --jobs 1
-          - name: client-1
-            client: true
-            index: 1
-            packages: -p whatsapp-rust
-            features: --features bench-harness
-            build_flags: --jobs 1
+            build_flags: --jobs 2
     steps:
       - uses: actions/checkout@v7
         with:
@@ -172,6 +171,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.0
+
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-codspeed-${{ matrix.shard.name }}
+          incremental: 'false'
+          wrap-cargo: 'true'
+          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
 
       # The CodSpeed runner installs its patched valgrind with a bare
       # `apt-get update && apt-get install`, and it buffers that command's
@@ -201,7 +208,7 @@ jobs:
       # image's own package lists, and only a miss on both refreshes them.
       - name: Key the libc6-dbg cache on the installed libc6
         id: libc6
-        run: cargo xt ci workflow libc-version
+        run: mbx xt ci workflow libc-version
 
       # libc6-dbg must match libc6 exactly, so the installed libc6 version is
       # the cache key: it hits while the package is valid and misses the moment
@@ -215,28 +222,18 @@ jobs:
       - name: Bound apt and pre-install libc6-dbg
         env:
           LIBC6_VERSION: ${{ steps.libc6.outputs.version }}
-        run: cargo xt ci workflow install-libc-debug
+        run: mbx xt ci workflow install-libc-debug
       - name: Install tools (protoc, cargo-codspeed)
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-codspeed@5.0.2
 
-      - name: Cache instrumented Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: ${{ runner.os }}-cargo-codspeed-${{ matrix.shard.name }}
-          # Compilation dominates these jobs. Keep dependencies and build
-          # scripts as well as registry downloads; each shard has its own key.
-          cache-targets: "true"
-
       # simulation and memory share the same instrumented build, so one
       # build covers both instruments.
-      - name: Partition all client benchmark targets
+      - name: Select all client benchmark targets
         if: matrix.shard.client
         id: targets
-        env:
-          SHARD_INDEX: ${{ matrix.shard.index }}
-        run: cargo xt ci workflow codspeed-targets --shard "$SHARD_INDEX" --shards 2
+        run: mbx xt ci workflow codspeed-targets --shard 0 --shards 1
 
       - name: Build the benchmark targets
         env:
@@ -248,9 +245,10 @@ jobs:
           nproc
           free -h
           df -h /
+          read -r -a build_args <<< "$SHARD_PACKAGES $SHARD_FEATURES $SHARD_BUILD_FLAGS $SHARD_TARGETS"
           /usr/bin/time -v -o "$RUNNER_TEMP/benchmark-build.txt" \
             cargo codspeed build --locked -m simulation -m memory \
-            $SHARD_PACKAGES $SHARD_FEATURES $SHARD_BUILD_FLAGS $SHARD_TARGETS
+            "${build_args[@]}"
       - name: Preserve benchmark build resource usage
         if: always()
         uses: actions/upload-artifact@v7
@@ -270,14 +268,15 @@ jobs:
       # this action, and read the PR right after the bump against the new
       # baseline, not the old one. `cycle-estimation: false` reverts it.
       - name: Run the benchmarks
-        uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f # v5.6.3
+        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
         env:
+          MBX_DISABLE: "1"
           SHARD_PACKAGES: ${{ matrix.shard.packages }}
           SHARD_TARGETS: ${{ steps.targets.outputs.args }}
         with:
           mode: simulation,memory
-          runner-version: "5.4.2"
-          # v5.4 defaults; keep allocation stacks and RSS explicit. RSS requires
+          runner-version: "5.8.0"
+          # Keep allocation stacks and RSS explicit. RSS requires
           # Linux >= 6.8 and is distinct from peak allocated heap memory.
           disable-memory-capture-stack: "false"
           disable-memory-track-physical: "false"
@@ -313,7 +312,7 @@ jobs:
         # pollutes the CodSpeed baseline. Same freeze rationale as the malloc
         # thresholds above. Generated from .github/bartender-image.txt by
         # cargo xt ci sync-bartender-image.
-        image: ghcr.io/whiskeysockets-devtools/bartender@sha256:56cbabbc2bba22a3306bfdf7bf02f0fbd6041483a7cac8b0c6217ac4cfa58f75
+        image: ghcr.io/whiskeysockets-devtools/bartender@sha256:091d3aa86e0f0dfa5f8d9e02211e267352ff9690a33685b88240606a97606d0d
         credentials:
           username: ${{ github.actor }}
           password: ${{ secrets.BARTENDER_GHCR_TOKEN }}
@@ -331,6 +330,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.100.0
+
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-codspeed-integration
+          incremental: 'false'
+          wrap-cargo: 'true'
+          save-on-workflow-dispatch: ${{ github.ref == 'refs/heads/main' }}
 
       # The CodSpeed runner installs its patched valgrind with a bare
       # `apt-get update && apt-get install`, and it buffers that command's
@@ -360,7 +367,7 @@ jobs:
       # image's own package lists, and only a miss on both refreshes them.
       - name: Key the libc6-dbg cache on the installed libc6
         id: libc6
-        run: cargo xt ci workflow libc-version
+        run: mbx xt ci workflow libc-version
 
       # libc6-dbg must match libc6 exactly, so the installed libc6 version is
       # the cache key: it hits while the package is valid and misses the moment
@@ -374,20 +381,14 @@ jobs:
       - name: Bound apt and pre-install libc6-dbg
         env:
           LIBC6_VERSION: ${{ steps.libc6.outputs.version }}
-        run: cargo xt ci workflow install-libc-debug
+        run: mbx xt ci workflow install-libc-debug
       - name: Install tools (protoc, cargo-codspeed)
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-codspeed@5.0.2
 
-      - name: Cache instrumented Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          prefix-key: ${{ runner.os }}-cargo-codspeed-integration
-          cache-targets: "true"
-
       - name: Wait for mock server
-        run: cargo xt ci workflow wait-for-mock
+        run: mbx xt ci workflow wait-for-mock
       # Integration benches run only the simulation (instruction-count)
       # instrument, NOT memory. send_and_receive drives a live async round-trip,
       # whose in-flight pipeline buffers (TLS/websocket/noise/decrypt/dispatch)
@@ -404,11 +405,12 @@ jobs:
       # workspace default-member, so a bare `cargo codspeed run` discovers no
       # benchmarks for it ("No benchmarks found for the simulation mode").
       - name: Run the benchmarks
-        uses: CodSpeedHQ/action@af75f77f17a054769abefaa42fe8dc2975469b5f # v5.6.3
+        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
         env:
+          MBX_DISABLE: "1"
           MOCK_SERVER_URL: "wss://127.0.0.1:8080/ws/chat"
           RUST_LOG: warn
         with:
           mode: simulation
-          runner-version: "5.4.2"
+          runner-version: "5.8.0"
           run: cargo codspeed run -p bench-integration

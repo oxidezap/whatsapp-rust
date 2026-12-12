@@ -1,3 +1,4 @@
+use crate::error::NoiseError;
 use bytes::{Buf, Bytes, BytesMut};
 use log::trace;
 
@@ -50,7 +51,7 @@ pub fn encode_frame_into(
     payload: &[u8],
     header: Option<&[u8]>,
     out: &mut impl FrameBuf,
-) -> Result<(), anyhow::Error> {
+) -> Result<(), NoiseError> {
     out.clear();
     append_frame_into(payload, header, out)
 }
@@ -69,13 +70,12 @@ pub fn append_frame_header_into(
     payload_len: usize,
     header: Option<&[u8]>,
     out: &mut impl FrameBuf,
-) -> Result<(), anyhow::Error> {
+) -> Result<(), NoiseError> {
     if payload_len >= FRAME_MAX_SIZE {
-        return Err(anyhow::anyhow!(
-            "Frame is too large (max: {}, got: {})",
-            FRAME_MAX_SIZE,
-            payload_len
-        ));
+        return Err(NoiseError::FrameTooLarge {
+            max: FRAME_MAX_SIZE,
+            got: payload_len,
+        });
     }
 
     let header_len = header.map(|h| h.len()).unwrap_or(0);
@@ -101,7 +101,7 @@ pub fn append_frame_into(
     payload: &[u8],
     header: Option<&[u8]>,
     out: &mut impl FrameBuf,
-) -> Result<(), anyhow::Error> {
+) -> Result<(), NoiseError> {
     append_frame_header_into(payload.len(), header, out)?;
     out.extend_from_slice(payload);
 
@@ -110,7 +110,7 @@ pub fn append_frame_into(
 
 /// Encodes a payload into a WhatsApp frame with length prefix.
 /// For performance-critical paths, prefer `encode_frame_into`.
-pub fn encode_frame(payload: &[u8], header: Option<&[u8]>) -> Result<Vec<u8>, anyhow::Error> {
+pub fn encode_frame(payload: &[u8], header: Option<&[u8]>) -> Result<Vec<u8>, NoiseError> {
     let header_len = header.map(|h| h.len()).unwrap_or(0);
     let prefix_len = header_len + FRAME_LENGTH_SIZE;
     let mut data = Vec::with_capacity(prefix_len + payload.len());
@@ -243,20 +243,27 @@ impl FrameDecoder {
         }
     }
 
-    pub fn decode_frame(&mut self) -> Option<BytesMut> {
+    /// Declared payload length once the complete prefix has arrived.
+    /// Callers with a narrower protocol budget can reject it before reassembly.
+    pub fn pending_frame_len(&self) -> Option<usize> {
         if self.buffer.len() < FRAME_LENGTH_SIZE {
             return None;
         }
+        Some(
+            ((self.buffer[0] as usize) << 16)
+                | ((self.buffer[1] as usize) << 8)
+                | (self.buffer[2] as usize),
+        )
+    }
 
+    pub fn decode_frame(&mut self) -> Option<BytesMut> {
         // The 3-byte length caps frame_len at 0xFFFFFF (= FRAME_MAX_SIZE - 1), so an
         // oversize read is structurally impossible; the size limit is enforced on
         // send (encode_frame_into) and WA Web's convertBufferedToFrames likewise
         // trusts the decoded length. A previous `frame_len > FRAME_MAX_SIZE` branch
         // here was dead, and its handling (advancing only the 3 length bytes, leaving
         // the payload to be misread as the next length) would have desynced the stream.
-        let frame_len = ((self.buffer[0] as usize) << 16)
-            | ((self.buffer[1] as usize) << 8)
-            | (self.buffer[2] as usize);
+        let frame_len = self.pending_frame_len()?;
 
         if self.buffer.len() < FRAME_LENGTH_SIZE + frame_len {
             // The length prefix is known before the payload is, so a large frame
@@ -300,6 +307,16 @@ impl FrameDecoder {
         self.buffer.len()
     }
 
+    /// Drains the buffered bytes waiting for more data, leaving the decoder empty.
+    ///
+    /// For handing bytes that arrived behind a consumed frame to the next
+    /// owner of the stream, so a frame coalesced into the same read is not
+    /// lost when this decoder is dropped.
+    pub fn take_buffered(&mut self) -> Bytes {
+        self.grew_oversized = false;
+        std::mem::take(&mut self.buffer).freeze()
+    }
+
     /// Clears the internal buffer.
     pub fn clear(&mut self) {
         self.buffer.clear();
@@ -316,6 +333,22 @@ impl Default for FrameDecoder {
 mod tests {
     use super::*;
     use crate::state::NoiseCipher;
+
+    #[test]
+    fn declared_length_tracks_fragmented_and_coalesced_frames_without_consuming() {
+        let mut decoder = FrameDecoder::new();
+        decoder.feed(&[0, 0]);
+        assert_eq!(decoder.pending_frame_len(), None);
+        decoder.feed(&[3, b'a', b'b']);
+        assert_eq!(decoder.pending_frame_len(), Some(3));
+        assert!(decoder.decode_frame().is_none());
+        assert_eq!(decoder.buffered_len(), 5);
+        decoder.feed(&[b'c', 0, 0, 0]);
+        assert_eq!(decoder.decode_frame().unwrap().as_ref(), b"abc");
+        assert_eq!(decoder.pending_frame_len(), Some(0));
+        assert!(decoder.decode_frame().unwrap().is_empty());
+        assert_eq!(decoder.pending_frame_len(), None);
+    }
 
     #[test]
     fn idle_burst_detaches_a_small_read_from_the_old_buffer() {
@@ -373,6 +406,26 @@ mod tests {
         assert_eq!(decoder.decode_frame().unwrap().as_ref(), b"suffix");
         decoder.feed(&[0]);
         assert!(decoder.capacity_for_test() <= CHUNK_SIZE);
+    }
+
+    #[test]
+    fn take_buffered_returns_bytes_behind_the_consumed_frame() {
+        let mut decoder = FrameDecoder::new();
+        let second = encode_frame(&[0xCC, 0xDD, 0xEE], None).expect("encode");
+        let mut wire = encode_frame(&[0xAA, 0xBB], None).expect("encode");
+        wire.extend_from_slice(&second);
+
+        decoder.feed(&wire);
+        assert_eq!(decoder.decode_frame().unwrap().as_ref(), &[0xAA, 0xBB]);
+
+        let buffered = decoder.take_buffered();
+        assert_eq!(buffered.as_ref(), second.as_slice());
+        assert_eq!(decoder.buffered_len(), 0);
+
+        // The drained bytes are a whole frame for the next decoder.
+        let mut next = FrameDecoder::new();
+        next.feed(&buffered);
+        assert_eq!(next.decode_frame().unwrap().as_ref(), &[0xCC, 0xDD, 0xEE]);
     }
 
     #[test]

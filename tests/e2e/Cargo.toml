@@ -17,6 +17,7 @@ async-channel = { workspace = true }
 dhat = { version = "0.3", optional = true }
 futures = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+ureq = { version = "3.3", default-features = false }
 uuid = { workspace = true, features = ["v4"] }
 wacore = { path = "../../wacore", features = ["test-util"] }
 wacore-binary = { path = "../../wacore/binary" }
@@ -35,7 +36,6 @@ whatsapp-rust-ureq-http-client = { path = "../../http_clients/ureq-client", feat
 ] }
 
 [dev-dependencies]
-buffa = { workspace = true }
 env_logger = { workspace = true }
 hex = { workspace = true }
 log = { workspace = true }

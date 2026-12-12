@@ -3,6 +3,7 @@ use super::error::{Result, message_error};
 use super::records::SessionMatch;
 use super::*;
 use crate::engine::{self as engine, RandomSource};
+use std::sync::Arc;
 pub(crate) struct RandomAdapter<'a, R>(pub &'a mut R);
 impl<R: rand::Rng + rand::CryptoRng> RandomSource for RandomAdapter<'_, R> {
     fn fill(&mut self, out: &mut [u8]) -> engine::Result<()> {
@@ -19,21 +20,81 @@ impl RandomSource for NoRandomSource {
 pub struct DecryptionResult {
     pub plaintext: Vec<u8>,
     pub consumed_prekey_id: Option<PreKeyId>,
+    /// The Kyber prekey a new PQXDH session used, including last-resort keys.
+    pub used_kyber_prekey_id: Option<KyberPreKeyId>,
     pub identity_change: IdentityChange,
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+pub type PairwiseEncryptGuard<'a> = &'a (dyn Fn() -> Result<()> + Sync);
+#[cfg(target_arch = "wasm32")]
+pub type PairwiseEncryptGuard<'a> = &'a dyn Fn() -> Result<()>;
+/// What receiving a message consumes from the prekey stores, plus the PQ
+/// identity preparation a Kyber-bearing message carries.
+struct ReceivedSessionCommit {
+    consumed_prekey: Option<PreKeyId>,
+    consumed_kyber: Option<KyberPreKeyId>,
+    pq_identity: Option<PqIdentityAttempt>,
+}
+
 // Shared by ordinary and prekey receives, independently of the crypto provider.
 // Keep this storage transition out of their otherwise specialized state machines.
 #[inline(never)]
 async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore + ?Sized>(
-    mut checkout: SessionCheckout<'_, S>,
+    checkout: &mut SessionCheckout<'_, S>,
     candidate: SessionRecord,
     address: &ProtocolAddress,
     identities: &mut I,
-    consumed_prekey: Option<PreKeyId>,
+    commit: ReceivedSessionCommit,
+    plaintext: &[u8],
 ) -> Result<IdentityChange> {
+    let ReceivedSessionCommit {
+        consumed_prekey,
+        consumed_kyber,
+        pq_identity,
+    } = commit;
+    if let Some(attempt) = pq_identity {
+        let remote = check_received_identity(&candidate, address, identities).await?;
+        let publication = prepare_pq_identity(identities, attempt, address, remote).await?;
+        if let Some(commit) = checkout.receive_plaintext_commit() {
+            commit.commit_plaintext(plaintext).await?;
+        }
+        *checkout.record_mut() = candidate;
+        checkout
+            .commit_received_with_kyber(consumed_prekey, consumed_kyber)
+            .await?;
+        return Ok(publication.committed());
+    }
+    let change = accept_received_identity(&candidate, address, identities).await?;
+    if let Some(commit) = checkout.receive_plaintext_commit() {
+        commit.commit_plaintext(plaintext).await?;
+    }
+    // The original session remains recoverable until the identity step succeeds.
+    *checkout.record_mut() = candidate;
+    checkout
+        .commit_received_with_kyber(consumed_prekey, consumed_kyber)
+        .await?;
+    Ok(change)
+}
+
+#[inline(never)]
+async fn accept_received_identity<I: IdentityKeyStore + ?Sized>(
+    record: &SessionRecord,
+    address: &ProtocolAddress,
+    identities: &mut I,
+) -> Result<IdentityChange> {
+    let remote = check_received_identity(record, address, identities).await?;
+    save_identity(identities, address, &remote).await
+}
+
+async fn check_received_identity<I: IdentityKeyStore + ?Sized>(
+    record: &SessionRecord,
+    address: &ProtocolAddress,
+    identities: &mut I,
+) -> Result<IdentityKey> {
     // Authentication selects the session, including an archive-only record.
     // Its identity governs trust and the identity row update.
-    let remote = candidate
+    let remote = record
         .session_state()
         .ok_or_else(|| SignalProtocolError::SessionNotFound(address.clone().into()))?
         .remote_identity_key()?
@@ -43,11 +104,73 @@ async fn commit_received_session<S: SessionStore + ?Sized, I: IdentityKeyStore +
             address.clone().into(),
         ));
     }
-    let change = save_identity(identities, address, &remote).await?;
-    // The original session remains recoverable until the identity step succeeds.
-    *checkout.record_mut() = candidate;
-    checkout.commit_received(consumed_prekey).await?;
-    Ok(change)
+    Ok(remote)
+}
+
+#[derive(Clone)]
+struct PqIdentityAttempt {
+    pending: Arc<PqIdentityChanges>,
+    generation: u64,
+}
+
+impl PqIdentityAttempt {
+    /// Surface a change retained by an earlier failed attempt at this
+    /// address, when this decrypt authenticated the same identity.
+    fn surface_pending(
+        &self,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+    ) -> Option<IdentityChange> {
+        self.pending
+            .take_pending(self.generation, address, identity)
+    }
+
+    fn discard_pending(&self, address: &ProtocolAddress) {
+        self.pending.discard_pending(self.generation, address);
+    }
+
+    fn capture<I: IdentityKeyStore + ?Sized>(identities: &I) -> Option<Self> {
+        let pending = identities.pq_identity_changes()?;
+        let generation = pending.generation();
+        Some(Self {
+            pending,
+            generation,
+        })
+    }
+
+    /// Surface-only capture: never initializes a tracker that existing
+    /// traffic has no pending change in.
+    fn capture_existing<I: IdentityKeyStore + ?Sized>(identities: &I) -> Option<Self> {
+        let pending = identities.pq_identity_changes_existing()?;
+        let generation = pending.generation();
+        Some(Self {
+            pending,
+            generation,
+        })
+    }
+
+    fn unsupported() -> SignalProtocolError {
+        SignalProtocolError::InvalidState(
+            "PQ identity publication",
+            "identity store requires PQ change recovery".into(),
+        )
+    }
+}
+
+async fn prepare_pq_identity<'a, I: IdentityKeyStore + ?Sized>(
+    identities: &mut I,
+    attempt: PqIdentityAttempt,
+    address: &'a ProtocolAddress,
+    remote: IdentityKey,
+) -> Result<PqIdentityPublication<'a>> {
+    let mut publication = attempt
+        .pending
+        .reserve(attempt.generation, address, remote)?;
+    let change = identities
+        .save_identity_for_new_pq_session(address, &remote, attempt.generation)
+        .await?;
+    publication.record_change(change);
+    Ok(publication)
 }
 pub async fn process_prekey_bundle<
     S: SessionStore + ?Sized,
@@ -90,6 +213,9 @@ pub async fn process_prekey_bundle<
             .pre_key
             .as_ref()
             .map(|(id, key)| (id.0, *key.public_key_bytes())),
+        // A bundle with a Kyber prekey builds a PQXDH (v4) session. Callers
+        // that want a classic session pass `without_kyber_pre_key()`.
+        remote_kyber_pre_key: bundle.kyber.clone(),
         base_key: raw_pair(&base),
     };
     let mut random = RandomAdapter(rng);
@@ -102,6 +228,10 @@ pub async fn process_prekey_bundle<
                 error.into()
             }
         })?;
+    let pq_identity = bundle
+        .has_kyber_pre_key()
+        .then(|| PqIdentityAttempt::capture(identities).ok_or_else(PqIdentityAttempt::unsupported))
+        .transpose()?;
     let mut checkout = SessionCheckout::load_or_fresh(sessions, address).await?;
     let mut candidate = checkout.record().clone();
     candidate.operate(|record| {
@@ -109,6 +239,13 @@ pub async fn process_prekey_bundle<
         record.install(state);
         Ok(())
     })?;
+    if let Some(attempt) = pq_identity {
+        let publication =
+            prepare_pq_identity(identities, attempt, address, bundle.identity).await?;
+        *checkout.record_mut() = candidate;
+        checkout.commit().await?;
+        return Ok(publication.committed());
+    }
     let change = save_identity(identities, address, &bundle.identity).await?;
     *checkout.record_mut() = candidate;
     checkout.commit().await?;
@@ -120,13 +257,12 @@ pub async fn message_encrypt<S: SessionStore + ?Sized, I: IdentityKeyStore + ?Si
     sessions: &mut S,
     identities: &mut I,
 ) -> Result<CiphertextMessage> {
-    message_encrypt_using(
-        engine::RustCrypto,
+    message_encrypt_with_provider(
+        &crate::crypto::RustCryptoProvider,
         plaintext,
         address,
         sessions,
         identities,
-        parse_encrypted_message,
     )
     .await
 }
@@ -143,11 +279,12 @@ pub async fn message_encrypt_with_provider<
     identities: &mut I,
 ) -> Result<CiphertextMessage> {
     message_encrypt_using(
-        crate::crypto::ProviderCrypto::new(provider),
+        provider,
         plaintext,
         address,
         sessions,
         identities,
+        None,
         parse_encrypted_message,
     )
     .await
@@ -171,13 +308,12 @@ pub async fn message_encrypt_serialized<S: SessionStore + ?Sized, I: IdentityKey
     sessions: &mut S,
     identities: &mut I,
 ) -> Result<SerializedCiphertext> {
-    message_encrypt_using(
-        engine::RustCrypto,
+    message_encrypt_serialized_with_provider(
+        &crate::crypto::RustCryptoProvider,
         plaintext,
         address,
         sessions,
         identities,
-        SerializedCiphertext::from_pairwise,
     )
     .await
 }
@@ -193,29 +329,50 @@ pub async fn message_encrypt_serialized_with_provider<
     identities: &mut I,
 ) -> Result<SerializedCiphertext> {
     message_encrypt_using(
-        crate::crypto::ProviderCrypto::new(provider),
+        provider,
         plaintext,
         address,
         sessions,
         identities,
+        None,
+        SerializedCiphertext::from_pairwise,
+    )
+    .await
+}
+
+/// Check authorization after the store awaits and before advancing the sender chain.
+pub async fn message_encrypt_serialized_guarded<
+    S: SessionStore + ?Sized,
+    I: IdentityKeyStore + ?Sized,
+>(
+    plaintext: &[u8],
+    address: &ProtocolAddress,
+    sessions: &mut S,
+    identities: &mut I,
+    guard: Option<PairwiseEncryptGuard<'_>>,
+) -> Result<SerializedCiphertext> {
+    message_encrypt_using(
+        &crate::crypto::RustCryptoProvider,
+        plaintext,
+        address,
+        sessions,
+        identities,
+        guard,
         SerializedCiphertext::from_pairwise,
     )
     .await
 }
 #[allow(clippy::too_many_arguments)]
-async fn message_encrypt_using<
-    C: engine::CryptoProvider,
-    S: SessionStore + ?Sized,
-    I: IdentityKeyStore + ?Sized,
-    T,
->(
-    crypto: C,
+async fn message_encrypt_using<S: SessionStore + ?Sized, I: IdentityKeyStore + ?Sized, T>(
+    provider: &dyn crate::crypto::SymmetricCryptoProvider,
     plaintext: &[u8],
     address: &ProtocolAddress,
     sessions: &mut S,
     identities: &mut I,
+    guard: Option<PairwiseEncryptGuard<'_>>,
     finish: impl FnOnce(Vec<u8>, bool) -> Result<T>,
 ) -> Result<T> {
+    let crypto = crate::crypto::ProviderCrypto::new(provider);
     let mut checkout = SessionCheckout::load(sessions, address)
         .await?
         .ok_or_else(|| SignalProtocolError::SessionNotFound(address.clone().into()))?;
@@ -233,6 +390,9 @@ async fn message_encrypt_using<
     // Identity callbacks must succeed before advancing the owned sender state.
     // A failed or cancelled save can then return the unchanged checkout.
     save_identity(identities, address, &remote).await?;
+    if let Some(guard) = guard {
+        guard()?;
+    }
     let record = checkout.record_mut();
     let index = record
         .session_state()
@@ -263,7 +423,7 @@ async fn message_encrypt_using<
         }
     };
     let message = finish(bytes, prekey)?;
-    checkout.commit().await?;
+    checkout.commit_received_in_place(None).await?;
     Ok(message)
 }
 #[allow(clippy::too_many_arguments)]
@@ -283,8 +443,8 @@ pub async fn message_decrypt<
     rng: &mut R,
     pq: UsePQRatchet,
 ) -> Result<DecryptionResult> {
-    message_decrypt_using(
-        engine::RustCrypto,
+    message_decrypt_with_provider(
+        &crate::crypto::RustCryptoProvider,
         message,
         address,
         sessions,
@@ -316,28 +476,19 @@ pub async fn message_decrypt_with_provider<
     pq: UsePQRatchet,
 ) -> Result<DecryptionResult> {
     message_decrypt_using(
-        crate::crypto::ProviderCrypto::new(provider),
-        message,
-        address,
-        sessions,
-        identities,
-        prekeys,
-        signed,
-        rng,
-        pq,
+        provider, message, address, sessions, identities, prekeys, signed, rng, pq,
     )
     .await
 }
 #[allow(clippy::too_many_arguments)]
 async fn message_decrypt_using<
-    C: engine::CryptoProvider,
     S: SessionStore + ?Sized,
     I: IdentityKeyStore + ?Sized,
     P: PreKeyStore + ?Sized,
     K: SignedPreKeyStore + ?Sized,
     R: rand::Rng + rand::CryptoRng,
 >(
-    crypto: C,
+    provider: &dyn crate::crypto::SymmetricCryptoProvider,
     message: &CiphertextMessage,
     address: &ProtocolAddress,
     sessions: &mut S,
@@ -354,11 +505,12 @@ async fn message_decrypt_using<
     }
     match message {
         CiphertextMessage::SignalMessage(message) => {
-            message_decrypt_signal_using(crypto, message, address, sessions, identities, rng).await
+            message_decrypt_signal_using(provider, message, address, sessions, identities, rng)
+                .await
         }
         CiphertextMessage::PreKeySignalMessage(message) => {
             message_decrypt_prekey_using(
-                crypto, message, address, sessions, identities, prekeys, signed, rng, pq,
+                provider, message, address, sessions, identities, prekeys, signed, rng, pq,
             )
             .await
         }
@@ -385,8 +537,8 @@ pub async fn message_decrypt_owned<
     rng: &mut R,
     pq: UsePQRatchet,
 ) -> Result<DecryptionResult> {
-    message_decrypt_owned_using(
-        engine::RustCrypto,
+    message_decrypt_owned_with_provider(
+        &crate::crypto::RustCryptoProvider,
         message,
         address,
         sessions,
@@ -418,28 +570,19 @@ pub async fn message_decrypt_owned_with_provider<
     pq: UsePQRatchet,
 ) -> Result<DecryptionResult> {
     message_decrypt_owned_using(
-        crate::crypto::ProviderCrypto::new(provider),
-        message,
-        address,
-        sessions,
-        identities,
-        prekeys,
-        signed,
-        rng,
-        pq,
+        provider, message, address, sessions, identities, prekeys, signed, rng, pq,
     )
     .await
 }
 #[allow(clippy::too_many_arguments)]
 async fn message_decrypt_owned_using<
-    C: engine::CryptoProvider,
     S: SessionStore + ?Sized,
     I: IdentityKeyStore + ?Sized,
     P: PreKeyStore + ?Sized,
     K: SignedPreKeyStore + ?Sized,
     R: rand::Rng + rand::CryptoRng,
 >(
-    crypto: C,
+    provider: &dyn crate::crypto::SymmetricCryptoProvider,
     message: &mut OwnedCiphertextMessage,
     address: &ProtocolAddress,
     sessions: &mut S,
@@ -453,7 +596,7 @@ async fn message_decrypt_owned_using<
         SignalProtocolError::InvalidState("decrypt", "ciphertext consumed".into())
     })?;
     let result = message_decrypt_using(
-        crypto, retained, address, sessions, identities, prekeys, signed, rng, pq,
+        provider, retained, address, sessions, identities, prekeys, signed, rng, pq,
     )
     .await;
     if result.is_ok() {
@@ -471,10 +614,41 @@ pub async fn create_sender_key_distribution_message<
     store: &mut S,
     rng: &mut R,
 ) -> Result<SenderKeyDistributionMessage> {
-    let mut record = store
-        .load_sender_key(name)
-        .await?
-        .unwrap_or_else(SenderKeyRecord::new_empty);
+    create_sender_key_distribution_message_inner(name, store, rng, None).await
+}
+
+/// [`create_sender_key_distribution_message`] bound to one chain identity:
+/// the record this operation already loads must be that chain, or the call
+/// fails with `NoSenderKeyState` without creating a replacement for the
+/// caller's subset targets. The caller holds the same lock contract.
+pub async fn create_sender_key_distribution_message_with_expected<
+    S: SenderKeyStore + ?Sized,
+    R: rand::Rng + rand::CryptoRng,
+>(
+    name: &SenderKeyName,
+    store: &mut S,
+    rng: &mut R,
+    expected: SenderChainIdentity,
+) -> Result<SenderKeyDistributionMessage> {
+    create_sender_key_distribution_message_inner(name, store, rng, Some(expected)).await
+}
+
+async fn create_sender_key_distribution_message_inner<
+    S: SenderKeyStore + ?Sized,
+    R: rand::Rng + rand::CryptoRng,
+>(
+    name: &SenderKeyName,
+    store: &mut S,
+    rng: &mut R,
+    expected: Option<SenderChainIdentity>,
+) -> Result<SenderKeyDistributionMessage> {
+    let loaded = store.load_sender_key(name).await?;
+    if let Some(expected) = expected
+        && loaded.as_ref().and_then(SenderChainIdentity::from_record) != Some(expected)
+    {
+        return Err(SignalProtocolError::NoSenderKeyState(name.to_string()));
+    }
+    let mut record = loaded.unwrap_or_else(SenderKeyRecord::new_empty);
     let already_sending = record
         .inner
         .states
@@ -517,13 +691,12 @@ pub async fn group_encrypt<S: SenderKeyStore + ?Sized, R: rand::Rng + rand::Cryp
     plaintext: &[u8],
     rng: &mut R,
 ) -> Result<SenderKeyMessage> {
-    group_encrypt_using(
-        std::convert::identity,
+    group_encrypt_with_provider(
+        &crate::crypto::RustCryptoProvider,
         store,
         name,
         plaintext,
         rng,
-        parse_sender_key_message,
     )
     .await
 }
@@ -540,12 +713,13 @@ pub async fn group_encrypt_with_provider<
     rng: &mut R,
 ) -> Result<SenderKeyMessage> {
     group_encrypt_using(
-        |crypto| crate::crypto::ProviderCrypto::with_crypto(crypto, provider),
+        provider,
         store,
         name,
         plaintext,
         rng,
         parse_sender_key_message,
+        None,
     )
     .await
 }
@@ -564,13 +738,12 @@ pub async fn group_encrypt_serialized<
     plaintext: &[u8],
     rng: &mut R,
 ) -> Result<SerializedCiphertext> {
-    group_encrypt_using(
-        std::convert::identity,
+    group_encrypt_serialized_with_provider(
+        &crate::crypto::RustCryptoProvider,
         store,
         name,
         plaintext,
         rng,
-        SerializedCiphertext::from_sender_key,
     )
     .await
 }
@@ -586,35 +759,57 @@ pub async fn group_encrypt_serialized_with_provider<
     plaintext: &[u8],
     rng: &mut R,
 ) -> Result<SerializedCiphertext> {
+    group_encrypt_serialized_with_provider_expected(provider, store, name, plaintext, rng, None)
+        .await
+}
+
+/// [`group_encrypt_serialized_with_provider`] bound to one chain identity:
+/// the record this operation already loads must be that chain, or the call
+/// fails with `NoSenderKeyState` without encrypting under a replacement.
+/// `None` is the unbound behavior.
+#[allow(clippy::too_many_arguments)]
+pub async fn group_encrypt_serialized_with_provider_expected<
+    S: SenderKeyStore + ?Sized,
+    R: rand::Rng + rand::CryptoRng,
+>(
+    provider: &dyn crate::crypto::SymmetricCryptoProvider,
+    store: &mut S,
+    name: &SenderKeyName,
+    plaintext: &[u8],
+    rng: &mut R,
+    expected: Option<SenderChainIdentity>,
+) -> Result<SerializedCiphertext> {
     group_encrypt_using(
-        |crypto| crate::crypto::ProviderCrypto::with_crypto(crypto, provider),
+        provider,
         store,
         name,
         plaintext,
         rng,
         SerializedCiphertext::from_sender_key,
+        expected,
     )
     .await
 }
+
 #[allow(clippy::too_many_arguments)]
-async fn group_encrypt_using<
-    C: engine::CryptoProvider,
-    F: FnOnce(group_crypto::PreparedGroupProvider) -> C,
-    S: SenderKeyStore + ?Sized,
-    R: rand::Rng + rand::CryptoRng,
-    T,
->(
-    prepare: F,
+async fn group_encrypt_using<S: SenderKeyStore + ?Sized, R: rand::Rng + rand::CryptoRng, T>(
+    provider: &dyn crate::crypto::SymmetricCryptoProvider,
     store: &mut S,
     name: &SenderKeyName,
     plaintext: &[u8],
     rng: &mut R,
     output: impl FnOnce(Vec<u8>) -> Result<T>,
+    expected: Option<SenderChainIdentity>,
 ) -> Result<T> {
     let mut record = store
         .load_sender_key(name)
         .await?
         .ok_or_else(|| SignalProtocolError::NoSenderKeyState(name.to_string()))?;
+    if let Some(expected) = expected
+        && SenderChainIdentity::from_record(&record) != Some(expected)
+    {
+        return Err(SignalProtocolError::NoSenderKeyState(name.to_string()));
+    }
     let iteration = record
         .inner
         .states
@@ -638,7 +833,8 @@ async fn group_encrypt_using<
     record.inner.reservation.mark_committed();
     let bytes = {
         let mut random = RandomAdapter(rng);
-        let crypto = prepare(record.prepared_signer(0)?);
+        let crypto =
+            crate::crypto::ProviderCrypto::with_crypto(record.prepared_signer(0)?, provider);
         engine::Engine::new(&crypto, &mut random)
             .encrypt_sender_key(&mut record.inner, plaintext)?
     };
@@ -653,7 +849,8 @@ pub async fn group_decrypt_shared<S: SenderKeyStore + ?Sized>(
     store: &mut S,
     name: &SenderKeyName,
 ) -> Result<Vec<u8>> {
-    group_decrypt_shared_using(std::convert::identity, ciphertext, store, name).await
+    group_decrypt_shared_with_provider(&crate::crypto::RustCryptoProvider, ciphertext, store, name)
+        .await
 }
 /// Run this operation with a caller-owned symmetric crypto backend.
 #[allow(clippy::too_many_arguments)]
@@ -663,21 +860,11 @@ pub async fn group_decrypt_shared_with_provider<S: SenderKeyStore + ?Sized>(
     store: &mut S,
     name: &SenderKeyName,
 ) -> Result<Vec<u8>> {
-    group_decrypt_shared_using(
-        |crypto| crate::crypto::ProviderCrypto::with_crypto(crypto, provider),
-        ciphertext,
-        store,
-        name,
-    )
-    .await
+    group_decrypt_shared_using(provider, ciphertext, store, name).await
 }
 #[allow(clippy::too_many_arguments)]
-async fn group_decrypt_shared_using<
-    C: engine::CryptoProvider,
-    F: FnOnce(group_crypto::PreparedGroupProvider) -> C,
-    S: SenderKeyStore + ?Sized,
->(
-    prepare: F,
+async fn group_decrypt_shared_using<S: SenderKeyStore + ?Sized>(
+    provider: &dyn crate::crypto::SymmetricCryptoProvider,
     ciphertext: bytes::Bytes,
     store: &mut S,
     name: &SenderKeyName,
@@ -694,7 +881,8 @@ async fn group_decrypt_shared_using<
         .position(|state| state.id == message.chain_id())
         .ok_or_else(|| SignalProtocolError::NoSenderKeyState(name.to_string()))?;
     let plaintext = {
-        let crypto = prepare(record.prepared_verifier(index)?);
+        let crypto =
+            crate::crypto::ProviderCrypto::with_crypto(record.prepared_verifier(index)?, provider);
         engine::Engine::new(&crypto, &mut NoRandomSource)
             .decrypt_sender_key(&mut record.inner, &message.bytes)
             .map_err(|error| match error {
@@ -734,8 +922,8 @@ pub async fn message_decrypt_signal<
     identities: &mut I,
     rng: &mut R,
 ) -> Result<DecryptionResult> {
-    message_decrypt_signal_using(
-        engine::RustCrypto,
+    message_decrypt_signal_with_provider(
+        &crate::crypto::RustCryptoProvider,
         message,
         address,
         sessions,
@@ -758,48 +946,98 @@ pub async fn message_decrypt_signal_with_provider<
     identities: &mut I,
     rng: &mut R,
 ) -> Result<DecryptionResult> {
-    message_decrypt_signal_using(
-        crate::crypto::ProviderCrypto::new(provider),
-        message,
-        address,
-        sessions,
-        identities,
-        rng,
-    )
-    .await
+    message_decrypt_signal_using(provider, message, address, sessions, identities, rng).await
 }
+
+enum SignalReceiveUpdate {
+    Current(engine::pairwise::ReceiveUpdate),
+    Archived(SessionRecord),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn message_decrypt_signal_using<
-    C: engine::CryptoProvider,
     S: SessionStore + ?Sized,
     I: IdentityKeyStore + ?Sized,
     R: rand::Rng + rand::CryptoRng,
 >(
-    crypto: C,
+    provider: &dyn crate::crypto::SymmetricCryptoProvider,
     message: &SignalMessage,
     address: &ProtocolAddress,
     sessions: &mut S,
     identities: &mut I,
     rng: &mut R,
 ) -> Result<DecryptionResult> {
-    let checkout = SessionCheckout::load(sessions, address)
+    let crypto = crate::crypto::ProviderCrypto::new(provider);
+    let mut checkout = SessionCheckout::load(sessions, address)
         .await?
         .ok_or_else(|| SignalProtocolError::SessionNotFound(address.clone().into()))?;
-    let mut candidate = checkout.record().clone();
-    if candidate.session_state().is_none() && candidate.previous_session_count() == 0 {
-        return Err(SignalProtocolError::SessionNotFound(address.clone().into()));
+    let (plaintext, update) = {
+        let record = checkout.record();
+        if record.session_state().is_none() && record.previous_session_count() == 0 {
+            return Err(SignalProtocolError::SessionNotFound(address.clone().into()));
+        }
+        let to_protocol_error =
+            |error| message_error(error, CiphertextMessageType::Whisper, 0, message.counter());
+        let view =
+            engine::wire::SignalMessageView::decode(&message.bytes).map_err(to_protocol_error)?;
+        let mut random = RandomAdapter(rng);
+        let mut engine = engine::Engine::new(&crypto, &mut random);
+        match record
+            .session_state()
+            .map_or(Err(engine::Error::MissingKey), |state| {
+                engine.prepare_receive(&state.inner, &view)
+            }) {
+            Ok(prepared) => (
+                prepared.plaintext,
+                SignalReceiveUpdate::Current(prepared.update),
+            ),
+            Err(failure) if record.previous_session_count() != 0 => {
+                let mut candidate = record.clone();
+                let plaintext = candidate
+                    .operate(|record| engine.decrypt_previous(record, &view, None, failure))
+                    .map_err(to_protocol_error)?;
+                (plaintext, SignalReceiveUpdate::Archived(candidate))
+            }
+            Err(failure) => return Err(to_protocol_error(failure)),
+        }
+    };
+    let selected = match &update {
+        SignalReceiveUpdate::Current(_) => checkout.record(),
+        SignalReceiveUpdate::Archived(candidate) => candidate,
+    };
+    let change = accept_received_identity(selected, address, identities).await?;
+    let remote_identity = selected
+        .session_state()
+        .and_then(|state| state.remote_identity_key().ok())
+        .flatten();
+    if let Some(commit) = checkout.receive_plaintext_commit() {
+        commit.commit_plaintext(&plaintext).await?;
     }
-    let mut random = RandomAdapter(rng);
-    let plaintext = candidate
-        .operate(|record| engine::Engine::new(&crypto, &mut random).decrypt(record, &message.bytes))
-        .map_err(|error| {
-            message_error(error, CiphertextMessageType::Whisper, 0, message.counter())
-        })?;
-    commit_received_session(checkout, candidate, address, identities, None).await?;
+    match update {
+        SignalReceiveUpdate::Current(update) => {
+            checkout.record_mut().commit_current_receive(update)
+        }
+        SignalReceiveUpdate::Archived(candidate) => *checkout.record_mut() = candidate,
+    }
+    checkout.commit_received_in_place(None).await?;
+    let attempt = PqIdentityAttempt::capture_existing(identities);
+    let identity_change = if change.is_changed() {
+        if let Some(attempt) = &attempt {
+            attempt.discard_pending(address);
+        }
+        IdentityChange::NewOrUnchanged
+    } else {
+        attempt
+            .as_ref()
+            .zip(remote_identity)
+            .and_then(|(attempt, remote)| attempt.surface_pending(address, &remote))
+            .unwrap_or(IdentityChange::NewOrUnchanged)
+    };
     Ok(DecryptionResult {
         plaintext,
         consumed_prekey_id: None,
-        identity_change: IdentityChange::NewOrUnchanged,
+        used_kyber_prekey_id: None,
+        identity_change,
     })
 }
 
@@ -820,8 +1058,8 @@ pub async fn message_decrypt_prekey<
     rng: &mut R,
     pq: UsePQRatchet,
 ) -> Result<DecryptionResult> {
-    message_decrypt_prekey_using(
-        engine::RustCrypto,
+    message_decrypt_prekey_with_provider(
+        &crate::crypto::RustCryptoProvider,
         message,
         address,
         sessions,
@@ -853,15 +1091,7 @@ pub async fn message_decrypt_prekey_with_provider<
     pq: UsePQRatchet,
 ) -> Result<DecryptionResult> {
     message_decrypt_prekey_using(
-        crate::crypto::ProviderCrypto::new(provider),
-        message,
-        address,
-        sessions,
-        identities,
-        prekeys,
-        signed,
-        rng,
-        pq,
+        provider, message, address, sessions, identities, prekeys, signed, rng, pq,
     )
     .await
 }
@@ -872,8 +1102,7 @@ fn decrypt_existing_prekey<C: engine::CryptoProvider, R: RandomSource>(
     engine: &mut engine::Engine<'_, C, R>,
     message: &PreKeySignalMessage,
 ) -> Result<Option<Vec<u8>>> {
-    let version = u32::from(message.message_version());
-    let Some(selected) = candidate.matching_session(version, message.base_key())? else {
+    let Some(selected) = candidate.matching_session(message.base_key())? else {
         return Ok(None);
     };
     candidate
@@ -881,7 +1110,6 @@ fn decrypt_existing_prekey<C: engine::CryptoProvider, R: RandomSource>(
             SessionMatch::Current => engine.decrypt_existing_pre_key(
                 record,
                 message.message().serialized(),
-                version,
                 message.parsed.base_key,
             ),
             SessionMatch::Archived { index, state } => engine.decrypt_archived_pre_key(
@@ -904,14 +1132,13 @@ fn decrypt_existing_prekey<C: engine::CryptoProvider, R: RandomSource>(
 
 #[allow(clippy::too_many_arguments)]
 async fn message_decrypt_prekey_using<
-    C: engine::CryptoProvider,
     S: SessionStore + ?Sized,
     I: IdentityKeyStore + ?Sized,
     P: PreKeyStore + ?Sized,
     K: SignedPreKeyStore + ?Sized,
     R: rand::Rng + rand::CryptoRng,
 >(
-    crypto: C,
+    provider: &dyn crate::crypto::SymmetricCryptoProvider,
     message: &PreKeySignalMessage,
     address: &ProtocolAddress,
     sessions: &mut S,
@@ -921,17 +1148,37 @@ async fn message_decrypt_prekey_using<
     rng: &mut R,
     pq: UsePQRatchet,
 ) -> Result<DecryptionResult> {
+    let crypto = crate::crypto::ProviderCrypto::new(provider);
     if pq == UsePQRatchet::Yes {
         return Err(SignalProtocolError::InvalidArgument(
             "post-quantum ratchet unsupported".into(),
         ));
     }
-    let checkout = SessionCheckout::load_or_fresh(sessions, address).await?;
+    let captured_pq_identity = message
+        .kyber_pre_key_id()
+        .and_then(|_| PqIdentityAttempt::capture(identities));
+    let mut checkout = SessionCheckout::load_or_fresh(sessions, address).await?;
     let mut candidate = checkout.record().clone();
     let mut random = RandomAdapter(rng);
     let mut engine = engine::Engine::new(&crypto, &mut random);
     let decrypted = decrypt_existing_prekey(&mut candidate, &mut engine, message)?;
     let existing = decrypted.is_some();
+    let pq_identity = (!existing && message.kyber_pre_key_id().is_some())
+        .then(|| {
+            captured_pq_identity
+                .clone()
+                .ok_or_else(PqIdentityAttempt::unsupported)
+        })
+        .transpose()?;
+    let existing_remote_identity = existing
+        .then(|| {
+            candidate
+                .session_state()
+                .and_then(|state| state.remote_identity_key().ok())
+                .flatten()
+        })
+        .flatten();
+    let mut consumed_kyber = None;
     let plaintext = if let Some(plaintext) = decrypted {
         plaintext
     } else {
@@ -945,6 +1192,31 @@ async fn message_decrypt_prekey_using<
         } else {
             None
         };
+        let kyber = match (message.kyber_pre_key_id(), message.kyber_ciphertext()) {
+            (Some(id), Some(ciphertext)) => {
+                let store = prekeys
+                    .kyber_prekeys()
+                    .ok_or(SignalProtocolError::InvalidKyberPreKeyId)?;
+                let key = store.get_kyber_pre_key(id).await?;
+                if key.id() != id {
+                    return Err(SignalProtocolError::InvalidKyberPreKeyId);
+                }
+                if !key.is_last_resort() {
+                    if !checkout.supports_atomic_kyber_retirement() {
+                        return Err(SignalProtocolError::InvalidState(
+                            "Kyber prekey retirement",
+                            "session store requires atomic retirement".into(),
+                        ));
+                    }
+                    consumed_kyber = Some(id);
+                }
+                Some(engine::LocalKyberPreKey {
+                    seed: zeroize::Zeroizing::new(*key.seed()),
+                    ciphertext: ciphertext.to_vec(),
+                })
+            }
+            _ => None,
+        };
         let parameters = engine::ResponderParameters {
             local_identity: identity_pair(&local),
             local_registration: registration,
@@ -953,6 +1225,7 @@ async fn message_decrypt_prekey_using<
             remote_identity: message.parsed.identity,
             remote_base_key: message.parsed.base_key,
             remote_registration: message.parsed.registration,
+            local_kyber_pre_key: kyber,
         };
         if candidate
             .session_state()
@@ -972,16 +1245,47 @@ async fn message_decrypt_prekey_using<
             })?
     };
     let consumed_prekey_id = if existing { None } else { message.pre_key_id() };
-    let stored_change =
-        commit_received_session(checkout, candidate, address, identities, consumed_prekey_id)
-            .await?;
+    let used_kyber_prekey_id = if existing {
+        None
+    } else {
+        message.kyber_pre_key_id()
+    };
+    let stored_change = commit_received_session(
+        &mut checkout,
+        candidate,
+        address,
+        identities,
+        ReceivedSessionCommit {
+            consumed_prekey: consumed_prekey_id,
+            consumed_kyber,
+            pq_identity,
+        },
+        &plaintext,
+    )
+    .await?;
+    let identity_change = if existing {
+        if stored_change.is_changed() {
+            // An existing-session decrypt updates the identity row without
+            // reporting a fresh rotation; a retained change for an older
+            // identity is superseded by the row now stored.
+            if let Some(attempt) = &captured_pq_identity {
+                attempt.discard_pending(address);
+            }
+            IdentityChange::NewOrUnchanged
+        } else {
+            captured_pq_identity
+                .as_ref()
+                .zip(existing_remote_identity)
+                .and_then(|(attempt, remote)| attempt.surface_pending(address, &remote))
+                .unwrap_or(stored_change)
+        }
+    } else {
+        stored_change
+    };
     Ok(DecryptionResult {
         plaintext,
         consumed_prekey_id,
-        identity_change: if existing {
-            IdentityChange::NewOrUnchanged
-        } else {
-            stored_change
-        },
+        used_kyber_prekey_id,
+        identity_change,
     })
 }

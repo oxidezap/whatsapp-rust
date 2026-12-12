@@ -1,20 +1,158 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::BuildHasher;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, Mutex as SyncMutex, MutexGuard as SyncMutexGuard, OnceLock, Weak};
 
-use anyhow::Result;
 use async_lock::Mutex;
 use portable_atomic::{AtomicBool, AtomicU64, Ordering};
 use rand::RngExt;
 
 use crate::libsignal::protocol::{
-    IdentityChange, IdentityKey, ProtocolAddress, PublicKey, SenderKeyRecord, SessionCheckoutKey,
-    SessionCheckoutStoreResult, SessionRecord, SignalProtocolError,
+    IdentityChange, IdentityKey, PqIdentityChanges, ProtocolAddress, PublicKey, SenderKeyRecord,
+    SessionCheckoutKey, SessionCheckoutStoreResult, SessionRecord, SignalProtocolError,
 };
 use crate::libsignal::store::sender_key_name::SenderKeyName;
 use crate::store::traits::SignalStore;
+
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum SessionCheckoutError {
+    #[error("session is already checked out")]
+    AlreadyCheckedOut,
+    #[error("{0}")]
+    Store(#[from] crate::store::error::StoreError),
+}
+
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum SenderKeyCacheError {
+    #[error("{0}")]
+    Store(#[from] crate::store::error::StoreError),
+    #[error("{0}")]
+    Signal(#[from] SignalProtocolError),
+}
+
+/// Anchors per `put_identities_batch` call in a batch bootstrap persist,
+/// matching the identity-IQ chunk a group refresh already asks in.
+const BOOTSTRAP_IDENTITY_BATCH_SIZE: usize = 100;
+
+/// Previous anchor per address a batch bootstrap persist resolved,
+/// `None` where no anchor was stored yet.
+type PreviousAnchors = Vec<(Arc<str>, Option<Arc<[u8]>>)>;
+
+/// One first-contact anchor in a batch persist: the primary address the
+/// key anchors, the alias it was authenticated under when that differs,
+/// and the identity epoch authentication started in. The epoch is
+/// per-account — a batch shares storage, never a continuity verdict.
+pub struct BootstrapIdentityWrite {
+    pub address: ProtocolAddress,
+    pub alias: Option<ProtocolAddress>,
+    pub key: [u8; 32],
+    pub epoch: Option<u64>,
+}
+
+impl BootstrapIdentityWrite {
+    fn addresses(&self) -> impl Iterator<Item = &ProtocolAddress> {
+        std::iter::once(&self.address).chain(self.alias.as_ref())
+    }
+
+    #[inline(never)]
+    fn epoch_unchanged(&self, continuity: &IdentityContinuity) -> bool {
+        continuity.unchanged_primary_for(
+            self.epoch,
+            self.addresses()
+                .map(|address| user_of_protocol_address(address.name())),
+        )
+    }
+}
+
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum IdentityPersistenceError {
+    #[error("invalid bootstrap identity length")]
+    InvalidBootstrapIdentity,
+    #[error("invalid stored bootstrap identity length")]
+    InvalidStoredBootstrapIdentity,
+    #[error("identity persistence worker stopped")]
+    WorkerStopped,
+    #[error("batch identity persistence admission closed")]
+    BatchAdmissionClosed,
+    #[error("{0}")]
+    Store(#[from] crate::store::error::StoreError),
+}
+
+#[non_exhaustive]
+pub enum SignalCacheFlushError {
+    Store(crate::error::BoxedErrorSource<crate::store::error::StoreError>),
+    SenderKeyDeletion(crate::error::BoxedErrorSource<crate::store::error::StoreError>),
+    InvalidIdentity {
+        address: Arc<str>,
+        length: usize,
+    },
+    SenderKeySerialization {
+        address: Arc<str>,
+        source: crate::error::BoxedErrorSource<SignalProtocolError>,
+    },
+}
+
+impl std::fmt::Display for SignalCacheFlushError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let source: Option<&(dyn std::error::Error + 'static)> = match self {
+            Self::Store(error) => {
+                write!(f, "{error}")?;
+                Some(error.as_ref())
+            }
+            Self::SenderKeyDeletion(error) => {
+                write!(f, "sender-key deletion failed: {error}")?;
+                Some(error.as_ref())
+            }
+            Self::InvalidIdentity { address, length } => {
+                write!(
+                    f,
+                    "Corrupted identity key for {address}: expected 32 bytes, got {length}"
+                )?;
+                None
+            }
+            Self::SenderKeySerialization { address, source } => {
+                write!(f, "sender key serialize for {address}: {source}")?;
+                Some(source.as_ref())
+            }
+        };
+        if f.alternate() {
+            let mut source = source.and_then(std::error::Error::source);
+            for _ in 0..16 {
+                let Some(error) = source else { break };
+                write!(f, ": {error}")?;
+                source = error.source();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for SignalCacheFlushError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Store(error) | Self::SenderKeyDeletion(error) => Some(error.as_ref()),
+            Self::InvalidIdentity { .. } => None,
+            Self::SenderKeySerialization { source, .. } => Some(source.as_ref()),
+        }
+    }
+}
+
+debug_as_display!(
+    SessionCheckoutError,
+    SenderKeyCacheError,
+    IdentityPersistenceError,
+    SignalCacheFlushError,
+);
+
+impl From<crate::store::error::StoreError> for SignalCacheFlushError {
+    fn from(error: crate::store::error::StoreError) -> Self {
+        Self::Store(crate::error::BoxedErrorSource::new(error))
+    }
+}
 
 type StoreIncarnation = [u8; 16];
 
@@ -326,6 +464,17 @@ enum PrekeyProbe {
     Deferred,
 }
 
+struct FlushRecords<Encoded, Record: ?Sized> {
+    batch: Vec<(Arc<str>, Encoded)>,
+    versions: Vec<(Arc<str>, Weak<Record>)>,
+    deleted: Vec<Arc<str>>,
+}
+
+struct SessionFlush {
+    records: FlushRecords<bytes::Bytes, SessionRecord>,
+    prekeys: Vec<(ConsumedPrekey, Arc<str>, PrekeyProbe)>,
+}
+
 // A weak version prevents allocation-address reuse without making ordinary
 // checkouts clone their records while the serialized snapshot is in I/O.
 fn same_flush_version<T: ?Sized>(record: &Arc<T>, version: &Weak<T>) -> bool {
@@ -472,6 +621,10 @@ fn high_watermark(max_entries: usize) -> usize {
     max_entries.saturating_add((max_entries / EVICTION_SLACK_DIVISOR).max(EVICTION_SLACK_FLOOR))
 }
 
+const SESSION_WIRE_GATE: usize = 0;
+const SENDER_KEY_WIRE_GATE: usize = 1;
+type WireGateFlags = [AtomicBool; 2];
+
 /// The set of addresses whose durability lease has not reached the backend,
 /// paired with a lock-free view of "is it non-empty?" so the pre-wire query can
 /// answer without taking the mutex that owns the set.
@@ -483,22 +636,17 @@ fn high_watermark(max_entries: usize) -> usize {
 /// every mutator recomputes the flag from the set it just changed, under the
 /// lock that owns it: lowering the flag is only reachable from an observed
 /// empty set.
-struct PendingWireGate {
+struct PendingWireGate<const FLAG: usize> {
     addresses: HashSet<Arc<str>>,
-    non_empty: Arc<AtomicBool>,
+    flags: Arc<WireGateFlags>,
 }
 
-impl PendingWireGate {
-    fn new() -> Self {
+impl<const FLAG: usize> PendingWireGate<FLAG> {
+    fn new(flags: Arc<WireGateFlags>) -> Self {
         Self {
             addresses: HashSet::new(),
-            non_empty: Arc::new(AtomicBool::new(false)),
+            flags,
         }
-    }
-
-    /// Handle for reading the gate without the owning lock.
-    fn flag(&self) -> Arc<AtomicBool> {
-        self.non_empty.clone()
     }
 
     fn insert(&mut self, address: Arc<str>) {
@@ -540,8 +688,7 @@ impl PendingWireGate {
     /// `Release` so a reader whose `Acquire` load sees the lowered flag also
     /// sees the removals that emptied the set.
     fn publish(&self) {
-        self.non_empty
-            .store(!self.addresses.is_empty(), Ordering::Release);
+        self.flags[FLAG].store(!self.addresses.is_empty(), Ordering::Release);
     }
 }
 
@@ -554,7 +701,7 @@ fn protocol_address_matches_user(address: &str, user: &str) -> bool {
 fn is_companion_identity_address(address: &ProtocolAddress) -> bool {
     // A scoped identity is session state, never the ordinary account anchor,
     // including when that session's sender is a primary device.
-    crate::types::jid::status_session_base_name(address.name()).is_some()
+    crate::types::jid::scoped_session_base_name(address.name()).is_some()
         || u32::from(address.device_id()) != 0
         || address.name().contains('@')
             && address
@@ -566,7 +713,7 @@ fn is_companion_identity_address(address: &ProtocolAddress) -> bool {
 }
 
 fn user_of_protocol_address(address: &str) -> &str {
-    let address = crate::types::jid::status_session_base_name(address).unwrap_or(address);
+    let address = crate::types::jid::scoped_session_base_name(address).unwrap_or(address);
     match address.find(['@', ':']) {
         Some(end) => &address[..end],
         None => address,
@@ -609,11 +756,9 @@ struct UserIndexedCache<V> {
     /// written" from "written, flushed, and evicted": a clean removal keeps the
     /// incarnation, so its pre-write bytes would be trusted as an exact reload.
     removal_seq: u64,
-    /// The last `RECENT_REMOVALS` removals, newest last, so a reader can ask
-    /// about its own key rather than about cache-wide churn. A fixed window
-    /// needs no per-reader registration, so a cancelled read leaves nothing
-    /// behind; a reader older than the window is told "removed" instead.
-    recent_removals: VecDeque<(u64, Arc<str>)>,
+    /// Contiguous fingerprints since the last opaque removal, newest last.
+    /// A hash collision forces a re-read, just as aging past the window does.
+    recent_removals: VecDeque<u64>,
     /// Sequence of the last removal that could not name its keys (`clear`,
     /// `retain`), which invalidates every reader older than it.
     opaque_removal_seq: u64,
@@ -661,25 +806,34 @@ impl<V> UserIndexedCache<V> {
         if self.opaque_removal_seq > since {
             return true;
         }
-        if self.removal_seq.saturating_sub(since) > RECENT_REMOVALS as u64 {
+        let elapsed = self.removal_seq.saturating_sub(since);
+        if elapsed > RECENT_REMOVALS as u64 {
             return true;
         }
+        if elapsed == 0 {
+            return false;
+        }
+        let fingerprint = fingerprint_hasher().hash_one(key);
         self.recent_removals
             .iter()
-            .any(|(seq, removed)| *seq > since && removed.as_ref() == key)
+            .rev()
+            .take(elapsed as usize)
+            .any(|&removed| removed == fingerprint)
     }
 
-    fn note_removal(&mut self, key: Arc<str>) {
+    fn note_removal(&mut self, key: &str) {
         self.removal_seq += 1;
         if self.recent_removals.len() == RECENT_REMOVALS {
             self.recent_removals.pop_front();
         }
-        self.recent_removals.push_back((self.removal_seq, key));
+        self.recent_removals
+            .push_back(fingerprint_hasher().hash_one(key));
     }
 
     fn note_opaque_removal(&mut self) {
         self.removal_seq += 1;
         self.opaque_removal_seq = self.removal_seq;
+        self.recent_removals.clear();
     }
 
     fn has_user(&self, user: &str) -> bool {
@@ -710,9 +864,7 @@ impl<V> UserIndexedCache<V> {
     }
 
     /// Retained bytes of everything this cache allocates except the entry
-    /// payloads: the primary map's buckets, the user index, the removal ring,
-    /// and the removal window's keys — which outlive the entries they name and
-    /// so are owned solely here.
+    /// payloads: the primary map's buckets, the user index and the removal ring.
     ///
     /// Slots, not entries: a `HashMap` holding n entries owns more buckets than
     /// n (see [`crate::stats::hash_table_bytes`]), and it is the buckets the
@@ -720,12 +872,7 @@ impl<V> UserIndexedCache<V> {
     fn overhead_bytes(&self) -> usize {
         crate::stats::hash_table_bytes(self.map.capacity(), size_of::<(Arc<str>, V)>())
             + crate::stats::hash_table_bytes(self.users.capacity(), size_of::<u64>())
-            + self.recent_removals.capacity() * size_of::<(u64, Arc<str>)>()
-            + self
-                .recent_removals
-                .iter()
-                .map(|(_, key)| key.len())
-                .sum::<usize>()
+            + self.recent_removals.capacity() * size_of::<u64>()
     }
 
     fn get(&self, key: &str) -> Option<&V> {
@@ -745,9 +892,7 @@ impl<V> UserIndexedCache<V> {
     }
 
     fn remove(&mut self, key: &str) -> Option<V> {
-        let (key, value) = self.map.remove_entry(key)?;
-        // Reuses the map's own `Arc<str>`, so recording a removal allocates
-        // nothing.
+        let value = self.map.remove(key)?;
         self.note_removal(key);
         Some(value)
     }
@@ -799,14 +944,17 @@ pub struct SignalStoreCache {
     /// The gates' own flags (see `PendingWireGate`), so a send answers
     /// `needs_pre_wire_flush` without queueing behind cache mutations or snapshot
     /// capture.
-    session_wire_gate: Arc<AtomicBool>,
+    wire_gates: Arc<WireGateFlags>,
     session_recovery_generation: AtomicU64,
     has_pending_session_restores: AtomicBool,
     pending_session_restores: SyncMutex<Vec<PendingSessionRestore>>,
     identities: Mutex<ByteStoreState>,
     pub identity_continuity: IdentityContinuity,
+    /// The PQ identity tracker, allocated on first PQ use. A raw pointer
+    /// keeps the classic-only cache at one word here instead of a lock or
+    /// OnceLock cell; the strong reference is reclaimed in Drop.
+    pq_identity_changes: std::sync::atomic::AtomicPtr<PqIdentityChanges>,
     sender_keys: Mutex<SenderKeyStoreState>,
-    sender_key_wire_gate: Arc<AtomicBool>,
     /// Fast-path guard for the normally-empty pending distribution map. Warm
     /// group encrypts avoid a second sender-key mutex acquisition.
     has_pending_sender_key_distributions: AtomicBool,
@@ -814,6 +962,20 @@ pub struct SignalStoreCache {
     /// Coordination only (like the client session locks): never time-evicted.
     sender_key_locks: Mutex<HashMap<Arc<str>, Arc<Mutex<()>>>>,
     max_entries: usize,
+}
+
+impl Drop for SignalStoreCache {
+    fn drop(&mut self) {
+        let ptr = self.pq_identity_changes.load(Ordering::Acquire);
+        if !ptr.is_null() {
+            // SAFETY: reclaims the strong reference leaked by
+            // Arc::into_raw when the tracker was initialized. Clones held
+            // elsewhere keep the allocation alive past this drop.
+            unsafe {
+                drop(Arc::from_raw(ptr));
+            }
+        }
+    }
 }
 
 // === Session object cache (no per-message serialize/deserialize) ===
@@ -867,6 +1029,12 @@ enum CachedSessionCheckout {
     Present(SessionRecord, SessionCheckoutKey),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ConsumedPrekey {
+    Classic(u32),
+    Kyber(u32),
+}
+
 struct SessionStoreState {
     incarnation: StoreIncarnation,
     checkout_generation: u64,
@@ -876,18 +1044,68 @@ struct SessionStoreState {
     deleted: HashSet<Arc<str>>,
     /// Consumed keys share the session lock so a received session and its
     /// deferred deletion intent become visible as one transition.
-    removed_prekeys: HashMap<u32, Arc<str>>,
+    removed_prekeys: HashMap<ConsumedPrekey, Arc<str>>,
     /// Sessions whose raised counter reservation has not reached the backend
     /// yet. While any address is here, an outbound ciphertext may be relying
     /// on a lease that only exists in memory, so the send path must flush
     /// before the wire. Entries leave only when a flush actually persists
     /// them or their tombstone. Always a subset of `dirty` + `deleted`, so
     /// eviction can never drop a pending entry.
-    reservation_pending: PendingWireGate,
+    reservation_pending: PendingWireGate<SESSION_WIRE_GATE>,
 }
 
 impl SessionStoreState {
-    fn new(incarnation: StoreIncarnation) -> Self {
+    fn has_pending_wire_session(
+        &self,
+        devices: &[wacore_binary::Jid],
+        resolved: &[wacore_binary::Jid],
+    ) -> bool {
+        use crate::types::jid::{JidExt, make_reusable_protocol_address};
+
+        let mut address = make_reusable_protocol_address();
+        devices.iter().chain(resolved).any(|jid| {
+            jid.reset_protocol_address(&mut address);
+            self.reservation_pending.contains(address.as_str())
+                || crate::types::jid::pq_send_address(jid)
+                    .is_some_and(|pq| self.reservation_pending.contains(pq.as_str()))
+        })
+    }
+
+    fn collect_flush_records(&self) -> SessionFlush {
+        let mut batch = Vec::with_capacity(self.dirty.len());
+        let mut versions = Vec::with_capacity(self.dirty.len());
+        for address in &self.dirty {
+            if let Some(record) = self
+                .cache
+                .get(address.as_ref())
+                .and_then(SessionEntry::flushable_record)
+            {
+                let mut bytes = Vec::new();
+                record.serialize_into_for_store(&mut bytes, &self.incarnation);
+                batch.push((address.clone(), bytes::Bytes::from(bytes)));
+                versions.push((address.clone(), Arc::downgrade(record)));
+            }
+        }
+        // Capture consumption together with its session snapshot: a prekey
+        // buffered during the I/O must wait for the next snapshot, even if
+        // this flush persisted an older session at the same address.
+        let prekeys = self
+            .removed_prekeys
+            .iter()
+            .map(|(&id, address)| (id, address.clone(), PrekeyProbe::Needed))
+            .collect::<Vec<_>>();
+        let deleted = self.deleted.iter().cloned().collect();
+        SessionFlush {
+            records: FlushRecords {
+                batch,
+                versions,
+                deleted,
+            },
+            prekeys,
+        }
+    }
+
+    fn new(incarnation: StoreIncarnation, flags: Arc<WireGateFlags>) -> Self {
         Self {
             incarnation,
             checkout_generation: 0,
@@ -896,7 +1114,7 @@ impl SessionStoreState {
             dirty: HashSet::new(),
             deleted: HashSet::new(),
             removed_prekeys: HashMap::new(),
-            reservation_pending: PendingWireGate::new(),
+            reservation_pending: PendingWireGate::new(flags),
         }
     }
 
@@ -909,13 +1127,16 @@ impl SessionStoreState {
         }
     }
 
-    fn prekey_probe(
-        &self,
-        removed: &HashMap<u32, Arc<str>>,
-        id: u32,
-        address: &Arc<str>,
-    ) -> PrekeyProbe {
-        if !removed
+    fn prekey_probe(&self, id: ConsumedPrekey, address: &Arc<str>) -> PrekeyProbe {
+        // A deleted session entry is absent, not checked out: once the
+        // deletion itself is durable (the flush clears it from `deleted`
+        // after landing it) no checkout can depend on the key either, and
+        // absence falls through to the backend probe. While the deletion
+        // is still pending, defer: retiring first would strand the
+        // still-stored session without its prekey if the deletion flush
+        // then failed.
+        if !self
+            .removed_prekeys
             .get(&id)
             .is_some_and(|current| Arc::ptr_eq(current, address))
             || self.dirty.contains(address.as_ref())
@@ -1065,6 +1286,7 @@ struct PendingSessionRestore {
     had_session: bool,
     completion: Option<Arc<AtomicBool>>,
     consumed_prekey: Option<u32>,
+    consumed_kyber: Option<u32>,
 }
 
 // === Sender key object cache (same pattern as sessions) ===
@@ -1081,7 +1303,7 @@ struct SenderKeyStoreState {
     /// Decrypt-side dirtiness deliberately does NOT enter this set (it
     /// re-derives forward),
     /// so unrelated group receives never force a sync flush onto a DM send.
-    wire_gate_pending: PendingWireGate,
+    wire_gate_pending: PendingWireGate<SENDER_KEY_WIRE_GATE>,
     /// Distributions created for a new outbound chain but not yet returned by
     /// a successful encryption call. A failed durability gate leaves the
     /// distribution here so a retry cannot emit ciphertext for an
@@ -1090,12 +1312,41 @@ struct SenderKeyStoreState {
 }
 
 impl SenderKeyStoreState {
-    fn new(incarnation: StoreIncarnation) -> Self {
+    fn collect_flush_records(
+        &self,
+    ) -> Result<FlushRecords<bytes::Bytes, SenderKeyRecord>, SignalCacheFlushError> {
+        let mut batch = Vec::with_capacity(self.dirty.len());
+        let mut versions = Vec::with_capacity(self.dirty.len());
+        let mut deleted = Vec::new();
+        for address in &self.dirty {
+            match self.cache.get(address.as_ref()) {
+                Some(Some(record)) => {
+                    let bytes = record
+                        .serialize_for_store(&self.incarnation)
+                        .map_err(|error| SignalCacheFlushError::SenderKeySerialization {
+                            address: Arc::clone(address),
+                            source: crate::error::BoxedErrorSource::new(error),
+                        })?;
+                    batch.push((address.clone(), bytes::Bytes::from(bytes)));
+                    versions.push((address.clone(), Arc::downgrade(record)));
+                }
+                Some(None) => deleted.push(address.clone()),
+                None => {}
+            }
+        }
+        Ok(FlushRecords {
+            batch,
+            versions,
+            deleted,
+        })
+    }
+
+    fn new(incarnation: StoreIncarnation, flags: Arc<WireGateFlags>) -> Self {
         Self {
             incarnation,
             cache: UserIndexedCache::new(),
             dirty: HashSet::new(),
-            wire_gate_pending: PendingWireGate::new(),
+            wire_gate_pending: PendingWireGate::new(flags),
             pending_distributions: HashMap::new(),
         }
     }
@@ -1155,10 +1406,38 @@ struct ByteStoreState {
     /// Cached entries. `None` value = known-absent (negative cache).
     cache: UserIndexedCache<Option<Arc<[u8]>>>,
     dirty: HashSet<Arc<str>>,
+    /// Pending deletions. An absent anchor pinned by an in-flight durable
+    /// write also sits here, marked in `dirty`: the one combination a plain
+    /// deletion never leaves (`delete` clears dirty), so the writer tells
+    /// its rollback tombstone from a later explicit deletion, and the
+    /// flush's deleted cleanup clears the marker with the tombstone.
     deleted: HashSet<Arc<str>>,
 }
 
 impl ByteStoreState {
+    fn collect_flush_records(&self) -> Result<FlushRecords<[u8; 32], [u8]>, SignalCacheFlushError> {
+        let mut batch = Vec::with_capacity(self.dirty.len());
+        let mut versions = Vec::with_capacity(self.dirty.len());
+        for address in &self.dirty {
+            if let Some(Some(data)) = self.cache.get(address.as_ref()) {
+                let key: [u8; 32] = data.as_ref().try_into().map_err(|_| {
+                    SignalCacheFlushError::InvalidIdentity {
+                        address: Arc::clone(address),
+                        length: data.len(),
+                    }
+                })?;
+                batch.push((address.clone(), key));
+                versions.push((address.clone(), Arc::downgrade(data)));
+            }
+        }
+        let deleted = self.deleted.iter().cloned().collect();
+        Ok(FlushRecords {
+            batch,
+            versions,
+            deleted,
+        })
+    }
+
     fn new() -> Self {
         Self {
             cache: UserIndexedCache::new(),
@@ -1209,6 +1488,16 @@ impl ByteStoreState {
         self.deleted.clear();
     }
 
+    fn pinned_absent_contains(&self, address: &str) -> bool {
+        self.deleted.contains(address)
+            && self.dirty.contains(address)
+            && self.cache.get(address).is_some_and(|value| value.is_none())
+    }
+
+    fn pin_absent(&mut self, addr: Arc<str>) {
+        self.dirty.insert(addr);
+    }
+
     fn evict_if_needed(&mut self, max_entries: usize) {
         evict_clean_entries(
             &mut self.cache,
@@ -1225,6 +1514,18 @@ impl Default for SignalStoreCache {
     }
 }
 
+/// Everything the pinned backend write needs beyond the flush guard.
+struct PinnedIdentityWrite {
+    backend: Arc<dyn SignalStore>,
+    address: ProtocolAddress,
+    identity: IdentityKey,
+    publication_address: ProtocolAddress,
+    generation: u64,
+    bytes: [u8; 32],
+    previous: Option<Arc<[u8]>>,
+    change: IdentityChange,
+}
+
 impl SignalStoreCache {
     pub fn new() -> Self {
         Self::with_max_entries(DEFAULT_MAX_CACHE_ENTRIES)
@@ -1235,23 +1536,83 @@ impl SignalStoreCache {
     }
 
     fn with_max_entries_and_incarnation(max_entries: usize, incarnation: StoreIncarnation) -> Self {
-        let sessions = SessionStoreState::new(incarnation);
-        let sender_keys = SenderKeyStoreState::new(incarnation);
+        let wire_gates = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
+        let sessions = SessionStoreState::new(incarnation, wire_gates.clone());
+        let sender_keys = SenderKeyStoreState::new(incarnation, wire_gates.clone());
         Self {
             flush_lock: Mutex::new(()),
-            session_wire_gate: sessions.reservation_pending.flag(),
-            sender_key_wire_gate: sender_keys.wire_gate_pending.flag(),
+            wire_gates,
             sessions: Mutex::new(sessions),
             session_recovery_generation: AtomicU64::new(0),
             has_pending_session_restores: AtomicBool::new(false),
             pending_session_restores: SyncMutex::new(Vec::new()),
             identities: Mutex::new(ByteStoreState::new()),
             identity_continuity: IdentityContinuity::default(),
+            pq_identity_changes: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
             sender_keys: Mutex::new(sender_keys),
             has_pending_sender_key_distributions: AtomicBool::new(false),
             sender_key_locks: Mutex::new(HashMap::new()),
             max_entries,
         }
+    }
+
+    pub fn pq_identity_changes_if_initialized(&self) -> Option<Arc<PqIdentityChanges>> {
+        let ptr = self.pq_identity_changes.load(Ordering::Acquire);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: the pointer comes from Arc::into_raw below and stays
+            // valid while the cache lives; the stored strong reference is
+            // reclaimed in Drop, and clones keep the allocation alive past it.
+            let tracker = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(ptr) });
+            Some(Arc::clone(&tracker))
+        }
+    }
+
+    pub fn pq_identity_changes(&self) -> Arc<PqIdentityChanges> {
+        if let Some(tracker) = self.pq_identity_changes_if_initialized() {
+            return tracker;
+        }
+        // The eviction target is soft, including zero. Pending identity
+        // changes need recovery capacity independently of clean cache entries.
+        let limit = self.max_entries.max(DEFAULT_MAX_CACHE_ENTRIES);
+        let tracker = Arc::new(PqIdentityChanges::new(
+            NonZeroUsize::new(limit).expect("cache limit is nonzero"),
+        ));
+        let raw = Arc::into_raw(tracker.clone()) as *mut PqIdentityChanges;
+        match self.pq_identity_changes.compare_exchange(
+            std::ptr::null_mut(),
+            raw,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => tracker,
+            Err(existing) => {
+                // Reclaim our leaked strong reference; the winner stays
+                // published for the cache Drop to reclaim.
+                drop(unsafe { Arc::from_raw(raw) });
+                // SAFETY: `existing` was published by a racing initializer
+                // the same way ours was, and outlives the cache.
+                let winner = std::mem::ManuallyDrop::new(unsafe { Arc::from_raw(existing) });
+                Arc::clone(&winner)
+            }
+        }
+    }
+
+    /// Sizes the session table so that, even at the eviction high watermark,
+    /// it is at most half full. When churn tombstones use up its free slots,
+    /// hashbrown then rehashes in place instead of doubling the table. Whether
+    /// and when that doubling happens depends on where removals leave
+    /// tombstones, i.e. on the per-process `RandomState` seed, so a churn
+    /// benchmark that allows it reports a seed-dependent heap peak.
+    #[cfg(feature = "bench-internals")]
+    pub fn reserve_sessions_for_churn(&self) {
+        let mut state = self
+            .sessions
+            .try_lock()
+            .expect("sessions lock is free during benchmark setup");
+        let peak = high_watermark(self.max_entries).saturating_add(1);
+        state.cache.map.reserve(peak.saturating_mul(2));
     }
 
     fn pending_session_restores(&self) -> SyncMutexGuard<'_, Vec<PendingSessionRestore>> {
@@ -1272,6 +1633,7 @@ impl SignalStoreCache {
             had_session,
             completion,
             consumed_prekey,
+            consumed_kyber,
         } in pending.drain(..)
         {
             let key = if checkout.generation() == state.checkout_generation
@@ -1294,7 +1656,14 @@ impl SignalStoreCache {
             match (key, record) {
                 (Some(key), Some(record)) => {
                     if let Some(id) = consumed_prekey {
-                        state.removed_prekeys.insert(id, address.clone());
+                        state
+                            .removed_prekeys
+                            .insert(ConsumedPrekey::Classic(id), address.clone());
+                    }
+                    if let Some(id) = consumed_kyber {
+                        state
+                            .removed_prekeys
+                            .insert(ConsumedPrekey::Kyber(id), address.clone());
                     }
                     state.put_with_key(key, record);
                 }
@@ -1345,6 +1714,26 @@ impl SignalStoreCache {
         had_session: bool,
         consumed_prekey: Option<u32>,
     ) -> SessionCheckoutStoreResult {
+        self.restore_session_with_consumed_prekeys(
+            address,
+            record,
+            checkout,
+            had_session,
+            consumed_prekey,
+            None,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn restore_session_with_consumed_prekeys(
+        &self,
+        address: &ProtocolAddress,
+        record: SessionRecord,
+        checkout: SessionCheckoutKey,
+        had_session: bool,
+        consumed_prekey: Option<u32>,
+        consumed_kyber: Option<u32>,
+    ) -> SessionCheckoutStoreResult {
         if checkout.generation() != self.session_recovery_generation.load(Ordering::Acquire) {
             return SessionCheckoutStoreResult::Rejected;
         }
@@ -1374,7 +1763,12 @@ impl SignalStoreCache {
                 // snapshot even when the logical address is unchanged.
                 state
                     .removed_prekeys
-                    .insert(id, Arc::from(address.as_str()));
+                    .insert(ConsumedPrekey::Classic(id), Arc::from(address.as_str()));
+            }
+            if let Some(id) = consumed_kyber {
+                state
+                    .removed_prekeys
+                    .insert(ConsumedPrekey::Kyber(id), Arc::from(address.as_str()));
             }
             state.put_with_key(key, record);
             state.evict_if_needed(self.max_entries);
@@ -1393,6 +1787,7 @@ impl SignalStoreCache {
             had_session,
             completion: Some(completion.clone()),
             consumed_prekey,
+            consumed_kyber,
         });
         self.has_pending_session_restores
             .store(true, Ordering::Release);
@@ -1415,6 +1810,7 @@ impl SignalStoreCache {
                     had_session: false,
                     completion: None,
                     consumed_prekey: None,
+                    consumed_kyber: None,
                 });
                 self.has_pending_session_restores
                     .store(true, Ordering::Release);
@@ -1485,14 +1881,18 @@ impl SignalStoreCache {
     /// state with. Conservative on the cache side: any matching key counts
     /// (even a stale/checked-out marker), so it never reports "none" when state
     /// might exist.
-    pub async fn has_state_for_user(&self, user: &str, backend: &dyn SignalStore) -> Result<bool> {
+    pub async fn has_state_for_user(
+        &self,
+        user: &str,
+        backend: &dyn SignalStore,
+    ) -> crate::store::error::Result<bool> {
         if self.lock_sessions().await.cache.has_user(user) {
             return Ok(true);
         }
         if self.identities.lock().await.cache.has_user(user) {
             return Ok(true);
         }
-        Ok(backend.has_signal_state_for_user(user).await?)
+        backend.has_signal_state_for_user(user).await
     }
 
     /// Collect cached history before reading durable history, so a concurrent
@@ -1502,7 +1902,7 @@ impl SignalStoreCache {
         &self,
         user: &str,
         backend: &dyn SignalStore,
-    ) -> Result<Vec<Arc<str>>> {
+    ) -> crate::store::error::Result<Vec<Arc<str>>> {
         let mut addresses = Vec::new();
         addresses.extend(
             self.lock_sessions()
@@ -1585,7 +1985,7 @@ impl SignalStoreCache {
         &self,
         address: &ProtocolAddress,
         backend: &dyn SignalStore,
-    ) -> Result<Option<SessionRecord>> {
+    ) -> Result<Option<SessionRecord>, SessionCheckoutError> {
         let (record, checkout) = self.checkout_session(address, backend).await?;
         if record.is_none() {
             self.cancel_session_checkout(address, checkout);
@@ -1599,7 +1999,8 @@ impl SignalStoreCache {
         &self,
         address: &ProtocolAddress,
         backend: &dyn SignalStore,
-    ) -> Result<(Option<SessionRecord>, SessionCheckoutKey)> {
+    ) -> Result<(Option<SessionRecord>, SessionCheckoutKey), SessionCheckoutError> {
+        self.complete_pending_discard().await;
         let key = address.as_str();
         for _ in 0..UNLOCKED_COLD_READ_ATTEMPTS {
             let (incarnation, since) = {
@@ -1610,7 +2011,7 @@ impl SignalStoreCache {
                     }
                     CachedSessionCheckout::Absent(checkout) => return Ok((None, checkout)),
                     CachedSessionCheckout::Busy => {
-                        anyhow::bail!("session is already checked out")
+                        return Err(SessionCheckoutError::AlreadyCheckedOut);
                     }
                     CachedSessionCheckout::Missing(_) => {}
                 }
@@ -1624,7 +2025,7 @@ impl SignalStoreCache {
                     return Ok((Some(record), checkout));
                 }
                 CachedSessionCheckout::Absent(checkout) => return Ok((None, checkout)),
-                CachedSessionCheckout::Busy => anyhow::bail!("session is already checked out"),
+                CachedSessionCheckout::Busy => return Err(SessionCheckoutError::AlreadyCheckedOut),
                 CachedSessionCheckout::Missing(checkout) => checkout,
             };
             // See `UserIndexedCache::removal_seq`: absence alone cannot rule
@@ -1648,7 +2049,7 @@ impl SignalStoreCache {
                 return Ok((Some(record), checkout));
             }
             CachedSessionCheckout::Absent(checkout) => return Ok((None, checkout)),
-            CachedSessionCheckout::Busy => anyhow::bail!("session is already checked out"),
+            CachedSessionCheckout::Busy => return Err(SessionCheckoutError::AlreadyCheckedOut),
             CachedSessionCheckout::Missing(checkout) => checkout,
         };
         let backend_result = backend.get_session(key).await?;
@@ -1682,14 +2083,15 @@ impl SignalStoreCache {
     pub fn try_checkout_session(
         &self,
         address: &ProtocolAddress,
-    ) -> Option<Result<(Option<SessionRecord>, SessionCheckoutKey)>> {
+    ) -> Option<Result<(Option<SessionRecord>, SessionCheckoutKey), SessionCheckoutError>> {
         let mut state = self.try_lock_sessions()?;
+        if state.checkout_generation != self.session_recovery_generation.load(Ordering::Acquire) {
+            return None;
+        }
         match state.checkout(address.as_str()) {
             CachedSessionCheckout::Present(record, checkout) => Some(Ok((Some(record), checkout))),
             CachedSessionCheckout::Absent(checkout) => Some(Ok((None, checkout))),
-            CachedSessionCheckout::Busy => {
-                Some(Err(anyhow::anyhow!("session is already checked out")))
-            }
+            CachedSessionCheckout::Busy => Some(Err(SessionCheckoutError::AlreadyCheckedOut)),
             CachedSessionCheckout::Missing(_) => None,
         }
     }
@@ -1700,7 +2102,7 @@ impl SignalStoreCache {
         &self,
         address: &ProtocolAddress,
         backend: &dyn SignalStore,
-    ) -> Result<Option<Arc<SessionRecord>>> {
+    ) -> crate::store::error::Result<Option<Arc<SessionRecord>>> {
         let key = address.as_str();
         for _ in 0..UNLOCKED_COLD_READ_ATTEMPTS {
             let (incarnation, since) = {
@@ -1778,7 +2180,7 @@ impl SignalStoreCache {
         &self,
         address: &ProtocolAddress,
         record: SessionRecord,
-    ) -> core::result::Result<(), SessionRecord> {
+    ) -> Result<(), SessionRecord> {
         match self.try_lock_sessions() {
             Some(mut state) => {
                 state.put(address.as_str(), record);
@@ -1793,8 +2195,19 @@ impl SignalStoreCache {
     /// knows: `Some` only when the lock is free AND the entry is cached;
     /// `None` sends the caller to the async path (backend consult).
     pub fn try_has_session(&self, address: &ProtocolAddress) -> Option<bool> {
+        if self.pq_retirement_pending(address) {
+            return Some(false);
+        }
         let state = self.try_lock_sessions()?;
         state.cache.get(address.as_str()).map(SessionEntry::exists)
+    }
+
+    /// Whether a stale PQ retirement for `address` is still owed. While it
+    /// is, the session must not be selected for encryption: the retained
+    /// intent is retried by the PQ ensure pass before selection.
+    fn pq_retirement_pending(&self, address: &ProtocolAddress) -> bool {
+        self.pq_identity_changes_if_initialized()
+            .is_some_and(|tracker| tracker.pending_retirement(address).is_some())
     }
 
     pub async fn delete_session(&self, address: &ProtocolAddress) {
@@ -1816,7 +2229,10 @@ impl SignalStoreCache {
         &self,
         address: &ProtocolAddress,
         backend: &dyn SignalStore,
-    ) -> Result<bool> {
+    ) -> crate::store::error::Result<bool> {
+        if self.pq_retirement_pending(address) {
+            return Ok(false);
+        }
         let key = address.as_str();
         for _ in 0..UNLOCKED_COLD_READ_ATTEMPTS {
             let (incarnation, since) = {
@@ -1868,7 +2284,7 @@ impl SignalStoreCache {
         &self,
         addresses: &[ProtocolAddress],
         backend: &dyn SignalStore,
-    ) -> Result<()> {
+    ) -> crate::store::error::Result<()> {
         let (missing, since) = {
             let state = self.lock_sessions().await;
             let mut missing = Vec::new();
@@ -1885,12 +2301,20 @@ impl SignalStoreCache {
         }
         // Backend I/O outside the lock, like every other cold path.
         let loaded = backend.get_sessions_batch(&missing).await?;
+        let aligned = loaded.len() == missing.len()
+            && missing.windows(2).all(|keys| keys[0] < keys[1])
+            && loaded
+                .iter()
+                .zip(&missing)
+                .all(|((address, _), key)| address == key);
+        let by_address = (!aligned).then(|| {
+            loaded
+                .iter()
+                .map(|(address, record)| (address.as_ref(), record.as_ref()))
+                .collect::<HashMap<_, _>>()
+        });
         let mut state = self.lock_sessions().await;
-        let mut found: HashMap<&str, &[u8]> = HashMap::with_capacity(loaded.len());
-        for (address, record) in &loaded {
-            found.insert(address.as_ref(), record.as_ref());
-        }
-        for key in &missing {
+        for (index, key) in missing.into_iter().enumerate() {
             // Raced with a concurrent install, checkout or eviction: keep the
             // newer entry, or skip a key whose newer write was dropped behind
             // us, rather than rewinding it with the batch's older read. This is
@@ -1903,16 +2327,17 @@ impl SignalStoreCache {
             // Decoded against the current incarnation, which may have bumped
             // while the batch was in flight; the rows are still the backend's
             // truth either way.
-            let record = found
-                .get(key.as_ref())
-                .copied()
-                .and_then(|bytes| Self::decode_stored_session(key, bytes, &state.incarnation))
-                .map(Arc::new);
-            let entry = match &record {
-                Some(record) => SessionEntry::Present(record.clone()),
+            let bytes = match &by_address {
+                Some(rows) => rows.get(key.as_ref()).copied(),
+                None => Some(loaded[index].1.as_ref()),
+            };
+            let record = bytes
+                .and_then(|bytes| Self::decode_stored_session(&key, bytes, &state.incarnation));
+            let entry = match record {
+                Some(record) => SessionEntry::Present(Arc::new(record)),
                 None => SessionEntry::Absent,
             };
-            state.cache.insert(key.clone(), entry);
+            state.cache.insert(key, entry);
         }
         state.evict_if_needed(self.max_entries);
         Ok(())
@@ -1925,9 +2350,21 @@ impl SignalStoreCache {
         state: &mut ByteStoreState,
         address: &ProtocolAddress,
         identity: &IdentityKey,
-    ) -> std::result::Result<IdentityChange, SignalProtocolError> {
+    ) -> Result<IdentityChange, SignalProtocolError> {
         let previous = state.cache.get(address.as_str()).and_then(Option::as_deref);
-        let change = match previous.filter(|bytes| !bytes.is_empty()) {
+        let change = Self::identity_change(previous, identity)?;
+        let data = identity.public_key().public_key_bytes();
+        let _change = self.identity_write_change(state, address, data);
+        state.put_dedup(address.as_str(), data);
+        state.evict_if_needed(self.max_entries);
+        Ok(change)
+    }
+
+    fn identity_change(
+        previous: Option<&[u8]>,
+        identity: &IdentityKey,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        Ok(match previous.filter(|bytes| !bytes.is_empty()) {
             None => IdentityChange::NewOrUnchanged,
             Some(bytes) => {
                 let previous = IdentityKey::new(
@@ -1947,11 +2384,261 @@ impl SignalStoreCache {
                     }
                 }
             }
+        })
+    }
+
+    /// Store a verified account anchor before publishing its PQ session.
+    /// The caller holds the ordinary account lock.
+    ///
+    /// `expected_pq_generation` fences the write against a cache clear: it
+    /// is re-checked under `flush_lock`, which the clear also takes before
+    /// it bumps the generation, so a clear that finished after the caller
+    /// captured its generation cannot leave a durable anchor behind a
+    /// discarded session.
+    ///
+    /// `runtime` detaches the backend write so a cancelled caller cannot
+    /// release the flush ordering while the write is still in flight;
+    /// without one the write runs inline on the caller.
+    pub async fn save_identity_durable(
+        self: &Arc<Self>,
+        address: &ProtocolAddress,
+        identity: &IdentityKey,
+        backend: Arc<dyn SignalStore>,
+        expected_pq_generation: u64,
+        publication_address: &ProtocolAddress,
+        runtime: Option<Arc<dyn crate::runtime::Runtime>>,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        // Take the detached gate before reading the previous anchor or
+        // pinning, and move it into the detached write: a queued writer
+        // must never read a newer anchor saved after its caller was
+        // cancelled and replace it with the older key it observed. The
+        // plain flush lock covers the prelude and the write itself; the
+        // detached gate only adds transferable ownership across the spawn.
+        let tracker = self.pq_identity_changes();
+        let detached_guard = tracker.detached_gate().lock_arc().await;
+        let flush_guard = self.flush_lock.lock().await;
+        if tracker.generation() != expected_pq_generation {
+            return Err(SignalProtocolError::InvalidState(
+                "PQ identity publication",
+                "identity cache was discarded".into(),
+            ));
+        }
+        let previous = self
+            .get_identity(address, &*backend)
+            .await
+            .map_err(|error| {
+                SignalProtocolError::BackendError("load account anchor", Box::new(error))
+            })?;
+        let change = Self::identity_change(previous.as_deref(), identity)?;
+        let key = address.as_str();
+        let bytes = *identity.public_key().public_key_bytes();
+        if previous.as_deref() == Some(bytes.as_slice())
+            && !self.identities.lock().await.dirty.contains(key)
+        {
+            return Ok(change);
+        }
+        // Pin the previous anchor until the backend acknowledges the write.
+        // A present anchor pins dirty; an absent one pins as a rollback
+        // deletion (marked in `dirty`) so a flush can process the
+        // recovery and `clear_after_flush` can proceed once it lands. A
+        // write that committed but reported an error, or a caller cancelled
+        // mid-write, then leaves the retry comparing against the old anchor
+        // instead of reloading the new one as unchanged.
+        {
+            let mut state = self.identities.lock().await;
+            let pin_matches = match state.cache.get(key) {
+                Some(current) => current.as_deref() == previous.as_deref(),
+                None => true,
+            };
+            if pin_matches {
+                match &previous {
+                    Some(old) => {
+                        let addr = state.key_for(key);
+                        state.cache.insert(addr.clone(), Some(old.clone()));
+                        state.dirty.insert(addr.clone());
+                        state.deleted.remove(&addr);
+                    }
+                    None => {
+                        // An explicit deletion already pending reads the
+                        // same as the absent anchor we loaded. Only mark
+                        // the rollback pin when the pending deletion is
+                        // not already an explicit one, or the writer would
+                        // relabel that deletion as its own and install the
+                        // new key over it on acknowledgment.
+                        let explicit_delete =
+                            state.deleted.contains(key) && !state.pinned_absent_contains(key);
+                        state.delete(key);
+                        if !explicit_delete {
+                            let addr = state.key_for(key);
+                            state.pin_absent(addr);
+                        }
+                    }
+                }
+            }
+        }
+        drop(flush_guard);
+        let write = PinnedIdentityWrite {
+            backend,
+            address: address.clone(),
+            identity: *identity,
+            publication_address: publication_address.clone(),
+            generation: expected_pq_generation,
+            bytes,
+            previous,
+            change,
         };
-        let data = identity.public_key().public_key_bytes();
-        let _change = self.identity_write_change(state, address, data);
-        state.put_dedup(address.as_str(), data);
-        state.evict_if_needed(self.max_entries);
+        if let Some(runtime) = runtime {
+            let (tx, rx) = async_channel::bounded(1);
+            let cache = Arc::clone(self);
+            runtime.spawn_detached(Box::pin(async move {
+                let result = cache.write_pinned_identity(detached_guard, write).await;
+                let _ = tx.send(result).await;
+            }));
+            rx.recv().await.map_err(|_| {
+                SignalProtocolError::InvalidState(
+                    "store account anchor",
+                    "detached identity write was dropped".into(),
+                )
+            })?
+        } else {
+            self.write_pinned_identity(detached_guard, write).await
+        }
+    }
+
+    /// The backend write behind [`Self::save_identity_durable`], owning
+    /// the detached gate for its whole duration so durable writes for an
+    /// address commit in order even when the requesting caller is cancelled.
+    async fn write_pinned_identity(
+        &self,
+        _detached_guard: async_lock::MutexGuardArc<()>,
+        write: PinnedIdentityWrite,
+    ) -> Result<IdentityChange, SignalProtocolError> {
+        let PinnedIdentityWrite {
+            backend,
+            address,
+            identity,
+            publication_address,
+            generation,
+            bytes,
+            previous,
+            change,
+        } = write;
+        let _flush_guard = self.flush_lock.lock().await;
+        if self.pq_identity_changes().generation() != generation {
+            return Err(SignalProtocolError::InvalidState(
+                "PQ identity publication",
+                "identity cache was discarded".into(),
+            ));
+        }
+        // The prelude released the flush lock before this write reacquired
+        // it. A classic save (and its flush) in that gap installs a newer
+        // anchor clean; writing the captured identity over it would leave
+        // storage permanently behind the cache. Abort instead: the newer
+        // anchor stands and a retry re-reads it as previous. A cache miss
+        // is not supersession by itself: a flush in the gap can persist
+        // the pin and evict it clean, so only a backend value that differs
+        // from the captured previous anchor proves a newer save landed.
+        let cached = {
+            let state = self.identities.lock().await;
+            state.cache.get(address.as_str()).cloned()
+        };
+        let still_pinned = match cached {
+            Some(current) => current.as_deref() == previous.as_deref(),
+            None => {
+                let stored = backend
+                    .load_identity(address.as_str())
+                    .await
+                    .map_err(|error| {
+                        SignalProtocolError::BackendError("load account anchor", Box::new(error))
+                    })?;
+                if stored.as_ref().map(|v| v.as_slice()) != previous.as_deref() {
+                    false
+                } else {
+                    // Storage still holds the captured previous anchor, so
+                    // the pin was evicted clean rather than superseded.
+                    // Restore it before writing: a concurrent cold read
+                    // must hit the pin (or the new value on completion),
+                    // never cache the old stored key behind this write.
+                    let mut state = self.identities.lock().await;
+                    match state.cache.get(address.as_str()) {
+                        Some(current) => current.as_deref() == previous.as_deref(),
+                        None => {
+                            match &previous {
+                                Some(old) => {
+                                    let addr = state.key_for(address.as_str());
+                                    state.cache.insert(addr.clone(), Some(old.clone()));
+                                    state.dirty.insert(addr.clone());
+                                    state.deleted.remove(&addr);
+                                }
+                                None => {
+                                    state.delete(address.as_str());
+                                    let addr = state.key_for(address.as_str());
+                                    state.pin_absent(addr);
+                                }
+                            }
+                            true
+                        }
+                    }
+                }
+            }
+        };
+        if !still_pinned {
+            return Err(SignalProtocolError::InvalidState(
+                "PQ identity publication",
+                "identity superseded by a newer save".into(),
+            ));
+        }
+        let key = address.as_str();
+        // Retain the change under the publication address before the write
+        // starts, so a caller cancelled at any later point (during the
+        // write, or after the result was sent but before it resumed) still
+        // leaves the retry able to report the replacement. The matching
+        // publication removes the entry when it commits.
+        if change.is_changed() {
+            self.pq_identity_changes().retain_change(
+                generation,
+                &publication_address,
+                identity,
+                change,
+            );
+        }
+        let _continuity = change
+            .is_changed()
+            .then(|| self.identity_address_change(&address));
+        backend.put_identity(key, bytes).await.map_err(|error| {
+            SignalProtocolError::BackendError("store account anchor", Box::new(error))
+        })?;
+        let mut state = self.identities.lock().await;
+        // Preserve a newer identity an independent save installed while the
+        // write was in flight, including its dirty marker for the flush. A
+        // deletion tombstone recorded after this write pinned its absent
+        // anchor is not the pin: the explicit deletion wins and the flush
+        // removes the just-written backend row.
+        let tombstone = state.deleted.contains(key) && !state.pinned_absent_contains(key);
+        let still_pinned = !tombstone
+            && match state.cache.get(key) {
+                Some(current) => {
+                    current.as_deref() == previous.as_deref()
+                        || current.as_deref() == Some(bytes.as_slice())
+                }
+                None => false,
+            };
+        if still_pinned {
+            state.put_dedup(key, &bytes);
+            state.dirty.remove(key);
+            state.deleted.remove(key);
+            state.evict_if_needed(self.max_entries);
+        }
+        drop(state);
+        if change.is_changed() {
+            // Refresh the retention under the current generation. A clear
+            // that advanced the generation while this write was in flight
+            // rejected the caller's checkout, but the anchor already
+            // committed; retaining under the new generation keeps the
+            // replacement reportable on redelivery.
+            let tracker = self.pq_identity_changes();
+            tracker.retain_change(tracker.generation(), &publication_address, identity, change);
+        }
         Ok(change)
     }
 
@@ -1961,7 +2648,7 @@ impl SignalStoreCache {
         &self,
         address: &ProtocolAddress,
         identity: &IdentityKey,
-    ) -> Option<std::result::Result<IdentityChange, SignalProtocolError>> {
+    ) -> Option<Result<IdentityChange, SignalProtocolError>> {
         let mut state = self.identities.try_lock()?;
         state.cache.get(address.as_str())?;
         Some(self.save_identity_locked(&mut state, address, identity))
@@ -1975,7 +2662,7 @@ impl SignalStoreCache {
         address: &ProtocolAddress,
         identity: &IdentityKey,
         backend: &dyn SignalStore,
-    ) -> std::result::Result<IdentityChange, SignalProtocolError> {
+    ) -> Result<IdentityChange, SignalProtocolError> {
         let key = address.as_str();
         for _ in 0..UNLOCKED_COLD_READ_ATTEMPTS {
             let since = {
@@ -2010,11 +2697,49 @@ impl SignalStoreCache {
         self.save_identity_locked(&mut state, address, identity)
     }
 
+    pub async fn prefetch_identities(
+        &self,
+        addresses: &[ProtocolAddress],
+        backend: &dyn SignalStore,
+    ) -> crate::store::error::Result<()> {
+        if addresses.len() < 2 {
+            return Ok(());
+        }
+        let (missing, since) = {
+            let state = self.identities.lock().await;
+            let missing: Vec<_> = addresses
+                .iter()
+                .map(ProtocolAddress::as_str)
+                .filter(|key| state.cache.get(key).is_none())
+                .map(Arc::from)
+                .collect();
+            (missing, state.cache.removal_seq())
+        };
+        if missing.len() < 2 {
+            return Ok(());
+        }
+        let Some(loaded) = backend.load_identities_batch(&missing).await? else {
+            return Ok(());
+        };
+        let mut found: HashMap<_, _> = loaded.into_iter().collect();
+        // A replacement can be flushed and evicted before the read returns.
+        let mut state = self.identities.lock().await;
+        for key in missing {
+            if state.cache.get(key.as_ref()).is_some() || state.cache.removed_since(&key, since) {
+                continue;
+            }
+            let value = found.remove(key.as_ref()).map(Arc::from);
+            state.cache.insert(key, value);
+        }
+        state.evict_if_needed(self.max_entries);
+        Ok(())
+    }
+
     pub async fn get_identity(
         &self,
         address: &ProtocolAddress,
         backend: &dyn SignalStore,
-    ) -> Result<Option<Arc<[u8]>>> {
+    ) -> crate::store::error::Result<Option<Arc<[u8]>>> {
         let key = address.as_str();
         // Cache check inside scoped lock so concurrent callers don't queue on
         // the mutex during the backend roundtrip. Mirrors get_session/has_session.
@@ -2067,7 +2792,7 @@ impl SignalStoreCache {
         address: &ProtocolAddress,
         data: &[u8],
         backend: &dyn SignalStore,
-    ) -> Result<bool> {
+    ) -> Result<bool, IdentityPersistenceError> {
         self.persist_identity_and_alias_if_absent_or_equal(address, None, data, backend)
             .await
     }
@@ -2081,7 +2806,7 @@ impl SignalStoreCache {
         alias: Option<&ProtocolAddress>,
         data: &[u8],
         backend: &dyn SignalStore,
-    ) -> Result<bool> {
+    ) -> Result<bool, IdentityPersistenceError> {
         self.persist_identity_and_alias_in_epoch(
             address,
             alias,
@@ -2100,10 +2825,10 @@ impl SignalStoreCache {
         data: &[u8],
         backend: &dyn SignalStore,
         epoch: Option<u64>,
-    ) -> Result<bool> {
+    ) -> Result<bool, IdentityPersistenceError> {
         let key: [u8; 32] = data
             .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid bootstrap identity length"))?;
+            .map_err(|_| IdentityPersistenceError::InvalidBootstrapIdentity)?;
         // Serialize with full flushes so an older snapshot cannot overwrite
         // this write. Persist only this identity: session ratchets may belong
         // to an offline batch whose plaintext is not durable yet.
@@ -2119,10 +2844,9 @@ impl SignalStoreCache {
                     .await?
                     .map(Arc::from),
             };
-            anyhow::ensure!(
-                previous.as_deref().is_none_or(|known| known.len() == 32),
-                "invalid stored bootstrap identity length"
-            );
+            if previous.as_deref().is_some_and(|known| known.len() != 32) {
+                return Err(IdentityPersistenceError::InvalidStoredBootstrapIdentity);
+            }
             matches &= previous.as_deref().is_none_or(|known| known == data);
             // Preserve the observed absence/equality for change classification.
             // An uncached first write must not retire another request's epoch.
@@ -2177,6 +2901,220 @@ impl SignalStoreCache {
         Ok(true)
     }
 
+    /// Batch form of [`Self::persist_identity_and_alias_in_epoch`] for a
+    /// group refresh's cold members: the same absent-or-equal CAS and
+    /// per-account epoch check per entry, but the accepted anchors land
+    /// in chunked `put_identities_batch` calls under one flush lock
+    /// instead of one storage transaction per account (#2265 measured
+    /// ~13 ms of serial persistence per cold member). An entry whose
+    /// stored key conflicts or whose epoch moved is skipped (`false`)
+    /// without holding back the rest; the caller falls through to the
+    /// per-account bootstrap for it. Outcomes align with `writes`.
+    /// `admit` is rechecked under the flush lock before each chunk is
+    /// submitted, so a caller scope that ends while waiting for durable
+    /// ordering stops the remaining chunks instead of anchoring late.
+    #[inline(never)]
+    pub async fn persist_bootstrap_identities_batch(
+        &self,
+        writes: &[BootstrapIdentityWrite],
+        backend: &dyn SignalStore,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<Vec<bool>, IdentityPersistenceError> {
+        let mut outcomes = vec![false; writes.len()];
+        if writes.is_empty() {
+            return Ok(outcomes);
+        }
+        // Serialize with full flushes, exactly as the single write does,
+        // so an older snapshot cannot overwrite these anchors.
+        let _flush = self.flush_lock.lock().await;
+        let mut state = self.identities.lock().await;
+        // Resolve every previous anchor first — cache, then one batch
+        // load for the misses — so a corrupt stored row fails the batch
+        // before any anchor is written.
+        // Vec, not HashMap: a refresh batch is a few hundred entries
+        // and the linear scans stay cheaper than hashing every address.
+        let mut previous: PreviousAnchors = Vec::new();
+        let mut misses: Vec<Arc<str>> = Vec::new();
+        for write in writes {
+            for address in write.addresses() {
+                if previous
+                    .iter()
+                    .any(|(known, _)| known.as_ref() == address.as_str())
+                {
+                    continue;
+                }
+                match state.cache.get(address.as_str()) {
+                    Some(cached) => {
+                        previous.push((Arc::from(address.as_str()), cached.clone()));
+                    }
+                    None => {
+                        previous.push((Arc::from(address.as_str()), None));
+                        misses.push(Arc::from(address.as_str()));
+                    }
+                }
+            }
+        }
+        if !misses.is_empty() {
+            match backend.load_identities_batch(&misses).await? {
+                Some(rows) => {
+                    for (address, key) in rows {
+                        if let Some((_, slot)) =
+                            previous.iter_mut().find(|(known, _)| *known == address)
+                        {
+                            *slot = Some(Arc::from(key.as_slice()));
+                        }
+                    }
+                }
+                None => {
+                    for address in &misses {
+                        let loaded = backend.load_identity(address).await?;
+                        if let Some((_, slot)) =
+                            previous.iter_mut().find(|(known, _)| known == address)
+                        {
+                            *slot = loaded.map(|key| Arc::from(key.as_slice()));
+                        }
+                    }
+                }
+            }
+        }
+        if previous
+            .iter()
+            .filter_map(|(_, known)| known.as_deref())
+            .any(|known| known.len() != 32)
+        {
+            return Err(IdentityPersistenceError::InvalidStoredBootstrapIdentity);
+        }
+        for (address, observed) in &previous {
+            state.cache.insert(address.clone(), observed.clone());
+        }
+        let mut accepted: Vec<usize> = Vec::new();
+        // One anchor per address per batch, aliases included: a second
+        // entry claiming an address with a different key would make the
+        // batch's last row win over the first entry's verdict.
+        let mut claimed: Vec<(&str, [u8; 32])> = Vec::new();
+        for (index, write) in writes.iter().enumerate() {
+            if write.addresses().any(|address| {
+                claimed
+                    .iter()
+                    .find(|(known, _)| *known == address.as_str())
+                    .is_some_and(|(_, key)| *key != write.key)
+            }) || claimed
+                .iter()
+                .any(|(known, _)| *known == write.address.as_str())
+            {
+                continue;
+            }
+            let matches = write.addresses().all(|address| {
+                previous
+                    .iter()
+                    .find(|(known, _)| known.as_ref() == address.as_str())
+                    .is_some_and(|(_, known)| known.as_deref().is_none_or(|key| key == write.key))
+            });
+            if matches && write.epoch_unchanged(&self.identity_continuity) {
+                for address in write.addresses() {
+                    claimed.push((address.as_str(), write.key));
+                }
+                accepted.push(index);
+            }
+        }
+        if accepted.is_empty() {
+            state.evict_if_needed(self.max_entries);
+            return Ok(outcomes);
+        }
+        // Pin each chunk dirty immediately before submitting it, as
+        // the single write does: a storage error keeps that chunk's
+        // intent for a later flush, while chunks never submitted stay
+        // unpublished — no warm cache entry, no dirty intent a generic
+        // flush could persist unchecked, and any pending deletion for
+        // the address survives untouched.
+        let mut write_result: Result<(), IdentityPersistenceError> = Ok(());
+        let mut attempted: Vec<usize> = Vec::new();
+        for chunk in accepted.chunks(BOOTSTRAP_IDENTITY_BATCH_SIZE) {
+            if !admit() {
+                write_result = Err(IdentityPersistenceError::BatchAdmissionClosed);
+                break;
+            }
+            // An epoch that moved while an earlier chunk was in storage
+            // skips its entry here, before it is ever pinned.
+            let live: Vec<usize> = chunk
+                .iter()
+                .copied()
+                .filter(|&index| writes[index].epoch_unchanged(&self.identity_continuity))
+                .collect();
+            if live.is_empty() {
+                continue;
+            }
+            for &index in &live {
+                let write = &writes[index];
+                state.put_dedup(write.address.as_str(), &write.key);
+            }
+            let rows: Vec<(Arc<str>, [u8; 32])> = live
+                .iter()
+                .map(|&index| {
+                    let write = &writes[index];
+                    (Arc::from(write.address.as_str()), write.key)
+                })
+                .collect();
+            attempted.extend_from_slice(&live);
+            if let Err(error) = backend.put_identities_batch(&rows).await {
+                write_result = Err(error.into());
+                break;
+            }
+        }
+        // An epoch that moved while storage was busy retires only that
+        // account's own write, before durable ordering is released.
+        // Only attempted rows can have committed; retiring an
+        // unattempted entry would delete an anchor this batch never
+        // wrote. Retirement itself awaits storage, and a primary can
+        // change during that await, so recheck until a pass finds no
+        // moved entry: the verdict must still hold when it returns,
+        // with no await after the final check.
+        for &index in &attempted {
+            outcomes[index] = true;
+        }
+        loop {
+            let moved: Vec<usize> = attempted
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    outcomes[index] && !writes[index].epoch_unchanged(&self.identity_continuity)
+                })
+                .collect();
+            if moved.is_empty() {
+                break;
+            }
+            let retired: Vec<Arc<str>> = moved
+                .iter()
+                .map(|&index| {
+                    outcomes[index] = false;
+                    Arc::from(writes[index].address.as_str())
+                })
+                .collect();
+            let _retirement = self.identity_continuity.changing_primary(
+                retired
+                    .iter()
+                    .map(|address| user_of_protocol_address(address)),
+            );
+            for address in &retired {
+                state.delete(address);
+            }
+            backend.delete_identities_batch(&retired).await?;
+            for address in &retired {
+                state.deleted.remove(address.as_ref());
+            }
+        }
+        write_result?;
+        for &index in &accepted {
+            if outcomes[index] {
+                let address = writes[index].address.as_str();
+                state.dirty.remove(address);
+                state.deleted.remove(address);
+            }
+        }
+        state.evict_if_needed(self.max_entries);
+        Ok(outcomes)
+    }
+
     /// Persist verified account aliases only if every previous key still matches.
     /// The worker retains durable write ordering through storage completion,
     /// even if its requester is cancelled. Cache publication follows the entire
@@ -2188,7 +3126,7 @@ impl SignalStoreCache {
         data: &[u8; 32],
         backend: Arc<dyn SignalStore>,
         runtime: &dyn crate::runtime::Runtime,
-    ) -> Result<bool> {
+    ) -> Result<bool, IdentityPersistenceError> {
         self.persist_identities_if_equal_owned(identities, data, backend, runtime, None)
             .await
     }
@@ -2201,7 +3139,7 @@ impl SignalStoreCache {
         backend: Arc<dyn SignalStore>,
         runtime: &dyn crate::runtime::Runtime,
         epoch: Option<u64>,
-    ) -> Result<bool> {
+    ) -> Result<bool, IdentityPersistenceError> {
         self.persist_identities_if_equal_owned(identities, data, backend, runtime, Some(epoch))
             .await
     }
@@ -2213,7 +3151,7 @@ impl SignalStoreCache {
         backend: Arc<dyn SignalStore>,
         runtime: &dyn crate::runtime::Runtime,
         authentication_epoch: Option<Option<u64>>,
-    ) -> Result<bool> {
+    ) -> Result<bool, IdentityPersistenceError> {
         let cache = Arc::clone(self);
         let identities = identities.to_vec();
         let data = *data;
@@ -2231,7 +3169,7 @@ impl SignalStoreCache {
         }));
         receive
             .await
-            .map_err(|_| anyhow::anyhow!("identity persistence worker stopped"))?
+            .map_err(|_| IdentityPersistenceError::WorkerStopped)?
     }
 
     /// Serialize the complete alias write while retaining old anchors on errors.
@@ -2241,7 +3179,7 @@ impl SignalStoreCache {
         data: &[u8; 32],
         backend: &dyn SignalStore,
         authentication_epoch: Option<Option<u64>>,
-    ) -> Result<bool> {
+    ) -> Result<bool, IdentityPersistenceError> {
         let mut reloads = 0;
         let (_flush, mut state) = loop {
             // Preloads can be evicted while waiting for an earlier writer.
@@ -2429,6 +3367,16 @@ impl SignalStoreCache {
         state.delete(address.as_str());
     }
 
+    /// Delete a session, its identity, and any pending identity notification.
+    /// The caller holds the session address lock.
+    pub async fn delete_pairwise_state(&self, address: &ProtocolAddress) {
+        self.delete_session(address).await;
+        self.delete_identity(address).await;
+        if let Some(pending) = self.pq_identity_changes_if_initialized() {
+            pending.discard(address);
+        }
+    }
+
     /// Move an unchanged primary between aliases without retiring its authentication.
     /// The caller must hold both session guards and prove current reciprocal alias
     /// ownership under its mapping guard. Cache eviction is not proof of absence.
@@ -2497,7 +3445,7 @@ impl SignalStoreCache {
         &self,
         name: &SenderKeyName,
         backend: &dyn SignalStore,
-    ) -> Result<Option<Arc<SenderKeyRecord>>> {
+    ) -> Result<Option<Arc<SenderKeyRecord>>, SenderKeyCacheError> {
         let key = name.cache_key();
         for _ in 0..UNLOCKED_COLD_READ_ATTEMPTS {
             let (incarnation, since) = {
@@ -2513,13 +3461,13 @@ impl SignalStoreCache {
             // half of the miss. Errors are held rather than raised, so a
             // concurrent write still wins the re-check below: an unreadable row
             // must not fail an operation the cache can already answer.
-            let decoded: Result<Option<Arc<SenderKeyRecord>>> =
+            let decoded: Result<Option<Arc<SenderKeyRecord>>, SenderKeyCacheError> =
                 match backend.get_sender_key(key).await {
                     Ok(Some(bytes)) => SenderKeyRecord::deserialize_for_store(&bytes, &incarnation)
                         .map(|record| Some(Arc::new(record)))
-                        .map_err(anyhow::Error::from),
+                        .map_err(SenderKeyCacheError::from),
                     Ok(None) => Ok(None),
-                    Err(error) => Err(anyhow::Error::from(error)),
+                    Err(error) => Err(SenderKeyCacheError::from(error)),
                 };
 
             let mut state = self.sender_keys.lock().await;
@@ -2674,7 +3622,7 @@ impl SignalStoreCache {
         &self,
         name: &SenderKeyName,
         backend: &dyn SignalStore,
-    ) -> Result<()> {
+    ) -> crate::store::error::Result<()> {
         let lock = self.sender_key_lock(name).await;
         let _guard = lock.lock().await;
         let _flush_guard = self.flush_lock.lock().await;
@@ -2713,7 +3661,7 @@ impl SignalStoreCache {
         &self,
         name: &SenderKeyName,
         backend: &dyn SignalStore,
-    ) -> Result<()> {
+    ) -> Result<(), SenderKeyCacheError> {
         let lock = self.sender_key_lock(name).await;
         let _guard = lock.lock().await;
         let _flush_guard = self.flush_lock.lock().await;
@@ -2759,10 +3707,27 @@ impl SignalStoreCache {
     /// buffered prekey only once its own session is durable; a session still
     /// checked out defers just that prekey, not the others.
     pub async fn remove_prekey(&self, prekey_id: u32, session_address: &str) {
+        self.lock_sessions().await.removed_prekeys.insert(
+            ConsumedPrekey::Classic(prekey_id),
+            Arc::from(session_address),
+        );
+    }
+
+    /// A Kyber prekey belongs to the device, so different sender session
+    /// locks cannot serialize its use. Hold through session promotion and
+    /// recording the consumption intent.
+    pub async fn lock_kyber_receive(&self) -> async_lock::MutexGuardArc<()> {
+        self.pq_identity_changes()
+            .kyber_receive_lock()
+            .lock_arc()
+            .await
+    }
+
+    pub async fn kyber_prekey_consumed(&self, id: u32) -> bool {
         self.lock_sessions()
             .await
             .removed_prekeys
-            .insert(prekey_id, Arc::from(session_address));
+            .contains_key(&ConsumedPrekey::Kyber(id))
     }
 
     // === Flush ===
@@ -2771,49 +3736,67 @@ impl SignalStoreCache {
     /// cover capture and confirmation of record writes. Consumed-prekey removal
     /// additionally excludes session mutations through its destructive I/O.
     /// A concurrent mutation stays dirty unless that exact record was persisted.
-    pub async fn flush(&self, backend: &dyn SignalStore) -> Result<()> {
+    pub async fn flush(&self, backend: &dyn SignalStore) -> Result<(), SignalCacheFlushError> {
         let _flush_guard = self.flush_lock.lock().await;
         self.flush_sessions(backend).await?;
         self.flush_identities(backend).await?;
         self.flush_sender_keys(backend).await
     }
 
-    async fn flush_sessions(&self, backend: &dyn SignalStore) -> Result<()> {
-        let (batch, versions, deleted, mut prekeys) = {
+    async fn flush_sessions(&self, backend: &dyn SignalStore) -> crate::store::error::Result<()> {
+        let (snapshot, consumed) = {
             let state = self.lock_sessions().await;
-            let mut batch = Vec::with_capacity(state.dirty.len());
-            let mut versions = Vec::with_capacity(state.dirty.len());
-            for address in &state.dirty {
-                if let Some(record) = state
-                    .cache
-                    .get(address.as_ref())
-                    .and_then(SessionEntry::flushable_record)
-                {
-                    let mut bytes = Vec::new();
-                    record.serialize_into_for_store(&mut bytes, &state.incarnation);
-                    batch.push((address.clone(), bytes::Bytes::from(bytes)));
-                    versions.push((address.clone(), Arc::downgrade(record)));
-                }
-            }
-            // Capture consumption together with its session snapshot: a prekey
-            // buffered during the I/O must wait for the next snapshot, even if
-            // this flush persisted an older session at the same address.
-            let prekeys = state
-                .removed_prekeys
+            let snapshot = state.collect_flush_records();
+            let consumed: Vec<_> = snapshot
+                .prekeys
                 .iter()
-                .map(|(&id, address)| (id, address.clone(), PrekeyProbe::Needed))
-                .collect::<Vec<_>>();
-            (
-                batch,
-                versions,
-                state.deleted.iter().cloned().collect::<Vec<_>>(),
-                prekeys,
-            )
+                .filter_map(|(id, address, _)| {
+                    let ConsumedPrekey::Kyber(id) = *id else {
+                        return None;
+                    };
+                    (state.dirty.contains(address.as_ref())
+                        && state
+                            .cache
+                            .get(address.as_ref())
+                            .and_then(SessionEntry::flushable_record)
+                            .is_some())
+                    .then(|| (id, address.clone()))
+                })
+                .collect();
+            (snapshot, consumed)
         };
+        let SessionFlush {
+            records:
+                FlushRecords {
+                    batch,
+                    versions,
+                    deleted,
+                },
+            mut prekeys,
+        } = snapshot;
 
         if !batch.is_empty() {
-            backend.put_sessions_batch(&batch).await?;
+            if consumed.is_empty() {
+                backend.put_sessions_batch(&batch).await?;
+            } else {
+                // Pending keys remain reserved while the transaction is in flight.
+                // The flush gate orders this commit against later flushes and discards.
+                let ids: Vec<_> = consumed.iter().map(|(id, _)| *id).collect();
+                backend
+                    .put_sessions_and_retire_kyber_prekeys(&batch, &ids)
+                    .await?;
+            }
             let mut state = self.lock_sessions().await;
+            for (id, address) in consumed {
+                let key = ConsumedPrekey::Kyber(id);
+                if state
+                    .removed_prekeys
+                    .get(&key)
+                    .is_some_and(|current| Arc::ptr_eq(current, &address))
+                {
+                    state.removed_prekeys.remove(&key);
+                }
+            }
             for (address, version) in &versions {
                 if state
                     .cache
@@ -2832,6 +3815,12 @@ impl SignalStoreCache {
             }
             state.evict_if_needed(self.max_entries);
         }
+        // Deletion acknowledgments whose markers this flush clears. The
+        // prekey phase below still needs the proof for a consumed key
+        // whose session this flush deleted, even when the clean tombstone
+        // is then evicted (a zero-entry cache evicts it ahead of the
+        // probe): a cache miss alone proves nothing.
+        let mut deleted_acked: HashSet<Arc<str>> = HashSet::new();
         if !deleted.is_empty() {
             backend.delete_sessions_batch(&deleted).await?;
             let mut state = self.lock_sessions().await;
@@ -2842,6 +3831,7 @@ impl SignalStoreCache {
                 ) {
                     state.deleted.remove(address);
                     state.reservation_pending.remove(address);
+                    deleted_acked.insert(address.clone());
                 }
             }
             state.evict_if_needed(self.max_entries);
@@ -2850,79 +3840,135 @@ impl SignalStoreCache {
         if prekeys.is_empty() {
             return Ok(());
         }
-        let incarnation = {
-            let state = self.lock_sessions().await;
-            for (id, address, probe) in &mut prekeys {
-                *probe = state.prekey_probe(&state.removed_prekeys, *id, address);
-            }
-            state.incarnation
-        };
-        // Read-only probes can release the session lock. The outer flush gate keeps
-        // backend writes ordered; the destructive phase rechecks live cache
-        // state and consumption identity before trusting a probe result.
-        for (_, address, probe) in &mut prekeys {
-            if *probe == PrekeyProbe::Needed {
-                let durable = backend
-                    .get_session(address.as_ref())
-                    .await?
-                    .as_deref()
-                    .and_then(|bytes| Self::decode_stored_session(address, bytes, &incarnation))
-                    .is_some();
-                *probe = if durable {
-                    PrekeyProbe::Durable
-                } else {
-                    PrekeyProbe::Deferred
-                };
-            }
-        }
-        // Private-key deletion is irreversible: a new checkout could consume
-        // the same key before its newer session becomes durable. Exclude that
-        // window, including the gap between session return and consumption
-        // buffering, rather than merely retaining a newer buffer entry after
-        // its private key has already been destroyed.
-        let mut state = self.lock_sessions().await;
-        let mut deletable = Vec::new();
-        for (id, address, probe) in prekeys {
-            let durable = match state.prekey_probe(&state.removed_prekeys, id, &address) {
-                PrekeyProbe::Durable => true,
-                PrekeyProbe::Deferred => false,
-                PrekeyProbe::Needed => probe == PrekeyProbe::Durable,
+        let prekey_result: Result<(), crate::store::error::StoreError> = async {
+            let incarnation = {
+                let state = self.lock_sessions().await;
+                for (id, address, probe) in &mut prekeys {
+                    *probe = state.prekey_probe(*id, address);
+                }
+                state.incarnation
             };
-            if durable {
-                deletable.push(id);
-            }
-        }
-        if !deletable.is_empty() {
-            backend.remove_prekeys_batch(&deletable).await?;
-            for id in deletable {
-                state.removed_prekeys.remove(&id);
-            }
-        }
-        Ok(())
-    }
-
-    async fn flush_identities(&self, backend: &dyn SignalStore) -> Result<()> {
-        let (batch, versions, deleted) = {
-            let state = self.identities.lock().await;
-            let mut batch = Vec::with_capacity(state.dirty.len());
-            let mut versions = Vec::with_capacity(state.dirty.len());
-            for address in &state.dirty {
-                if let Some(Some(data)) = state.cache.get(address.as_ref()) {
-                    let key: [u8; 32] = data.as_ref().try_into().map_err(|_| {
-                        anyhow::anyhow!(
-                            "Corrupted identity key for {address}: expected 32 bytes, got {}",
-                            data.len()
+            // Read-only probes can release the session lock. The outer flush gate keeps
+            // backend writes ordered; the destructive phase rechecks live cache
+            // state and consumption identity before trusting a probe result.
+            for (_, address, probe) in &mut prekeys {
+                if *probe == PrekeyProbe::Needed {
+                    // An explicitly absent entry (deleted session) with no
+                    // stored row needs no durable session to tie the key to:
+                    // its deletion flushed ahead of this phase. A merely
+                    // uncached entry with no stored row has no durable session
+                    // either, and its key must survive — only the backend row
+                    // can prove durability there.
+                    let explicitly_absent = deleted_acked.contains(address.as_ref()) || {
+                        let state = self.lock_sessions().await;
+                        matches!(
+                            state.cache.get(address.as_ref()),
+                            Some(SessionEntry::Absent)
                         )
-                    })?;
-                    batch.push((address.clone(), key));
-                    versions.push((address.clone(), Arc::downgrade(data)));
+                    };
+                    let row = backend.get_session(address.as_ref()).await?;
+                    let durable = row
+                        .as_deref()
+                        .and_then(|bytes| Self::decode_stored_session(address, bytes, &incarnation))
+                        .is_some()
+                        || (row.is_none() && explicitly_absent);
+                    *probe = if durable {
+                        PrekeyProbe::Durable
+                    } else {
+                        PrekeyProbe::Deferred
+                    };
                 }
             }
-            (
-                batch,
-                versions,
-                state.deleted.iter().cloned().collect::<Vec<_>>(),
-            )
+            // Private-key deletion is irreversible: a new checkout could consume
+            // the same key before its newer session becomes durable. Exclude that
+            // window, including the gap between session return and consumption
+            // buffering, rather than merely retaining a newer buffer entry after
+            // its private key has already been destroyed.
+            let mut state = self.lock_sessions().await;
+            let mut classic = Vec::new();
+            let mut kyber = Vec::new();
+            for (id, address, probe) in prekeys {
+                let durable = match state.prekey_probe(id, &address) {
+                    PrekeyProbe::Durable => true,
+                    PrekeyProbe::Deferred => false,
+                    PrekeyProbe::Needed => probe == PrekeyProbe::Durable,
+                };
+                if durable {
+                    match id {
+                        ConsumedPrekey::Classic(id) => classic.push(id),
+                        ConsumedPrekey::Kyber(id) => kyber.push(id),
+                    }
+                } else if deleted_acked.contains(address.as_ref()) {
+                    // Retirement deferred after this flush consumed the
+                    // deletion proof. Restore the marker so the next flush
+                    // re-acknowledges the deletion ahead of the probe
+                    // instead of losing the proof with the evicted tombstone.
+                    match state.cache.get(address.as_ref()) {
+                        None => {
+                            state.cache.insert(address.clone(), SessionEntry::Absent);
+                            state.deleted.insert(address.clone());
+                        }
+                        Some(SessionEntry::Absent) => {
+                            state.deleted.insert(address.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !classic.is_empty() {
+                backend.remove_prekeys_batch(&classic).await?;
+                for id in classic {
+                    state.removed_prekeys.remove(&ConsumedPrekey::Classic(id));
+                }
+            }
+            if !kyber.is_empty() {
+                backend.remove_kyber_prekeys(&kyber).await?;
+                for id in kyber {
+                    state.removed_prekeys.remove(&ConsumedPrekey::Kyber(id));
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if prekey_result.is_err() {
+            // A lookup or removal error must not strand the consumption
+            // intent without its deletion proof. Restore the marker for
+            // every acknowledged address whose intent is still recorded,
+            // so the next flush re-acknowledges it ahead of the probe.
+            let mut state = self.lock_sessions().await;
+            for address in &deleted_acked {
+                if state
+                    .removed_prekeys
+                    .values()
+                    .any(|intent| intent.as_ref() == address.as_ref())
+                {
+                    match state.cache.get(address.as_ref()) {
+                        None => {
+                            state.cache.insert(address.clone(), SessionEntry::Absent);
+                            state.deleted.insert(address.clone());
+                        }
+                        Some(SessionEntry::Absent) => {
+                            state.deleted.insert(address.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        prekey_result
+    }
+
+    async fn flush_identities(
+        &self,
+        backend: &dyn SignalStore,
+    ) -> Result<(), SignalCacheFlushError> {
+        let FlushRecords {
+            batch,
+            versions,
+            deleted,
+        } = {
+            let state = self.identities.lock().await;
+            state.collect_flush_records()?
         };
         if !batch.is_empty() {
             backend.put_identities_batch(&batch).await?;
@@ -2941,6 +3987,7 @@ impl SignalStoreCache {
             for address in deleted {
                 if matches!(state.cache.get(address.as_ref()), Some(None)) {
                     state.deleted.remove(&address);
+                    state.dirty.remove(&address);
                 }
             }
             state.evict_if_needed(self.max_entries);
@@ -2948,54 +3995,65 @@ impl SignalStoreCache {
         Ok(())
     }
 
-    async fn flush_sender_keys(&self, backend: &dyn SignalStore) -> Result<()> {
-        let (batch, versions, deleted) = {
+    async fn flush_sender_keys(
+        &self,
+        backend: &dyn SignalStore,
+    ) -> Result<(), SignalCacheFlushError> {
+        let FlushRecords {
+            batch,
+            versions,
+            deleted,
+        } = {
             let state = self.sender_keys.lock().await;
-            let mut batch = Vec::with_capacity(state.dirty.len());
-            let mut versions = Vec::with_capacity(state.dirty.len());
-            let mut deleted = Vec::new();
-            for address in &state.dirty {
-                match state.cache.get(address.as_ref()) {
-                    Some(Some(record)) => {
-                        let bytes =
-                            record
-                                .serialize_for_store(&state.incarnation)
-                                .map_err(|e| {
-                                    anyhow::anyhow!("sender key serialize for {address}: {e}")
-                                })?;
-                        batch.push((address.clone(), bytes::Bytes::from(bytes)));
-                        versions.push((address.clone(), Arc::downgrade(record)));
-                    }
-                    Some(None) => deleted.push(address.clone()),
-                    None => {}
-                }
-            }
-            (batch, versions, deleted)
+            state.collect_flush_records()?
         };
-        if !deleted.is_empty() {
-            backend.delete_sender_keys_batch(&deleted).await?;
-            let mut state = self.sender_keys.lock().await;
-            for address in deleted {
-                if matches!(state.cache.get(address.as_ref()), Some(None)) {
-                    state.dirty.remove(&address);
-                    state.wire_gate_pending.remove(&address);
-                }
-            }
-            state.evict_if_needed(self.max_entries);
-        }
+        // Writes land before deletions, and a failure in one phase does not
+        // skip the other: the records are independent keys, and holding a
+        // new chain's write behind an unrelated tombstone's failed delete
+        // would block that chain's send without making either record safer.
+        // The first error still fails the flush, so batch-safe callers keep
+        // treating the whole cache as unflushed; whatever landed clears only
+        // its own dirty/gate marks, and the failed phase stays dirty for the
+        // next flush to retry.
+        let mut result = Ok(());
         if !batch.is_empty() {
-            backend.put_sender_keys_batch(&batch).await?;
-            let mut state = self.sender_keys.lock().await;
-            for (address, version) in versions {
-                if matches!(state.cache.get(address.as_ref()), Some(Some(record)) if same_flush_version(record, &version))
-                {
-                    state.dirty.remove(&address);
-                    state.wire_gate_pending.remove(&address);
+            match backend.put_sender_keys_batch(&batch).await {
+                Ok(()) => {
+                    let mut state = self.sender_keys.lock().await;
+                    for (address, version) in versions {
+                        if matches!(state.cache.get(address.as_ref()), Some(Some(record)) if same_flush_version(record, &version))
+                        {
+                            state.dirty.remove(&address);
+                            state.wire_gate_pending.remove(&address);
+                        }
+                    }
+                    state.evict_if_needed(self.max_entries);
+                }
+                Err(error) => result = Err(error.into()),
+            }
+        }
+        if !deleted.is_empty() {
+            match backend.delete_sender_keys_batch(&deleted).await {
+                Ok(()) => {
+                    let mut state = self.sender_keys.lock().await;
+                    for address in deleted {
+                        if matches!(state.cache.get(address.as_ref()), Some(None)) {
+                            state.dirty.remove(&address);
+                            state.wire_gate_pending.remove(&address);
+                        }
+                    }
+                    state.evict_if_needed(self.max_entries);
+                }
+                Err(error) => {
+                    if result.is_ok() {
+                        result = Err(SignalCacheFlushError::SenderKeyDeletion(
+                            crate::error::BoxedErrorSource::new(error),
+                        ));
+                    }
                 }
             }
-            state.evict_if_needed(self.max_entries);
         }
-        Ok(())
+        result
     }
 
     /// Whether an outbound ciphertext produced since the last flush is still
@@ -3008,18 +4066,98 @@ impl SignalStoreCache {
     /// Answered from the gates' flags so the common (open) case does not take
     /// either store lock.
     pub async fn needs_pre_wire_flush(&self) -> bool {
+        if let Some(needs_flush) = self.try_needs_pre_wire_flush() {
+            return needs_flush;
+        }
+        drop(self.lock_sessions().await);
+        self.wire_gates_raised()
+    }
+
+    /// Return the global gate decision when no deferred restore needs draining.
+    pub fn try_needs_pre_wire_flush(&self) -> Option<bool> {
         if self.wire_gates_raised() {
-            return true;
+            return Some(true);
         }
         // A restore that could not take the sessions lock is still holding its
         // record, and with it any lease that record raised. Only the drain in
         // `lock_sessions` moves it into the gate, so a queued restore is the
         // one state the flags cannot describe.
         if self.has_pending_session_restores.load(Ordering::Acquire) {
-            drop(self.lock_sessions().await);
-            return self.wire_gates_raised();
+            return None;
         }
-        false
+        Some(false)
+    }
+
+    /// A memoized DM fanout can encrypt under either the original device
+    /// address or its resolved LID. Check both, including own companions,
+    /// since a missing LID session can fall back to the original address.
+    /// A deferred restore or a contended lock needs the async check.
+    pub fn try_needs_pre_wire_flush_for_dm(
+        &self,
+        devices: &crate::send::ResolvedDmDevices,
+    ) -> Option<bool> {
+        let resolved = Self::dm_signal_addresses(devices)?;
+        let pending_gate = self.wire_gates[SESSION_WIRE_GATE].load(Ordering::Acquire);
+        if self.has_pending_session_restores.load(Ordering::Acquire) {
+            return None;
+        }
+        if !pending_gate {
+            return Some(false);
+        }
+        let state = self.sessions.try_lock()?;
+        if self.has_pending_session_restores.load(Ordering::Acquire) {
+            return None;
+        }
+        Some(state.has_pending_wire_session(devices.devices(), resolved))
+    }
+
+    /// Slow path for a contended session cache, pending restores, or a DM
+    /// without memoized addressing.
+    pub async fn needs_pre_wire_flush_for_dm(
+        &self,
+        devices: &crate::send::ResolvedDmDevices,
+    ) -> bool {
+        let Some(resolved) = Self::dm_signal_addresses(devices) else {
+            return self.needs_pre_wire_flush().await;
+        };
+        self.lock_sessions()
+            .await
+            .has_pending_wire_session(devices.devices(), resolved)
+    }
+
+    /// Whether a publication under one sender-key chain still needs a
+    /// pre-wire flush: that chain's lease is not yet durable, or any session
+    /// lease is. Sessions stay global here because a cold group send also
+    /// encrypts its SKDM under pairwise sessions, and the group device set
+    /// does not carry the resolved Signal addresses needed to scope those
+    /// the way the DM check is scoped. A dirty tombstone for another chain
+    /// therefore does not, by itself, make this return true; a tombstone
+    /// for this chain does, because `delete` keeps the chain's gate entry
+    /// when the deleted record had an unpersisted lease.
+    pub async fn needs_pre_wire_flush_for_sender_key(&self, cache_key: &str) -> bool {
+        if !self.wire_gates[SENDER_KEY_WIRE_GATE].load(Ordering::Acquire)
+            && !self.wire_gates[SESSION_WIRE_GATE].load(Ordering::Acquire)
+            && !self.has_pending_session_restores.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        // `lock_sessions` drains queued restores into the set first, so the
+        // emptiness read after it cannot miss a lease they carried.
+        if !self.lock_sessions().await.reservation_pending.is_empty() {
+            return true;
+        }
+        self.sender_keys
+            .lock()
+            .await
+            .wire_gate_pending
+            .contains(cache_key)
+    }
+
+    fn dm_signal_addresses(
+        devices: &crate::send::ResolvedDmDevices,
+    ) -> Option<&[wacore_binary::Jid]> {
+        let resolved = devices.signal_addressing()?.encryption();
+        (resolved.len() == devices.devices().len()).then_some(resolved)
     }
 
     /// `Acquire` pairs with the gates' `Release` publish: observing a lowered
@@ -3027,8 +4165,9 @@ impl SignalStoreCache {
     /// would let a send read "no lease pending" against a set another task has
     /// not finished emptying, which is the unsafe direction.
     fn wire_gates_raised(&self) -> bool {
-        self.session_wire_gate.load(Ordering::Acquire)
-            || self.sender_key_wire_gate.load(Ordering::Acquire)
+        self.wire_gates
+            .iter()
+            .any(|flag| flag.load(Ordering::Acquire))
     }
 
     /// Entry counts and estimated retained bytes for each store
@@ -3055,11 +4194,6 @@ impl SignalStoreCache {
     /// shares that key, which `key_for` canonicalizes, so it is charged once).
     /// Its entry count includes those pending-only addresses.
     ///
-    /// One residual overlap is accepted rather than tracked: an address
-    /// evicted while still pending is charged both as a pending-only key and
-    /// in the removal window that named it. That window holds 64 entries,
-    /// which bounds the overstatement to a handful of addresses — cheaper to
-    /// state than to reconcile on a report that is an estimate by contract.
     pub async fn memory_stats(
         &self,
     ) -> (
@@ -3167,20 +4301,72 @@ impl SignalStoreCache {
         let _identity_change = self.identity_continuity.changing([]);
         self.session_recovery_generation
             .fetch_add(1, Ordering::AcqRel);
-        let _flush_guard = self.flush_lock.lock().await;
-        {
-            let mut sessions = self.sessions.lock().await;
-            let mut pending = self.pending_session_restores();
-            let generation = self.session_recovery_generation.load(Ordering::Acquire);
+        // Advance the PQ generation before touching the flush lock. A
+        // durable write that already passed its fence and commits while
+        // this clear waits re-retains its change under the new generation
+        // on completion, so the replacement stays recoverable; writes that
+        // have not started are fenced by the generation check.
+        if let Some(pending) = self.pq_identity_changes_if_initialized() {
             pending.clear();
-            self.has_pending_session_restores
-                .store(false, Ordering::Release);
-            sessions.discard(incarnation, generation);
         }
+        // The flush lock itself is still awaited, so an in-flight flush
+        // snapshot always lands before the discard. Callers that need a
+        // bounded teardown race this future against their own deadline;
+        // the generation bumps above take effect even when it is dropped,
+        // and a stalled durable write keeps owning ordering against any
+        // successor behind the same gate. A cancelled clear leaves the
+        // discard pending: the next checkout completes it before minting
+        // a token, so a fresh checkout never carries the stale generation.
+        self.finish_discard(incarnation).await;
+    }
+
+    /// The discard itself, under the flush lock so an in-flight flush
+    /// snapshot lands before it and a stalled durable write stays ordered
+    /// ahead of any successor. The sessions discard runs last: it is the
+    /// step that re-aligns the checkout generation, so a cancellation at
+    /// any earlier store still reads as owed and the next checkout
+    /// completes the whole discard instead of leaving identities or
+    /// sender keys resident behind a supposedly finished reset.
+    async fn finish_discard(&self, incarnation: StoreIncarnation) {
+        let _flush_guard = self.flush_lock.lock().await;
+        let generation = {
+            let sessions = self.lock_sessions().await;
+            let generation = self.session_recovery_generation.load(Ordering::Acquire);
+            if sessions.checkout_generation == generation {
+                // Already discarded: a concurrent completer or the clear
+                // itself landed it while this caller waited on the gate.
+                // Running the discard again would erase sessions and
+                // identities installed since.
+                return;
+            }
+            generation
+        };
         self.identities.lock().await.clear();
         self.sender_keys.lock().await.discard(incarnation);
         self.has_pending_sender_key_distributions
             .store(false, Ordering::Release);
+        let mut sessions = self.lock_sessions().await;
+        let mut pending = self.pending_session_restores();
+        pending.clear();
+        self.has_pending_session_restores
+            .store(false, Ordering::Release);
+        sessions.discard(incarnation, generation);
+    }
+
+    /// Complete a discard a cancelled clear left pending, under the same
+    /// flush gate. The incarnation is fresh: any new one discards the old
+    /// state just as the cancelled clear's would have.
+    async fn complete_pending_discard(&self) {
+        // A discard is owed exactly while the checkout generation trails
+        // the recovery generation a clear advanced before waiting. The
+        // finish below re-aligns them under the sessions lock.
+        let owed = {
+            let state = self.lock_sessions().await;
+            state.checkout_generation != self.session_recovery_generation.load(Ordering::Acquire)
+        };
+        if owed {
+            self.finish_discard(new_store_incarnation()).await;
+        }
     }
 
     /// Only a discard can make a post-flush write's stale snapshot reloadable.
@@ -3227,6 +4413,8 @@ mod sender_key_lock_tests {
     struct BlockingSessionLookup {
         started: async_lock::Barrier,
         release: async_lock::Barrier,
+        batch_rows: Vec<(Arc<str>, Bytes)>,
+        identity_rows: Vec<(Arc<str>, [u8; 32])>,
     }
 
     impl BlockingSessionLookup {
@@ -3234,6 +4422,8 @@ mod sender_key_lock_tests {
             Self {
                 started: async_lock::Barrier::new(2),
                 release: async_lock::Barrier::new(2),
+                batch_rows: Vec::new(),
+                identity_rows: Vec::new(),
             }
         }
     }
@@ -3248,6 +4438,15 @@ mod sender_key_lock_tests {
             unreachable!()
         }
 
+        async fn load_identities_batch(
+            &self,
+            _: &[Arc<str>],
+        ) -> StoreResult<Option<Vec<(Arc<str>, [u8; 32])>>> {
+            self.started.wait().await;
+            self.release.wait().await;
+            Ok(Some(self.identity_rows.clone()))
+        }
+
         async fn delete_identity(&self, _: &str) -> StoreResult<()> {
             unreachable!()
         }
@@ -3256,6 +4455,10 @@ mod sender_key_lock_tests {
             self.started.wait().await;
             self.release.wait().await;
             Ok(None)
+        }
+
+        async fn get_sessions_batch(&self, _: &[Arc<str>]) -> StoreResult<Vec<(Arc<str>, Bytes)>> {
+            Ok(self.batch_rows.clone())
         }
 
         async fn has_session(&self, _: &str) -> StoreResult<bool> {
@@ -3615,6 +4818,21 @@ mod sender_key_lock_tests {
             .expect("warm load")
             .expect("record present");
         assert_eq!(chain_id_of(&warm), 7);
+    }
+
+    #[tokio::test]
+    async fn invalid_stored_sender_key_keeps_signal_error() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let name = SenderKeyName::from_parts("19995550003@g.us", "19995550004@s.whatsapp.net:0");
+        backend
+            .put_sender_key(name.cache_key(), &[0xff])
+            .await
+            .unwrap();
+        assert!(matches!(
+            cache.get_sender_key(&name, &backend).await,
+            Err(SenderKeyCacheError::Signal(_))
+        ));
     }
 
     #[tokio::test]
@@ -4121,7 +5339,7 @@ mod sender_key_lock_tests {
 
     #[tokio::test]
     async fn the_user_index_survives_eviction_and_defers_to_the_backend_when_cold() {
-        let cache = SignalStoreCache::with_max_entries(4);
+        let cache = SignalStoreCache::with_max_entries(8);
         let backend = crate::store::in_memory::InMemoryBackend::new();
 
         // A dirty entry is never evicted, so this user must stay answerable
@@ -4148,6 +5366,7 @@ mod sender_key_lock_tests {
         for i in 100..400 {
             let addr = ProtocolAddress::new(&format!("1999555{i:04}@s.whatsapp.net"), 0.into());
             cache.has_session(&addr, &backend).await.unwrap();
+            assert!(cache.sessions.lock().await.cache.len() <= high_watermark(8));
         }
 
         assert!(
@@ -4449,6 +5668,29 @@ mod sender_key_lock_tests {
         clear.await.unwrap();
     }
 
+    /// A second discard completion after the generations re-aligned must
+    /// not erase sessions installed since the first completion landed.
+    #[tokio::test]
+    async fn aligned_discard_completion_keeps_fresh_sessions() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let addr = ProtocolAddress::new("15550007775", 1.into());
+        cache.put_session(&addr, SessionRecord::new_fresh()).await;
+        cache.clear().await;
+
+        let fresh = ProtocolAddress::new("15550007774", 1.into());
+        cache.put_session(&fresh, SessionRecord::new_fresh()).await;
+        cache.finish_discard([9; 16]).await;
+        assert!(
+            cache
+                .peek_session(&fresh, &backend)
+                .await
+                .unwrap()
+                .is_some(),
+            "an already-aligned discard completion is a no-op"
+        );
+    }
+
     #[tokio::test]
     async fn stale_checkout_cannot_overwrite_a_new_owner() {
         let cache = SignalStoreCache::new();
@@ -4503,7 +5745,7 @@ mod sender_key_lock_tests {
             Ok(_) => panic!("a second owner must be rejected"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("already checked out"));
+        assert!(matches!(error, SessionCheckoutError::AlreadyCheckedOut));
         assert!(matches!(
             cache.restore_session_from_checkout(
                 &addr,
@@ -4635,6 +5877,29 @@ mod sender_key_lock_tests {
         );
     }
 
+    #[tokio::test]
+    async fn pending_pq_retirement_blocks_session_selection_until_cleared() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let addr = ProtocolAddress::new("15550009998@lid_pq", 0.into());
+        cache.put_session(&addr, SessionRecord::new_fresh()).await;
+        assert_eq!(cache.try_has_session(&addr), Some(true));
+
+        let current = IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[22; 32]).unwrap());
+        cache
+            .pq_identity_changes()
+            .record_pending_retirement(&addr, current);
+        assert_eq!(
+            cache.try_has_session(&addr),
+            Some(false),
+            "a pending stale retirement quarantines the PQ scope"
+        );
+        assert!(!cache.has_session(&addr, &backend).await.unwrap());
+
+        cache.pq_identity_changes().clear_pending_retirement(&addr);
+        assert_eq!(cache.try_has_session(&addr), Some(true));
+    }
+
     /// A send faults its whole fan-out with one backend read: hits install as
     /// present, misses as absent, and afterwards every probe and checkout is
     /// served synchronously with no backend consult left to make.
@@ -4696,6 +5961,81 @@ mod sender_key_lock_tests {
     }
 
     #[tokio::test]
+    async fn prefetch_preserves_distinct_records_for_ordered_reordered_and_duplicate_rows() {
+        let first = ProtocolAddress::new("15550001000", 1.into());
+        let second = ProtocolAddress::new("15550001001", 1.into());
+        let first_record = lease_reload_tests::leased_session();
+        let second_record = lease_reload_tests::leased_session();
+        let replacement = lease_reload_tests::leased_session();
+        let row = |address: &ProtocolAddress, record: &SessionRecord| {
+            (
+                Arc::from(address.as_str()),
+                Bytes::from(record.serialize().unwrap()),
+            )
+        };
+        let ordered = [row(&first, &first_record), row(&second, &second_record)];
+        let first_key = first_record.alice_base_key().unwrap();
+        let second_key = second_record.alice_base_key().unwrap();
+        let replacement_key = replacement.alice_base_key().unwrap();
+        assert_ne!(first_key, second_key);
+        assert_ne!(first_key, replacement_key);
+        for (request, rows, expected_first) in [
+            ([first.clone(), second.clone()], ordered.clone(), &first_key),
+            (
+                [first.clone(), second.clone()],
+                [ordered[1].clone(), ordered[0].clone()],
+                &first_key,
+            ),
+            (
+                [first.clone(), first.clone()],
+                [ordered[0].clone(), row(&first, &replacement)],
+                &replacement_key,
+            ),
+        ] {
+            let cache = SignalStoreCache::new();
+            let mut backend = BlockingSessionLookup::new();
+            backend.batch_rows = rows.to_vec();
+            cache.prefetch_sessions(&request, &backend).await.unwrap();
+            let (actual, generation) = cache.try_checkout_session(&first).unwrap().unwrap();
+            assert_eq!(&actual.unwrap().alice_base_key().unwrap(), expected_first);
+            cache.cancel_session_checkout(&first, generation);
+            if request[1] == second {
+                let (actual, generation) = cache.try_checkout_session(&second).unwrap().unwrap();
+                assert_eq!(actual.unwrap().alice_base_key().unwrap(), second_key);
+                cache.cancel_session_checkout(&second, generation);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn identity_prefetch_leaves_concurrent_replacements_and_evictions_intact() {
+        let cache = SignalStoreCache::new();
+        let first = ProtocolAddress::new("15550001000", 1.into());
+        let second = ProtocolAddress::new("15550001001", 1.into());
+        let missing = ProtocolAddress::new("15550001002", 1.into());
+        let addresses = [first.clone(), second.clone(), missing.clone()];
+        let mut backend = BlockingSessionLookup::new();
+        backend.identity_rows = vec![
+            (Arc::from(first.as_str()), [1; 32]),
+            (Arc::from(second.as_str()), [2; 32]),
+        ];
+        let (result, ()) = tokio::join!(cache.prefetch_identities(&addresses, &backend), async {
+            backend.started.wait().await;
+            assert!(cache.try_put_identity(&first, &[3; 32]));
+            assert!(cache.try_put_identity(&second, &[4; 32]));
+            cache.drop_clean_identity_for_test(second.as_str()).await;
+            backend.release.wait().await;
+        });
+        result.unwrap();
+        assert_eq!(
+            cache.try_get_identity(&first).flatten().as_deref(),
+            Some([3; 32].as_slice())
+        );
+        assert_eq!(cache.try_get_identity(&second), None);
+        assert_eq!(cache.try_get_identity(&missing), Some(None));
+    }
+
+    #[tokio::test]
     async fn try_identity_paths_cover_hit_miss_and_contention() {
         let cache = SignalStoreCache::new();
         let addr = ProtocolAddress::new("15550009999", 1.into());
@@ -4732,6 +6072,33 @@ mod identity_save_error_tests {
     use super::*;
 
     #[tokio::test]
+    async fn flush_refuses_corrupt_identity_without_writing_it() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let address = ProtocolAddress::new("15550009999", 0.into());
+        cache.put_identity(&address, &[11; 31]).await;
+        assert!(matches!(
+            cache.flush(&backend).await,
+            Err(SignalCacheFlushError::InvalidIdentity { length: 31, .. })
+        ));
+        assert!(
+            backend
+                .load_identity(address.as_str())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cache
+                .identities
+                .lock()
+                .await
+                .dirty
+                .contains(address.as_str())
+        );
+    }
+
+    #[tokio::test]
     async fn corrupt_identity_saves_report_storage_failure_without_overwriting() {
         let cache = SignalStoreCache::new();
         let backend = crate::store::in_memory::InMemoryBackend::new();
@@ -4759,6 +6126,912 @@ mod identity_save_error_tests {
                 .unwrap()
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod durable_identity_tests {
+    use super::*;
+    use crate::store::in_memory::InMemoryBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    struct DurableIdentityBackend {
+        inner: InMemoryBackend,
+        commit_then_error: AtomicBool,
+        gate_next_write: AtomicBool,
+        entered: async_channel::Sender<()>,
+        release: async_channel::Receiver<()>,
+    }
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl SignalStore for DurableIdentityBackend {
+        async fn put_identity(
+            &self,
+            address: &str,
+            key: [u8; 32],
+        ) -> crate::store::error::Result<()> {
+            if self.gate_next_write.swap(false, Ordering::SeqCst) {
+                self.entered.send(()).await.unwrap();
+                self.release.recv().await.unwrap();
+            }
+            self.inner.put_identity(address, key).await?;
+            if self.commit_then_error.load(Ordering::SeqCst) {
+                return Err(crate::store::error::StoreError::Io(std::io::Error::other(
+                    "synthetic failure after commit",
+                )));
+            }
+            Ok(())
+        }
+        async fn load_identity(
+            &self,
+            address: &str,
+        ) -> crate::store::error::Result<Option<[u8; 32]>> {
+            self.inner.load_identity(address).await
+        }
+        async fn delete_identity(&self, address: &str) -> crate::store::error::Result<()> {
+            self.inner.delete_identity(address).await
+        }
+        async fn get_session(
+            &self,
+            address: &str,
+        ) -> crate::store::error::Result<Option<bytes::Bytes>> {
+            self.inner.get_session(address).await
+        }
+        async fn put_session(
+            &self,
+            address: &str,
+            session: &[u8],
+        ) -> crate::store::error::Result<()> {
+            self.inner.put_session(address, session).await
+        }
+        async fn delete_session(&self, address: &str) -> crate::store::error::Result<()> {
+            self.inner.delete_session(address).await
+        }
+        async fn store_prekey(
+            &self,
+            id: u32,
+            record: &[u8],
+            uploaded: bool,
+        ) -> crate::store::error::Result<()> {
+            self.inner.store_prekey(id, record, uploaded).await
+        }
+        async fn load_prekey(&self, id: u32) -> crate::store::error::Result<Option<bytes::Bytes>> {
+            self.inner.load_prekey(id).await
+        }
+        async fn get_max_prekey_id(&self) -> crate::store::error::Result<u32> {
+            self.inner.get_max_prekey_id().await
+        }
+        async fn mark_prekeys_uploaded(&self, ids: &[u32]) -> crate::store::error::Result<()> {
+            self.inner.mark_prekeys_uploaded(ids).await
+        }
+        async fn remove_prekey(&self, id: u32) -> crate::store::error::Result<()> {
+            self.inner.remove_prekey(id).await
+        }
+        async fn store_signed_prekey(
+            &self,
+            id: u32,
+            record: &[u8],
+        ) -> crate::store::error::Result<()> {
+            self.inner.store_signed_prekey(id, record).await
+        }
+        async fn load_signed_prekey(
+            &self,
+            id: u32,
+        ) -> crate::store::error::Result<Option<Vec<u8>>> {
+            self.inner.load_signed_prekey(id).await
+        }
+        async fn load_all_signed_prekeys(
+            &self,
+        ) -> crate::store::error::Result<Vec<(u32, Vec<u8>)>> {
+            self.inner.load_all_signed_prekeys().await
+        }
+        async fn remove_signed_prekey(&self, id: u32) -> crate::store::error::Result<()> {
+            self.inner.remove_signed_prekey(id).await
+        }
+        async fn put_sender_key(
+            &self,
+            address: &str,
+            record: &[u8],
+        ) -> crate::store::error::Result<()> {
+            self.inner.put_sender_key(address, record).await
+        }
+        async fn get_sender_key(
+            &self,
+            address: &str,
+        ) -> crate::store::error::Result<Option<Vec<u8>>> {
+            self.inner.get_sender_key(address).await
+        }
+        async fn delete_sender_key(&self, address: &str) -> crate::store::error::Result<()> {
+            self.inner.delete_sender_key(address).await
+        }
+        async fn store_kyber_prekeys(
+            &self,
+            keys: &[crate::store::traits::KyberPreKeyRow],
+        ) -> crate::store::error::Result<()> {
+            self.inner.store_kyber_prekeys(keys).await
+        }
+        async fn load_kyber_prekey(
+            &self,
+            id: u32,
+        ) -> crate::store::error::Result<Option<crate::store::traits::KyberPreKeyRow>> {
+            self.inner.load_kyber_prekey(id).await
+        }
+        async fn remove_kyber_prekeys(&self, ids: &[u32]) -> crate::store::error::Result<()> {
+            self.inner.remove_kyber_prekeys(ids).await
+        }
+    }
+
+    fn identity_key(value: u8) -> IdentityKey {
+        IdentityKey::new(PublicKey::from_djb_public_key_bytes(&[value; 32]).unwrap())
+    }
+
+    async fn seeded_cache() -> (
+        Arc<SignalStoreCache>,
+        Arc<DurableIdentityBackend>,
+        ProtocolAddress,
+        u64,
+        async_channel::Receiver<()>,
+        async_channel::Sender<()>,
+    ) {
+        let inner = InMemoryBackend::new();
+        let address = ProtocolAddress::new("100000000000007@lid", 0.into());
+        inner
+            .put_identity(address.as_str(), [11; 32])
+            .await
+            .unwrap();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        let backend = Arc::new(DurableIdentityBackend {
+            inner,
+            commit_then_error: AtomicBool::new(false),
+            gate_next_write: AtomicBool::new(false),
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let cache = Arc::new(SignalStoreCache::new());
+        cache.get_identity(&address, &*backend).await.unwrap();
+        let generation = cache.pq_identity_changes().generation();
+        (cache, backend, address, generation, entered_rx, release_tx)
+    }
+
+    #[tokio::test]
+    async fn durable_anchor_write_is_fenced_against_cache_clear() {
+        let (cache, backend, address, generation, _entered, _release) = seeded_cache().await;
+        cache.clear().await;
+        let result = cache
+            .save_identity_durable(
+                &address,
+                &identity_key(22),
+                backend.clone() as Arc<dyn SignalStore>,
+                generation,
+                &address,
+                None,
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(SignalProtocolError::InvalidState(
+                    "PQ identity publication",
+                    ref reason
+                )) if reason == "identity cache was discarded"
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([11; 32])
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_then_error_anchor_write_keeps_previous_anchor_pinned() {
+        let (cache, backend, address, generation, _entered, _release) = seeded_cache().await;
+        backend.commit_then_error.store(true, Ordering::SeqCst);
+        let result = cache
+            .save_identity_durable(
+                &address,
+                &identity_key(22),
+                backend.clone() as Arc<dyn SignalStore>,
+                generation,
+                &address,
+                None,
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(SignalProtocolError::BackendError("store account anchor", _))
+        ));
+        // The write committed despite the error.
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([22; 32])
+        );
+        cache.clear_after_flush().await;
+        assert_eq!(
+            cache
+                .get_identity(&address, &*backend)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some([11; 32].as_slice())
+        );
+
+        backend.commit_then_error.store(false, Ordering::SeqCst);
+        let change = cache
+            .save_identity_durable(
+                &address,
+                &identity_key(22),
+                backend.clone() as Arc<dyn SignalStore>,
+                generation,
+                &address,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(change.keys(), Some((identity_key(11), identity_key(22))));
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([22; 32])
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_anchor_write_preserves_concurrent_newer_save() {
+        let (cache, backend, address, generation, entered, release) = seeded_cache().await;
+        let runtime: Option<Arc<dyn crate::runtime::Runtime>> = Some(Arc::new(IdentityTestRuntime));
+        backend.gate_next_write.store(true, Ordering::SeqCst);
+        let write_backend = backend.clone() as Arc<dyn SignalStore>;
+        let (write_cache, write_address) = (cache.clone(), address.clone());
+        let write = tokio::spawn(async move {
+            write_cache
+                .save_identity_durable(
+                    &write_address,
+                    &identity_key(22),
+                    write_backend,
+                    generation,
+                    &write_address,
+                    runtime.clone(),
+                )
+                .await
+        });
+        entered.recv().await.unwrap();
+        cache
+            .save_identity(&address, &identity_key(33), &*backend)
+            .await
+            .unwrap();
+        release.send(()).await.unwrap();
+        let change = write.await.unwrap().unwrap();
+        assert_eq!(change.keys(), Some((identity_key(11), identity_key(22))));
+        assert_eq!(
+            cache
+                .get_identity(&address, &*backend)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some([33; 32].as_slice())
+        );
+        cache.flush(&*backend).await.unwrap();
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([33; 32])
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_durable_anchor_write_still_orders_the_next_write() {
+        let (cache, backend, address, generation, entered, release) = seeded_cache().await;
+        let runtime: Option<Arc<dyn crate::runtime::Runtime>> = Some(Arc::new(IdentityTestRuntime));
+        backend.gate_next_write.store(true, Ordering::SeqCst);
+        let (first_cache, first_backend, first_address) = (
+            cache.clone(),
+            backend.clone() as Arc<dyn SignalStore>,
+            address.clone(),
+        );
+        let first_runtime = runtime.clone();
+        let first = tokio::spawn(async move {
+            first_cache
+                .save_identity_durable(
+                    &first_address,
+                    &identity_key(22),
+                    first_backend,
+                    generation,
+                    &first_address,
+                    first_runtime,
+                )
+                .await
+        });
+        entered.recv().await.unwrap();
+        first.abort();
+        let (second_cache, second_backend, second_address) = (
+            cache.clone(),
+            backend.clone() as Arc<dyn SignalStore>,
+            address.clone(),
+        );
+        let mut second = tokio::spawn(async move {
+            second_cache
+                .save_identity_durable(
+                    &second_address,
+                    &identity_key(33),
+                    second_backend,
+                    generation,
+                    &second_address,
+                    runtime.clone(),
+                )
+                .await
+        });
+        assert!(
+            futures::poll!(&mut second).is_pending(),
+            "the next durable write must wait for the cancelled write to terminate"
+        );
+        release.send(()).await.unwrap();
+        assert!(first.await.unwrap_err().is_cancelled());
+        let change = second.await.unwrap().unwrap();
+        assert_eq!(change.keys(), Some((identity_key(22), identity_key(33))));
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([33; 32])
+        );
+    }
+
+    /// A first-contact write that fails after committing must leave a
+    /// rollback deletion the flush can process, not a dirty absent entry
+    /// no flush can clear.
+    #[tokio::test]
+    async fn failed_first_contact_anchor_write_rolls_back_through_flush() {
+        let (cache, backend, address, generation, _entered, _release) = seeded_cache().await;
+        let absent = ProtocolAddress::new("100000000000009@lid", 0.into());
+        backend.commit_then_error.store(true, Ordering::SeqCst);
+        let result = cache
+            .save_identity_durable(
+                &absent,
+                &identity_key(22),
+                backend.clone() as Arc<dyn SignalStore>,
+                generation,
+                &absent,
+                None,
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(
+            backend.load_identity(absent.as_str()).await.unwrap(),
+            Some([22; 32]),
+            "the failing write committed before reporting the error"
+        );
+
+        cache.flush(&*backend).await.unwrap();
+        assert_eq!(
+            backend.load_identity(absent.as_str()).await.unwrap(),
+            None,
+            "the rollback deletion removes the committed row"
+        );
+        {
+            let state = cache.identities.lock().await;
+            assert!(state.dirty.is_empty() || !state.dirty.contains(absent.as_str()));
+            assert!(!state.deleted.contains(absent.as_str()));
+            assert!(!state.pinned_absent_contains(absent.as_str()));
+        }
+        cache.clear_after_flush().await;
+
+        backend.commit_then_error.store(false, Ordering::SeqCst);
+        let change = cache
+            .save_identity_durable(
+                &absent,
+                &identity_key(22),
+                backend.clone() as Arc<dyn SignalStore>,
+                generation,
+                &absent,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(change, IdentityChange::NewOrUnchanged);
+        assert_eq!(
+            backend.load_identity(absent.as_str()).await.unwrap(),
+            Some([22; 32])
+        );
+        let _ = address;
+    }
+
+    /// An explicit deletion already pending when a first-contact write
+    /// reads the absent anchor must not be relabeled as the write's
+    /// rollback pin: the flush still deletes the written row.
+    #[tokio::test]
+    async fn explicit_deletion_before_first_contact_pin_survives_the_write() {
+        let (cache, backend, _address, generation, _entered, _release) = seeded_cache().await;
+        let absent = ProtocolAddress::new("100000000000011@lid", 0.into());
+        cache.delete_identity(&absent).await;
+        cache
+            .save_identity_durable(
+                &absent,
+                &identity_key(22),
+                backend.clone() as Arc<dyn SignalStore>,
+                generation,
+                &absent,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.load_identity(absent.as_str()).await.unwrap(),
+            Some([22; 32]),
+            "the write itself commits before the flush rolls it back"
+        );
+        cache.flush(&*backend).await.unwrap();
+        assert_eq!(
+            backend.load_identity(absent.as_str()).await.unwrap(),
+            None,
+            "the explicit deletion, not a rollback pin, owns the flush"
+        );
+        let state = cache.identities.lock().await;
+        assert!(!state.deleted.contains(absent.as_str()));
+        assert!(!state.pinned_absent_contains(absent.as_str()));
+    }
+
+    /// A write captured against an older anchor must abort when a newer
+    /// classic save already replaced and flushed it in the hand-off gap,
+    /// instead of overwriting storage with the captured key.
+    #[tokio::test]
+    async fn superseded_anchor_write_aborts_before_backend_put() {
+        let (cache, backend, address, generation, _entered, _release) = seeded_cache().await;
+        cache
+            .save_identity(&address, &identity_key(33), &*backend)
+            .await
+            .unwrap();
+        cache.flush(&*backend).await.unwrap();
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([33; 32])
+        );
+
+        let tracker = cache.pq_identity_changes();
+        let result = cache
+            .write_pinned_identity(
+                tracker.detached_gate().lock_arc().await,
+                PinnedIdentityWrite {
+                    backend: backend.clone() as Arc<dyn SignalStore>,
+                    address: address.clone(),
+                    identity: identity_key(22),
+                    publication_address: address.clone(),
+                    generation,
+                    bytes: *identity_key(22).public_key().public_key_bytes(),
+                    previous: Some(Arc::from([11u8; 32].as_slice())),
+                    change: IdentityChange::ReplacedExistingWithKeys {
+                        previous: identity_key(11),
+                        current: identity_key(22),
+                    },
+                },
+            )
+            .await;
+        assert!(
+            result.is_err(),
+            "superseded writes abort instead of overwriting"
+        );
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([33; 32]),
+            "storage keeps the newer anchor"
+        );
+        assert_eq!(
+            cache
+                .get_identity(&address, &*backend)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some([33; 32].as_slice())
+        );
+    }
+
+    /// A flush in the hand-off gap can persist the pinned anchor and evict
+    /// it clean. That is not supersession: the write still lands when the
+    /// stored anchor matches the captured previous value.
+    #[tokio::test]
+    async fn anchor_write_proceeds_after_pin_eviction_when_storage_matches() {
+        let backend = Arc::new(InMemoryBackend::new());
+        let cache = Arc::new(SignalStoreCache::with_max_entries(0));
+        let address = ProtocolAddress::new("100000000000014@lid", 0.into());
+        backend
+            .put_identity(address.as_str(), [11; 32])
+            .await
+            .unwrap();
+        cache
+            .save_identity(&address, &identity_key(11), &*backend)
+            .await
+            .unwrap();
+        cache.flush(&*backend).await.unwrap();
+        for i in 0..17u8 {
+            let other = ProtocolAddress::new(&format!("1000000000001{i:02}@lid"), 0.into());
+            cache
+                .save_identity(&other, &identity_key(44), &*backend)
+                .await
+                .unwrap();
+        }
+        cache.flush(&*backend).await.unwrap();
+        {
+            let state = cache.identities.lock().await;
+            assert!(
+                state.cache.get(address.as_str()).is_none(),
+                "the flushed pin was evicted from the zero-capacity cache"
+            );
+        }
+
+        let tracker = cache.pq_identity_changes();
+        let generation = tracker.generation();
+        let result = cache
+            .write_pinned_identity(
+                tracker.detached_gate().lock_arc().await,
+                PinnedIdentityWrite {
+                    backend: backend.clone() as Arc<dyn SignalStore>,
+                    address: address.clone(),
+                    identity: identity_key(22),
+                    publication_address: address.clone(),
+                    generation,
+                    bytes: *identity_key(22).public_key().public_key_bytes(),
+                    previous: Some(Arc::from([11u8; 32].as_slice())),
+                    change: IdentityChange::ReplacedExistingWithKeys {
+                        previous: identity_key(11),
+                        current: identity_key(22),
+                    },
+                },
+            )
+            .await;
+        result.unwrap();
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([22; 32])
+        );
+        {
+            let state = cache.identities.lock().await;
+            assert_eq!(
+                state.cache.get(address.as_str()).and_then(|v| v.as_deref()),
+                Some([22; 32].as_slice()),
+                "the restored pin lets completion publish the new key in cache"
+            );
+        }
+    }
+
+    /// An explicit identity deletion recorded while a first-contact write
+    /// is in flight must survive the worker's completion.
+    #[tokio::test]
+    async fn concurrent_identity_deletion_survives_first_contact_write() {
+        let (cache, backend, _address, generation, entered, release) = seeded_cache().await;
+        let runtime: Option<Arc<dyn crate::runtime::Runtime>> = Some(Arc::new(IdentityTestRuntime));
+        let absent = ProtocolAddress::new("100000000000010@lid", 0.into());
+        backend.gate_next_write.store(true, Ordering::SeqCst);
+        let write = tokio::spawn({
+            let cache = cache.clone();
+            let backend = backend.clone() as Arc<dyn SignalStore>;
+            let absent = absent.clone();
+            async move {
+                cache
+                    .save_identity_durable(
+                        &absent,
+                        &identity_key(22),
+                        backend,
+                        generation,
+                        &absent,
+                        runtime.clone(),
+                    )
+                    .await
+            }
+        });
+        entered.recv().await.unwrap();
+        cache.delete_identity(&absent).await;
+        release.send(()).await.unwrap();
+        write.await.unwrap().unwrap();
+        {
+            let state = cache.identities.lock().await;
+            assert!(state.deleted.contains(absent.as_str()));
+            assert!(!state.pinned_absent_contains(absent.as_str()));
+        }
+        cache.flush(&*backend).await.unwrap();
+        assert_eq!(backend.load_identity(absent.as_str()).await.unwrap(), None);
+    }
+
+    /// Cancelling the caller cannot lose a replacement the detached write
+    /// completed: it is retained before the result is sent, under the
+    /// publication address rather than the storage anchor.
+    #[tokio::test]
+    async fn cancelled_durable_write_retains_replacement_under_publication_address() {
+        let (cache, backend, address, generation, entered, release) = seeded_cache().await;
+        let runtime: Option<Arc<dyn crate::runtime::Runtime>> = Some(Arc::new(IdentityTestRuntime));
+        let publication = ProtocolAddress::new("100000000000007@lid_pq", 0.into());
+        backend.gate_next_write.store(true, Ordering::SeqCst);
+        let write = tokio::spawn({
+            let cache = cache.clone();
+            let backend = backend.clone() as Arc<dyn SignalStore>;
+            let address = address.clone();
+            let publication = publication.clone();
+            async move {
+                cache
+                    .save_identity_durable(
+                        &address,
+                        &identity_key(22),
+                        backend,
+                        generation,
+                        &publication,
+                        runtime.clone(),
+                    )
+                    .await
+            }
+        });
+        entered.recv().await.unwrap();
+        write.abort();
+        release.send(()).await.unwrap();
+        assert!(write.await.unwrap_err().is_cancelled());
+        // Joining the aborted requester does not join the detached writer.
+        // A flush queues behind the writer's flush guard, so awaiting it
+        // proves the worker landed its write and retained the replacement
+        // before either is checked.
+        cache.flush(&*backend).await.unwrap();
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([22; 32])
+        );
+        let tracker = cache.pq_identity_changes();
+        assert_eq!(
+            tracker.take_pending(generation, &address, &identity_key(22)),
+            None,
+            "the storage anchor is not the publication key"
+        );
+        assert_eq!(
+            tracker.take_pending(generation, &publication, &identity_key(22)),
+            Some(IdentityChange::ReplacedExistingWithKeys {
+                previous: identity_key(11),
+                current: identity_key(22),
+            })
+        );
+    }
+
+    /// Clear waits behind a stalled detached write for the flush gate,
+    /// but its generation fence lands first, so a caller racing it against
+    /// a deadline still gets bounded, fenced teardown; the stalled write
+    /// keeps ordering ahead of any successor.
+    #[tokio::test]
+    async fn clear_fences_generations_before_waiting_on_a_stalled_durable_write() {
+        let (cache, backend, address, generation, entered, release) = seeded_cache().await;
+        let runtime: Option<Arc<dyn crate::runtime::Runtime>> = Some(Arc::new(IdentityTestRuntime));
+        backend.gate_next_write.store(true, Ordering::SeqCst);
+        let first = tokio::spawn({
+            let cache = cache.clone();
+            let backend = backend.clone() as Arc<dyn SignalStore>;
+            let address = address.clone();
+            let runtime = runtime.clone();
+            async move {
+                cache
+                    .save_identity_durable(
+                        &address,
+                        &identity_key(22),
+                        backend,
+                        generation,
+                        &address,
+                        runtime,
+                    )
+                    .await
+            }
+        });
+        entered.recv().await.unwrap();
+        let mut clear = Box::pin(cache.clear());
+        assert!(
+            futures::poll!(&mut clear).is_pending(),
+            "clear waits for the in-flight write to land before discarding"
+        );
+        let new_generation = cache.pq_identity_changes().generation();
+        assert_ne!(
+            new_generation, generation,
+            "the fence lands before the wait"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut clear)
+                .await
+                .is_err(),
+            "a deadline-racing caller is not trapped behind the stalled write"
+        );
+        drop(clear);
+
+        let mut second = tokio::spawn({
+            let cache = cache.clone();
+            let backend = backend.clone() as Arc<dyn SignalStore>;
+            let address = address.clone();
+            async move {
+                cache
+                    .save_identity_durable(
+                        &address,
+                        &identity_key(33),
+                        backend,
+                        new_generation,
+                        &address,
+                        runtime.clone(),
+                    )
+                    .await
+            }
+        });
+        assert!(
+            futures::poll!(&mut second).is_pending(),
+            "a successor must not overtake the stalled write"
+        );
+        release.send(()).await.unwrap();
+        assert_eq!(
+            first.await.unwrap().unwrap().keys(),
+            Some((identity_key(11), identity_key(22)))
+        );
+        assert_eq!(
+            second.await.unwrap().unwrap().keys(),
+            Some((identity_key(22), identity_key(33)))
+        );
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([33; 32])
+        );
+
+        // The timed-out clear left its discard pending. The next checkout
+        // completes it before minting, so a fresh commit is not rejected
+        // as stale against the generation the cancelled clear advanced.
+        let (record, checkout) = cache.checkout_session(&address, &*backend).await.unwrap();
+        assert!(record.is_none(), "the discard dropped cached sessions");
+        assert!(matches!(
+            cache.restore_session_from_checkout(
+                &address,
+                SessionRecord::new_fresh(),
+                checkout,
+                false,
+            ),
+            SessionCheckoutStoreResult::Stored | SessionCheckoutStoreResult::Pending(_)
+        ));
+    }
+
+    /// A clear during an in-flight write does not lose the replacement the
+    /// write commits: completion re-retains it under the new generation.
+    #[tokio::test]
+    async fn clear_during_durable_write_keeps_the_replacement_recoverable() {
+        let (cache, backend, address, generation, entered, release) = seeded_cache().await;
+        let runtime: Option<Arc<dyn crate::runtime::Runtime>> = Some(Arc::new(IdentityTestRuntime));
+        backend.gate_next_write.store(true, Ordering::SeqCst);
+        let write = tokio::spawn({
+            let cache = cache.clone();
+            let backend = backend.clone() as Arc<dyn SignalStore>;
+            let address = address.clone();
+            async move {
+                cache
+                    .save_identity_durable(
+                        &address,
+                        &identity_key(22),
+                        backend,
+                        generation,
+                        &address,
+                        runtime.clone(),
+                    )
+                    .await
+            }
+        });
+        entered.recv().await.unwrap();
+        let mut clear = Box::pin(cache.clear());
+        assert!(
+            futures::poll!(&mut clear).is_pending(),
+            "clear waits for the in-flight write to land"
+        );
+        release.send(()).await.unwrap();
+        assert_eq!(
+            write.await.unwrap().unwrap().keys(),
+            Some((identity_key(11), identity_key(22)))
+        );
+        clear.await;
+        assert_eq!(
+            backend.load_identity(address.as_str()).await.unwrap(),
+            Some([22; 32])
+        );
+        let tracker = cache.pq_identity_changes();
+        let current = tracker.generation();
+        assert_ne!(current, generation);
+        assert_eq!(
+            tracker.take_pending(current, &address, &identity_key(22)),
+            Some(IdentityChange::ReplacedExistingWithKeys {
+                previous: identity_key(11),
+                current: identity_key(22),
+            })
+        );
+    }
+
+    /// Deleting pairwise state must let the flush retire the consumed
+    /// Kyber row instead of stranding it loadable again.
+    #[tokio::test]
+    async fn deleted_pairwise_state_retires_its_consumed_kyber_key_on_flush() {
+        use crate::store::traits::KyberPreKeyRow;
+        let (cache, backend, _address, _generation, _entered, _release) = seeded_cache().await;
+        let peer = ProtocolAddress::new("100000000000011@lid_pq", 0.into());
+        backend
+            .inner
+            .store_kyber_prekeys(&[KyberPreKeyRow {
+                id: 7,
+                record: bytes::Bytes::from_static(b"kyber-row"),
+                last_resort: false,
+                uploaded: true,
+                created_at_ms: 1,
+            }])
+            .await
+            .unwrap();
+        let (_, checkout) = cache.checkout_session(&peer, &*backend).await.unwrap();
+        assert!(matches!(
+            cache.restore_session_with_consumed_prekeys(
+                &peer,
+                SessionRecord::new_fresh(),
+                checkout,
+                false,
+                None,
+                Some(7),
+            ),
+            SessionCheckoutStoreResult::Stored
+        ));
+        assert!(cache.kyber_prekey_consumed(7).await);
+
+        cache.delete_pairwise_state(&peer).await;
+        assert!(
+            cache.kyber_prekey_consumed(7).await,
+            "the reservation stays until the row is removed"
+        );
+        assert!(backend.load_kyber_prekey(7).await.unwrap().is_some());
+
+        cache.flush(&*backend).await.unwrap();
+        assert!(backend.load_kyber_prekey(7).await.unwrap().is_none());
+        assert!(!cache.kyber_prekey_consumed(7).await);
+    }
+
+    /// At zero capacity the flush evicts the clean deleted tombstone
+    /// ahead of the prekey probe. The deletion acknowledgment from the
+    /// same flush is the proof that retires the consumed Kyber key; a
+    /// bare cache miss must not defer it forever.
+    #[tokio::test]
+    async fn deleted_session_at_zero_capacity_still_retires_its_kyber_key_on_flush() {
+        use crate::store::traits::KyberPreKeyRow;
+        let backend = InMemoryBackend::new();
+        let cache = Arc::new(SignalStoreCache::with_max_entries(0));
+        let peer = ProtocolAddress::new("100000000000012@lid_pq", 0.into());
+        backend
+            .store_kyber_prekeys(&[KyberPreKeyRow {
+                id: 7,
+                record: bytes::Bytes::from_static(b"kyber-row"),
+                last_resort: false,
+                uploaded: true,
+                created_at_ms: 1,
+            }])
+            .await
+            .unwrap();
+        let (_, checkout) = cache.checkout_session(&peer, &backend).await.unwrap();
+        assert!(matches!(
+            cache.restore_session_with_consumed_prekeys(
+                &peer,
+                SessionRecord::new_fresh(),
+                checkout,
+                false,
+                None,
+                Some(7),
+            ),
+            SessionCheckoutStoreResult::Stored
+        ));
+        cache.delete_pairwise_state(&peer).await;
+        // A zero-entry cache still has an eviction watermark of 16, so one
+        // tombstone stretches to stay resident. Delete enough other
+        // sessions in this flush to push every clean tombstone out,
+        // including the peer's.
+        for i in 0..17u8 {
+            let dummy = ProtocolAddress::new(&format!("1000000000000{i:02}@lid_pq"), 0.into());
+            cache.delete_pairwise_state(&dummy).await;
+        }
+        cache.flush(&backend).await.unwrap();
+        {
+            let state = cache.sessions.lock().await;
+            assert!(
+                state.cache.get(peer.as_str()).is_none(),
+                "the peer tombstone was evicted before the prekey probe"
+            );
+        }
+        assert!(
+            backend.load_kyber_prekey(7).await.unwrap().is_none(),
+            "the acknowledged deletion retires the consumed key in the same flush"
+        );
+        assert!(!cache.kyber_prekey_consumed(7).await);
     }
 }
 
@@ -4998,7 +7271,7 @@ mod consumed_prekey_atomicity_tests {
                 .lock_sessions()
                 .await
                 .removed_prekeys
-                .contains_key(&PREKEY_B),
+                .contains_key(&ConsumedPrekey::Classic(PREKEY_B)),
             "B's prekey stays buffered for a later flush"
         );
         assert!(
@@ -5006,7 +7279,7 @@ mod consumed_prekey_atomicity_tests {
                 .lock_sessions()
                 .await
                 .removed_prekeys
-                .contains_key(&PREKEY_A),
+                .contains_key(&ConsumedPrekey::Classic(PREKEY_A)),
             "A's prekey must be drained from the buffer, not left to leak"
         );
 
@@ -5119,7 +7392,7 @@ mod consumed_prekey_atomicity_tests {
                 .lock_sessions()
                 .await
                 .removed_prekeys
-                .contains_key(&PREKEY_ID),
+                .contains_key(&ConsumedPrekey::Classic(PREKEY_ID)),
             "it stays buffered; a later clear() drops it, keeping the prekey durable"
         );
     }
@@ -5289,7 +7562,7 @@ mod consumed_prekey_atomicity_tests {
                 .lock_sessions()
                 .await
                 .removed_prekeys
-                .contains_key(&PREKEY_ID),
+                .contains_key(&ConsumedPrekey::Classic(PREKEY_ID)),
             "buffered prekey removal must persist across a failed flush"
         );
     }
@@ -5513,7 +7786,7 @@ mod consumed_prekey_atomicity_tests {
                 .lock_sessions()
                 .await
                 .removed_prekeys
-                .contains_key(&PREKEY_B),
+                .contains_key(&ConsumedPrekey::Classic(PREKEY_B)),
             "B's prekey removal stays buffered for B's own flush"
         );
 
@@ -5795,6 +8068,75 @@ mod lease_reload_tests {
             .index()
     }
 
+    /// A consumed one-time Kyber key goes the classic way: the flush that
+    /// persists its PQ session deletes it, from the Kyber table only, and
+    /// a classic prekey with the same number stays.
+    #[tokio::test]
+    async fn a_consumed_kyber_prekey_is_deleted_with_its_session_flush() {
+        use crate::store::traits::KyberPreKeyRow;
+        let backend = InMemoryBackend::new();
+        let cache = SignalStoreCache::new();
+        let row = KyberPreKeyRow {
+            id: 7,
+            record: bytes::Bytes::from_static(b"kyber"),
+            last_resort: false,
+            uploaded: true,
+            created_at_ms: 1,
+        };
+        backend.store_kyber_prekeys(&[row]).await.unwrap();
+        backend.store_prekey(7, b"classic", true).await.unwrap();
+        let address = ProtocolAddress::new("100000000000007@lid_pq", 1.into());
+        let (previous, checkout) = cache.checkout_session(&address, &backend).await.unwrap();
+        assert!(previous.is_none());
+        let state = cache.lock_sessions().await;
+        assert!(matches!(
+            cache.restore_session_with_consumed_prekeys(
+                &address,
+                leased_session(),
+                checkout,
+                false,
+                None,
+                Some(7)
+            ),
+            SessionCheckoutStoreResult::Pending(_)
+        ));
+        drop(state);
+        assert!(cache.kyber_prekey_consumed(7).await);
+        assert!(backend.load_kyber_prekey(7).await.unwrap().is_some());
+        assert!(
+            backend
+                .get_session(address.as_str())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        cache.flush(&backend).await.expect("flush");
+
+        assert!(
+            backend
+                .get_session(address.as_str())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(backend.load_kyber_prekey(7).await.unwrap().is_none());
+        assert!(backend.load_prekey(7).await.unwrap().is_some());
+        assert!(cache.lock_sessions().await.removed_prekeys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn consumed_classic_prekey_ids_keep_all_32_bits() {
+        let backend = InMemoryBackend::new();
+        let cache = SignalStoreCache::new();
+        let id = (1 << 31) | 7;
+        let address = ProtocolAddress::new("100000000000007@lid", 1.into());
+        backend.store_prekey(id, b"classic", true).await.unwrap();
+        cache.put_session(&address, leased_session()).await;
+        cache.remove_prekey(id, address.as_str()).await;
+        cache.flush(&backend).await.expect("flush");
+        assert!(backend.load_prekey(id).await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn post_flush_clear_preserves_only_live_checkouts() {
         let backend = InMemoryBackend::new();
@@ -5817,7 +8159,13 @@ mod lease_reload_tests {
             ));
             assert!(!state.cache.contains_key(idle.as_str()));
         }
-        assert!(cache.lock_sessions().await.removed_prekeys.contains_key(&7));
+        assert!(
+            cache
+                .lock_sessions()
+                .await
+                .removed_prekeys
+                .contains_key(&ConsumedPrekey::Classic(7))
+        );
         assert!(matches!(
             cache.restore_session_from_checkout(
                 &active,
@@ -6208,6 +8556,59 @@ mod pre_wire_gate_tests {
     }
 
     #[tokio::test]
+    async fn dm_wire_gate_checks_aliases_and_defers_when_the_cache_is_locked() {
+        use crate::send::{DmSignalAddressing, ResolvedDmDevices};
+        use crate::types::jid::JidExt;
+
+        let cache = SignalStoreCache::new();
+        let peer = wacore_binary::Jid::new("12025550113", wacore_binary::Server::Pn);
+        let lid = wacore_binary::Jid::new("100000000000013", wacore_binary::Server::Lid);
+        let own = wacore_binary::Jid::new("12025550114", wacore_binary::Server::Pn);
+        let devices = ResolvedDmDevices::new(vec![peer.clone()], &own, None);
+        assert!(
+            devices
+                .signal_addressing_or_init(DmSignalAddressing::new(
+                    vec![lid.clone()],
+                    vec![lid.clone()],
+                ))
+                .is_ok()
+        );
+
+        let lock = cache.sessions.lock().await;
+        assert_eq!(cache.try_needs_pre_wire_flush_for_dm(&devices), Some(false));
+        drop(lock);
+
+        cache
+            .put_session(&addr("12025550119"), leased_record())
+            .await;
+        let lock = cache.sessions.lock().await;
+        assert_eq!(cache.try_needs_pre_wire_flush_for_dm(&devices), None);
+        drop(lock);
+        assert!(!cache.needs_pre_wire_flush_for_dm(&devices).await);
+
+        cache
+            .put_session(&peer.to_protocol_address(), leased_record())
+            .await;
+        assert_eq!(cache.try_needs_pre_wire_flush_for_dm(&devices), Some(true));
+        cache.flush(&InMemoryBackend::new()).await.unwrap();
+
+        cache
+            .put_session(&lid.to_protocol_address(), leased_record())
+            .await;
+        assert_eq!(cache.try_needs_pre_wire_flush_for_dm(&devices), Some(true));
+        cache.flush(&InMemoryBackend::new()).await.unwrap();
+
+        let pq_address =
+            crate::types::jid::pq_send_address(&lid).expect("lid device has a PQ send address");
+        cache.put_session(&pq_address, leased_record()).await;
+        assert_eq!(
+            cache.try_needs_pre_wire_flush_for_dm(&devices),
+            Some(true),
+            "a reservation under the PQ address gates the DM send too"
+        );
+    }
+
+    #[tokio::test]
     async fn leased_checkout_preserves_a_flushable_snapshot_and_gates_its_next_lease() {
         let backend = InMemoryBackend::new();
         let cache = SignalStoreCache::new();
@@ -6260,12 +8661,12 @@ mod pre_wire_gate_tests {
         let session_set = !cache.lock_sessions().await.reservation_pending.is_empty();
         let sender_set = !cache.sender_keys.lock().await.wire_gate_pending.is_empty();
         assert_eq!(
-            cache.session_wire_gate.load(Ordering::Acquire),
+            cache.wire_gates[SESSION_WIRE_GATE].load(Ordering::Acquire),
             session_set,
             "session flag disagrees with its set after {after}"
         );
         assert_eq!(
-            cache.sender_key_wire_gate.load(Ordering::Acquire),
+            cache.wire_gates[SENDER_KEY_WIRE_GATE].load(Ordering::Acquire),
             sender_set,
             "sender-key flag disagrees with its set after {after}"
         );
@@ -6432,7 +8833,7 @@ mod pre_wire_gate_tests {
     async fn run_gated_flush(
         cache: Arc<SignalStoreCache>,
         backend: Arc<DeleteBarrierBackend>,
-    ) -> Result<()> {
+    ) -> Result<(), SignalCacheFlushError> {
         let flush_cache = cache.clone();
         let flush_backend = backend.clone();
         let task = tokio::spawn(async move { flush_cache.flush(flush_backend.as_ref()).await });
@@ -6800,7 +9201,7 @@ mod pre_wire_gate_tests {
                 .lock_sessions()
                 .await
                 .removed_prekeys
-                .contains_key(&PREKEY_ID)
+                .contains_key(&ConsumedPrekey::Classic(PREKEY_ID))
         );
 
         cache.flush(&backend).await.unwrap();
@@ -6942,6 +9343,82 @@ mod pre_wire_gate_tests {
         assert_gate_agrees(&cache, "a failed durable delete").await;
     }
 
+    /// A failed durable delete leaves an in-process dirty tombstone: reads
+    /// in this process see no chain and the next flush retries the backend
+    /// delete, but if the process stops first, a fresh cache over the same
+    /// backend (a restart) resurrects the row. Callers must not treat the
+    /// tombstone as durable retirement.
+    #[tokio::test]
+    async fn a_failed_durable_delete_tombstone_is_in_process_only() {
+        use std::time::Duration;
+
+        let cache = Arc::new(SignalStoreCache::new());
+        let backend = Arc::new(DeleteBarrierBackend::new(DeleteTarget::SenderKey));
+        let name =
+            SenderKeyName::from_parts("120363000000000098@g.us", "19995551098@s.whatsapp.net:0");
+
+        let record = {
+            use crate::libsignal::protocol::KeyPair;
+            let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+            let kp = KeyPair::generate(&mut rng);
+            let mut record = SenderKeyRecord::new_empty();
+            record
+                .add_sender_key_state(3, 3, 0, &[7u8; 32], kp.public_key, Some(kp.private_key))
+                .expect("valid sender key state");
+            record
+        };
+        cache.put_sender_key(&name, record).await;
+        cache.flush(backend.as_ref()).await.unwrap();
+        assert!(
+            backend
+                .inner
+                .get_sender_key(name.cache_key())
+                .await
+                .unwrap()
+                .is_some(),
+            "the chain is durable before the failed delete"
+        );
+
+        let deletion = tokio::spawn({
+            let cache = cache.clone();
+            let backend = backend.clone();
+            let name = name.clone();
+            async move {
+                cache
+                    .delete_sender_key_durable(&name, backend.as_ref())
+                    .await
+            }
+        });
+        if tokio::time::timeout(Duration::from_secs(5), async {
+            backend.entered.wait().await;
+            backend.release.wait().await;
+        })
+        .await
+        .is_err()
+        {
+            deletion.abort();
+            let _ = deletion.await;
+            panic!("sender-key deletion did not rendezvous with the backend");
+        }
+        assert!(deletion.await.expect("delete task").is_err());
+
+        assert!(
+            cache
+                .get_sender_key(&name, backend.as_ref())
+                .await
+                .unwrap()
+                .is_none(),
+            "the tombstone hides the chain in this process"
+        );
+        let restarted = SignalStoreCache::new();
+        let revived = restarted
+            .get_sender_key(&name, backend.as_ref())
+            .await
+            .unwrap()
+            .expect("the backend row survives the failed delete across a restart");
+        assert_eq!(revived.sender_key_state().unwrap().chain_id(), 3);
+    }
+
     /// A failed flush must leave the flag raised, not just the set: the flag is
     /// what the send path actually reads.
     #[tokio::test]
@@ -6957,13 +9434,13 @@ mod pre_wire_gate_tests {
 
         backend.set_fail_session_writes(true);
         assert!(cache.flush(&backend).await.is_err());
-        assert!(cache.session_wire_gate.load(Ordering::Acquire));
+        assert!(cache.wire_gates[SESSION_WIRE_GATE].load(Ordering::Acquire));
         assert_gate_agrees(&cache, "a failed session flush").await;
 
         backend.set_fail_session_writes(false);
         backend.set_fail_sender_key_writes(true);
         assert!(cache.flush(&backend).await.is_err());
-        assert!(cache.sender_key_wire_gate.load(Ordering::Acquire));
+        assert!(cache.wire_gates[SENDER_KEY_WIRE_GATE].load(Ordering::Acquire));
         assert_gate_agrees(&cache, "a failed sender-key flush").await;
 
         backend.set_fail_sender_key_writes(false);
@@ -6993,7 +9470,7 @@ mod pre_wire_gate_tests {
         drop(guard);
 
         assert!(
-            !cache.session_wire_gate.load(Ordering::Acquire),
+            !cache.wire_gates[SESSION_WIRE_GATE].load(Ordering::Acquire),
             "the queued lease has not reached the set yet"
         );
         assert!(
@@ -7102,6 +9579,7 @@ mod cold_read_race_tests {
         identity_write_release: async_lock::Barrier,
         fail_identity_delete: AtomicBool,
         pause_identity_delete: AtomicBool,
+        identity_delete_started: AtomicBool,
         identity_delete_release: async_lock::Barrier,
     }
 
@@ -7120,6 +9598,7 @@ mod cold_read_race_tests {
                 identity_write_release: async_lock::Barrier::new(2),
                 fail_identity_delete: AtomicBool::new(false),
                 pause_identity_delete: AtomicBool::new(false),
+                identity_delete_started: AtomicBool::new(false),
                 identity_delete_release: async_lock::Barrier::new(2),
             }
         }
@@ -7182,6 +9661,7 @@ mod cold_read_race_tests {
         }
 
         async fn delete_identity(&self, _: &str) -> StoreResult<()> {
+            self.identity_delete_started.store(true, Ordering::Relaxed);
             if self.pause_identity_delete.load(Ordering::Relaxed) {
                 self.identity_delete_release.wait().await;
             }
@@ -7990,6 +10470,235 @@ mod cold_read_race_tests {
         ProtocolAddress::new(&format!("{user}@s.whatsapp.net"), 0.into())
     }
 
+    /// A cold refresh's anchors land in chunked batch writes — 210
+    /// accounts in three calls, none single — with the CAS and epoch
+    /// verdicts still per account: a conflicting stored key and a stale
+    /// epoch skip only their own entries.
+    #[tokio::test]
+    async fn bootstrap_identities_batch_persists_in_chunks_with_per_account_verdicts() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let epoch = cache.identity_continuity.primary_snapshot();
+        // One member already anchors a different key; one rotated after
+        // the batch fetched it.
+        drop(
+            cache
+                .identity_continuity
+                .changing_primary(["100000000000002"]),
+        );
+        let writes: Vec<BootstrapIdentityWrite> = (0..210)
+            .map(|index| BootstrapIdentityWrite {
+                address: ProtocolAddress::new(&format!("100000000000{index:03}@lid"), 0.into()),
+                alias: None,
+                key: [index as u8; 32],
+                epoch,
+            })
+            .collect();
+        backend
+            .put_identity(writes[1].address.as_str(), [9; 32])
+            .await
+            .unwrap();
+        let outcomes = cache
+            .persist_bootstrap_identities_batch(&writes, &backend, &|| true)
+            .await
+            .unwrap();
+        assert_eq!(outcomes.iter().filter(|accepted| **accepted).count(), 208);
+        assert!(!outcomes[1], "conflicting stored key skips its entry");
+        assert!(!outcomes[2], "stale epoch skips its entry");
+        assert_eq!(
+            backend.identity_batch_write_count(),
+            3,
+            "208 anchors in chunks of 100, not one write per account"
+        );
+        assert_eq!(
+            backend.identity_single_write_count(),
+            1,
+            "only the seeded conflict was a single write"
+        );
+        assert_eq!(
+            backend
+                .load_identity(writes[1].address.as_str())
+                .await
+                .unwrap(),
+            Some([9; 32]),
+            "the conflicting anchor is untouched"
+        );
+        assert_eq!(
+            backend
+                .load_identity(writes[2].address.as_str())
+                .await
+                .unwrap(),
+            None,
+            "the rotated account was not anchored from the stale batch"
+        );
+        assert_eq!(
+            backend
+                .load_identity(writes[209].address.as_str())
+                .await
+                .unwrap(),
+            Some([209; 32])
+        );
+        // A second batch over the same anchors is absent-or-equal: the
+        // already-persisted members accept again, verdicts unchanged.
+        let outcomes = cache
+            .persist_bootstrap_identities_batch(&writes, &backend, &|| true)
+            .await
+            .unwrap();
+        assert_eq!(outcomes.iter().filter(|accepted| **accepted).count(), 208);
+    }
+
+    /// An unavailable epoch fails closed per entry, exactly as the
+    /// single write does; nothing is written.
+    #[tokio::test]
+    async fn bootstrap_identities_batch_without_epoch_writes_nothing() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let writes = vec![BootstrapIdentityWrite {
+            address: ProtocolAddress::new("100000000000010@lid", 0.into()),
+            alias: None,
+            key: [1; 32],
+            epoch: None,
+        }];
+        assert_eq!(
+            cache
+                .persist_bootstrap_identities_batch(&writes, &backend, &|| true)
+                .await
+                .unwrap(),
+            vec![false]
+        );
+        assert_eq!(backend.identity_batch_write_count(), 0);
+        assert_eq!(
+            backend
+                .load_identity(writes[0].address.as_str())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    /// An early chunk failure leaves later entries pinned but
+    /// unattempted; one whose epoch retired during storage loses its
+    /// dirty intent instead of being flushed unchecked later.
+    #[tokio::test]
+    async fn bootstrap_identities_batch_discards_revoked_unattempted_intent() {
+        let cache = SignalStoreCache::new();
+        let backend = GatedColdRead::new(0);
+        let epoch = cache.identity_continuity.primary_snapshot();
+        let writes: Vec<BootstrapIdentityWrite> = (0..101)
+            .map(|index| BootstrapIdentityWrite {
+                address: ProtocolAddress::new(&format!("100000000000{index:03}@lid"), 0.into()),
+                alias: None,
+                key: [index as u8; 32],
+                epoch,
+            })
+            .collect();
+        backend.pause_identity_write.store(true, Ordering::Relaxed);
+        let mut batch =
+            Box::pin(cache.persist_bootstrap_identities_batch(&writes, &backend, &|| true));
+        assert!(futures::poll!(batch.as_mut()).is_pending());
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while backend.pending_identity.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(
+            cache
+                .identity_continuity
+                .changing_primary(["100000000000100"]),
+        );
+        backend
+            .fail_identity_after_write
+            .store(true, Ordering::Relaxed);
+        backend.identity_write_release.wait().await;
+        assert!(batch.await.is_err());
+        assert_eq!(
+            cache.try_get_identity(&writes[100].address),
+            Some(None),
+            "revoked unattempted anchor is not served from cache"
+        );
+        assert!(
+            !cache
+                .identities
+                .lock()
+                .await
+                .dirty
+                .contains(writes[100].address.as_str()),
+            "revoked unattempted intent cannot flush later"
+        );
+    }
+
+    /// Retirement cleanup awaits storage too: a primary that changes
+    /// for an accepted entry during that await still flips its verdict
+    /// to `false` and retires its anchor, instead of the batch
+    /// returning `true` for an epoch that already moved.
+    #[tokio::test]
+    async fn bootstrap_identities_batch_rechecks_epoch_after_retirement_cleanup() {
+        let cache = Arc::new(SignalStoreCache::new());
+        let backend = Arc::new(GatedColdRead::new(0));
+        let epoch = cache.identity_continuity.primary_snapshot();
+        let writes: Vec<BootstrapIdentityWrite> = (0..2)
+            .map(|index| BootstrapIdentityWrite {
+                address: ProtocolAddress::new(&format!("100000000000{index:03}@lid"), 0.into()),
+                alias: None,
+                key: [index as u8 + 1; 32],
+                epoch,
+            })
+            .collect();
+        let second = writes[1].address.clone();
+        backend.pause_identity_write.store(true, Ordering::Relaxed);
+        backend.pause_identity_delete.store(true, Ordering::Relaxed);
+        let batch = tokio::spawn({
+            let (cache, backend) = (cache.clone(), backend.clone());
+            async move {
+                cache
+                    .persist_bootstrap_identities_batch(&writes, &*backend, &|| true)
+                    .await
+            }
+        });
+        // The first entry rotates while its chunk is in storage, so the
+        // verdict pass retires it and parks in the cleanup delete.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while backend.pending_identity.lock().unwrap().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(
+            cache
+                .identity_continuity
+                .changing_primary(["100000000000000"]),
+        );
+        backend.pause_identity_write.store(false, Ordering::Relaxed);
+        backend.identity_write_release.wait().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !backend.identity_delete_started.load(Ordering::Relaxed) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        // The accepted entry rotates during the cleanup await.
+        drop(
+            cache
+                .identity_continuity
+                .changing_primary(["100000000000001"]),
+        );
+        backend
+            .pause_identity_delete
+            .store(false, Ordering::Relaxed);
+        backend.identity_delete_release.wait().await;
+        assert_eq!(batch.await.unwrap().unwrap(), vec![false, false]);
+        assert_eq!(
+            *backend.identity.lock().unwrap(),
+            None,
+            "the late-rotated anchor is retired, not left stored"
+        );
+        assert_eq!(cache.try_get_identity(&second), Some(None));
+    }
+
     /// Write a record, make it durable, and let it leave the cache as a clean
     /// entry. Both the starting point of a cold read and, run again while one
     /// is in flight, the race it has to survive: the bytes it holds are now a
@@ -8326,6 +11035,26 @@ mod cold_read_race_tests {
         );
     }
 
+    #[test]
+    fn an_opaque_removal_restarts_the_window_for_later_readers() {
+        let mut cache = UserIndexedCache::new();
+        let old = Arc::<str>::from("19995553008.0");
+        let other = Arc::<str>::from("19995553009.0");
+        cache.insert(Arc::clone(&old), ());
+        let before = cache.removal_seq();
+        cache.remove(&old);
+        assert_eq!(Arc::strong_count(&old), 1);
+        cache.insert(Arc::clone(&other), ());
+        cache.clear();
+        let after_clear = cache.removal_seq();
+        cache.insert(Arc::clone(&other), ());
+        cache.remove(&other);
+        assert!(cache.removed_since(&old, before));
+        assert!(!cache.removed_since(&old, after_clear));
+        assert!(cache.removed_since(&other, after_clear));
+        assert!(!cache.removed_since(&other, cache.removal_seq()));
+    }
+
     /// A reader older than the retained window gets "removed" without its key
     /// being in it. Here the removal that matters has already aged out, so only
     /// the window-overflow branch can reject these bytes.
@@ -8589,6 +11318,17 @@ mod flush_contention_reproduction_tests {
             self.inner.put_sessions_batch(sessions).await
         }
 
+        async fn put_sessions_and_retire_kyber_prekeys(
+            &self,
+            sessions: &[(Arc<str>, bytes::Bytes)],
+            consumed: &[u32],
+        ) -> crate::store::error::Result<()> {
+            self.gate(FlushTarget::Sessions).await;
+            self.inner
+                .put_sessions_and_retire_kyber_prekeys(sessions, consumed)
+                .await
+        }
+
         async fn put_identities_batch(
             &self,
             rows: &[(Arc<str>, [u8; 32])],
@@ -8743,6 +11483,50 @@ mod flush_contention_reproduction_tests {
     }
 
     #[tokio::test]
+    async fn kyber_transaction_does_not_block_an_unrelated_session_checkout() {
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        let backend = ContentionGatedBackend::new(entered_tx, release_rx);
+        let cache = SignalStoreCache::new();
+        let peer = ProtocolAddress::new("100000000000007@lid_pq", 1.into());
+        let unrelated = signal_address("100000000000008");
+        cache.put_session(&unrelated, session_at_index(1)).await;
+
+        let (_, token) = cache.checkout_session(&peer, &backend).await.unwrap();
+        assert!(matches!(
+            cache.restore_session_with_consumed_prekeys(
+                &peer,
+                session_at_index(2),
+                token,
+                false,
+                None,
+                Some(7)
+            ),
+            SessionCheckoutStoreResult::Stored
+        ));
+        backend.enable_gating();
+
+        let (result, during_io) = tokio::join!(cache.flush(&backend), async {
+            entered_rx.recv().await.unwrap();
+            let mut checkout = pin!(cache.checkout_session(&unrelated, &backend));
+            let progress = match futures::poll!(checkout.as_mut()) {
+                Poll::Ready(Ok((Some(record), token))) => {
+                    cache.restore_session_from_checkout(&unrelated, record, token, true);
+                    true
+                }
+                Poll::Ready(Ok(_)) | Poll::Ready(Err(_)) | Poll::Pending => false,
+            };
+            release_tx.send(()).await.unwrap();
+            progress
+        });
+        result.unwrap();
+        assert!(
+            during_io,
+            "unrelated checkouts must not wait for the Kyber transaction"
+        );
+    }
+
+    #[tokio::test]
     async fn cold_prekey_probes_allow_progress_and_revalidate_before_deletion() {
         #[derive(Clone, Copy, Debug)]
         enum Race {
@@ -8820,9 +11604,11 @@ mod flush_contention_reproduction_tests {
                 cache.restore_session_from_checkout(&address, record, token, true);
             }
             cache.flush(&backend).await.unwrap();
-            assert_eq!(
-                backend.inner.load_prekey(9301).await.unwrap().is_some(),
-                matches!(race, Race::Delete),
+            // The second flush lands every race's session state (the
+            // deletion included), so the consumed key retires in all of
+            // them instead of stranding behind the deleted session.
+            assert!(
+                backend.inner.load_prekey(9301).await.unwrap().is_none(),
                 "{race:?}"
             );
         }
@@ -9388,6 +12174,40 @@ mod durability_chaos_tests;
 #[cfg(test)]
 mod identity_continuity_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn malformed_bootstrap_identity_does_not_write() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let address = ProtocolAddress::new("15550001000", 0.into());
+        assert!(matches!(
+            cache
+                .persist_identity_if_absent_or_equal(&address, &[1; 31], &backend)
+                .await,
+            Err(IdentityPersistenceError::InvalidBootstrapIdentity)
+        ));
+        assert!(
+            backend
+                .load_identity(address.as_str())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        cache.put_identity(&address, &[2; 31]).await;
+        assert!(matches!(
+            cache
+                .persist_identity_if_absent_or_equal(&address, &[1; 32], &backend)
+                .await,
+            Err(IdentityPersistenceError::InvalidStoredBootstrapIdentity)
+        ));
+        assert!(
+            backend
+                .load_identity(address.as_str())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[tokio::test]
     async fn known_alias_transfer_requires_live_cached_anchors() {

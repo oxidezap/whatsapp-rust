@@ -77,38 +77,46 @@ fn core_history_activity(bencher: divan::Bencher, count: usize) {
     });
 }
 
+// One retry budget is a few hundred instructions, too short to measure alone:
+// a single cold cache miss would move it by more than 10%.
+const RETRY_BUDGETS: usize = 4096;
+
 #[divan::bench(args = [false, true])]
 fn legacy_retry_budget(bencher: divan::Bencher, reaches_server: bool) {
     bencher.bench(|| {
-        let mut attempts = 0u32;
-        for _ in 0..32 {
-            if attempts >= 8 {
-                break;
+        for _ in 0..RETRY_BUDGETS {
+            let mut attempts = 0u32;
+            for _ in 0..32 {
+                if attempts >= 8 {
+                    break;
+                }
+                black_box(
+                    std::time::Duration::from_secs(1)
+                        .saturating_mul(2u32.saturating_pow(attempts))
+                        .min(std::time::Duration::from_secs(3600)),
+                );
+                if black_box(reaches_server) {
+                    attempts += 1;
+                }
             }
-            black_box(
-                std::time::Duration::from_secs(1)
-                    .saturating_mul(2u32.saturating_pow(attempts))
-                    .min(std::time::Duration::from_secs(3600)),
-            );
-            if black_box(reaches_server) {
-                attempts += 1;
-            }
+            black_box(attempts);
         }
-        black_box(attempts)
     });
 }
 
 #[divan::bench(args = [false, true])]
 fn core_retry_budget(bencher: divan::Bencher, reaches_server: bool) {
     bencher.bench(|| {
-        let mut budget = RetryBudget::default();
-        while let Some(delay) = budget.next_delay() {
-            black_box(delay);
-            if black_box(reaches_server) {
-                budget.record_attempt();
+        for _ in 0..RETRY_BUDGETS {
+            let mut budget = RetryBudget::default();
+            while let Some(delay) = budget.next_delay() {
+                black_box(delay);
+                if black_box(reaches_server) {
+                    budget.record_attempt();
+                }
             }
+            black_box(budget.attempts());
         }
-        black_box(budget.attempts())
     });
 }
 

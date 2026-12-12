@@ -13,13 +13,7 @@ pub fn ensure_status_participants(mut stanza: Node, group_info: &GroupRoutingInf
     use wacore_binary::NodeContent;
     use wacore_binary::builder::NodeBuilder;
 
-    // Build bare <to jid="USER_JID"/> entries for each participant.
-    // WhatsApp Web uses USER_JID (not DEVICE_JID) for the participantList.
-    let bare_to_nodes: Vec<Node> = group_info
-        .participants
-        .iter()
-        .map(|jid| NodeBuilder::new("to").attr("jid", jid.to_non_ad()).build())
-        .collect();
+    let bare_to_node = |jid: &Jid| NodeBuilder::new("to").attr("jid", jid.to_non_ad()).build();
 
     // Check if <participants> already exists in the stanza children
     let children = match &mut stanza.content {
@@ -44,28 +38,24 @@ pub fn ensure_status_participants(mut stanza: Node, group_info: &GroupRoutingInf
             .filter_map(|n| n.attrs.get("jid").and_then(|v| v.to_jid()).map(|j| j.user))
             .collect();
 
-        let new_to_nodes: Vec<Node> = bare_to_nodes
-            .into_iter()
-            .filter(|n| {
-                n.attrs
-                    .get("jid")
-                    .and_then(|v| v.to_jid())
-                    .is_some_and(|j| !existing_users.contains(&j.user))
-            })
-            .collect();
+        let additions = group_info
+            .participants
+            .iter()
+            .filter(|jid| !existing_users.contains(&jid.user))
+            .map(bare_to_node);
 
-        if !new_to_nodes.is_empty() {
-            match &mut participants_node.content {
-                Some(NodeContent::Nodes(nodes)) => nodes.extend(new_to_nodes),
-                _ => {
-                    participants_node.content = Some(NodeContent::Nodes(new_to_nodes));
+        match &mut participants_node.content {
+            Some(NodeContent::Nodes(nodes)) => nodes.extend(additions),
+            content => {
+                let nodes: Vec<_> = additions.collect();
+                if !nodes.is_empty() {
+                    *content = Some(NodeContent::Nodes(nodes));
                 }
             }
         }
     } else {
-        // No <participants> node — create one with bare <to> entries.
         let participants_node = NodeBuilder::new("participants")
-            .children(bare_to_nodes)
+            .children(group_info.participants.iter().map(bare_to_node))
             .build();
         children.insert(0, participants_node);
     }
@@ -104,28 +94,59 @@ pub fn status_revoke_target_id(message: &wa::Message) -> Option<&str> {
     protocol_message.key.as_option()?.id.as_deref()
 }
 
+/// No status recipient resolved to an address.
+#[derive(Debug, thiserror::Error)]
+#[error("No valid status recipients after LID resolution")]
+pub struct StatusRecipientsError;
+
 /// Dedup a pre-resolved status recipient list by user, then anchor the sender's
 /// own LID. Errors when no recipient was resolvable (matches WA Web's
 /// `WAWebLidMigrationUtils.toUserLid` + `compactMap` dropping unresolvable
 /// entries; an empty result means "nothing to send to").
 ///
-/// Pure function: no allocations besides the returned `Vec` and (when needed)
-/// the own-LID push. Dedup is a linear Vec scan — status lists stay small
-/// enough that a HashSet is not worth its allocation.
-pub fn assemble_status_participants<I>(resolved: I, own_lid: &Jid) -> Result<Vec<Jid>>
+/// Small audiences use a linear scan. Large audiences index the emitted users
+/// so de-duplication preserves the first recipient without quadratic scans.
+pub fn assemble_status_participants<I>(
+    resolved: I,
+    own_lid: &Jid,
+) -> Result<Vec<Jid>, StatusRecipientsError>
 where
     I: IntoIterator<Item = Option<Jid>>,
 {
     let iter = resolved.into_iter();
     let (lower, _upper) = iter.size_hint();
+    const LINEAR_LIMIT: usize = 64;
     let mut out: Vec<Jid> = Vec::with_capacity(lower.saturating_add(1));
-    for jid in iter.flatten() {
+    let mut recipients = iter.flatten();
+    for jid in recipients.by_ref() {
         if !out.iter().any(|r| r.user == jid.user) {
             out.push(jid);
+            if out.len() == LINEAR_LIMIT {
+                break;
+            }
+        }
+    }
+    if out.len() == LINEAR_LIMIT
+        && let Some(next) = recipients.next()
+    {
+        use std::hash::{BuildHasher, RandomState};
+
+        let hash_builder = RandomState::new();
+        let hash_user = |jid: &Jid| hash_builder.hash_one(&jid.user);
+        let mut seen = hashbrown::HashTable::with_capacity(lower.max(out.len()));
+        for (index, jid) in out.iter().enumerate() {
+            seen.insert_unique(hash_user(jid), index, |&i| hash_user(&out[i]));
+        }
+        for jid in std::iter::once(next).chain(recipients) {
+            let hash = hash_user(&jid);
+            if seen.find(hash, |&i| out[i].user == jid.user).is_none() {
+                seen.insert_unique(hash, out.len(), |&i| hash_user(&out[i]));
+                out.push(jid);
+            }
         }
     }
     if out.is_empty() {
-        anyhow::bail!("No valid status recipients after LID resolution");
+        return Err(StatusRecipientsError);
     }
     if !out.iter().any(|r| r.user == own_lid.user) {
         out.push(own_lid.to_non_ad());

@@ -1,25 +1,19 @@
 //! Pull-based offline backlog request loop.
 //!
-//! WA Web (`WAWebOfflineHandler.processOfflinePreviewIb` in
-//! `docs/captured-js/WAWeb/Offline/Handler.js`) gates offline delivery on the
-//! client: the server announces a backlog via `<ib><offline_preview count="N"/>`,
+//! `WAWebOfflineHandler.processOfflinePreviewIb` handles the backlog preview.
+//! The server announces it via `<ib><offline_preview count="N"/>`,
 //! delivers a primer (~5 stanzas), and then waits for
 //! `<ib><offline_batch count="200"/>` requests before sending more. Without
 //! those requests the backlog is silently dropped after the primer.
 //!
-//! Mirrors the non-adaptive path (`$13`, default when
-//! `isOfflineDynamicBatchSizeEnabled` AB flag is off). The state machine
-//! tracks WA Web's `$4` (prev-batch-in-flight) flag: a CAS-gated
-//! "first arrival of the just-sent batch" deterministically elects a single
-//! continuation per cycle, just as WA Web's `$6` timer coalesces
-//! synchronously-arriving stanzas into one `$13` call.
+//! Uses the default batch size from `WAWebOfflineHandler`. The state machine
+//! tracks its previous-batch-in-flight flag: the first arrival of the batch
+//! schedules one continuation and the debounce coalesces staggered arrivals.
 //!
-//! Additionally paced by processing, which WA Web leaves to the lane: one
-//! cumulative `outstanding` per connection counts the stanzas requested and not
-//! yet finished, and a continuation is only reserved while it fits one batch.
-//! A request is booked when it is decided — never on arrival — so a slow
-//! delivery cannot make the count under-represent what the server still owes,
-//! and two batches is the most one chat lane can be handed.
+//! Like `WAPullMode`, this waits for processing before pulling more. One
+//! `outstanding` count covers requested stanzas through chat work and deferred
+//! transport ACK delivery. Booking only when at most one batch is outstanding
+//! gives both queues room for the next batch.
 
 use portable_atomic::AtomicU64;
 use std::sync::Arc;
@@ -33,13 +27,14 @@ use wacore_binary::builder::NodeBuilder;
 
 use crate::client::Client;
 
-/// Mirrors `WAWebOfflineHandler.v = 200`.
-const BATCH_SIZE: u32 = 200;
+/// Mirrors `WAWebOfflineHandler.DEFAULT_MAX_BATCH_SIZE`.
+pub(crate) const BATCH_SIZE: u32 = 200;
+pub(crate) const MAX_PULL_WINDOW: usize = 2 * BATCH_SIZE as usize;
 
 // Two pulled batches must fit one chat's lane; see `CHAT_QUEUE_ITEMS`.
-const _: () = assert!(crate::inbound_queue::CHAT_QUEUE_ITEMS >= 2 * BATCH_SIZE as usize);
+const _: () = assert!(crate::inbound_queue::CHAT_QUEUE_ITEMS >= MAX_PULL_WINDOW);
 
-/// Mirrors `WAWebOfflineHandler.S = 100`.
+/// Mirrors `WAWebOfflineHandler`'s continuation debounce.
 const REQUEST_DEBOUNCE: Duration = Duration::from_millis(100);
 
 /// Mirrors `WAWebOfflineResumeConst.OFFLINE_STANZA_TIMEOUT_MS = 60000`: the
@@ -168,18 +163,23 @@ impl OfflineBatchCoordinator {
     /// Every stanza the message handler receives is bound for a lane (messages,
     /// status broadcasts and durable group notifications alike), so the tag is
     /// not checked here; the receive path decides which stanzas come here.
-    ///
-    /// Boxed because it travels in the queued message, where a word is what
-    /// the queue's layout budget has room for.
     pub(crate) fn admit(
         &self,
         generation: u64,
         node: &wacore_binary::OwnedNodeRef,
-    ) -> Option<Box<OfflinePendingGuard>> {
+    ) -> Option<OfflinePendingGuard> {
         node.get().get_attr("offline")?;
-        let pacing = self.current_pacing(generation)?;
-        pacing.admit_lane_bound();
-        Some(Box::new(OfflinePendingGuard { pacing }))
+        Some(self.current_pacing(generation)?.track(Work::Booked))
+    }
+
+    /// A newsletter message can need a transport ACK and still enter a chat lane.
+    pub(crate) fn track_extra_ack(
+        &self,
+        generation: u64,
+        node: &wacore_binary::NodeRef<'_>,
+    ) -> Option<OfflinePendingGuard> {
+        node.get_attr("offline")?;
+        Some(self.current_pacing(generation)?.track(Work::Additional))
     }
 
     #[cfg(test)]
@@ -238,20 +238,22 @@ pub(crate) struct Pacing {
 
 #[derive(Default)]
 struct PacingState {
-    /// Stanzas this connection asked the server for and has not finished: a
-    /// lane-bound message until its guard drops, any other offline stanza as
-    /// soon as it is handled. Booked when the request is decided, so nothing
-    /// can arrive that the count does not already own.
+    /// Requested stanzas that have yet to finish, plus any transport ACKs
+    /// tracked separately from their stanza's chat work.
     outstanding: usize,
     /// Preview stanzas no request has booked yet. Booking moves one batch from
     /// here to `outstanding`, so no request asks for more than was announced.
     unbooked: usize,
-    /// Lane-bound offline messages still unfinished: our own backpressure, as
-    /// opposed to the server's silence.
+    /// Offline work admitted locally, as opposed to silence from the server.
     admitted: usize,
     /// A continuation the gate had to park, owed to the finish that brings
     /// `outstanding` back to one batch.
     deferred: bool,
+}
+
+enum Work {
+    Booked,
+    Additional,
 }
 
 /// One continuation decision, taken as a single reservation.
@@ -362,31 +364,23 @@ impl Pacing {
         Reservation::Request
     }
 
-    fn admit_lane_bound(&self) {
-        // `outstanding` is untouched: the stanza was booked when the request
-        // that delivered it was decided, and admission only moves its finish
-        // from arrival to the guard on its queue entry.
-        self.state().admitted += 1;
+    fn track(self: Arc<Self>, work: Work) -> OfflinePendingGuard {
+        self.admit_work(work);
+        OfflinePendingGuard { pacing: self }
     }
 
-    /// One lane-bound message is done with — processed, cancelled, refused, or
-    /// dropped with its queue. `true` means this finish resolved a parked
-    /// request, which the caller must send.
+    fn admit_work(&self, work: Work) {
+        let mut state = self.state();
+        state.admitted += 1;
+        state.outstanding += usize::from(matches!(work, Work::Additional));
+    }
+
+    /// Release a parked continuation if this completion opened the gate.
     fn finish_admitted(&self) -> bool {
         let released = {
             let mut state = self.state();
             state.settle_one();
             state.admitted = state.admitted.saturating_sub(1);
-            self.release_deferred(&mut state)
-        };
-        self.notify(released)
-    }
-
-    /// One offline stanza that no lane holds is done with.
-    fn finish_arrival(&self) -> bool {
-        let released = {
-            let mut state = self.state();
-            state.settle_one();
             self.release_deferred(&mut state)
         };
         self.notify(released)
@@ -406,7 +400,7 @@ impl Pacing {
     ///
     /// Silence never settles what the server still owes: a late response is
     /// not an absent one, and booking another batch on top of it is exactly
-    /// how a lane would be handed a third. With nothing in a lane, the resume
+    /// how a lane would be handed a third. With no pending local work, the resume
     /// completes as it did before pacing, and no further request leaves.
     fn settle_silent(&self) -> SilentDrain {
         if self.state().admitted > 0 {
@@ -446,12 +440,10 @@ impl PacingState {
     }
 }
 
-/// One queued offline message's claim on its generation's pacing (S3).
+/// One offline stanza's claim on its generation's pacing (S3).
 ///
-/// Counted when the handler decides to queue it and settled when the queued
-/// item is dropped, so finishing, cancelling, refusing and tearing the queue
-/// down all settle it by the same path: nothing a lane was handed can keep the
-/// resume waiting after the lane let go of it.
+/// Follows the stanza through dispatch, a chat lane or transport ACK delivery.
+/// Completion and cancellation both settle the guard.
 pub(crate) struct OfflinePendingGuard {
     /// The generation's pacing object, not a counter: a guard retired by a
     /// reconnect can only ever settle what it was minted with.
@@ -536,9 +528,8 @@ pub(crate) fn spawn_inactivity_watchdog(client: Arc<Client>, generation: u64, ti
                     continue;
                 }
                 // Silence alone does not mean the server gave up: the drain may
-                // be waiting on a lane we are still feeding, or on a request we
-                // parked ourselves. Completing that would end a resume that is
-                // only being paced, and the deferred request would never leave.
+                // be waiting on local work that will release a parked request.
+                // Completing it now would prevent that request from going out.
                 // Decided before the claim, so a drain that stays open is never
                 // left parked on the inactive sentinel.
                 if matches!(
@@ -578,26 +569,19 @@ pub(crate) fn spawn_inactivity_watchdog(client: Arc<Client>, generation: u64, ti
 /// Called from `process_node` after the per-stanza `processed_messages` bump.
 /// Drives the pull loop: the first stanza of every just-sent batch elects
 /// itself via CAS and schedules the next batch (debounced 100ms).
-pub(crate) fn on_offline_stanza_arrived(client: &Arc<Client>, pending: usize, lane_bound: bool) {
-    let coord = &client.offline_batch;
-    let generation = client.connection_generation.load(Ordering::Acquire);
-    let Some(pacing) = coord.current_pacing(generation) else {
-        return;
-    };
+pub(crate) fn on_offline_stanza_arrived(
+    client: &Arc<Client>,
+    generation: u64,
+    pending: usize,
+    lane_bound: bool,
+) -> Option<OfflinePendingGuard> {
+    let pacing = client.offline_batch.current_pacing(generation)?;
     pacing.note_stanza_activity();
-    // A stanza no lane will hold is finished as it is handled; a lane-bound one
-    // is finished by the guard on its queue entry, so its arrival moves nothing.
-    if !lane_bound {
-        pacing.finish_arrival();
+    if pending != 0 && pacing.try_claim_first_arrival() {
+        schedule_continuation(Arc::clone(client), generation);
     }
-    if pending == 0 {
-        // Server has nothing more for us; let the end marker drive completion.
-        return;
-    }
-    if !pacing.try_claim_first_arrival() {
-        return;
-    }
-    schedule_continuation(Arc::clone(client), generation);
+    // The lane mints its own guard when the message handler takes ownership.
+    (!lane_bound).then(|| pacing.track(Work::Booked))
 }
 
 async fn send_batch(client: &Client, count: u32) -> Result<(), ()> {
@@ -637,7 +621,7 @@ fn schedule_continuation(client: Arc<Client>, generation: u64) {
                 // that opens the gate always sees it. Nothing here waits.
                 Reservation::Deferred => debug!(
                     target: "Client/OfflineResume",
-                    "Continuation batch (count={}) deferred until the lane catches up",
+                    "Continuation batch (count={}) deferred until inbound work catches up",
                     BATCH_SIZE,
                 ),
                 // Everything the preview announced is already booked; only the
@@ -648,21 +632,16 @@ fn schedule_continuation(client: Arc<Client>, generation: u64) {
         .detach();
 }
 
-/// Finish an offline stanza that was counted as lane-bound on arrival but never
-/// reached the message handler (a stanza interceptor claimed it), so nothing
-/// else will ever settle it.
-pub(crate) fn finish_unqueued(client: &Client, generation: u64) {
-    if let Some(pacing) = client.offline_batch.current_pacing(generation) {
-        pacing.finish_arrival();
-    }
-}
-
 /// What every continuation send starts with: the resume must still be this
 /// connection's, and that connection must still be draining.
 fn continuation_allowed(client: &Client, generation: u64) -> bool {
     client.offline_batch.is_armed_for(generation)
         && client.connection_generation.load(Ordering::Acquire) == generation
         && !client.offline_sync_completed.load(Ordering::Acquire)
+        && !client
+            .inbound_queues
+            .get()
+            .is_some_and(|queues| queues.draining.load(Ordering::Acquire))
 }
 
 async fn send_continuation(client: &Client, generation: u64) {
@@ -703,7 +682,7 @@ fn spawn_release_sender(
                 }
                 debug!(
                     target: "Client/OfflineResume",
-                    "Deferred continuation batch (count={}) once the lane caught up",
+                    "Deferred continuation batch (count={}) after inbound work caught up",
                     BATCH_SIZE,
                 );
                 send_continuation(&client, generation).await;
@@ -728,7 +707,7 @@ mod tests {
         }
         #[async_trait::async_trait]
         impl crate::transport::Transport for GatedTransport {
-            async fn send(&self, _: bytes::Bytes) -> anyhow::Result<()> {
+            async fn send(&self, _: bytes::Bytes) -> Result<(), crate::transport::TransportError> {
                 self.started.send(()).await?;
                 self.release.recv().await?;
                 Ok(())
@@ -749,6 +728,33 @@ mod tests {
             wacore::handshake::NoiseCipher::new(&[0; 32]).unwrap(),
         )));
         (client, started, release)
+    }
+
+    #[tokio::test]
+    async fn offline_ack_remains_outstanding_while_the_transport_write_is_pending() {
+        let (client, started, release) = gated_client().await;
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        let _requests = client.offline_batch.arm(generation, 1);
+        let metrics = &client.offline_sync_metrics;
+        metrics.total_messages.store(1, Ordering::Release);
+        metrics.active.store(true, Ordering::Release);
+        let receipt = NodeBuilder::new("receipt")
+            .attr("from", "120363000000042@g.us")
+            .attr("id", "pending-offline-ack")
+            .attr("offline", "1")
+            .build();
+        client
+            .process_node(crate::test_utils::node_to_owned_ref(&receipt))
+            .await;
+
+        started.recv().await.unwrap();
+        assert_eq!(client.offline_batch.outstanding(), 1);
+        release.send(()).await.unwrap();
+        client
+            .outbound_flush
+            .flush(&*client.runtime, Duration::from_secs(5))
+            .await;
+        assert_eq!(client.offline_batch.outstanding(), 0);
     }
 
     #[tokio::test]
@@ -807,7 +813,7 @@ mod tests {
         assert!(matches!(pacing.reserve(), Reservation::Request));
         assert!(matches!(pacing.reserve(), Reservation::Deferred));
         for _ in 0..400 {
-            pacing.admit_lane_bound();
+            pacing.admit_work(Work::Booked);
         }
         let seen = coord.stanza_activity();
         for _ in 0..400 {
@@ -1006,7 +1012,7 @@ mod tests {
             "the second request is booked while the first still fits"
         );
         for _ in 0..2 * batch {
-            pacing.admit_lane_bound();
+            pacing.admit_work(Work::Booked);
         }
         assert_eq!(client.offline_batch.outstanding(), 2 * batch);
         assert!(matches!(pacing.reserve(), Reservation::Deferred));
@@ -1049,7 +1055,7 @@ mod tests {
             pacing.book_first();
             assert!(matches!(pacing.reserve(), Reservation::Request));
             for _ in 0..2 * batch {
-                pacing.admit_lane_bound();
+                pacing.admit_work(Work::Booked);
             }
 
             let line_up = Arc::new(Barrier::new(2));

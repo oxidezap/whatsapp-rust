@@ -1,6 +1,6 @@
 [package]
 name = "wacore-noise"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version.workspace = true
 authors = ["João Lucas <jlucaso@hotmail.com>"]
@@ -17,10 +17,9 @@ crate-type = ["rlib"]
 test-util = []
 
 [dependencies]
-anyhow = { workspace = true }
-buffa = { workspace = true }
 bytes = { workspace = true }
 hkdf = { workspace = true }
+libcrux-ml-kem = { workspace = true, features = ["mlkem512"] }
 log = { workspace = true }
 rand = { workspace = true }
 sha2 = { workspace = true }
@@ -28,6 +27,7 @@ thiserror = { workspace = true }
 wacore-binary = { workspace = true }
 wacore-libsignal = { workspace = true }
 waproto = { workspace = true }
+zeroize = { workspace = true }
 
 [dev-dependencies]
 divan = { workspace = true }

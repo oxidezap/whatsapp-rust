@@ -1,8 +1,11 @@
 use crate::client::Client;
 use crate::features::group_history::{
-    GroupHistoryLimits, GroupHistoryPolicyError, GroupHistoryRetryToken, GroupHistoryShareOutcome,
-    GroupHistorySkipReason, can_current_user_share_history, resolve_group_history_limits,
-    select_group_history_messages,
+    GroupHistoryDelivery, GroupHistoryDeliveryStage, GroupHistoryLimits, GroupHistoryPayload,
+    GroupHistoryPolicyError, GroupHistoryPostJoinLimits, GroupHistoryRetryToken,
+    GroupHistoryShareKind, GroupHistoryShareOutcome, GroupHistorySkipReason,
+    can_current_user_share_history, can_current_user_share_post_join_history,
+    resolve_group_history_limits, resolve_group_history_post_join_limits,
+    select_group_history_messages, select_group_history_messages_before,
 };
 use crate::features::mex::{MexError, mex_request};
 use crate::request::{IqError, RejectionStanza};
@@ -49,7 +52,7 @@ pub use wacore::iq::groups::{
 
 /// Error returned by group operations (metadata queries, participant and
 /// settings mutations, invites, profile pictures).
-#[derive(Debug, Error)]
+#[derive(Error)]
 #[non_exhaustive]
 pub enum GroupError {
     /// A `w:g2` IQ to the server failed (transport, timeout, server rejection).
@@ -74,7 +77,58 @@ pub enum GroupError {
     /// Catch-all for internal failures (LID/PN resolution, the protocol-message
     /// send path behind `update_member_label`, cache plumbing).
     #[error("{0}")]
-    Internal(#[from] anyhow::Error),
+    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+#[derive(thiserror::Error)]
+#[error("group query failed on a shared attempt: {0}")]
+struct SharedGroupQueryFailed(String);
+
+impl std::fmt::Debug for SharedGroupQueryFailed {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+#[derive(thiserror::Error)]
+pub(crate) enum GroupMetadataStoreError {
+    #[error("notification scope is no longer current")]
+    StaleScope,
+    #[error("corrupt group metadata for {jid}: {source}")]
+    Corrupt {
+        jid: Jid,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("Failed to serialize group metadata for {jid}: {source}")]
+    Serialize {
+        jid: Jid,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("Failed to persist group metadata for {jid}: {source}")]
+    Persist {
+        jid: Jid,
+        #[source]
+        source: wacore::store::error::StoreError,
+    },
+    #[error("{0}")]
+    Store(#[from] wacore::store::error::StoreError),
+}
+
+impl std::fmt::Debug for GroupMetadataStoreError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::fmt::Debug for GroupError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 /// Outcome of adding group members and optionally sharing consumer-provided
@@ -86,6 +140,12 @@ pub struct GroupHistoryAddResult {
     pub participants: Vec<ParticipantChangeResponse>,
     /// Truthful status for history sharing, independent from add success.
     pub history_share: GroupHistoryShareOutcome,
+}
+
+pub(crate) struct GroupHistorySendContext {
+    pub(crate) metadata: GroupMetadata,
+    pub(crate) limits: GroupHistoryLimits,
+    pub(crate) post_join_window: Option<(u64, std::num::NonZeroU64)>,
 }
 
 /// A history share prepared up to (and including) upload, independent of
@@ -112,7 +172,10 @@ pub struct PreparedGroupHistoryShare {
     pub(crate) bundle_message_id: String,
     pub(crate) notice_message_id: String,
     pub(crate) message_count: usize,
-    pub(crate) oldest_timestamp: u64,
+    pub(crate) kind: GroupHistoryShareKind,
+    pub(crate) owner_pn: Option<Jid>,
+    pub(crate) owner_lid: Option<Jid>,
+    delivery: Arc<async_lock::Mutex<GroupHistoryDelivery>>,
 }
 
 impl std::fmt::Debug for PreparedGroupHistoryShare {
@@ -140,7 +203,7 @@ fn same_participant_jid(left: &Jid, right: &Jid) -> bool {
     left.user == right.user && left.server == right.server
 }
 
-fn group_participant_matches_jid(participant: &GroupParticipant, jid: &Jid) -> bool {
+pub(crate) fn group_participant_matches_jid(participant: &GroupParticipant, jid: &Jid) -> bool {
     same_participant_jid(&participant.jid, jid)
         || participant
             .phone_number
@@ -162,6 +225,212 @@ pub(crate) fn group_history_audience_is_current(
                 .iter()
                 .any(|member| group_participant_matches_jid(member, recipient))
         })
+}
+
+pub(crate) fn account_matches_owner(
+    device: &wacore::store::Device,
+    owner_pn: Option<&Jid>,
+    owner_lid: Option<&Jid>,
+) -> bool {
+    if owner_pn.is_none() && owner_lid.is_none() {
+        return false;
+    }
+    if let (Some(expected), Some(actual)) = (owner_pn, device.pn.as_ref())
+        && !same_participant_jid(expected, actual)
+    {
+        return false;
+    }
+    if let (Some(expected), Some(actual)) = (owner_lid, device.lid.as_ref())
+        && !same_participant_jid(expected, actual)
+    {
+        return false;
+    }
+    owner_pn.is_some_and(|expected| {
+        device
+            .pn
+            .as_ref()
+            .is_some_and(|actual| same_participant_jid(expected, actual))
+    }) || owner_lid.is_some_and(|expected| {
+        device
+            .lid
+            .as_ref()
+            .is_some_and(|actual| same_participant_jid(expected, actual))
+    })
+}
+
+fn is_restricted_history_participant(
+    member: &GroupParticipant,
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+) -> bool {
+    member.jid.is_bot()
+        || member.lid.as_ref().is_some_and(Jid::is_bot)
+        || member.phone_number.as_ref().is_some_and(Jid::is_bot)
+        || own_pn.is_some_and(|pn| group_participant_matches_jid(member, pn))
+        || own_lid.is_some_and(|lid| group_participant_matches_jid(member, lid))
+}
+
+fn post_join_recipient_join_time(
+    member: &GroupParticipant,
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+    now: u64,
+    new_user_threshold_seconds: u64,
+) -> Option<u64> {
+    if is_restricted_history_participant(member, own_pn, own_lid) {
+        return None;
+    }
+    let join_time = member.details.as_deref()?.join_time?;
+    (join_time > 0 && join_time <= now && now - join_time <= new_user_threshold_seconds)
+        .then_some(join_time)
+}
+
+fn is_post_join_recipient_eligible(
+    member: &GroupParticipant,
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+    now: u64,
+    new_user_threshold_seconds: u64,
+) -> bool {
+    member
+        .details
+        .as_deref()
+        .is_some_and(|details| details.group_history_sent != Some(true))
+        && post_join_recipient_join_time(member, own_pn, own_lid, now, new_user_threshold_seconds)
+            .is_some()
+}
+
+// A receipt retry recovers an already authorized bundle, including after its notice.
+pub(crate) fn post_join_history_join_deadline(
+    member: &GroupParticipant,
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+    now: u64,
+    new_user_threshold_seconds: u64,
+    newest_timestamp: std::num::NonZeroU64,
+) -> Option<u64> {
+    post_join_recipient_join_time(member, own_pn, own_lid, now, new_user_threshold_seconds)
+        .filter(|joined| newest_timestamp.get() <= *joined)
+        .map(|joined| joined.saturating_add(new_user_threshold_seconds))
+}
+
+pub(crate) fn group_history_post_join_audience_is_current(
+    participants: &[GroupParticipant],
+    recipients: &[Jid],
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+    now: u64,
+    threshold: u64,
+    newest: std::num::NonZeroU64,
+) -> bool {
+    group_history_post_join_deadline(
+        participants,
+        recipients,
+        own_pn,
+        own_lid,
+        now,
+        threshold,
+        newest,
+    )
+    .is_some()
+}
+
+pub(crate) fn group_history_post_join_deadline(
+    participants: &[GroupParticipant],
+    recipients: &[Jid],
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+    now: u64,
+    threshold: u64,
+    newest: std::num::NonZeroU64,
+) -> Option<u64> {
+    if recipients.is_empty() {
+        return None;
+    }
+    recipients.iter().try_fold(u64::MAX, |deadline, recipient| {
+        let member_deadline = participants.iter().find_map(|member| {
+            if !group_participant_matches_jid(member, recipient)
+                || !member
+                    .details
+                    .as_deref()
+                    .is_some_and(|details| details.group_history_sent != Some(true))
+            {
+                return None;
+            }
+            post_join_history_join_deadline(member, own_pn, own_lid, now, threshold, newest)
+        })?;
+        Some(deadline.min(member_deadline))
+    })
+}
+
+fn select_post_join_history_recipients<'a>(
+    participants: &'a [GroupParticipant],
+    requested_receivers: &[Jid],
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+    now: u64,
+    new_user_threshold_seconds: u64,
+) -> Option<(Vec<&'a GroupParticipant>, u64)> {
+    let eligible: Vec<&GroupParticipant> = participants
+        .iter()
+        .filter(|member| {
+            requested_receivers
+                .iter()
+                .any(|receiver| group_participant_matches_jid(member, receiver))
+                && is_post_join_recipient_eligible(
+                    member,
+                    own_pn,
+                    own_lid,
+                    now,
+                    new_user_threshold_seconds,
+                )
+        })
+        .collect();
+    let min_join_time = eligible
+        .iter()
+        .filter_map(|member| member.details.as_deref().and_then(|d| d.join_time))
+        .min()?;
+    Some((eligible, min_join_time))
+}
+
+// Web sends the notice after the bundle ACK, when a receiver may already be marked served.
+pub(crate) fn notice_receivers_are_current(
+    message: &wa::Message,
+    participants: &[GroupParticipant],
+) -> bool {
+    let Some(metadata) = message
+        .message_history_notice
+        .as_option()
+        .and_then(|notice| notice.message_history_metadata.as_option())
+    else {
+        return false;
+    };
+    let recipients = metadata
+        .history_receivers
+        .iter()
+        .map(|receiver| receiver.parse::<Jid>())
+        .collect::<Result<Vec<_>, _>>();
+    recipients.is_ok_and(|recipients| group_history_audience_is_current(participants, &recipients))
+}
+
+fn notice_receivers_match(notice_message: &wa::Message, recipients: &[Jid]) -> bool {
+    let Some(metadata) = notice_message
+        .message_history_notice
+        .as_option()
+        .and_then(|notice| notice.message_history_metadata.as_option())
+    else {
+        return false;
+    };
+    if metadata.history_receivers.len() != recipients.len() {
+        return false;
+    }
+    recipients.iter().all(|recipient| {
+        let expected = recipient.to_non_ad().to_string();
+        metadata
+            .history_receivers
+            .iter()
+            .any(|actual| actual == &expected)
+    })
 }
 
 fn group_participant_matches_change(
@@ -211,7 +480,7 @@ fn group_history_bundle_message(
 ) -> wa::Message {
     {
         let mut proto_ = wa::Message::default();
-        proto_.message_history_bundle = buffa::MessageField::some({
+        proto_.message_history_bundle = waproto::protobuf::MessageField::some({
             let mut proto_ = wa::message::MessageHistoryBundle::default();
             proto_.mimetype = Some("application/protobuf".into());
             proto_.file_sha256 = Some(upload.file_sha256.to_vec());
@@ -219,7 +488,8 @@ fn group_history_bundle_message(
             proto_.file_enc_sha256 = Some(upload.file_enc_sha256.to_vec());
             proto_.direct_path = Some(upload.direct_path.clone());
             proto_.media_key_timestamp = Some(upload.media_key_timestamp);
-            proto_.message_history_metadata = buffa::MessageField::some(metadata.clone());
+            proto_.message_history_metadata =
+                waproto::protobuf::MessageField::some(metadata.clone());
             proto_
         });
         proto_
@@ -797,7 +1067,7 @@ impl GroupMetadata {
     ///     },
     ///     _ => {}, // The hierarchy is extensible.
     /// }
-    /// # Ok::<(), whatsapp_rust::anyhow::Error>(())
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn hierarchy(&self) -> GroupHierarchy {
         GroupHierarchy::from_metadata(self)
@@ -1012,9 +1282,9 @@ impl FailureKind {
         match self {
             Self::TimedOut => GroupError::Iq(IqError::Timeout),
             Self::TransportUnavailable => GroupError::Iq(IqError::NotConnected),
-            Self::Other => GroupError::Internal(anyhow::anyhow!(
-                "group query failed on a shared attempt: {message}"
-            )),
+            Self::Other => {
+                GroupError::Internal(Box::new(SharedGroupQueryFailed(message.to_owned())))
+            }
         }
     }
 }
@@ -1231,6 +1501,37 @@ impl GroupMetadataGuard<'_> {
         self.client.get_group_cache().get(self.jid).await
     }
 
+    pub(crate) async fn current_or_persisted(
+        &self,
+    ) -> Result<Option<Arc<GroupRoutingInfo>>, GroupMetadataStoreError> {
+        if let Some(info) = self.client.get_group_cache().get(self.jid).await {
+            return Ok(Some(info));
+        }
+        // Patching a blob an invalidation meant to drop and publishing the
+        // result would resurrect it and clear the mark; treat it as absent.
+        if undeleted_blob::contains(self.client, self.jid) {
+            return Ok(None);
+        }
+        let jid_str = self.jid.to_string();
+        let backend = self.client.persistence_manager.backend();
+        match backend.get_group_metadata(&jid_str).await {
+            Ok(Some(blob)) => {
+                let mut info: GroupRoutingInfo = serde_json::from_slice(&blob).map_err(|e| {
+                    GroupMetadataStoreError::Corrupt {
+                        jid: self.jid.clone(),
+                        source: e,
+                    }
+                })?;
+                Groups::new(self.client)
+                    .fill_group_info_pns(&mut info)
+                    .await;
+                Ok(Some(Arc::new(info)))
+            }
+            Ok(None) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     async fn cache(&self, info: Arc<GroupRoutingInfo>) {
         self.client
             .get_group_cache()
@@ -1241,54 +1542,60 @@ impl GroupMetadataGuard<'_> {
     pub(crate) async fn rotate_sender_key_on_participant_remove(
         &self,
         users: &[&str],
-    ) -> anyhow::Result<()> {
+    ) -> Result<(), crate::client::SenderKeyResetError> {
         self.client
             .rotate_sender_key_on_participant_remove_locked(self.jid, users)
             .await
     }
 
-    pub(crate) async fn force_rotate_own_sender_key(&self) -> anyhow::Result<()> {
+    pub(crate) async fn force_rotate_own_sender_key(
+        &self,
+    ) -> Result<(), crate::client::SenderKeyResetError> {
         self.client
             .force_rotate_own_sender_key_locked(self.jid)
             .await
     }
 
     pub(crate) async fn publish(&self, info: Arc<GroupRoutingInfo>) {
-        self.publish_scoped(info, None).await;
+        if let Err(error) = self.publish_scoped(info, None).await {
+            log::warn!("Failed to publish group metadata for {}: {error}", self.jid);
+        }
     }
 
     pub(crate) async fn publish_scoped(
         &self,
         info: Arc<GroupRoutingInfo>,
         scope: Option<crate::client::NotificationScope<'_>>,
-    ) {
+    ) -> Result<(), GroupMetadataStoreError> {
         if scope.is_some_and(|scope| !scope.is_current(self.client)) {
-            return;
+            return Err(GroupMetadataStoreError::StaleScope);
         }
         let jid = self.jid.to_string();
-        match serde_json::to_vec(info.as_ref()) {
-            Ok(blob) => {
-                if let Err(error) = self
-                    .client
-                    .persistence_manager
-                    .backend()
-                    .put_group_metadata(&jid, &blob)
-                    .await
-                {
-                    log::warn!("Failed to persist group metadata for {}: {error}", self.jid);
-                }
+        let blob = serde_json::to_vec(info.as_ref()).map_err(|error| {
+            GroupMetadataStoreError::Serialize {
+                jid: self.jid.clone(),
+                source: error,
             }
-            Err(error) => {
-                log::warn!(
-                    "Failed to serialize group metadata for {}: {error}",
-                    self.jid
-                );
-            }
+        })?;
+
+        let res = self
+            .client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&jid, &blob)
+            .await;
+        if res.is_ok() {
+            undeleted_blob::forget(self.client, self.jid);
         }
 
         // Once storage starts, finish cache publication under the same lock.
         // Retirement cannot undo a storage commit.
         self.cache(info).await;
+
+        res.map_err(|error| GroupMetadataStoreError::Persist {
+            jid: self.jid.clone(),
+            source: error,
+        })
     }
 
     /// Drop this group's snapshot, in memory and on disk.
@@ -1310,18 +1617,83 @@ impl GroupMetadataGuard<'_> {
             return;
         }
         self.client.get_group_cache().invalidate(self.jid).await;
-        if let Err(error) = self
+        match self
             .client
             .persistence_manager
             .backend()
             .delete_group_metadata(&self.jid.to_string())
             .await
         {
-            log::warn!(
-                "Failed to invalidate persisted group metadata for {}: {error}",
-                self.jid
-            );
+            Ok(()) => undeleted_blob::forget(self.client, self.jid),
+            Err(error) => {
+                log::warn!(
+                    "Failed to invalidate persisted group metadata for {}: {error}",
+                    self.jid
+                );
+                undeleted_blob::remember(self.client, self.jid);
+            }
         }
+    }
+}
+
+/// Groups whose persisted snapshot an invalidation failed to delete.
+///
+/// The invalidation exists to make the next routing query a full one, and it
+/// does that by deleting the blob whose participant phash the query would
+/// otherwise send. When the delete fails, the blob survives and the next cold
+/// lookup sends its phash again; on an unchanged participant set the server
+/// answers not-modified and the snapshot the caller meant to drop (an old
+/// addressing mode after a 421, say) comes back. Remembering the failure keeps
+/// that blob out of the query until a publish overwrites it or a later delete
+/// succeeds.
+///
+/// Process-wide rather than per client: a client field would grow every
+/// connected client's retained heap, and this set is empty unless storage
+/// fails. Another client in the same process sharing the group only pays one
+/// unconditional query.
+mod undeleted_blob {
+    use crate::client::Client;
+    use std::collections::HashSet;
+    use std::sync::{Arc, Mutex, PoisonError};
+    use wacore_binary::Jid;
+
+    /// `None` until the first failure, so it holds no allocation otherwise.
+    /// Keyed by the storage the blob lives in as well as the group: clients
+    /// in one process can each have their own backend, and one's successful
+    /// write says nothing about another's surviving blob.
+    static GROUPS: Mutex<Option<HashSet<(usize, Jid)>>> = Mutex::new(None);
+
+    fn key(client: &Client, jid: &Jid) -> (usize, Jid) {
+        let store = Arc::as_ptr(&client.persistence_manager.backend()).cast::<()>() as usize;
+        (store, jid.clone())
+    }
+
+    fn with<R>(f: impl FnOnce(&mut Option<HashSet<(usize, Jid)>>) -> R) -> R {
+        f(&mut GROUPS.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub(super) fn remember(client: &Client, jid: &Jid) {
+        let key = key(client, jid);
+        with(|groups| groups.get_or_insert_default().insert(key));
+    }
+
+    pub(super) fn forget(client: &Client, jid: &Jid) {
+        with(|groups| {
+            if let Some(set) = groups {
+                set.remove(&key(client, jid));
+                if set.is_empty() {
+                    *groups = None;
+                }
+            }
+        });
+    }
+
+    pub(super) fn contains(client: &Client, jid: &Jid) -> bool {
+        with(|groups| {
+            groups
+                .as_ref()
+                .is_some_and(|set| set.contains(&key(client, jid)))
+        })
     }
 }
 
@@ -1409,9 +1781,16 @@ impl<'a> Groups<'a> {
                         drop(metadata);
                         continue;
                     }
-                    let persisted = match backend.get_group_metadata(&jid_str).await {
-                        Ok(Some(blob)) => serde_json::from_slice(&blob).ok(),
-                        _ => None,
+                    // A blob an invalidation failed to delete must not feed
+                    // the phash: the server would answer not-modified and
+                    // the stale snapshot would come back.
+                    let persisted = if undeleted_blob::contains(self.client, jid) {
+                        None
+                    } else {
+                        match backend.get_group_metadata(&jid_str).await {
+                            Ok(Some(blob)) => serde_json::from_slice(&blob).ok(),
+                            _ => None,
+                        }
                     };
                     (persisted, Some(metadata))
                 };
@@ -1601,6 +1980,14 @@ impl<'a> Groups<'a> {
     /// members as absent. No-op outside LID-addressed groups or when the PN is
     /// already present; unknown mappings leave the participant untouched.
     pub(super) async fn fill_participant_pns(&self, meta: &mut GroupMetadata) {
+        self.fill_participant_pns_with_freshness(meta, false).await;
+    }
+
+    async fn fill_participant_pns_with_freshness(
+        &self,
+        meta: &mut GroupMetadata,
+        current_only: bool,
+    ) {
         if meta.addressing_mode != AddressingMode::Lid {
             return;
         }
@@ -1622,13 +2009,16 @@ impl<'a> Groups<'a> {
         const LID_PN_RESOLVE_CONCURRENCY: usize = 16;
         let resolved: Vec<(usize, Jid)> = futures::stream::iter(pending)
             .map(|(i, jid)| async move {
-                let pn = self
-                    .client
-                    .get_lid_pn_entry(&jid)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|e| Jid::pn(&*e.phone_number));
+                let pn = if current_only {
+                    self.client.known_history_recipient_alias(&jid).await
+                } else {
+                    self.client
+                        .get_lid_pn_entry(&jid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|e| Jid::pn(&*e.phone_number))
+                };
                 (i, pn)
             })
             .buffer_unordered(LID_PN_RESOLVE_CONCURRENCY)
@@ -1795,7 +2185,8 @@ impl<'a> Groups<'a> {
                 let entry = self
                     .client
                     .get_lid_pn_entry(&participant.jid)
-                    .await?
+                    .await
+                    .map_err(|e| GroupError::Internal(Box::new(e)))?
                     .ok_or_else(|| {
                         GroupError::InvalidRequest(format!(
                             "missing phone number mapping for LID {}",
@@ -1951,10 +2342,19 @@ impl<'a> Groups<'a> {
         Ok(result)
     }
 
-    pub(crate) async fn group_history_context(
+    async fn group_history_metadata_and_props(
         &self,
         jid: &Jid,
-    ) -> Result<(GroupMetadata, GroupHistoryLimits), GroupHistorySkipReason> {
+        require_has_group_history: bool,
+        allow_non_admin_in_announcement: bool,
+    ) -> Result<
+        (
+            GroupMetadata,
+            wacore::store::ab_props::AbPropsSnapshot,
+            wacore::iq::props::GroupPropsResponse,
+        ),
+        GroupHistorySkipReason,
+    > {
         // A pre-add query may still be in flight; joining it could hide the
         // just-added members. This privacy-sensitive read must start after add.
         let mut metadata = self
@@ -1964,11 +2364,12 @@ impl<'a> Groups<'a> {
                 log::warn!("Could not verify group history sharing metadata: {error}");
                 GroupHistorySkipReason::GroupMetadataUnavailable
             })?;
-        self.resolve_participant_addresses(&mut metadata).await;
+        self.fill_participant_pns_with_freshness(&mut metadata, true)
+            .await;
         if metadata.has_capi || metadata.is_parent_group {
             return Err(GroupHistorySkipReason::UnsupportedGroup);
         }
-        if !metadata.has_group_history {
+        if require_has_group_history && !metadata.has_group_history {
             return Err(GroupHistorySkipReason::SharingDisabled);
         }
 
@@ -1986,15 +2387,24 @@ impl<'a> Groups<'a> {
         let Some(own_participant) = own_participant else {
             return Err(GroupHistorySkipReason::SenderNotAuthorized);
         };
-        if !can_current_user_share_history(
-            own_participant.is_admin(),
-            own_participant.is_super_admin(),
-            metadata.member_share_history_mode,
-        ) {
+        let can_share = if allow_non_admin_in_announcement {
+            can_current_user_share_history(
+                own_participant.is_admin(),
+                own_participant.is_super_admin(),
+                metadata.member_share_history_mode,
+            )
+        } else {
+            can_current_user_share_post_join_history(
+                own_participant.is_admin(),
+                own_participant.is_super_admin(),
+                metadata.is_default_sub_group,
+                metadata.member_share_history_mode,
+            )
+        };
+        if !can_share {
             return Err(GroupHistorySkipReason::SenderNotAuthorized);
         }
 
-        let account_props = self.client.ab_props().snapshot().await;
         let group_props = self
             .client
             .execute(GroupPropsSpec::new(jid))
@@ -2003,9 +2413,68 @@ impl<'a> Groups<'a> {
                 log::warn!("Could not verify group history AB properties: {error}");
                 GroupHistorySkipReason::GroupPropsUnavailable
             })?;
+        let account_props = self.client.ab_props().snapshot().await;
+        Ok((metadata, account_props, group_props))
+    }
+
+    pub(crate) async fn group_history_context(
+        &self,
+        jid: &Jid,
+    ) -> Result<(GroupMetadata, GroupHistoryLimits), GroupHistorySkipReason> {
+        let (metadata, account_props, group_props) = self
+            .group_history_metadata_and_props(jid, true, true)
+            .await?;
         let limits = resolve_group_history_limits(&account_props, &group_props)
             .map_err(group_history_policy_skip_reason)?;
         Ok((metadata, limits))
+    }
+
+    pub(crate) async fn group_history_post_join_context(
+        &self,
+        jid: &Jid,
+    ) -> Result<(GroupMetadata, GroupHistoryPostJoinLimits), GroupHistorySkipReason> {
+        let (metadata, account_props, group_props) = self
+            .group_history_metadata_and_props(jid, false, false)
+            .await?;
+        let limits = resolve_group_history_post_join_limits(&account_props, &group_props)
+            .map_err(group_history_policy_skip_reason)?;
+        Ok((metadata, limits))
+    }
+
+    #[inline(never)]
+    pub(crate) fn group_history_send_context<'s>(
+        &'s self,
+        jid: &'s Jid,
+        kind: GroupHistoryShareKind,
+    ) -> wacore::runtime::BoxFuture<'s, Result<GroupHistorySendContext, GroupHistorySkipReason>>
+    {
+        Box::pin(async move {
+            let direct = matches!(kind, GroupHistoryShareKind::DirectAdd);
+            let (metadata, account_props, group_props) = self
+                .group_history_metadata_and_props(jid, direct, direct)
+                .await?;
+            let (limits, post_join_window) = match kind {
+                GroupHistoryShareKind::DirectAdd => (
+                    resolve_group_history_limits(&account_props, &group_props)
+                        .map_err(group_history_policy_skip_reason)?,
+                    None,
+                ),
+                GroupHistoryShareKind::PostJoin { newest_timestamp } => {
+                    let post_join =
+                        resolve_group_history_post_join_limits(&account_props, &group_props)
+                            .map_err(group_history_policy_skip_reason)?;
+                    (
+                        post_join.limits,
+                        Some((post_join.new_user_threshold_seconds, newest_timestamp)),
+                    )
+                }
+            };
+            Ok(GroupHistorySendContext {
+                metadata,
+                limits,
+                post_join_window,
+            })
+        })
     }
 
     /// Add group members and optionally share consumer-supplied recent
@@ -2181,10 +2650,10 @@ impl<'a> Groups<'a> {
         };
         let notice_message = Arc::new({
             let mut proto = wa::Message::default();
-            proto.message_history_notice = buffa::MessageField::some({
+            proto.message_history_notice = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::MessageHistoryNotice::default();
                 proto.message_history_metadata =
-                    buffa::MessageField::some(history_metadata.clone());
+                    waproto::protobuf::MessageField::some(history_metadata);
                 proto
             });
             proto
@@ -2195,15 +2664,10 @@ impl<'a> Groups<'a> {
         let notice_message_id = self
             .client
             .generate_message_id_at(self.client.runtime.wall_time_secs_u64());
-        let upload_retry = GroupHistoryRetryToken::upload(
-            &jid,
-            &history_receivers,
-            compressed.clone(),
-            Arc::clone(&notice_message),
-            bundle_message_id.clone(),
-            notice_message_id.clone(),
-            message_count,
-        );
+        let device_snapshot = self.client.persistence_manager.get_device_snapshot();
+        let owner_pn = device_snapshot.pn.as_ref().map(Jid::to_non_ad);
+        let owner_lid = device_snapshot.lid.as_ref().map(Jid::to_non_ad);
+        let retry_payload = compressed.clone();
         let upload = match self
             .client
             .upload(
@@ -2219,11 +2683,25 @@ impl<'a> Groups<'a> {
                     participants: participant_results,
                     history_share: GroupHistoryShareOutcome::UploadFailed {
                         error: error.to_string(),
-                        retry: upload_retry,
+                        retry: GroupHistoryRetryToken::new(
+                            jid,
+                            history_receivers,
+                            GroupHistoryPayload::Upload(Arc::new(retry_payload)),
+                            notice_message,
+                            bundle_message_id,
+                            notice_message_id,
+                            message_count,
+                        )
+                        .with_context(
+                            GroupHistoryShareKind::DirectAdd,
+                            owner_pn,
+                            owner_lid,
+                        ),
                     },
                 }));
             }
         };
+        drop(retry_payload);
 
         let (current_metadata, current_limits) = match self.group_history_context(&jid).await {
             Ok(context) => context,
@@ -2275,7 +2753,240 @@ impl<'a> Groups<'a> {
             bundle_message_id,
             notice_message_id,
             message_count,
-            oldest_timestamp: selected.oldest_timestamp,
+            kind: GroupHistoryShareKind::DirectAdd,
+            owner_pn,
+            owner_lid,
+            delivery: Default::default(),
+        }))
+    }
+
+    /// Share recent group history with existing members who recently joined
+    /// (for example by invite link or approved join request): prepare, then
+    /// deliver. See [`Groups::prepare_group_history_share_to_members`] for
+    /// eligibility and recovery semantics.
+    pub async fn share_group_history_with_members(
+        &self,
+        jid: impl Into<Jid>,
+        receivers: &[Jid],
+        history_messages: &[wa::WebMessageInfo],
+    ) -> Result<GroupHistoryShareOutcome, GroupError> {
+        let prepared = match self
+            .prepare_group_history_share_to_members(jid, receivers, history_messages)
+            .await?
+        {
+            HistorySharePreparation::Ready(prepared) => prepared,
+            HistorySharePreparation::Settled(result) => return Ok(result.history_share),
+        };
+        Ok(self.deliver_prepared_history_share(&prepared).await)
+    }
+
+    /// Prepare a post-join history share for existing members who recently joined
+    /// (such as via invite link or approved join request), without adding any
+    /// participants.
+    ///
+    /// Eligibility is verified strictly from server-authoritative group
+    /// metadata (`join_time` present, positive, not in the future, within
+    /// `group_history_new_user_threshold_secs`, and `group_history_sent != Some(true)`),
+    /// post-join AB properties (`group_history_send_after_join` or
+    /// `group_history_send_after_join_group_level`), and sender permissions.
+    /// Current membership alone is never sufficient. Drive the returned
+    /// [`PreparedGroupHistoryShare`] with [`Groups::deliver_prepared_history_share`]
+    /// or resume an upload failure with [`Groups::retry_group_history`].
+    pub async fn prepare_group_history_share_to_members(
+        &self,
+        jid: impl Into<Jid>,
+        receivers: &[Jid],
+        history_messages: &[wa::WebMessageInfo],
+    ) -> Result<HistorySharePreparation, GroupError> {
+        let jid = jid.into();
+        let settled = |history_share| {
+            Ok(HistorySharePreparation::Settled(GroupHistoryAddResult {
+                participants: Vec::new(),
+                history_share,
+            }))
+        };
+        if receivers.is_empty() {
+            return settled(GroupHistoryShareOutcome::NotRequested);
+        }
+
+        let (metadata, post_join_limits) = match self.group_history_post_join_context(&jid).await {
+            Ok(context) => context,
+            Err(reason) => return settled(GroupHistoryShareOutcome::Skipped(reason)),
+        };
+
+        let mut expanded_receivers = Vec::new();
+        for receiver in receivers {
+            if !metadata
+                .participants
+                .iter()
+                .any(|member| group_participant_matches_jid(member, receiver))
+                && let Some(alias) = self.client.known_history_recipient_alias(receiver).await
+            {
+                if expanded_receivers.is_empty() {
+                    expanded_receivers.extend_from_slice(receivers);
+                }
+                expanded_receivers.push(alias);
+            }
+        }
+        let receivers = if expanded_receivers.is_empty() {
+            receivers
+        } else {
+            &expanded_receivers
+        };
+        let device_snapshot = self.client.persistence_manager.get_device_snapshot();
+        let owner_pn = device_snapshot.pn.as_ref().map(Jid::to_non_ad);
+        let owner_lid = device_snapshot.lid.as_ref().map(Jid::to_non_ad);
+        let now = self.client.runtime.wall_time_secs_u64();
+
+        let Some((history_members, target_join_time)) = select_post_join_history_recipients(
+            &metadata.participants,
+            receivers,
+            owner_pn.as_ref(),
+            owner_lid.as_ref(),
+            now,
+            post_join_limits.new_user_threshold_seconds,
+        ) else {
+            return settled(GroupHistoryShareOutcome::Skipped(
+                GroupHistorySkipReason::NoOptedInSuccessfulRecipients,
+            ));
+        };
+
+        let Some(selected) = select_group_history_messages_before(
+            &jid,
+            history_messages,
+            now,
+            target_join_time,
+            post_join_limits.limits,
+        ) else {
+            return settled(GroupHistoryShareOutcome::Skipped(
+                GroupHistorySkipReason::NoEligibleMessages,
+            ));
+        };
+
+        let kind = GroupHistoryShareKind::PostJoin {
+            newest_timestamp: selected.newest_timestamp,
+        };
+        let message_count = selected.messages.len();
+        let history_receivers: Vec<Jid> = history_members
+            .iter()
+            .map(|member| member.jid.to_non_ad())
+            .collect();
+        let history_metadata = {
+            let mut proto = wa::message::MessageHistoryMetadata::default();
+            proto.history_receivers = history_receivers.iter().map(ToString::to_string).collect();
+            proto.oldest_message_timestamp_in_window =
+                Some(now.saturating_sub(post_join_limits.limits.time_window_seconds) as i64);
+            proto.message_count = Some(selected.messages.len() as i64);
+            proto.oldest_message_timestamp_in_bundle = Some(selected.oldest_timestamp as i64);
+            proto
+        };
+
+        let messages = selected.messages;
+        let compressed = match wacore::runtime::blocking(&*self.client.runtime, move || {
+            compress_group_history(messages)
+        })
+        .await
+        {
+            Ok(compressed) => compressed,
+            Err(error) => {
+                return settled(GroupHistoryShareOutcome::PreparationFailed {
+                    error: error.to_string(),
+                });
+            }
+        };
+
+        let notice_message = Arc::new({
+            let mut proto = wa::Message::default();
+            proto.message_history_notice = waproto::protobuf::MessageField::some({
+                let mut proto = wa::message::MessageHistoryNotice::default();
+                proto.message_history_metadata =
+                    waproto::protobuf::MessageField::some(history_metadata);
+                proto
+            });
+            proto
+        });
+        let bundle_message_id = self
+            .client
+            .generate_message_id_at(self.client.runtime.wall_time_secs_u64());
+        let notice_message_id = self
+            .client
+            .generate_message_id_at(self.client.runtime.wall_time_secs_u64());
+        let retry_payload = compressed.clone();
+        let upload = match self
+            .client
+            .upload(
+                compressed,
+                MediaType::GroupHistory,
+                crate::upload::UploadOptions::default(),
+            )
+            .await
+        {
+            Ok(upload) => upload,
+            Err(error) => {
+                return settled(GroupHistoryShareOutcome::UploadFailed {
+                    error: error.to_string(),
+                    retry: GroupHistoryRetryToken::new(
+                        jid,
+                        history_receivers,
+                        GroupHistoryPayload::Upload(Arc::new(retry_payload)),
+                        notice_message,
+                        bundle_message_id,
+                        notice_message_id,
+                        message_count,
+                    )
+                    .with_context(kind, owner_pn, owner_lid),
+                });
+            }
+        };
+        drop(retry_payload);
+
+        let (current_metadata, current_post_join_limits) =
+            match self.group_history_post_join_context(&jid).await {
+                Ok(context) => context,
+                Err(reason) => return settled(GroupHistoryShareOutcome::Skipped(reason)),
+            };
+        let current_now = self.client.runtime.wall_time_secs_u64();
+        let current_device = self.client.persistence_manager.get_device_snapshot();
+        if !account_matches_owner(&current_device, owner_pn.as_ref(), owner_lid.as_ref()) {
+            return settled(GroupHistoryShareOutcome::Skipped(
+                GroupHistorySkipReason::SenderNotAuthorized,
+            ));
+        }
+        if !group_history_post_join_audience_is_current(
+            &current_metadata.participants,
+            &history_receivers,
+            current_device.pn.as_ref(),
+            current_device.lid.as_ref(),
+            current_now,
+            current_post_join_limits.new_user_threshold_seconds,
+            selected.newest_timestamp,
+        ) {
+            return settled(GroupHistoryShareOutcome::Skipped(
+                GroupHistorySkipReason::NoOptedInSuccessfulRecipients,
+            ));
+        }
+        if message_count > current_post_join_limits.limits.max_messages
+            || selected.oldest_timestamp
+                < current_now.saturating_sub(current_post_join_limits.limits.time_window_seconds)
+        {
+            return settled(GroupHistoryShareOutcome::Skipped(
+                GroupHistorySkipReason::NoEligibleMessages,
+            ));
+        }
+
+        Ok(HistorySharePreparation::Ready(PreparedGroupHistoryShare {
+            participants: Vec::new(),
+            group: jid,
+            recipients: history_receivers,
+            upload,
+            notice_message,
+            bundle_message_id,
+            notice_message_id,
+            message_count,
+            kind,
+            owner_pn,
+            owner_lid,
+            delivery: Default::default(),
         }))
     }
 
@@ -2290,34 +3001,6 @@ impl<'a> Groups<'a> {
         &self,
         prepared: &PreparedGroupHistoryShare,
     ) -> GroupHistoryShareOutcome {
-        let (current_metadata, current_limits) =
-            match self.group_history_context(&prepared.group).await {
-                Ok(context) => context,
-                Err(reason) => return GroupHistoryShareOutcome::Skipped(reason),
-            };
-        if prepared.recipients.iter().any(|recipient| {
-            !current_metadata.participants.iter().any(|member| {
-                group_participant_matches_jid(member, recipient)
-                    && member
-                        .details
-                        .as_ref()
-                        .is_none_or(|details| details.group_history_sent != Some(true))
-            })
-        }) {
-            return GroupHistoryShareOutcome::Skipped(
-                GroupHistorySkipReason::NoOptedInSuccessfulRecipients,
-            );
-        }
-        if prepared.message_count > current_limits.max_messages
-            || prepared.oldest_timestamp
-                < self
-                    .client
-                    .runtime
-                    .wall_time_secs_u64()
-                    .saturating_sub(current_limits.time_window_seconds)
-        {
-            return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::NoEligibleMessages);
-        }
         let Some(history_metadata) = prepared
             .notice_message
             .message_history_notice
@@ -2330,17 +3013,20 @@ impl<'a> Groups<'a> {
             &prepared.upload,
             history_metadata,
         ));
-        let retry = GroupHistoryRetryToken::bundle(
-            &prepared.group,
-            &prepared.recipients,
-            bundle_message,
-            Arc::clone(&prepared.notice_message),
-            prepared.bundle_message_id.clone(),
-            prepared.notice_message_id.clone(),
-            prepared.message_count,
-        );
-        self.drive_group_history_delivery(&prepared.group, &retry, current_limits, false)
-            .await
+        let retry = GroupHistoryRetryToken {
+            group: prepared.group.clone(),
+            recipients: prepared.recipients.clone(),
+            payload: GroupHistoryPayload::Bundle(bundle_message),
+            notice_message: Arc::clone(&prepared.notice_message),
+            bundle_message_id: prepared.bundle_message_id.clone(),
+            notice_message_id: prepared.notice_message_id.clone(),
+            message_count: prepared.message_count,
+            kind: prepared.kind,
+            owner_pn: prepared.owner_pn.clone(),
+            owner_lid: prepared.owner_lid.clone(),
+            delivery: Arc::clone(&prepared.delivery),
+        };
+        self.retry_group_history(&retry).await
     }
 
     /// Resume a failed upload or an indeterminate or partially delivered share
@@ -2367,10 +3053,10 @@ impl<'a> Groups<'a> {
         group: &Jid,
         retry: &GroupHistoryRetryToken,
         limits: GroupHistoryLimits,
-        start_at_notice: bool,
+        delivery: &mut GroupHistoryDelivery,
     ) -> GroupHistoryShareOutcome {
-        let mut notice_stage = start_at_notice;
         loop {
+            let notice_stage = delivery.stage == GroupHistoryDeliveryStage::Notice;
             if !notice_stage
                 && !retry.fits_current_limits(limits, self.client.runtime.wall_time_secs_u64())
             {
@@ -2378,29 +3064,29 @@ impl<'a> Groups<'a> {
                     GroupHistorySkipReason::NoEligibleMessages,
                 );
             }
-            let active_retry = if notice_stage {
-                retry.for_notice()
-            } else {
-                retry.clone()
-            };
-            let (message, message_id) = if notice_stage {
-                (&retry.notice_message, &retry.notice_message_id)
-            } else {
-                (&retry.bundle_message, &retry.bundle_message_id)
-            };
             let send = if notice_stage {
                 self.client
-                    .send_group_history_notice(group, message.as_ref(), message_id)
+                    .send_group_history_notice(
+                        group,
+                        &retry.notice_message,
+                        &retry.notice_message_id,
+                        retry.kind,
+                    )
                     .await
-            } else {
+            } else if let GroupHistoryPayload::Bundle(bundle) = &retry.payload {
                 self.client
                     .send_group_direct_message(
                         group,
                         &retry.recipients,
-                        message.as_ref(),
-                        message_id,
+                        bundle,
+                        &retry.bundle_message_id,
+                        retry.kind,
                     )
                     .await
+            } else {
+                return GroupHistoryShareOutcome::Skipped(
+                    GroupHistorySkipReason::NoEligibleMessages,
+                );
             };
             let send = match send {
                 Ok(send) => send,
@@ -2413,12 +3099,12 @@ impl<'a> Groups<'a> {
                             GroupHistoryShareOutcome::NoticeIndeterminate {
                                 bundle_message_id: retry.bundle_message_id.clone(),
                                 notice_message_id: retry.notice_message_id.clone(),
-                                retry: active_retry,
+                                retry: retry.retained_for_retry(),
                             }
                         } else {
                             GroupHistoryShareOutcome::BundleIndeterminate {
                                 bundle_message_id: retry.bundle_message_id.clone(),
-                                retry: active_retry,
+                                retry: retry.retained_for_retry(),
                             }
                         };
                     }
@@ -2427,13 +3113,13 @@ impl<'a> Groups<'a> {
                             bundle_message_id: retry.bundle_message_id.clone(),
                             notice_message_id: retry.notice_message_id.clone(),
                             error: error_message,
-                            retry: active_retry,
+                            retry: retry.retained_for_retry(),
                         }
                     } else {
                         GroupHistoryShareOutcome::BundleNotSent {
                             bundle_message_id: retry.bundle_message_id.clone(),
                             error: error_message,
-                            retry: active_retry,
+                            retry: retry.retained_for_retry(),
                         }
                     };
                 }
@@ -2449,14 +3135,14 @@ impl<'a> Groups<'a> {
                                 notice_message_id: retry.notice_message_id.clone(),
                                 error,
                                 code: retry_code.clone(),
-                                retry: active_retry,
+                                retry: retry.retained_for_retry(),
                             }
                         } else {
                             GroupHistoryShareOutcome::BundleRetryableRejection {
                                 bundle_message_id: retry.bundle_message_id.clone(),
                                 error,
                                 code: retry_code.clone(),
-                                retry: active_retry,
+                                retry: retry.retained_for_retry(),
                             }
                         }
                     } else if notice_stage {
@@ -2479,28 +3165,26 @@ impl<'a> Groups<'a> {
                         GroupHistoryShareOutcome::NoticeIndeterminate {
                             bundle_message_id: retry.bundle_message_id.clone(),
                             notice_message_id: retry.notice_message_id.clone(),
-                            retry: active_retry,
+                            retry: retry.retained_for_retry(),
                         }
                     } else {
                         GroupHistoryShareOutcome::BundleIndeterminate {
                             bundle_message_id: retry.bundle_message_id.clone(),
-                            retry: active_retry,
+                            retry: retry.retained_for_retry(),
                         }
                     };
                 }
                 crate::send::GroupDirectAcknowledgement::Accepted => {}
             }
             if notice_stage {
-                return GroupHistoryShareOutcome::Shared {
-                    bundle_message_id: retry.bundle_message_id.clone(),
-                    notice_message_id: retry.notice_message_id.clone(),
-                    message_count: retry.message_count,
-                };
+                delivery.notice_publication = send.retry_publication;
+                delivery.stage = GroupHistoryDeliveryStage::Complete;
+                return self.confirm_history_publication(retry, delivery).await;
             }
             let Some(fanout) = send.recipient_fanout else {
                 return GroupHistoryShareOutcome::BundleIndeterminate {
                     bundle_message_id: retry.bundle_message_id.clone(),
-                    retry: active_retry,
+                    retry: retry.retained_for_retry(),
                 };
             };
             if fanout.is_partial() {
@@ -2508,80 +3192,164 @@ impl<'a> Groups<'a> {
                     bundle_message_id: retry.bundle_message_id.clone(),
                     encrypted_devices: fanout.encrypted,
                     addressed_devices: fanout.addressed,
-                    retry: active_retry,
+                    retry: retry.retained_for_retry(),
                 };
             }
-            notice_stage = true;
+            // Checkpoint the ACK before any await in the notice stage.
+            delivery.bundle_publication = send.retry_publication;
+            delivery.stage = GroupHistoryDeliveryStage::Notice;
         }
+    }
+
+    #[inline(never)]
+    fn confirm_history_publication<'s>(
+        &'s self,
+        retry: &'s GroupHistoryRetryToken,
+        delivery: &'s mut GroupHistoryDelivery,
+    ) -> wacore::runtime::BoxFuture<'s, GroupHistoryShareOutcome> {
+        Box::pin(async move {
+            for record in [
+                &mut delivery.bundle_publication,
+                &mut delivery.notice_publication,
+            ] {
+                if let Some(publication) = record {
+                    if let Err(error) = publication.confirm(self.client).await {
+                        return GroupHistoryShareOutcome::RetryRecordsNotStored {
+                            error,
+                            retry: retry.retained_for_retry(),
+                        };
+                    }
+                    *record = None;
+                }
+            }
+            retry.shared_outcome()
+        })
     }
 
     pub async fn retry_group_history(
         &self,
         retry: &GroupHistoryRetryToken,
     ) -> GroupHistoryShareOutcome {
-        let limits = match self.group_history_context(&retry.group).await {
-            Ok((_, limits)) => limits,
-            Err(reason) => return GroupHistoryShareOutcome::Skipped(reason),
-        };
-        if !retry.is_notice_stage()
-            && !retry.fits_current_limits(limits, self.client.runtime.wall_time_secs_u64())
-        {
-            return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::NoEligibleMessages);
+        let mut delivery = retry.delivery.lock().await;
+        let device_snapshot = self.client.persistence_manager.get_device_snapshot();
+        if !account_matches_owner(
+            &device_snapshot,
+            retry.owner_pn.as_ref(),
+            retry.owner_lid.as_ref(),
+        ) {
+            return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SenderNotAuthorized);
+        }
+        if delivery.stage == GroupHistoryDeliveryStage::Complete {
+            return self.confirm_history_publication(retry, &mut delivery).await;
         }
 
-        let prepared_retry;
-        let retry = if retry.is_upload_stage() {
-            let Some(compressed) = retry.prepared_upload() else {
-                return GroupHistoryShareOutcome::Skipped(
-                    GroupHistorySkipReason::NoEligibleMessages,
-                );
-            };
-            let upload = match self
-                .client
-                .upload(
-                    compressed.to_vec(),
-                    MediaType::GroupHistory,
-                    crate::upload::UploadOptions::default(),
-                )
-                .await
-            {
-                Ok(upload) => upload,
-                Err(error) => {
-                    return GroupHistoryShareOutcome::UploadFailed {
-                        error: error.to_string(),
-                        retry: retry.clone(),
-                    };
+        if !notice_receivers_match(&retry.notice_message, &retry.recipients) {
+            return GroupHistoryShareOutcome::Skipped(
+                GroupHistorySkipReason::NoOptedInSuccessfulRecipients,
+            );
+        }
+        let GroupHistorySendContext {
+            metadata: current_metadata,
+            limits,
+            post_join_window,
+        } = match self
+            .group_history_send_context(&retry.group, retry.kind)
+            .await
+        {
+            Ok(context) => context,
+            Err(reason) => return GroupHistoryShareOutcome::Skipped(reason),
+        };
+        let now = self.client.runtime.wall_time_secs_u64();
+        let device_snapshot = self.client.persistence_manager.get_device_snapshot();
+        if !account_matches_owner(
+            &device_snapshot,
+            retry.owner_pn.as_ref(),
+            retry.owner_lid.as_ref(),
+        ) {
+            return GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SenderNotAuthorized);
+        }
+        if delivery.stage == GroupHistoryDeliveryStage::Bundle {
+            let audience_valid = match post_join_window {
+                None => {
+                    !retry.recipients.is_empty()
+                        && retry.recipients.iter().all(|recipient| {
+                            current_metadata.participants.iter().any(|member| {
+                                group_participant_matches_jid(member, recipient)
+                                    && member.details.as_ref().is_none_or(|details| {
+                                        details.group_history_sent != Some(true)
+                                    })
+                            })
+                        })
                 }
+                Some((threshold, newest_timestamp)) => group_history_post_join_audience_is_current(
+                    &current_metadata.participants,
+                    &retry.recipients,
+                    device_snapshot.pn.as_ref(),
+                    device_snapshot.lid.as_ref(),
+                    now,
+                    threshold,
+                    newest_timestamp,
+                ),
             };
-            if !retry.fits_current_limits(limits, self.client.runtime.wall_time_secs_u64()) {
+            if !audience_valid {
+                return GroupHistoryShareOutcome::Skipped(
+                    GroupHistorySkipReason::NoOptedInSuccessfulRecipients,
+                );
+            }
+            if !retry.fits_current_limits(limits, now) {
                 return GroupHistoryShareOutcome::Skipped(
                     GroupHistorySkipReason::NoEligibleMessages,
                 );
             }
-            let Some(metadata) = retry
-                .notice_message
-                .message_history_notice
-                .as_option()
-                .and_then(|notice| notice.message_history_metadata.as_option())
-            else {
-                return GroupHistoryShareOutcome::Skipped(
-                    GroupHistorySkipReason::NoEligibleMessages,
-                );
+        }
+
+        let prepared_retry;
+        let retry = if delivery.stage == GroupHistoryDeliveryStage::Bundle
+            && let Some(compressed) = retry.prepared_upload()
+        {
+            let bundle = if let Some(bundle) = &delivery.uploaded_bundle {
+                Arc::clone(bundle)
+            } else {
+                let upload = match self
+                    .client
+                    .upload(
+                        compressed.to_vec(),
+                        MediaType::GroupHistory,
+                        crate::upload::UploadOptions::default(),
+                    )
+                    .await
+                {
+                    Ok(upload) => upload,
+                    Err(error) => {
+                        return GroupHistoryShareOutcome::UploadFailed {
+                            error: error.to_string(),
+                            retry: retry.clone(),
+                        };
+                    }
+                };
+                let Some(metadata) = retry
+                    .notice_message
+                    .message_history_notice
+                    .as_option()
+                    .and_then(|notice| notice.message_history_metadata.as_option())
+                else {
+                    return GroupHistoryShareOutcome::Skipped(
+                        GroupHistorySkipReason::NoEligibleMessages,
+                    );
+                };
+                let bundle = Arc::new(group_history_bundle_message(&upload, metadata));
+                delivery.uploaded_bundle = Some(Arc::clone(&bundle));
+                bundle
             };
-            prepared_retry = GroupHistoryRetryToken::bundle(
-                &retry.group,
-                &retry.recipients,
-                Arc::new(group_history_bundle_message(&upload, metadata)),
-                Arc::clone(&retry.notice_message),
-                retry.bundle_message_id.clone(),
-                retry.notice_message_id.clone(),
-                retry.message_count,
-            );
+            prepared_retry = GroupHistoryRetryToken {
+                payload: GroupHistoryPayload::Bundle(bundle),
+                ..retry.clone()
+            };
             &prepared_retry
         } else {
             retry
         };
-        self.drive_group_history_delivery(&retry.group, retry, limits, retry.is_notice_stage())
+        self.drive_group_history_delivery(&retry.group, retry, limits, &mut delivery)
             .await
     }
     pub async fn remove_participants(
@@ -2614,13 +3382,23 @@ impl<'a> Groups<'a> {
             match scope {
                 ParticipantRemovalScope::Group => {
                     let metadata = self.client.lock_group_metadata(jid).await;
-                    if let Some(info) = metadata.current().await {
-                        let mut info = Arc::unwrap_or_clone(info);
-                        info.remove_participants(&accepted);
-                        metadata.publish(Arc::new(info)).await;
-                    } else {
-                        // Cache expired: can't patch in place, so drop the now-stale blob.
-                        metadata.invalidate().await;
+                    match metadata.current_or_persisted().await {
+                        Ok(Some(info)) => {
+                            let mut info = Arc::unwrap_or_clone(info);
+                            info.remove_participants(&accepted);
+                            metadata.publish(Arc::new(info)).await;
+                        }
+                        Ok(None) => {
+                            log::debug!(
+                                target: "Client/Group",
+                                "Group metadata not cached or persisted for {}: skipping in-place removal",
+                                jid.observe()
+                            );
+                        }
+                        Err(e) => {
+                            log::warn!("Failed to read group metadata for removal: {e}");
+                            metadata.invalidate().await;
+                        }
                     }
                 }
                 ParticipantRemovalScope::LinkedGroups => {
@@ -3219,7 +3997,8 @@ impl<'a> Groups<'a> {
                     ..Default::default()
                 },
             )
-            .await?;
+            .await
+            .map_err(|e| GroupError::Internal(Box::new(e)))?;
         Ok(message_id)
     }
 
@@ -3446,13 +4225,13 @@ mod tests {
 
         let source = {
             let mut proto = wa::WebMessageInfo::default();
-            proto.key = buffa::MessageField::some({
+            proto.key = waproto::protobuf::MessageField::some({
                 let mut proto = wa::MessageKey::default();
                 proto.remote_jid = Some("120363000000000001@g.us".into());
                 proto.id = Some("SYNTHETIC-HISTORY-ID".into());
                 proto
             });
-            proto.message = buffa::MessageField::some({
+            proto.message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::Message::default();
                 proto.conversation = Some("synthetic history payload".into());
                 proto
@@ -3529,7 +4308,10 @@ mod tests {
             bundle_message_id: "SYNTHETIC-BUNDLE-ID".into(),
             notice_message_id: "SYNTHETIC-NOTICE-ID".into(),
             message_count: 1,
-            oldest_timestamp: 1_700_000_000,
+            kind: GroupHistoryShareKind::DirectAdd,
+            owner_pn: None,
+            owner_lid: None,
+            delivery: Default::default(),
         };
         let debug = format!("{prepared:?}");
         // `[u8; 32]` debugs as decimal bytes: `[90, 90, ...]`.
@@ -4010,6 +4792,105 @@ mod tests {
             &client.groups().routing_info(&group).await.unwrap()
         ));
         assert_eq!(transport.sent().len(), 1);
+    }
+
+    /// A failed delete leaves the blob behind; its phash must not go out, or a
+    /// not-modified answer brings back the snapshot the invalidation dropped.
+    #[tokio::test]
+    async fn an_undeleted_blob_does_not_feed_the_phash() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let group: Jid = "120363000000000977@g.us".parse().unwrap();
+        let persisted =
+            GroupRoutingInfo::new(vec![Jid::lid("100000000000101")], AddressingMode::Pn);
+        client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&persisted).unwrap())
+            .await
+            .unwrap();
+        undeleted_blob::remember(&client, &group);
+
+        let query = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move { client.groups().routing_info(&group).await })
+        };
+        let id = pending_group_query(&transport, 0).await;
+        let sent = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        assert!(
+            sent.get()
+                .get_optional_child("query")
+                .unwrap()
+                .attrs()
+                .optional_string("phash")
+                .is_none(),
+            "the surviving blob's phash must not be sent"
+        );
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &group_result_with_description(&id, &group, None),
+        )
+        .await;
+        query.await.unwrap().unwrap();
+        assert!(
+            !undeleted_blob::contains(&client, &group),
+            "publishing the full answer overwrites the blob"
+        );
+    }
+
+    /// Patchers read through `current_or_persisted`; patching the surviving
+    /// blob and publishing it would resurrect it and clear the mark.
+    #[tokio::test]
+    async fn a_marked_blob_is_not_served_to_patchers() {
+        let client = crate::test_utils::create_test_client().await;
+        let group: Jid = "120363000000000979@g.us".parse().unwrap();
+        let persisted =
+            GroupRoutingInfo::new(vec![Jid::lid("100000000000101")], AddressingMode::Pn);
+        client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&persisted).unwrap())
+            .await
+            .unwrap();
+        let metadata = client.lock_group_metadata(&group).await;
+        assert!(metadata.current_or_persisted().await.unwrap().is_some());
+        undeleted_blob::remember(&client, &group);
+        assert!(metadata.current_or_persisted().await.unwrap().is_none());
+        undeleted_blob::forget(&client, &group);
+    }
+
+    /// Clients in one process can have separate stores: one's successful write
+    /// must not clear another's mark.
+    #[tokio::test]
+    async fn the_mark_belongs_to_one_store() {
+        let a = crate::test_utils::create_test_client().await;
+        let b = crate::test_utils::create_test_client().await;
+        let group: Jid = "120363000000000980@g.us".parse().unwrap();
+        undeleted_blob::remember(&a, &group);
+        assert!(!undeleted_blob::contains(&b, &group));
+        undeleted_blob::forget(&b, &group);
+        assert!(undeleted_blob::contains(&a, &group));
+        undeleted_blob::forget(&a, &group);
+    }
+
+    #[tokio::test]
+    async fn a_failed_invalidation_delete_is_remembered_until_one_succeeds() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut probe, _) = ProbeBackend::new();
+        let failing = Arc::new(AtomicBool::new(true));
+        probe.fail_before_method = Some(("delete_group_metadata", failing.clone()));
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        let group: Jid = "120363000000000978@g.us".parse().unwrap();
+
+        client.lock_group_metadata(&group).await.invalidate().await;
+        assert!(undeleted_blob::contains(&client, &group));
+
+        failing.store(false, Ordering::Relaxed);
+        client.lock_group_metadata(&group).await.invalidate().await;
+        assert!(!undeleted_blob::contains(&client, &group));
     }
 
     /// A warm snapshot can predate mappings learned since it was published.
@@ -5821,5 +6702,821 @@ mod tests {
             1,
             "a caller that joined a successful flight must not query again"
         );
+    }
+
+    #[test]
+    fn notice_receivers_must_still_be_members() {
+        let receiver = Jid::pn("15550000002");
+        let mut member = GroupParticipant::new(receiver.clone());
+        let mut details = GroupParticipantDetails::default();
+        details.group_history_sent = Some(true);
+        member.details = Some(Box::new(details));
+        let members = [member];
+        let mut message = wa::Message::default();
+        let mut notice = wa::message::MessageHistoryNotice::default();
+        let mut metadata = wa::message::MessageHistoryMetadata::default();
+        metadata.history_receivers.push(receiver.to_string());
+        notice.message_history_metadata = waproto::protobuf::MessageField::some(metadata);
+        message.message_history_notice = waproto::protobuf::MessageField::some(notice);
+        assert!(notice_receivers_are_current(&message, &members));
+        assert!(!notice_receivers_are_current(&message, &[]));
+        message
+            .message_history_notice
+            .as_option_mut()
+            .unwrap()
+            .message_history_metadata
+            .as_option_mut()
+            .unwrap()
+            .history_receivers
+            .push("invalid".into());
+        assert!(!notice_receivers_are_current(&message, &members));
+    }
+
+    #[test]
+    fn post_join_audience_requires_server_join_time_within_window_and_unshared_state() {
+        let now = 1_700_001_000u64;
+        let threshold = 3_600u64;
+        let own_pn = Jid::pn("15550000001");
+        let own_lid = Jid::lid("100000000000001");
+        let valid_joiner = Jid::pn("15550000002");
+        let no_details = Jid::pn("15550000003");
+        let zero_join_time = Jid::pn("15550000004");
+        let future_join_time = Jid::pn("15550000005");
+        let expired_joiner = Jid::pn("15550000006");
+        let already_shared = Jid::pn("15550000007");
+        let bot: Jid = "200000000000002@bot".parse().unwrap();
+        let second_valid = Jid::lid("100000000000008");
+
+        let make_member = |jid: Jid, join_time: Option<u64>, sent: Option<bool>| {
+            let mut details = GroupParticipantDetails::default();
+            details.join_time = join_time;
+            details.group_history_sent = sent;
+            GroupParticipant {
+                jid,
+                phone_number: None,
+                lid: None,
+                username: None,
+                participant_type: ParticipantType::Member,
+                details: Some(Box::new(details)),
+            }
+        };
+
+        let participants = vec![
+            make_member(own_pn.clone(), Some(now - 10), Some(false)),
+            make_member(valid_joiner.clone(), Some(now - 60), Some(false)),
+            GroupParticipant::new(no_details.clone()),
+            make_member(zero_join_time.clone(), Some(0), None),
+            make_member(future_join_time.clone(), Some(now + 10), None),
+            make_member(expired_joiner.clone(), Some(now - threshold - 1), None),
+            make_member(already_shared.clone(), Some(now - 30), Some(true)),
+            make_member(bot.clone(), Some(now - 30), None),
+            make_member(second_valid.clone(), Some(now - 120), None),
+        ];
+
+        assert!(group_history_post_join_audience_is_current(
+            &participants,
+            std::slice::from_ref(&valid_joiner),
+            Some(&own_pn),
+            Some(&own_lid),
+            now,
+            threshold,
+            std::num::NonZeroU64::new(now - 60).unwrap(),
+        ));
+        assert!(!group_history_post_join_audience_is_current(
+            &participants,
+            std::slice::from_ref(&valid_joiner),
+            Some(&own_pn),
+            Some(&own_lid),
+            now,
+            threshold,
+            std::num::NonZeroU64::new(now - 59).unwrap(),
+        ));
+        for rejected in [
+            &own_pn,
+            &own_lid,
+            &no_details,
+            &zero_join_time,
+            &future_join_time,
+            &expired_joiner,
+            &already_shared,
+            &bot,
+        ] {
+            assert!(
+                !group_history_post_join_audience_is_current(
+                    &participants,
+                    std::slice::from_ref(rejected),
+                    Some(&own_pn),
+                    Some(&own_lid),
+                    now,
+                    threshold,
+                    std::num::NonZeroU64::new(now - threshold).unwrap(),
+                ),
+                "expected {rejected} to be rejected"
+            );
+        }
+
+        let (selected, min_join_time) = select_post_join_history_recipients(
+            &participants,
+            &[
+                valid_joiner.clone(),
+                no_details,
+                expired_joiner,
+                already_shared,
+                bot,
+                second_valid.clone(),
+            ],
+            Some(&own_pn),
+            Some(&own_lid),
+            now,
+            threshold,
+        )
+        .expect("two valid joiners should be selected");
+        assert_eq!(selected.len(), 2);
+        assert_eq!(min_join_time, now - 120);
+    }
+
+    struct PostJoinMockUploadHttp;
+
+    #[async_trait::async_trait]
+    impl crate::http::HttpClient for PostJoinMockUploadHttp {
+        async fn execute(
+            &self,
+            _request: crate::http::HttpRequest,
+        ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
+            Ok(crate::http::HttpResponse::new(
+                200,
+                br#"{"url":"https://cdn.example.invalid/v/synthetic.enc","direct_path":"/v/synthetic.enc"}"#.to_vec(),
+            ))
+        }
+    }
+
+    async fn setup_post_join_client(
+        runtime: Arc<dyn wacore::runtime::Runtime>,
+        after_join_enabled: bool,
+    ) -> (
+        Arc<Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+        Jid,
+        Jid,
+    ) {
+        use wacore::iq::abprops;
+        use wacore::store::commands::DeviceCommand;
+
+        let backend = crate::test_utils::create_test_backend().await;
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_http(
+            backend,
+            runtime,
+            crate::cache_config::CacheConfig::default(),
+            Arc::new(PostJoinMockUploadHttp),
+        )
+        .await;
+        let own_pn = Jid::pn("15550000001");
+        let own_lid = Jid::lid("100000000000001");
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(Some(own_pn.clone())))
+            .await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(own_lid.clone())))
+            .await;
+        let ab_cache = client.ab_props();
+        ab_cache.begin_generation(1).await;
+        ab_cache
+            .apply_props(
+                false,
+                [
+                    (
+                        abprops::web::GROUP_HISTORY_SEND_AFTER_JOIN.code,
+                        wacore_binary::CompactString::from(if after_join_enabled {
+                            "1"
+                        } else {
+                            "0"
+                        }),
+                    ),
+                    (
+                        abprops::web::GROUP_HISTORY_NEW_USER_THRESHOLD_SECS.code,
+                        wacore_binary::CompactString::from("86400"),
+                    ),
+                    (
+                        abprops::web::GROUP_HISTORY_MESSAGES_TIME_LIMIT_SECS.code,
+                        wacore_binary::CompactString::from("86400"),
+                    ),
+                    (
+                        abprops::web::GROUP_HISTORY_MESSAGE_COUNT_LIMIT.code,
+                        wacore_binary::CompactString::from("50"),
+                    ),
+                ]
+                .into_iter(),
+            )
+            .await;
+        (client, transport, own_pn, own_lid)
+    }
+
+    fn post_join_group_query_response(
+        id: &str,
+        group: &Jid,
+        own_pn: &Jid,
+        own_is_admin: bool,
+        joiner: Option<(&Jid, Option<u64>, Option<bool>)>,
+    ) -> wacore_binary::Node {
+        use wacore_binary::builder::NodeBuilder;
+
+        let mut own_builder = NodeBuilder::new("participant").attr("jid", own_pn);
+        if own_is_admin {
+            own_builder = own_builder.attr("type", "admin");
+        }
+        let mut participants = vec![own_builder.build()];
+        if let Some((jid, join_time, sent)) = joiner {
+            let mut p = NodeBuilder::new("participant").attr("jid", jid);
+            if let Some(t) = join_time {
+                p = p.attr("join_time", t.to_string());
+            }
+            if let Some(s) = sent {
+                p = p.attr("group_history_sent", if s { "1" } else { "0" });
+            }
+            participants.push(p.build());
+        }
+        NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", id)
+            .attr("from", group)
+            .children([NodeBuilder::new("group")
+                .attr("id", group.to_string())
+                .attr("subject", "Synthetic Post-Join Group")
+                .attr("addressing_mode", "pn")
+                // Deliberately omit <group_history/>: post-join relies on
+                // post-join ABProps and join_time rather than <group_history>.
+                .children(participants)
+                .build()])
+            .build()
+    }
+
+    fn post_join_group_props_response(id: &str) -> wacore_binary::Node {
+        use wacore_binary::builder::NodeBuilder;
+
+        NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", id)
+            .children([NodeBuilder::new("props")
+                .attr("hash", "synthetic-group-props-hash")
+                .build()])
+            .build()
+    }
+
+    fn post_join_media_conn_response(id: &str) -> wacore_binary::Node {
+        use wacore_binary::builder::NodeBuilder;
+
+        NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", id)
+            .children([NodeBuilder::new("media_conn")
+                .attr("auth", "synthetic-auth")
+                .attr("ttl", "3600")
+                .children([NodeBuilder::new("host")
+                    .attr("hostname", "cdn.example.invalid")
+                    .build()])
+                .build()])
+            .build()
+    }
+
+    async fn answer_next_iq(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        index: usize,
+        build: impl FnOnce(&str) -> wacore_binary::Node,
+    ) {
+        let sent = crate::test_utils::decode_sent_iq(transport, index).await;
+        let id = sent
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("an IQ carries an id")
+            .to_string();
+        let node = build(&id);
+        crate::test_utils::answer_iq(client, &id, &node).await;
+    }
+
+    fn synthetic_text_message(
+        group: &Jid,
+        id: &str,
+        timestamp: u64,
+        text: &str,
+    ) -> wa::WebMessageInfo {
+        let mut msg = wa::WebMessageInfo::default();
+        let mut key = wa::MessageKey::default();
+        key.remote_jid = Some(group.to_string());
+        key.id = Some(id.to_string());
+        key.from_me = Some(false);
+        msg.key = waproto::protobuf::MessageField::some(key);
+        let mut body = wa::Message::default();
+        body.conversation = Some(text.to_string());
+        msg.message = waproto::protobuf::MessageField::some(body);
+        msg.message_timestamp = Some(timestamp);
+        msg.status = Some(wa::web_message_info::Status::SERVER_ACK);
+        msg
+    }
+
+    #[tokio::test]
+    async fn completed_history_retry_repairs_db_only_records_without_resending() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let fails = Arc::new(AtomicBool::new(true));
+        let (mut backend, _) = ProbeBackend::new();
+        backend.fail_before_method = Some(("store_sent_message", Arc::clone(&fails)));
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_http(
+            Arc::new(backend),
+            Arc::new(crate::TokioRuntime),
+            crate::cache_config::CacheConfig::default(),
+            Arc::new(crate::test_utils::MockHttpClient),
+        )
+        .await;
+        let owner = Jid::pn("15550000001");
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetId(Some(
+                owner.clone(),
+            )))
+            .await;
+        let group: Jid = "120363000000000099@g.us".parse().unwrap();
+        let notice = Arc::new(wa::Message::default());
+        let retry = GroupHistoryRetryToken::new(
+            group.clone(),
+            Vec::new(),
+            GroupHistoryPayload::Bundle(Arc::new(wa::Message::default())),
+            Arc::clone(&notice),
+            "BUNDLE".into(),
+            "NOTICE".into(),
+            1,
+        )
+        .with_context(GroupHistoryShareKind::DirectAdd, Some(owner), None);
+        let (observer, _, publication) = client
+            .prepare_history_retry_observer(&group, "NOTICE", &notice, retry.kind)
+            .await
+            .unwrap();
+        observer.sending();
+        {
+            let mut delivery = retry.delivery.lock().await;
+            delivery.stage = GroupHistoryDeliveryStage::Complete;
+            delivery.notice_publication = publication;
+        }
+
+        let GroupHistoryShareOutcome::RetryRecordsNotStored { retry, .. } =
+            client.groups().retry_group_history(&retry).await
+        else {
+            panic!("storage failure must leave an accepted share retryable");
+        };
+        fails.store(false, Ordering::SeqCst);
+        assert_eq!(
+            client.groups().retry_group_history(&retry).await,
+            retry.shared_outcome()
+        );
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_sent_message(&group.to_string(), "NOTICE")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(transport.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn history_retry_keeps_the_upload_across_bundle_cancellation() {
+        let now = wacore::time::now_secs() as u64;
+        let (client, transport, own_pn, own_lid) =
+            setup_post_join_client(Arc::new(crate::TokioRuntime), true).await;
+        let group: Jid = "120363000000000099@g.us".parse().unwrap();
+        let joiner = Jid::pn("15550000002");
+        let mut metadata = wa::message::MessageHistoryMetadata::default();
+        metadata.history_receivers = vec![joiner.to_string()];
+        metadata.oldest_message_timestamp_in_bundle = Some((now - 120) as i64);
+        metadata.message_count = Some(1);
+        let mut notice = wa::message::MessageHistoryNotice::default();
+        notice.message_history_metadata = waproto::protobuf::MessageField::some(metadata);
+        let mut message = wa::Message::default();
+        message.message_history_notice = waproto::protobuf::MessageField::some(notice);
+        let token = GroupHistoryRetryToken::new(
+            group.clone(),
+            vec![joiner.clone()],
+            GroupHistoryPayload::Upload(Arc::new(b"synthetic history".to_vec())),
+            Arc::new(message),
+            "BUNDLE-STABLE".into(),
+            "NOTICE-STABLE".into(),
+            1,
+        )
+        .with_context(
+            GroupHistoryShareKind::PostJoin {
+                newest_timestamp: std::num::NonZeroU64::new(now - 120).unwrap(),
+            },
+            Some(own_pn.clone()),
+            Some(own_lid),
+        );
+
+        let mut uploaded = None;
+        for expect_upload in [true, false] {
+            let base = transport.sent().len();
+            let attempt = tokio::spawn({
+                let client = Arc::clone(&client);
+                let token = token.clone();
+                async move { client.groups().retry_group_history(&token).await }
+            });
+            answer_next_iq(&client, &transport, base, |id| {
+                post_join_group_query_response(
+                    id,
+                    &group,
+                    &own_pn,
+                    true,
+                    Some((&joiner, Some(now - 60), Some(false))),
+                )
+            })
+            .await;
+            answer_next_iq(
+                &client,
+                &transport,
+                base + 1,
+                post_join_group_props_response,
+            )
+            .await;
+            if expect_upload {
+                answer_next_iq(&client, &transport, base + 2, post_join_media_conn_response).await;
+            }
+            crate::test_utils::decode_sent_iq(&transport, base + if expect_upload { 3 } else { 2 })
+                .await;
+            attempt.abort();
+            assert!(attempt.await.unwrap_err().is_cancelled());
+
+            let delivery = token.delivery.lock().await;
+            let bundle = delivery.uploaded_bundle.as_ref().unwrap();
+            assert_eq!(delivery.stage, GroupHistoryDeliveryStage::Bundle);
+            if let Some(first) = &uploaded {
+                assert!(Arc::ptr_eq(first, bundle));
+            } else {
+                uploaded = Some(Arc::clone(bundle));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_group_history_share_to_members_succeeds_and_rejects_post_prepare_changes() {
+        let runtime = Arc::new(crate::TokioRuntime);
+        let now = wacore::time::now_secs() as u64;
+        let (client, transport, own_pn, _own_lid) =
+            setup_post_join_client(runtime.clone(), true).await;
+        let group: Jid = "120363000000000099@g.us".parse().unwrap();
+        let joiner = Jid::pn("15550000002");
+        let joiner_lid = Jid::lid("100000000000002");
+        client
+            .learn_lid_pn_mapping_fast(
+                &joiner_lid.user,
+                &joiner.user,
+                crate::lid_pn_cache::LearningSource::Usync,
+                true,
+            )
+            .await;
+        let join_time = now - 60;
+
+        let messages = vec![
+            synthetic_text_message(&group, "SYNTH-BEFORE-JOIN", now - 120, "before join"),
+            synthetic_text_message(&group, "SYNTH-AFTER-JOIN", now - 10, "after join"),
+        ];
+
+        let prep_task = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move {
+                client
+                    .groups()
+                    .prepare_group_history_share_to_members(group, &[joiner_lid], &messages)
+                    .await
+            })
+        };
+
+        // 1. Pre-upload metadata + group_props
+        answer_next_iq(&client, &transport, 0, |id| {
+            post_join_group_query_response(
+                id,
+                &group,
+                &own_pn,
+                true,
+                Some((&joiner, Some(join_time), Some(false))),
+            )
+        })
+        .await;
+        answer_next_iq(&client, &transport, 1, post_join_group_props_response).await;
+        // 2. media_conn for upload
+        answer_next_iq(&client, &transport, 2, post_join_media_conn_response).await;
+        // 3. Post-upload metadata + group_props
+        answer_next_iq(&client, &transport, 3, |id| {
+            post_join_group_query_response(
+                id,
+                &group,
+                &own_pn,
+                true,
+                Some((&joiner, Some(join_time), Some(false))),
+            )
+        })
+        .await;
+        answer_next_iq(&client, &transport, 4, post_join_group_props_response).await;
+
+        let prep = prep_task
+            .await
+            .expect("prepare task")
+            .expect("prepare result");
+        let prepared = match prep {
+            HistorySharePreparation::Ready(prepared) => prepared,
+            other => panic!("expected Ready, got {other:?}"),
+        };
+        assert_eq!(
+            prepared.message_count, 1,
+            "only pre-join message is eligible"
+        );
+        let history = &prepared
+            .notice_message
+            .message_history_notice
+            .message_history_metadata;
+        assert_eq!(
+            history.oldest_message_timestamp_in_bundle,
+            Some((now - 120) as i64)
+        );
+        assert_eq!(prepared.recipients, vec![joiner.clone()]);
+
+        // Case A: Recipient leaves the group before delivery -> fail closed.
+        let base = transport.sent().len();
+        let deliver_left = {
+            let client = client.clone();
+            let prepared = prepared.clone();
+            tokio::spawn(async move {
+                client
+                    .groups()
+                    .deliver_prepared_history_share(&prepared)
+                    .await
+            })
+        };
+        answer_next_iq(&client, &transport, base, |id| {
+            post_join_group_query_response(id, &group, &own_pn, true, None)
+        })
+        .await;
+        answer_next_iq(
+            &client,
+            &transport,
+            base + 1,
+            post_join_group_props_response,
+        )
+        .await;
+        assert_eq!(
+            deliver_left.await.unwrap(),
+            GroupHistoryShareOutcome::Skipped(
+                GroupHistorySkipReason::NoOptedInSuccessfulRecipients
+            )
+        );
+
+        // Case B: Recipient already received history before delivery -> fail closed.
+        let base = transport.sent().len();
+        let deliver_already = {
+            let client = client.clone();
+            let prepared = prepared.clone();
+            tokio::spawn(async move {
+                client
+                    .groups()
+                    .deliver_prepared_history_share(&prepared)
+                    .await
+            })
+        };
+        answer_next_iq(&client, &transport, base, |id| {
+            post_join_group_query_response(
+                id,
+                &group,
+                &own_pn,
+                true,
+                Some((&joiner, Some(join_time), Some(true))),
+            )
+        })
+        .await;
+        answer_next_iq(
+            &client,
+            &transport,
+            base + 1,
+            post_join_group_props_response,
+        )
+        .await;
+        assert_eq!(
+            deliver_already.await.unwrap(),
+            GroupHistoryShareOutcome::Skipped(
+                GroupHistorySkipReason::NoOptedInSuccessfulRecipients
+            )
+        );
+
+        // Case C: Recipient's join_time expired before delivery -> fail closed.
+        let base = transport.sent().len();
+        let deliver_expired = {
+            let client = client.clone();
+            let prepared = prepared.clone();
+            tokio::spawn(async move {
+                client
+                    .groups()
+                    .deliver_prepared_history_share(&prepared)
+                    .await
+            })
+        };
+        answer_next_iq(&client, &transport, base, |id| {
+            post_join_group_query_response(
+                id,
+                &group,
+                &own_pn,
+                true,
+                Some((&joiner, Some(now - 90_000), Some(false))),
+            )
+        })
+        .await;
+        answer_next_iq(
+            &client,
+            &transport,
+            base + 1,
+            post_join_group_props_response,
+        )
+        .await;
+        assert_eq!(
+            deliver_expired.await.unwrap(),
+            GroupHistoryShareOutcome::Skipped(
+                GroupHistorySkipReason::NoOptedInSuccessfulRecipients
+            )
+        );
+
+        let mut upload_token = GroupHistoryRetryToken::new(
+            group.clone(),
+            prepared.recipients.clone(),
+            GroupHistoryPayload::Upload(Arc::new(b"synthetic upload".to_vec())),
+            Arc::clone(&prepared.notice_message),
+            prepared.bundle_message_id.clone(),
+            prepared.notice_message_id.clone(),
+            prepared.message_count,
+        )
+        .with_context(
+            prepared.kind,
+            prepared.owner_pn.clone(),
+            prepared.owner_lid.clone(),
+        );
+        upload_token.delivery = Arc::clone(&prepared.delivery);
+        prepared.delivery.lock().await.stage = GroupHistoryDeliveryStage::Notice;
+        let base = transport.sent().len();
+        let resume_notice = {
+            let client = client.clone();
+            let token = upload_token.clone();
+            tokio::spawn(async move { client.groups().retry_group_history(&token).await })
+        };
+        answer_next_iq(&client, &transport, base, |id| {
+            post_join_group_query_response(
+                id,
+                &group,
+                &own_pn,
+                true,
+                Some((&joiner, Some(now - 90_000), Some(true))),
+            )
+        })
+        .await;
+        answer_next_iq(
+            &client,
+            &transport,
+            base + 1,
+            post_join_group_props_response,
+        )
+        .await;
+        // Reaching group routing proves the notice resumed past bundle eligibility.
+        crate::test_utils::decode_sent_iq(&transport, base + 2).await;
+        resume_notice.abort();
+        assert!(resume_notice.await.unwrap_err().is_cancelled());
+        assert_eq!(
+            upload_token.delivery.lock().await.stage,
+            GroupHistoryDeliveryStage::Notice
+        );
+
+        // Case D: Sender is demoted from admin before delivery -> fail closed.
+        let base = transport.sent().len();
+        let deliver_demoted = {
+            let client = client.clone();
+            let prepared = prepared.clone();
+            tokio::spawn(async move {
+                client
+                    .groups()
+                    .deliver_prepared_history_share(&prepared)
+                    .await
+            })
+        };
+        answer_next_iq(&client, &transport, base, |id| {
+            post_join_group_query_response(
+                id,
+                &group,
+                &own_pn,
+                false,
+                Some((&joiner, Some(join_time), Some(false))),
+            )
+        })
+        .await;
+        assert_eq!(
+            deliver_demoted.await.unwrap(),
+            GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SenderNotAuthorized)
+        );
+
+        // Case E: Different account attempts delivery -> fail closed before any IQ.
+        client
+            .persistence_manager
+            .process_command(wacore::store::commands::DeviceCommand::SetId(Some(
+                Jid::pn("15559999999"),
+            )))
+            .await;
+        assert_eq!(
+            client
+                .groups()
+                .deliver_prepared_history_share(&prepared)
+                .await,
+            GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SenderNotAuthorized)
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_group_history_share_to_members_rejects_missing_join_time_and_disabled_gate() {
+        let runtime = Arc::new(crate::TokioRuntime);
+        let now = wacore::time::now_secs() as u64;
+        let (client, transport, own_pn, _own_lid) =
+            setup_post_join_client(runtime.clone(), true).await;
+        let group: Jid = "120363000000000098@g.us".parse().unwrap();
+        let joiner = Jid::pn("15550000002");
+        let messages = vec![synthetic_text_message(
+            &group,
+            "SYNTH-1",
+            now - 120,
+            "hello",
+        )];
+
+        // Current member without server join_time must be rejected.
+        let task = {
+            let client = client.clone();
+            let group = group.clone();
+            let joiner = joiner.clone();
+            let messages = messages.clone();
+            tokio::spawn(async move {
+                client
+                    .groups()
+                    .prepare_group_history_share_to_members(group, &[joiner], &messages)
+                    .await
+            })
+        };
+        answer_next_iq(&client, &transport, 0, |id| {
+            post_join_group_query_response(id, &group, &own_pn, true, Some((&joiner, None, None)))
+        })
+        .await;
+        answer_next_iq(&client, &transport, 1, post_join_group_props_response).await;
+        match task.await.unwrap().unwrap() {
+            HistorySharePreparation::Settled(res) => assert_eq!(
+                res.history_share,
+                GroupHistoryShareOutcome::Skipped(
+                    GroupHistorySkipReason::NoOptedInSuccessfulRecipients
+                )
+            ),
+            other => panic!("expected Settled(Skipped), got {other:?}"),
+        }
+
+        // Disabled post-join ABProp must be rejected.
+        let (disabled_client, disabled_transport, own_pn2, _own_lid2) =
+            setup_post_join_client(runtime, false).await;
+        let task2 = {
+            let client = disabled_client.clone();
+            let group = group.clone();
+            let joiner = joiner.clone();
+            tokio::spawn(async move {
+                client
+                    .groups()
+                    .prepare_group_history_share_to_members(group, &[joiner], &messages)
+                    .await
+            })
+        };
+        answer_next_iq(&disabled_client, &disabled_transport, 0, |id| {
+            post_join_group_query_response(
+                id,
+                &group,
+                &own_pn2,
+                true,
+                Some((&joiner, Some(now - 60), Some(false))),
+            )
+        })
+        .await;
+        answer_next_iq(
+            &disabled_client,
+            &disabled_transport,
+            1,
+            post_join_group_props_response,
+        )
+        .await;
+        match task2.await.unwrap().unwrap() {
+            HistorySharePreparation::Settled(res) => assert_eq!(
+                res.history_share,
+                GroupHistoryShareOutcome::Skipped(GroupHistorySkipReason::SharingDisabled)
+            ),
+            other => panic!("expected Settled(Skipped), got {other:?}"),
+        }
     }
 }

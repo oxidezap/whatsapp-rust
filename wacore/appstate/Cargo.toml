@@ -1,6 +1,6 @@
 [package]
 name = "wacore-appstate"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version.workspace = true
 authors = ["João Lucas <jlucaso@hotmail.com>"]
@@ -12,8 +12,6 @@ description = "Appstate for WhatsApp protocol"
 crate-type = ["rlib"]
 
 [dependencies]
-anyhow = { workspace = true }
-buffa = { workspace = true }
 hex = { workspace = true }
 hkdf = { workspace = true }
 hmac = { workspace = true }

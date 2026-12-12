@@ -1,11 +1,12 @@
+#[cfg(test)]
 use super::traits::StanzaHandler;
 use crate::client::Client;
 use crate::types::events::Event;
+#[cfg(test)]
 use async_trait::async_trait;
 use log::debug;
 use std::sync::Arc;
 use wacore::stanza::wire_tags::NotificationType;
-use wacore::stanza::wire_tags::StanzaTag;
 use wacore_binary::OwnedNodeRef;
 
 /// Handler for `<notification>` stanzas.
@@ -18,13 +19,10 @@ use wacore_binary::OwnedNodeRef;
 #[derive(Default)]
 pub(crate) struct NotificationHandler;
 
+#[cfg(test)]
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl StanzaHandler for NotificationHandler {
-    fn tag(&self) -> &'static str {
-        StanzaTag::Notification.as_str()
-    }
-
     async fn handle(
         &self,
         client: Arc<Client>,
@@ -49,8 +47,7 @@ impl StanzaHandler for NotificationHandler {
 }
 
 impl NotificationHandler {
-    /// The node dispatcher calls this before interceptors; direct router
-    /// callers enter through `handle` instead. Neither path captures twice.
+    /// The node dispatcher calls this before interceptors so a claim still records the notification.
     pub(crate) async fn capture_group(
         client: &Client,
         node: &Arc<OwnedNodeRef>,
@@ -226,6 +223,7 @@ mod device;
 mod groups;
 mod privacy_business;
 mod profile;
+mod scheduled;
 
 use companion_reg::*;
 // `pub(crate)` re-export keeps `crate::handlers::notification::handle_local_identity_change`

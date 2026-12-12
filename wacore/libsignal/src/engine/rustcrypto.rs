@@ -66,6 +66,34 @@ impl CryptoProvider for RustCrypto {
         }
         Ok(shared)
     }
+    fn agreement_batch<const N: usize>(
+        &self,
+        pairs: &[(&[u8; 32], &[u8; 32]); N],
+        output: &mut [[u8; 32]; N],
+    ) -> Result<()> {
+        if MontgomeryPoint::mul_clamped_batch(pairs, output) {
+            Ok(())
+        } else {
+            Err(Error::Crypto)
+        }
+    }
+
+    fn public_key_and_agreement(
+        &self,
+        private: &[u8; 32],
+        public: &[u8; 32],
+    ) -> Result<([u8; 32], [u8; 32])> {
+        let (own, shared) = MontgomeryPoint::mul_base_clamped_and_mul_clamped(
+            *private,
+            MontgomeryPoint(*public),
+            *private,
+        );
+        let shared = shared.to_bytes();
+        if bool::from(shared.ct_eq(&[0; 32])) {
+            return Err(Error::Crypto);
+        }
+        Ok((own.to_bytes(), shared))
+    }
     fn sign(
         &self,
         private: &[u8; 32],
@@ -163,6 +191,35 @@ impl CryptoProvider for RustCrypto {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_agreement_matches_individual_agreements() {
+        let crypto = RustCrypto;
+        let private = [[7; 32], [8; 32], [9; 32], [10; 32]];
+        let public = [[11; 32], [12; 32], [13; 32], [255; 32]];
+        let pairs: [(&[u8; 32], &[u8; 32]); 4] = std::array::from_fn(|i| (&private[i], &public[i]));
+        let expected = std::array::from_fn(|i| crypto.agreement(pairs[i].0, pairs[i].1).unwrap());
+        let mut output = [[0; 32]; 4];
+        crypto.agreement_batch(&pairs, &mut output).unwrap();
+        assert_eq!(output, expected);
+
+        let mut output = [[0; 32]; 3];
+        crypto
+            .agreement_batch(pairs.first_chunk::<3>().unwrap(), &mut output)
+            .unwrap();
+        assert_eq!(output, expected[..3]);
+
+        for index in 0..pairs.len() {
+            let mut pairs = pairs;
+            pairs[index].1 = &[0; 32];
+            let mut output = [[0; 32]; 4];
+            assert_eq!(
+                crypto.agreement_batch(&pairs, &mut output),
+                Err(Error::Crypto)
+            );
+        }
+    }
+
     #[test]
     fn cbc_append_preserves_prefix_allocation_and_standard_ciphertext() {
         for len in [0, 1, 15, 16, 17, 31, 32, 33, 127, 128, 129, 1024] {
@@ -285,6 +342,35 @@ mod tests {
         let expected = hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
         assert_eq!(RustCrypto.agreement(&private, &public).unwrap(), expected);
         assert_eq!(RustCrypto.agreement(&private, &alias).unwrap(), expected);
+    }
+
+    #[test]
+    fn public_key_and_agreement_matches_separate_operations() {
+        use sha2::Digest;
+        for seed in 0u32..128 {
+            let wide: [u8; 32] = Sha256::digest(seed.to_le_bytes()).into();
+            let private = Sha256::digest(wide).into();
+            let public = RustCrypto.public_key(&wide).unwrap();
+            assert_eq!(
+                RustCrypto
+                    .public_key_and_agreement(&private, &public)
+                    .unwrap(),
+                (
+                    RustCrypto.public_key(&private).unwrap(),
+                    RustCrypto.agreement(&private, &public).unwrap()
+                ),
+                "seed {seed}"
+            );
+        }
+        let alice = hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+        let bob = hex("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
+        assert_eq!(
+            RustCrypto.public_key_and_agreement(&alice, &bob).unwrap(),
+            (
+                hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"),
+                hex("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742")
+            )
+        );
     }
 
     fn hex<const N: usize>(s: &str) -> [u8; N] {

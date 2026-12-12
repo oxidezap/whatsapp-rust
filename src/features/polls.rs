@@ -15,7 +15,7 @@ pub use wacore::poll::PollVoteCiphertext;
 super::creation::creation_types!(CreatedPoll, PollRef, poll_ref);
 
 /// Errors from poll operations (creation, voting, and vote decryption).
-#[derive(Debug, Error)]
+#[derive(Error)]
 #[non_exhaustive]
 pub enum PollError {
     /// Sending the poll/vote stanza failed (embeds the send path error).
@@ -34,7 +34,14 @@ pub enum PollError {
     NotLoggedIn,
     /// Vote decryption/encryption (HKDF/GCM) failed.
     #[error("poll vote crypto failed: {0}")]
-    Crypto(#[source] anyhow::Error),
+    Crypto(#[source] poll::PollVoteError),
+}
+
+impl std::fmt::Debug for PollError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -58,7 +65,7 @@ impl<'a> Polls<'a> {
     ///
     /// ```no_run
     /// # use whatsapp_rust::{Client, Jid};
-    /// # async fn example(client: &Client, chat: &Jid) -> whatsapp_rust::anyhow::Result<()> {
+    /// # async fn example(client: &Client, chat: &Jid) -> Result<(), Box<dyn std::error::Error>> {
     /// let options = ["Yes".to_owned(), "No".to_owned()];
     /// let created = client.polls().create(chat, "Question", &options, 1).await?;
     /// let target = created.poll_ref()?;
@@ -110,7 +117,7 @@ impl<'a> Polls<'a> {
         // (SendPollCreationMsgAction.js:158). Voters need this to derive their encryption key.
         let message_secret = super::creation::generate_message_secret();
 
-        message.message_context_info = buffa::MessageField::some({
+        message.message_context_info = waproto::protobuf::MessageField::some({
             let mut proto = wa::MessageContextInfo::default();
             proto.message_secret = Some(message_secret.as_bytes().to_vec());
             proto
@@ -157,7 +164,7 @@ impl<'a> Polls<'a> {
 
         let poll_update = {
             let mut proto = wa::message::PollUpdateMessage::default();
-            proto.poll_creation_message_key = buffa::MessageField::some({
+            proto.poll_creation_message_key = waproto::protobuf::MessageField::some({
                 let mut proto = wa::MessageKey::default();
                 proto.remote_jid = Some(chat_jid.to_string());
                 proto.from_me = Some(from_me);
@@ -177,7 +184,7 @@ impl<'a> Polls<'a> {
                 };
                 proto
             });
-            proto.vote = buffa::MessageField::some({
+            proto.vote = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::PollEncValue::default();
                 proto.enc_payload = Some(enc_payload);
                 proto.enc_iv = Some(iv.to_vec());
@@ -185,14 +192,14 @@ impl<'a> Polls<'a> {
             }); // WA Web's GeneratePollVoteMessageProto never sets metadata; a Some(empty)
             // submessage emits a stray `1A 00` (tag 3) on the wire. Omit it.
 
-            proto.metadata = buffa::MessageField::none();
+            proto.metadata = waproto::protobuf::MessageField::none();
             proto.sender_timestamp_ms = Some(self.client.runtime.wall_time_millis());
             proto
         };
 
         let message = {
             let mut proto = wa::Message::default();
-            proto.poll_update_message = buffa::MessageField::some(poll_update);
+            proto.poll_update_message = waproto::protobuf::MessageField::some(poll_update);
             proto
         };
 
@@ -333,7 +340,7 @@ impl<'a> Polls<'a> {
         primary: poll::PollVoteAddressing<'_>,
         creator_alt: Option<&str>,
         voter_alt: Option<&str>,
-    ) -> anyhow::Result<Vec<Vec<u8>>> {
+    ) -> Result<Vec<Vec<u8>>, poll::PollVoteError> {
         let creators = [
             Some(primary.poll_creator_jid),
             creator_alt.filter(|jid| *jid != primary.poll_creator_jid),
@@ -342,9 +349,21 @@ impl<'a> Polls<'a> {
             Some(primary.voter_jid),
             voter_alt.filter(|jid| *jid != primary.voter_jid),
         ];
-        let mut last_error = None;
+        let mut last_error = match poll::decrypt_poll_vote_with_secret(
+            ciphertext,
+            message_secret,
+            poll_msg_id,
+            primary.poll_creator_jid,
+            primary.voter_jid,
+        ) {
+            Ok(hashes) => return Ok(hashes),
+            Err(error) => error,
+        };
         for creator in creators.into_iter().flatten() {
             for voter in voters.into_iter().flatten() {
+                if creator == primary.poll_creator_jid && voter == primary.voter_jid {
+                    continue;
+                }
                 match poll::decrypt_poll_vote_with_secret(
                     ciphertext,
                     message_secret,
@@ -353,12 +372,11 @@ impl<'a> Polls<'a> {
                     voter,
                 ) {
                     Ok(hashes) => return Ok(hashes),
-                    Err(error) => last_error = Some(error),
+                    Err(error) => last_error = error,
                 }
             }
         }
-        // The original pair is always present, so at least one attempt ran.
-        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no poll vote addressing available")))
+        Err(last_error)
     }
 
     /// Decrypts each vote and tallies per-option results.
@@ -504,9 +522,9 @@ fn wrap_poll_message(poll: wa::message::PollCreationMessage) -> wa::Message {
     // WA Web uses v3 for single-select text polls and v1 for multi-select.
     let mut message = wa::Message::default();
     if poll.selectable_options_count == Some(1) {
-        message.poll_creation_message_v3 = buffa::MessageField::some(poll);
+        message.poll_creation_message_v3 = waproto::protobuf::MessageField::some(poll);
     } else {
-        message.poll_creation_message = buffa::MessageField::some(poll);
+        message.poll_creation_message = waproto::protobuf::MessageField::some(poll);
     }
     message
 }
@@ -567,10 +585,10 @@ fn build_poll_creation_message(
             };
             (
                 Some(wa::message::PollType::QUIZ),
-                buffa::MessageField::some(answer),
+                waproto::protobuf::MessageField::some(answer),
             )
         }
-        None => (None, buffa::MessageField::none()),
+        None => (None, waproto::protobuf::MessageField::none()),
     };
 
     let poll_options: Vec<wa::message::poll_creation_message::Option> = options
@@ -589,7 +607,7 @@ fn build_poll_creation_message(
         proto.name = Some(name.to_string());
         proto.options = poll_options;
         proto.selectable_options_count = Some(selectable_count);
-        proto.context_info = buffa::MessageField::none(); // WA Web's GeneratePollCreationMessageProto always sets pollContentType
+        proto.context_info = waproto::protobuf::MessageField::none(); // WA Web's GeneratePollCreationMessageProto always sets pollContentType
         // (TEXT=1 for a normal poll); omitting it drops a field the real client
         // always emits.
 

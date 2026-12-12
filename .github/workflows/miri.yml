@@ -42,7 +42,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # wacore-binary owns the workspace's only load-bearing `unsafe`: the
+          # The retained OwnedView lifetime-erasure mechanism must keep its
+          # decoded borrows valid through moves, clones and destructor unwind.
+          - name: waproto (owned views)
+            cache-key: proto-owned-view
+            args: -p waproto --lib protobuf::owned_view::tests
+          # wacore-binary owns load-bearing `unsafe`: the
           # `Yokeable` derive and `StableDeref` impl behind `OwnedNodeRef`
           # (lifetime erasure over borrowed decode output) and the `set_len` over
           # inflate's uninitialized spare capacity in `zlib_pool`. Both are
@@ -94,22 +99,21 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }}
-      # No sccache here: cargo-miri drives the build through its own
-      # RUSTC_WRAPPER and the two cannot share that slot.
-      - name: Cache Rust build (registry + target + Miri sysroot)
-        uses: Swatinem/rust-cache@v2
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
         with:
-          cache-targets: "true"
-          # `cargo miri setup` builds the interpreted sysroot here; without it
-          # every run recompiles core/std from rust-src.
-          cache-directories: ~/.cache/miri
-          # Each leg interprets a different feature set into target/miri.
-          key: ${{ matrix.cache-key }}
+          cache-generation: rust-ci-miri-${{ matrix.cache-key }}
+          incremental: 'false'
+      - name: Cache the interpreted sysroot
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/miri
+          key: miri-sysroot-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}
       - name: Build Miri sysroot
-        run: cargo miri setup
+        run: mbx miri setup
       # Default flags: Stacked Borrows, isolation on. Deliberately no
       # -Zmiri-strict-provenance — `bytes` rebuilds its tagged `Shared` pointer
       # out of an integer, which strict provenance rejects on sight and which is
       # not the class of bug this gate is looking for.
       - name: Run tests under Miri
-        run: cargo miri test ${{ matrix.args }}
+        run: mbx miri test ${{ matrix.args }}

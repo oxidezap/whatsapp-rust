@@ -20,7 +20,6 @@
 use smallvec::SmallVec;
 use std::{fmt, sync::LazyLock};
 
-use anyhow::{Result, anyhow};
 use hkdf::Hkdf;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
@@ -28,6 +27,24 @@ use wacore_binary::Jid;
 use wacore_binary::Node;
 use wacore_binary::builder::NodeBuilder;
 use waproto::whatsapp as wa;
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ReportingTokenError {
+    #[error("Reporting token HKDF info length overflow")]
+    InfoLengthOverflow,
+    #[error("Failed to format reporting token JIDs")]
+    FormatJid,
+    #[error(
+        "Invalid message secret size: expected {}, got {actual}",
+        MESSAGE_SECRET_SIZE
+    )]
+    InvalidSecretLength { actual: usize },
+    #[error("HKDF expand failed: {0}")]
+    Hkdf(#[source] hkdf::InvalidLength),
+    #[error("Failed to create HMAC")]
+    Hmac,
+}
 
 /// Wire type constants for protobuf parsing
 mod wire_type {
@@ -346,17 +363,17 @@ fn build_hkdf_info_with(
     sender_len: usize,
     remote_len: usize,
     write_jids: impl FnOnce(&mut ReportingTokenInfo) -> fmt::Result,
-) -> Result<ReportingTokenInfo> {
+) -> Result<ReportingTokenInfo, ReportingTokenError> {
     let capacity = stanza_id
         .len()
         .checked_add(sender_len)
         .and_then(|len| len.checked_add(remote_len))
         .and_then(|len| len.checked_add(USE_CASE_REPORT_TOKEN.len()))
-        .ok_or_else(|| anyhow!("Reporting token HKDF info length overflow"))?;
+        .ok_or(ReportingTokenError::InfoLengthOverflow)?;
 
     let mut info = ReportingTokenInfo::with_capacity(capacity);
     info.extend_from_slice(stanza_id.as_bytes());
-    write_jids(&mut info).map_err(|_| anyhow!("Failed to format reporting token JIDs"))?;
+    write_jids(&mut info).map_err(|_| ReportingTokenError::FormatJid)?;
     info.extend_from_slice(USE_CASE_REPORT_TOKEN.as_bytes());
     Ok(info)
 }
@@ -365,7 +382,7 @@ fn build_hkdf_info(
     stanza_id: &str,
     sender_jid: &str,
     remote_jid: &str,
-) -> Result<ReportingTokenInfo> {
+) -> Result<ReportingTokenInfo, ReportingTokenError> {
     build_hkdf_info_with(stanza_id, sender_jid.len(), remote_jid.len(), |info| {
         info.extend_from_slice(sender_jid.as_bytes());
         info.extend_from_slice(remote_jid.as_bytes());
@@ -377,7 +394,7 @@ fn build_hkdf_info_for_jids(
     stanza_id: &str,
     sender_jid: &Jid,
     remote_jid: &Jid,
-) -> Result<ReportingTokenInfo> {
+) -> Result<ReportingTokenInfo, ReportingTokenError> {
     // Start inline and let the infallible writer promote only unusually long
     // protocol inputs. Avoiding a separate sizing pass formats each JID once.
     build_hkdf_info_with(stanza_id, 0, 0, |info| {
@@ -386,22 +403,20 @@ fn build_hkdf_info_for_jids(
     })
 }
 
-fn validate_message_secret(message_secret: &[u8]) -> Result<()> {
+fn validate_message_secret(message_secret: &[u8]) -> Result<(), ReportingTokenError> {
     if message_secret.len() == MESSAGE_SECRET_SIZE {
         return Ok(());
     }
 
-    Err(anyhow!(
-        "Invalid message secret size: expected {}, got {}",
-        MESSAGE_SECRET_SIZE,
-        message_secret.len()
-    ))
+    Err(ReportingTokenError::InvalidSecretLength {
+        actual: message_secret.len(),
+    })
 }
 
 fn derive_reporting_token_key_from_info(
     message_secret: &[u8],
     info: &[u8],
-) -> Result<[u8; REPORTING_TOKEN_KEY_SIZE]> {
+) -> Result<[u8; REPORTING_TOKEN_KEY_SIZE], ReportingTokenError> {
     // No-salt extract via the cached zero-keyed HMAC; output is byte-identical to
     // `Hkdf::new(None, message_secret)` but skips the constant ipad/opad schedule.
     let mut extract = REPORTING_TOKEN_EXTRACT_HMAC.clone();
@@ -411,7 +426,7 @@ fn derive_reporting_token_key_from_info(
     Hkdf::<Sha256>::from_prk(&prk)
         .expect("PRK is hash-sized")
         .expand(info, &mut key)
-        .map_err(|e| anyhow!("HKDF expand failed: {}", e))?;
+        .map_err(ReportingTokenError::Hkdf)?;
 
     Ok(key)
 }
@@ -431,18 +446,19 @@ pub fn derive_reporting_token_key(
     stanza_id: &str,
     sender_jid: &str,
     remote_jid: &str,
-) -> Result<[u8; REPORTING_TOKEN_KEY_SIZE]> {
+) -> Result<[u8; REPORTING_TOKEN_KEY_SIZE], ReportingTokenError> {
     validate_message_secret(message_secret)?;
     let info = build_hkdf_info(stanza_id, sender_jid, remote_jid)?;
     derive_reporting_token_key_from_info(message_secret, info.as_bytes())
 }
 
-fn derive_reporting_token_key_for_jids(
+#[doc(hidden)]
+pub fn derive_reporting_token_key_for_jids(
     message_secret: &[u8],
     stanza_id: &str,
     sender_jid: &Jid,
     remote_jid: &Jid,
-) -> Result<[u8; REPORTING_TOKEN_KEY_SIZE]> {
+) -> Result<[u8; REPORTING_TOKEN_KEY_SIZE], ReportingTokenError> {
     validate_message_secret(message_secret)?;
     let info = build_hkdf_info_for_jids(stanza_id, sender_jid, remote_jid)?;
     derive_reporting_token_key_from_info(message_secret, info.as_bytes())
@@ -600,48 +616,24 @@ fn collect_reporting_token_pieces(
                 }
                 pos = value_end;
 
-                if let Some(entry) = entry {
-                    if entry.is_message {
-                        if let Some(nested) = extract_reporting_token_content(
-                            &data[value_start..value_end],
-                            REPORTING_FIELDS,
-                        )
-                        .filter(|n| !n.is_empty())
-                        {
-                            let mut tag_buf = [0u8; MAX_VARINT_LEN];
-                            let tag_len = encode_varint_to_buf(tag, &mut tag_buf);
-                            let mut len_buf = [0u8; MAX_VARINT_LEN];
-                            let len_len = encode_varint_to_buf(nested.len() as u64, &mut len_buf);
-
-                            let mut field_bytes =
-                                Vec::with_capacity(tag_len + len_len + nested.len());
-                            field_bytes.extend_from_slice(&tag_buf[..tag_len]);
-                            field_bytes.extend_from_slice(&len_buf[..len_len]);
-                            field_bytes.extend(nested);
-                            extracted.push((field_number, Piece::Owned(field_bytes)));
-                        }
-                    } else if let Some(subfields) = entry.subfields {
-                        if let Some(nested) = extract_reporting_token_content(
-                            &data[value_start..value_end],
-                            subfields,
-                        )
-                        .filter(|n| !n.is_empty())
-                        {
-                            let mut tag_buf = [0u8; MAX_VARINT_LEN];
-                            let tag_len = encode_varint_to_buf(tag, &mut tag_buf);
-                            let mut len_buf = [0u8; MAX_VARINT_LEN];
-                            let len_len = encode_varint_to_buf(nested.len() as u64, &mut len_buf);
-
-                            let mut field_bytes =
-                                Vec::with_capacity(tag_len + len_len + nested.len());
-                            field_bytes.extend_from_slice(&tag_buf[..tag_len]);
-                            field_bytes.extend_from_slice(&len_buf[..len_len]);
-                            field_bytes.extend(nested);
-                            extracted.push((field_number, Piece::Owned(field_bytes)));
-                        }
-                    } else {
-                        extracted.push((field_number, Piece::Borrowed(field_start..pos)));
-                    }
+                let Some(entry) = entry else {
+                    continue;
+                };
+                let nested_fields = if entry.is_message {
+                    Some(REPORTING_FIELDS)
+                } else {
+                    entry.subfields
+                };
+                let Some(fields) = nested_fields else {
+                    extracted.push((field_number, Piece::Borrowed(field_start..pos)));
+                    continue;
+                };
+                if let Some(bytes) = serialize_reporting_token_fields(
+                    &data[value_start..value_end],
+                    fields,
+                    Some(tag),
+                ) {
+                    extracted.push((field_number, Piece::Owned(bytes)));
                 }
             }
             _ => {
@@ -669,10 +661,30 @@ pub fn extract_reporting_token_content(
     data: &[u8],
     whitelist: &[ReportingField],
 ) -> Option<Vec<u8>> {
+    serialize_reporting_token_fields(data, whitelist, None)
+}
+
+fn serialize_reporting_token_fields(
+    data: &[u8],
+    whitelist: &[ReportingField],
+    outer_tag: Option<u64>,
+) -> Option<Vec<u8>> {
     let pieces = collect_reporting_token_pieces(data, whitelist)?;
 
-    let total_len: usize = pieces.iter().map(|(_, piece)| piece.len()).sum();
-    let mut result = Vec::with_capacity(total_len);
+    let mut total_len: usize = pieces.iter().map(|(_, piece)| piece.len()).sum();
+    let mut result = if let Some(tag) = outer_tag {
+        let mut tag_buf = [0u8; MAX_VARINT_LEN];
+        let mut len_buf = [0u8; MAX_VARINT_LEN];
+        let tag_len = encode_varint_to_buf(tag, &mut tag_buf);
+        let len_len = encode_varint_to_buf(total_len as u64, &mut len_buf);
+        total_len += tag_len + len_len;
+        let mut result = Vec::with_capacity(total_len);
+        result.extend_from_slice(&tag_buf[..tag_len]);
+        result.extend_from_slice(&len_buf[..len_len]);
+        result
+    } else {
+        Vec::with_capacity(total_len)
+    };
     for (_, piece) in pieces {
         match piece {
             Piece::Borrowed(range) => result.extend_from_slice(&data[range]),
@@ -714,9 +726,9 @@ pub fn generate_reporting_token_content(message: &wa::Message) -> Option<Vec<u8>
 pub fn calculate_reporting_token(
     reporting_token_key: &[u8; REPORTING_TOKEN_KEY_SIZE],
     content: &[u8],
-) -> Result<[u8; REPORTING_TOKEN_SIZE]> {
+) -> Result<[u8; REPORTING_TOKEN_SIZE], ReportingTokenError> {
     let mut mac = Hmac::<Sha256>::new_from_slice(reporting_token_key)
-        .map_err(|_| anyhow!("Failed to create HMAC"))?;
+        .map_err(|_| ReportingTokenError::Hmac)?;
     mac.update(content);
 
     let result = mac.finalize().into_bytes();
@@ -877,7 +889,7 @@ pub fn prepare_message_with_context(
     let mut context_info = new_message.message_context_info.take().unwrap_or_default();
     context_info.message_secret = Some(message_secret.to_vec());
     context_info.reporting_token_version = Some(REPORTING_TOKEN_VERSION);
-    new_message.message_context_info = buffa::MessageField::some(context_info);
+    new_message.message_context_info = waproto::protobuf::MessageField::some(context_info);
     new_message
 }
 
@@ -915,7 +927,7 @@ mod tests {
     fn generating_a_token_collects_the_pieces_once() {
         let message = {
             let mut proto = wa::Message::default();
-            proto.extended_text_message = buffa::MessageField::some({
+            proto.extended_text_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::ExtendedTextMessage::default();
                 proto.text = Some("nested content owns its bytes".to_string());
                 proto
@@ -965,7 +977,7 @@ mod tests {
             ("nested field", {
                 let m = {
                     let mut proto = wa::Message::default();
-                    proto.extended_text_message = buffa::MessageField::some({
+                    proto.extended_text_message = waproto::protobuf::MessageField::some({
                         let mut proto = wa::message::ExtendedTextMessage::default();
                         proto.text = Some("nested body".to_string());
                         proto
@@ -981,7 +993,7 @@ mod tests {
                 let m = {
                     let mut proto = wa::Message::default();
                     proto.conversation = Some("first by field number".to_string());
-                    proto.extended_text_message = buffa::MessageField::some({
+                    proto.extended_text_message = waproto::protobuf::MessageField::some({
                         let mut proto = wa::message::ExtendedTextMessage::default();
                         proto.text = Some("sixth by field number".to_string());
                         proto
@@ -1055,7 +1067,7 @@ mod tests {
         let msg = {
             let mut proto = wa::Message::default();
             proto.conversation = Some("hi".into());
-            proto.message_context_info = buffa::MessageField::some({
+            proto.message_context_info = waproto::protobuf::MessageField::some({
                 let mut proto = wa::MessageContextInfo::default();
                 proto.message_secret = Some(secret.to_vec());
                 proto
@@ -1096,6 +1108,19 @@ mod tests {
         let key3 = derive_reporting_token_key(&secret, "different_id", sender_jid, remote_jid)
             .expect("valid secret should derive key successfully");
         assert_ne!(key, key3);
+    }
+
+    #[test]
+    fn derive_key_reports_invalid_secret_length() {
+        let error = derive_reporting_token_key(&[0; 16], "id", "sender", "remote").unwrap_err();
+        assert!(matches!(
+            error,
+            ReportingTokenError::InvalidSecretLength { actual: 16 }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "Invalid message secret size: expected 32, got 16"
+        );
     }
 
     #[test]
@@ -1234,7 +1259,7 @@ mod tests {
     fn test_generate_reporting_token_content_extended_text() {
         let message = {
             let mut proto = wa::Message::default();
-            proto.extended_text_message = buffa::MessageField::some({
+            proto.extended_text_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::ExtendedTextMessage::default();
                 proto.text = Some("Extended text message".to_string());
                 proto
@@ -1267,7 +1292,7 @@ mod tests {
         // Reaction message should NOT include token
         let reaction_message = {
             let mut proto = wa::Message::default();
-            proto.reaction_message = buffa::MessageField::some({
+            proto.reaction_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::ReactionMessage::default();
                 proto.text = Some("\u{1f44d}".to_string());
                 proto
@@ -1280,7 +1305,7 @@ mod tests {
         let poll_update = {
             let mut proto = wa::Message::default();
             proto.poll_update_message =
-                buffa::MessageField::some(wa::message::PollUpdateMessage::default());
+                waproto::protobuf::MessageField::some(wa::message::PollUpdateMessage::default());
             proto
         };
         assert!(!should_include_reporting_token(&poll_update));
@@ -1311,10 +1336,10 @@ mod tests {
         // Create an extended text message with contextInfo that has non-whitelisted fields
         let message = {
             let mut proto = wa::Message::default();
-            proto.extended_text_message = buffa::MessageField::some({
+            proto.extended_text_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::ExtendedTextMessage::default();
                 proto.text = Some("Hello".to_string());
-                proto.context_info = buffa::MessageField::some({
+                proto.context_info = waproto::protobuf::MessageField::some({
                     let mut proto = wa::ContextInfo::default();
                     proto.stanza_id = Some("should-be-excluded".to_string()); // Field 1 - NOT in whitelist
 
@@ -1429,7 +1454,7 @@ mod tests {
         // reorder makes that skip explicit) and return None.
         let reaction = {
             let mut proto = wa::Message::default();
-            proto.reaction_message = buffa::MessageField::some({
+            proto.reaction_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::ReactionMessage::default();
                 proto.text = Some("👍".to_string());
                 proto
@@ -1543,7 +1568,7 @@ mod tests {
         let secret = vec![0x55u8; MESSAGE_SECRET_SIZE];
         let message = {
             let mut proto = wa::Message::default();
-            proto.message_context_info = buffa::MessageField::some({
+            proto.message_context_info = waproto::protobuf::MessageField::some({
                 let mut proto = wa::MessageContextInfo::default();
                 proto.message_secret = Some(secret.clone());
                 proto
@@ -1647,7 +1672,7 @@ mod tests {
         // Golden test: extended text message content extraction
         let message = {
             let mut proto = wa::Message::default();
-            proto.extended_text_message = buffa::MessageField::some({
+            proto.extended_text_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::ExtendedTextMessage::default();
                 proto.text = Some("Hi".to_string());
                 proto
@@ -1715,10 +1740,10 @@ mod tests {
         // Verify that contextInfo only extracts fields 21 (forwardingScore) and 22 (isForwarded)
         let message = {
             let mut proto = wa::Message::default();
-            proto.extended_text_message = buffa::MessageField::some({
+            proto.extended_text_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::ExtendedTextMessage::default();
                 proto.text = Some("Test".to_string());
-                proto.context_info = buffa::MessageField::some({
+                proto.context_info = waproto::protobuf::MessageField::some({
                     let mut proto = wa::ContextInfo::default();
                     proto.stanza_id = Some("SHOULD_BE_EXCLUDED".to_string()); // Field 1
 
@@ -1815,10 +1840,11 @@ mod tests {
         // An extended text message with empty contextInfo should still extract the text
         let message = {
             let mut proto = wa::Message::default();
-            proto.extended_text_message = buffa::MessageField::some({
+            proto.extended_text_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::ExtendedTextMessage::default();
                 proto.text = Some("Content".to_string());
-                proto.context_info = buffa::MessageField::some(wa::ContextInfo::default());
+                proto.context_info =
+                    waproto::protobuf::MessageField::some(wa::ContextInfo::default());
                 proto
             });
             proto
@@ -2085,7 +2111,7 @@ mod tests {
 
         let reaction = {
             let mut proto = wa::Message::default();
-            proto.reaction_message = buffa::MessageField::some({
+            proto.reaction_message = waproto::protobuf::MessageField::some({
                 let mut proto = wa::message::ReactionMessage::default();
                 proto.text = Some("\u{1f44d}".to_string());
                 proto
@@ -2098,7 +2124,7 @@ mod tests {
         let enc_reaction = {
             let mut proto = wa::Message::default();
             proto.enc_reaction_message =
-                buffa::MessageField::some(wa::message::EncReactionMessage::default());
+                waproto::protobuf::MessageField::some(wa::message::EncReactionMessage::default());
             proto
         };
         assert!(!should_include_reporting_token(&enc_reaction));
@@ -2106,7 +2132,7 @@ mod tests {
         let poll_update = {
             let mut proto = wa::Message::default();
             proto.poll_update_message =
-                buffa::MessageField::some(wa::message::PollUpdateMessage::default());
+                waproto::protobuf::MessageField::some(wa::message::PollUpdateMessage::default());
             proto
         };
         assert!(!should_include_reporting_token(&poll_update));
@@ -2114,7 +2140,7 @@ mod tests {
         let keep_in_chat = {
             let mut proto = wa::Message::default();
             proto.keep_in_chat_message =
-                buffa::MessageField::some(wa::message::KeepInChatMessage::default());
+                waproto::protobuf::MessageField::some(wa::message::KeepInChatMessage::default());
             proto
         };
         assert!(!should_include_reporting_token(&keep_in_chat));
@@ -2169,7 +2195,7 @@ mod tests {
         let original = {
             let mut proto = wa::Message::default();
             proto.conversation = Some("Test".to_string());
-            proto.message_context_info = buffa::MessageField::some({
+            proto.message_context_info = waproto::protobuf::MessageField::some({
                 let mut proto = wa::MessageContextInfo::default();
                 proto.device_list_metadata_version = Some(42);
                 proto

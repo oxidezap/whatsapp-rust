@@ -18,11 +18,12 @@ use std::sync::{Arc, Weak};
 
 use portable_atomic::AtomicU64;
 
-use super::member_index::MemberIndex;
+use super::member_index::{ChangedMembers, MemberIndex};
 
 /// Bound on the fingerprints the log retains, summed over every change still
-/// in it. A change costs 8 bytes per user it touched: a single mapping or
-/// registry write is one to three entries, a device-list refresh for a
+/// in it. Fingerprints cost 8 bytes per touched user. Large changes add a Bloom
+/// filter with 2 to 4 bytes per fingerprint. A single mapping or registry write
+/// is one to three fingerprints, and the fingerprint array for a
 /// 256-member group (three identifiers per member, recorded as ONE change)
 /// is ~6 KiB, so the log holds several such refreshes before it overflows.
 /// Overflow just disables the scoped-revalidation fast path for memos older
@@ -41,7 +42,7 @@ pub(crate) const TOPOLOGY_LOG_CAPACITY: usize = 4096;
 
 struct TopologyLog {
     /// (generation, the users that change touched), oldest first.
-    entries: VecDeque<(u64, MemberIndex)>,
+    entries: VecDeque<(u64, ChangedMembers)>,
     /// Fingerprints held across `entries`, the quantity the bound is on.
     fingerprints: usize,
     /// Highest generation evicted from `entries` (0 = nothing evicted).
@@ -148,13 +149,21 @@ impl DeviceTopology {
         // Fingerprinted before taking the lock: a refresh for a large group
         // records hundreds of identifiers in one change, and hashing them is
         // the bulk of the work.
-        let touched = MemberIndex::from_users(users);
+        self.record_index(MemberIndex::from_users(users));
+    }
+
+    pub(crate) fn record_index(&self, touched: MemberIndex) {
+        if touched.len() > TOPOLOGY_LOG_CAPACITY {
+            self.record_global();
+            return;
+        }
+        let touched = (!touched.is_empty()).then(|| ChangedMembers::new(touched));
         let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
         let generation = self.generation.load(Ordering::Acquire) + 1;
         // A change that touched nobody cannot invalidate a memo, so it needs
         // no entry; the generation still moves so its writer's snapshot
         // ordering is unchanged.
-        if !touched.is_empty() {
+        if let Some(touched) = touched {
             log.fingerprints += touched.len();
             log.entries.push_back((generation, touched));
             while log.fingerprints > TOPOLOGY_LOG_CAPACITY
@@ -192,6 +201,45 @@ impl DeviceTopology {
         self.generation.store(generation, Ordering::Release);
     }
 
+    /// Per-candidate form of [`unchanged_for`](Self::unchanged_for) for a
+    /// caller that can keep the untouched candidates and drop only the rest:
+    /// one lock acquisition answers every candidate, with `true` marking the
+    /// candidates a change after `since` touched. `None` means the log floor
+    /// passed `since`, so the touched set cannot be proven complete and the
+    /// caller must fail closed for the whole batch. Fingerprint collisions
+    /// only ever mark an extra candidate touched.
+    pub(crate) fn touched_since(
+        &self,
+        since: u64,
+        candidates: &[MemberIndex],
+    ) -> Option<Vec<bool>> {
+        let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        if log.floor > since {
+            return None;
+        }
+        let mut touched_fingerprints = Vec::new();
+        for (_, touched) in log
+            .entries
+            .iter()
+            .rev()
+            .take_while(|(generation, _)| *generation > since)
+        {
+            touched_fingerprints.extend_from_slice(touched.fingerprints());
+        }
+        let touched = MemberIndex::from_fingerprints(touched_fingerprints);
+        Some(
+            candidates
+                .iter()
+                .map(|candidate| {
+                    candidate
+                        .fingerprints()
+                        .iter()
+                        .any(|&value| touched.contains_fingerprint(value))
+                })
+                .collect(),
+        )
+    }
+
     /// Whether every change after `since` only touched users outside
     /// `members`. `false` on any doubt (log overflow past `since`, a
     /// fingerprint collision), so callers recompute.
@@ -206,7 +254,7 @@ impl DeviceTopology {
             .iter()
             .rev()
             .take_while(|(generation, _)| *generation > since)
-            .all(|(_, touched)| !members.intersects(touched))
+            .all(|(_, touched)| !touched.intersects(members))
     }
 }
 
@@ -284,13 +332,19 @@ impl DeviceRegistryCache {
 
     /// The publication worker releases all guards before invoking host code,
     /// then revalidates cache absence and records the eviction under Registry.
-    pub(crate) async fn evict_before_identity_update(&self, key: &str) -> anyhow::Result<()> {
+    pub(crate) async fn evict_before_identity_update(
+        &self,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<()> {
         self.cache.try_invalidate(key).await
     }
 
     /// Require confirmed raw absence, propagating host failures and counting
     /// malformed stored bytes as present.
-    pub(crate) async fn is_absent_after_eviction(&self, key: &str) -> anyhow::Result<bool> {
+    pub(crate) async fn is_absent_after_eviction(
+        &self,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<bool> {
         Ok(!self.cache.contains_key_checked(key).await?)
     }
 
@@ -565,5 +619,53 @@ mod tests {
             "an emptied log must not read as nothing having changed"
         );
         assert!(topology.unchanged_for(topology.current(), &members(&["a"])));
+    }
+
+    /// The per-candidate form partitions one batch: only the candidates a
+    /// change touched report `true`, including one reached through an alias.
+    #[test]
+    fn touched_since_partitions_candidates_in_one_probe() {
+        let topology = DeviceTopology::new();
+        let stamped = topology.current();
+        topology.record(["changed"]);
+        topology.record(["also-changed"]);
+
+        let candidates = [
+            members(&["stable"]),
+            members(&["changed"]),
+            members(&["stable-alias", "also-changed"]),
+        ];
+        assert_eq!(
+            topology.touched_since(stamped, &candidates).unwrap(),
+            [false, true, true]
+        );
+        assert_eq!(
+            topology
+                .touched_since(topology.current(), &candidates)
+                .unwrap(),
+            [false, false, false],
+            "changes at or before the stamp are not reported"
+        );
+    }
+
+    /// A floor past the stamp means the touched set is unprovable, so every
+    /// candidate fails closed instead of reporting a partial partition.
+    #[test]
+    fn touched_since_fails_closed_past_the_log_floor() {
+        let topology = DeviceTopology::new();
+        let stamped = topology.current();
+        topology.record(["changed"]);
+        topology.record_global();
+
+        assert_eq!(
+            topology.touched_since(stamped, &[members(&["stable"])]),
+            None
+        );
+        assert_eq!(
+            topology
+                .touched_since(topology.current(), &[members(&["stable"])])
+                .unwrap(),
+            [false]
+        );
     }
 }

@@ -79,7 +79,7 @@ impl ClientBuild {
 }
 
 /// A validated client-construction failure.
-#[derive(Debug, Error)]
+#[derive(Error)]
 #[non_exhaustive]
 pub enum ClientBuilderError {
     #[error("invalid mobile session configuration: {0}")]
@@ -103,6 +103,8 @@ pub enum ClientBuilderError {
     MissingHttpClient,
     #[error("background saver interval must be greater than zero")]
     InvalidBackgroundSaverInterval,
+    #[error("ack queue limits must be at least the defaults and at most 65536 items")]
+    InvalidAckQueueLimits,
     #[cfg(feature = "plugins")]
     #[cfg_attr(docsrs, doc(cfg(feature = "plugins")))]
     #[error("plugin install timeout must be greater than zero")]
@@ -129,15 +131,22 @@ pub enum ClientBuilderError {
     #[cfg(feature = "client-lifecycle")]
     #[cfg_attr(docsrs, doc(cfg(feature = "client-lifecycle")))]
     #[error("client lifecycle installation failed: {0}")]
-    LifecycleInstall(#[source] anyhow::Error),
+    LifecycleInstall(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[cfg(feature = "plugins")]
     #[cfg_attr(docsrs, doc(cfg(feature = "plugins")))]
     #[error("plugin host installation failed: {0}")]
-    PluginInstall(#[source] anyhow::Error),
+    PluginInstall(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[cfg(feature = "plugins")]
     #[cfg_attr(docsrs, doc(cfg(feature = "plugins")))]
     #[error("invalid plugin plan: {0}")]
     PluginPlan(#[from] PluginPlanError),
+}
+
+impl std::fmt::Debug for ClientBuilderError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 /// Shared runtime, cache and sync configuration for both construction facades.
@@ -171,6 +180,8 @@ pub struct ClientOptions {
     pub wanted_pre_key_count: Option<usize>,
     /// Optional `(burst, refill_per_minute)` override for outbound retry resends.
     pub resend_rate_limit: Option<(u32, u32)>,
+    /// Limits of the deferred transport ACK queue.
+    pub ack_queue_limits: crate::AckQueueLimits,
     /// `None` disables periodic persistence; zero is rejected during build.
     pub background_saver_interval: Option<Duration>,
     /// Stanzas processed concurrently while the offline backlog drains.
@@ -179,6 +190,8 @@ pub struct ClientOptions {
     /// clamped to the same range. Per-chat ordering is unaffected — the chat
     /// lane owns that regardless of pool width.
     pub offline_drain_permits: usize,
+    /// Post-quantum (PQXDH) 1:1 sessions; see [`ClientBuilder::with_pq_signal_policy`].
+    pub pq_signal_policy: crate::pq_signal::PqSignalPolicy,
 }
 
 impl Default for ClientOptions {
@@ -194,8 +207,10 @@ impl Default for ClientOptions {
             additional_static_media_hosts: Vec::new(),
             wanted_pre_key_count: None,
             resend_rate_limit: None,
+            ack_queue_limits: crate::AckQueueLimits::default(),
             background_saver_interval: None,
             offline_drain_permits: 0,
+            pq_signal_policy: crate::pq_signal::PqSignalPolicy::default(),
         }
     }
 }
@@ -238,10 +253,70 @@ impl Default for ClientBuilder {
 
 impl ClientBuilder {
     /// Select a registered primary-mobile profile. Supply an explicit mobile transport factory.
+    /// The last mobile session setter replaces the previous role and session.
     #[cfg(feature = "mobile-core")]
     pub fn with_mobile_session(mut self, session: Arc<crate::RegisteredMobileSession>) -> Self {
-        self.extensions_mut().mobile_session = Some(session);
+        self.extensions_mut().mobile_session =
+            Some(crate::mobile_session::MobileSession::Primary(session));
         self
+    }
+
+    /// Select a native companion profile. The last mobile session setter wins.
+    #[cfg(feature = "mobile-core")]
+    pub fn with_mobile_companion_session(
+        mut self,
+        session: Arc<crate::MobileCompanionSession>,
+    ) -> Self {
+        self.extensions_mut().mobile_session =
+            Some(crate::mobile_session::MobileSession::Companion(session));
+        self
+    }
+
+    #[cfg(feature = "mobile-core")]
+    pub(crate) fn has_primary_mobile_session(&self) -> bool {
+        self.mobile_session()
+            .is_some_and(|session| session.primary().is_some())
+    }
+
+    #[cfg(feature = "mobile-core")]
+    pub(crate) fn mobile_companion_session(&self) -> Option<&Arc<crate::MobileCompanionSession>> {
+        self.mobile_session()
+            .and_then(|session| session.companion())
+    }
+
+    #[cfg(feature = "mobile-core")]
+    fn mobile_session(&self) -> Option<&crate::mobile_session::MobileSession> {
+        self.extensions
+            .as_deref()
+            .and_then(|extensions| extensions.mobile_session.as_ref())
+    }
+
+    pub(crate) fn has_mobile_session(&self) -> bool {
+        #[cfg(feature = "mobile-core")]
+        {
+            self.mobile_session().is_some()
+        }
+        #[cfg(not(feature = "mobile-core"))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn validate_persisted_session(
+        &self,
+        manager: &PersistenceManager,
+    ) -> Result<(), ClientBuilderError> {
+        let snapshot = manager.get_device_snapshot();
+        if snapshot.mobile_session.is_some() != self.has_mobile_session() {
+            return Err(ClientBuilderError::MobileSessionConfiguration(
+                "persisted role mismatch",
+            ));
+        }
+        #[cfg(feature = "mobile-core")]
+        if let Some(session) = self.mobile_session() {
+            session.validate_device(&snapshot)?;
+        }
+        Ok(())
     }
 
     /// Create an empty builder. All four platform dependencies are required.
@@ -382,15 +457,11 @@ impl ClientBuilder {
     /// Register a handler for one encrypted payload type before the client starts.
     /// The last registration for the same type wins. Custom handlers take
     /// precedence over built-in handlers; the registry is frozen at build time.
-    pub fn with_enc_handler<H>(mut self, payload_type: impl Into<String>, handler: H) -> Self
+    pub fn with_enc_handler<H>(self, payload_type: impl Into<String>, handler: H) -> Self
     where
         H: EncHandler + 'static,
     {
-        self.extensions_mut()
-            .custom_enc_handlers
-            .get_or_insert_default()
-            .insert(payload_type.into(), Arc::new(handler));
-        self
+        self.with_enc_handler_arc(payload_type, Arc::new(handler))
     }
 
     /// Register an already-shared encrypted payload handler, preserving its Arc
@@ -428,12 +499,11 @@ impl ClientBuilder {
 
     /// Persist each complete group notification before effects and ACK.
     /// See [`GroupNotificationDurabilityHook`] for cancellation and replay limits.
-    pub fn with_group_notification_durability_hook<Gh>(mut self, hook: Gh) -> Self
+    pub fn with_group_notification_durability_hook<Gh>(self, hook: Gh) -> Self
     where
         Gh: GroupNotificationDurabilityHook + 'static,
     {
-        self.extensions_mut().group_notification_durability_hook = Some(Arc::new(hook));
-        self
+        self.with_group_notification_durability_hook_arc(Arc::new(hook))
     }
 
     /// Register an already-shared hook. The last registration wins.
@@ -447,12 +517,11 @@ impl ClientBuilder {
 
     /// Retain self-sent history notifications and chunks before ACK/receipt.
     /// See [`HistorySyncDurabilityHook`] for backend requirements and replay.
-    pub fn with_history_sync_durability_hook<H>(mut self, hook: H) -> Self
+    pub fn with_history_sync_durability_hook<H>(self, hook: H) -> Self
     where
         H: HistorySyncDurabilityHook + 'static,
     {
-        self.extensions_mut().history_sync_durability_hook = Some(Arc::new(hook));
-        self
+        self.with_history_sync_durability_hook_arc(Arc::new(hook))
     }
 
     /// Register a shared history recovery hook. The last registration wins.
@@ -466,12 +535,11 @@ impl ClientBuilder {
 
     /// Await history capture before its receipt, independently of message durability.
     /// See [`HistorySyncCaptureHook`] for input, cancellation and replay limits.
-    pub fn with_history_sync_capture_hook<H>(mut self, hook: H) -> Self
+    pub fn with_history_sync_capture_hook<H>(self, hook: H) -> Self
     where
         H: HistorySyncCaptureHook + 'static,
     {
-        self.extensions_mut().history_sync_capture_hook = Some(Arc::new(hook));
-        self
+        self.with_history_sync_capture_hook_arc(Arc::new(hook))
     }
 
     /// Register an already-shared capture hook, preserving its Arc identity.
@@ -486,12 +554,11 @@ impl ClientBuilder {
 
     /// Register a synchronous policy that can reject inbound history-sync
     /// notifications before they create history-sync work.
-    pub fn with_history_sync_admission<A>(mut self, admission: A) -> Self
+    pub fn with_history_sync_admission<A>(self, admission: A) -> Self
     where
         A: HistorySyncAdmission + 'static,
     {
-        self.extensions_mut().history_sync_admission = Some(Arc::new(admission));
-        self
+        self.with_history_sync_admission_arc(Arc::new(admission))
     }
 
     /// Register an already-shared history-sync admission policy.
@@ -535,12 +602,11 @@ impl ClientBuilder {
 
     /// Pace first and reconnect run-loop dials with a synchronous host policy.
     /// See [`ConnectAdmission`] for cancellation and reservation limits.
-    pub fn with_connect_admission<A>(mut self, admission: A) -> Self
+    pub fn with_connect_admission<A>(self, admission: A) -> Self
     where
         A: ConnectAdmission + 'static,
     {
-        self.extensions_mut().connect_admission = Some(Arc::new(admission));
-        self
+        self.with_connect_admission_arc(Arc::new(admission))
     }
 
     /// Share a host's dial budget across clients. Manual `connect()` is unaffected.
@@ -589,6 +655,13 @@ impl ClientBuilder {
         self
     }
 
+    /// Choose whether the client uploads Kyber prekeys and creates
+    /// post-quantum (PQXDH) 1:1 sessions; see [`crate::PqSignalPolicy`].
+    pub fn with_pq_signal_policy(mut self, policy: crate::pq_signal::PqSignalPolicy) -> Self {
+        self.options.pq_signal_policy = policy;
+        self
+    }
+
     /// Choose who announces the account's own `available` presence; see
     /// [`PresencePolicy`].
     pub fn with_presence_policy(mut self, policy: PresencePolicy) -> Self {
@@ -616,6 +689,14 @@ impl ClientBuilder {
     /// Override the outbound retry token bucket's burst and per-minute refill.
     pub fn with_resend_rate_limit(mut self, burst: u32, refill_per_min: u32) -> Self {
         self.options.resend_rate_limit = Some((burst, refill_per_min));
+        self
+    }
+
+    /// Size the deferred transport ACK queue, for accounts that receive large
+    /// bursts of receipts. See [`crate::AckQueueLimits`].
+    pub fn with_ack_queue_limits(mut self, items: usize, bytes: usize) -> Self {
+        self.options.ack_queue_limits.items = items;
+        self.options.ack_queue_limits.bytes = bytes;
         self
     }
 
@@ -736,27 +817,9 @@ impl ClientBuilder {
                 .as_ref()
                 .cloned()
                 .ok_or(ClientBuilderError::MissingPersistenceManager)?;
-            let persisted_mobile = persistence_manager
-                .get_device_snapshot()
-                .mobile_session
-                .is_some();
+            self.validate_persisted_session(&persistence_manager)?;
             #[cfg(feature = "mobile-core")]
-            let mobile = self
-                .extensions
-                .as_deref()
-                .and_then(|extensions| extensions.mobile_session.as_ref());
-            #[cfg(feature = "mobile-core")]
-            let configured_mobile = mobile.is_some();
-            #[cfg(not(feature = "mobile-core"))]
-            let configured_mobile = false;
-            if persisted_mobile != configured_mobile {
-                return Err(ClientBuilderError::MobileSessionConfiguration(
-                    "persisted role mismatch",
-                ));
-            }
-            #[cfg(feature = "mobile-core")]
-            if let Some(session) = mobile {
-                session.validate_device(&persistence_manager.get_device_snapshot())?;
+            if self.has_mobile_session() {
                 let clock = runtime.instance_clock().ok_or(
                     ClientBuilderError::MobileSessionConfiguration("missing instance clock"),
                 )?;
@@ -791,6 +854,14 @@ impl ClientBuilder {
                 .cloned()
                 .ok_or(ClientBuilderError::MissingHttpClient)?;
 
+            let (ack, min) = (
+                self.options.ack_queue_limits,
+                crate::AckQueueLimits::default(),
+            );
+            let items = min.items..=crate::inbound_queue::MAX_ACK_QUEUE_ITEMS;
+            if !items.contains(&ack.items) || ack.bytes < min.bytes {
+                return Err(ClientBuilderError::InvalidAckQueueLimits);
+            }
             if self.options.background_saver_interval == Some(Duration::ZERO) {
                 return Err(ClientBuilderError::InvalidBackgroundSaverInterval);
             }
@@ -928,11 +999,18 @@ impl ClientBuilder {
             client.ab_props.watch_many(&options.watched_ab_props).await;
         }
         client.set_presence_policy(options.presence_policy);
+        client.set_pq_signal_policy(options.pq_signal_policy);
         if let Some(count) = options.wanted_pre_key_count {
             client.set_wanted_pre_key_count(count);
         }
         if let Some((burst, refill_per_min)) = options.resend_rate_limit {
             client.set_resend_rate_limit(burst, refill_per_min);
+        }
+        if options.ack_queue_limits != crate::AckQueueLimits::default() {
+            let queues =
+                crate::inbound_queue::QueueBudgets::with_ack_limits(options.ack_queue_limits);
+            let installed = client.inbound_queues.set(Box::new(queues)).is_ok();
+            debug_assert!(installed, "ACK limits must be set before the first stanza");
         }
         if let Some(meter) = self.alloc_meter {
             let _ = client.alloc_meter.set(meter);
@@ -972,13 +1050,13 @@ impl ClientBuilder {
                 client.shutdown_lifecycle().await;
                 #[cfg(feature = "plugins")]
                 if client.plugin_host.is_some() {
-                    return Err(ClientBuilderError::PluginInstall(anyhow::anyhow!(
-                        "client shutdown raced plugin publication"
-                    )));
+                    return Err(ClientBuilderError::PluginInstall(
+                        "client shutdown raced plugin publication".into(),
+                    ));
                 }
-                return Err(ClientBuilderError::LifecycleInstall(anyhow::anyhow!(
-                    "client shutdown raced lifecycle activation"
-                )));
+                return Err(ClientBuilderError::LifecycleInstall(
+                    "client shutdown raced lifecycle activation".into(),
+                ));
             }
         }
         #[cfg(feature = "client-lifecycle")]
@@ -987,6 +1065,8 @@ impl ClientBuilder {
     }
 }
 
+#[cold]
+#[inline(never)]
 async fn probe_durability_backend(
     backend: &Arc<dyn crate::store::traits::Backend>,
     runtime: &Arc<dyn Runtime>,
@@ -1006,6 +1086,8 @@ async fn probe_durability_backend(
     })?
 }
 
+#[cold]
+#[inline(never)]
 async fn probe_durability_backend_owned(
     backend: &Arc<dyn crate::store::traits::Backend>,
 ) -> Result<(), ClientBuilderError> {
@@ -1167,7 +1249,7 @@ impl Drop for ClientConstructionGuard {
 #[derive(Default)]
 pub(super) struct ClientExtensions {
     #[cfg(feature = "mobile-core")]
-    pub(super) mobile_session: Option<Arc<crate::RegisteredMobileSession>>,
+    pub(super) mobile_session: Option<crate::mobile_session::MobileSession>,
     pub(super) inbound_durability_hook: Option<Arc<dyn InboundDurabilityHook>>,
     pub(super) history_sync_capture_hook: Option<Arc<dyn HistorySyncCaptureHook>>,
     pub(super) history_sync_durability_hook: Option<Arc<dyn HistorySyncDurabilityHook>>,
@@ -1259,7 +1341,7 @@ mod tests {
                 Arc<dyn crate::transport::Transport>,
                 async_channel::Receiver<crate::transport::TransportEvent>,
             ),
-            anyhow::Error,
+            crate::transport::TransportError,
         > {
             self.started
                 .send(())
@@ -1269,7 +1351,7 @@ mod tests {
                 .recv()
                 .await
                 .map_err(|_| anyhow::anyhow!("transport release closed"))?;
-            Err(anyhow::anyhow!("injected transport stop"))
+            Err("injected transport stop".into())
         }
     }
 
@@ -1278,7 +1360,10 @@ mod tests {
         fn install<'a>(
             &'a self,
             client: std::sync::Weak<Client>,
-        ) -> wacore::runtime::BoxFuture<'a, anyhow::Result<()>> {
+        ) -> wacore::runtime::BoxFuture<
+            'a,
+            Result<(), crate::client::extension_lifecycle::LifecycleError>,
+        > {
             Box::pin(async move {
                 let client = client
                     .upgrade()
@@ -1310,7 +1395,10 @@ mod tests {
         fn install<'a>(
             &'a self,
             client: std::sync::Weak<Client>,
-        ) -> wacore::runtime::BoxFuture<'a, anyhow::Result<()>> {
+        ) -> wacore::runtime::BoxFuture<
+            'a,
+            Result<(), crate::client::extension_lifecycle::LifecycleError>,
+        > {
             Box::pin(async move {
                 let client = client
                     .upgrade()
@@ -1344,14 +1432,17 @@ mod tests {
         fn install<'a>(
             &'a self,
             client: std::sync::Weak<Client>,
-        ) -> wacore::runtime::BoxFuture<'a, anyhow::Result<()>> {
+        ) -> wacore::runtime::BoxFuture<
+            'a,
+            Result<(), crate::client::extension_lifecycle::LifecycleError>,
+        > {
             Box::pin(async move {
                 assert_eq!(self.spawns.load(Ordering::SeqCst), 0);
                 *self
                     .installed_client
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(client);
-                Err(anyhow::anyhow!("injected install failure"))
+                Err("injected install failure".into())
             })
         }
     }
@@ -1557,7 +1648,7 @@ mod tests {
             _: &str,
             _: Option<waproto::whatsapp::message::HistorySyncType>,
             _: &[u8],
-        ) -> anyhow::Result<()> {
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
     }
@@ -1571,7 +1662,7 @@ mod tests {
             _: &crate::HistorySyncKey,
             _: &crate::HistorySyncMetadata<'_>,
             _: &[u8],
-        ) -> anyhow::Result<()> {
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
 
@@ -1580,7 +1671,7 @@ mod tests {
             _: &crate::HistorySyncKey,
             _: &crate::HistorySyncMetadata<'_>,
             _: &[u8],
-        ) -> anyhow::Result<()> {
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
     }
@@ -1637,7 +1728,7 @@ mod tests {
             &self,
             _: Arc<Client>,
             _: &[crate::types::events::InboundMessage],
-        ) -> anyhow::Result<()> {
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             Ok(())
         }
     }
@@ -2256,6 +2347,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ack_queue_limits_reach_the_budget_and_the_worker() {
+        let client = complete_builder()
+            .await
+            .with_ack_queue_limits(4096, 1024 * 1024)
+            .build()
+            .await
+            .expect("custom ACK limits")
+            .into_client();
+        assert_eq!(client.inbound_queues().ack.available(), 1024 * 1024);
+        assert_eq!(client.inbound_queues().ack_limits().items, 4096);
+
+        let min = crate::AckQueueLimits::default();
+        let max_items = crate::inbound_queue::MAX_ACK_QUEUE_ITEMS;
+        for (items, bytes) in [
+            (min.items - 1, min.bytes),
+            (min.items, min.bytes - 1),
+            (max_items + 1, min.bytes),
+            (usize::MAX, min.bytes),
+        ] {
+            let result = complete_builder()
+                .await
+                .with_ack_queue_limits(items, bytes)
+                .build()
+                .await;
+            assert!(
+                matches!(result, Err(ClientBuilderError::InvalidAckQueueLimits)),
+                "items={items} bytes={bytes}"
+            );
+        }
+
+        let client = complete_builder()
+            .await
+            .with_ack_queue_limits(max_items, min.bytes)
+            .build()
+            .await
+            .expect("largest item limit")
+            .into_client();
+        assert_eq!(client.inbound_queues().ack_limits().items, max_items);
+    }
+
+    #[tokio::test]
     async fn rejects_zero_background_saver_interval() {
         let result = complete_builder()
             .await
@@ -2279,7 +2411,10 @@ mod tests {
         fn install(
             &self,
             _client: std::sync::Weak<Client>,
-        ) -> wacore::runtime::BoxFuture<'_, anyhow::Result<()>> {
+        ) -> wacore::runtime::BoxFuture<
+            '_,
+            Result<(), crate::client::extension_lifecycle::LifecycleError>,
+        > {
             if !self.when_polled {
                 panic!("injected synchronous install panic");
             }

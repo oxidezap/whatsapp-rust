@@ -104,6 +104,29 @@ fn historical_prekeys_accept_raw_and_tagged_keys_and_keep_opaque_timestamps() {
     }
 }
 
+/// The historical writer framed version 4 as 0x43; WhatsApp frames it as
+/// 0x44 (`WASignalCipher.versionByte`). The MAC covers that byte, so a v4
+/// encoding differs in its first byte and its 8-byte MAC only. Historical
+/// 0x43 messages still decrypt, and the caller decrypts `actual` too, which
+/// proves its 0x44 MAC.
+fn assert_historical_wire(row: &Value, actual: &[u8], historical: &[u8]) {
+    if row["version"].as_u64() != Some(4) {
+        assert_eq!(actual, historical);
+        return;
+    }
+    assert_eq!(historical[0], 0x43);
+    assert_eq!(actual[0], 0x44);
+    assert_eq!(actual.len(), historical.len());
+    assert_eq!(
+        actual[1..actual.len() - 8],
+        historical[1..historical.len() - 8]
+    );
+    assert_ne!(
+        actual[actual.len() - 8..],
+        historical[historical.len() - 8..]
+    );
+}
+
 #[test]
 fn existing_v3_and_v4_sessions_resume_with_exact_historical_ciphertext() {
     let all = vectors();
@@ -120,11 +143,21 @@ fn existing_v3_and_v4_sessions_resume_with_exact_historical_ciphertext() {
             sender.current.as_ref().unwrap().version as u64,
             row["version"].as_u64().unwrap()
         );
+        let first = engine
+            .encrypt(&mut sender, &bytes(row, "plaintext"))
+            .unwrap();
+        assert_historical_wire(row, &first, &bytes(row, "first_wire"));
+        // The receiver checks the MAC over the new framing, so only the
+        // right 0x44 MAC decrypts.
+        let mut fresh_receiver = engine::codec::decode_session_record_live(
+            &RustCrypto,
+            &bytes(row, "receiver_before"),
+            &incarnation(),
+        )
+        .unwrap();
         assert_eq!(
-            engine
-                .encrypt(&mut sender, &bytes(row, "plaintext"))
-                .unwrap(),
-            bytes(row, "first_wire")
+            engine.decrypt(&mut fresh_receiver, &first).unwrap(),
+            bytes(row, "plaintext")
         );
         let mut receiver = engine::codec::decode_session_record_live(
             &RustCrypto,
@@ -172,11 +205,12 @@ fn existing_v3_and_v4_sessions_resume_with_exact_historical_ciphertext() {
             &incarnation(),
         )
         .unwrap();
-        assert_eq!(
-            engine
+        assert_historical_wire(
+            row,
+            &engine
                 .encrypt(&mut reply_sender, &bytes(row, "reply_plaintext"))
                 .unwrap(),
-            bytes(row, "reply_wire")
+            &bytes(row, "reply_wire"),
         );
         let mut reply_receiver = engine::codec::decode_session_record_live(
             &RustCrypto,
@@ -196,7 +230,7 @@ fn existing_v3_and_v4_sessions_resume_with_exact_historical_ciphertext() {
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn historical_unused_receiver_private_bytes_do_not_strand_sessions() {
-    use buffa::Message as _;
+    use waproto::protobuf::Message as _;
     let all = vectors();
     for row in all["pairwise"].as_array().unwrap() {
         for length in [0, 1, 31, 32, 33, 64] {
@@ -423,7 +457,7 @@ fn closed_receiver_chains_keep_large_historical_seed_backlogs() {
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn historical_expanded_keys_take_precedence_over_seed_fields() {
-    use buffa::Message as _;
+    use waproto::protobuf::Message as _;
     let all = vectors();
     let mut raw = waproto::whatsapp::RecordStructure::decode_from_slice(&bytes(
         &all["pairwise"][0],

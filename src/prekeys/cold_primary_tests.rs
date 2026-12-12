@@ -1,7 +1,23 @@
-use super::{authenticate_cold_primary_bundles, authenticated_primary_identity};
+use super::{
+    PrimaryIdentityError, authenticate_cold_primary_bundles, authenticated_primary_identity,
+};
 use wacore::libsignal::protocol::{IdentityKey, KeyPair, PreKeyBundle};
 use wacore::prekeys::PreKeyFetchOutcome;
 use wacore_binary::Jid;
+
+#[test]
+fn primary_identity_error_preserves_signal_source() {
+    use std::error::Error as _;
+    let error = PrimaryIdentityError::from(
+        wacore::libsignal::protocol::SignalProtocolError::InvalidArgument("test".into()),
+    );
+    assert!(
+        error
+            .source()
+            .unwrap()
+            .is::<wacore::libsignal::protocol::SignalProtocolError>()
+    );
+}
 
 fn bundle(valid: bool) -> PreKeyBundle {
     let mut rng = rand::make_rng::<rand::rngs::StdRng>();
@@ -48,6 +64,7 @@ fn each_cold_primary_signature_is_verified_once_before_publication() {
             &mut outcome,
             &companions,
             std::slice::from_ref(&primary),
+            &std::collections::HashMap::new(),
             |bundle| {
                 checks += 1;
                 authenticated_primary_identity(bundle)
@@ -77,10 +94,16 @@ fn different_accounts_each_require_their_own_valid_signature() {
         outcome.bundles.insert(primary.clone(), bundle);
     }
     let mut checks = 0;
-    authenticate_cold_primary_bundles(&mut outcome, &companions, &primaries, |bundle| {
-        checks += 1;
-        authenticated_primary_identity(bundle)
-    })
+    authenticate_cold_primary_bundles(
+        &mut outcome,
+        &companions,
+        &primaries,
+        &std::collections::HashMap::new(),
+        |bundle| {
+            checks += 1;
+            authenticated_primary_identity(bundle)
+        },
+    )
     .unwrap();
     assert_eq!(checks, 2);
     for (primary, identity) in expected {
@@ -99,18 +122,20 @@ fn an_invalid_later_primary_aborts_validation_before_publication() {
     outcome.bundles.insert(primaries[0].clone(), bundle(true));
     outcome.bundles.insert(primaries[1].clone(), bundle(false));
     let mut checks = 0;
-    let result =
-        authenticate_cold_primary_bundles(&mut outcome, &companions, &primaries, |bundle| {
+    let result = authenticate_cold_primary_bundles(
+        &mut outcome,
+        &companions,
+        &primaries,
+        &std::collections::HashMap::new(),
+        |bundle| {
             checks += 1;
             authenticated_primary_identity(bundle)
-        });
-    assert_eq!(checks, 2);
-    assert!(
-        result
-            .unwrap_err()
-            .to_string()
-            .contains("invalid primary signed prekey signature")
+        },
     );
+    assert_eq!(checks, 2);
+    let error = result.unwrap_err();
+    assert!(matches!(error, PrimaryIdentityError::InvalidSignature));
+    assert_eq!(error.to_string(), "invalid primary signed prekey signature");
 }
 
 #[test]
@@ -125,6 +150,7 @@ fn missing_primaries_remove_every_unanchored_companion_without_trusting_its_bund
         &mut outcome,
         &companions,
         std::slice::from_ref(&primary),
+        &std::collections::HashMap::new(),
         |_| panic!("a companion must never authenticate its own missing primary"),
     )
     .unwrap();
@@ -132,13 +158,45 @@ fn missing_primaries_remove_every_unanchored_companion_without_trusting_its_bund
 }
 
 #[test]
+fn recovered_primary_anchors_only_a_companion_carrying_its_key() {
+    let primary = Jid::pn("12025550124");
+    let companion = primary.with_device(7);
+    let parent = bundle(true);
+    let parent_identity = *parent.identity_key().unwrap();
+    for (recovered_key, kept) in [
+        (*parent_identity.public_key().public_key_bytes(), true),
+        ([7; 32], false),
+    ] {
+        let mut outcome = PreKeyFetchOutcome::default();
+        outcome.bundles.insert(
+            companion.clone(),
+            bundle(true).with_account_identity(parent_identity),
+        );
+        let recovered = std::collections::HashMap::from([(primary.clone(), recovered_key)]);
+        authenticate_cold_primary_bundles(
+            &mut outcome,
+            std::slice::from_ref(&companion),
+            std::slice::from_ref(&primary),
+            &recovered,
+            |_| panic!("a companion must never authenticate its own missing primary"),
+        )
+        .unwrap();
+        assert_eq!(outcome.bundles.contains_key(&companion), kept);
+    }
+}
+
+#[test]
 fn unrelated_bundles_are_not_authenticated_when_no_account_is_cold() {
     let primary = Jid::pn("12025550124");
     let mut outcome = PreKeyFetchOutcome::default();
     outcome.bundles.insert(primary.clone(), bundle(false));
-    authenticate_cold_primary_bundles(&mut outcome, &[], &[], |_| {
-        panic!("no cold account requested validation")
-    })
+    authenticate_cold_primary_bundles(
+        &mut outcome,
+        &[],
+        &[],
+        &std::collections::HashMap::new(),
+        |_| panic!("no cold account requested validation"),
+    )
     .unwrap();
     assert!(outcome.bundles.contains_key(&primary));
 }

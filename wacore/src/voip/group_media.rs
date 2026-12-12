@@ -151,6 +151,9 @@ pub struct GroupMediaRegistry {
     warp_mi_tag_len: usize,
     video_ts_stride: u32,
     roster_transaction: Option<u32>,
+    /// Connected remote devices the current roster named without a PID. Only these may gain a
+    /// receiver from a same-transaction update; see [`Self::completes_pids`].
+    pidless_devices: std::collections::HashSet<String>,
     receivers: HashMap<String, ParticipantReceiver>,
     audio_routes: HashMap<u32, String>,
     video_routes: HashMap<u32, String>,
@@ -181,6 +184,7 @@ impl GroupMediaRegistry {
             warp_mi_tag_len,
             video_ts_stride,
             roster_transaction: None,
+            pidless_devices: std::collections::HashSet::new(),
             receivers: HashMap::new(),
             audio_routes: HashMap::new(),
             video_routes: HashMap::new(),
@@ -205,6 +209,34 @@ impl GroupMediaRegistry {
             .insert(receiver.participant_id.clone(), receiver);
         self.rebuild_routes()?;
         Ok(())
+    }
+
+    pub(crate) fn signaling_orientation_changed(
+        &mut self,
+        participant: &Jid,
+        orientation: u8,
+        orientations: &HashMap<Jid, u8>,
+    ) {
+        for receiver in self.receivers.values_mut() {
+            let old = orientations
+                .get(&receiver.device_jid)
+                .or_else(|| orientations.get(&receiver.user_jid))
+                .copied()
+                .unwrap_or_default();
+            let new = if receiver.device_jid == *participant
+                || (receiver.user_jid == *participant
+                    && !orientations.contains_key(&receiver.device_jid))
+            {
+                orientation
+            } else {
+                old
+            };
+            if old != new
+                && let Some(video) = receiver.video.as_mut()
+            {
+                video.clear_frame_orientation();
+            }
+        }
     }
 
     pub fn roster_transaction(&self) -> Option<u32> {
@@ -289,10 +321,10 @@ impl GroupMediaRegistry {
         update: &GroupCallUpdate,
     ) -> Result<GroupRosterApply, GroupMediaError> {
         self.validate_update(update)?;
-        if self
-            .roster_transaction
-            .is_some_and(|current| update.transaction_id <= current)
-        {
+        if self.roster_transaction.is_some_and(|current| {
+            update.transaction_id < current
+                || (update.transaction_id == current && !self.completes_pids(update))
+        }) {
             return Ok(GroupRosterApply::Stale);
         }
 
@@ -304,6 +336,7 @@ impl GroupMediaRegistry {
             self.receivers.clear();
             self.rebuild_routes()?;
             self.roster_transaction = Some(update.transaction_id);
+            self.pidless_devices = pidless_devices(update, &self.self_device);
             self.install_best_pending_epoch()?;
             return Ok(GroupRosterApply::Applied);
         }
@@ -374,9 +407,39 @@ impl GroupMediaRegistry {
         }
         self.receivers = next;
         self.roster_transaction = Some(update.transaction_id);
+        self.pidless_devices = pidless_devices(update, &self.self_device);
         self.install_best_pending_epoch()?;
         self.rebuild_routes()?;
         Ok(GroupRosterApply::Applied)
+    }
+
+    /// Whether a same-transaction `update` only gives PIDs to devices this roster had to leave
+    /// out: every current receiver is still there with its PID and media, some device is new,
+    /// and every new one is a device this roster already named without a PID.
+    /// The control plane commits exactly that completion (a call-link join ack names its roster
+    /// before the PIDs); any other same-transaction change stays stale.
+    fn completes_pids(&self, update: &GroupCallUpdate) -> bool {
+        let video = update.media == "video";
+        let active: HashMap<String, Option<u32>> = active_devices(update, &self.self_device)
+            .into_iter()
+            .map(|(_, device)| {
+                (
+                    format_e2e_srtp_participant_id(&device.jid.to_string()),
+                    device.pid,
+                )
+            })
+            .collect();
+        active.len() > self.receivers.len()
+            && active.keys().all(|participant_id| {
+                self.receivers.contains_key(participant_id)
+                    || self.pidless_devices.contains(participant_id)
+            })
+            && self.receivers.iter().all(|(participant_id, receiver)| {
+                receiver.video_enabled == video
+                    && active
+                        .get(participant_id)
+                        .is_some_and(|pid| *pid == receiver.pid)
+            })
     }
 
     /// Install immediately when the corresponding roster is known, otherwise
@@ -801,6 +864,27 @@ pub(crate) fn validate_group_media_snapshot(
 
 pub(crate) use crate::voip_control::group::group_device_is_local;
 
+/// Participant ids of the connected remote devices `update` names without a PID.
+fn pidless_devices(
+    update: &GroupCallUpdate,
+    local_device: &Jid,
+) -> std::collections::HashSet<String> {
+    update
+        .participants
+        .iter()
+        .filter(|participant| participant.is_connected())
+        .flat_map(|participant| {
+            participant
+                .devices
+                .iter()
+                .filter(|device| device.pid.is_none())
+                .map(move |device| (participant, device))
+        })
+        .filter(|(participant, device)| !group_device_is_local(participant, device, local_device))
+        .map(|(_, device)| format_e2e_srtp_participant_id(&device.jid.to_string()))
+        .collect()
+}
+
 fn active_devices<'a>(
     update: &'a GroupCallUpdate,
     local_device: &Jid,
@@ -1192,6 +1276,69 @@ mod tests {
                 .unprotect_audio(&sender.protect_audio(&[0x52; 20]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_same_transaction_roster_that_only_completes_pids_is_applied() {
+        let mut registry = registry();
+        let mut late = device("300003", 3, 3);
+        late.devices[0].pid = None;
+        let partial = update(
+            5,
+            vec![device("100001", 1, 1), device("200002", 2, 2), late.clone()],
+        );
+        assert_eq!(
+            registry.apply_group_update(&partial),
+            Ok(GroupRosterApply::Applied)
+        );
+        assert_eq!(registry.receivers.len(), 1);
+
+        let completed = update(
+            5,
+            vec![
+                device("100001", 1, 1),
+                device("200002", 2, 2),
+                device("300003", 3, 3),
+            ],
+        );
+        assert_eq!(
+            registry.apply_group_update(&completed),
+            Ok(GroupRosterApply::Applied),
+            "the device that gained its PID gets a receiver"
+        );
+        assert_eq!(registry.receivers.len(), 2);
+        assert_eq!(
+            registry.apply_group_update(&completed),
+            Ok(GroupRosterApply::Stale),
+            "a repeat completes nothing"
+        );
+        assert_eq!(
+            registry.apply_group_update(&update(
+                5,
+                vec![
+                    device("100001", 1, 1),
+                    device("200002", 2, 9),
+                    device("300003", 3, 3),
+                    device("400004", 4, 4),
+                ],
+            )),
+            Ok(GroupRosterApply::Stale),
+            "a same-transaction PID change is not a completion"
+        );
+        assert_eq!(
+            registry.apply_group_update(&update(
+                5,
+                vec![
+                    device("100001", 1, 1),
+                    device("200002", 2, 2),
+                    device("300003", 3, 3),
+                    device("400004", 4, 4),
+                ],
+            )),
+            Ok(GroupRosterApply::Stale),
+            "a device the roster never named is a membership change, not a completion"
+        );
+        assert_eq!(registry.receivers.len(), 2);
     }
 
     #[test]

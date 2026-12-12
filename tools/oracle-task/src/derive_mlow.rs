@@ -13,6 +13,8 @@ const J_RUNS: &[&str] = &[
     "mlow_110frames",
     "mlow_120ms",
     "mlow_dtx_off",
+    "mlow_low_rate",
+    "mlow_rate_switch",
     "mlow_fe_trace",
     "mlow_signal_trace",
     "mlow_kernel_trace",
@@ -209,7 +211,8 @@ pub(crate) fn fetch(root: &Path, captures: Option<&[&str]>) -> Result<()> {
         &wanted,
         &sources,
         &root.join(".cache/wa-wasm"),
-    )
+    )?;
+    Ok(())
 }
 
 pub(crate) fn verify(root: &Path, out: &Path, capture: &str, mode: VerifyMode) -> Result<()> {

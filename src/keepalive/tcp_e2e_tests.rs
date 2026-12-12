@@ -40,7 +40,7 @@ struct LoopbackTcpTransport {
 
 #[async_trait]
 impl Transport for LoopbackTcpTransport {
-    async fn send(&self, data: Bytes) -> anyhow::Result<()> {
+    async fn send(&self, data: Bytes) -> Result<(), crate::transport::TransportError> {
         self.writer.lock().await.write_all(&data).await?;
         self.writes.fetch_add(1, Ordering::Relaxed);
         self.write_notify.notify_one();
@@ -56,7 +56,10 @@ impl Transport for LoopbackTcpTransport {
 impl TransportFactory for LoopbackTcpFactory {
     async fn create_transport(
         &self,
-    ) -> anyhow::Result<(Arc<dyn Transport>, async_channel::Receiver<TransportEvent>)> {
+    ) -> Result<
+        (Arc<dyn Transport>, async_channel::Receiver<TransportEvent>),
+        crate::transport::TransportError,
+    > {
         let stream = TcpStream::connect(self.address).await?;
         let (mut reader, writer) = stream.into_split();
         let (events_tx, events_rx) = async_channel::unbounded();
@@ -245,7 +248,7 @@ async fn serve_noise_handshake(
     let encrypted_payload = noise.encrypt(&cert_chain)?;
     let server_hello = {
         let mut proto = wa::HandshakeMessage::default();
-        proto.server_hello = buffa::MessageField::some({
+        proto.server_hello = waproto::protobuf::MessageField::some({
             let mut proto = wa::handshake_message::ServerHello::default();
             proto.ephemeral = Some(server_eph_pub.to_vec());
             proto.r#static = Some(encrypted_static);
@@ -739,8 +742,8 @@ async fn loopback_tcp_silent_peer_reconnects_after_one_noise_ping() {
         .expect("an unanswered peer must be disconnected after one bounded probe")
         .unwrap();
     assert!(
-        disconnected.is_none(),
-        "watchdog reconnect is an expected teardown"
+        matches!(disconnected, Some(DisconnectReason::Unknown)),
+        "watchdog reconnect reports an unexpected disconnect, got {disconnected:?}"
     );
     assert!(!client.is_socket_connected());
     assert!(

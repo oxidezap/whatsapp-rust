@@ -4,7 +4,7 @@
 //! All data lives in RAM behind a single [`async_lock::Mutex`] and is lost
 //! when the struct is dropped.
 
-use hashbrown::hash_map::Entry;
+use hashbrown::hash_map::{Entry, EntryRef};
 use hashbrown::{Equivalent, HashMap as HbHashMap, HashSet as HbHashSet};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -18,6 +18,10 @@ use crate::appstate::hash::HashState;
 use crate::store::Device;
 use crate::store::error::Result;
 use crate::store::traits::*;
+use crate::types::labels::{
+    ChatLabel, ChatLabelsView, LabelCommit, LabelMutationOp, build_all_chat_labels_view,
+    build_chat_labels_view,
+};
 use async_lock::Mutex;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -30,6 +34,20 @@ type SentMessageKey = (String, String);
 struct SentMessageEntry {
     payload: Vec<u8>,
     timestamp: i64,
+}
+
+type PendingInboundOwnedKey = (String, String, String);
+
+impl Hash for PendingInboundKey<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.chat, self.sender, self.id).hash(state);
+    }
+}
+
+impl Equivalent<PendingInboundOwnedKey> for PendingInboundKey<'_> {
+    fn equivalent(&self, key: &PendingInboundOwnedKey) -> bool {
+        self.chat == key.0 && self.sender == key.1 && self.id == key.2
+    }
 }
 
 // Only this backend can write these bytes. Conditional writes retain their
@@ -49,9 +67,261 @@ impl PendingInboundEntry {
     }
 }
 
-/// Key for pre-keys: `id`.
-struct PreKeyEntry {
-    record: Bytes,
+#[derive(Default)]
+struct PreKeyTable {
+    runs: Option<Box<PreKeyRuns>>,
+    sparse: HashMap<u32, Bytes>,
+}
+
+enum PreKeyRuns {
+    Single(PreKeyRun),
+    Multiple(Vec<PreKeyRun>),
+}
+
+struct PreKeyRun {
+    first: u32,
+    records: PreKeyRecords,
+    occupied: u32,
+}
+
+enum PreKeyRecords {
+    Slices(Box<[Option<Bytes>]>),
+    Packed(PackedPreKeys),
+}
+
+impl PreKeyRun {
+    fn index(&self, id: u32) -> Option<usize> {
+        let index = id.checked_sub(self.first)? as usize;
+        (index < self.len()).then_some(index)
+    }
+
+    fn len(&self) -> usize {
+        match &self.records {
+            PreKeyRecords::Slices(records) => records.len(),
+            PreKeyRecords::Packed(records) => records.len(),
+        }
+    }
+}
+
+impl PreKeyTable {
+    fn runs(&self) -> &[PreKeyRun] {
+        match self.runs.as_deref() {
+            None => &[],
+            Some(PreKeyRuns::Single(run)) => std::slice::from_ref(run),
+            Some(PreKeyRuns::Multiple(runs)) => runs,
+        }
+    }
+
+    fn runs_mut(&mut self) -> &mut [PreKeyRun] {
+        match self.runs.as_deref_mut() {
+            None => &mut [],
+            Some(PreKeyRuns::Single(run)) => std::slice::from_mut(run),
+            Some(PreKeyRuns::Multiple(runs)) => runs,
+        }
+    }
+
+    fn push_run(&mut self, run: PreKeyRun) {
+        match self.runs.as_deref_mut() {
+            Some(PreKeyRuns::Multiple(runs)) => runs.push(run),
+            Some(root) => {
+                let mut runs = Vec::with_capacity(2);
+                if let PreKeyRuns::Single(first) =
+                    std::mem::replace(root, PreKeyRuns::Multiple(Vec::new()))
+                {
+                    runs.push(first);
+                }
+                runs.push(run);
+                *root = PreKeyRuns::Multiple(runs);
+            }
+            None => self.runs = Some(Box::new(PreKeyRuns::Single(run))),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.sparse.len()
+            + self
+                .runs()
+                .iter()
+                .map(|run| run.occupied as usize)
+                .sum::<usize>()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.sparse.is_empty() && self.runs.is_none()
+    }
+
+    fn run_slot(&self, id: u32) -> Option<(usize, usize)> {
+        if let [run] = self.runs() {
+            return Some((0, run.index(id)?));
+        }
+        let run = self
+            .runs()
+            .partition_point(|run| run.first <= id)
+            .checked_sub(1)?;
+        Some((run, self.runs()[run].index(id)?))
+    }
+
+    #[inline]
+    fn get(&self, id: u32) -> Option<Bytes> {
+        if let Some((run, index)) = self.run_slot(id)
+            && let Some(record) = match &self.runs()[run].records {
+                PreKeyRecords::Slices(records) => records[index].clone(),
+                PreKeyRecords::Packed(records) => records.get(index),
+            }
+        {
+            return Some(record);
+        }
+        self.sparse.get(&id).cloned()
+    }
+
+    fn insert(&mut self, id: u32, value: Bytes) {
+        if let Some((run_index, index)) = self.run_slot(id) {
+            let run = &mut self.runs_mut()[run_index];
+            if let PreKeyRecords::Slices(records) = &mut run.records {
+                run.occupied += u32::from(records[index].replace(value).is_none());
+                return;
+            }
+            self.remove_slot(run_index, index);
+        }
+        self.sparse.insert(id, value);
+    }
+
+    fn insert_packed(&mut self, keys: PackedPreKeys) {
+        let empty = self.runs.is_none();
+        if keys.len() < 64
+            || !self.sparse.is_empty()
+            || !empty
+                && !self.runs().last().is_some_and(|last| {
+                    keys.first
+                        .checked_sub(last.first)
+                        .is_some_and(|gap| gap as usize >= last.len())
+                })
+        {
+            self.insert_batch(&keys.into_records());
+            return;
+        }
+        let run = PreKeyRun {
+            first: keys.first,
+            occupied: keys.len() as u32,
+            records: PreKeyRecords::Packed(keys),
+        };
+        if empty {
+            self.sparse = HashMap::new();
+            self.runs = Some(Box::new(PreKeyRuns::Single(run)));
+        } else {
+            self.push_run(run);
+        }
+    }
+
+    fn insert_batch(&mut self, keys: &[(u32, Bytes)]) {
+        if self.is_empty()
+            && keys.len() >= 64
+            && let Ok(occupied) = u32::try_from(keys.len())
+            && keys
+                .windows(2)
+                .all(|pair| pair[0].0.checked_add(1) == Some(pair[1].0))
+        {
+            self.sparse = HashMap::new();
+            self.runs = Some(Box::new(PreKeyRuns::Single(PreKeyRun {
+                first: keys[0].0,
+                records: PreKeyRecords::Slices(
+                    keys.iter().map(|(_, bytes)| Some(bytes.clone())).collect(),
+                ),
+                occupied,
+            })));
+            return;
+        }
+
+        // A distinct batch can overwrite at most the number of existing rows.
+        // Exclude ids covered by the dense run before reserving the sparse map.
+        if keys.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+            // A slice-backed run can only be installed into an empty table.
+            // Later runs are packed, so only the first run can absorb overwrites.
+            let sparse_keys = match self.runs().first() {
+                Some(run) if matches!(&run.records, PreKeyRecords::Slices(_)) => keys
+                    .iter()
+                    .filter(|(id, _)| run.index(*id).is_none())
+                    .count(),
+                _ => keys.len(),
+            };
+            self.sparse
+                .reserve(sparse_keys.saturating_sub(self.sparse.len()));
+        }
+        for (id, record) in keys {
+            self.insert(*id, record.clone());
+        }
+    }
+
+    fn remove(&mut self, id: u32) {
+        if let Some((run, index)) = self.run_slot(id) {
+            self.remove_slot(run, index);
+        }
+        self.sparse.remove(&id);
+    }
+
+    fn remove_slot(&mut self, run_index: usize, index: usize) {
+        let run = &mut self.runs_mut()[run_index];
+        let removed = match &mut run.records {
+            PreKeyRecords::Slices(records) => records[index].take().is_some(),
+            PreKeyRecords::Packed(records) => records.remove(index),
+        };
+        run.occupied -= u32::from(removed);
+        if run.occupied == 0 {
+            match self.runs.as_deref_mut() {
+                Some(root @ PreKeyRuns::Multiple(_)) => {
+                    if let PreKeyRuns::Multiple(runs) = root {
+                        runs.remove(run_index);
+                        if runs.len() == 1
+                            && let Some(remaining) = runs.pop()
+                        {
+                            *root = PreKeyRuns::Single(remaining);
+                        }
+                    }
+                }
+                _ => self.runs = None,
+            }
+        } else if removed
+            && let PreKeyRecords::Packed(records) = &mut run.records
+            && run.occupied as usize == records.len() / 8
+        {
+            // A packed run only loses entries, so it crosses this threshold once.
+            records.compact_sparse_payload();
+        }
+    }
+
+    fn max_id(&self) -> u32 {
+        let dense = self.runs().last().and_then(|run| {
+            let index = match &run.records {
+                PreKeyRecords::Slices(records) => records.iter().rposition(Option::is_some),
+                PreKeyRecords::Packed(records) => records.last_present(),
+            };
+            index.map(|i| run.first + i as u32)
+        });
+        self.sparse.keys().copied().chain(dense).max().unwrap_or(0)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        table_bytes(&self.sparse)
+            + self.sparse.values().map(Bytes::len).sum::<usize>()
+            + self.runs.as_deref().map_or(0, |runs| {
+                size_of::<PreKeyRuns>()
+                    + match runs {
+                        PreKeyRuns::Multiple(runs) => runs.capacity() * size_of::<PreKeyRun>(),
+                        PreKeyRuns::Single(_) => 0,
+                    }
+            })
+            + self
+                .runs()
+                .iter()
+                .map(|run| match &run.records {
+                    PreKeyRecords::Slices(records) => {
+                        size_of_val(records.as_ref())
+                            + records.iter().flatten().map(Bytes::len).sum::<usize>()
+                    }
+                    PreKeyRecords::Packed(records) => records.heap_bytes(),
+                })
+                .sum::<usize>()
+    }
 }
 
 /// Key for the mutation-MAC store: `(collection_name, index_mac)`.
@@ -104,11 +374,16 @@ impl Equivalent<BaseKeyKey> for BaseKeyKeyRef<'_> {
 /// Stored msg-secret value: `(secret_bytes, expires_at_secs, message_ts_secs)`.
 type MsgSecretRow = (MessageSecretBytes, i64, i64);
 
+#[cfg(target_pointer_width = "64")]
+type MsgIdStorage = wacore_binary::CompactString;
+#[cfg(not(target_pointer_width = "64"))]
+type MsgIdStorage = Arc<str>;
+
 #[derive(Eq, Hash, PartialEq)]
 struct MsgSecretKey {
     chat: Arc<str>,
     sender: Arc<str>,
-    msg_id: Arc<str>,
+    msg_id: MsgIdStorage,
 }
 
 #[derive(Hash)]
@@ -122,7 +397,7 @@ impl Equivalent<MsgSecretKey> for MsgSecretKeyRef<'_> {
     fn equivalent(&self, key: &MsgSecretKey) -> bool {
         self.chat == key.chat.as_ref()
             && self.sender == key.sender.as_ref()
-            && self.msg_id == key.msg_id.as_ref()
+            && self.msg_id == AsRef::<str>::as_ref(&key.msg_id)
     }
 }
 
@@ -138,7 +413,7 @@ type MsgSecretMap = HbHashMap<MsgSecretKey, MsgSecretRow, RandomState>;
 #[derive(Eq, PartialEq)]
 struct MsgGroupKey {
     chat: Arc<str>,
-    msg_id: Arc<str>,
+    msg_id: MsgIdStorage,
 }
 
 impl Hash for MsgGroupKey {
@@ -160,26 +435,81 @@ impl Hash for MsgGroupKeyRef<'_> {
 
 impl Equivalent<MsgGroupKey> for MsgGroupKeyRef<'_> {
     fn equivalent(&self, key: &MsgGroupKey) -> bool {
-        self.chat == key.chat.as_ref() && self.msg_id == key.msg_id.as_ref()
+        self.chat == key.chat.as_ref() && self.msg_id == AsRef::<str>::as_ref(&key.msg_id)
+    }
+}
+
+#[derive(Default)]
+struct InMemoryLabelProjection {
+    /// Materialized `label_edit` definitions from `regular`.
+    chat_labels: HashMap<String, ChatLabel>,
+    /// Materialized `(label_id, chat_jid) -> action_timestamp_ms` from `regular`.
+    chat_label_memberships: HashMap<(String, String), Option<i64>>,
+    /// `(version, complete)` for the materialized `regular` label projection.
+    sync_state: Option<(u64, bool)>,
+}
+
+#[derive(Default)]
+struct InMemoryMessageSecrets {
+    rows: MsgSecretMap,
+    // Next length at which an eviction scan can find enough expiring rows.
+    rescan_at: usize,
+    // Ordinary secret writes should never allocate the WASA table header.
+    #[allow(clippy::box_collection)]
+    wasa_roots: Option<Box<HashMap<String, WasaRootState>>>,
+}
+
+impl InMemoryMessageSecrets {
+    fn active_wasa_secret(&self, bot_jid: &str, state: &WasaRootState) -> Option<MessageSecret> {
+        let active = state.active.as_ref()?;
+        self.rows
+            .get(&MsgSecretKeyRef {
+                chat: bot_jid,
+                sender: &active.sender_jid,
+                msg_id: &active.root_id,
+            })
+            .map(|(bytes, _, _)| MessageSecret::from_bytes(*bytes))
     }
 }
 
 /// Inner state protected by the mutex.
 #[derive(Default)]
+struct InMemoryKyberState {
+    keys: HashMap<u32, KyberPreKeyRow>,
+    next_id: u32,
+    migrated: bool,
+    set_plan: Option<KyberSetPlan>,
+    /// Whether the SQLite kyber_state row would exist. A reservation or
+    /// setting migration creates it (and wrapping next_id back to zero
+    /// does not remove it); storing and removing the only key does not.
+    /// The mobile-init guard reads this instead of the counter value.
+    state_row: bool,
+}
+
+#[derive(Default)]
 struct InMemoryState {
     // --- Signal ---
     identities: HashMap<String, [u8; 32]>,
     sessions: HashMap<String, Bytes>,
-    prekeys: HashMap<u32, PreKeyEntry>,
-    signed_prekeys: HashMap<u32, Vec<u8>>,
+    prekeys: PreKeyTable,
+    // A device holds one or two signed prekeys (the current one and the one
+    // being rotated out), so a Vec scanned by id is enough. It is 24 B
+    // smaller than a HashMap, which pays for `kyber` below and keeps
+    // `InMemoryState` from growing.
+    signed_prekeys: Vec<(u32, Vec<u8>)>,
     sender_keys: HashMap<String, Vec<u8>>,
+    /// Boxed so a client that never uploads Kyber keys pays one pointer.
+    kyber: Option<Box<InMemoryKyberState>>,
 
     // --- AppSync ---
     sync_keys: HashMap<Vec<u8>, AppStateSyncKey>,
-    latest_sync_key_id: Option<Vec<u8>>,
+    // Box<[u8]> is 16B vs Vec's 24B so adding `labels: Option<Box<...>>` (8B) keeps
+    // `InMemoryState` at zero net size growth for sessions without label state.
+    latest_sync_key_id: Option<Box<[u8]>>,
     versions: HashMap<String, HashState>,
     /// Raw value MACs indexed by [`MutationMacKey`].
     mutation_macs: MutationMacMap,
+    labels: Option<Box<InMemoryLabelProjection>>,
 
     // --- Protocol ---
     /// Unified per-device sender key tracking: group_jid -> (device_jid -> has_key)
@@ -197,19 +527,22 @@ struct InMemoryState {
     tc_tokens: HashMap<String, TcTokenEntry>,
     sent_messages: HashMap<SentMessageKey, SentMessageEntry>,
     /// Pending inbound durability buffer keyed by (chat, sender, id).
-    pending_inbound: HashMap<(String, String, String), PendingInboundEntry>,
+    pending_inbound: HbHashMap<PendingInboundOwnedKey, PendingInboundEntry, RandomState>,
 
     // --- MsgSecret ---
     /// `expires_at = 0` means never expire; `message_ts = 0` means the parent
     /// event time is unknown. The keepalive cleanup prunes expired rows.
-    msg_secrets: MsgSecretMap,
-    /// Map length at which `trim_msg_secrets` is next allowed to do its O(n)
-    /// evictable-row scan. Purely an optimisation: a stale value can only cause
-    /// an extra scan, never a missed eviction.
-    msg_secrets_rescan_at: usize,
+    message_secrets: Option<Box<InMemoryMessageSecrets>>,
 
     // --- Device ---
     device: Option<Device>,
+}
+
+#[cfg(test)]
+impl InMemoryState {
+    fn msg_secrets(&self) -> &MsgSecretMap {
+        &self.message_secrets.as_deref().unwrap().rows
+    }
 }
 
 /// Hard cap on retained sent messages, bounding memory regardless of the
@@ -260,6 +593,15 @@ pub struct InMemoryBackend {
     /// per-call bookkeeping.
     #[cfg(any(test, feature = "test-util"))]
     session_batch_writes: AtomicU32,
+    /// Counts of single vs batch identity writes, for the batch
+    /// persistence tests in this crate. `cfg(test)` only, unlike the
+    /// `test-util` hooks around it: nothing outside wacore's own tests
+    /// reads them, and a retained counter in the bench harness build
+    /// would cost Connected-retention bytes for no signal.
+    #[cfg(test)]
+    identity_single_writes: AtomicU32,
+    #[cfg(test)]
+    identity_batch_writes: AtomicU32,
     /// Count of `put_sender_keys_batch` calls. Test hook for sender-key lease
     /// boundaries; absent from normal builds.
     #[cfg(any(test, feature = "test-util"))]
@@ -288,6 +630,70 @@ pub struct InMemoryBackend {
 }
 
 impl InMemoryBackend {
+    async fn insert_sent_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        payload: &[u8],
+        timestamp: i64,
+    ) -> Result<()> {
+        let mut s = self.state.lock().await;
+
+        // Memory bound only: when the map hits the cap, drop the oldest entries
+        // (by timestamp) down to 3/4 of it so this scan amortizes across many
+        // inserts. Time-based pruning is the caller's keepalive sweep.
+        //
+        // Only the timestamps are collected: cloning every key to sort them
+        // allocated two Strings per retained entry on each eviction (4096 keys
+        // per 1024 inserts under load) while holding the state lock, which
+        // showed up both as per-message churn and as a latency spike.
+        // `select_nth_unstable` finds the cutoff in O(n) without ordering the
+        // rest, then two passes apply it: everything strictly older goes, and
+        // the cutoff's own bucket tops the removal up to the exact count. The
+        // split is what keeps the policy oldest-first, since map iteration
+        // order is arbitrary and a single pass could evict an entry AT the
+        // cutoff while keeping one below it. The exact count matters because a
+        // flood puts every entry in the same second: with one bucket for the
+        // whole map, dropping all of "timestamp <= cutoff" would clear it.
+        if s.sent_messages.len() >= MAX_SENT_MESSAGES {
+            let target = MAX_SENT_MESSAGES * 3 / 4;
+            let drop_count = s.sent_messages.len().saturating_sub(target);
+            if drop_count > 0 {
+                let mut ages: Vec<i64> = s.sent_messages.values().map(|e| e.timestamp).collect();
+                let (_, &mut cutoff, _) = ages.select_nth_unstable(drop_count - 1);
+                let mut removed = 0usize;
+                s.sent_messages.retain(|_, e| {
+                    if e.timestamp < cutoff {
+                        removed += 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                let mut remaining = drop_count.saturating_sub(removed);
+                if remaining > 0 {
+                    s.sent_messages.retain(|_, e| {
+                        if remaining > 0 && e.timestamp == cutoff {
+                            remaining -= 1;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+        }
+
+        s.sent_messages.insert(
+            (chat_jid.to_string(), message_id.to_string()),
+            SentMessageEntry {
+                payload: payload.to_vec(),
+                timestamp,
+            },
+        );
+        Ok(())
+    }
+
     #[cfg(feature = "instance-clock")]
     pub fn with_clock(mut self, clock: Arc<dyn crate::time::Clock>) -> Self {
         self.clock = Some(clock);
@@ -360,6 +766,10 @@ impl InMemoryBackend {
             next_device_id: AtomicI32::new(1),
             #[cfg(any(test, feature = "test-util"))]
             session_batch_writes: AtomicU32::new(0),
+            #[cfg(test)]
+            identity_single_writes: AtomicU32::new(0),
+            #[cfg(test)]
+            identity_batch_writes: AtomicU32::new(0),
             #[cfg(any(test, feature = "test-util"))]
             sender_key_batch_writes: AtomicU32::new(0),
             #[cfg(any(test, feature = "test-util"))]
@@ -380,6 +790,18 @@ impl InMemoryBackend {
     #[cfg(any(test, feature = "test-util"))]
     pub fn session_batch_write_count(&self) -> u32 {
         self.session_batch_writes.load(Ordering::Relaxed)
+    }
+
+    /// Number of `put_identity` calls since construction.
+    #[cfg(test)]
+    pub fn identity_single_write_count(&self) -> u32 {
+        self.identity_single_writes.load(Ordering::Relaxed)
+    }
+
+    /// Number of `put_identities_batch` calls since construction.
+    #[cfg(test)]
+    pub fn identity_batch_write_count(&self) -> u32 {
+        self.identity_batch_writes.load(Ordering::Relaxed)
     }
 
     /// Number of `put_sender_keys_batch` attempts since construction, including
@@ -452,6 +874,8 @@ impl Default for InMemoryBackend {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl SignalStore for InMemoryBackend {
     async fn put_identity(&self, address: &str, key: [u8; 32]) -> Result<()> {
+        #[cfg(test)]
+        self.identity_single_writes.fetch_add(1, Ordering::Relaxed);
         self.state
             .lock()
             .await
@@ -460,8 +884,37 @@ impl SignalStore for InMemoryBackend {
         Ok(())
     }
 
+    /// One lock acquisition for the whole batch instead of one per anchor.
+    async fn put_identities_batch(&self, identities: &[(Arc<str>, [u8; 32])]) -> Result<()> {
+        #[cfg(test)]
+        self.identity_batch_writes.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.state.lock().await;
+        for (address, key) in identities {
+            state.identities.insert(address.to_string(), *key);
+        }
+        Ok(())
+    }
+
     async fn load_identity(&self, address: &str) -> Result<Option<[u8; 32]>> {
         Ok(self.state.lock().await.identities.get(address).copied())
+    }
+
+    async fn load_identities_batch(
+        &self,
+        addresses: &[Arc<str>],
+    ) -> Result<Option<Vec<(Arc<str>, [u8; 32])>>> {
+        let state = self.state.lock().await;
+        Ok(Some(
+            addresses
+                .iter()
+                .filter_map(|address| {
+                    state
+                        .identities
+                        .get(address.as_ref())
+                        .map(|key| (address.clone(), *key))
+                })
+                .collect(),
+        ))
     }
 
     async fn delete_identity(&self, address: &str) -> Result<()> {
@@ -526,6 +979,37 @@ impl SignalStore for InMemoryBackend {
         Ok(())
     }
 
+    fn supports_atomic_kyber_retirement(&self) -> bool {
+        true
+    }
+
+    async fn put_sessions_and_retire_kyber_prekeys(
+        &self,
+        sessions: &[(Arc<str>, Bytes)],
+        consumed: &[u32],
+    ) -> Result<()> {
+        #[cfg(any(test, feature = "test-util"))]
+        if self.fail_session_writes.load(Ordering::Relaxed)
+            || self.fail_session_after.load(Ordering::Relaxed) < sessions.len()
+        {
+            return Err(crate::store::error::StoreError::Io(std::io::Error::other(
+                "atomic session and Kyber write failing (test hook)",
+            )));
+        }
+        let mut state = self.state.lock().await;
+        for (address, session) in sessions {
+            state.sessions.insert(address.to_string(), session.clone());
+        }
+        if let Some(kyber) = state.kyber.as_mut() {
+            for id in consumed {
+                if kyber.keys.get(id).is_some_and(|key| !key.last_resort) {
+                    kyber.keys.remove(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     async fn has_session(&self, address: &str) -> Result<bool> {
         Ok(self.state.lock().await.sessions.contains_key(address))
     }
@@ -569,12 +1053,11 @@ impl SignalStore for InMemoryBackend {
     }
 
     async fn store_prekey(&self, id: u32, record: &[u8], _uploaded: bool) -> Result<()> {
-        self.state.lock().await.prekeys.insert(
-            id,
-            PreKeyEntry {
-                record: Bytes::copy_from_slice(record),
-            },
-        );
+        self.state
+            .lock()
+            .await
+            .prekeys
+            .insert(id, Bytes::copy_from_slice(record));
         Ok(())
     }
 
@@ -586,94 +1069,45 @@ impl SignalStore for InMemoryBackend {
     }
 
     async fn store_prekeys_batch(&self, keys: &[(u32, Bytes)], _uploaded: bool) -> Result<()> {
-        let mut state = self.state.lock().await;
-        // Growing one insert at a time allocates and copies a whole table per
-        // rehash, and a connect-sized batch arriving at an empty map crosses
-        // the load factor eight times. The batch length is known, so the table
-        // can reach its final size in one allocation instead.
-        //
-        // Two things stop that reservation from over-growing a table, because a
-        // table grown for rows that were never added does not shrink back and
-        // this is meant to cost no retained bytes:
-        //
-        // 1. Subtract the rows already stored. A batch may legally overwrite
-        //    ids, and no batch can overwrite more rows than exist, so
-        //    `keys.len() - len()` is the floor on how many ids must be new.
-        // 2. Only reserve at all when the batch is strictly ascending, which
-        //    proves its ids are distinct. Without that, 812 entries sharing one
-        //    id would reserve a 1024-bucket table to hold a single row. Testing
-        //    the order costs one pass of integer compares and no allocation;
-        //    deduplicating properly would need a set, whose own allocation and
-        //    812 hashes cost more than the eight allocations being saved.
-        //
-        // Both are one-sided: they can only under-reserve and fall back to
-        // incremental growth, never inflate the resident table. The connect path
-        // satisfies both — the map is empty and `upload_pre_keys_pass` emits
-        // `gen_start + i`, so the whole batch is reserved and gets the full win.
-        //
-        // This does NOT shrink the table that stays resident: the final
-        // capacity is the same either way, so it buys allocator traffic and
-        // in-call headroom, not retained bytes.
-        let ascending = keys.windows(2).all(|pair| pair[0].0 < pair[1].0);
-        if ascending {
-            let at_least_new = keys.len().saturating_sub(state.prekeys.len());
-            state.prekeys.reserve(at_least_new);
-        }
-        for (id, record) in keys {
-            state.prekeys.insert(
-                *id,
-                PreKeyEntry {
-                    record: record.clone(),
-                },
-            );
-        }
+        self.state.lock().await.prekeys.insert_batch(keys);
+        Ok(())
+    }
+
+    async fn store_packed_prekeys(&self, keys: PackedPreKeys, _uploaded: bool) -> Result<()> {
+        self.state.lock().await.prekeys.insert_packed(keys);
         Ok(())
     }
 
     async fn load_prekey(&self, id: u32) -> Result<Option<Bytes>> {
-        Ok(self
-            .state
-            .lock()
-            .await
-            .prekeys
-            .get(&id)
-            .map(|e| e.record.clone()))
+        Ok(self.state.lock().await.prekeys.get(id))
     }
 
     async fn load_prekeys_batch(&self, ids: &[u32]) -> Result<Vec<(u32, Bytes)>> {
         let state = self.state.lock().await;
         let mut result = Vec::with_capacity(ids.len());
         for &id in ids {
-            if let Some(entry) = state.prekeys.get(&id) {
-                result.push((id, entry.record.clone()));
+            if let Some(entry) = state.prekeys.get(id) {
+                result.push((id, entry));
             }
         }
         Ok(result)
     }
 
     async fn remove_prekey(&self, id: u32) -> Result<()> {
-        self.state.lock().await.prekeys.remove(&id);
+        self.state.lock().await.prekeys.remove(id);
         Ok(())
     }
 
     async fn get_max_prekey_id(&self) -> Result<u32> {
-        Ok(self
-            .state
-            .lock()
-            .await
-            .prekeys
-            .keys()
-            .copied()
-            .max()
-            .unwrap_or(0))
+        Ok(self.state.lock().await.prekeys.max_id())
     }
 
     async fn store_signed_prekey(&self, id: u32, record: &[u8]) -> Result<()> {
-        self.state
-            .lock()
-            .await
-            .signed_prekeys
-            .insert(id, record.to_vec());
+        let mut state = self.state.lock().await;
+        match state.signed_prekeys.iter_mut().find(|(key, _)| *key == id) {
+            Some((_, stored)) => *stored = record.to_vec(),
+            None => state.signed_prekeys.push((id, record.to_vec())),
+        }
         Ok(())
     }
 
@@ -692,22 +1126,26 @@ impl SignalStore for InMemoryBackend {
                 gate.wait().await;
             }
         }
-        Ok(self.state.lock().await.signed_prekeys.get(&id).cloned())
-    }
-
-    async fn load_all_signed_prekeys(&self) -> Result<Vec<(u32, Vec<u8>)>> {
         Ok(self
             .state
             .lock()
             .await
             .signed_prekeys
             .iter()
-            .map(|(id, rec)| (*id, rec.clone()))
-            .collect())
+            .find(|(key, _)| *key == id)
+            .map(|(_, record)| record.clone()))
+    }
+
+    async fn load_all_signed_prekeys(&self) -> Result<Vec<(u32, Vec<u8>)>> {
+        Ok(self.state.lock().await.signed_prekeys.clone())
     }
 
     async fn remove_signed_prekey(&self, id: u32) -> Result<()> {
-        self.state.lock().await.signed_prekeys.remove(&id);
+        self.state
+            .lock()
+            .await
+            .signed_prekeys
+            .retain(|(key, _)| *key != id);
         Ok(())
     }
 
@@ -765,11 +1203,242 @@ impl SignalStore for InMemoryBackend {
         self.state.lock().await.sender_keys.remove(address);
         Ok(())
     }
+
+    fn supports_kyber_prekeys(&self) -> bool {
+        true
+    }
+
+    async fn store_kyber_prekeys(&self, keys: &[KyberPreKeyRow]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let conflict = |id: u32| {
+            crate::store::error::StoreError::Io(std::io::Error::other(format!(
+                "kyber prekey id {id} is still in use"
+            )))
+        };
+        // Check every key, against the store and against the rest of the
+        // batch, before inserting any, so a conflict stores nothing. SQLite
+        // rejects the same batch through its transaction.
+        let mut incoming = HashMap::<u32, &Bytes>::with_capacity(keys.len());
+        for key in keys {
+            if let Some(previous) = incoming.insert(key.id, &key.record)
+                && previous != &key.record
+            {
+                return Err(conflict(key.id));
+            }
+        }
+        let mut state = self.state.lock().await;
+        let kyber = state.kyber.get_or_insert_with(Default::default);
+        for key in keys {
+            if let Some(existing) = kyber.keys.get(&key.id)
+                && existing.record != key.record
+            {
+                return Err(conflict(key.id));
+            }
+        }
+        for key in keys {
+            kyber.keys.entry(key.id).or_insert_with(|| KyberPreKeyRow {
+                uploaded: false,
+                ..key.clone()
+            });
+        }
+        Ok(())
+    }
+
+    async fn load_kyber_prekey(&self, id: u32) -> Result<Option<KyberPreKeyRow>> {
+        let state = self.state.lock().await;
+        Ok(state.kyber.as_ref().and_then(|k| k.keys.get(&id).cloned()))
+    }
+
+    async fn mark_kyber_prekeys_uploaded(&self, ids: &[u32]) -> Result<()> {
+        let mut state = self.state.lock().await;
+        if let Some(kyber) = state.kyber.as_mut() {
+            for id in ids {
+                if let Some(key) = kyber.keys.get_mut(id) {
+                    key.uploaded = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn remove_kyber_prekeys(&self, ids: &[u32]) -> Result<()> {
+        let mut state = self.state.lock().await;
+        if let Some(kyber) = state.kyber.as_mut() {
+            for id in ids {
+                kyber.keys.remove(id);
+            }
+        }
+        Ok(())
+    }
+
+    async fn load_latest_kyber_last_resort(
+        &self,
+        uploaded: bool,
+    ) -> Result<Option<KyberPreKeyRow>> {
+        let state = self.state.lock().await;
+        Ok(state.kyber.as_ref().and_then(|kyber| {
+            kyber
+                .keys
+                .values()
+                .filter(|key| key.last_resort && key.uploaded == uploaded)
+                .max_by_key(|key| (key.created_at_ms, key.id))
+                .cloned()
+        }))
+    }
+
+    async fn reserve_kyber_prekey_ids(&self, count: u32) -> Result<u32> {
+        let limit = wacore_libsignal::protocol::KYBER_PRE_KEY_ID_LIMIT;
+        if count == 0 || count >= limit {
+            return Err(crate::store::error::StoreError::Io(std::io::Error::other(
+                format!("invalid kyber prekey reservation size {count}"),
+            )));
+        }
+        let mut state = self.state.lock().await;
+        let kyber = state.kyber.get_or_insert_with(Default::default);
+        kyber.state_row = true;
+        let start = if kyber.next_id == 0 { 1 } else { kyber.next_id };
+        kyber.next_id = (start + count) % limit;
+        Ok(start)
+    }
+
+    async fn load_kyber_set_plan(&self) -> Result<Option<KyberSetPlan>> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .kyber
+            .as_ref()
+            .and_then(|kyber| kyber.set_plan))
+    }
+
+    async fn set_kyber_set_plan(&self, plan: Option<KyberSetPlan>) -> Result<()> {
+        let mut state = self.state.lock().await;
+        match plan {
+            Some(plan) => {
+                // The SQLite update requires the reservation's state row
+                // and creates nothing without it. Mirror that here: a
+                // key-only box is not a row either.
+                match state.kyber.as_mut() {
+                    Some(kyber) if kyber.state_row => {
+                        kyber.set_plan = Some(plan);
+                        Ok(())
+                    }
+                    _ => Err(crate::store::error::StoreError::Io(std::io::Error::from(
+                        std::io::ErrorKind::NotFound,
+                    ))),
+                }
+            }
+            None => {
+                if let Some(kyber) = state.kyber.as_mut() {
+                    kyber.set_plan = None;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    async fn load_pq_migrated(&self) -> Result<bool> {
+        let state = self.state.lock().await;
+        Ok(state.kyber.as_ref().is_some_and(|kyber| kyber.migrated))
+    }
+
+    async fn set_pq_migrated(&self, migrated: bool) -> Result<()> {
+        let mut state = self.state.lock().await;
+        // Every classic SET clears the flag; a store that never held Kyber
+        // state needs no allocation to record "not migrated".
+        match state.kyber.as_mut() {
+            Some(kyber) => {
+                kyber.migrated = migrated;
+                kyber.set_plan = None;
+                if migrated {
+                    kyber.state_row = true;
+                }
+            }
+            None if migrated => {
+                state.kyber = Some(Box::new(InMemoryKyberState {
+                    migrated,
+                    state_row: true,
+                    ..Default::default()
+                }));
+            }
+            None => {}
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
 // AppSyncStore
 // ---------------------------------------------------------------------------
+
+fn apply_in_memory_label_commit(
+    s: &mut InMemoryState,
+    name: &str,
+    state: &HashState,
+    prev_version: Option<&HashState>,
+    commit: Option<LabelCommit<'_>>,
+) {
+    let Some(commit) = commit else {
+        return;
+    };
+    if name != crate::appstate::schemas::WAPatchName::Regular.as_str() {
+        return;
+    }
+    let fresh_genesis =
+        prev_version.is_none_or(|prev| prev.version == 0 && prev.hash == [0u8; 128]);
+    if commit.replace || fresh_genesis {
+        if let Some(proj) = s.labels.as_deref_mut() {
+            proj.chat_labels.clear();
+            proj.chat_label_memberships.clear();
+            proj.sync_state = None;
+        }
+    } else if s
+        .labels
+        .as_deref()
+        .and_then(|proj| proj.sync_state.map(|(version, _)| version))
+        != prev_version.map(|prev| prev.version)
+    {
+        s.labels = None;
+        return;
+    }
+    let proj = s
+        .labels
+        .get_or_insert_with(|| Box::new(InMemoryLabelProjection::default()));
+    for op in commit.ops {
+        match op {
+            LabelMutationOp::UpsertLabel(label) => {
+                let mut merged = label.clone();
+                if merged.order_index.is_none()
+                    && let Some(prev) = proj.chat_labels.get(&merged.id)
+                {
+                    merged.order_index = prev.order_index;
+                }
+                proj.chat_labels.insert(merged.id.clone(), merged);
+            }
+            LabelMutationOp::DeleteLabel { label_id } => {
+                proj.chat_labels.remove(label_id);
+                proj.chat_label_memberships
+                    .retain(|(lid, _), _| lid != label_id);
+            }
+            LabelMutationOp::UpsertMembership(membership) => {
+                proj.chat_label_memberships.insert(
+                    (membership.label_id.clone(), membership.chat_jid.to_string()),
+                    membership.action_timestamp_ms,
+                );
+            }
+            LabelMutationOp::RemoveMembership { label_id, chat_jid } => {
+                proj.chat_label_memberships
+                    .remove(&(label_id.clone(), chat_jid.to_string()));
+            }
+        }
+    }
+    proj.sync_state = Some((
+        state.version,
+        state.bootstrapped && !state.mac_mismatch_fatal,
+    ));
+}
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -781,7 +1450,7 @@ impl AppSyncStore for InMemoryBackend {
     async fn set_sync_key(&self, key_id: &[u8], key: AppStateSyncKey) -> Result<()> {
         let mut s = self.state.lock().await;
         s.sync_keys.insert(key_id.to_vec(), key);
-        s.latest_sync_key_id = Some(key_id.to_vec());
+        s.latest_sync_key_id = Some(Box::from(key_id));
         Ok(())
     }
 
@@ -790,7 +1459,11 @@ impl AppSyncStore for InMemoryBackend {
     }
 
     async fn delete_version(&self, name: &str) -> Result<()> {
-        self.state.lock().await.versions.remove(name);
+        let mut s = self.state.lock().await;
+        s.versions.remove(name);
+        if name == crate::appstate::schemas::WAPatchName::Regular.as_str() {
+            s.labels = None;
+        }
         Ok(())
     }
 
@@ -855,7 +1528,40 @@ impl AppSyncStore for InMemoryBackend {
         removed_index_macs: &[Vec<u8>],
         added: &[AppStateMutationMAC],
     ) -> Result<()> {
+        self.commit_patch_with_labels(name, state, removed_index_macs, added, None)
+            .await
+    }
+
+    async fn clear_mutation_macs(&self, name: &str) -> Result<()> {
+        self.state
+            .lock()
+            .await
+            .mutation_macs
+            .retain(|k, _| k.collection.as_ref() != name);
+        Ok(())
+    }
+
+    async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .latest_sync_key_id
+            .as_deref()
+            .map(<[u8]>::to_vec))
+    }
+
+    async fn commit_patch_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        removed_index_macs: &[Vec<u8>],
+        added: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
         let mut s = self.state.lock().await;
+        let prev = s.versions.get(name).cloned();
+        apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
         s.versions.insert(name.to_string(), state);
         for index_mac in removed_index_macs {
             s.mutation_macs.remove(&MutationMacKeyRef {
@@ -875,17 +1581,87 @@ impl AppSyncStore for InMemoryBackend {
         Ok(())
     }
 
-    async fn clear_mutation_macs(&self, name: &str) -> Result<()> {
-        self.state
-            .lock()
-            .await
-            .mutation_macs
-            .retain(|k, _| k.collection.as_ref() != name);
+    async fn commit_snapshot_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        mutation_macs: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
+        let mut s = self.state.lock().await;
+        let prev = s.versions.get(name).cloned();
+        s.mutation_macs.retain(|k, _| k.collection.as_ref() != name);
+        for m in mutation_macs {
+            s.mutation_macs.insert(
+                MutationMacKey {
+                    collection: name.into(),
+                    index_mac: m.index_mac.as_slice().into(),
+                },
+                m.value_mac.as_slice().into(),
+            );
+        }
+        if label_commit.is_none() && name == crate::appstate::schemas::WAPatchName::Regular.as_str()
+        {
+            s.labels = None;
+        } else {
+            apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
+        }
+        s.versions.insert(name.to_string(), state);
         Ok(())
     }
 
-    async fn get_latest_sync_key_id(&self) -> Result<Option<Vec<u8>>> {
-        Ok(self.state.lock().await.latest_sync_key_id.clone())
+    async fn set_version_with_labels(
+        &self,
+        name: &str,
+        state: HashState,
+        label_commit: Option<LabelCommit<'_>>,
+    ) -> Result<()> {
+        let mut s = self.state.lock().await;
+        let prev = s.versions.get(name).cloned();
+        apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
+        s.versions.insert(name.to_string(), state);
+        Ok(())
+    }
+
+    async fn read_chat_labels(&self) -> Result<ChatLabelsView> {
+        self.read_chat_labels_filtered(true).await
+    }
+
+    async fn read_all_chat_labels(&self) -> Result<ChatLabelsView> {
+        self.read_chat_labels_filtered(false).await
+    }
+}
+
+impl InMemoryBackend {
+    async fn read_chat_labels_filtered(&self, custom_only: bool) -> Result<ChatLabelsView> {
+        let s = self.state.lock().await;
+        let Some(proj) = s.labels.as_deref() else {
+            return Ok(ChatLabelsView::uninitialized());
+        };
+        let hash_state = s
+            .versions
+            .get(crate::appstate::schemas::WAPatchName::Regular.as_str());
+        let raw_labels: Vec<ChatLabel> = proj.chat_labels.values().cloned().collect();
+        let raw_memberships: Vec<(String, String, Option<i64>)> = proj
+            .chat_label_memberships
+            .iter()
+            .map(|((label_id, chat_jid), ts)| (label_id.clone(), chat_jid.clone(), *ts))
+            .collect();
+        if custom_only {
+            Ok(build_chat_labels_view(
+                hash_state,
+                proj.sync_state,
+                raw_labels,
+                raw_memberships,
+            ))
+        } else {
+            Ok(build_all_chat_labels_view(
+                hash_state,
+                proj.sync_state,
+                raw_labels,
+                raw_memberships,
+            ))
+        }
     }
 }
 
@@ -1193,62 +1969,24 @@ impl ProtocolStore for InMemoryBackend {
         message_id: &str,
         payload: &[u8],
     ) -> Result<()> {
-        let now = self.wall_time_secs();
-        let mut s = self.state.lock().await;
+        self.insert_sent_message(chat_jid, message_id, payload, self.wall_time_secs())
+            .await
+    }
 
-        // Memory bound only: when the map hits the cap, drop the oldest entries
-        // (by timestamp) down to 3/4 of it so this scan amortizes across many
-        // inserts. Time-based pruning is the caller's keepalive sweep.
-        //
-        // Only the timestamps are collected: cloning every key to sort them
-        // allocated two Strings per retained entry on each eviction (4096 keys
-        // per 1024 inserts under load) while holding the state lock, which
-        // showed up both as per-message churn and as a latency spike.
-        // `select_nth_unstable` finds the cutoff in O(n) without ordering the
-        // rest, then two passes apply it: everything strictly older goes, and
-        // the cutoff's own bucket tops the removal up to the exact count. The
-        // split is what keeps the policy oldest-first, since map iteration
-        // order is arbitrary and a single pass could evict an entry AT the
-        // cutoff while keeping one below it. The exact count matters because a
-        // flood puts every entry in the same second: with one bucket for the
-        // whole map, dropping all of "timestamp <= cutoff" would clear it.
-        if s.sent_messages.len() >= MAX_SENT_MESSAGES {
-            let target = MAX_SENT_MESSAGES * 3 / 4;
-            let drop_count = s.sent_messages.len().saturating_sub(target);
-            if drop_count > 0 {
-                let mut ages: Vec<i64> = s.sent_messages.values().map(|e| e.timestamp).collect();
-                let (_, &mut cutoff, _) = ages.select_nth_unstable(drop_count - 1);
-                let mut removed = 0usize;
-                s.sent_messages.retain(|_, e| {
-                    if e.timestamp < cutoff {
-                        removed += 1;
-                        false
-                    } else {
-                        true
-                    }
-                });
-                let mut remaining = drop_count.saturating_sub(removed);
-                if remaining > 0 {
-                    s.sent_messages.retain(|_, e| {
-                        if remaining > 0 && e.timestamp == cutoff {
-                            remaining -= 1;
-                            false
-                        } else {
-                            true
-                        }
-                    });
-                }
-            }
-        }
-
-        s.sent_messages.insert(
-            (chat_jid.to_string(), message_id.to_string()),
-            SentMessageEntry {
-                payload: payload.to_vec(),
-                timestamp: now,
-            },
-        );
-        Ok(())
+    async fn store_scheduled_sent_message(
+        &self,
+        chat_jid: &str,
+        message_id: &str,
+        payload: &[u8],
+        scheduled_at: i64,
+    ) -> Result<()> {
+        self.insert_sent_message(
+            chat_jid,
+            message_id,
+            payload,
+            self.wall_time_secs().max(scheduled_at),
+        )
+        .await
     }
 
     async fn get_sent_message(&self, chat_jid: &str, message_id: &str) -> Result<Option<Vec<u8>>> {
@@ -1304,7 +2042,7 @@ impl ProtocolStore for InMemoryBackend {
         sender: &str,
         id: &str,
     ) -> Result<Option<Vec<u8>>> {
-        let key = (chat.to_string(), sender.to_string(), id.to_string());
+        let key = PendingInboundKey { chat, sender, id };
         Ok(self
             .state
             .lock()
@@ -1315,7 +2053,7 @@ impl ProtocolStore for InMemoryBackend {
     }
 
     async fn delete_pending_inbound(&self, chat: &str, sender: &str, id: &str) -> Result<()> {
-        let key = (chat.to_string(), sender.to_string(), id.to_string());
+        let key = PendingInboundKey { chat, sender, id };
         self.state.lock().await.pending_inbound.remove(&key);
         Ok(())
     }
@@ -1326,11 +2064,6 @@ impl ProtocolStore for InMemoryBackend {
         max_bytes: usize,
         lease: PendingInboundLease,
     ) -> Result<Option<PendingInboundRecord>> {
-        let key = (
-            key.chat.to_owned(),
-            key.sender.to_owned(),
-            key.id.to_owned(),
-        );
         let state = self.state.lock().await;
         state
             .pending_inbound
@@ -1360,7 +2093,10 @@ impl ProtocolStore for InMemoryBackend {
         };
         let entry = state
             .pending_inbound
-            .get(&(key.chat.to_owned(), sender.clone(), key.id.to_owned()))
+            .get(&PendingInboundKey {
+                sender: &sender,
+                ..key
+            })
             .ok_or_else(|| {
                 crate::store::error::StoreError::Validation(
                     "pending group row disappeared under owner".into(),
@@ -1381,15 +2117,11 @@ impl ProtocolStore for InMemoryBackend {
         max_bytes: usize,
     ) -> Result<PendingInboundMutation> {
         validate_pending_length(replacement.bytes().len(), max_bytes)?;
-        let key = (
-            key.chat.to_owned(),
-            key.sender.to_owned(),
-            key.id.to_owned(),
-        );
         let mut state = self.state.lock().await;
-        let revision = match state.pending_inbound.get(&key) {
-            Some(entry) => entry.bounded_revision(max_bytes)?,
-            None => PendingInboundRevision::missing(),
+        let slot = state.pending_inbound.entry_ref(&key);
+        let revision = match &slot {
+            EntryRef::Occupied(entry) => entry.get().bounded_revision(max_bytes)?,
+            EntryRef::Vacant(_) => PendingInboundRevision::missing(),
         };
         let installed = replacement.revision();
         if revision == installed {
@@ -1398,14 +2130,26 @@ impl ProtocolStore for InMemoryBackend {
         if revision != expected {
             return Ok(PendingInboundMutation::Conflict);
         }
-        state.pending_inbound.insert(
-            key,
-            PendingInboundEntry {
-                bytes: replacement.bytes().to_vec(),
-                inserted_at: self.wall_time_secs(),
-                revision: Some(installed),
-            },
-        );
+        let entry = PendingInboundEntry {
+            bytes: replacement.bytes().to_vec(),
+            inserted_at: self.wall_time_secs(),
+            revision: Some(installed),
+        };
+        match slot {
+            EntryRef::Occupied(mut current) => {
+                current.insert(entry);
+            }
+            EntryRef::Vacant(vacant) => {
+                vacant.insert_with_key(
+                    (
+                        key.chat.to_owned(),
+                        key.sender.to_owned(),
+                        key.id.to_owned(),
+                    ),
+                    entry,
+                );
+            }
+        }
         #[cfg(any(test, feature = "test-util"))]
         if self
             .fail_pending_replace_after_commit
@@ -1425,15 +2169,11 @@ impl ProtocolStore for InMemoryBackend {
         max_bytes: usize,
         _lease: PendingInboundLease,
     ) -> Result<PendingInboundMutation> {
-        let key = (
-            key.chat.to_owned(),
-            key.sender.to_owned(),
-            key.id.to_owned(),
-        );
         let mut state = self.state.lock().await;
-        let revision = match state.pending_inbound.get(&key) {
-            Some(entry) => entry.bounded_revision(max_bytes)?,
-            None => PendingInboundRevision::missing(),
+        let slot = state.pending_inbound.entry_ref(&key);
+        let revision = match &slot {
+            EntryRef::Occupied(entry) => entry.get().bounded_revision(max_bytes)?,
+            EntryRef::Vacant(_) => PendingInboundRevision::missing(),
         };
         if revision != expected {
             return Ok(PendingInboundMutation::Conflict);
@@ -1475,7 +2215,9 @@ impl ProtocolStore for InMemoryBackend {
                 "injected pending delete failure",
             )));
         }
-        state.pending_inbound.remove(&key);
+        if let EntryRef::Occupied(entry) = slot {
+            entry.remove();
+        }
         #[cfg(any(test, feature = "test-util"))]
         if fail == 2 {
             return Err(crate::store::error::StoreError::Io(std::io::Error::other(
@@ -1513,6 +2255,9 @@ impl MsgSecretStore for InMemoryBackend {
     async fn put_msg_secrets(&self, mut entries: Vec<MsgSecretEntry>) -> Result<usize> {
         use crate::store::traits::{merge_msg_secret_expiry, merge_msg_secret_message_ts};
         let stored = entries.len();
+        if stored == 0 {
+            return Ok(0);
+        }
         // Only a batch long enough to be chunked below can have a chunk boundary
         // fall inside a message, and only then does the order matter. Sorting
         // groups a message's sender alias rows together so the boundary check
@@ -1527,13 +2272,14 @@ impl MsgSecretStore for InMemoryBackend {
             });
         }
         let mut state = self.state.lock().await;
+        let secrets = state.message_secrets.get_or_insert_with(Box::default);
         // Initial history batches are overwhelmingly new rows, so reserve
         // once. Once populated, a batch may be mostly overwrites; reserving its
         // full length then would grow the table without adding any rows.
         // Clamped to the cap: a seed batch larger than it would otherwise size
         // the table for rows this store is about to evict anyway.
-        if state.msg_secrets.is_empty() {
-            state.msg_secrets.reserve(stored.min(MAX_MSG_SECRETS));
+        if secrets.rows.is_empty() {
+            secrets.rows.reserve(stored.min(MAX_MSG_SECRETS));
         }
         // Evict between chunks rather than once at the end. A batch bigger than
         // the cap -- a history-sync seed goes straight to the backend, skipping
@@ -1565,9 +2311,12 @@ impl MsgSecretStore for InMemoryBackend {
                 let key = MsgSecretKey {
                     chat: entry.chat,
                     sender: entry.sender,
+                    #[cfg(target_pointer_width = "64")]
+                    msg_id: wacore_binary::CompactString::from(entry.msg_id.as_ref()),
+                    #[cfg(not(target_pointer_width = "64"))]
                     msg_id: entry.msg_id,
                 };
-                match state.msg_secrets.entry(key) {
+                match secrets.rows.entry(key) {
                     Entry::Occupied(mut occupied) => {
                         let (secret, expires_at, message_ts) = occupied.get_mut();
                         *secret = entry.secret;
@@ -1589,8 +2338,7 @@ impl MsgSecretStore for InMemoryBackend {
             if inserted == 0 {
                 break;
             }
-            let state = &mut *state;
-            trim_msg_secrets(&mut state.msg_secrets, &mut state.msg_secrets_rescan_at);
+            trim_msg_secrets(&mut secrets.rows, &mut secrets.rescan_at);
         }
         Ok(stored)
     }
@@ -1601,11 +2349,12 @@ impl MsgSecretStore for InMemoryBackend {
         sender: &str,
         msg_id: &str,
     ) -> Result<Option<StoredMessageSecret>> {
-        Ok(self
-            .state
-            .lock()
-            .await
-            .msg_secrets
+        let state = self.state.lock().await;
+        let Some(secrets) = state.message_secrets.as_deref() else {
+            return Ok(None);
+        };
+        Ok(secrets
+            .rows
             .get(&MsgSecretKeyRef {
                 chat,
                 sender,
@@ -1618,12 +2367,102 @@ impl MsgSecretStore for InMemoryBackend {
 
     async fn delete_expired_msg_secrets(&self, cutoff_timestamp: i64) -> Result<u32> {
         let mut state = self.state.lock().await;
-        let before = state.msg_secrets.len();
+        let Some(secrets) = state.message_secrets.as_deref_mut() else {
+            return Ok(0);
+        };
+        let before = secrets.rows.len();
         // Keep rows with no deadline (0 = never) or a deadline still in the future.
-        state
-            .msg_secrets
+        secrets
+            .rows
             .retain(|_, (_, expires_at, _)| *expires_at == 0 || *expires_at > cutoff_timestamp);
-        Ok((before - state.msg_secrets.len()) as u32)
+        Ok((before - secrets.rows.len()) as u32)
+    }
+
+    fn supports_wasa_active_root(&self) -> bool {
+        true
+    }
+
+    async fn get_wasa_active_root_with_secret(
+        &self,
+        bot_jid: &str,
+    ) -> Result<Option<WasaHydratedRoot>> {
+        let state = self.state.lock().await;
+        let Some(secrets) = state.message_secrets.as_deref() else {
+            return Ok(None);
+        };
+        let Some(root_state) = secrets
+            .wasa_roots
+            .as_deref()
+            .and_then(|roots| roots.get(bot_jid))
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let active_secret = secrets.active_wasa_secret(bot_jid, &root_state);
+        Ok(Some(WasaHydratedRoot {
+            state: root_state,
+            active_secret,
+        }))
+    }
+
+    async fn apply_wasa_root_update(
+        &self,
+        bot_jid: &str,
+        update: &WasaRootUpdate,
+        now: i64,
+    ) -> Result<WasaApplyResult> {
+        let mut state = self.state.lock().await;
+        let secrets = state.message_secrets.as_deref();
+        let existing = secrets
+            .and_then(|secrets| secrets.wasa_roots.as_deref())
+            .and_then(|roots| roots.get(bot_jid));
+        let outcome = WasaRootState::apply_transition(existing, update);
+        if !outcome.accepted {
+            let root_state = existing.cloned().unwrap_or_default();
+            let active_secret =
+                secrets.and_then(|secrets| secrets.active_wasa_secret(bot_jid, &root_state));
+            return Ok(WasaApplyResult {
+                accepted: false,
+                hydrated: WasaHydratedRoot {
+                    state: root_state,
+                    active_secret,
+                },
+            });
+        }
+
+        let secrets = state.message_secrets.get_or_insert_with(Box::default);
+        for (sender, root_id) in &outcome.retire_secrets {
+            secrets.rows.remove(&MsgSecretKeyRef {
+                chat: bot_jid,
+                sender,
+                msg_id: root_id,
+            });
+        }
+        for (sender, root_id, secret) in &outcome.upsert_secrets {
+            let key = MsgSecretKey {
+                chat: Arc::from(bot_jid),
+                sender: Arc::from(sender.as_str()),
+                msg_id: root_id.as_str().into(),
+            };
+            let next = secrets.rows.get(&key).map_or(now, |(_, _, existing_ts)| {
+                merge_msg_secret_message_ts(*existing_ts, now)
+            });
+            secrets.rows.insert(key, (*secret.as_bytes(), 0, next));
+        }
+
+        let new_state = outcome.new_state.unwrap_or_default();
+        secrets
+            .wasa_roots
+            .get_or_insert_with(Box::default)
+            .insert(bot_jid.to_owned(), new_state.clone());
+
+        Ok(WasaApplyResult {
+            accepted: true,
+            hydrated: WasaHydratedRoot {
+                state: new_state,
+                active_secret: outcome.active_secret,
+            },
+        })
     }
 }
 
@@ -1650,9 +2489,19 @@ impl DeviceStore for InMemoryBackend {
             || !state.sessions.is_empty()
             || !state.prekeys.is_empty()
             || !state.signed_prekeys.is_empty()
+            // A key-only box emptied again (stored then removed, with no
+            // reservation, plan, or migration) holds no Kyber state, the
+            // same answer the SQLite namespace gives for that sequence.
+            || state.kyber.as_ref().is_some_and(|kyber| {
+                !kyber.keys.is_empty()
+                    || kyber.state_row
+                    || kyber.migrated
+                    || kyber.set_plan.is_some()
+            })
             || !state.sender_keys.is_empty()
             || !state.sync_keys.is_empty()
             || !state.versions.is_empty()
+            || state.labels.is_some()
             || !state.mutation_macs.is_empty()
             || !state.sender_key_devices.is_empty()
             || !state.lid_mappings.is_empty()
@@ -1663,7 +2512,13 @@ impl DeviceStore for InMemoryBackend {
             || !state.tc_tokens.is_empty()
             || !state.sent_messages.is_empty()
             || !state.pending_inbound.is_empty()
-            || !state.msg_secrets.is_empty()
+            || state.message_secrets.as_deref().is_some_and(|secrets| {
+                !secrets.rows.is_empty()
+                    || secrets
+                        .wasa_roots
+                        .as_deref()
+                        .is_some_and(|roots| !roots.is_empty())
+            })
         {
             return Err(crate::store::error::StoreError::InvalidConfig(
                 "mobile initialization requires an empty namespace".into(),
@@ -1733,8 +2588,22 @@ impl DeviceStore for InMemoryBackend {
             + v.len());
         // The batch encoder hands every record a slice of one shared buffer, so
         // summing the slice lengths reproduces that buffer exactly once.
-        account!(state.prekeys, |_: &u32, v: &PreKeyEntry| v.record.len());
-        account!(state.signed_prekeys, |_: &u32, v: &Vec<u8>| v.capacity());
+        bytes += state.prekeys.heap_bytes();
+        rows += state.prekeys.len() as u64;
+        bytes += state.signed_prekeys.capacity() * size_of::<(u32, Vec<u8>)>();
+        rows += state.signed_prekeys.len() as u64;
+        for (_, record) in &state.signed_prekeys {
+            bytes += record.capacity();
+        }
+        if let Some(kyber) = state.kyber.as_deref() {
+            bytes += size_of::<InMemoryKyberState>();
+            // Only an existing state row counts as a stored row; a
+            // key-only box has none.
+            if kyber.state_row {
+                rows += 1;
+            }
+            account!(kyber.keys, |_: &u32, v: &KyberPreKeyRow| v.record.len());
+        }
         account!(state.sender_keys, |k: &String, v: &Vec<u8>| k.capacity()
             + v.capacity());
         account!(state.sync_keys, |k: &Vec<u8>, v: &AppStateSyncKey| k
@@ -1753,6 +2622,19 @@ impl DeviceStore for InMemoryBackend {
         rows += state.mutation_macs.len() as u64;
         for (k, v) in &state.mutation_macs {
             bytes += k.collection.len() + k.index_mac.len() + v.len();
+        }
+        if let Some(proj) = state.labels.as_deref() {
+            bytes += size_of::<InMemoryLabelProjection>();
+            account!(proj.chat_labels, |k: &String, v: &ChatLabel| {
+                k.capacity() + v.id.capacity() + v.name.capacity()
+            });
+            account!(
+                proj.chat_label_memberships,
+                |(lid, jid): &(String, String), _: &Option<i64>| lid.capacity() + jid.capacity()
+            );
+            if proj.sync_state.is_some() {
+                rows += 1;
+            }
         }
         account!(
             state.sender_key_devices,
@@ -1789,28 +2671,53 @@ impl DeviceStore for InMemoryBackend {
                 k.0.capacity() + k.1.capacity() + v.payload.capacity()
             }
         );
-        account!(
-            state.pending_inbound,
-            |k: &(String, String, String), v: &PendingInboundEntry| {
-                k.0.capacity() + k.1.capacity() + k.2.capacity() + v.bytes.capacity()
-            }
-        );
+        bytes += hb_table_bytes(&state.pending_inbound);
+        rows += state.pending_inbound.len() as u64;
+        for (k, v) in &state.pending_inbound {
+            bytes += k.0.capacity() + k.1.capacity() + k.2.capacity() + v.bytes.capacity();
+        }
 
         // `chat` and `sender` are deliberately one `Arc<str>` shared by every
         // row of a conversation, and `sender` often aliases `chat` outright, so
         // a per-row sum would bill one allocation once per message. Dedup those
         // two by data pointer; the set grows with distinct conversations, not
         // with rows. `msg_id` names one message, so it is counted where found.
-        bytes += hb_table_bytes(&state.msg_secrets);
-        rows += state.msg_secrets.len() as u64;
-        let mut conversations: std::collections::HashSet<*const u8> =
-            std::collections::HashSet::new();
-        for key in state.msg_secrets.keys() {
-            bytes += key.msg_id.len();
-            for shared in [&key.chat, &key.sender] {
-                if conversations.insert(shared.as_ptr()) {
-                    bytes += shared.len();
+        if let Some(secrets) = state.message_secrets.as_deref() {
+            bytes += size_of::<InMemoryMessageSecrets>() + hb_table_bytes(&secrets.rows);
+            rows += secrets.rows.len() as u64;
+            let mut conversations: std::collections::HashSet<*const u8> =
+                std::collections::HashSet::new();
+            for key in secrets.rows.keys() {
+                #[cfg(target_pointer_width = "64")]
+                if key.msg_id.is_heap_allocated() {
+                    bytes += key.msg_id.capacity();
                 }
+                #[cfg(not(target_pointer_width = "64"))]
+                {
+                    bytes += key.msg_id.len();
+                }
+                for shared in [&key.chat, &key.sender] {
+                    if conversations.insert(shared.as_ptr()) {
+                        bytes += shared.len();
+                    }
+                }
+            }
+
+            if let Some(roots) = secrets.wasa_roots.as_deref() {
+                bytes += size_of_val(roots);
+                account!(roots, |k: &String, v: &WasaRootState| k.capacity()
+                    + v.active.as_ref().map_or(0, |a| a.root_id.capacity()
+                        + a.sender_jid.capacity())
+                    + v.history
+                        .known
+                        .iter()
+                        .map(|(id, sender)| id.capacity() + sender.capacity())
+                        .sum::<usize>()
+                    + v.history
+                        .retired
+                        .iter()
+                        .map(|id| id.capacity())
+                        .sum::<usize>());
             }
         }
 
@@ -1818,7 +2725,7 @@ impl DeviceStore for InMemoryBackend {
             bytes += size_of::<Device>();
             rows += 1;
         }
-        bytes += state.latest_sync_key_id.as_ref().map_or(0, Vec::capacity);
+        bytes += state.latest_sync_key_id.as_ref().map_or(0, |b| b.len());
 
         crate::stats::StorageResourceReport {
             memory_bytes: Some(bytes as u64),
@@ -1896,6 +2803,7 @@ fn trim_msg_secrets(map: &mut MsgSecretMap, rescan_at: &mut usize) {
     *rescan_at = 0;
     let drop_count = deadlines.len() - MAX_MSG_SECRETS * 3 / 4;
     let (_, &mut cutoff, _) = deadlines.select_nth_unstable(drop_count - 1);
+    drop(deadlines);
     // Two passes apply the cutoff, because map iteration order is arbitrary and
     // a single pass could evict a row AT the cutoff while keeping one below it.
     // `cutoff` is never 0, so the never-expire rows stay out of both passes.
@@ -1941,7 +2849,7 @@ fn trim_msg_secrets(map: &mut MsgSecretMap, rescan_at: &mut usize) {
             bucket.insert(
                 MsgGroupKey {
                     chat: Arc::clone(&key.chat),
-                    msg_id: Arc::clone(&key.msg_id),
+                    msg_id: key.msg_id.clone(),
                 },
                 1,
             );
@@ -1950,19 +2858,16 @@ fn trim_msg_secrets(map: &mut MsgSecretMap, rescan_at: &mut usize) {
     // Skipping a group that does not fit rather than stopping outright lets a
     // smaller one still use the remainder. Falling a row or two short of the
     // target is fine: the next insert re-enters through the length guard.
-    let mut doomed: HbHashSet<MsgGroupKey, RandomState> = HbHashSet::default();
-    for (group, rows) in bucket {
-        if remaining == 0 {
-            break;
+    bucket.retain(|_, rows| {
+        if *rows > remaining {
+            return false;
         }
-        if rows <= remaining {
-            remaining -= rows;
-            doomed.insert(group);
-        }
-    }
+        remaining -= *rows;
+        true
+    });
     map.retain(|key, (_, expires_at, _)| {
         *expires_at != cutoff
-            || !doomed.contains(&MsgGroupKeyRef {
+            || !bucket.contains_key(&MsgGroupKeyRef {
                 chat: &key.chat,
                 msg_id: &key.msg_id,
             })
@@ -2478,6 +3383,210 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn packed_prekeys_keep_offsets_after_remove_and_overwrite() {
+        let backend = InMemoryBackend::new();
+        let first = 20;
+        let mut bytes = Vec::new();
+        let mut ends = Vec::new();
+        for index in 0..64u8 {
+            bytes.extend(std::iter::repeat_n(index, usize::from(index % 3) + 1));
+            ends.push(bytes.len() as u32);
+        }
+        backend
+            .store_packed_prekeys(
+                PackedPreKeys::new(first, bytes.into(), ends).unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+        backend.remove_prekey(first).await.unwrap();
+        backend.remove_prekey(first).await.unwrap();
+        backend.remove_prekey(first + 63).await.unwrap();
+        backend
+            .store_prekey(first + 1, b"new", false)
+            .await
+            .unwrap();
+        assert_eq!(backend.get_max_prekey_id().await.unwrap(), first + 62);
+        assert_eq!(
+            backend
+                .load_prekeys_batch(&[first, first + 1, first + 2, first + 63])
+                .await
+                .unwrap(),
+            vec![
+                (first + 1, Bytes::from_static(b"new")),
+                (first + 2, Bytes::from_static(&[2; 3]))
+            ],
+        );
+        for id in first + 2..first + 63 {
+            backend.remove_prekey(id).await.unwrap();
+        }
+        assert!(backend.state.lock().await.prekeys.runs.is_none());
+        assert_eq!(backend.get_max_prekey_id().await.unwrap(), first + 1);
+    }
+
+    #[test]
+    fn single_prekey_run_preserves_its_allocation_size() {
+        enum OriginalRecords {
+            Slices(Box<[Option<Bytes>]>),
+            Packed(PackedPreKeys),
+        }
+        struct OriginalRun {
+            first: u32,
+            records: OriginalRecords,
+            occupied: usize,
+        }
+        let original = OriginalRun {
+            first: 1,
+            records: OriginalRecords::Slices(Box::new([])),
+            occupied: 0,
+        };
+        let packed = OriginalRecords::Packed(
+            PackedPreKeys::new(1, Bytes::from_static(b"a"), vec![1]).unwrap(),
+        );
+        assert!(
+            matches!(&original.records, OriginalRecords::Slices(records) if records.is_empty())
+        );
+        assert!(matches!(packed, OriginalRecords::Packed(records) if records.len() == 1));
+        assert_eq!((original.first, original.occupied), (1, 0));
+        assert_eq!(size_of::<PreKeyRuns>(), size_of::<OriginalRun>());
+    }
+
+    #[test]
+    fn mostly_consumed_packed_prekey_runs_release_their_payload() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct TrackedPayload {
+            data: Vec<u8>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl AsRef<[u8]> for TrackedPayload {
+            fn as_ref(&self) -> &[u8] {
+                &self.data
+            }
+        }
+        impl Drop for TrackedPayload {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let mut table = PreKeyTable::default();
+        let bytes: Vec<_> = (0..812)
+            .flat_map(|index| std::iter::repeat_n(index as u8, 70))
+            .collect();
+        let ends = (1..=812).map(|end| end * 70).collect();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let tracked_bytes = Bytes::from_owner(TrackedPayload {
+            data: bytes,
+            dropped: Arc::clone(&dropped),
+        });
+        table.insert_packed(PackedPreKeys::new(1, tracked_bytes, ends).unwrap());
+        let before = table.heap_bytes();
+        let old_view = table.get(1).unwrap();
+        for id in 1..=711 {
+            table.remove(id);
+        }
+        assert_eq!(table.len(), 101);
+        assert_eq!(table.max_id(), 812);
+        assert_eq!(before - table.heap_bytes(), 711 * 70);
+        assert_eq!(old_view.as_ref(), &[0; 70]);
+        // While old_view is kept alive, the original payload backing remains referenced.
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(old_view);
+        // Dropping old_view releases the original buffer completely because compaction replaced table.bytes.
+        assert!(dropped.load(Ordering::SeqCst));
+
+        assert!(table.get(711).is_none());
+        for id in 712..=812 {
+            assert_eq!(table.get(id).unwrap().as_ref(), &[(id - 1) as u8; 70]);
+        }
+        table.remove(812);
+        assert_eq!(table.max_id(), 811);
+    }
+
+    #[test]
+    fn packed_prekey_refills_keep_disjoint_batches_compact() {
+        fn records(first: u32, value: u8) -> PackedPreKeys {
+            PackedPreKeys::new(
+                first,
+                Bytes::from(vec![value; 70 * 800]),
+                (1..=800).map(|end| end * 70).collect(),
+            )
+            .unwrap()
+        }
+
+        let mut packed = PreKeyTable::default();
+        let mut sparse_control = PreKeyTable::default();
+        for table in [&mut packed, &mut sparse_control] {
+            table.insert_packed(records(1, 1));
+            for id in 1..=600 {
+                table.remove(id);
+            }
+        }
+        packed.insert_packed(records(1001, 2));
+        sparse_control.insert_batch(&records(1001, 2).into_records());
+        assert_eq!(packed.len(), sparse_control.len());
+        assert_eq!(packed.runs().len(), 2);
+        assert!(packed.sparse.is_empty());
+        assert!(packed.heap_bytes() < sparse_control.heap_bytes());
+        for id in 1..=1801 {
+            assert_eq!(packed.get(id), sparse_control.get(id));
+        }
+        assert_eq!(packed.max_id(), 1800);
+        packed.insert_packed(records(1751, 3));
+        assert_eq!(packed.get(1750).unwrap()[0], 2);
+        assert_eq!(packed.get(1751).unwrap()[0], 3);
+        assert_eq!(packed.max_id(), 2550);
+        for id in 1001..=2550 {
+            packed.remove(id);
+        }
+        assert_eq!(packed.runs().len(), 1);
+        assert_eq!(packed.max_id(), 800);
+    }
+
+    #[test]
+    fn replaying_a_slice_run_after_a_packed_refill_does_not_reserve_sparse_rows() {
+        let mut table = PreKeyTable::default();
+        let keys: Vec<_> = (1..=64)
+            .map(|id| (id, Bytes::from_static(b"old")))
+            .collect();
+        table.insert_batch(&keys);
+        let refill =
+            PackedPreKeys::new(65, Bytes::from_static(&[1; 64]), (1..=64).collect()).unwrap();
+        table.insert_packed(refill);
+        assert_eq!(table.runs().len(), 2);
+        table.insert_batch(&keys);
+        assert_eq!(table.sparse.capacity(), 0);
+        table.insert_batch(&[(65, Bytes::from_static(b"new"))]);
+        assert_eq!(table.get(65).as_deref(), Some(b"new".as_slice()));
+        assert_eq!(table.len(), 128);
+    }
+
+    #[tokio::test]
+    async fn dense_prekeys_handle_holes_reinsertion_and_sparse_ids() {
+        let backend = InMemoryBackend::new();
+        let first = u32::MAX - 63;
+        let batch: Vec<_> = (first..=u32::MAX)
+            .map(|id| (id, Bytes::from_static(b"original")))
+            .collect();
+        backend.store_prekeys_batch(&batch, false).await.unwrap();
+        backend.store_prekey(1, b"sparse", false).await.unwrap();
+        backend.remove_prekey(u32::MAX).await.unwrap();
+        assert_eq!(backend.get_max_prekey_id().await.unwrap(), u32::MAX - 1);
+        backend.store_prekey(u32::MAX, b"", false).await.unwrap();
+        assert_eq!(
+            backend.load_prekeys_batch(&[u32::MAX, 2, 1]).await.unwrap(),
+            [(u32::MAX, Bytes::new()), (1, Bytes::from_static(b"sparse"))]
+        );
+        for (id, _) in batch {
+            backend.remove_prekey(id).await.unwrap();
+        }
+        assert!(backend.state.lock().await.prekeys.runs.is_none());
+        assert_eq!(backend.get_max_prekey_id().await.unwrap(), 1);
+    }
+
     /// Reserving for the batch length must leave the table exactly the size the
     /// row count alone demands — the point of the reserve is to reach that size
     /// in one allocation, not to reach a bigger one. The control map is grown
@@ -2495,17 +3604,17 @@ mod tests {
         for pass in 0..2u32 {
             let first = pass * COUNT + 1;
             let batch: Vec<(u32, Bytes)> = (first..first + COUNT)
-                .map(|id| (id, Bytes::from_static(b"record")))
+                .map(|id| (id * 2, Bytes::from_static(b"record")))
                 .collect();
             backend.store_prekeys_batch(&batch, false).await.unwrap();
             for id in first..first + COUNT {
-                control.insert(id, ());
+                control.insert(id * 2, ());
             }
 
             let state = backend.state.lock().await;
             assert_eq!(state.prekeys.len(), control.len());
             assert_eq!(
-                state.prekeys.capacity(),
+                state.prekeys.sparse.capacity(),
                 control.capacity(),
                 "pass {pass}: the reserved table must match an incrementally grown one"
             );
@@ -2526,7 +3635,7 @@ mod tests {
             .collect();
 
         backend.store_prekeys_batch(&batch, false).await.unwrap();
-        let settled = backend.state.lock().await.prekeys.capacity();
+        let settled = backend.state.lock().await.prekeys.sparse.capacity();
 
         // Same ids twice more: every row is an overwrite, so nothing is added.
         backend.store_prekeys_batch(&batch, true).await.unwrap();
@@ -2535,7 +3644,7 @@ mod tests {
         let state = backend.state.lock().await;
         assert_eq!(state.prekeys.len(), COUNT as usize, "no rows were added");
         assert_eq!(
-            state.prekeys.capacity(),
+            state.prekeys.sparse.capacity(),
             settled,
             "an all-overwrite batch must not enlarge the table"
         );
@@ -2563,7 +3672,7 @@ mod tests {
         let state = backend.state.lock().await;
         assert_eq!(state.prekeys.len(), 1, "last write wins per id");
         assert_eq!(
-            state.prekeys.capacity(),
+            state.prekeys.sparse.capacity(),
             control.capacity(),
             "a repeated-id batch must not size the table by its length"
         );
@@ -3116,6 +4225,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_message_secret_operations_leave_storage_uninitialized() {
+        let backend = InMemoryBackend::new();
+        assert_eq!(backend.put_msg_secrets(Vec::new()).await.unwrap(), 0);
+        assert_eq!(backend.delete_expired_msg_secrets(100).await.unwrap(), 0);
+        assert!(
+            backend
+                .get_stored_msg_secret("c", "s", "m")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .get_wasa_active_root_with_secret("1@bot")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(backend.state.lock().await.message_secrets.is_none());
+    }
+
+    #[tokio::test]
     async fn delete_expired_msg_secrets_removes_only_old_rows() {
         let backend = InMemoryBackend::new();
         backend
@@ -3126,7 +4257,10 @@ mod tests {
         {
             let mut state = backend.state.lock().await;
             let entry = state
-                .msg_secrets
+                .message_secrets
+                .as_deref_mut()
+                .unwrap()
+                .rows
                 .get_mut(&MsgSecretKeyRef {
                     chat: "c",
                     sender: "s",
@@ -3185,13 +4319,13 @@ mod tests {
                 .await
                 .unwrap();
             assert!(
-                backend.state.lock().await.msg_secrets.len() <= MAX_MSG_SECRETS,
+                backend.state.lock().await.msg_secrets().len() <= MAX_MSG_SECRETS,
                 "msg_secrets exceeded the cap at insert {i}"
             );
         }
 
         // The survivors are the latest deadlines, i.e. the most recent sends.
-        let len = backend.state.lock().await.msg_secrets.len();
+        let len = backend.state.lock().await.msg_secrets().len();
         assert!(len > MAX_MSG_SECRETS * 3 / 4 - 1 && len <= MAX_MSG_SECRETS);
         assert!(
             backend
@@ -3246,7 +4380,7 @@ mod tests {
         let trickled = InMemoryBackend::new();
         for i in 0..total {
             trickled.put_msg_secrets(vec![row(i)]).await.unwrap();
-            let len = trickled.state.lock().await.msg_secrets.len();
+            let len = trickled.state.lock().await.msg_secrets().len();
             assert!(
                 len <= MAX_MSG_SECRETS,
                 "trickled secrets exceeded the cap at insert {i}"
@@ -3259,7 +4393,7 @@ mod tests {
 
         for (strategy, backend) in [("batched", &batched), ("trickled", &trickled)] {
             let state = backend.state.lock().await;
-            let len = state.msg_secrets.len();
+            let len = state.msg_secrets().len();
             assert!(
                 len <= MAX_MSG_SECRETS,
                 "{strategy} secrets exceeded the cap"
@@ -3269,9 +4403,9 @@ mod tests {
                 "{strategy} eviction removed more than its low-water target"
             );
             let mut retained: Vec<_> = state
-                .msg_secrets
+                .msg_secrets()
                 .keys()
-                .map(|key| key.msg_id.as_ref())
+                .map(|key| key.msg_id.as_str())
                 .collect();
             retained.sort_unstable();
             let expected: Vec<_> = (total - len..total).map(|i| format!("m{i:07}")).collect();
@@ -3323,7 +4457,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let len = backend.state.lock().await.msg_secrets.len();
+            let len = backend.state.lock().await.msg_secrets().len();
             assert!(
                 len <= MAX_MSG_SECRETS,
                 "msg_secrets exceeded the cap after message {i}"
@@ -3428,7 +4562,7 @@ mod tests {
         }
         assert!(survivors > 0, "eviction removed every paired message");
         assert!(
-            backend.state.lock().await.msg_secrets.len() <= MAX_MSG_SECRETS,
+            backend.state.lock().await.msg_secrets().len() <= MAX_MSG_SECRETS,
             "the oversized batch escaped the cap"
         );
     }
@@ -3477,7 +4611,7 @@ mod tests {
         }
         assert!(survivors > 0, "eviction removed every message");
         assert!(
-            backend.state.lock().await.msg_secrets.len() <= MAX_MSG_SECRETS,
+            backend.state.lock().await.msg_secrets().len() <= MAX_MSG_SECRETS,
             "the scattered batch escaped the cap"
         );
     }
@@ -3549,7 +4683,7 @@ mod tests {
                 .unwrap();
         }
 
-        assert_eq!(backend.state.lock().await.msg_secrets.len(), total);
+        assert_eq!(backend.state.lock().await.msg_secrets().len(), total);
         assert!(
             backend
                 .get_msg_secret(&c, &c, "m0000000")
@@ -3932,5 +5066,567 @@ mod tests {
         assert_eq!(report.memory_bytes, None);
         assert_eq!(report.pages, None);
         assert_eq!(report.total_bytes(), 0, "an absent figure totals as zero");
+    }
+
+    #[tokio::test]
+    async fn resource_report_counts_and_clears_label_projection() {
+        let backend = InMemoryBackend::new();
+        let empty = backend.resource_report().await;
+        assert_eq!(empty.memory_bytes, Some(0));
+        assert_eq!(empty.pages, Some(0));
+
+        let chat_jid: wacore_binary::Jid = "12025550111@s.whatsapp.net".parse().unwrap();
+        let mut label = ChatLabel::new("10", "Customers");
+        label.list_type = Some(5);
+        let ops = [
+            LabelMutationOp::UpsertLabel(label),
+            LabelMutationOp::UpsertMembership(crate::types::labels::ChatLabelMembership::new(
+                "10", chat_jid,
+            )),
+        ];
+        backend
+            .commit_snapshot_with_labels(
+                "regular",
+                HashState {
+                    version: 1,
+                    hash: [1; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                &[],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &ops,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let populated = backend.resource_report().await;
+        assert!(populated.memory_bytes.unwrap() > size_of::<InMemoryLabelProjection>() as u64);
+        assert!(populated.pages.unwrap() >= 4);
+
+        backend.delete_version("regular").await.unwrap();
+        let cleared = backend.resource_report().await;
+        assert_eq!(cleared.pages, Some(0));
+        assert!(
+            populated.memory_bytes.unwrap() - cleared.memory_bytes.unwrap()
+                >= size_of::<InMemoryLabelProjection>() as u64
+        );
+    }
+
+    fn kyber_row(id: u32, last_resort: bool, created_at_ms: i64) -> KyberPreKeyRow {
+        KyberPreKeyRow {
+            id,
+            record: Bytes::from(vec![id as u8; 4]),
+            last_resort,
+            uploaded: true,
+            created_at_ms,
+        }
+    }
+
+    #[tokio::test]
+    async fn empty_kyber_batch_keeps_the_namespace_empty() {
+        let backend = InMemoryBackend::new();
+        backend.store_kyber_prekeys(&[]).await.unwrap();
+        assert!(backend.state.lock().await.kyber.is_none());
+    }
+
+    #[tokio::test]
+    async fn kyber_prekeys_store_mark_and_remove() {
+        let store = InMemoryBackend::new();
+        assert!(store.supports_kyber_prekeys());
+        store
+            .store_kyber_prekeys(&[kyber_row(1, false, 10), kyber_row(2, false, 10)])
+            .await
+            .unwrap();
+        // A fresh row is stored as not uploaded until the server accepts it.
+        assert!(!store.load_kyber_prekey(1).await.unwrap().unwrap().uploaded);
+        // Storing the same record again is a no-op; a different record under a
+        // live id is refused and leaves the batch unstored.
+        store
+            .store_kyber_prekeys(&[kyber_row(1, false, 10)])
+            .await
+            .unwrap();
+        let conflict = KyberPreKeyRow {
+            record: Bytes::from_static(b"other"),
+            ..kyber_row(2, false, 10)
+        };
+        assert!(
+            store
+                .store_kyber_prekeys(&[kyber_row(3, false, 10), conflict])
+                .await
+                .is_err()
+        );
+        assert!(store.load_kyber_prekey(3).await.unwrap().is_none());
+
+        store.mark_kyber_prekeys_uploaded(&[1]).await.unwrap();
+        assert!(store.load_kyber_prekey(1).await.unwrap().unwrap().uploaded);
+        assert!(!store.load_kyber_prekey(2).await.unwrap().unwrap().uploaded);
+        store.remove_kyber_prekeys(&[1, 2]).await.unwrap();
+        assert!(store.load_kyber_prekey(1).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_latest_uploaded_last_resort_key_wins_by_creation_time() {
+        let store = InMemoryBackend::new();
+        assert!(
+            store
+                .load_latest_kyber_last_resort(true)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        store
+            .store_kyber_prekeys(&[
+                kyber_row(900, true, 10),
+                kyber_row(5, true, 20),
+                kyber_row(7, true, 30),
+                kyber_row(8, false, 40),
+            ])
+            .await
+            .unwrap();
+        // Ids wrap, so the newer key 5 beats the older key 900. Key 7 was
+        // never accepted by the server and must not be advertised.
+        store
+            .mark_kyber_prekeys_uploaded(&[900, 5, 8])
+            .await
+            .unwrap();
+        let latest = store
+            .load_latest_kyber_last_resort(true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(latest.id, 5);
+        let pending = store
+            .load_latest_kyber_last_resort(false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.id, 7);
+    }
+
+    #[tokio::test]
+    async fn kyber_id_reservations_start_at_one_and_wrap_below_the_limit() {
+        let store = InMemoryBackend::new();
+        let limit = wacore_libsignal::protocol::KYBER_PRE_KEY_ID_LIMIT;
+        assert_eq!(store.reserve_kyber_prekey_ids(10).await.unwrap(), 1);
+        assert_eq!(store.reserve_kyber_prekey_ids(5).await.unwrap(), 11);
+        assert!(store.reserve_kyber_prekey_ids(0).await.is_err());
+        assert!(store.reserve_kyber_prekey_ids(limit).await.is_err());
+        let rest = limit - 16;
+        assert_eq!(store.reserve_kyber_prekey_ids(rest).await.unwrap(), 16);
+        // 16 + (limit - 16) wraps to 0, which is never a valid id.
+        assert_eq!(store.reserve_kyber_prekey_ids(1).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_pq_migration_flag_round_trips() {
+        let store = InMemoryBackend::new();
+        assert!(!store.load_pq_migrated().await.unwrap());
+        store.set_pq_migrated(true).await.unwrap();
+        assert!(store.load_pq_migrated().await.unwrap());
+        store.set_pq_migrated(false).await.unwrap();
+        assert!(!store.load_pq_migrated().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn wasa_active_root_merge_and_mobile_guard_in_memory() {
+        let backend = InMemoryBackend::new();
+        assert!(backend.supports_wasa_active_root());
+        let bot = "1807055946647697@bot";
+        let sender = "100000010@lid";
+
+        // Unrelated prompt msg_secret for the same bot must never be deleted by WASA reconciliation.
+        backend
+            .put_msg_secrets(vec![MsgSecretEntry::new(
+                &bot.parse().unwrap(),
+                &sender.parse().unwrap(),
+                "PROMPT-MSG-1",
+                [0x99; 32],
+                1_900_000_000,
+                100,
+            )])
+            .await
+            .unwrap();
+
+        let live_200 = WasaRootUpdate::Live {
+            root_id: "live-200".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([0x11; 32]),
+            live_ts: 200,
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &live_200, 200)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(
+            res.hydrated
+                .state
+                .active
+                .as_ref()
+                .map(|a| a.root_id.as_str()),
+            Some("live-200")
+        );
+
+        // Older and equal live resends must be rejected.
+        for ts in [100, 200] {
+            let stale_live = WasaRootUpdate::Live {
+                root_id: format!("live-{ts}"),
+                sender_jid: sender.into(),
+                secret: MessageSecret::from_bytes([0x12; 32]),
+                live_ts: ts,
+            };
+            let res = backend
+                .apply_wasa_root_update(bot, &stale_live, ts)
+                .await
+                .unwrap();
+            assert!(!res.accepted);
+            assert_eq!(
+                res.hydrated
+                    .state
+                    .active
+                    .as_ref()
+                    .map(|a| a.root_id.as_str()),
+                Some("live-200")
+            );
+        }
+
+        // AppState selects only explicit ACTIVE, chooses first on equal epoch (>),
+        // preserves inactive roots still listed, and retains live_ts.
+        let app_5 = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(5),
+            sender_jid: sender.into(),
+            entries: vec![
+                WasaAppStateRootEntry {
+                    id: "".into(),
+                    secret: MessageSecret::from_bytes([0x01; 32]),
+                    epoch: 99,
+                    is_active: true,
+                },
+                WasaAppStateRootEntry {
+                    id: "app-unspec".into(),
+                    secret: MessageSecret::from_bytes([0x02; 32]),
+                    epoch: 99,
+                    is_active: false,
+                },
+                WasaAppStateRootEntry {
+                    id: "app-5-first".into(),
+                    secret: MessageSecret::from_bytes([0x21; 32]),
+                    epoch: 5,
+                    is_active: true,
+                },
+                WasaAppStateRootEntry {
+                    id: "app-5-second".into(),
+                    secret: MessageSecret::from_bytes([0x22; 32]),
+                    epoch: 5,
+                    is_active: true,
+                },
+                WasaAppStateRootEntry {
+                    id: "app-inactive-kept".into(),
+                    secret: MessageSecret::from_bytes([0x23; 32]),
+                    epoch: 4,
+                    is_active: false,
+                },
+            ],
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &app_5, 500)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(
+            res.hydrated
+                .state
+                .active
+                .as_ref()
+                .map(|a| a.root_id.as_str()),
+            Some("app-5-first")
+        );
+        assert_eq!(res.hydrated.state.epoch, Some(99));
+        assert_eq!(res.hydrated.state.live_ts, Some(200));
+        assert!(
+            backend
+                .get_msg_secret(bot, sender, "app-inactive-kept")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Older AppState epoch=3 must be rejected.
+        let app_3 = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(6),
+            sender_jid: sender.into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "app-3".into(),
+                secret: MessageSecret::from_bytes([0x30; 32]),
+                epoch: 3,
+                is_active: true,
+            }],
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &app_3, 501)
+            .await
+            .unwrap();
+        assert!(!res.accepted);
+
+        // Active -> Revoked (all inactive) retains ordering state and retires omitted IDs.
+        let revoke = WasaRootUpdate::AppState {
+            revision: WasaAppStateRevision::complete(7),
+            sender_jid: sender.into(),
+            entries: vec![WasaAppStateRootEntry {
+                id: "app-5-first".into(),
+                secret: MessageSecret::from_bytes([0x21; 32]),
+                epoch: 100,
+                is_active: false,
+            }],
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &revoke, 600)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(res.hydrated.state.active, None);
+        assert_eq!(res.hydrated.state.epoch, Some(100));
+        assert_eq!(res.hydrated.state.live_ts, Some(200));
+        // Omitted WASA IDs were retired, while unrelated prompt secret remains intact!
+        assert!(
+            backend
+                .get_msg_secret(bot, sender, "app-5-second")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .get_msg_secret(bot, sender, "app-inactive-kept")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .get_msg_secret(bot, sender, "PROMPT-MSG-1")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Replaying old live (ts=150 <= 200) or old AppState (epoch=5 < 6) or known-inactive
+        // root cannot restore revoked selection.
+        let replay_live = WasaRootUpdate::Live {
+            root_id: "live-old".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([0x40; 32]),
+            live_ts: 150,
+        };
+        assert!(
+            !backend
+                .apply_wasa_root_update(bot, &replay_live, 601)
+                .await
+                .unwrap()
+                .accepted
+        );
+        let replay_known_inactive = WasaRootUpdate::Live {
+            root_id: "app-5-first".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([0x21; 32]),
+            live_ts: 999,
+        };
+        assert!(
+            !backend
+                .apply_wasa_root_update(bot, &replay_known_inactive, 602)
+                .await
+                .unwrap()
+                .accepted
+        );
+
+        // Valid new rotation succeeds.
+        let valid_new = WasaRootUpdate::Live {
+            root_id: "live-300".into(),
+            sender_jid: sender.into(),
+            secret: MessageSecret::from_bytes([0x55; 32]),
+            live_ts: 300,
+        };
+        let res = backend
+            .apply_wasa_root_update(bot, &valid_new, 700)
+            .await
+            .unwrap();
+        assert!(res.accepted);
+        assert_eq!(
+            res.hydrated
+                .state
+                .active
+                .as_ref()
+                .map(|a| a.root_id.as_str()),
+            Some("live-300")
+        );
+
+        // Mobile init must reject non-empty wasa_active_roots.
+        use crate::store::commands::{DeviceCommand, apply_command_to_device};
+        use crate::store::{MobileSessionBinding, StoredMobilePlatform};
+        let mut device = Device::new();
+        let binding = MobileSessionBinding::new(
+            [1; 32],
+            device.mobile_identity_hash(),
+            StoredMobilePlatform::Android,
+            vec![1],
+            Some(vec![2]),
+        )
+        .unwrap();
+        apply_command_to_device(&mut device, DeviceCommand::SetMobileSessionBinding(binding));
+        assert!(backend.initialize_mobile_device(&device).await.is_err());
+
+        {
+            let mut state = backend.state.lock().await;
+            state.message_secrets = None;
+        }
+        backend.initialize_mobile_device(&device).await.unwrap();
+    }
+
+    /// A Kyber box that only ever held keys, all since removed, is an
+    /// empty namespace for mobile init; a remaining key or a reserved
+    /// counter is not.
+    #[tokio::test]
+    async fn mobile_init_treats_an_emptied_kyber_key_box_as_empty() {
+        use crate::store::commands::{DeviceCommand, apply_command_to_device};
+        use crate::store::{MobileSessionBinding, StoredMobilePlatform};
+
+        let mut device = Device::new();
+        let binding = MobileSessionBinding::new(
+            [1; 32],
+            device.mobile_identity_hash(),
+            StoredMobilePlatform::Android,
+            vec![1],
+            Some(vec![2]),
+        )
+        .unwrap();
+        apply_command_to_device(&mut device, DeviceCommand::SetMobileSessionBinding(binding));
+
+        let backend = InMemoryBackend::new();
+        let row = KyberPreKeyRow {
+            id: 7,
+            record: Bytes::from_static(b"kyber-row"),
+            last_resort: false,
+            uploaded: false,
+            created_at_ms: 1,
+        };
+        backend.store_kyber_prekeys(&[row]).await.unwrap();
+        assert!(backend.initialize_mobile_device(&device).await.is_err());
+        backend.remove_kyber_prekeys(&[7]).await.unwrap();
+        backend.initialize_mobile_device(&device).await.unwrap();
+
+        let reserved = InMemoryBackend::new();
+        reserved.reserve_kyber_prekey_ids(2).await.unwrap();
+        assert!(reserved.initialize_mobile_device(&device).await.is_err());
+
+        // A reservation that wraps the counter back to zero still created
+        // the state row, matching the SQLite namespace answer.
+        let wrapped = InMemoryBackend::new();
+        wrapped
+            .reserve_kyber_prekey_ids(wacore_libsignal::protocol::KYBER_PRE_KEY_ID_LIMIT - 1)
+            .await
+            .unwrap();
+        assert!(wrapped.initialize_mobile_device(&device).await.is_err());
+
+        // Setting migration on and back off leaves the state row behind.
+        let migrated = InMemoryBackend::new();
+        migrated.set_pq_migrated(true).await.unwrap();
+        migrated.set_pq_migrated(false).await.unwrap();
+        assert!(migrated.initialize_mobile_device(&device).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_all_chat_labels_returns_predefined_and_favorites_while_read_chat_labels_stays_custom_only()
+     {
+        use waproto::whatsapp::sync_action_value::label_edit_action::ListType;
+
+        let backend = InMemoryBackend::new();
+        let chat_a: wacore_binary::Jid = "12025550111@s.whatsapp.net".parse().unwrap();
+        let chat_b: wacore_binary::Jid = "12025550112@s.whatsapp.net".parse().unwrap();
+
+        let custom = ChatLabel::custom("10", "Customers");
+        let mut predefined = ChatLabel::new("1", "New Customer");
+        predefined.predefined_id = Some(1);
+        predefined.list_type = Some(ListType::PREDEFINED as i32);
+        let mut favorites = ChatLabel::new("3", "Favorites");
+        favorites.list_type = Some(ListType::FAVORITES as i32);
+
+        let ops = [
+            LabelMutationOp::UpsertLabel(custom),
+            LabelMutationOp::UpsertLabel(predefined),
+            LabelMutationOp::UpsertLabel(favorites),
+            LabelMutationOp::UpsertMembership(crate::types::labels::ChatLabelMembership::new(
+                "10",
+                chat_a.clone(),
+            )),
+            LabelMutationOp::UpsertMembership(crate::types::labels::ChatLabelMembership::new(
+                "1",
+                chat_a.clone(),
+            )),
+            LabelMutationOp::UpsertMembership(crate::types::labels::ChatLabelMembership::new(
+                "3",
+                chat_b.clone(),
+            )),
+        ];
+        backend
+            .commit_snapshot_with_labels(
+                "regular",
+                HashState {
+                    version: 1,
+                    hash: [1; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                &[],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &ops,
+                }),
+            )
+            .await
+            .unwrap();
+
+        let custom_view = backend.read_chat_labels().await.unwrap();
+        assert_eq!(custom_view.verified_version(), Some(1));
+        assert_eq!(
+            custom_view
+                .labels
+                .iter()
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["10"]
+        );
+        assert_eq!(custom_view.memberships.len(), 1);
+        assert_eq!(custom_view.memberships[0].label_id, "10");
+
+        let all_view = backend.read_all_chat_labels().await.unwrap();
+        assert_eq!(all_view.verified_version(), Some(1));
+        assert_eq!(
+            all_view
+                .labels
+                .iter()
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["1", "3", "10"]
+        );
+        assert_eq!(
+            all_view.labels[0].list_type_enum(),
+            Some(ListType::PREDEFINED)
+        );
+        assert_eq!(
+            all_view.labels[1].list_type_enum(),
+            Some(ListType::FAVORITES)
+        );
+        assert_eq!(all_view.memberships.len(), 3);
+        assert_eq!(
+            all_view.chats_for_label("1").collect::<Vec<_>>(),
+            vec![&chat_a]
+        );
+        assert_eq!(
+            all_view.chats_for_label("3").collect::<Vec<_>>(),
+            vec![&chat_b]
+        );
     }
 }

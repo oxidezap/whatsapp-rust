@@ -252,7 +252,7 @@ impl Client {
         // clients do not synchronise their pings.
         let mut interval_rng = rand::make_rng::<rand::rngs::StdRng>();
 
-        loop {
+        'keepalive: loop {
             // Fresh listener each iteration (event_listener is edge-triggered);
             // the Weak underneath stays pinned to this connection's notifier.
             let shutdown = wacore::runtime::wait_for_shutdown(&shutdown_signal);
@@ -302,7 +302,7 @@ impl Client {
                     // and would never sweep. A phash waiter whose ack was lost
                     // has nothing else to remove it, and it reads as an
                     // outstanding IQ.
-                    self.response_waiters_guard().drop_expired_phash();
+                    self.response_waiters_guard().drop_expired_ack_waiters();
 
                     let previous_failures = health.failures();
                     let action = health.before_probe(
@@ -319,8 +319,7 @@ impl Client {
                         }
                         HealthAction::Reconnect => {
                             client_log!(self, warn, target: "Client/Keepalive", "Watchdog expired after a failed keepalive attempt, forcing reconnect.");
-                            self.reconnect_immediately().await;
-                            return;
+                            break 'keepalive;
                         }
                         HealthAction::Probe => {}
                         HealthAction::Stop => return,
@@ -352,8 +351,7 @@ impl Client {
                             client_log!(self, warn, target: "Client/Keepalive", "Keepalive timeout, error count: {error_count}");
                             if keepalive_failures_are_terminal(error_count) {
                                 client_log!(self, warn, target: "Client/Keepalive", "{error_count} consecutive unanswered pings, forcing reconnect.");
-                                self.reconnect_immediately().await;
-                                return;
+                                break 'keepalive;
                             }
                         }
                     }
@@ -375,8 +373,7 @@ impl Client {
                             "No inbound data for {:.1}s after first send; pending response waiters: {pending}; watchdog expired after keepalive attempt, forcing reconnect.",
                             elapsed.as_secs_f64()
                         );
-                        self.reconnect_immediately().await;
-                        return;
+                        break 'keepalive;
                     }
                 },
                 _ = shutdown.fuse() => {
@@ -385,6 +382,9 @@ impl Client {
                 }
             }
         }
+        // Idle connections retain this task, and only the watchdog needs the
+        // teardown future.
+        Box::pin(self.recycle_connection_unexpected(generation)).await;
     }
 
     /// Sweep expired entries out of the in-process caches.
@@ -416,6 +416,25 @@ impl Client {
         // builds a cache the client never used.
         if let Some(group_cache) = self.initialized_group_cache() {
             group_cache.run_pending_tasks().await;
+
+            let orphaned = self
+                .group_devices_memo
+                .fold_entries(Vec::new(), |mut orphaned, group, memo| {
+                    if memo.group_info.strong_count() == 0 {
+                        orphaned.push((group.clone(), Arc::clone(memo)));
+                    }
+                    orphaned
+                })
+                .await;
+            // A producer with no strong owners cannot return. Compare memo
+            // identity so a concurrent replacement survives the sweep.
+            for (group, memo) in orphaned {
+                drop(
+                    self.group_devices_memo
+                        .remove_if(&group, &|current| Arc::ptr_eq(current, &memo))
+                        .await,
+                );
+            }
         }
     }
 
@@ -832,7 +851,9 @@ mod tests {
     #[test]
     fn test_classify_parse_error_is_transient() {
         assert_eq!(
-            classify_keepalive_error(&IqError::ParseError(anyhow::anyhow!("bad response"))),
+            classify_keepalive_error(&IqError::ParseError(
+                anyhow::anyhow!("bad response").into_boxed_dyn_error()
+            )),
             KeepaliveResult::TransientFailure,
             "ParseError should be transient — bad response, not a dead connection"
         );
@@ -871,13 +892,13 @@ mod tests {
         assert!(!is_benign_teardown(&IqError::EncryptSend(
             EncryptSendError::transport(anyhow::anyhow!("broken pipe"))
         )));
-        assert!(!is_benign_teardown(&IqError::EncodeError(anyhow::anyhow!(
-            "encode failed"
-        ))));
+        assert!(!is_benign_teardown(&IqError::EncodeError(
+            crate::request::IqEncodeError::RequestIdMismatch
+        )));
         assert!(!is_benign_teardown(&IqError::Timeout));
-        assert!(!is_benign_teardown(&IqError::ParseError(anyhow::anyhow!(
-            "bad response"
-        ))));
+        assert!(!is_benign_teardown(&IqError::ParseError(
+            anyhow::anyhow!("bad response").into_boxed_dyn_error()
+        )));
         assert!(!is_benign_teardown(&crate::test_utils::server_error_iq(
             500, "internal", None, None
         )));

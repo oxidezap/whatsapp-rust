@@ -22,7 +22,7 @@ The [support qualification matrix](agent_docs/support.md) records maintained tar
 
 ```toml
 [dependencies]
-whatsapp-rust = "0.7"
+whatsapp-rust = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 ```
 

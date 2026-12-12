@@ -281,6 +281,18 @@ pub struct GroupCallUpdate {
     pub relay: Option<GroupCallRelay>,
 }
 
+impl GroupCallUpdate {
+    /// Whether every device of a connected participant has a PID, so a key fanned out for this
+    /// roster reaches all of them.
+    pub fn connected_pids_complete(&self) -> bool {
+        self.participants
+            .iter()
+            .filter(|participant| participant.is_connected())
+            .flat_map(|participant| &participant.devices)
+            .all(|device| device.pid.is_some())
+    }
+}
+
 impl crate::stats::HeapSize for GroupCallUpdate {
     fn heap_bytes(&self) -> usize {
         use crate::stats::HeapSize;
@@ -311,6 +323,10 @@ pub struct GroupCallEncRekey {
     pub encryption_version: u32,
     #[serde(skip)]
     pub ciphertext: Vec<u8>,
+    /// The `<enc count>` the sender stamped: how many times this epoch was
+    /// already re-sent after a retry receipt. Zero when absent.
+    #[builder(default)]
+    pub retry_count: u32,
 }
 
 impl core::fmt::Debug for GroupCallEncRekey {
@@ -323,6 +339,7 @@ impl core::fmt::Debug for GroupCallEncRekey {
             .field("encryption_type", &self.encryption_type)
             .field("encryption_version", &self.encryption_version)
             .field("ciphertext", &"[redacted]")
+            .field("retry_count", &self.retry_count)
             .finish()
     }
 }
@@ -335,11 +352,36 @@ pub struct CallLink {
     pub media: CallLinkMedia,
 }
 
+impl CallLinkMedia {
+    /// The path segment of a shareable call-link URL. This is not the `media`
+    /// wire value: WA Web writes audio links as `/voice/`
+    /// (`WAWebVoipCallLinkUrl.getCallLinkUrl`), while the stanzas say `audio`.
+    pub fn url_segment(self) -> &'static str {
+        match self {
+            Self::Audio => "voice",
+            Self::Video => "video",
+        }
+    }
+
+    /// Reads a call-link URL path segment. `voice` is what WA Web emits and
+    /// accepts (`WAWebParseCallLinkType`, case-insensitive); `audio` is kept
+    /// for links built by older releases of this crate.
+    pub fn from_url_segment(segment: &str) -> Option<Self> {
+        if segment.eq_ignore_ascii_case("video") {
+            Some(Self::Video)
+        } else if segment.eq_ignore_ascii_case("voice") || segment.eq_ignore_ascii_case("audio") {
+            Some(Self::Audio)
+        } else {
+            None
+        }
+    }
+}
+
 impl CallLink {
     pub fn url(&self) -> String {
         format!(
             "https://call.whatsapp.com/{}/{}",
-            self.media.as_str(),
+            self.media.url_segment(),
             self.token
         )
     }

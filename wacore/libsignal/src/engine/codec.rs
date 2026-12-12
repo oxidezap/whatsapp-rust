@@ -100,7 +100,15 @@ enum StoredChainRole {
 }
 fn decode_chain(input: &[u8], role: StoredChainRole) -> Result<Chain> {
     let f = fields(input)?;
-    let ck = data(&f, 3)?.map(fields).transpose()?;
+    let mut chain_index = None;
+    let mut chain_key = None;
+    if let Some(bytes) = data(&f, 3)? {
+        scan_fields(bytes, |(number, value)| match number {
+            1 => chain_index = Some(value),
+            2 => chain_key = Some(value),
+            _ => {}
+        })?;
+    }
     let mut skipped = VecDeque::new();
     for (n, v) in &f {
         if *n == 4 {
@@ -118,21 +126,12 @@ fn decode_chain(input: &[u8], role: StoredChainRole) -> Result<Chain> {
                 .transpose()?,
             StoredChainRole::Receiver => None,
         },
-        index: ck.as_ref().map(|f| number(f, 1)).transpose()?.unwrap_or(0),
-        key: ck
-            .as_ref()
-            .map(|f| data(f, 2))
+        index: chain_index.map(as_u32).transpose()?.unwrap_or_default(),
+        key: chain_key
+            .map(|value| array(as_bytes(value)?))
             .transpose()?
-            .flatten()
-            .map(array)
-            .transpose()?
-            .unwrap_or([0; 32]),
-        exhausted: ck
-            .as_ref()
-            .map(|f| data(f, 2))
-            .transpose()?
-            .flatten()
-            .is_none(),
+            .unwrap_or_default(),
+        exhausted: chain_key.is_none(),
         skipped: skipped.into(),
         message_key_limit: one(&f, 100).map(as_u32).transpose()?,
     })
@@ -481,6 +480,38 @@ pub fn decode_signed_pre_key(input: &[u8]) -> Result<SignedPreKeyRecord> {
         timestamp,
     })
 }
+/// Local storage form, not exchanged with peers: 1 id, 2 seed, 3 signature,
+/// 4 timestamp (fixed64), 5 last resort.
+pub fn encode_kyber_pre_key(record: &KyberPreKeyRecord) -> Vec<u8> {
+    // Tagged fields: id 1+4, seed 2+64, signature 2+64, timestamp 1+8,
+    // last resort 1+1.
+    let mut out = Vec::with_capacity(148);
+    uint(&mut out, 1, record.id.into());
+    bytes(&mut out, 2, &record.seed);
+    bytes(&mut out, 3, &record.signature);
+    fixed64(&mut out, 4, record.timestamp);
+    uint(&mut out, 5, record.last_resort.into());
+    out
+}
+pub fn decode_kyber_pre_key(input: &[u8]) -> Result<KyberPreKeyRecord> {
+    let f = fields(input)?;
+    let id = number(&f, 1)?;
+    if id >= KYBER_PRE_KEY_ID_LIMIT {
+        return Err(Error::Encoding("kyber prekey id out of range"));
+    }
+    let timestamp = match one(&f, 4) {
+        Some(Value::Fixed64(value)) => value,
+        None => 0,
+        _ => return Err(Error::Encoding("timestamp must be fixed64")),
+    };
+    Ok(KyberPreKeyRecord {
+        id,
+        seed: raw(&f, 2)?,
+        signature: raw(&f, 3)?,
+        timestamp,
+        last_resort: number(&f, 5)? != 0,
+    })
+}
 pub fn encode_identity_key_pair(key: &KeyPair) -> Vec<u8> {
     let mut out = Vec::new();
     bytes(&mut out, 1, &tagged_key(&key.public));
@@ -529,6 +560,26 @@ mod parser_budget_tests {
         bytes(&mut signing, 1, &tagged_key(&[7; 32]));
         bytes(&mut out, 3, &signing);
         out
+    }
+
+    #[test]
+    fn stored_chain_key_uses_the_last_values() {
+        let mut blob = receiver();
+        let mut position = Vec::new();
+        bytes(&mut position, 1, b"ignored earlier index");
+        uint(&mut position, 2, 1);
+        uint(&mut position, 1, 13);
+        bytes(&mut position, 2, &[9; 32]);
+        bytes(&mut blob, 3, &position);
+
+        let decoded = decode_chain(&blob, StoredChainRole::Receiver).unwrap();
+        assert_eq!(decoded.index, 13);
+        assert_eq!(decoded.key, [9; 32]);
+        assert!(!decoded.exhausted);
+
+        uint(&mut position, 2, 1);
+        bytes(&mut blob, 3, &position);
+        assert!(decode_chain(&blob, StoredChainRole::Receiver).is_err());
     }
 
     #[test]

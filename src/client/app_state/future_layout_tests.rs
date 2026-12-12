@@ -22,8 +22,16 @@ async fn app_state_async_frames_fit_small_heap_blocks() {
         error: None,
     };
     let message = wa::Message::default();
-    let error = anyhow::anyhow!("synthetic layout probe");
+    let error = AppStateSyncFailure::new(AppStateSyncFailureKind::NoOwnJidForKeyRequest);
+    let (_sender, receiver) = async_channel::bounded(1);
     let frames = [
+        (
+            "worker",
+            size_of_val(&Client::run_sync_task_worker(
+                Arc::downgrade(&client),
+                receiver,
+            )),
+        ),
         (
             "sync",
             size_of_val(&client.sync_collections_batched(vec![WAPatchName::Regular], scope)),
@@ -41,8 +49,9 @@ async fn app_state_async_frames_fit_small_heap_blocks() {
             size_of_val(&client.sync_collections_batched_inner(
                 vec![WAPatchName::Regular],
                 scope,
-                BatchedSyncRequest::default(),
+                false,
                 &mut outcome,
+                None,
             )),
         ),
         (
@@ -185,7 +194,10 @@ struct StreamingOnly;
 
 #[async_trait::async_trait]
 impl crate::http::HttpClient for StreamingOnly {
-    async fn execute(&self, _: crate::http::HttpRequest) -> Result<crate::http::HttpResponse> {
+    async fn execute(
+        &self,
+        _: crate::http::HttpRequest,
+    ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
         unreachable!()
     }
     fn supports_streaming(&self) -> bool {
@@ -194,7 +206,7 @@ impl crate::http::HttpClient for StreamingOnly {
     fn execute_streaming(
         &self,
         _: crate::http::HttpRequest,
-    ) -> Result<wacore::net::StreamingHttpResponse> {
+    ) -> Result<wacore::net::StreamingHttpResponse, crate::http::HttpError> {
         unreachable!()
     }
 }

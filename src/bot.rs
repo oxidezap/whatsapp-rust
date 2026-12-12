@@ -106,14 +106,28 @@ pub enum BotBuilderError {
     Client(#[from] ClientBuilderError),
 }
 
-/// `message` is `Arc` so cloning the context across spawned tasks only bumps a
-/// refcount, matching the pattern used by serenity's `Context` and matrix-sdk's
-/// `Room`/`Client`.
+/// A decrypted message and the client available to a bot message handler.
+///
+/// Use [`Self::reply`] for plain text, [`Self::reply_quoting`] to quote the
+/// incoming message, or [`Self::send_message`] to send a prepared protobuf.
+///
+/// ```
+/// use whatsapp_rust::{SendError, bot::MessageContext};
+///
+/// async fn respond(ctx: MessageContext) -> Result<(), SendError> {
+///     ctx.reply_quoting("I received your message").await?;
+///     Ok(())
+/// }
+/// ```
+///
 #[derive(Clone, bon::Builder)]
 #[non_exhaustive]
 pub struct MessageContext {
+    /// Shared incoming payload. Clone the Arc to retain it beyond the handler.
     pub message: Arc<wa::Message>,
+    /// Incoming message ID, routing information, and sender metadata.
     pub info: MessageInfo,
+    /// The client that received the message, for operations beyond replies.
     pub client: Arc<Client>,
     /// Disappearing-message timer of the chat this message arrived in, in
     /// seconds, when the stanza carried one. Mirrors
@@ -326,6 +340,76 @@ pub enum BotRunOutcome {
 pub struct BotShutdownReport {
     pub shutdown: crate::ShutdownReport,
     pub run: BotRunOutcome,
+}
+
+impl BotShutdownReport {
+    /// Whether local cleanup was clean and the supervisor observed terminal shutdown.
+    pub fn is_clean(&self) -> bool {
+        self.shutdown.is_clean()
+            && matches!(
+                self.run,
+                BotRunOutcome::Completed(crate::RunCompletionReason::ShutdownRequested)
+            )
+    }
+
+    /// Return an error containing the original report if shutdown was incomplete.
+    pub fn into_result(self) -> Result<(), BotShutdownError> {
+        if self.is_clean() {
+            Ok(())
+        } else {
+            Err(BotShutdownError(Box::new(self)))
+        }
+    }
+}
+
+/// An incomplete bot shutdown with its original observations.
+#[derive(Debug, thiserror::Error)]
+#[error("bot shutdown was incomplete: {0:?}")]
+pub struct BotShutdownError(pub Box<BotShutdownReport>);
+
+#[cfg(test)]
+mod shutdown_report_tests {
+    use super::*;
+    use crate::DrainOutcome;
+
+    fn clean_report() -> BotShutdownReport {
+        BotShutdownReport {
+            shutdown: crate::ShutdownReport {
+                inbound: DrainOutcome::Completed,
+                outbound: DrainOutcome::Completed,
+                device: Ok(()),
+                signal_settle: DrainOutcome::Completed,
+                message_secrets: Default::default(),
+            },
+            run: BotRunOutcome::Completed(crate::RunCompletionReason::ShutdownRequested),
+        }
+    }
+
+    #[test]
+    fn shutdown_report_distinguishes_cleanup_from_supervisor_completion() {
+        assert!(clean_report().into_result().is_ok());
+        let mut report = clean_report();
+        report.run = BotRunOutcome::AbortRequested;
+        assert!(report.shutdown.is_clean());
+        assert!(matches!(
+            report.into_result().unwrap_err().0.run,
+            BotRunOutcome::AbortRequested
+        ));
+    }
+
+    #[test]
+    fn shutdown_report_preserves_cleanup_failure() {
+        let mut report = clean_report();
+        report.shutdown.outbound = DrainOutcome::TimedOut;
+        assert_eq!(
+            report.into_result().unwrap_err().0.shutdown.outbound,
+            DrainOutcome::TimedOut
+        );
+
+        let mut report = clean_report();
+        report.shutdown.message_secrets.failed_batches = 1;
+        assert!(!report.is_clean());
+    }
 }
 
 // Builder callbacks belong to the driver, not the Client's event bus lifetime.
@@ -761,6 +845,38 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
         self.client_builder.options()
     }
 
+    /// Use a registered mobile primary with an explicit transport factory.
+    /// Supply its clocked runtime with `with_runtime_arc`; shared client validation
+    /// checks the clock, credentials and environment when the bot is built.
+    /// The last mobile session setter replaces the role, session and transport.
+    #[cfg(feature = "mobile-core")]
+    pub fn with_mobile_session(
+        mut self,
+        session: Arc<crate::RegisteredMobileSession>,
+        transport: Arc<dyn crate::transport::TransportFactory>,
+    ) -> BotBuilder<B, Provided, H, R> {
+        self.client_builder = self
+            .client_builder
+            .with_mobile_session(session)
+            .with_transport_factory_arc(transport);
+        self.cast()
+    }
+
+    /// Link as a native mobile companion using the shared QR/pairing flow.
+    /// The last mobile session setter replaces the role, session and transport.
+    #[cfg(feature = "mobile-core")]
+    pub fn with_mobile_companion_session(
+        mut self,
+        session: Arc<crate::MobileCompanionSession>,
+        transport: Arc<dyn crate::transport::TransportFactory>,
+    ) -> BotBuilder<B, Provided, H, R> {
+        self.client_builder = self
+            .client_builder
+            .with_mobile_companion_session(session)
+            .with_transport_factory_arc(transport);
+        self.cast()
+    }
+
     /// Share an already-erased transport without wrapping it in another Arc.
     pub fn with_transport_factory_arc(
         mut self,
@@ -892,9 +1008,10 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     ///   default agent retains 3 idle connections and 2 per host, which one bot
     ///   fills and a fleet contends over: 8 concurrent workers sharing the
     ///   default agent reused 79% of their connections where a client each
-    ///   reused 95%. Size the pool for the fleet — build a `ureq::Agent` with
-    ///   **both** `max_idle_connections` and `max_idle_connections_per_host` at
-    ///   the intended concurrency, and pass `UreqHttpClient::with_agent(agent)`.
+    ///   reused 95%. Set both `max_idle_connections` and
+    ///   `max_idle_connections_per_host` for the intended concurrency. Use
+    ///   `UreqHttpClient::tls_config_builder()` for the agent's TLS settings,
+    ///   then pass it to `UreqHttpClient::with_agent`.
     ///   Both, because a fleet's media requests converge on the same CDN
     ///   authority, so the per-host cap binds first and raising only the global
     ///   one changes nothing. Sized that way the reuse rate comes back to 95%
@@ -1565,8 +1682,9 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     /// Outbound retry resends to a chat are bounded by a token bucket: `burst`
     /// is the instantaneous allowance, `refill_per_min` the sustained ceiling
     /// per chat. This caps the aggregate resend rate WhatsApp's anti-abuse
-    /// penalizes during a PN to LID migration fan-out, while throttled devices
-    /// still recover via the fresh-SKDM mark. A `burst` of 0 disables it.
+    /// penalizes during a PN to LID migration fan-out. A throttled receipt is dropped without repair; recovery needs
+    /// another eligible receipt (count below the cap) while the message is
+    /// still cached — refill alone repairs nothing. A `burst` of 0 disables it.
     ///
     /// Defaults are conservative (burst 20, refill 10/min) and apply without
     /// calling this. Can also be retuned live via
@@ -1575,6 +1693,12 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
         self.client_builder = self
             .client_builder
             .with_resend_rate_limit(burst, refill_per_min);
+        self
+    }
+
+    /// Size the deferred transport ACK queue. See [`crate::AckQueueLimits`].
+    pub fn with_ack_queue_limits(mut self, items: usize, bytes: usize) -> Self {
+        self.client_builder = self.client_builder.with_ack_queue_limits(items, bytes);
         self
     }
 
@@ -1634,6 +1758,22 @@ impl BotBuilder<Provided, Provided, Provided, Provided> {
         tracing::instrument(name = "wa.bot.build", level = "debug", skip_all, err(Debug))
     )]
     async fn build_graph(self) -> Result<Bot, BotBuilderError> {
+        #[cfg(feature = "mobile-core")]
+        if let (Some(session), Some(options)) = (
+            self.client_builder.mobile_companion_session(),
+            self.pair_code_options.as_ref(),
+        ) {
+            session
+                .pairing_metadata(options)
+                .map_err(ClientBuilderError::MobileSession)?;
+        }
+        #[cfg(feature = "mobile-core")]
+        if self.client_builder.has_primary_mobile_session() && self.pair_code_options.is_some() {
+            return Err(ClientBuilderError::MobileSessionConfiguration(
+                "primary sessions cannot request companion pairing codes",
+            )
+            .into());
+        }
         // Typestate guarantees the backend and embedded platform dependencies are present.
         let Some(backend) = self.backend else {
             unreachable!("typestate guarantees all required fields are Provided")
@@ -1643,7 +1783,15 @@ impl BotBuilder<Provided, Provided, Provided, Provided> {
 
         // Note: For multi-account mode, select the backend with SqliteDatabase::store()
         // before passing it to with_backend_arc()
-        let persistence_manager = Arc::new(PersistenceManager::new(backend).await?);
+        let manager = if self.client_builder.has_mobile_session() {
+            PersistenceManager::restore(backend).await?.ok_or(
+                ClientBuilderError::MobileSessionConfiguration("mobile namespace not provisioned"),
+            )?
+        } else {
+            PersistenceManager::new(backend).await?
+        };
+        self.client_builder.validate_persisted_session(&manager)?;
+        let persistence_manager = Arc::new(manager);
 
         // Apply initial push name if specified (for deterministic mock server phone assignment)
         if let Some(name) = self.initial_push_name {
@@ -1706,8 +1854,157 @@ mod tests {
     use crate::TokioRuntime;
     use crate::http::{HttpClient, HttpRequest, HttpResponse};
     use crate::store::SqliteStore;
-    use anyhow::Result;
     use whatsapp_rust_tokio_transport::TokioWebSocketTransportFactory;
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn mobile_primary_bot_preserves_profile_and_requires_its_clock() {
+        let backend = crate::test_utils::primary_test_backend();
+        let (source, transport) =
+            crate::test_utils::create_primary_iq_test_client_with_backend(backend.clone()).await;
+        let session = source.primary_mobile_session().unwrap().clone();
+        let factory: Arc<dyn crate::transport::TransportFactory> =
+            Arc::new(crate::transport::mock::MockTransportFactory::new());
+        let build = |runtime| {
+            Bot::builder()
+                .with_backend_arc(backend.clone())
+                .with_mobile_session(session.clone(), factory.clone())
+                .with_runtime_arc(runtime)
+                .with_http_client(MockHttpClient)
+                .on_message(|_context| async {})
+        };
+
+        let bot = build(source.runtime.clone()).build().await.unwrap();
+        let client = bot.client();
+        assert!(client.is_mobile_primary());
+        assert!(Arc::ptr_eq(
+            client.primary_mobile_session().unwrap(),
+            &session
+        ));
+        assert!(Arc::ptr_eq(&client.transport_factory, &factory));
+        assert_eq!(
+            client.sending_identity_role(),
+            source.sending_identity_role()
+        );
+        assert!(matches!(
+            build(Arc::new(TokioRuntime)).build().await,
+            Err(BotBuilderError::Client(
+                ClientBuilderError::MobileSessionConfiguration("missing instance clock")
+            ))
+        ));
+        assert!(transport.sent().is_empty());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn mobile_primary_bot_rejects_companion_pairing_before_initializing_storage() {
+        use crate::store::traits::DeviceStore as _;
+        let (source, _) = crate::test_utils::create_primary_iq_test_client_with_backend(
+            crate::test_utils::primary_test_backend(),
+        )
+        .await;
+        let backend = crate::test_utils::primary_test_backend();
+        let result = Bot::builder()
+            .with_backend_arc(backend.clone())
+            .with_mobile_session(
+                source.primary_mobile_session().unwrap().clone(),
+                Arc::new(crate::transport::mock::MockTransportFactory::new()),
+            )
+            .with_runtime_arc(source.runtime.clone())
+            .with_http_client(MockHttpClient)
+            .with_pair_code(PairCodeOptions {
+                phone_number: "99910000000".into(),
+                ..Default::default()
+            })
+            .build()
+            .await;
+        assert!(matches!(
+            result,
+            Err(BotBuilderError::Client(
+                ClientBuilderError::MobileSessionConfiguration(
+                    "primary sessions cannot request companion pairing codes"
+                )
+            ))
+        ));
+        assert!(backend.load().await.unwrap().is_none());
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn failed_companion_bot_build_does_not_block_later_provisioning() {
+        let (source, _) = crate::test_utils::create_primary_iq_test_client_with_backend(
+            crate::test_utils::primary_test_backend(),
+        )
+        .await;
+        let backend = create_test_sqlite_backend().await;
+        let (session, keys) = crate::MobileCompanionSession::synthetic_fixture();
+        let session = Arc::new(session);
+        let result = Bot::builder()
+            .with_backend_arc(backend.clone())
+            .with_mobile_companion_session(
+                session.clone(),
+                Arc::new(crate::transport::mock::MockTransportFactory::new()),
+            )
+            .with_runtime_arc(source.runtime.clone())
+            .with_http_client(MockHttpClient)
+            .build()
+            .await;
+        assert!(matches!(
+            result,
+            Err(BotBuilderError::Client(
+                ClientBuilderError::MobileSessionConfiguration("mobile namespace not provisioned")
+            ))
+        ));
+        assert!(
+            !backend.exists().await.unwrap(),
+            "failed build must not create a placeholder"
+        );
+        session.provision(backend.clone(), keys).await.unwrap();
+        assert!(
+            backend
+                .load()
+                .await
+                .unwrap()
+                .unwrap()
+                .mobile_session
+                .is_some()
+        );
+    }
+
+    #[cfg(feature = "mobile-core")]
+    #[tokio::test]
+    async fn native_companion_bot_rejects_invalid_code_metadata_before_initializing_storage() {
+        use crate::store::traits::DeviceStore as _;
+        let (source, _) = crate::test_utils::create_primary_iq_test_client_with_backend(
+            crate::test_utils::primary_test_backend(),
+        )
+        .await;
+        let backend = crate::test_utils::primary_test_backend();
+        let (session, _) = crate::MobileCompanionSession::synthetic_fixture();
+        let result = Bot::builder()
+            .with_backend_arc(backend.clone())
+            .with_mobile_companion_session(
+                Arc::new(session),
+                Arc::new(crate::transport::mock::MockTransportFactory::new()),
+            )
+            .with_runtime_arc(source.runtime.clone())
+            .with_http_client(MockHttpClient)
+            .with_pair_code(PairCodeOptions {
+                phone_number: "99910000000".into(),
+                ..Default::default()
+            })
+            .build()
+            .await;
+        assert!(matches!(
+            result,
+            Err(BotBuilderError::Client(ClientBuilderError::MobileSession(
+                wacore::mobile::MobileSessionError::InvalidProfile(
+                    "native pairing display required"
+                )
+            )))
+        ));
+        assert!(backend.load().await.unwrap().is_none());
+    }
 
     // Mock HTTP client for testing
     #[derive(Debug, Clone)]
@@ -1715,7 +2012,10 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HttpClient for MockHttpClient {
-        async fn execute(&self, _request: HttpRequest) -> Result<HttpResponse> {
+        async fn execute(
+            &self,
+            _request: HttpRequest,
+        ) -> Result<HttpResponse, crate::http::HttpError> {
             // Return a mock response for version fetching
             Ok(HttpResponse::new(200, br#"self.__swData=JSON.parse(/*BTDS*/"{\"dynamic_data\":{\"SiteData\":{\"server_revision\":1026131876,\"client_revision\":1026131876}}}");"#.to_vec()))
         }
@@ -1772,7 +2072,7 @@ mod tests {
         fn install(
             &self,
             _context: crate::plugins::PluginContext,
-        ) -> wacore::runtime::BoxFuture<'_, Result<Arc<Self::Api>>> {
+        ) -> wacore::runtime::BoxFuture<'_, crate::plugins::PluginResult<Arc<Self::Api>>> {
             Box::pin(async { Ok(Arc::new("installed")) })
         }
     }
@@ -2421,7 +2721,7 @@ mod tests {
                 _: &str,
                 _: Option<wa::message::HistorySyncType>,
                 _: &[u8],
-            ) -> Result<()> {
+            ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 Ok(())
             }
         }

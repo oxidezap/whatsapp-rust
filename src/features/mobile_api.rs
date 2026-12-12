@@ -8,9 +8,9 @@ pub mod mobile_registration;
 pub mod mobile_session;
 
 pub use mobile_session::{
-    MobileAppStatePolicy, MobileEphemeralKeyProvider, MobileLoginAttempt,
-    MobileLoginOptionsProvider, RegisteredMobileSession, RegistrationLoginPhoneIdMapping,
-    validate_registration_login_profile,
+    MobileAppStatePolicy, MobileCompanionProvisionError, MobileCompanionSession,
+    MobileEphemeralKeyProvider, MobileLoginAttempt, MobileLoginOptionsProvider,
+    RegisteredMobileSession, RegistrationLoginPhoneIdMapping, validate_registration_login_profile,
 };
 pub use wacore::mobile;
 pub use wacore::mobile::primary::PrimarySelfIdentityProfile;

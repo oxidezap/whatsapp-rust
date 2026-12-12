@@ -1,77 +1,52 @@
 //! Handler for incoming `<presence>` stanzas.
 
-use super::traits::StanzaHandler;
 use crate::client::Client;
-use async_trait::async_trait;
 use log::debug;
-use std::sync::Arc;
-use wacore::stanza::wire_tags::StanzaTag;
 use wacore::types::events::{Event, PresenceUpdate};
 use wacore::types::presence::PresenceStatus;
+use wacore_binary::NodeRef;
 
-/// Handler for `<presence>` stanzas.
-///
-/// Parses incoming presence updates and dispatches `Event::Presence` via the event bus.
-#[derive(Default)]
-pub(crate) struct PresenceHandler;
+#[cfg_attr(
+    feature = "tracing",
+    tracing::instrument(name = "wa.recv.presence", level = "debug", skip_all)
+)]
+pub(crate) fn handle_presence(client: &Client, nr: &NodeRef<'_>) {
+    let from_jid = match nr.get_attr("from").and_then(|v| v.to_jid()) {
+        Some(jid) => jid,
+        None => {
+            debug!(target: "PresenceHandler", "Presence stanza missing or invalid 'from' attribute");
+            return;
+        }
+    };
 
-#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
-#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
-impl StanzaHandler for PresenceHandler {
-    fn tag(&self) -> &'static str {
-        StanzaTag::Presence.as_str()
-    }
+    let unavailable = nr
+        .get_attr("type")
+        .is_some_and(|v| v.as_str() == "unavailable");
 
-    #[cfg_attr(
-        feature = "tracing",
-        tracing::instrument(name = "wa.recv.presence", level = "debug", skip_all)
-    )]
-    async fn handle(
-        &self,
-        client: Arc<Client>,
-        node: Arc<wacore_binary::OwnedNodeRef>,
-        _cancelled: &mut bool,
-    ) -> bool {
-        let nr = node.get();
-        let from_jid = match nr.get_attr("from").and_then(|v| v.to_jid()) {
-            Some(jid) => jid,
-            None => {
-                debug!(target: "PresenceHandler", "Presence stanza missing or invalid 'from' attribute");
-                return true;
-            }
-        };
+    // Parse last_seen from 'last' attribute if present
+    let last_seen = nr
+        .get_attr("last")
+        .map(|v| v.as_str())
+        .and_then(|s| s.parse::<i64>().ok())
+        .and_then(wacore::time::from_secs);
 
-        let unavailable = nr
-            .get_attr("type")
-            .is_some_and(|v| v.as_str() == "unavailable");
+    debug!(
+        target: "PresenceHandler",
+        "Received presence from {}: unavailable={}",
+        from_jid.observe(), unavailable
+    );
 
-        // Parse last_seen from 'last' attribute if present
-        let last_seen = nr
-            .get_attr("last")
-            .map(|v| v.as_str())
-            .and_then(|s| s.parse::<i64>().ok())
-            .and_then(wacore::time::from_secs);
-
-        debug!(
-            target: "PresenceHandler",
-            "Received presence from {}: unavailable={}",
-            from_jid.observe(), unavailable
-        );
-
-        client.core.event_bus.dispatch(Event::Presence(
-            PresenceUpdate::builder()
-                .from(from_jid)
-                .status(if unavailable {
-                    PresenceStatus::Unavailable
-                } else {
-                    PresenceStatus::Available
-                })
-                .maybe_last_seen(last_seen)
-                .build(),
-        ));
-
-        true
-    }
+    client.core.event_bus.dispatch(Event::Presence(
+        PresenceUpdate::builder()
+            .from(from_jid)
+            .status(if unavailable {
+                PresenceStatus::Unavailable
+            } else {
+                PresenceStatus::Available
+            })
+            .maybe_last_seen(last_seen)
+            .build(),
+    ));
 }
 
 #[cfg(test)]
@@ -98,12 +73,8 @@ mod tests {
             if let Some(value) = wire_type {
                 node = node.attr("type", value);
             }
-            PresenceHandler
-                .handle(
-                    client.clone(),
-                    crate::test_utils::node_to_owned_ref(&node.build()),
-                    &mut false,
-                )
+            client
+                .process_node(crate::test_utils::node_to_owned_ref(&node.build()))
                 .await;
             let event = events.recv().await.unwrap();
             let Event::Presence(update) = &*event else {
@@ -111,7 +82,7 @@ mod tests {
             };
             assert_eq!(update.from.to_string(), from);
             assert_eq!(update.status, status);
-            assert_eq!(update.last_seen.unwrap().timestamp(), 1700000000);
+            assert_eq!(update.last_seen.unwrap().as_secs(), 1700000000);
         }
     }
 }

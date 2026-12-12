@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use e2e_tests::{TestClient, text_msg};
 use tokio::sync::Mutex;
 use whatsapp_rust::Jid;
+use whatsapp_rust::bench_support::connected_idle::wait_for_startup_tasks;
+use whatsapp_rust::wacore::store::traits::AppSyncStore;
 
 // Deterministic allocator for CodSpeed's memory instrument: `realloc` always
 // allocates a fresh block and copies, never growing in place. Whether the system
@@ -170,19 +172,30 @@ fn pair_recv() -> &'static Mutex<Pair> {
 // in for the old hand-divided amortized number.
 const BATCH_SIZES: [u64; 2] = [1, 20];
 
-/// Client creation through Connected (ready). The runtime is initialized
-/// outside the measured closure so first-call thread-pool/logger startup is not
-/// charged to the result. The cheap disconnect stays inside on purpose: the
-/// connect handshake dominates its cost, and tearing the client down each
-/// iteration stops sessions leaking across iterations on the mock server.
+/// Fresh pairing through readiness, full startup sync and disconnect. Cold
+/// HTTP downloads have a separate baseline from the old pooled workload.
 #[divan::bench]
-fn connect_to_ready(bencher: divan::Bencher) {
+fn connect_to_ready_cold_http(bencher: divan::Bencher) {
     let rt = rt();
     bencher.bench_local(|| {
         rt.block_on(async {
-            let c = TestClient::connect("bench_connect")
+            let c = TestClient::connect_unpooled("bench_connect")
                 .await
                 .expect("connect client");
+            // Connected can arrive while App State snapshots are still downloading.
+            wait_for_startup_tasks(&c.client)
+                .await
+                .expect("finish startup before disconnect");
+            for collection in whatsapp_rust::schemas::COLLECTIONS {
+                assert!(
+                    c.backend
+                        .get_version(collection.as_str())
+                        .await
+                        .expect("read collection version")
+                        .is_some(),
+                    "missing startup collection {collection:?}"
+                );
+            }
             c.disconnect().await;
         });
     });

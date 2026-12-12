@@ -67,29 +67,65 @@ pub fn validate_snapshot(
     collection: &str,
     snapshot: &wa::SyncdSnapshot,
 ) -> Result<(), ValidationError> {
+    validate_snapshot_fields(
+        collection,
+        snapshot
+            .version
+            .as_option()
+            .map_or(Value::Undefined, version_view),
+        snapshot.records.iter().map(record_view).collect(),
+        snapshot.mac.as_deref(),
+        snapshot
+            .key_id
+            .as_option()
+            .map_or(Value::Undefined, key_view),
+    )
+}
+
+pub fn validate_snapshot_view(
+    collection: &str,
+    snapshot: &wa::SyncdSnapshotView<'_>,
+) -> Result<(), ValidationError> {
+    validate_snapshot_fields(
+        collection,
+        snapshot
+            .version
+            .as_option()
+            .map_or(Value::Undefined, |v| version_field(v.version)),
+        snapshot
+            .records
+            .iter()
+            .map(|record| {
+                record_fields(
+                    record.index.as_option().map(|index| index.blob),
+                    record.value.as_option().map(|value| value.blob),
+                    record.key_id.as_option().map(|key| key.id),
+                )
+            })
+            .collect(),
+        snapshot.mac,
+        snapshot
+            .key_id
+            .as_option()
+            .map_or(Value::Undefined, |key| key_field(key.id)),
+    )
+}
+
+fn validate_snapshot_fields<'a>(
+    collection: &str,
+    version: Value<'a>,
+    records: Vec<Value<'a>>,
+    mac: Option<&'a [u8]>,
+    key_id: Value<'a>,
+) -> Result<(), ValidationError> {
     generated::validate_snapshot_protobuf(
         &mut NativeTransforms::default(),
         &Value::Text(collection.into()),
         &object(vec![
-            (
-                "version",
-                snapshot
-                    .version
-                    .as_option()
-                    .map_or(Value::Undefined, version_view),
-            ),
-            (
-                "records",
-                Value::list(snapshot.records.iter().map(record_view).collect()),
-            ),
-            ("mac", bytes(snapshot.mac.as_deref())),
-            (
-                "keyId",
-                snapshot
-                    .key_id
-                    .as_option()
-                    .map_or(Value::Undefined, key_view),
-            ),
+            ("version", version),
+            ("records", Value::list(records)),
+            ("mac", bytes(mac)),
+            ("keyId", key_id),
         ]),
     )?;
     Ok(())
@@ -188,34 +224,36 @@ fn long(value: u64) -> Value<'static> {
 }
 #[inline(never)]
 fn key_view(key: &wa::KeyId) -> Value<'_> {
-    object(vec![("id", bytes(key.id.as_deref()))])
+    key_field(key.id.as_deref())
+}
+fn key_field(id: Option<&[u8]>) -> Value<'_> {
+    object(vec![("id", bytes(id))])
 }
 #[inline(never)]
 fn version_view(version: &wa::SyncdVersion) -> Value<'_> {
-    object(vec![(
-        "version",
-        version.version.map_or(Value::Undefined, long),
-    )])
+    version_field(version.version)
+}
+fn version_field(version: Option<u64>) -> Value<'static> {
+    object(vec![("version", version.map_or(Value::Undefined, long))])
 }
 #[inline(never)]
 fn record_view(record: &wa::SyncdRecord) -> Value<'_> {
+    record_fields(
+        record.index.as_option().map(|index| index.blob.as_deref()),
+        record.value.as_option().map(|value| value.blob.as_deref()),
+        record.key_id.as_option().map(|key| key.id.as_deref()),
+    )
+}
+fn record_fields<'a>(
+    index: Option<Option<&'a [u8]>>,
+    value: Option<Option<&'a [u8]>>,
+    key_id: Option<Option<&'a [u8]>>,
+) -> Value<'a> {
+    let blob = |value| object(vec![("blob", bytes(value))]);
     object(vec![
-        (
-            "index",
-            record.index.as_option().map_or(Value::Undefined, |index| {
-                object(vec![("blob", bytes(index.blob.as_deref()))])
-            }),
-        ),
-        (
-            "value",
-            record.value.as_option().map_or(Value::Undefined, |value| {
-                object(vec![("blob", bytes(value.blob.as_deref()))])
-            }),
-        ),
-        (
-            "keyId",
-            record.key_id.as_option().map_or(Value::Undefined, key_view),
-        ),
+        ("index", index.map_or(Value::Undefined, blob)),
+        ("value", value.map_or(Value::Undefined, blob)),
+        ("keyId", key_id.map_or(Value::Undefined, key_field)),
     ])
 }
 #[inline(never)]
@@ -382,7 +420,7 @@ impl<'a> Transforms<'a> for NativeTransforms {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use buffa::Message;
+    use waproto::protobuf::Message;
     fn make<T: Default>(set: impl FnOnce(&mut T)) -> T {
         let mut value = T::default();
         set(&mut value);
@@ -426,18 +464,32 @@ mod tests {
         assert!(validate_patch("test", &patch()).is_ok());
     }
     #[test]
-    fn snapshot_records_precede_mac_and_key_errors() {
-        let snapshot = make(|s: &mut wa::SyncdSnapshot| {
-            s.version = version().into();
-            s.records.push(wa::SyncdRecord::default());
-        });
-        assert_eq!(
-            validate_snapshot("test", &snapshot)
-                .unwrap_err()
-                .metric
-                .as_deref(),
-            Some("MISSING_MUTATION_INDEX")
-        );
+    fn snapshot_owned_and_view_validation_agree() {
+        let assert_validation = |snapshot: &wa::SyncdSnapshot, expected_metric: Option<&str>| {
+            let downloaded = wa::SyncdSnapshotOwnedView::from_owned(snapshot).unwrap();
+            let owned = validate_snapshot("test", snapshot);
+            assert_eq!(validate_snapshot_view("test", downloaded.view()), owned);
+            match expected_metric {
+                Some(metric) => assert_eq!(owned.unwrap_err().metric.as_deref(), Some(metric)),
+                None => assert!(owned.is_ok()),
+            }
+        };
+
+        let mut snapshot = wa::SyncdSnapshot::default();
+        snapshot.records.push(wa::SyncdRecord::default());
+        assert_validation(&snapshot, Some("MISSING_SNAPSHOT_VERSION"));
+
+        snapshot.version = version().into();
+        assert_validation(&snapshot, Some("MISSING_MUTATION_INDEX"));
+
+        snapshot.records[0] = record();
+        assert_validation(&snapshot, Some("MISSING_SNAPSHOT_MAC"));
+
+        snapshot.mac = Some(vec![]);
+        assert_validation(&snapshot, Some("MISSING_SNAPSHOT_KEY_ID"));
+
+        snapshot.key_id = key().into();
+        assert_validation(&snapshot, None);
     }
     #[test]
     fn inline_external_exclusion_precedes_mac_and_selects_projection() {

@@ -1,21 +1,73 @@
 //! Patch list parsing (snapshot + patches) - partial port of Go appstate/decode.go
 
-use anyhow::{Result, anyhow};
+use std::borrow::Cow;
 use std::str::FromStr;
+use thiserror::Error;
 use wacore_binary::node::{Node, NodeRef};
 use waproto::whatsapp as wa;
 
 pub use crate::schemas::WAPatchName;
+
+/// Errors that can occur during patch list parsing.
+#[derive(Debug, Error)]
+pub enum PatchDecodeError {
+    #[error("missing sync/collection")]
+    MissingSyncCollection,
+    #[error("missing sync node in response")]
+    MissingSyncNode,
+    #[error("collection missing 'name' attribute")]
+    MissingCollectionName,
+    #[error("attribute error: {0}")]
+    Binary(#[from] wacore_binary::BinaryError),
+    #[error("failed to unmarshal patch: {0}")]
+    UnmarshalPatch(#[from] waproto::protobuf::DecodeError),
+}
+
+pub type Result<T> = std::result::Result<T, PatchDecodeError>;
 
 #[derive(Debug, Clone)]
 pub struct PatchList {
     pub name: WAPatchName,
     pub has_more_patches: bool,
     pub patches: Vec<wa::SyncdPatch>,
-    pub snapshot: Option<wa::SyncdSnapshot>, // filled only if already present inline (currently never)
+    pub snapshot: Option<PatchSnapshot>,
     pub snapshot_ref: Option<wa::ExternalBlobReference>, // external reference to fetch
     /// Per-collection error from server (None = success).
     pub error: Option<CollectionSyncError>,
+}
+
+impl PatchList {
+    pub fn key_id_refs(&self) -> Vec<&[u8]> {
+        crate::decode::collect_key_id_refs(self.snapshot.as_ref(), &self.patches)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PatchSnapshot {
+    Owned(wa::SyncdSnapshot),
+    Downloaded(wa::SyncdSnapshotOwnedView),
+}
+
+impl PatchSnapshot {
+    pub fn version(&self) -> Option<u64> {
+        match self {
+            Self::Owned(snapshot) => snapshot.version.version,
+            Self::Downloaded(snapshot) => snapshot.version().version,
+        }
+    }
+
+    pub fn record_count(&self) -> usize {
+        match self {
+            Self::Owned(snapshot) => snapshot.records.len(),
+            Self::Downloaded(snapshot) => snapshot.records().len(),
+        }
+    }
+}
+
+impl From<wa::SyncdSnapshot> for PatchSnapshot {
+    fn from(snapshot: wa::SyncdSnapshot) -> Self {
+        Self::Owned(snapshot)
+    }
 }
 
 /// Per-collection error returned by the server inside a `<collection type="error">` node.
@@ -46,7 +98,7 @@ impl std::fmt::Display for CollectionSyncError {
 pub fn parse_patch_list(node: &Node) -> Result<PatchList> {
     let collection = node
         .get_optional_child_by_tag(&["sync", "collection"]) // naive path descent
-        .ok_or_else(|| anyhow!("missing sync/collection"))?;
+        .ok_or(PatchDecodeError::MissingSyncCollection)?;
     parse_single_collection(collection)
 }
 
@@ -58,10 +110,17 @@ pub fn parse_patch_list(node: &Node) -> Result<PatchList> {
 /// path reads is either parsed out of a borrowed slice or copied into the
 /// `PatchList` regardless, so it reads the borrowed tree directly.
 pub fn parse_patch_list_ref(node: &NodeRef<'_>) -> Result<PatchList> {
+    parse_sync_patch_list_ref(node).map(|(list, _)| list)
+}
+
+/// Parse a `<sync><collection ...>` response alongside the server's optional
+/// `<collection version="...">` attribute so callers can detect non-empty
+/// collections for which no snapshot was served.
+pub fn parse_sync_patch_list_ref(node: &NodeRef<'_>) -> Result<(PatchList, Option<u64>)> {
     let collection = node
         .get_optional_child_by_tag(&["sync", "collection"]) // naive path descent
-        .ok_or_else(|| anyhow!("missing sync/collection"))?;
-    parse_single_collection_ref(collection)
+        .ok_or(PatchDecodeError::MissingSyncCollection)?;
+    parse_single_collection_with_version_ref(collection)
 }
 
 /// Parse all `<collection>` children from a `<sync>` response into PatchLists.
@@ -71,22 +130,34 @@ pub fn parse_patch_list_ref(node: &NodeRef<'_>) -> Result<PatchList> {
 /// Borrowed counterpart of [`parse_patch_lists`], for the same reason as
 /// [`parse_patch_list_ref`].
 pub fn parse_patch_lists_ref(node: &NodeRef<'_>) -> Result<Vec<PatchList>> {
+    iter_sync_patch_lists_ref(node)?
+        .map(|entry| entry.map(|(list, _)| list))
+        .collect()
+}
+
+/// Borrowed counterpart of multi-collection sync parsing that preserves each
+/// collection node's optional `version` attribute alongside its decoded [`PatchList`].
+pub fn parse_sync_patch_lists_ref(node: &NodeRef<'_>) -> Result<Vec<(PatchList, Option<u64>)>> {
+    iter_sync_patch_lists_ref(node)?.collect()
+}
+
+/// Decode collections in response order without an intermediate list.
+pub fn iter_sync_patch_lists_ref(
+    node: &NodeRef<'_>,
+) -> Result<impl Iterator<Item = Result<(PatchList, Option<u64>)>>> {
     let sync_node = if node.tag == "sync" {
         node
     } else {
         node.get_optional_child("sync")
-            .ok_or_else(|| anyhow!("missing sync node in response"))?
+            .ok_or(PatchDecodeError::MissingSyncNode)?
     };
 
-    let Some(children) = sync_node.children() else {
-        return Ok(Vec::new());
-    };
-
-    children
+    Ok(sync_node
+        .children()
+        .unwrap_or_default()
         .iter()
         .filter(|c| c.tag == "collection")
-        .map(parse_single_collection_ref)
-        .collect()
+        .map(parse_single_collection_with_version_ref))
 }
 
 pub fn parse_patch_lists(node: &Node) -> Result<Vec<PatchList>> {
@@ -94,7 +165,7 @@ pub fn parse_patch_lists(node: &Node) -> Result<Vec<PatchList>> {
         node
     } else {
         node.get_optional_child("sync")
-            .ok_or_else(|| anyhow!("missing sync node in response"))?
+            .ok_or(PatchDecodeError::MissingSyncNode)?
     };
 
     let Some(children) = sync_node.children() else {
@@ -113,13 +184,12 @@ fn parse_single_collection(collection: &Node) -> Result<PatchList> {
     let mut ag = collection.attrs();
     let name_str = ag
         .optional_string("name")
-        .ok_or_else(|| anyhow!("collection missing 'name' attribute"))?
-        .to_string();
+        .ok_or(PatchDecodeError::MissingCollectionName)?;
     let has_more = ag.optional_bool("has_more_patches");
 
     // Check for per-collection error (WA Web: `3JJWKHeu5-P.js:54222-54254`)
     let col_type = ag.optional_string("type");
-    let error = parse_collection_error(collection, col_type.as_deref());
+    let error = parse_collection_error(collection, col_type.as_deref(), has_more);
 
     ag.finish()?;
 
@@ -157,7 +227,7 @@ fn parse_single_collection(collection: &Node) -> Result<PatchList> {
             {
                 match waproto::codec::syncd_patch_decode(raw.as_slice()) {
                     Ok(p) => patches.push(p),
-                    Err(e) => return Err(anyhow!("failed to unmarshal patch: {e}")),
+                    Err(e) => return Err(PatchDecodeError::UnmarshalPatch(e)),
                 }
             }
         }
@@ -183,33 +253,17 @@ fn parse_single_collection(collection: &Node) -> Result<PatchList> {
 fn parse_collection_error(
     collection: &Node,
     col_type: Option<&str>,
+    has_more: bool,
 ) -> Option<CollectionSyncError> {
     if col_type? != "error" {
         return None;
     }
-
-    // Parse error details from child node, or fall back to a default retryable
-    // error if the <error> child is missing/malformed.
-    let (code, text) = if let Some(error_node) = collection.get_optional_child("error") {
-        let mut error_attrs = error_node.attrs();
-        let code_str = error_attrs.optional_string("code");
-        let text = error_attrs
-            .optional_string("text")
-            .as_deref()
-            .unwrap_or("")
-            .to_string();
-        let code: u16 = code_str.as_deref().unwrap_or("0").parse().unwrap_or(0);
-        (code, text)
-    } else {
-        (0u16, "missing <error> child".to_string())
-    };
-
-    Some(match code {
-        409 => CollectionSyncError::Conflict {
-            has_more: collection.attrs().optional_bool("has_more_patches"),
-        },
-        400 | 404 => CollectionSyncError::Fatal { code, text },
-        _ => CollectionSyncError::Retry { code, text },
+    Some(match collection.get_optional_child("error") {
+        Some(node) => {
+            let mut attrs = node.attrs();
+            classify_collection_error(|key| attrs.optional_string(key), has_more)
+        }
+        None => missing_collection_error(),
     })
 }
 
@@ -217,16 +271,22 @@ fn parse_collection_error(
 /// rather than generic over the two node types: the owned and borrowed trees
 /// expose different attribute parsers and content enums, and the shared shape is
 /// three field reads.
-fn parse_single_collection_ref(collection: &NodeRef<'_>) -> Result<PatchList> {
+fn parse_single_collection_with_version_ref(
+    collection: &NodeRef<'_>,
+) -> Result<(PatchList, Option<u64>)> {
     let mut ag = collection.attrs();
     let name_str = ag
         .optional_string("name")
-        .ok_or_else(|| anyhow!("collection missing 'name' attribute"))?;
+        .ok_or(PatchDecodeError::MissingCollectionName)?;
     let has_more = ag.optional_bool("has_more_patches");
+    let server_version = ag
+        .optional_string("version")
+        .as_deref()
+        .and_then(|s| s.parse::<u64>().ok());
 
     // Check for per-collection error (WA Web: `3JJWKHeu5-P.js:54222-54254`)
     let col_type = ag.optional_string("type");
-    let error = parse_collection_error_ref(collection, col_type.as_deref());
+    let error = parse_collection_error_ref(collection, col_type.as_deref(), has_more);
 
     ag.finish()?;
 
@@ -257,59 +317,76 @@ fn parse_single_collection_ref(collection: &NodeRef<'_>) -> Result<PatchList> {
             {
                 match waproto::codec::syncd_patch_decode(raw) {
                     Ok(p) => patches.push(p),
-                    Err(e) => return Err(anyhow!("failed to unmarshal patch: {e}")),
+                    Err(e) => return Err(PatchDecodeError::UnmarshalPatch(e)),
                 }
             }
         }
     }
 
-    Ok(PatchList {
-        name: WAPatchName::from_str(&name_str).unwrap_or(WAPatchName::Unknown),
-        has_more_patches: has_more,
-        patches,
-        snapshot,
-        snapshot_ref,
-        error: error.or_else(|| {
-            unreadable_snapshot.then(|| CollectionSyncError::Retry {
-                code: 0,
-                text: "unreadable snapshot reference".to_string(),
-            })
-        }),
-    })
+    Ok((
+        PatchList {
+            name: WAPatchName::from_str(&name_str).unwrap_or(WAPatchName::Unknown),
+            has_more_patches: has_more,
+            patches,
+            snapshot,
+            snapshot_ref,
+            error: error.or_else(|| {
+                unreadable_snapshot.then(|| CollectionSyncError::Retry {
+                    code: 0,
+                    text: "unreadable snapshot reference".to_string(),
+                })
+            }),
+        },
+        server_version,
+    ))
 }
 
 /// Borrowed counterpart of [`parse_collection_error`].
 fn parse_collection_error_ref(
     collection: &NodeRef<'_>,
     col_type: Option<&str>,
+    has_more: bool,
 ) -> Option<CollectionSyncError> {
     if col_type? != "error" {
         return None;
     }
+    Some(match collection.get_optional_child("error") {
+        Some(node) => {
+            let mut attrs = node.attrs();
+            classify_collection_error(|key| attrs.optional_string(key), has_more)
+        }
+        None => missing_collection_error(),
+    })
+}
 
-    // Parse error details from child node, or fall back to a default retryable
-    // error if the <error> child is missing/malformed.
-    let (code, text) = if let Some(error_node) = collection.get_optional_child("error") {
-        let mut error_attrs = error_node.attrs();
-        let code_str = error_attrs.optional_string("code");
-        let text = error_attrs
-            .optional_string("text")
+fn missing_collection_error() -> CollectionSyncError {
+    CollectionSyncError::Retry {
+        code: 0,
+        text: "missing <error> child".to_string(),
+    }
+}
+
+#[inline]
+fn classify_collection_error<'a>(
+    mut attr: impl FnMut(&str) -> Option<Cow<'a, str>>,
+    has_more: bool,
+) -> CollectionSyncError {
+    let raw_code = attr("code");
+    let code = match raw_code.as_deref().unwrap_or_default().as_bytes() {
+        [b'4', b'0', digit @ (b'0' | b'4' | b'9')] => 400 + u16::from(digit - b'0'),
+        _ => raw_code
             .as_deref()
-            .unwrap_or("")
-            .to_string();
-        let code: u16 = code_str.as_deref().unwrap_or("0").parse().unwrap_or(0);
-        (code, text)
-    } else {
-        (0u16, "missing <error> child".to_string())
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0),
     };
-
-    Some(match code {
-        409 => CollectionSyncError::Conflict {
-            has_more: collection.attrs().optional_bool("has_more_patches"),
-        },
+    if code == 409 {
+        return CollectionSyncError::Conflict { has_more };
+    }
+    let text = attr("text").map_or_else(String::new, Cow::into_owned);
+    match code {
         400 | 404 => CollectionSyncError::Fatal { code, text },
         _ => CollectionSyncError::Retry { code, text },
-    })
+    }
 }
 
 #[cfg(test)]
@@ -318,8 +395,8 @@ fn parse_collection_error_ref(
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use buffa::Message;
     use wacore_binary::builder::NodeBuilder;
+    use waproto::protobuf::Message;
 
     /// Every collection, in an order no caller uses, so the ranks and not the
     /// input decide the result.
@@ -402,7 +479,7 @@ mod tests {
     fn patch_bytes(version: u64) -> Vec<u8> {
         waproto::codec::syncd_patch_to_vec(&{
             let mut proto = wa::SyncdPatch::default();
-            proto.version = buffa::MessageField::some({
+            proto.version = waproto::protobuf::MessageField::some({
                 let mut proto = wa::SyncdVersion::default();
                 proto.version = Some(version);
                 proto

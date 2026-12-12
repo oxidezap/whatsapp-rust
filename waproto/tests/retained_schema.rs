@@ -1,7 +1,7 @@
 //! Fixed wire fixtures from the previous schema, independent of regenerated output.
 #![allow(clippy::disallowed_methods)] // Test the generated codec directly.
 
-use buffa::Message as _;
+use waproto::protobuf::Message as _;
 use waproto::whatsapp as wa;
 
 #[test]
@@ -31,6 +31,52 @@ fn lid_mapping_retention_survives_regeneration() {
 }
 
 #[test]
+fn lid_mapping_payload_preserves_shared_limits_and_late_error_order() {
+    use waproto::protobuf::{
+        DecodeError, DecodeOptions,
+        encoding::{put_bytes_field, put_varint},
+    };
+
+    let mut wire = Vec::new();
+    put_bytes_field(1, &[0x08, 42, 0x10, 123], &mut wire);
+    put_varint(100 << 3, &mut wire);
+    put_varint(1, &mut wire);
+    wire.extend_from_slice(&[0x0a, 0x80]);
+    assert_eq!(
+        wa::LIDMigrationMappingSyncPayload::decode_from_slice(&wire).unwrap_err(),
+        DecodeError::UnexpectedEof
+    );
+    assert_eq!(
+        DecodeOptions::new()
+            .with_unknown_field_limit(0)
+            .decode_from_slice::<wa::LIDMigrationMappingSyncPayload>(&wire)
+            .unwrap_err(),
+        DecodeError::UnknownFieldLimitExceeded
+    );
+    assert_eq!(
+        DecodeOptions::new()
+            .with_element_memory_limit(size_of::<wa::LIDMigrationMapping>())
+            .decode_from_slice::<wa::LIDMigrationMappingSyncPayload>(&wire)
+            .unwrap_err(),
+        DecodeError::ElementMemoryLimitExceeded
+    );
+
+    let mut nested = vec![0x08, 42, 0x10, 123];
+    put_varint((100 << 3) | 3, &mut nested);
+    put_varint(1 << 3, &mut nested);
+    put_varint(7, &mut nested);
+    put_varint((100 << 3) | 4, &mut nested);
+    let mut grouped = Vec::new();
+    put_bytes_field(1, &nested, &mut grouped);
+    for limit in [0, 1, 2] {
+        let decoded = DecodeOptions::new()
+            .with_unknown_field_limit(limit)
+            .decode_from_slice::<wa::LIDMigrationMappingSyncPayload>(&grouped);
+        assert_eq!(decoded.is_ok(), limit == 2);
+    }
+}
+
+#[test]
 fn absent_bundle_families_keep_their_public_types() {
     let _ = wa::LabyrinthWaCommand::default();
     let _ = wa::MinosCommand::default();
@@ -42,7 +88,7 @@ fn absent_bundle_families_keep_their_public_types() {
 
 #[test]
 fn reclaimed_labyrinth_inputs_keep_their_distinct_wire_contracts() {
-    use buffa::{MessageView as _, ViewEncode as _};
+    use waproto::protobuf::{MessageView as _, ViewEncode as _};
     let historical = [0x0a, 1, 1, 0x12, 1, 2, 0x1a, 1, b'x', 0x20, 1, 0x2a, 1, 3];
     let current = [0x0a, 1, 1, 0x10, 2, 0x1a, 1, b'x', 0x20, 1, 0x2a, 1, 3];
     let old = wa::DecryptMessageInput::decode_from_slice(&historical).unwrap();
@@ -109,11 +155,62 @@ fn message_clone_preserves_retained_and_new_fields_without_aliasing() {
 }
 
 #[test]
+fn bot_metadata_clone_preserves_nested_fields_without_aliasing() {
+    let mut session = wa::BotSessionMetadata::default();
+    session.session_id = Some("fixture-session".into());
+    let mut original = wa::BotMetadata::default();
+    original.persona_id = Some("fixture-persona".into());
+    original.session_metadata = Some(session).into();
+    original.ai_conversation_context = Some(vec![1, 2, 3]);
+
+    let encoded = original.encode_to_vec();
+    let mut cloned = original.clone();
+    assert_eq!(cloned, original);
+    assert_eq!(cloned.encode_to_vec(), encoded);
+    cloned.session_metadata.as_option_mut().unwrap().session_id = Some("changed".into());
+    assert_eq!(
+        original.session_metadata.session_id.as_deref(),
+        Some("fixture-session")
+    );
+    cloned.clone_from(&original);
+    assert_eq!(cloned, original);
+}
+
+#[test]
+fn media_message_clone_preserves_nested_data_without_aliasing() {
+    let mut context = wa::ContextInfo::default();
+    context.stanza_id = Some("fixture-stanza".into());
+    let mut image = wa::message::ImageMessage::default();
+    image.caption = Some("fixture-image".into());
+    image.jpeg_thumbnail = Some(vec![1, 2, 3]);
+    image.context_info = Some(context).into();
+    let mut message = wa::Message::default();
+    message.image_message = Some(image).into();
+
+    let encoded = message.encode_to_vec();
+    let mut cloned = message.clone();
+    assert_eq!(cloned, message);
+    assert_eq!(cloned.encode_to_vec(), encoded);
+    cloned
+        .image_message
+        .as_option_mut()
+        .unwrap()
+        .context_info
+        .as_option_mut()
+        .unwrap()
+        .stanza_id = Some("changed".into());
+    assert_eq!(
+        message.image_message.context_info.stanza_id.as_deref(),
+        Some("fixture-stanza")
+    );
+}
+
+#[test]
 fn wallpaper_string_and_argb_encodings_keep_their_distinct_wire_types() {
-    use buffa::{MessageView as _, ViewEncode as _};
     use wa::message::{
         ChatSolidColorWallpaper, ChatSolidColorWallpaperOwnedView, ChatSolidColorWallpaperView,
     };
+    use waproto::protobuf::{MessageView as _, ViewEncode as _};
     // Historical strings use length-delimited fields 1 and 2. The new source
     // uses fixed32 at the same numbers, without converting old string values.
     let legacy = [0x0a, 3, b'r', b'e', b'd', 0x12, 4, b'b', b'l', b'u', b'e'];

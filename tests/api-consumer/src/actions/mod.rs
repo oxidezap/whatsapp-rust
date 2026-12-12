@@ -23,7 +23,7 @@ use whatsapp_rust::{
     ClearChatOptions, Client, EventCreationParams, MediaDeletion, MessageRef, NewsletterMessage,
     NewsletterMessageRef, NewsletterMessageType, NewsletterMetadata, NewsletterPollVote,
     NewsletterReactionCount, NewsletterState, NewsletterVerification, PinDuration, RevokeType,
-    StanzaId, StarredMessages, anyhow, async_trait, waproto::whatsapp as proto,
+    StanzaId, StarredMessages, async_trait, waproto::whatsapp as proto,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -374,4 +374,40 @@ mod tests {
         let NewsletterMyPollVote { option_hashes, .. } = poll_vote.unwrap();
         assert!(option_hashes.is_empty());
     }
+}
+
+pub async fn guarded_labels(
+    client: &Client,
+    first: &whatsapp_rust::wacore_binary::Jid,
+    second: &whatsapp_rust::wacore_binary::Jid,
+) -> Result<Option<whatsapp_rust::LabelWriteOutcome>, whatsapp_rust::AppStateError> {
+    let labels = client.labels();
+    let guard = labels.guard()?;
+    let view = guard.view().await?;
+    if !view.is_synced() || view.label("5").is_none() {
+        return Ok(None);
+    }
+    let result = guard
+        .apply_chat_labels(&[
+            whatsapp_rust::ChatLabelChange::Add {
+                label_id: "5",
+                chat_jid: first,
+            },
+            whatsapp_rust::ChatLabelChange::Remove {
+                label_id: "5",
+                chat_jid: second,
+            },
+        ])
+        .await?;
+    Ok(Some(result))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn guarded_labels_future_is_send(
+    client: &Client,
+    first: &whatsapp_rust::wacore_binary::Jid,
+    second: &whatsapp_rust::wacore_binary::Jid,
+) {
+    fn assert_send<T: Send>(_: T) {}
+    assert_send(guarded_labels(client, first, second));
 }

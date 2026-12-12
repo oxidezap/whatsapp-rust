@@ -1,11 +1,10 @@
 //! Full send/receive pipeline benchmarks using real `prepare_*_stanza` functions.
 
-// Tests/benches exercise the raw buffa API.
 #![allow(clippy::disallowed_methods)]
 
 use async_trait::async_trait;
-use buffa::Message as ProtoMessage;
 use std::collections::HashMap;
+use waproto::protobuf::Message as ProtoMessage;
 
 /// SipHash with fixed keys: the default RandomState seeds per process, so
 /// bucket layout (and thus cache behavior) differed between benchmark runs.
@@ -446,22 +445,29 @@ impl SendContextResolver for MockResolver {
         wacore::client::context::SessionLockGuard::none()
     }
 
-    async fn resolve_devices(&self, _: &[Jid]) -> Result<Vec<Jid>, anyhow::Error> {
+    async fn resolve_devices(
+        &self,
+        _: &[Jid],
+    ) -> Result<Vec<Jid>, wacore::client::context::SendContextError> {
         Ok(self.0.clone())
     }
-    async fn fetch_prekeys(&self, _: &[Jid]) -> Result<HashMap<Jid, PreKeyBundle>, anyhow::Error> {
+    async fn fetch_prekeys(
+        &self,
+        _: &[Jid],
+    ) -> Result<HashMap<Jid, PreKeyBundle>, wacore::client::context::SendContextError> {
         Ok(HashMap::new())
     }
     async fn fetch_prekeys_for_identity_check(
         &self,
         _: &[Jid],
-    ) -> Result<wacore::prekeys::PreKeyFetchOutcome, anyhow::Error> {
+    ) -> Result<wacore::prekeys::PreKeyFetchOutcome, wacore::client::context::SendContextError>
+    {
         Ok(wacore::prekeys::PreKeyFetchOutcome::default())
     }
     async fn resolve_group_routing_info(
         &self,
         _: &Jid,
-    ) -> Result<std::sync::Arc<GroupRoutingInfo>, anyhow::Error> {
+    ) -> Result<std::sync::Arc<GroupRoutingInfo>, wacore::client::context::SendContextError> {
         Ok(std::sync::Arc::new(GroupRoutingInfo::new(
             self.0.clone(),
             AddressingMode::Pn,
@@ -959,12 +965,14 @@ fn run_dm_fanout(d: &mut DmFanoutData) {
             own_lid: None,
             account: Some(&d.account),
             to: &d.to_jid,
+            peer_recipient_pn: None,
             message: &d.msg,
             message_id: "b-dm",
             edit: None,
             extra_nodes: &[],
             devices: &d.devices,
             pre_encoded: None,
+            pq_fanout: false,
         },
     ))
     .unwrap();
@@ -1016,6 +1024,7 @@ fn bench_pairwise_retry(bencher: divan::Bencher, view_once: bool) {
                     account: Some(&data.account),
                     edit: None,
                     pre_encoded: None,
+                    pq_session: false,
                 },
             ))
             .expect("synthetic acknowledged session must prepare a retry stanza");

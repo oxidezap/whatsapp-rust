@@ -1,9 +1,38 @@
 //! Live writes own plaintext independently of the offline batch and reconnect reset.
 
-use super::raw_pending::{MAX_PENDING_BYTES, PendingDelivery, StanzaOrigin};
+use super::raw_pending::{MAX_PENDING_BYTES, PendingDelivery, RawPendingError, StanzaOrigin};
 use crate::types::message::MessageInfo;
 use std::sync::{Arc, Mutex};
 use wacore::stats::HeapSize;
+
+#[derive(thiserror::Error)]
+pub(super) enum LiveRetentionError {
+    #[error("{0}")]
+    Pending(#[from] RawPendingError),
+    #[error("invalid comment target key: {0}")]
+    CommentTargetDecode(#[from] waproto::protobuf::DecodeError),
+    #[error("pending receipt capacity exhausted")]
+    ReceiptCapacityExhausted,
+    #[error("live reservation overflow")]
+    ReservationOverflow,
+    #[error("live pending capacity exhausted")]
+    PendingCapacityExhausted,
+    #[error("live retention overflow")]
+    RetentionOverflow,
+    #[error("live delivery has a different reservation owner")]
+    DifferentReservationOwner,
+    #[error("live metadata overflow")]
+    MetadataOverflow,
+    #[error("live projection exceeds admission")]
+    ProjectionExceedsAdmission,
+}
+
+impl std::fmt::Debug for LiveRetentionError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
 
 // Vector growth and the fixed Arc allocation kept alive by a weak message
 // reference are resident bookkeeping, even after its decoded fields drop.
@@ -47,12 +76,18 @@ impl Drop for Charge {
 #[derive(Default)]
 struct State {
     reservations: Vec<Reservation>,
-    receipts: Vec<std::sync::Weak<ReceiptScope>>,
+    receipts: Vec<RegisteredReceipt>,
 }
+struct RegisteredReceipt {
+    arrival_addr: usize,
+    scope: std::sync::Weak<ReceiptScope>,
+}
+
 struct Reservation {
     origin: StanzaOrigin,
     charge: Arc<Charge>,
     receiving: bool,
+    single_slot: bool,
     entries: Vec<RetainedDelivery>,
     raw: Vec<RawRetained>,
 }
@@ -93,8 +128,15 @@ impl Clone for RetainedDelivery {
 
 impl RetainedDelivery {
     #[inline(never)]
-    fn new(item: &PendingDelivery, charge: &Arc<Charge>) -> Self {
-        let encoded = waproto::codec::message_to_vec(&item.message);
+    fn new(
+        item: &PendingDelivery,
+        charge: &Arc<Charge>,
+        message_size: usize,
+        cache: &mut waproto::protobuf::SizeCache,
+    ) -> Self {
+        let mut encoded = Vec::with_capacity(message_size);
+        waproto::codec::message_write_to(&item.message, cache, &mut encoded);
+        debug_assert_eq!(encoded.len(), message_size);
         let projection = match &item.carrier {
             Some((_, original)) if original.as_ref() == encoded => original.clone(),
             _ => encoded.into(),
@@ -118,7 +160,7 @@ impl RetainedDelivery {
     }
 
     #[inline(never)]
-    fn materialize(&self) -> anyhow::Result<PendingDelivery> {
+    fn materialize(&self) -> Result<PendingDelivery, LiveRetentionError> {
         let mut item = PendingDelivery::from_occurrence(
             super::raw_pending::Occurrence {
                 producer: self.origin.map(|origin| origin.stanza),
@@ -219,7 +261,7 @@ struct ReceiptState {
     charge: std::sync::Weak<Charge>,
 }
 pub(super) struct ReceiptScope {
-    arrival: std::sync::Weak<MessageInfo>,
+    _arrival: std::sync::Weak<MessageInfo>,
     state: Mutex<ReceiptState>,
 }
 impl ReceiptScope {
@@ -227,7 +269,7 @@ impl ReceiptScope {
     /// must never authorize an ACK for payloads still awaiting redelivery.
     pub fn withheld(info: &Arc<MessageInfo>) -> Arc<Self> {
         Arc::new(Self {
-            arrival: Arc::downgrade(info),
+            _arrival: Arc::downgrade(info),
             state: Mutex::new(ReceiptState {
                 closed: true,
                 failed: true,
@@ -284,7 +326,9 @@ impl LiveRetention {
         if state.reservations.is_empty() {
             state.reservations = Vec::new();
         }
-        state.receipts.retain(|scope| scope.strong_count() != 0);
+        state
+            .receipts
+            .retain(|entry| entry.scope.strong_count() != 0);
         if state.receipts.is_empty() {
             state.receipts = Vec::new();
         }
@@ -326,13 +370,17 @@ impl LiveRetention {
             "durability-disabled processing must not access live retention"
         );
     }
-    pub fn begin_receipts(&self, info: &Arc<MessageInfo>) -> anyhow::Result<ReceiptProducer> {
+    pub fn begin_receipts(
+        &self,
+        info: &Arc<MessageInfo>,
+    ) -> Result<ReceiptProducer, LiveRetentionError> {
         let mut state = lock(&self.state);
-        state.receipts.retain(|scope| scope.strong_count() != 0);
-        anyhow::ensure!(
-            state.receipts.len() < 400,
-            "pending receipt capacity exhausted"
-        );
+        state
+            .receipts
+            .retain(|entry| entry.scope.strong_count() != 0);
+        if state.receipts.len() >= 400 {
+            return Err(LiveRetentionError::ReceiptCapacityExhausted);
+        }
         let original = state
             .reservations
             .iter()
@@ -341,20 +389,26 @@ impl LiveRetention {
             .map_or(info, |raw| &raw.info);
         let original = Arc::clone(original);
         let scope = Arc::new(ReceiptScope {
-            arrival: Arc::downgrade(info),
+            _arrival: Arc::downgrade(info),
             state: Mutex::new(ReceiptState::default()),
         });
-        state.receipts.push(Arc::downgrade(&scope));
+        state.receipts.push(RegisteredReceipt {
+            arrival_addr: Arc::as_ptr(info).addr(),
+            scope: Arc::downgrade(&scope),
+        });
         Ok(ReceiptProducer(scope, original))
     }
     pub fn receipt_for(&self, info: &Arc<MessageInfo>) -> Option<Arc<ReceiptScope>> {
         #[cfg(test)]
         self.assert_access_allowed();
+        let arrival_addr = Arc::as_ptr(info).addr();
+        // A live scope holds a weak arrival reference, so the address
+        // cannot be reused while that entry can still be upgraded.
         lock(&self.state)
             .receipts
             .iter()
-            .filter_map(std::sync::Weak::upgrade)
-            .find(|scope| scope.arrival.as_ptr() == Arc::as_ptr(info))
+            .filter(|entry| entry.arrival_addr == arrival_addr)
+            .find_map(|entry| entry.scope.upgrade())
     }
     pub fn fail_receipt(&self, info: &Arc<MessageInfo>) {
         if let Some(scope) = self.receipt_for(info) {
@@ -370,7 +424,7 @@ impl LiveRetention {
         origin: StanzaOrigin,
         wire_bytes: usize,
         slots: usize,
-    ) -> anyhow::Result<Admission> {
+    ) -> Result<Admission, LiveRetentionError> {
         self.reserve_sized(origin, wire_bytes, slots, 0)
     }
 
@@ -381,7 +435,7 @@ impl LiveRetention {
         wire_bytes: usize,
         slots: usize,
         info: &MessageInfo,
-    ) -> anyhow::Result<Admission> {
+    ) -> Result<Admission, LiveRetentionError> {
         self.reserve_sized(origin, wire_bytes, slots, info_bytes(info))
     }
 
@@ -391,7 +445,7 @@ impl LiveRetention {
         wire_bytes: usize,
         slots: usize,
         metadata: usize,
-    ) -> anyhow::Result<Admission> {
+    ) -> Result<Admission, LiveRetentionError> {
         // Canonical encoding may expand packed scalar fields to unpacked tags.
         // Message's repeated scalar tags occupy at most two bytes, so a one-byte
         // value can expand to three bytes. Reserve carrier + that projection
@@ -405,13 +459,14 @@ impl LiveRetention {
             })
             .and_then(|bytes| bytes.checked_add(size_of::<Reservation>()))
             .and_then(|bytes| bytes.checked_add(metadata))
-            .ok_or_else(|| anyhow::anyhow!("live reservation overflow"))?;
+            .ok_or(LiveRetentionError::ReservationOverflow)?;
         let charge = self.charge(bytes)?;
         let mut state = lock(&self.state);
         state.reservations.push(Reservation {
             origin,
             charge,
             receiving: true,
+            single_slot: slots == 1,
             entries: Vec::new(),
             raw: Vec::new(),
         });
@@ -420,16 +475,16 @@ impl LiveRetention {
             origin,
         })
     }
-    fn charge(&self, bytes: usize) -> anyhow::Result<Arc<Charge>> {
+    fn charge(&self, bytes: usize) -> Result<Arc<Charge>, LiveRetentionError> {
         let mut budget = lock(&self.budget);
-        anyhow::ensure!(
-            budget
-                .bytes
-                .checked_add(bytes)
-                .is_some_and(|total| total <= MAX_PENDING_BYTES)
-                && budget.admissions < 400,
-            "live pending capacity exhausted"
-        );
+        if !budget
+            .bytes
+            .checked_add(bytes)
+            .is_some_and(|total| total <= MAX_PENDING_BYTES)
+            || budget.admissions >= 400
+        {
+            return Err(LiveRetentionError::PendingCapacityExhausted);
+        }
         budget.bytes += bytes;
         budget.admissions += 1;
         Ok(Arc::new(Charge {
@@ -444,7 +499,7 @@ impl LiveRetention {
         &self,
         item: &mut PendingDelivery,
         draining: bool,
-    ) -> anyhow::Result<()> {
+    ) -> Result<Option<usize>, LiveRetentionError> {
         if item.receipt.is_none() {
             item.receipt = self.receipt_for(&item.info);
         }
@@ -455,37 +510,44 @@ impl LiveRetention {
                 origin_charge.or_else(|| item.receipt.as_ref().and_then(|scope| scope.admission()));
         }
         if !draining || admitted_origin {
-            self.retain(item)?;
+            return self.retain(item).map(Some);
         }
-        Ok(())
+        Ok(None)
     }
 
-    pub fn retain(&self, item: &mut PendingDelivery) -> anyhow::Result<()> {
-        let retained_bytes = item
-            .retained_wire_bytes()
+    pub fn retain(&self, item: &mut PendingDelivery) -> Result<usize, LiveRetentionError> {
+        let mut cache = waproto::protobuf::SizeCache::new();
+        let message_size = waproto::codec::message_compute_size(&item.message, &mut cache);
+        waproto::protobuf::checked_encode_size(message_size as u32)
+            .unwrap_or_else(|_| waproto::protobuf::encode_size_overflow());
+        let wire_bytes = item.wire_bytes_with_message_size(message_size);
+        let retained_bytes = wire_bytes
             .checked_add(
                 item.comment_target
                     .as_ref()
                     .map_or(0, |key| waproto::codec::message_key_encoded_len(key)),
             )
-            .ok_or_else(|| anyhow::anyhow!("live retention overflow"))?;
+            .ok_or(LiveRetentionError::RetentionOverflow)?;
         let mut state = lock(&self.state);
         // Legacy replay has no producer origin. Reuse its existing charge
         // instead of adding another reservation on each failed alias retry.
         if let Some(reservation) = state.reservations.iter().find(|reservation| {
-            reservation
-                .entries
-                .iter()
-                .any(|entry| same_entry(entry, item))
+            item.origin
+                .is_none_or(|origin| reservation.origin == origin.stanza)
+                && reservation
+                    .entries
+                    .iter()
+                    .any(|entry| same_entry(entry, item))
         }) {
-            anyhow::ensure!(
-                item.retention
-                    .as_ref()
-                    .is_none_or(|charge| Arc::ptr_eq(charge, &reservation.charge)),
-                "live delivery has a different reservation owner"
-            );
+            if !item
+                .retention
+                .as_ref()
+                .is_none_or(|charge| Arc::ptr_eq(charge, &reservation.charge))
+            {
+                return Err(LiveRetentionError::DifferentReservationOwner);
+            }
             item.retention = Some(Arc::clone(&reservation.charge));
-            return Ok(());
+            return Ok(wire_bytes);
         }
         let index = item.origin.and_then(|origin| {
             state
@@ -502,7 +564,7 @@ impl LiveRetention {
                 let bytes = retained_bytes
                     .checked_add(info_bytes(&item.info))
                     .and_then(|bytes| bytes.checked_add(SLOT_BYTES + size_of::<Reservation>()))
-                    .ok_or_else(|| anyhow::anyhow!("live retention overflow"))?;
+                    .ok_or(LiveRetentionError::RetentionOverflow)?;
                 let charge = match item.retention.as_ref() {
                     Some(charge) => Arc::clone(charge),
                     None => self.charge(bytes)?,
@@ -513,6 +575,7 @@ impl LiveRetention {
                         .map_or_else(StanzaOrigin::new, |origin| origin.stanza),
                     charge,
                     receiving: false,
+                    single_slot: false,
                     entries: Vec::new(),
                     raw: Vec::new(),
                 });
@@ -520,11 +583,10 @@ impl LiveRetention {
             }
         };
         let reservation = &mut state.reservations[index];
-        if let Some(charge) = &item.retention {
-            anyhow::ensure!(
-                Arc::ptr_eq(charge, &reservation.charge),
-                "live delivery has a different reservation owner"
-            );
+        if let Some(charge) = &item.retention
+            && !Arc::ptr_eq(charge, &reservation.charge)
+        {
+            return Err(LiveRetentionError::DifferentReservationOwner);
         }
         // Storage workers and replay clones keep the reservation charged until
         // their final owner drops, even after the in-memory entry is removed.
@@ -534,7 +596,7 @@ impl LiveRetention {
             .iter()
             .any(|entry| same_entry(entry, item))
         {
-            return Ok(());
+            return Ok(wire_bytes);
         }
         let used = reservation
             .entries
@@ -549,48 +611,52 @@ impl LiveRetention {
             .clone()
             .map(|raw| raw.plaintext.len())
             .sum::<usize>();
-        let slots = reservation.entries.len() + remaining_raw.count() + 1;
-        let mut metadata = 0usize;
+        let slots = reservation.entries.len() + remaining_raw.clone().count() + 1;
+        let mut metadata = info_bytes(&item.info);
         let mut seen: Vec<&Arc<MessageInfo>> = Vec::new();
         for info in reservation
             .entries
             .iter()
             .map(|entry| &entry.info)
-            .chain(
-                reservation
-                    .raw
-                    .iter()
-                    .filter(|raw| Some(raw.origin) != item.origin)
-                    .map(|raw| &raw.info),
-            )
-            .chain(std::iter::once(&item.info))
+            .chain(remaining_raw.map(|raw| &raw.info))
         {
-            if !seen.iter().any(|previous| Arc::ptr_eq(previous, info)) {
+            if !Arc::ptr_eq(info, &item.info)
+                && !seen.iter().any(|previous| Arc::ptr_eq(previous, info))
+            {
                 metadata = metadata
                     .checked_add(info_bytes(info))
-                    .ok_or_else(|| anyhow::anyhow!("live metadata overflow"))?;
+                    .ok_or(LiveRetentionError::MetadataOverflow)?;
                 seen.push(info);
             }
         }
         drop(seen);
-        anyhow::ensure!(
-            used.checked_add(retained_bytes)
-                .and_then(|bytes| bytes.checked_add(raw_bytes))
-                .and_then(|bytes| bytes.checked_add(metadata))
-                .and_then(|bytes| slots
+        if !used
+            .checked_add(retained_bytes)
+            .and_then(|bytes| bytes.checked_add(raw_bytes))
+            .and_then(|bytes| bytes.checked_add(metadata))
+            .and_then(|bytes| {
+                slots
                     .checked_mul(SLOT_BYTES)
-                    .and_then(|slots| bytes.checked_add(slots)))
-                .and_then(|bytes| bytes.checked_add(size_of::<Reservation>()))
-                .is_some_and(|bytes| bytes <= reservation.charge.bytes),
-            "live projection exceeds admission"
-        );
+                    .and_then(|slots| bytes.checked_add(slots))
+            })
+            .and_then(|bytes| bytes.checked_add(size_of::<Reservation>()))
+            .is_some_and(|bytes| bytes <= reservation.charge.bytes)
+        {
+            return Err(LiveRetentionError::ProjectionExceedsAdmission);
+        }
         reservation
             .raw
             .retain(|raw| Some(raw.origin) != item.origin);
-        reservation
-            .entries
-            .push(RetainedDelivery::new(item, &reservation.charge));
-        Ok(())
+        if reservation.single_slot && reservation.entries.capacity() == 0 {
+            reservation.entries.reserve_exact(1);
+        }
+        reservation.entries.push(RetainedDelivery::new(
+            item,
+            &reservation.charge,
+            message_size,
+            &mut cache,
+        ));
+        Ok(wire_bytes)
     }
     #[cfg(test)]
     pub fn occupy_remaining_for_tests(&self) -> Arc<Charge> {
@@ -652,6 +718,9 @@ impl LiveRetention {
         if reservation.raw.iter().any(|raw| raw.origin == origin) {
             return;
         }
+        if reservation.single_slot && reservation.raw.capacity() == 0 {
+            reservation.raw.reserve_exact(1);
+        }
         reservation.raw.push(RawRetained {
             info: Arc::clone(info),
             origin,
@@ -703,7 +772,10 @@ impl LiveRetention {
             .collect()
     }
     #[inline(never)]
-    pub fn for_message(&self, info: &MessageInfo) -> anyhow::Result<Vec<PendingDelivery>> {
+    pub fn for_message(
+        &self,
+        info: &MessageInfo,
+    ) -> Result<Vec<PendingDelivery>, LiveRetentionError> {
         #[cfg(test)]
         self.assert_access_allowed();
         let mut entries = Vec::new();
@@ -747,9 +819,7 @@ impl LiveRetention {
     }
 
     pub fn stored(&self, items: &[PendingDelivery]) {
-        let mut state = lock(&self.state);
-        for index in (0..state.reservations.len()).rev() {
-            let reservation = &mut state.reservations[index];
+        lock(&self.state).reservations.retain_mut(|reservation| {
             reservation
                 .entries
                 .retain(|entry| !items.iter().any(|item| same_entry(entry, item)));
@@ -759,13 +829,8 @@ impl LiveRetention {
             reservation
                 .raw
                 .retain(|raw| !items.iter().any(|item| item.origin == Some(raw.origin)));
-            if !reservation.receiving
-                && reservation.entries.is_empty()
-                && reservation.raw.is_empty()
-            {
-                remove(&mut state, index);
-            }
-        }
+            reservation.receiving || !reservation.entries.is_empty() || !reservation.raw.is_empty()
+        });
     }
 }
 #[inline(never)]
@@ -774,8 +839,8 @@ fn info_bytes(info: &MessageInfo) -> usize {
 }
 #[inline(never)]
 fn same_message(first: &MessageInfo, second: &MessageInfo) -> bool {
-    first.source.chat == second.source.chat
-        && first.id == second.id
+    first.id == second.id
+        && first.source.chat == second.source.chat
         && if first.source.chat.is_group() {
             first.source.sender.user == second.source.sender.user
                 && first.source.sender.server == second.source.sender.server
@@ -785,11 +850,15 @@ fn same_message(first: &MessageInfo, second: &MessageInfo) -> bool {
         }
 }
 
-#[inline(never)]
+#[inline]
 fn same_entry(first: &RetainedDelivery, second: &PendingDelivery) -> bool {
+    Arc::ptr_eq(&first.info, &second.info) && same_entry_details(first, second)
+}
+
+#[inline(never)]
+fn same_entry_details(first: &RetainedDelivery, second: &PendingDelivery) -> bool {
     first.origin == second.origin
         && first.storage_sender == second.storage_sender
-        && Arc::ptr_eq(&first.info, &second.info)
         && match (&first.carrier, &second.carrier) {
             (None, None) => true,
             (Some((first_index, first_bytes)), Some((second_index, second_bytes))) => {
@@ -812,6 +881,26 @@ fn same_entry(first: &RetainedDelivery, second: &PendingDelivery) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn receipt_lookup_uses_arrival_identity_and_skips_retired_matches() {
+        let retention = LiveRetention::default();
+        let info = Arc::new(MessageInfo::default());
+        let different_arrival = Arc::new(MessageInfo::default());
+        let first = retention.begin_receipts(&info).unwrap();
+        let second = retention.begin_receipts(&info).unwrap();
+
+        assert!(retention.receipt_for(&different_arrival).is_none());
+        assert!(Arc::ptr_eq(
+            &retention.receipt_for(&info).unwrap(),
+            &first.0
+        ));
+        drop(first);
+        assert!(Arc::ptr_eq(
+            &retention.receipt_for(&info).unwrap(),
+            &second.0
+        ));
+    }
 
     #[test]
     fn idle_reclamation_releases_completed_burst_metadata() {
@@ -933,9 +1022,9 @@ mod tests {
         let mut context = waproto::whatsapp::ContextInfo::default();
         context.mentioned_jid = vec![String::new(); 8192];
         let mut text = waproto::whatsapp::message::ExtendedTextMessage::default();
-        text.context_info = buffa::MessageField::some(context);
+        text.context_info = waproto::protobuf::MessageField::some(context);
         let mut message = waproto::whatsapp::Message::default();
-        message.extended_text_message = buffa::MessageField::some(text);
+        message.extended_text_message = waproto::protobuf::MessageField::some(text);
         let mut target = waproto::whatsapp::MessageKey::default();
         target.id = Some("RETAINED_PARENT".into());
         let mut item = PendingDelivery::from(

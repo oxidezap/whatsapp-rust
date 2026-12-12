@@ -1,8 +1,295 @@
-use diesel::query_builder::{AstPass, QueryFragment, QueryId};
+use diesel::query_builder::{AstPass, Query, QueryFragment, QueryId};
 use diesel::query_dsl::RunQueryDsl;
 use diesel::result::QueryResult;
 use diesel::sql_types::{BigInt, Binary, Bool, Integer, Nullable, Text};
 use diesel::sqlite::Sqlite;
+
+#[derive(QueryId)]
+pub(crate) struct UpsertReceivedTcToken<'a> {
+    pub jid: &'a str,
+    pub token: &'a [u8],
+    pub token_timestamp: i64,
+    pub device_id: i32,
+    pub updated_at: i64,
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertReceivedTcToken<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertReceivedTcToken<'_> {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        out.push_sql("INSERT INTO tc_tokens (jid, token, token_timestamp, sender_timestamp, device_id, updated_at) VALUES (");
+        out.push_bind_param::<Text, _>(self.jid)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Binary, _>(self.token)?;
+        out.push_sql(", ");
+        out.push_bind_param::<BigInt, _>(&self.token_timestamp)?;
+        out.push_sql(", NULL, ");
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<BigInt, _>(&self.updated_at)?;
+        // A sender-only placeholder accepts the first real token at any timestamp.
+        out.push_sql(
+            ") ON CONFLICT (jid, device_id) DO UPDATE SET \
+             token = excluded.token, token_timestamp = excluded.token_timestamp, \
+             updated_at = excluded.updated_at \
+             WHERE length(tc_tokens.token) = 0 OR excluded.token_timestamp >= tc_tokens.token_timestamp",
+        );
+        Ok(())
+    }
+}
+
+#[derive(QueryId)]
+pub(crate) struct UpsertChatLabel<'a> {
+    pub device_id: i32,
+    pub label: &'a wacore::types::labels::ChatLabel,
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertChatLabel<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertChatLabel<'_> {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        let label = self.label;
+        out.push_sql(
+            "INSERT INTO chat_label_entries \
+             (device_id, label_id, chat_jid, name, color, predefined_id, order_index, is_active, \
+              list_type, is_immutable, mute_end_time_ms, action_timestamp_ms) VALUES (",
+        );
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(&label.id)?;
+        out.push_sql(", '', ");
+        out.push_bind_param::<Text, _>(&label.name)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Integer>, _>(&label.color)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Integer>, _>(&label.predefined_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Integer>, _>(&label.order_index)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Bool>, _>(&label.is_active)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Integer>, _>(&label.list_type)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Bool>, _>(&label.is_immutable)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<BigInt>, _>(&label.mute_end_time_ms)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<BigInt>, _>(&label.action_timestamp_ms)?;
+        out.push_sql(
+            ") ON CONFLICT (device_id, label_id, chat_jid) DO UPDATE SET \
+             name = excluded.name, color = excluded.color, predefined_id = excluded.predefined_id, \
+             order_index = COALESCE(excluded.order_index, chat_label_entries.order_index), \
+             is_active = excluded.is_active, list_type = excluded.list_type, \
+             is_immutable = excluded.is_immutable, mute_end_time_ms = excluded.mute_end_time_ms, \
+             action_timestamp_ms = excluded.action_timestamp_ms",
+        );
+        Ok(())
+    }
+}
+
+#[derive(QueryId)]
+pub(crate) struct UpsertChatLabelMembership<'a> {
+    pub device_id: i32,
+    pub label_id: &'a str,
+    pub chat_jid: &'a str,
+    pub action_timestamp_ms: Option<i64>,
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertChatLabelMembership<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertChatLabelMembership<'_> {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        out.push_sql(
+            "INSERT INTO chat_label_entries (device_id, label_id, chat_jid, action_timestamp_ms) VALUES (",
+        );
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(&self.label_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(&self.chat_jid)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<BigInt>, _>(&self.action_timestamp_ms)?;
+        out.push_sql(
+            ") ON CONFLICT (device_id, label_id, chat_jid) DO UPDATE SET \
+             action_timestamp_ms = excluded.action_timestamp_ms",
+        );
+        Ok(())
+    }
+}
+
+#[derive(QueryId)]
+pub(crate) struct UpsertAppStateVersion<'a> {
+    pub name: &'a str,
+    pub data: &'a [u8],
+    pub device_id: i32,
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertAppStateVersion<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertAppStateVersion<'_> {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        out.unsafe_to_cache_prepared();
+        out.push_sql("INSERT INTO app_state_versions (name, state_data, device_id) VALUES (");
+        out.push_bind_param::<Text, _>(&self.name)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Binary, _>(&self.data)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(
+            ") ON CONFLICT (name, device_id) DO UPDATE SET state_data = excluded.state_data",
+        );
+        Ok(())
+    }
+}
+
+macro_rules! device_upsert {
+    ($first:ident: $first_value:ty => $first_sql:ty, $($column:ident: $value:ty => $sql:ty,)*) => {
+        pub(crate) struct DeviceWrite<'a, const UPSERT: bool> {
+            pub id: Option<i32>,
+            pub $first: $first_value,
+            $(pub $column: $value,)*
+        }
+
+        impl<const UPSERT: bool> QueryId for DeviceWrite<'_, UPSERT> {
+            type QueryId = DeviceWrite<'static, UPSERT>;
+            const HAS_STATIC_QUERY_ID: bool = true;
+        }
+
+        impl<Conn, const UPSERT: bool> RunQueryDsl<Conn> for DeviceWrite<'_, UPSERT> {}
+
+        impl<const UPSERT: bool> QueryFragment<Sqlite> for DeviceWrite<'_, UPSERT> {
+            fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+                out.push_sql(concat!(
+                    "INSERT INTO device (id, ", stringify!($first),
+                    $(", ", stringify!($column),)*
+                    ") VALUES ("
+                ));
+                out.push_bind_param::<Nullable<Integer>, _>(&self.id)?;
+                out.push_sql(", ");
+                out.push_bind_param::<$first_sql, _>(&self.$first)?;
+                $(
+                    out.push_sql(", ");
+                    out.push_bind_param::<$sql, _>(&self.$column)?;
+                )*
+                out.push_sql(")");
+                if UPSERT {
+                    // Keep the device upsert transient, as with Diesel's DoUpdate.
+                    out.unsafe_to_cache_prepared();
+                    out.push_sql(concat!(
+                        " ON CONFLICT (id) DO UPDATE SET ",
+                        stringify!($first), " = excluded.", stringify!($first),
+                        $(", ", stringify!($column), " = excluded.", stringify!($column),)*
+                    ));
+                }
+                Ok(())
+            }
+        }
+    };
+}
+
+device_upsert! {
+    lid: &'a str => Text,
+    pn: &'a str => Text,
+    registration_id: i32 => Integer,
+    noise_key: &'a [u8] => Binary,
+    identity_key: &'a [u8] => Binary,
+    signed_pre_key: &'a [u8] => Binary,
+    signed_pre_key_id: i32 => Integer,
+    signed_pre_key_signature: &'a [u8] => Binary,
+    adv_secret_key: &'a [u8] => Binary,
+    account: Option<&'a [u8]> => Nullable<Binary>,
+    push_name: &'a str => Text,
+    app_version_primary: i32 => Integer,
+    app_version_secondary: i32 => Integer,
+    app_version_tertiary: i64 => BigInt,
+    app_version_last_fetched_ms: i64 => BigInt,
+    edge_routing_info: Option<&'a [u8]> => Nullable<Binary>,
+    props_hash: Option<&'a str> => Nullable<Text>,
+    next_pre_key_id: i32 => Integer,
+    first_unupload_pre_key_id: i32 => Integer,
+    server_has_prekeys: bool => Bool,
+    nct_salt: Option<&'a [u8]> => Nullable<Binary>,
+    mobile_session_binding: Option<&'a [u8]> => Nullable<Binary>,
+    status_privacy: Option<&'a [u8]> => Nullable<Binary>,
+    server_cert_chain: Option<&'a [u8]> => Nullable<Binary>,
+    login_counter: i32 => Integer,
+    lid_migrated: bool => Bool,
+    last_signed_pre_key_rotation_ms: i64 => BigInt,
+    read_receipts_disabled: bool => Bool,
+    server_client_expiration: Option<&'a str> => Nullable<Text>,
+}
+
+#[derive(QueryId)]
+pub(crate) struct LoadDevice {
+    pub id: i32,
+}
+
+impl Query for LoadDevice {
+    type SqlType = diesel::sql_types::Untyped;
+}
+
+impl<Conn> RunQueryDsl<Conn> for LoadDevice {}
+
+impl QueryFragment<Sqlite> for LoadDevice {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        out.push_sql(concat!(
+            "SELECT id, lid, pn, registration_id, noise_key, ",
+            "identity_key, signed_pre_key, signed_pre_key_id, signed_pre_key_signature, adv_secret_key, ",
+            "account, push_name, app_version_primary, app_version_secondary, app_version_tertiary, ",
+            "app_version_last_fetched_ms, edge_routing_info, props_hash, next_pre_key_id, nct_salt, ",
+            "server_has_prekeys, server_cert_chain, login_counter, first_unupload_pre_key_id, lid_migrated, ",
+            "last_signed_pre_key_rotation_ms, read_receipts_disabled, server_client_expiration, status_privacy, ",
+        ));
+        crate::bounded_mobile_binding::GuardedMobileBindingExpression.walk_ast(out.reborrow())?;
+        out.push_sql(" AS mobile_session_binding FROM device WHERE id = ");
+        out.push_bind_param::<Integer, _>(&self.id)?;
+        out.push_sql(" LIMIT 1");
+        Ok(())
+    }
+}
+
+pub(crate) struct InsertMissingPendingId<const TIMED: bool>;
+
+pub(crate) struct InsertMissingPending<'a, const TIMED: bool> {
+    pub chat: &'a str,
+    pub sender: &'a str,
+    pub id: &'a str,
+    pub message: &'a [u8],
+    pub device_id: i32,
+    pub timestamp: i64,
+}
+
+impl<const TIMED: bool> QueryId for InsertMissingPending<'_, TIMED> {
+    type QueryId = InsertMissingPendingId<TIMED>;
+    const HAS_STATIC_QUERY_ID: bool = true;
+}
+
+impl<Conn, const TIMED: bool> RunQueryDsl<Conn> for InsertMissingPending<'_, TIMED> {}
+
+impl<const TIMED: bool> QueryFragment<Sqlite> for InsertMissingPending<'_, TIMED> {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        out.push_sql("INSERT INTO pending_inbound_messages (chat, sender, id, message, device_id");
+        if TIMED {
+            out.push_sql(", inserted_at");
+        }
+        out.push_sql(") VALUES (");
+        out.push_bind_param::<Text, _>(&self.chat)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(&self.sender)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(&self.id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Binary, _>(&self.message)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        if TIMED {
+            out.push_sql(", ");
+            out.push_bind_param::<BigInt, _>(&self.timestamp)?;
+        }
+        out.push_sql(") ON CONFLICT (chat, sender, id, device_id) DO NOTHING");
+        Ok(())
+    }
+}
 
 /// Static query identifier for `UpsertSession`.
 #[derive(Debug, Clone, Copy)]
@@ -43,6 +330,48 @@ impl<'a> QueryFragment<Sqlite> for UpsertSession<'a> {
         out.push_sql(
             ") ON CONFLICT (\"address\", \"device_id\") DO UPDATE SET \"record\" = excluded.\"record\"",
         );
+        Ok(())
+    }
+}
+
+/// Static query identifier for `UpsertLidPnMapping`.
+#[derive(Debug, Clone, Copy)]
+pub struct UpsertLidPnMappingQuery;
+
+impl QueryId for UpsertLidPnMappingQuery {
+    type QueryId = Self;
+    const HAS_STATIC_QUERY_ID: bool = true;
+}
+
+/// Fixed SQL and bind order let the connection reuse the prepared statement.
+#[derive(Debug)]
+pub struct UpsertLidPnMapping<'a> {
+    pub entry: &'a wacore::store::traits::LidPnMappingEntry,
+    pub device_id: i32,
+}
+
+impl QueryId for UpsertLidPnMapping<'_> {
+    type QueryId = UpsertLidPnMappingQuery;
+    const HAS_STATIC_QUERY_ID: bool = true;
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertLidPnMapping<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertLidPnMapping<'_> {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        out.push_sql("INSERT INTO \"lid_pn_mapping\" (\"lid\", \"phone_number\", \"created_at\", \"learning_source\", \"updated_at\", \"device_id\") VALUES (");
+        out.push_bind_param::<Text, _>(&self.entry.lid)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(&self.entry.phone_number)?;
+        out.push_sql(", ");
+        out.push_bind_param::<BigInt, _>(&self.entry.created_at)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(&self.entry.learning_source)?;
+        out.push_sql(", ");
+        out.push_bind_param::<BigInt, _>(&self.entry.updated_at)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(") ON CONFLICT (\"lid\", \"device_id\") DO UPDATE SET \"phone_number\" = excluded.\"phone_number\", \"learning_source\" = excluded.\"learning_source\", \"updated_at\" = excluded.\"updated_at\"");
         Ok(())
     }
 }
@@ -123,6 +452,72 @@ impl<'a> QueryFragment<Sqlite> for UpsertSenderKey<'a> {
         out.push_sql(
             ") ON CONFLICT (\"address\", \"device_id\") DO UPDATE SET \"record\" = excluded.\"record\"",
         );
+        Ok(())
+    }
+}
+
+/// Fixed SQL and bind order let Diesel cache the sender-key status upsert.
+#[derive(Debug, QueryId)]
+pub struct UpsertSenderKeyStatus<'a> {
+    pub group_jid: &'a str,
+    pub device_jid: &'a str,
+    pub has_key: i32,
+    pub device_id: i32,
+    pub updated_at: i64,
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertSenderKeyStatus<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertSenderKeyStatus<'_> {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        out.push_sql("INSERT INTO sender_key_devices (group_jid, device_jid, has_key, device_id, updated_at) VALUES (");
+        out.push_bind_param::<Text, _>(&self.group_jid)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(&self.device_jid)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Integer, _>(&self.has_key)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<BigInt, _>(&self.updated_at)?;
+        out.push_sql(") ON CONFLICT (group_jid, device_jid, device_id) DO UPDATE SET has_key = excluded.has_key, updated_at = excluded.updated_at");
+        Ok(())
+    }
+}
+
+#[derive(Debug, QueryId)]
+pub(crate) struct UpsertSenderKeyStatusBatch<'a> {
+    pub group_jid: &'a str,
+    pub entries: &'a [(String, bool)],
+    pub device_id: i32,
+    pub updated_at: i64,
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertSenderKeyStatusBatch<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertSenderKeyStatusBatch<'_> {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        out.unsafe_to_cache_prepared();
+        out.push_sql("INSERT INTO sender_key_devices (group_jid, device_id, updated_at, device_jid, has_key) VALUES ");
+        for (index, (device_jid, has_key)) in self.entries.iter().enumerate() {
+            if index == 0 {
+                out.push_sql("(");
+                out.push_bind_param::<Text, _>(&self.group_jid)?;
+                out.push_sql(", ");
+                out.push_bind_param::<Integer, _>(&self.device_id)?;
+                out.push_sql(", ");
+                out.push_bind_param::<BigInt, _>(&self.updated_at)?;
+                out.push_sql(", ");
+            } else {
+                // SQLite reuses the first row's group, scope and timestamp.
+                out.push_sql(", (?1, ?2, ?3, ");
+            }
+            out.push_bind_param::<Text, _>(device_jid)?;
+            out.push_sql(", ");
+            out.push_bind_param::<Bool, _>(has_key)?;
+            out.push_sql(")");
+        }
+        out.push_sql(" ON CONFLICT (group_jid, device_jid, device_id) DO UPDATE SET has_key = excluded.has_key, updated_at = excluded.updated_at");
         Ok(())
     }
 }
@@ -253,28 +648,248 @@ impl QueryId for UpsertMsgSecret<'_> {
 impl<Conn> RunQueryDsl<Conn> for UpsertMsgSecret<'_> {}
 
 impl QueryFragment<Sqlite> for UpsertMsgSecret<'_> {
+    fn walk_ast<'b>(&'b self, out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        write_msg_secrets(
+            out,
+            &self.device_id,
+            SecretRows::Messages(std::slice::from_ref(self.entry)),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SecretRows<'a> {
+    Messages(&'a [wacore::store::traits::MsgSecretEntry]),
+    Wasa {
+        chat: &'a str,
+        entries: &'a [(String, String, wacore::store::traits::MessageSecret)],
+        timestamp: &'a i64,
+    },
+}
+
+pub(crate) struct UpsertMsgSecretBatch<'a> {
+    pub device_id: i32,
+    pub rows: SecretRows<'a>,
+}
+
+impl QueryId for UpsertMsgSecretBatch<'_> {
+    type QueryId = ();
+    const HAS_STATIC_QUERY_ID: bool = false;
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertMsgSecretBatch<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertMsgSecretBatch<'_> {
     fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
-        out.push_sql("INSERT INTO msg_secrets (chat, sender, msg_id, secret, device_id, expires_at, message_ts) VALUES (");
-        out.push_bind_param::<Text, _>(self.entry.chat.as_ref())?;
+        out.unsafe_to_cache_prepared();
+        write_msg_secrets(out, &self.device_id, self.rows)
+    }
+}
+
+fn write_msg_secrets<'b>(
+    mut out: AstPass<'_, 'b, Sqlite>,
+    device_id: &'b i32,
+    rows: SecretRows<'b>,
+) -> QueryResult<()> {
+    out.push_sql("INSERT INTO msg_secrets (device_id, chat, sender, msg_id, secret, expires_at, message_ts) VALUES ");
+    let mut first = true;
+    let mut row = |chat: &'b str,
+                   sender: &'b str,
+                   id: &'b str,
+                   secret: &'b [u8],
+                   expires_at: &'b i64,
+                   message_ts: &'b i64|
+     -> QueryResult<()> {
+        if first {
+            first = false;
+            out.push_sql("(");
+            out.push_bind_param::<Integer, _>(device_id)?;
+            out.push_sql(", ");
+        } else {
+            out.push_sql(", (?1, ");
+        }
+        out.push_bind_param::<Text, _>(chat)?;
         out.push_sql(", ");
-        out.push_bind_param::<Text, _>(self.entry.sender.as_ref())?;
+        out.push_bind_param::<Text, _>(sender)?;
         out.push_sql(", ");
-        out.push_bind_param::<Text, _>(self.entry.msg_id.as_ref())?;
+        out.push_bind_param::<Text, _>(id)?;
         out.push_sql(", ");
-        out.push_bind_param::<Binary, _>(self.entry.secret.as_slice())?;
+        out.push_bind_param::<Binary, _>(secret)?;
+        out.push_sql(", ");
+        out.push_bind_param::<BigInt, _>(expires_at)?;
+        out.push_sql(", ");
+        out.push_bind_param::<BigInt, _>(message_ts)?;
+        out.push_sql(")");
+        Ok(())
+    };
+    match rows {
+        SecretRows::Messages(entries) => {
+            for entry in entries {
+                row(
+                    &entry.chat,
+                    &entry.sender,
+                    &entry.msg_id,
+                    &entry.secret,
+                    &entry.expires_at,
+                    &entry.message_ts,
+                )?;
+            }
+        }
+        SecretRows::Wasa {
+            chat,
+            entries,
+            timestamp,
+        } => {
+            for (sender, root_id, secret) in entries {
+                row(chat, sender, root_id, secret.as_bytes(), &0, timestamp)?;
+            }
+        }
+    }
+    // A zero expiry means forever. Replays can only extend a finite deadline.
+    out.push_sql(
+        " ON CONFLICT (chat, sender, msg_id, device_id) DO UPDATE SET \
+         secret = excluded.secret, \
+         expires_at = CASE WHEN msg_secrets.expires_at = 0 OR excluded.expires_at = 0 THEN 0 \
+         ELSE MAX(msg_secrets.expires_at, excluded.expires_at) END, \
+         message_ts = MAX(msg_secrets.message_ts, excluded.message_ts)",
+    );
+    Ok(())
+}
+
+#[derive(QueryId)]
+pub(crate) struct LoadWasaRoot<'a> {
+    pub device_id: i32,
+    pub bot_jid: &'a str,
+}
+
+impl Query for LoadWasaRoot<'_> {
+    type SqlType = (
+        Nullable<Text>,
+        Nullable<Text>,
+        Nullable<BigInt>,
+        Nullable<BigInt>,
+        Text,
+    );
+}
+
+impl<Conn> RunQueryDsl<Conn> for LoadWasaRoot<'_> {}
+
+impl QueryFragment<Sqlite> for LoadWasaRoot<'_> {
+    fn walk_ast<'a>(&'a self, mut out: AstPass<'_, 'a, Sqlite>) -> QueryResult<()> {
+        out.push_sql(
+            "SELECT root_id, sender_jid, epoch, live_ts, root_history \
+             FROM wasa_active_roots WHERE device_id = ",
+        );
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(" AND bot_jid = ");
+        out.push_bind_param::<Text, _>(self.bot_jid)?;
+        Ok(())
+    }
+}
+
+#[derive(QueryId)]
+pub(crate) struct UpsertWasaRoot<'a> {
+    pub device_id: i32,
+    pub bot_jid: &'a str,
+    pub root_id: Option<&'a str>,
+    pub sender_jid: Option<&'a str>,
+    pub epoch: Option<i64>,
+    pub live_ts: Option<i64>,
+    pub history: &'a str,
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertWasaRoot<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertWasaRoot<'_> {
+    fn walk_ast<'a>(&'a self, mut out: AstPass<'_, 'a, Sqlite>) -> QueryResult<()> {
+        out.push_sql(
+            "INSERT INTO wasa_active_roots \
+             (device_id, bot_jid, root_id, sender_jid, epoch, live_ts, root_history) VALUES (",
+        );
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(self.bot_jid)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Text>, _>(&self.root_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Text>, _>(&self.sender_jid)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<BigInt>, _>(&self.epoch)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<BigInt>, _>(&self.live_ts)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(self.history)?;
+        out.push_sql(
+            ") ON CONFLICT (device_id, bot_jid) DO UPDATE SET \
+             root_id = excluded.root_id, sender_jid = excluded.sender_jid, \
+             epoch = excluded.epoch, live_ts = excluded.live_ts, \
+             root_history = excluded.root_history",
+        );
+        Ok(())
+    }
+}
+
+#[derive(QueryId)]
+pub(crate) struct DeleteMsgSecret<'a> {
+    pub device_id: i32,
+    pub chat: &'a str,
+    pub sender: &'a str,
+    pub msg_id: &'a str,
+}
+
+impl<Conn> RunQueryDsl<Conn> for DeleteMsgSecret<'_> {}
+
+impl QueryFragment<Sqlite> for DeleteMsgSecret<'_> {
+    fn walk_ast<'a>(&'a self, mut out: AstPass<'_, 'a, Sqlite>) -> QueryResult<()> {
+        out.push_sql("DELETE FROM msg_secrets WHERE device_id = ");
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(" AND chat = ");
+        out.push_bind_param::<Text, _>(self.chat)?;
+        out.push_sql(" AND sender = ");
+        out.push_bind_param::<Text, _>(self.sender)?;
+        out.push_sql(" AND msg_id = ");
+        out.push_bind_param::<Text, _>(self.msg_id)?;
+        Ok(())
+    }
+}
+
+#[derive(QueryId)]
+pub(crate) struct UpsertAppStateMacBatch<'a> {
+    pub name: &'a str,
+    pub version: i64,
+    pub device_id: i32,
+    pub first: &'a wacore::appstate::processor::AppStateMutationMAC,
+    pub rest: &'a [wacore::appstate::processor::AppStateMutationMAC],
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertAppStateMacBatch<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertAppStateMacBatch<'_> {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        out.unsafe_to_cache_prepared();
+        out.push_sql(
+            "INSERT INTO app_state_mutation_macs (name, version, device_id, index_mac, value_mac) VALUES (",
+        );
+        out.push_bind_param::<Text, _>(self.name)?;
+        out.push_sql(", ");
+        out.push_bind_param::<BigInt, _>(&self.version)?;
         out.push_sql(", ");
         out.push_bind_param::<Integer, _>(&self.device_id)?;
         out.push_sql(", ");
-        out.push_bind_param::<BigInt, _>(&self.entry.expires_at)?;
+        out.push_bind_param::<Binary, _>(self.first.index_mac.as_slice())?;
         out.push_sql(", ");
-        out.push_bind_param::<BigInt, _>(&self.entry.message_ts)?;
-        // Match the bulk UPSERT's monotonic retention and parent-time merge.
+        out.push_bind_param::<Binary, _>(self.first.value_mac.as_slice())?;
+        out.push_sql(")");
+        for row in self.rest {
+            out.push_sql(", (?1, ?2, ?3, ");
+            out.push_bind_param::<Binary, _>(row.index_mac.as_slice())?;
+            out.push_sql(", ");
+            out.push_bind_param::<Binary, _>(row.value_mac.as_slice())?;
+            out.push_sql(")");
+        }
         out.push_sql(
-            ") ON CONFLICT (chat, sender, msg_id, device_id) DO UPDATE SET \
-             secret = excluded.secret, \
-             expires_at = CASE WHEN msg_secrets.expires_at = 0 OR excluded.expires_at = 0 THEN 0 \
-             ELSE MAX(msg_secrets.expires_at, excluded.expires_at) END, \
-             message_ts = MAX(msg_secrets.message_ts, excluded.message_ts)",
+            " ON CONFLICT (name, index_mac, device_id) DO UPDATE SET \
+             version = excluded.version, value_mac = excluded.value_mac",
         );
         Ok(())
     }
@@ -641,6 +1256,7 @@ mod tests {
                 "CREATE TABLE sessions (address TEXT, record BLOB CHECK(length(record) > 0), device_id INTEGER, PRIMARY KEY(address, device_id));
                  CREATE TABLE identities (address TEXT, key BLOB, device_id INTEGER, PRIMARY KEY(address, device_id));
                  CREATE TABLE sender_keys (address TEXT, record BLOB, device_id INTEGER, PRIMARY KEY(address, device_id));
+                 CREATE TABLE sender_key_devices (group_jid TEXT, device_jid TEXT, has_key INTEGER, device_id INTEGER, updated_at INTEGER, PRIMARY KEY(group_jid, device_jid, device_id));
                  CREATE TABLE device_registry (user_id TEXT, devices_json TEXT, timestamp INTEGER, phash TEXT, device_id INTEGER, updated_at INTEGER, raw_id INTEGER, PRIMARY KEY(user_id, device_id));"
             ).unwrap();
             let cached = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -674,6 +1290,15 @@ mod tests {
                     }
                     .execute(&mut conn)
                     .unwrap();
+                    UpsertSenderKeyStatus {
+                        group_jid: "fixture@g.us",
+                        device_jid: "15550000000:1@lid",
+                        has_key: i32::from(turn % 2),
+                        device_id,
+                        updated_at: i64::from(turn),
+                    }
+                    .execute(&mut conn)
+                    .unwrap();
                     UpsertDeviceRegistry {
                         user_id: "fictional",
                         devices_json: "[]",
@@ -690,7 +1315,7 @@ mod tests {
             let queries = cached.lock().unwrap().clone();
             assert_eq!(
                 queries.len(),
-                4,
+                5,
                 "exactly one cache insertion per query shape"
             );
             for table in ["sessions", "identities", "sender_keys", "device_registry"] {
@@ -702,6 +1327,13 @@ mod tests {
                     1
                 );
             }
+            assert_eq!(
+                queries
+                    .iter()
+                    .filter(|sql| sql.starts_with("INSERT INTO sender_key_devices "))
+                    .count(),
+                1
+            );
 
             let failed: QueryResult<()> = conn.transaction(|conn| {
                 UpsertSession {
@@ -731,7 +1363,7 @@ mod tests {
             .unwrap();
             assert_eq!(
                 cached.lock().unwrap().len(),
-                4,
+                5,
                 "failed execution must not evict/reprepare the statement"
             );
 

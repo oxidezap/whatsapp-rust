@@ -124,3 +124,31 @@ fn address_keyed_map_probe(bencher: divan::Bencher, fanout: usize) {
         black_box(sum)
     });
 }
+
+#[divan::bench(args = [64, 256])]
+fn cold_session_cache_churn(bencher: divan::Bencher, capacity: usize) {
+    use futures::executor::block_on;
+    use wacore::store::InMemoryBackend;
+
+    let probes = addresses(1024, 0);
+    bencher
+        .with_inputs(|| {
+            let cache = SignalStoreCache::with_max_entries(capacity);
+            // Without this, the measured probes may or may not double the
+            // session table depending on the hash seed, and the Memory peak
+            // flips between two levels with no code change.
+            cache.reserve_sessions_for_churn();
+            (cache, InMemoryBackend::new())
+        })
+        .bench_refs(|(cache, backend)| {
+            block_on(async {
+                for address in &probes {
+                    let present = cache
+                        .has_session(black_box(address), backend)
+                        .await
+                        .expect("probe cold session");
+                    assert!(!present);
+                }
+            });
+        });
+}

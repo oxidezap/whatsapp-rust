@@ -1,0 +1,94 @@
+# Cargo Deny policy for the oracle dependency graph.
+
+[graph]
+all-features = true
+exclude-dev = true
+
+[advisories]
+version = 2
+# Vulnerabilities are fixed by upgrading. A vulnerability exception requires
+# the affected operation is structurally unreachable in this workspace and no
+# fixed dependency exists; the exact boundary must be recorded beside it.
+ignore = []
+
+[licenses]
+version = 2
+# Permissive licenses only. Anything else fails and needs a deliberate
+# decision rather than a quiet addition to this list.
+allow = [
+    "Apache-2.0",
+    # Wasmtime/Cranelift tooling; Apache-2.0 with the LLVM linking exception.
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+    "0BSD",
+    # webpki-roots. Not code — the Mozilla CA root store, redistributed under a
+    # permissive data license.
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+# Skip private workspace members in this audit. This does not provide license
+# metadata to downstream consumers that depend on those members.
+ignore = true
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+# Workspace-internal path deps are versioned in lockstep; a wildcard there is
+# not the supply-chain risk this check is aimed at.
+allow-wildcard-paths = true
+
+skip = [
+    # Current Wasmtime/Cranelift and OxiTLS sit on adjacent RustCrypto
+    # generations. Both are host-tool-only and cannot be unified from this
+    # workspace until their upstream dependency ranges converge.
+    { name = "sha2", version = "=0.10.9" },
+    # Wasmtime and its dependencies still use the older RustCrypto generation.
+    { name = "block-buffer", version = "=0.10.4" },
+    { name = "crypto-common", version = "=0.1.7" },
+    { name = "digest", version = "=0.10.7" },
+    # ring and Wasmtime cache paths still require getrandom 0.2.
+    { name = "getrandom", version = "=0.2.17" },
+
+    # Proc-macro-side duplicates. They cost build time only — proc macros run
+    # at compile time and never link into the produced binary.
+    { name = "syn", version = "=2.0.119" },
+    # asn1-rs-derive/zerofrom-derive use the Syn 2 ABI; yoke-derive 0.8.4
+    # uses synstructure 0.14/Syn 3. Keep this build-only split explicit.
+    { name = "synstructure", version = "=0.13.2" },
+    { name = "thiserror", version = "=1.0.69" },
+    { name = "thiserror-impl", version = "=1.0.69" },
+    { name = "winnow", version = "=0.7.15" },
+
+    { name = "base64", version = "=0.22.1" },
+
+    # Assorted transitive lag: no workspace crate depends on any of these
+    # directly, so the version is whatever our deps agreed on.
+    { name = "cpufeatures", version = "=0.2.17" },
+    { name = "hashbrown", version = "=0.16.1" },
+    { name = "windows-sys", version = "=0.52.0" },
+
+    # Host-oracle tooling and pinned Wasmtime/unwasm use different wasm-tools
+    # lines. Only the host-tooling audit sees both; the shipped graph links
+    # neither duplicate. Collapses when Wasmtime and unwasm move up.
+    { name = "wasm-encoder", version = "=0.254.2" },
+    { name = "wasmparser", version = "=0.254.2" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# Host-only shared tooling is pinned by full commit in Cargo.toml. Runtime
+# dependencies still come from crates.io; other Git sources remain denied.
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    "https://github.com/oxidezap/unwasm.git",
+    "https://github.com/oxidezap/whatspec.git",
+]

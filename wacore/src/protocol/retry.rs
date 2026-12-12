@@ -26,6 +26,56 @@ pub const MIN_RETRY_FOR_BASE_KEY_CHECK: u8 = 2;
 
 pub const RECREATE_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600);
 
+/// Admission verdict for a retry receipt's self-declared `count`.
+///
+/// The count is remote-controlled, so it is parsed as a wide integer and
+/// refused at [`MAX_RETRY_COUNT`] before it can narrow to the `u8` the rest
+/// of the retry path carries: a `u8` parse would fail on `count="256"` and
+/// a fallback would resurrect it as a first retry, escaping the cap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetryCount {
+    /// Below the cap; `0` is WA Web's missing-attribute value.
+    Admitted(u8),
+    /// At or above the cap, however large the declared value.
+    Refused,
+}
+
+/// Parse a retry receipt `count` the way WA Web's parser does
+/// (`WAWebRetryRequestParser`: `maybeAttrInt("count") ?? 0`, refused at
+/// `MAX_RETRY` in `WAWebHandleRetryRequest`): a missing or unparsable
+/// attribute is `0`, never a fabricated first retry, and any value at or
+/// above the cap is refused instead of wrapping or falling back.
+pub fn parse_retry_count(raw: Option<&str>) -> RetryCount {
+    let Some(raw) = raw else {
+        return RetryCount::Admitted(0);
+    };
+    let raw = raw.trim();
+    // Saturating accumulation: a digit string too wide for any integer is
+    // still a declared count far above the cap, not a parse failure.
+    let (negative, digits) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw.strip_prefix('+').unwrap_or(raw)),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return RetryCount::Admitted(0);
+    }
+    if negative {
+        // WA Web admits a negative count (it is below the cap); every
+        // downstream decision treats it like the missing-attribute `0`.
+        return RetryCount::Admitted(0);
+    }
+    let mut count: u32 = 0;
+    for digit in digits.bytes() {
+        count = count
+            .saturating_mul(10)
+            .saturating_add(u32::from(digit - b'0'));
+        if count >= u32::from(MAX_RETRY_COUNT) {
+            return RetryCount::Refused;
+        }
+    }
+    RetryCount::Admitted(count as u8)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionRecreation {
     Missing,
@@ -264,6 +314,32 @@ pub fn build_retry_keys_node_with_device_identity(
     signed_prekey_signature: Vec<u8>,
     device_identity: Option<Vec<u8>>,
 ) -> Node {
+    build_retry_keys_node_with_kyber(
+        identity_pub,
+        prekey_id,
+        prekey_pub,
+        signed_prekey_id,
+        signed_prekey_pub,
+        signed_prekey_signature,
+        None,
+        device_identity,
+    )
+}
+
+/// [`build_retry_keys_node_with_device_identity`] with an optional `<pqkey>`
+/// after `<skey>`, where `WAWebSendRetryReceiptJob` places this device's
+/// Kyber last-resort key so the peer can rebuild a PQXDH session.
+#[allow(clippy::too_many_arguments)]
+pub fn build_retry_keys_node_with_kyber(
+    identity_pub: &PublicKey,
+    prekey_id: u32,
+    prekey_pub: &PublicKey,
+    signed_prekey_id: u32,
+    signed_prekey_pub: &PublicKey,
+    signed_prekey_signature: Vec<u8>,
+    kyber_pre_key: Option<&crate::iq::prekeys::KyberPreKeyNode>,
+    device_identity: Option<Vec<u8>>,
+) -> Node {
     let children = [
         NodeBuilder::new("type").bytes(vec![5u8]).build(),
         NodeBuilder::new("identity")
@@ -279,10 +355,14 @@ pub fn build_retry_keys_node_with_device_identity(
     ];
     NodeBuilder::new("keys")
         .children(
-            children.into_iter().chain(
-                device_identity
-                    .map(|identity| NodeBuilder::new("device-identity").bytes(identity).build()),
-            ),
+            children
+                .into_iter()
+                .chain(kyber_pre_key.map(|kyber| kyber.to_node("pqkey")))
+                .chain(
+                    device_identity.map(|identity| {
+                        NodeBuilder::new("device-identity").bytes(identity).build()
+                    }),
+                ),
         )
         .build()
 }
@@ -292,6 +372,53 @@ mod tests {
     use super::*;
     use std::borrow::Cow;
     use wacore_binary::Attrs;
+
+    #[test]
+    fn a_retry_receipt_puts_the_kyber_key_before_the_device_identity() {
+        use crate::libsignal::protocol::KeyPair;
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let key = KeyPair::generate(&mut rng).public_key;
+        let kyber = crate::iq::prekeys::KyberPreKeyNode {
+            id: 201,
+            public: vec![7; crate::libsignal::protocol::KYBER_PUBLIC_KEY_SIZE],
+            signature: [9; 64],
+        };
+        let tags = |node: Node| -> Vec<String> {
+            node.children()
+                .unwrap_or_default()
+                .iter()
+                .map(|child| child.tag.to_string())
+                .collect()
+        };
+        let with = build_retry_keys_node_with_kyber(
+            &key,
+            1,
+            &key,
+            2,
+            &key,
+            vec![0; 64],
+            Some(&kyber),
+            Some(vec![1, 2, 3]),
+        );
+        assert_eq!(
+            tags(with.clone()),
+            [
+                "type",
+                "identity",
+                "key",
+                "skey",
+                "pqkey",
+                "device-identity"
+            ]
+        );
+        assert_eq!(
+            crate::iq::prekeys::KyberPreKeyNode::from_bundle_node(&with.as_node_ref()),
+            Some(kyber)
+        );
+        let without =
+            build_retry_keys_node_with_device_identity(&key, 1, &key, 2, &key, vec![0; 64], None);
+        assert_eq!(tags(without), ["type", "identity", "key", "skey"]);
+    }
 
     #[test]
     fn get_bytes_content_extracts_bytes() {
@@ -500,6 +627,30 @@ mod tests {
         // A known device is always handled, bundle or not.
         assert!(!should_drop_unknown_device_retry(true, true));
         assert!(!should_drop_unknown_device_retry(false, true));
+    }
+
+    #[test]
+    fn retry_count_parse_refuses_at_and_above_the_cap() {
+        for raw in ["5", "6", "255", "256", "99999999999999999999999999", "+5"] {
+            assert_eq!(parse_retry_count(Some(raw)), RetryCount::Refused, "{raw}");
+        }
+        for (raw, admitted) in [
+            (None, 0),
+            (Some(""), 0),
+            (Some("abc"), 0),
+            (Some("1.5"), 0),
+            (Some("-1"), 0),
+            (Some("0"), 0),
+            (Some("1"), 1),
+            (Some(" 4 "), 4),
+            (Some("04"), 4),
+        ] {
+            assert_eq!(
+                parse_retry_count(raw),
+                RetryCount::Admitted(admitted),
+                "{raw:?}"
+            );
+        }
     }
 
     #[test]

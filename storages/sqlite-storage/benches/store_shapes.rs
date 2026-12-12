@@ -32,6 +32,7 @@ use wacore::store::traits::{
     AppSyncStore, DeviceInfo, DeviceListRecord, LidPnMappingEntry, MsgSecretEntry, MsgSecretStore,
     ProtocolStore,
 };
+use wacore::types::labels::{ChatLabel, ChatLabelMembership, LabelCommit, LabelMutationOp};
 use whatsapp_rust_sqlite_storage::SqliteStore;
 
 fn main() {
@@ -42,6 +43,7 @@ fn main() {
 }
 
 const N: &[usize] = &[1, 32, 256];
+const LABEL_N: &[usize] = &[1, 32, 64, 256];
 
 struct Db {
     runtime: tokio::runtime::Runtime,
@@ -99,7 +101,7 @@ fn remove_db_files(path: &std::path::Path) {
 }
 
 /// One database slot per benchmark, so no benchmark inherits another's rows.
-const DB_SLOTS: usize = 14;
+const DB_SLOTS: usize = 17;
 static DBS: [OnceLock<Db>; DB_SLOTS] = [const { OnceLock::new() }; DB_SLOTS];
 
 fn db(slot: usize, tag: &str) -> &'static Db {
@@ -225,6 +227,82 @@ fn appstate_patch_commit(bencher: divan::Bencher, n: usize) {
                 )
                 .expect("commit_patch")
         });
+}
+
+#[divan::bench(args = LABEL_N)]
+fn chat_label_snapshot(bencher: divan::Bencher, n: usize) {
+    let d = db(14, "label-snapshot");
+    bencher
+        .with_inputs(|| {
+            (0..n)
+                .map(|i| LabelMutationOp::UpsertLabel(ChatLabel::new(i.to_string(), "Work")))
+                .collect::<Vec<_>>()
+        })
+        .bench_values(|ops| commit_label_snapshot(d, &ops));
+}
+
+#[divan::bench(args = LABEL_N)]
+fn chat_label_membership_snapshot(bencher: divan::Bencher, n: usize) {
+    let d = db(15, "label-membership-snapshot");
+    bencher
+        .with_inputs(|| {
+            let mut ops = Vec::with_capacity(n + 1);
+            ops.push(LabelMutationOp::UpsertLabel(ChatLabel::new("1", "Work")));
+            ops.extend((0..n).map(|i| {
+                let jid = format!("1202555{i:04}@s.whatsapp.net")
+                    .parse()
+                    .expect("valid fictitious JID");
+                LabelMutationOp::UpsertMembership(ChatLabelMembership::new("1", jid))
+            }));
+            ops
+        })
+        .bench_values(|ops| commit_label_snapshot(d, &ops));
+}
+
+fn commit_label_snapshot(d: &Db, ops: &[LabelMutationOp]) {
+    d.runtime
+        .block_on(d.store.commit_snapshot_with_labels(
+            "regular",
+            state(1),
+            &[],
+            Some(LabelCommit { replace: true, ops }),
+        ))
+        .expect("commit label snapshot");
+}
+
+#[divan::bench]
+fn chat_label_view(bencher: divan::Bencher) {
+    static SEEDED: OnceLock<()> = OnceLock::new();
+    let d = db(16, "label-view");
+    SEEDED.get_or_init(|| {
+        let mut ops = Vec::with_capacity(512);
+        for id in 0..256 {
+            let label_id = id.to_string();
+            let jid = format!("1202555{id:04}@s.whatsapp.net")
+                .parse()
+                .expect("valid fictitious JID");
+            ops.push(LabelMutationOp::UpsertLabel(ChatLabel::new(
+                &label_id, "Work",
+            )));
+            ops.push(LabelMutationOp::UpsertMembership(ChatLabelMembership::new(
+                label_id, jid,
+            )));
+        }
+        commit_label_snapshot(d, &ops);
+        assert_eq!(
+            d.runtime
+                .block_on(d.store.read_chat_labels())
+                .expect("read labels")
+                .labels
+                .len(),
+            256
+        );
+    });
+    bencher.bench(|| {
+        d.runtime
+            .block_on(d.store.read_chat_labels())
+            .expect("read labels")
+    });
 }
 
 // ---------- app-state MAC reads ----------
@@ -354,6 +432,19 @@ fn sk_device_jid(id: u64) -> String {
 #[divan::bench(args = N)]
 fn sender_key_status_put(bencher: divan::Bencher, n: usize) {
     let d = db(11, "skd-status");
+    if d.next.load(portable_atomic::Ordering::Relaxed) == 0 {
+        // Warm the writer's cached single-device UPSERT outside the measured
+        // call. The store compiles it once per connection, so its compile cost
+        // is not part of the per-call cost this row tracks. Batches use
+        // uncacheable SQL, so this only affects `n = 1`.
+        let jid = sk_device_jid(d.id());
+        d.runtime
+            .block_on(
+                d.store
+                    .set_sender_key_status(BENCH_GROUP, &[(jid.as_str(), true)]),
+            )
+            .expect("warm status statement");
+    }
     bencher
         .with_inputs(|| (0..n).map(|_| sk_device_jid(d.id())).collect::<Vec<_>>())
         .bench_values(|jids| {

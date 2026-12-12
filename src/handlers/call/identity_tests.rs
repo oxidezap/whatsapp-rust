@@ -28,7 +28,8 @@ fn offer(from: Jid, creator: Jid, pn: Option<Jid>, username: Option<&str>, offli
         .attr("t", "1766847151")
         .children([action.build()]);
     if offline {
-        stanza = stanza.attr("offline", "1");
+        // A replay that sat a minute in the offline queue, so it is stale and never rings.
+        stanza = stanza.attr("offline", "1").attr("e", "60");
     }
     stanza.build()
 }
@@ -394,7 +395,12 @@ async fn reconnect_and_disabled_fetch_respect_cached_privacy() {
     assert!(
         client
             .ab_props
-            .apply_props_for_generation(1, true, std::iter::empty())
+            .apply_props_for_generation(
+                1,
+                client.ab_props.interest_revision(),
+                true,
+                std::iter::empty()
+            )
             .await
             .is_some()
     );
@@ -453,6 +459,61 @@ async fn terminate_cancels_an_offer_waiting_on_identity() {
         "terminated offer must not ring after identity learning resumes"
     );
     assert_eq!(client.memory_report().await.pending_call_offers, 0);
+}
+
+#[tokio::test]
+async fn rejected_stanzas_do_not_cancel_an_offer_waiting_on_identity() {
+    let client = create_test_client().await;
+    let (handler, events) = ChannelEventHandler::new();
+    let _subscription = client.subscribe_handler(handler);
+    let guard = client.lid_pn_cache.lock_mutation().await;
+    let node = node_to_owned_ref(&offer(
+        Jid::lid(LID),
+        Jid::lid(LID),
+        Some(Jid::pn(PN)),
+        None,
+        false,
+    ));
+    let mut cancelled = false;
+    let mut handling = Box::pin(CallHandler.handle(client.clone(), node, &mut cancelled));
+    assert!(futures::poll!(handling.as_mut()).is_pending());
+    assert_eq!(client.memory_report().await.pending_call_offers, 1);
+
+    // A terminate the parser refuses (no call-creator) and an offer redelivery without its
+    // timestamp both name the pending call id. Neither may cancel the offer in flight.
+    let malformed_terminate = NodeBuilder::new("call")
+        .attr("from", Jid::lid(OTHER_LID))
+        .attr("id", "STANZA-MALFORMED-TERMINATE")
+        .attr("t", "1766847152")
+        .children([NodeBuilder::new("terminate")
+            .attr("call-id", "CALL-IDENTITY-TEST")
+            .attr("reason", "timeout")
+            .build()])
+        .build();
+    let malformed_redelivery = NodeBuilder::new("call")
+        .attr("from", Jid::lid(LID))
+        .attr("id", "STANZA-MALFORMED-OFFER")
+        .children([NodeBuilder::new("offer")
+            .attr("call-id", "CALL-IDENTITY-TEST")
+            .attr("call-creator", Jid::lid(LID))
+            .build()])
+        .build();
+    for node in [malformed_terminate, malformed_redelivery] {
+        let mut cancelled = false;
+        assert!(
+            CallHandler
+                .handle(client.clone(), node_to_owned_ref(&node), &mut cancelled)
+                .await
+        );
+    }
+    assert_eq!(client.memory_report().await.pending_call_offers, 1);
+    drop(guard);
+    assert!(handling.await);
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(&*event, Event::IncomingCall(_))),
+        "the valid offer must still ring"
+    );
 }
 
 #[tokio::test]

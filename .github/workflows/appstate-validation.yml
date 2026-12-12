@@ -27,12 +27,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.0
         with:
           components: rustfmt
-      - uses: Swatinem/rust-cache@v2
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-appstate
       - name: Verify pinned app-state programs and native output
         env:
           RUSTFLAGS: ''
-        run: cargo run -p whatspec-codegen --bin appstate-validation -- --check
+        run: mbx run -p whatspec-codegen --bin appstate-validation -- --check
       - name: Compare generated validators with the official isolated-method fixtures
         env:
           RUSTFLAGS: ''
-        run: cargo test -p wacore-appstate --lib validation
+        run: mbx test -p wacore-appstate --lib validation

@@ -668,14 +668,12 @@ fn cancelling_pending_commit_does_not_cancel_queued_restoration() {
 fn signed_key_helper_stores_seconds_and_clamps_pre_epoch() {
     let mut rng = rand::rngs::StdRng::seed_from_u64(2);
     let key = KeyPair::generate(&mut rng);
-    let timestamp = chrono::DateTime::from_timestamp(1_700_000_000, 123_000_000).unwrap();
     let record =
-        crate::store::record_helpers::new_signed_pre_key_record(4, &key, [5; 64], timestamp)
+        crate::store::record_helpers::new_signed_pre_key_record(4, &key, [5; 64], 1_700_000_000)
             .unwrap();
     assert_eq!(record.timestamp, Some(1_700_000_000));
-    let negative = chrono::DateTime::from_timestamp(-1, 0).unwrap();
     assert_eq!(
-        crate::store::record_helpers::new_signed_pre_key_record(4, &key, [5; 64], negative)
+        crate::store::record_helpers::new_signed_pre_key_record(4, &key, [5; 64], -1)
             .unwrap()
             .timestamp,
         Some(0)
@@ -1131,6 +1129,51 @@ fn sender_distribution_and_counter_reservations_raise_host_gate() {
         ));
     })
 }
+#[test]
+fn record_selects_current_and_archived_sessions_by_equivalent_base_key() {
+    let mut canonical = [0; 32];
+    canonical[0] = 9;
+    let mut equivalent = [0xff; 32];
+    equivalent[0] = 0xf6;
+    equivalent[31] = 0x7f;
+    let canonical = PublicKey::from_djb_public_key_bytes(&canonical).unwrap();
+    let equivalent = PublicKey::from_djb_public_key_bytes(&equivalent).unwrap();
+    assert_ne!(canonical, equivalent);
+
+    let mut rng = rand::rngs::StdRng::seed_from_u64(21);
+    let local = IdentityKeyPair::generate(&mut rng);
+    let remote = IdentityKeyPair::generate(&mut rng);
+    let unrelated = KeyPair::generate(&mut rng);
+    let state = |base| {
+        SessionState::new(
+            3,
+            local.identity_key(),
+            remote.identity_key(),
+            &RootKey::new([4; 32]),
+            base,
+        )
+    };
+    let mut record = SessionRecord::new(state(&canonical));
+    assert!(matches!(
+        record.matching_session(&equivalent).unwrap(),
+        Some(SessionMatch::Current)
+    ));
+    assert!(
+        record
+            .matching_session(&unrelated.public_key)
+            .unwrap()
+            .is_none()
+    );
+
+    record.archive_current_state().unwrap();
+    record.set_session_state(state(&unrelated.public_key));
+    let loaded = SessionRecord::deserialize(&record.serialize().unwrap()).unwrap();
+    assert!(matches!(
+        loaded.matching_session(&equivalent).unwrap(),
+        Some(SessionMatch::Archived { index: 0, .. })
+    ));
+}
+
 #[test]
 fn raw_base_key_storage_encoding_is_preserved_for_retry_side_table() {
     let mut rng = rand::rngs::StdRng::seed_from_u64(21);
@@ -1644,6 +1687,49 @@ fn ordinary_archived_identity_is_selected_before_trust_and_saved_without_rotatio
         }
     })
 }
+#[test]
+fn ordinary_receive_reuses_checked_out_receiver_storage() {
+    run(async {
+        let mut f = established_signal_fixture(914).await;
+        let mut sessions = checkout_store();
+        let mut record = f.b_sessions.0.remove(&f.aa).unwrap();
+        let receivers = &mut record.session_state_mut().unwrap().inner.receivers;
+        receivers.reserve_exact(1);
+        let storage = receivers.as_ptr();
+        *sessions.record.lock().unwrap() = Some(record);
+
+        for plaintext in [b"new ratchet".as_slice(), b"known chain"] {
+            sessions
+                .completion
+                .store(false, portable_atomic::Ordering::Release);
+            let CiphertextMessage::SignalMessage(message) =
+                message_encrypt(plaintext, &f.ba, &mut f.a_sessions, &mut f.a)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected ordinary message");
+            };
+            let result =
+                message_decrypt_signal(&message, &f.aa, &mut sessions, &mut f.b, &mut f.rng)
+                    .await
+                    .unwrap();
+            assert_eq!(result.plaintext, plaintext);
+            let record = sessions.record.lock().unwrap();
+            assert_eq!(
+                record
+                    .as_ref()
+                    .unwrap()
+                    .session_state()
+                    .unwrap()
+                    .inner
+                    .receivers
+                    .as_ptr(),
+                storage
+            );
+        }
+    })
+}
+
 #[test]
 fn ordinary_identity_save_error_keeps_full_record_and_packet_replayable() {
     run(async {
@@ -2163,6 +2249,35 @@ fn sending_repairs_missing_and_stale_identity_rows() {
     })
 }
 #[test]
+fn rejected_send_guard_leaves_the_sender_chain_unchanged() {
+    run(async {
+        let mut f = established_signal_fixture(1203).await;
+        let before = f.a_sessions.0[&f.ba].serialize().unwrap();
+        let saves = f.a.save_calls;
+        let expired = || {
+            Err(SignalProtocolError::InvalidState(
+                "test guard",
+                "expired".into(),
+            ))
+        };
+        let result = message_encrypt_serialized_guarded(
+            b"expired payload",
+            &f.ba,
+            &mut f.a_sessions,
+            &mut f.a,
+            Some(&expired),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(SignalProtocolError::InvalidState("test guard", _))
+        ));
+        assert_eq!(f.a.save_calls, saves + 1);
+        assert_eq!(f.a_sessions.0[&f.ba].serialize().unwrap(), before);
+    });
+}
+
+#[test]
 fn sending_identity_save_failure_and_cancellation_restore_owned_checkout() {
     run(async {
         for (cancel, serialized) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -2413,5 +2528,20 @@ fn activating_another_own_sender_state_rebinds_reservation_before_publication() 
         let reloaded =
             SenderKeyRecord::deserialize(&sender.records[&name].serialize().unwrap()).unwrap();
         assert_eq!(reloaded.inner.states[0].iteration, 65);
-    })
+    });
+}
+
+#[test]
+fn root_key_and_chain_key_zeroize() {
+    use zeroize::Zeroize;
+
+    let mut root = RootKey::new([0x42; 32]);
+    assert_eq!(root.key(), &[0x42; 32]);
+    root.zeroize();
+    assert_eq!(root.key(), &[0; 32]);
+
+    let mut chain = ChainKey::new([0x99; 32], 5);
+    assert_eq!(chain.key(), &[0x99; 32]);
+    chain.zeroize();
+    assert_eq!(chain.key(), &[0; 32]);
 }

@@ -12,11 +12,12 @@ use std::time::Duration;
 use base64::Engine as _;
 use futures::future::{Either, select};
 use wacore::mobile::{
-    AttemptToken, MobileEnvironment, RegistrationCheckpoint, RegistrationError,
-    RegistrationIdentity, RegistrationOperation, RegistrationOutcome, RegistrationPolicy,
-    RegistrationRunId, RegistrationStage, RegistrationWorkflow,
+    AttemptToken, MobileEnvironment, RegistrationCheckpoint, RegistrationConsentRequirement,
+    RegistrationError, RegistrationIdentity, RegistrationOperation, RegistrationOutcome,
+    RegistrationPolicy, RegistrationRunId, RegistrationStage, RegistrationWorkflow,
     registration_wire::{
         AttestationPolicy, BodyAttestation, CodeRequestPlan, EphemeralRegistrationKey,
+        RegistrationAppStoreAgeSignal, RegistrationBirthDate, RegistrationConsentAnswer,
         RegistrationDeliveryHints, RegistrationEndpointPath, RegistrationForm,
         RegistrationMaterial, RegistrationMaterialPersistence, RegistrationRequest,
         RegistrationRequestBuilder, RegistrationResponse, RegistrationResponseDecision,
@@ -47,7 +48,7 @@ pub struct RegistrationAttestationValue {
     pub authorization: Option<Zeroizing<String>>,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum MobileRegistrationError {
     #[error("{0}")]
@@ -74,6 +75,15 @@ pub enum MobileRegistrationError {
     MissingIdentity,
     #[error("registration attestation provider failed")]
     Attestation,
+    #[error("the consent answer is for an earlier prompt or another registration run")]
+    StaleConsent,
+}
+
+impl std::fmt::Debug for MobileRegistrationError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 /// A response is exposed only after its resulting state is durable. It may carry
@@ -82,6 +92,60 @@ pub struct MobileRegistrationResult {
     pub response: RegistrationResponse,
     pub decision: RegistrationResponseDecision,
     pub stage: RegistrationStage,
+}
+
+/// The application can present a typed request to the user or to its Android
+/// integration. Unsupported requirements have no submission method.
+#[non_exhaustive]
+pub enum PendingRegistrationConsent {
+    DateOfBirth(RegistrationDateOfBirthRequest),
+    AppStoreAge(RegistrationAppStoreAgeRequest),
+    #[non_exhaustive]
+    Unsupported(RegistrationConsentRequirement),
+}
+
+impl PendingRegistrationConsent {
+    pub fn requirement(&self) -> RegistrationConsentRequirement {
+        match self {
+            Self::DateOfBirth(_) => RegistrationConsentRequirement::DateOfBirth,
+            Self::AppStoreAge(_) => RegistrationConsentRequirement::AppStoreAge,
+            Self::Unsupported(requirement) => *requirement,
+        }
+    }
+}
+
+/// A request the application answers with the date or year entered by the user.
+pub struct RegistrationDateOfBirthRequest(AttemptToken);
+/// A request the application answers with its Android app store integration.
+pub struct RegistrationAppStoreAgeRequest(AttemptToken);
+
+/// A user answer bound to a specific pending request. It contains personal data
+/// and deliberately does not implement Debug or serialization.
+#[must_use]
+pub struct RegistrationConsentSubmission<'a> {
+    token: AttemptToken,
+    answer: RegistrationConsentAnswer<'a>,
+}
+
+impl RegistrationDateOfBirthRequest {
+    pub fn answer(self, date: RegistrationBirthDate) -> RegistrationConsentSubmission<'static> {
+        RegistrationConsentSubmission {
+            token: self.0,
+            answer: RegistrationConsentAnswer::DateOfBirth(date),
+        }
+    }
+}
+
+impl RegistrationAppStoreAgeRequest {
+    pub fn answer(
+        self,
+        signal: RegistrationAppStoreAgeSignal<'_>,
+    ) -> RegistrationConsentSubmission<'_> {
+        RegistrationConsentSubmission {
+            token: self.0,
+            answer: RegistrationConsentAnswer::AppStoreAge(signal),
+        }
+    }
 }
 
 const REGISTRATION_CONTEXT_LIMIT: usize = 64 * 1024;
@@ -191,13 +255,24 @@ struct PendingAttempt {
     endpoint: RegistrationEndpointPath,
     method: Option<VerificationMethod>,
     deadline_ms: u64,
-    exchange: Option<BoxFuture<'static, anyhow::Result<HttpResponse>>>,
-    response: Option<RegistrationResponse>,
-    // Retain a completed HTTP status across cancellation/recovery. An error
-    // status is not a qualified registration outcome and never permits resend.
-    response_status: Option<u16>,
-    // This candidate exists only while dispatch has provably never begun.
-    unsent_rollback: Option<RegistrationCheckpoint>,
+    phase: PendingAttemptPhase,
+}
+
+enum PendingAttemptPhase {
+    Unsent(RegistrationCheckpoint),
+    Exchanging(BoxFuture<'static, Result<HttpResponse, crate::http::HttpError>>),
+    Responded(RegistrationResponse),
+    HttpRejected,
+    OutcomeUnknown,
+}
+
+impl PendingAttemptPhase {
+    fn response(&self) -> Option<&RegistrationResponse> {
+        match self {
+            Self::Responded(response) => Some(response),
+            _ => None,
+        }
+    }
 }
 
 /// One writer per namespace, like PersistenceManager. Retaining this object lets
@@ -434,6 +509,27 @@ impl MobileRegistrationClient {
             stage => stage,
         }
     }
+
+    /// A durable pending step that the application can present to the user
+    /// or pass to its platform integration. Reading it never sends a request.
+    pub fn pending_consent(&self) -> Option<PendingRegistrationConsent> {
+        if self.recovery_required() {
+            return None;
+        }
+        let RegistrationStage::AwaitingConsent(requirement) = self.stage() else {
+            return None;
+        };
+        let token = self.workflow.pending_consent_token()?;
+        Some(match requirement {
+            RegistrationConsentRequirement::DateOfBirth => {
+                PendingRegistrationConsent::DateOfBirth(RegistrationDateOfBirthRequest(token))
+            }
+            RegistrationConsentRequirement::AppStoreAge => {
+                PendingRegistrationConsent::AppStoreAge(RegistrationAppStoreAgeRequest(token))
+            }
+            _ => PendingRegistrationConsent::Unsupported(requirement),
+        })
+    }
     /// A canceled or failed store/HTTP operation must be settled before another operation.
     pub fn recovery_required(&self) -> bool {
         self.recovering
@@ -446,7 +542,7 @@ impl MobileRegistrationClient {
     pub fn pending_response(&self) -> Option<&RegistrationResponse> {
         self.pending
             .as_ref()
-            .and_then(|pending| pending.response.as_ref())
+            .and_then(|pending| pending.phase.response())
     }
     pub fn persistence(&self) -> &Arc<PersistenceManager> {
         &self.store
@@ -641,6 +737,40 @@ impl MobileRegistrationClient {
         .await
     }
 
+    /// Send the answer collected for the server's current consent requirement.
+    /// The application owns user interaction and truthful platform evidence.
+    /// Neither the supplied answer nor the previous OTP is written to the
+    /// checkpoint. Unknown or parental requirements cannot use this exchange.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn submit_consent(
+        &mut self,
+        submission: RegistrationConsentSubmission<'_>,
+        request_token: Option<&str>,
+        extras: &RegistrationForm,
+        ephemeral: EphemeralRegistrationKey,
+        policy: AttestationPolicy,
+        attestation: &dyn RegistrationAttestation,
+    ) -> Result<MobileRegistrationResult, MobileRegistrationError> {
+        self.available()?;
+        if self.workflow.pending_consent_token() != Some(submission.token) {
+            return Err(MobileRegistrationError::StaleConsent);
+        }
+        let material = self.registration_material()?;
+        let builder = material.builder()?;
+        self.check_builder(&builder)?;
+        let request = builder.submit_consent(&submission.answer, request_token, extras)?;
+        self.execute(
+            RegistrationOperation::SubmitConsent,
+            request,
+            &builder,
+            None,
+            ephemeral,
+            policy,
+            attestation,
+        )
+        .await
+    }
+
     fn available(&self) -> Result<(), MobileRegistrationError> {
         if self.recovery_required() || self.pending.is_some() {
             return Err(MobileRegistrationError::DeliveryUnknown);
@@ -754,10 +884,7 @@ impl MobileRegistrationClient {
             endpoint: wire.endpoint(),
             method,
             deadline_ms,
-            exchange: None,
-            response: None,
-            response_status: None,
-            unsent_rollback: Some(rollback.checkpoint()),
+            phase: PendingAttemptPhase::Unsent(rollback.checkpoint()),
         });
         self.recovering = true;
         let mut next = self.binding.clone();
@@ -774,8 +901,10 @@ impl MobileRegistrationClient {
         let client = self.http.clone();
         // Creating this future does not dispatch; it is retained across cancellation.
         if let Some(pending) = self.pending.as_mut() {
-            pending.unsent_rollback = None;
-            pending.exchange = Some(Box::pin(async move { client.execute(http).await }));
+            pending.phase =
+                PendingAttemptPhase::Exchanging(Box::pin(
+                    async move { client.execute(http).await },
+                ));
         }
         self.finish_pending(false).await
     }
@@ -823,13 +952,13 @@ impl MobileRegistrationClient {
                 confirm_durable_registration(&mut self.workflow)?;
             }
         }
-        if let Some(checkpoint) = self
-            .pending
-            .as_ref()
-            .and_then(|p| p.unsent_rollback.clone())
+        if let Some(PendingAttempt {
+            phase: PendingAttemptPhase::Unsent(checkpoint),
+            ..
+        }) = self.pending.as_ref()
         {
             let candidate = RegistrationWorkflow::restore(
-                checkpoint,
+                checkpoint.clone(),
                 self.environment.binding(),
                 self.identity,
             )?;
@@ -845,7 +974,7 @@ impl MobileRegistrationClient {
             self.recovering = false;
             self.publication = None;
             if let Some(pending) = self.pending.take()
-                && let Some(response) = pending.response
+                && let PendingAttemptPhase::Responded(response) = pending.phase
             {
                 let decision = response.decision(pending.endpoint);
                 return Ok(Some(MobileRegistrationResult {
@@ -871,53 +1000,41 @@ impl MobileRegistrationClient {
             .pending
             .as_mut()
             .ok_or(MobileRegistrationError::DeliveryUnknown)?;
-        if pending
-            .response_status
-            .is_some_and(|status| !(200..300).contains(&status))
-        {
-            return Err(MobileRegistrationError::HttpStatus);
-        }
-        if pending.response.is_none() {
-            let exchange = pending
-                .exchange
-                .as_mut()
-                .ok_or(MobileRegistrationError::DeliveryUnknown)?;
-            let raw = if resume {
-                match exchange.await {
-                    Ok(response) => response,
-                    Err(_) => {
-                        pending.exchange = None;
-                        return Err(MobileRegistrationError::DeliveryUnknown);
+        match &mut pending.phase {
+            PendingAttemptPhase::Exchanging(exchange) => {
+                let result = if resume {
+                    exchange.await
+                } else {
+                    let wait = self.runtime.sleep(Duration::from_millis(
+                        pending.deadline_ms.saturating_sub(now),
+                    ));
+                    match select(exchange, wait).await {
+                        Either::Left((result, _)) => result,
+                        Either::Right(_) => return Err(MobileRegistrationError::DeliveryUnknown),
                     }
+                };
+                pending.phase = PendingAttemptPhase::OutcomeUnknown;
+                let raw = result.map_err(|_| MobileRegistrationError::DeliveryUnknown)?;
+                let body = Zeroizing::new(raw.body);
+                if !(200..300).contains(&raw.status_code) {
+                    pending.phase = PendingAttemptPhase::HttpRejected;
+                    return Err(MobileRegistrationError::HttpStatus);
                 }
-            } else {
-                let wait = self.runtime.sleep(Duration::from_millis(
-                    pending.deadline_ms.saturating_sub(now),
-                ));
-                match select(exchange, wait).await {
-                    Either::Left((Ok(response), _)) => response,
-                    Either::Left((Err(_), _)) => {
-                        pending.exchange = None;
-                        return Err(MobileRegistrationError::DeliveryUnknown);
-                    }
-                    Either::Right(_) => return Err(MobileRegistrationError::DeliveryUnknown),
-                }
-            };
-            pending.exchange = None;
-            pending.response_status = Some(raw.status_code);
-            let body = Zeroizing::new(raw.body);
-            if !(200..300).contains(&raw.status_code) {
-                return Err(MobileRegistrationError::HttpStatus);
+                pending.phase = PendingAttemptPhase::Responded(RegistrationResponse::parse(&body)?);
             }
-            pending.response = Some(RegistrationResponse::parse(&body)?);
+            PendingAttemptPhase::Responded(_) => {}
+            PendingAttemptPhase::HttpRejected => return Err(MobileRegistrationError::HttpStatus),
+            PendingAttemptPhase::Unsent(_) | PendingAttemptPhase::OutcomeUnknown => {
+                return Err(MobileRegistrationError::DeliveryUnknown);
+            }
         }
         let pending = self
             .pending
             .as_ref()
             .ok_or(MobileRegistrationError::DeliveryUnknown)?;
         let response = pending
-            .response
-            .as_ref()
+            .phase
+            .response()
             .ok_or(MobileRegistrationError::DeliveryUnknown)?;
         let decision = response.decision(pending.endpoint);
         let preferred_method = pending.method.or_else(|| {
@@ -926,12 +1043,25 @@ impl MobileRegistrationClient {
                 .as_ref()
                 .map(RegistrationDeliveryContext::method)
         });
+        let wait_ms = || {
+            response
+                .wait_hint_seconds(preferred_method)
+                .unwrap_or(0)
+                .checked_mul(1000)
+                .ok_or(MobileRegistrationError::UnknownResponse)
+        };
         let outcome = match decision {
             RegistrationResponseDecision::AccountKeysDiffer
             | RegistrationResponseDecision::AccountRecognized => RegistrationOutcome::Ready,
             RegistrationResponseDecision::CodeSent => RegistrationOutcome::NeedsCode,
             RegistrationResponseDecision::ChallengeRequired => RegistrationOutcome::NeedsChallenge,
             RegistrationResponseDecision::PinRequired => RegistrationOutcome::NeedsPin,
+            RegistrationResponseDecision::ConsentRequired(requirement) => {
+                RegistrationOutcome::NeedsConsent {
+                    requirement,
+                    delay_ms: wait_ms()?,
+                }
+            }
             RegistrationResponseDecision::Registered => RegistrationOutcome::Verified,
             RegistrationResponseDecision::RateLimited => RegistrationOutcome::RetryAfter {
                 delay_ms: response
@@ -942,11 +1072,7 @@ impl MobileRegistrationClient {
             RegistrationResponseDecision::NoRoute
             | RegistrationResponseDecision::RequiredInput
             | RegistrationResponseDecision::Rejected => RegistrationOutcome::RetryAfter {
-                delay_ms: response
-                    .wait_hint_seconds(preferred_method)
-                    .unwrap_or(0)
-                    .checked_mul(1000)
-                    .ok_or(MobileRegistrationError::UnknownResponse)?,
+                delay_ms: wait_ms()?,
             },
             RegistrationResponseDecision::Blocked => RegistrationOutcome::Rejected,
             _ => return Err(MobileRegistrationError::UnknownResponse),
@@ -1007,9 +1133,9 @@ impl MobileRegistrationClient {
             .pending
             .take()
             .ok_or(MobileRegistrationError::DeliveryUnknown)?;
-        let response = pending
-            .response
-            .ok_or(MobileRegistrationError::DeliveryUnknown)?;
+        let PendingAttemptPhase::Responded(response) = pending.phase else {
+            return Err(MobileRegistrationError::DeliveryUnknown);
+        };
         Ok(MobileRegistrationResult {
             response,
             decision,

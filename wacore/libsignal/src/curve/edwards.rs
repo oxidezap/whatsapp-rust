@@ -80,10 +80,11 @@ impl EdwardsPoint {
         // The denominator is zero only when y=1, the identity point of
         // the Edwards curve.  Since 0.invert() = 0, in this case we
         // compute the 2-torsion point (0,0).
-        let U = &self.Z + &self.Y;
-        let W = &self.Z - &self.Y;
-        let u = &U * &W.invert();
-        MontgomeryPoint(u.to_bytes())
+        let (u, w) = self.montgomery_coordinates();
+        MontgomeryPoint((&u * &w.invert()).to_bytes())
+    }
+    pub(super) fn montgomery_coordinates(self) -> (FieldElement, FieldElement) {
+        (&self.Z + &self.Y, &self.Z - &self.Y)
     }
     pub(super) fn mul_by_pow_2(&self, k: u32) -> EdwardsPoint {
         debug_assert!(k > 0);
@@ -95,6 +96,14 @@ impl EdwardsPoint {
         }
         // Unroll last iteration so we can go directly as_extended()
         s.double().as_extended()
+    }
+    pub(super) fn from_affine(X: FieldElement, Y: FieldElement) -> Self {
+        EdwardsPoint {
+            X,
+            Y,
+            Z: FieldElement::ONE,
+            T: &X * &Y,
+        }
     }
     pub(crate) fn compress(&self) -> CompressedEdwardsY {
         let recip = self.Z.invert();
@@ -109,6 +118,16 @@ impl EdwardsPoint {
         bool::from(p.X.is_zero() & p.Y.ct_eq(&p.Z))
     }
     pub(crate) fn mul_base(scalar: &Scalar) -> Self {
+        #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
+        if std::is_x86_feature_detected!("bmi2") {
+            // SAFETY: the CPU supports BMI2, checked just above.
+            #[allow(unsafe_code)]
+            return unsafe { super::edwards64::mul_base_bmi2(scalar) };
+        }
+        Self::mul_base_generic(scalar)
+    }
+    #[inline(always)]
+    pub(super) fn mul_base_generic(scalar: &Scalar) -> Self {
         let digits = scalar.as_radix_16();
         let table = &constants::BASEPOINT_TABLE;
         let mut point = Self::identity();

@@ -2,10 +2,29 @@ use crate::download::{DownloadUtils, MediaType};
 use crate::libsignal::crypto::{CryptographicHash, CryptographicMac};
 use aes::Aes256;
 use aes::cipher::{Block, BlockModeEncrypt, KeyIvInit};
-use anyhow::Result;
 use rand::RngExt;
 use rand::rng;
+use std::borrow::Cow;
 use std::io::{Read, Write};
+
+/// Errors that can occur during media encryption.
+#[derive(thiserror::Error)]
+#[non_exhaustive]
+pub enum MediaEncryptionError {
+    #[error("cryptographic MAC/hash error: {0}")]
+    Crypto(#[from] crate::libsignal::crypto::Error),
+    #[error("media key derivation error: {0}")]
+    KeyDerivation(#[from] crate::download::MediaDecryptionError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl std::fmt::Debug for MediaEncryptionError {
+    #[inline(never)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
 
 const BLOCK: usize = 16;
 /// Length of the truncated HMAC-SHA256 appended to the ciphertext.
@@ -39,8 +58,8 @@ const WRITE_FLUSH: usize = 8 * 1024;
 const SIDECAR_CHUNK: usize = 64 * 1024;
 /// Each sidecar entry is a 10-byte truncated HMAC-SHA256.
 const SIDECAR_MAC_LEN: usize = 10;
-/// 16-byte (one AES block) overlap between consecutive sidecar windows, needed
-/// so each 64 KiB window carries the CBC chaining context of its neighbour.
+/// Each sidecar window opens with the 16 bytes (one AES block) before it, the
+/// IV for the first, so a window carries the CBC chaining block it decrypts from.
 const SIDECAR_OVERLAP: usize = 16;
 
 pub struct EncryptedMedia {
@@ -103,12 +122,15 @@ pub struct MediaEncryptor {
 
 impl MediaEncryptor {
     /// Initialize with a random media key (no streaming sidecar).
-    pub fn new(media_type: MediaType) -> Result<Self> {
+    pub fn new(media_type: MediaType) -> Result<Self, MediaEncryptionError> {
         Self::new_with_sidecar(media_type, false)
     }
 
     /// Initialize with a random media key, optionally accumulating a streaming sidecar.
-    pub fn new_with_sidecar(media_type: MediaType, sidecar: bool) -> Result<Self> {
+    pub fn new_with_sidecar(
+        media_type: MediaType,
+        sidecar: bool,
+    ) -> Result<Self, MediaEncryptionError> {
         let mut media_key = [0u8; 32];
         rng().fill(&mut media_key);
         Self::with_key_and_sidecar(media_key, media_type, sidecar)
@@ -116,7 +138,10 @@ impl MediaEncryptor {
 
     /// Initialize with a caller-supplied key (no streaming sidecar). The key must
     /// be 32 cryptographically random bytes; reusing keys breaks confidentiality.
-    pub fn with_key(media_key: [u8; 32], media_type: MediaType) -> Result<Self> {
+    pub fn with_key(
+        media_key: [u8; 32],
+        media_type: MediaType,
+    ) -> Result<Self, MediaEncryptionError> {
         Self::with_key_and_sidecar(media_key, media_type, false)
     }
 
@@ -126,7 +151,7 @@ impl MediaEncryptor {
         media_key: [u8; 32],
         media_type: MediaType,
         sidecar: bool,
-    ) -> Result<Self> {
+    ) -> Result<Self, MediaEncryptionError> {
         let (iv, cipher_key, mac_key) = DownloadUtils::get_media_keys(&media_key, media_type)?;
         let mut hmac = CryptographicMac::new("HmacSha256", &mac_key)?;
         hmac.update(&iv);
@@ -140,7 +165,7 @@ impl MediaEncryptor {
             scratch: Vec::new(),
             media_key,
             file_length: 0,
-            sidecar: sidecar.then(|| SidecarAccumulator::new(mac_key)),
+            sidecar: sidecar.then(|| SidecarAccumulator::new(mac_key, iv)),
         })
     }
 
@@ -170,16 +195,44 @@ impl MediaEncryptor {
     }
 
     /// PKCS7 pad + 10-byte MAC. Appends final bytes to `out`.
-    pub fn finalize(mut self, out: &mut Vec<u8>) -> Result<EncryptedMediaInfo> {
+    pub fn finalize(self, out: &mut Vec<u8>) -> Result<EncryptedMediaInfo, MediaEncryptionError> {
+        self.finalize_buffer(out, false)
+    }
+
+    fn finalize_buffer(
+        mut self,
+        out: &mut Vec<u8>,
+        single_window_sidecar: bool,
+    ) -> Result<EncryptedMediaInfo, MediaEncryptionError> {
         self.pad_and_encrypt(out, &mut keep_in_place)
             .expect("a Vec destination performs no I/O");
+        self.append_mac(out, single_window_sidecar)
+    }
+
+    fn append_mac(
+        mut self,
+        out: &mut Vec<u8>,
+        single_window_sidecar: bool,
+    ) -> Result<EncryptedMediaInfo, MediaEncryptionError> {
+        // For one window, the file MAC and sidecar share IV + ciphertext.
+        // The sidecar alone also hashes the appended file MAC.
+        let sidecar = single_window_sidecar.then(|| self.hmac.clone());
         let mac = self.compute_mac()?;
         out.extend_from_slice(&mac);
-        self.finish_hashes(&mac)
+        let mut info = self.finish_hashes(&mac)?;
+        if let Some(mut sidecar) = sidecar {
+            sidecar.update(&mac);
+            info.streaming_sidecar =
+                Some(sidecar.finalize_sha256_array()?[..SIDECAR_MAC_LEN].to_vec());
+        }
+        Ok(info)
     }
 
     /// PKCS7 pad + 10-byte MAC. Writes the last of the ciphertext to `writer`.
-    pub fn finalize_to_writer<W: Write>(mut self, writer: &mut W) -> Result<EncryptedMediaInfo> {
+    pub fn finalize_to_writer<W: Write>(
+        mut self,
+        writer: &mut W,
+    ) -> Result<EncryptedMediaInfo, MediaEncryptionError> {
         let mut scratch = std::mem::take(&mut self.scratch);
         self.pad_and_encrypt(&mut scratch, &mut |staging, _start| {
             flush_full(staging, writer)
@@ -250,16 +303,19 @@ impl MediaEncryptor {
         for batch in data.chunks(ENCRYPT_BATCH) {
             let start = staging.len();
             staging.extend_from_slice(batch);
-            let staged = &mut staging[start..];
-            cbc_encrypt_blocks(&mut self.cbc, staged);
-            self.hmac.update(staged);
-            self.sha256_enc.update(staged);
-            if let Some(sc) = &mut self.sidecar {
-                sc.push(staged);
-            }
+            self.encrypt_batch_in_place(&mut staging[start..]);
             deliver(staging, start)?;
         }
         Ok(())
+    }
+
+    fn encrypt_batch_in_place(&mut self, batch: &mut [u8]) {
+        cbc_encrypt_blocks(&mut self.cbc, batch);
+        self.hmac.update(batch);
+        self.sha256_enc.update(batch);
+        if let Some(sidecar) = &mut self.sidecar {
+            sidecar.push(batch);
+        }
     }
 
     fn pad_and_encrypt(
@@ -274,14 +330,14 @@ impl MediaEncryptor {
         self.encrypt_batches(&rem, staging, deliver)
     }
 
-    fn compute_mac(&mut self) -> Result<[u8; 10]> {
+    fn compute_mac(&mut self) -> Result<[u8; 10], MediaEncryptionError> {
         let mac_full = self.hmac.finalize_sha256_array()?;
         let mut mac = [0u8; 10];
         mac.copy_from_slice(&mac_full[..10]);
         Ok(mac)
     }
 
-    fn finish_hashes(mut self, mac: &[u8; 10]) -> Result<EncryptedMediaInfo> {
+    fn finish_hashes(mut self, mac: &[u8; 10]) -> Result<EncryptedMediaInfo, MediaEncryptionError> {
         self.sha256_enc.update(mac);
         // The sidecar covers the whole uploaded blob (ciphertext + trailing MAC),
         // so feed the MAC before sealing it.
@@ -347,41 +403,41 @@ fn cbc_encrypt_blocks(cbc: &mut cbc::Encryptor<Aes256>, buf: &mut [u8]) {
 }
 
 /// Accumulates a WhatsApp streaming sidecar: one 10-byte truncated HMAC-SHA256
-/// per 64 KiB window of ciphertext, each window overlapping the next by one AES
-/// block (16 bytes) to preserve CBC chaining. Fed incrementally with the
-/// encrypted blocks (and the trailing MAC) so it never holds the whole file.
+/// per 64 KiB of the uploaded blob (ciphertext + trailing MAC). Each window is
+/// prefixed with the 16 bytes that precede it, the IV for the first, so a reader
+/// that seeks to a window has the CBC chaining block it needs to decrypt it.
+/// Fed incrementally with the encrypted blocks (and the trailing MAC) so it never
+/// holds the whole file.
 ///
 /// Ciphertext is hashed straight into a running HMAC rather than staged in a
 /// 64 KiB window buffer: the only state a window boundary needs from its
-/// predecessor is the 16-byte overlap, which is cheap to carry on its own. The
+/// predecessor is its last 16 bytes, which are cheap to carry on their own. The
 /// HMAC is `finalize_reset`-ed per window, so the key schedule is derived once
 /// for the whole file instead of once per 64 KiB.
 struct SidecarAccumulator {
     /// Running HMAC over the window currently being consumed.
     mac: CryptographicMac,
-    /// The last [`SIDECAR_OVERLAP`] bytes pushed. At a window boundary these are
-    /// exactly the bytes the next window replays first.
+    /// The last [`SIDECAR_OVERLAP`] bytes pushed: what the next window opens with.
     overlap: [u8; SIDECAR_OVERLAP],
     /// Concatenated 10-byte HMACs produced so far.
     result: Vec<u8>,
-    /// Absolute offset where the current window logically starts.
-    next_chunk_start: u64,
-    /// Total bytes pushed so far.
-    total_pushed: u64,
+    /// Blob bytes hashed into the current window, excluding its 16-byte prefix.
+    in_window: usize,
     /// First HMAC finalization error, surfaced by `finish`.
-    err: Option<anyhow::Error>,
+    err: Option<MediaEncryptionError>,
 }
 
 impl SidecarAccumulator {
-    fn new(mac_key: [u8; 32]) -> Self {
+    fn new(mac_key: [u8; 32], iv: [u8; 16]) -> Self {
+        // `CryptographicMac::new` only fails on an unknown algorithm name.
+        let mut mac = CryptographicMac::new("HmacSha256", &mac_key)
+            .expect("HmacSha256 is a known MAC algorithm");
+        mac.update(&iv);
         Self {
-            // `CryptographicMac::new` only fails on an unknown algorithm name.
-            mac: CryptographicMac::new("HmacSha256", &mac_key)
-                .expect("HmacSha256 is a known MAC algorithm"),
-            overlap: [0u8; SIDECAR_OVERLAP],
+            mac,
+            overlap: iv,
             result: Vec::new(),
-            next_chunk_start: 0,
-            total_pushed: 0,
+            in_window: 0,
             err: None,
         }
     }
@@ -389,15 +445,13 @@ impl SidecarAccumulator {
     fn push(&mut self, data: &[u8]) {
         let mut src = 0;
         while src < data.len() {
-            let window_end = self.next_chunk_start + (SIDECAR_OVERLAP + SIDECAR_CHUNK) as u64;
-            let remaining = (window_end - self.total_pushed) as usize;
-            let take = remaining.min(data.len() - src);
+            let take = (SIDECAR_CHUNK - self.in_window).min(data.len() - src);
             let slice = &data[src..src + take];
             self.mac.update(slice);
             self.remember_overlap(slice);
-            self.total_pushed += take as u64;
+            self.in_window += take;
             src += take;
-            if self.total_pushed == window_end {
+            if self.in_window == SIDECAR_CHUNK {
                 self.flush();
             }
         }
@@ -411,30 +465,24 @@ impl SidecarAccumulator {
         self.overlap[SIDECAR_OVERLAP - take..].copy_from_slice(&slice[slice.len() - take..]);
     }
 
-    /// Emit the HMAC of the current window, then reseed the (reset) HMAC with
-    /// the 16-byte overlap that opens the next window.
+    /// Emit the HMAC of the current window, then seed the (reset) HMAC with the
+    /// window's last 16 bytes, which open the next one.
     fn flush(&mut self) {
-        // Nothing has been pushed into the window that is being closed.
-        if self.total_pushed <= self.next_chunk_start {
+        // A blob that ends on a window boundary has no partial window to seal.
+        if self.in_window == 0 {
             return;
         }
         match self.mac.finalize_sha256_array() {
             Ok(full) => self.result.extend_from_slice(&full[..SIDECAR_MAC_LEN]),
             Err(e) => {
-                self.err.get_or_insert(e.into());
+                self.err.get_or_insert(MediaEncryptionError::Crypto(e));
             }
         }
-        self.next_chunk_start += SIDECAR_CHUNK as u64;
-        // A boundary flush leaves the stream 16 bytes past the next window's
-        // start, so replay them; a final flush from `finish` has no successor.
-        let replay =
-            (self.total_pushed.saturating_sub(self.next_chunk_start) as usize).min(SIDECAR_OVERLAP);
-        if replay > 0 {
-            self.mac.update(&self.overlap[SIDECAR_OVERLAP - replay..]);
-        }
+        self.in_window = 0;
+        self.mac.update(&self.overlap);
     }
 
-    fn finish(mut self) -> Result<Vec<u8>> {
+    fn finish(mut self) -> Result<Vec<u8>, MediaEncryptionError> {
         self.flush();
         match self.err {
             Some(e) => Err(e),
@@ -544,7 +592,7 @@ pub fn encrypt_media_streaming<R: Read, W: Write>(
     reader: R,
     writer: W,
     media_type: MediaType,
-) -> Result<EncryptedMediaInfo> {
+) -> Result<EncryptedMediaInfo, MediaEncryptionError> {
     encrypt_media_streaming_with_key(reader, writer, media_type, None, None)
 }
 
@@ -556,7 +604,7 @@ pub fn encrypt_media_streaming_with_key<R: Read, W: Write>(
     media_type: MediaType,
     media_key: Option<&[u8; 32]>,
     sidecar: Option<bool>,
-) -> Result<EncryptedMediaInfo> {
+) -> Result<EncryptedMediaInfo, MediaEncryptionError> {
     let want_sidecar = sidecar.unwrap_or_else(|| media_type_uses_sidecar(media_type));
     let mut enc = match media_key {
         Some(key) => MediaEncryptor::with_key_and_sidecar(*key, media_type, want_sidecar)?,
@@ -577,7 +625,10 @@ pub fn encrypt_media_streaming_with_key<R: Read, W: Write>(
 
 /// Encrypt media in memory. A streaming sidecar is generated automatically for
 /// audio/video.
-pub fn encrypt_media(plaintext: &[u8], media_type: MediaType) -> Result<EncryptedMedia> {
+pub fn encrypt_media(
+    plaintext: &[u8],
+    media_type: MediaType,
+) -> Result<EncryptedMedia, MediaEncryptionError> {
     encrypt_media_with_key(plaintext, media_type, None)
 }
 
@@ -586,7 +637,7 @@ pub fn encrypt_media_with_key(
     plaintext: &[u8],
     media_type: MediaType,
     media_key: Option<&[u8; 32]>,
-) -> Result<EncryptedMedia> {
+) -> Result<EncryptedMedia, MediaEncryptionError> {
     encrypt_media_with_key_and_sidecar(plaintext, media_type, media_key, None)
 }
 
@@ -597,17 +648,63 @@ pub fn encrypt_media_with_key_and_sidecar(
     media_type: MediaType,
     media_key: Option<&[u8; 32]>,
     sidecar: Option<bool>,
-) -> Result<EncryptedMedia> {
+) -> Result<EncryptedMedia, MediaEncryptionError> {
+    encrypt_buffered(Cow::Borrowed(plaintext), media_type, media_key, sidecar)
+}
+
+/// Encrypt an owned media buffer, using its allocation for the upload body.
+/// The buffer is resized as needed for PKCS#7 padding and the trailing MAC.
+/// The sidecar override follows [`encrypt_media_with_key_and_sidecar`].
+pub fn encrypt_media_owned(
+    plaintext: Vec<u8>,
+    media_type: MediaType,
+    media_key: Option<&[u8; 32]>,
+    sidecar: Option<bool>,
+) -> Result<EncryptedMedia, MediaEncryptionError> {
+    encrypt_buffered(Cow::Owned(plaintext), media_type, media_key, sidecar)
+}
+
+fn encrypt_buffered(
+    plaintext: Cow<'_, [u8]>,
+    media_type: MediaType,
+    media_key: Option<&[u8; 32]>,
+    sidecar: Option<bool>,
+) -> Result<EncryptedMedia, MediaEncryptionError> {
     let want_sidecar = sidecar.unwrap_or_else(|| media_type_uses_sidecar(media_type));
+    let upload_len = encrypted_len(plaintext.len());
+    let single_window_sidecar = want_sidecar && upload_len <= SIDECAR_CHUNK;
+    let streaming_sidecar = want_sidecar && !single_window_sidecar;
     let mut enc = match media_key {
-        Some(key) => MediaEncryptor::with_key_and_sidecar(*key, media_type, want_sidecar)?,
-        None => MediaEncryptor::new_with_sidecar(media_type, want_sidecar)?,
+        Some(key) => MediaEncryptor::with_key_and_sidecar(*key, media_type, streaming_sidecar)?,
+        None => MediaEncryptor::new_with_sidecar(media_type, streaming_sidecar)?,
     };
-    // Exact up front: the doubling ladder from an empty Vec copied a 16 MiB
-    // video twice over on its way to 32 MiB of capacity.
-    let mut data_to_upload = Vec::with_capacity(encrypted_len(plaintext.len()));
-    enc.update(plaintext, &mut data_to_upload);
-    let info = enc.finalize(&mut data_to_upload)?;
+    let (data_to_upload, info) = match plaintext {
+        Cow::Borrowed(plaintext) => {
+            let mut out = Vec::with_capacity(upload_len);
+            enc.update(plaintext, &mut out);
+            let info = enc.finalize_buffer(&mut out, single_window_sidecar)?;
+            (out, info)
+        }
+        Cow::Owned(mut buffer) => {
+            let len = buffer.len();
+            if buffer.capacity() > upload_len {
+                // The HTTP body may outlive encryption across retries.
+                buffer.shrink_to(upload_len);
+            } else {
+                buffer.reserve_exact(upload_len - len);
+            }
+            enc.sha256_plain.update(&buffer);
+            enc.file_length = len as u64;
+
+            let padded_len = upload_len - MEDIA_MAC_LEN;
+            buffer.resize(padded_len, (padded_len - len) as u8);
+            for batch in buffer.chunks_mut(ENCRYPT_BATCH) {
+                enc.encrypt_batch_in_place(batch);
+            }
+            let info = enc.append_mac(&mut buffer, single_window_sidecar)?;
+            (buffer, info)
+        }
+    };
     Ok(EncryptedMedia {
         data_to_upload,
         media_key: info.media_key,
@@ -622,6 +719,41 @@ mod tests {
     use super::*;
     use crate::download::DownloadUtils;
     use std::io::Cursor;
+
+    #[test]
+    fn owned_media_matches_borrowed_and_reuses_sized_buffer() {
+        let key = [7; 32];
+        for len in [0, 1, 15, 16, 17, 127, 128, 129, 65_519, 65_520, 131_075] {
+            let plaintext = payload(len, 3);
+            for (media_type, sidecar) in [
+                (MediaType::Video, None),
+                (MediaType::Video, Some(false)),
+                (MediaType::Image, None),
+                (MediaType::Image, Some(true)),
+            ] {
+                let expected =
+                    encrypt_media_with_key_and_sidecar(&plaintext, media_type, Some(&key), sidecar)
+                        .unwrap();
+                let upload_len = encrypted_len(len);
+                for capacity in [len, upload_len, upload_len + 4096] {
+                    let mut input = Vec::with_capacity(capacity);
+                    input.extend_from_slice(&plaintext);
+                    let fits_without_resize = input.capacity() == upload_len;
+                    let ptr = input.as_ptr();
+                    let actual =
+                        encrypt_media_owned(input, media_type, Some(&key), sidecar).unwrap();
+                    assert_eq!(actual.data_to_upload, expected.data_to_upload);
+                    assert_eq!(actual.media_key, expected.media_key);
+                    assert_eq!(actual.file_sha256, expected.file_sha256);
+                    assert_eq!(actual.file_enc_sha256, expected.file_enc_sha256);
+                    assert_eq!(actual.streaming_sidecar, expected.streaming_sidecar);
+                    if fits_without_resize {
+                        assert_eq!(actual.data_to_upload.as_ptr(), ptr);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn encrypted_len_matches_encryptor_output() {
@@ -866,7 +998,10 @@ mod tests {
 
     /// One-shot truncated HMAC, used by the reference implementations below.
     /// The accumulator itself keeps a single running HMAC instead.
-    fn hmac_sha256_trunc10(mac_key: &[u8], data: &[u8]) -> Result<[u8; SIDECAR_MAC_LEN]> {
+    fn hmac_sha256_trunc10(
+        mac_key: &[u8],
+        data: &[u8],
+    ) -> Result<[u8; SIDECAR_MAC_LEN], MediaEncryptionError> {
         let mut hmac = CryptographicMac::new("HmacSha256", mac_key)?;
         hmac.update(data);
         let full = hmac.finalize_sha256_array()?;
@@ -876,26 +1011,23 @@ mod tests {
     }
 
     /// Independent ("naive") reimplementation of the sidecar straight from the
-    /// full encrypted blob, used to pin the incremental accumulator's behaviour.
-    fn naive_sidecar(enc_full: &[u8], mac_key: &[u8; 32]) -> Vec<u8> {
-        let c = SIDECAR_CHUNK;
-        let o = SIDECAR_OVERLAP;
+    /// full encrypted blob, used to pin the incremental accumulator's behaviour:
+    /// window `k` is the 16 bytes before `k * 64 KiB` (the IV for the first)
+    /// followed by up to 64 KiB of the blob.
+    fn naive_sidecar(enc_full: &[u8], keys: &([u8; 16], [u8; 32])) -> Vec<u8> {
+        let (iv, mac_key) = keys;
+        let stream = [&iv[..], enc_full].concat();
         let mut out = Vec::new();
-        let mut start = 0usize;
-        while start + c + o <= enc_full.len() {
-            out.extend_from_slice(
-                &hmac_sha256_trunc10(mac_key, &enc_full[start..start + c + o]).unwrap(),
-            );
-            start += c;
+        for start in (0..enc_full.len()).step_by(SIDECAR_CHUNK) {
+            let end = (start + SIDECAR_OVERLAP + SIDECAR_CHUNK).min(stream.len());
+            out.extend_from_slice(&hmac_sha256_trunc10(mac_key, &stream[start..end]).unwrap());
         }
-        // Final flush: always runs (the blob is never empty — it carries the MAC).
-        out.extend_from_slice(&hmac_sha256_trunc10(mac_key, &enc_full[start..]).unwrap());
         out
     }
 
-    fn mac_key_for(media_key: &[u8; 32], media_type: MediaType) -> [u8; 32] {
-        let (_, _, mac_key) = DownloadUtils::get_media_keys(media_key, media_type).unwrap();
-        mac_key
+    fn sidecar_keys(media_key: &[u8; 32], media_type: MediaType) -> ([u8; 16], [u8; 32]) {
+        let (iv, _, mac_key) = DownloadUtils::get_media_keys(media_key, media_type).unwrap();
+        (iv, mac_key)
     }
 
     /// A `Write` that records how many calls it received.
@@ -1028,11 +1160,13 @@ mod tests {
         // Cross every 64 KiB boundary: just below, exactly at, and just above
         // one and two windows of *ciphertext*.
         let key = [0x33u8; 32];
-        let mac_key = mac_key_for(&key, MediaType::Audio);
+        let keys = sidecar_keys(&key, MediaType::Audio);
         for &len in &[
             0usize,
             10,
             SIDECAR_CHUNK - 32,
+            SIDECAR_CHUNK - BLOCK - 1,
+            SIDECAR_CHUNK - BLOCK,
             SIDECAR_CHUNK,
             SIDECAR_CHUNK + 16,
             SIDECAR_CHUNK + 64,
@@ -1044,7 +1178,7 @@ mod tests {
             let enc = encrypt_media_with_key_and_sidecar(&data, MediaType::Audio, Some(&key), None)
                 .unwrap();
             let sidecar = enc.streaming_sidecar.expect("audio sidecar");
-            let expected = naive_sidecar(&enc.data_to_upload, &mac_key);
+            let expected = naive_sidecar(&enc.data_to_upload, &keys);
             assert_eq!(
                 sidecar, expected,
                 "sidecar mismatch for plaintext len {len}"
@@ -1059,9 +1193,9 @@ mod tests {
 
     #[test]
     fn sidecar_first_entry_is_hmac_of_first_window() {
-        // Direct, hand-rolled check of the 64 KiB + 16 overlap window.
+        // Direct, hand-rolled check: the IV, then the first 64 KiB of ciphertext.
         let key = [0x91u8; 32];
-        let mac_key = mac_key_for(&key, MediaType::Video);
+        let (iv, mac_key) = sidecar_keys(&key, MediaType::Video);
         let data = payload(3 * SIDECAR_CHUNK, 0x11);
         let enc =
             encrypt_media_with_key_and_sidecar(&data, MediaType::Video, Some(&key), None).unwrap();
@@ -1069,10 +1203,34 @@ mod tests {
 
         let first = hmac_sha256_trunc10(
             &mac_key,
-            &enc.data_to_upload[..SIDECAR_CHUNK + SIDECAR_OVERLAP],
+            &[&iv[..], &enc.data_to_upload[..SIDECAR_CHUNK]].concat(),
         )
         .unwrap();
         assert_eq!(&sidecar[..SIDECAR_MAC_LEN], &first[..]);
+    }
+
+    /// A video sent by the WhatsApp Android app (a generated test pattern, two
+    /// sidecar windows), with the media key, sidecar and encrypted-file hash its
+    /// message carried. Encrypting it again under that key must reproduce the
+    /// app's upload and its sidecar byte for byte.
+    #[test]
+    fn sidecar_matches_whatsapp_android_upload() {
+        let plaintext = include_bytes!("testdata/sidecar_video.mp4");
+        let key: [u8; 32] =
+            hex::decode("d1d39eebc97518074a7264e257ddc35198566974a46bc44005ed969cf521ad02")
+                .unwrap()
+                .try_into()
+                .unwrap();
+        let enc = encrypt_media_with_key_and_sidecar(plaintext, MediaType::Video, Some(&key), None)
+            .unwrap();
+        assert_eq!(
+            hex::encode(enc.file_enc_sha256),
+            "1c14854d0ba34453698e36b4bab4a640c48946eca9227f4cdbadfbbef76a8d9f"
+        );
+        assert_eq!(
+            enc.streaming_sidecar.map(hex::encode).as_deref(),
+            Some("5800fb974aeaaaac7e839f24450998506f05cfe0")
+        );
     }
 
     #[test]

@@ -24,7 +24,7 @@ struct BlobHttp {
 
 #[async_trait::async_trait]
 impl HttpClient for BlobHttp {
-    async fn execute(&self, _: HttpRequest) -> Result<HttpResponse> {
+    async fn execute(&self, _: HttpRequest) -> Result<HttpResponse, crate::http::HttpError> {
         assert!(!self.streaming, "streaming adapters must not buffer HTTP");
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(HttpResponse::new(200, self.body.clone()))
@@ -34,7 +34,10 @@ impl HttpClient for BlobHttp {
         self.streaming
     }
 
-    fn execute_streaming(&self, _: HttpRequest) -> Result<StreamingHttpResponse> {
+    fn execute_streaming(
+        &self,
+        _: HttpRequest,
+    ) -> Result<StreamingHttpResponse, crate::http::HttpError> {
         let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
         let mut body = self.body.clone();
         if first && self.corrupt_first.load(Ordering::SeqCst) {
@@ -45,13 +48,17 @@ impl HttpClient for BlobHttp {
 }
 
 fn fixture(size: usize) -> (wa::ExternalBlobReference, Vec<u8>) {
-    let encrypted = wacore::upload::encrypt_media(&vec![7; size], MediaType::AppState).unwrap();
+    encrypt_snapshot_fixture(&vec![7; size])
+}
+
+fn encrypt_snapshot_fixture(bytes: &[u8]) -> (wa::ExternalBlobReference, Vec<u8>) {
+    let encrypted = wacore::upload::encrypt_media(bytes, MediaType::AppState).unwrap();
     let mut reference = wa::ExternalBlobReference::default();
     reference.direct_path = Some("/synthetic-snapshot".into());
     reference.media_key = Some(encrypted.media_key.to_vec());
     reference.file_sha256 = Some(encrypted.file_sha256.to_vec());
     reference.file_enc_sha256 = Some(encrypted.file_enc_sha256.to_vec());
-    reference.file_size_bytes = Some(size as u64);
+    reference.file_size_bytes = Some(bytes.len() as u64);
     (reference, encrypted.data_to_upload)
 }
 
@@ -88,6 +95,11 @@ async fn client(
     let client =
         crate::test_utils::create_test_client_with_config("blob-memory", http.clone(), config)
             .await;
+    seed_media_conn(&client).await;
+    (client, http)
+}
+
+async fn seed_media_conn(client: &Client) {
     *client.media_conn.write().await = Some(crate::mediaconn::MediaConn {
         auth: "synthetic".into(),
         ttl: 3600,
@@ -97,11 +109,134 @@ async fn client(
         )],
         fetched_at: wacore::time::Instant::now(),
     });
-    (client, http)
 }
 
-fn is_memory_error(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
+#[tokio::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "encode synthetic snapshot and blob reference"
+)]
+async fn only_an_applied_snapshot_satisfies_a_full_sync_task() {
+    use wacore::appstate::hash::HashState;
+    use wacore::store::traits::AppStateSyncKey;
+    use waproto::protobuf::Message as _;
+
+    let name = WAPatchName::Regular;
+    let key_id = b"snapshot-key";
+    let key_data = [5; 32];
+    let keys = wacore::appstate::keys::expand_app_state_keys(&key_data);
+    for snapshot_version in [42, 43] {
+        let state = HashState {
+            version: snapshot_version,
+            ..Default::default()
+        };
+        let mut snapshot = wa::SyncdSnapshot::default();
+        snapshot.version.get_or_insert_default().version = Some(snapshot_version);
+        snapshot.key_id.get_or_insert_default().id = Some(key_id.to_vec());
+        snapshot.mac = Some(state.generate_snapshot_mac(name.as_str(), &keys.snapshot_mac));
+        let (reference, body) = encrypt_snapshot_fixture(&snapshot.encode_to_vec());
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_http(
+            backend,
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            CacheConfig::default(),
+            Arc::new(BlobHttp {
+                body,
+                calls: AtomicUsize::new(0),
+                streaming: false,
+                corrupt_first: AtomicBool::new(false),
+            }),
+        )
+        .await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        seed_media_conn(&client).await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .set_version(
+                name.as_str(),
+                HashState {
+                    version: 42,
+                    hash: [7; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        backend
+            .set_sync_key(
+                key_id,
+                AppStateSyncKey {
+                    key_data: key_data.to_vec(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let is_stale = snapshot_version == 42;
+        let server = async {
+            let first = crate::test_utils::decode_sent_iq(&transport, 0).await;
+            let id = first.get().attrs().optional_string("id").unwrap();
+            let response = NodeBuilder::new("iq")
+                .attr("type", "result")
+                .attr("id", id.as_ref())
+                .attr("from", "s.whatsapp.net")
+                .children([NodeBuilder::new("sync")
+                    .children([NodeBuilder::new("collection")
+                        .attr("name", name.as_str())
+                        .attr("has_more_patches", "true")
+                        .children([NodeBuilder::new("snapshot")
+                            .bytes(reference.encode_to_vec())
+                            .build()])
+                        .build()])
+                    .build()])
+                .build();
+            crate::test_utils::answer_iq(&client, &id, &response).await;
+
+            let second = crate::test_utils::decode_sent_iq(&transport, 1).await;
+            let request = second.get();
+            let id = request.attrs().optional_string("id").unwrap();
+            let requested_snapshot = request
+                .get_optional_child_by_tag(&["sync", "collection"])
+                .unwrap()
+                .attrs()
+                .optional_bool("return_snapshot");
+            let response = batch_result(&id, &[(name.as_str(), is_stale.then_some("409"))]);
+            crate::test_utils::answer_iq(&client, &id, &response).await;
+            requested_snapshot
+        };
+        let (outcome, requested_snapshot) =
+            tokio::join!(client.process_app_state_sync_task(name, true), server);
+        if is_stale {
+            assert!(matches!(
+                outcome.unwrap_err().kind(),
+                AppStateSyncFailureKind::SyncRefusedRetryable { .. }
+            ));
+        } else {
+            assert_eq!(outcome.unwrap(), SyncOutcome::Completed);
+        }
+        assert_eq!(requested_snapshot, is_stale);
+        assert_eq!(
+            backend
+                .get_version(name.as_str())
+                .await
+                .unwrap()
+                .unwrap()
+                .version,
+            snapshot_version
+        );
+    }
+}
+
+fn error_sources<'a>(
+    error: &'a (dyn std::error::Error + 'static),
+) -> impl Iterator<Item = &'a (dyn std::error::Error + 'static)> {
+    std::iter::successors(Some(error), |cause| cause.source())
+}
+
+fn is_memory_error(error: &wacore::appstate_sync::ExternalBlobError) -> bool {
+    error_sources(error).any(|cause| {
         matches!(
             cause.downcast_ref::<ClientDownloadError>(),
             Some(ClientDownloadError::ResourcePolicy(
@@ -238,7 +373,7 @@ async fn oversized_declared_blob_fails_before_http_with_either_adapter() {
             .prefetch_validated_for_test(&[list(reference.clone())])
             .await;
         let error = external_blob_resolver(&blobs)(&reference).unwrap_err();
-        assert!(error.chain().any(|cause| matches!(
+        assert!(error_sources(&error).any(|cause| matches!(
             cause.downcast_ref::<ClientDownloadError>(),
             Some(ClientDownloadError::ResourcePolicy(_))
         )));
@@ -249,7 +384,7 @@ async fn oversized_declared_blob_fails_before_http_with_either_adapter() {
             .process_parsed_patch_list(list(reference), &resolve, true)
             .await
             .expect_err("resource failure must reach the processor");
-        assert!(error.chain().any(|cause| matches!(
+        assert!(error_sources(&error).any(|cause| matches!(
             cause.downcast_ref::<ClientDownloadError>(),
             Some(ClientDownloadError::ResourcePolicy(_))
         )));
@@ -291,9 +426,7 @@ async fn cryptographic_failure_is_preserved_and_releases_capacity() {
         .await;
     let error = external_blob_resolver(&blobs)(&reference).unwrap_err();
     assert!(
-        error
-            .chain()
-            .any(|cause| cause.is::<MediaDecryptionError>()),
+        error_sources(&error).any(|cause| cause.is::<MediaDecryptionError>()),
         "{error:?}"
     );
     let retry = client
@@ -392,13 +525,16 @@ async fn cancelling_active_prefetch_stops_io_and_releases_its_reservation() {
     struct GatedHttp(std::sync::Mutex<Option<GatedBody>>);
     #[async_trait::async_trait]
     impl HttpClient for GatedHttp {
-        async fn execute(&self, _: HttpRequest) -> Result<HttpResponse> {
+        async fn execute(&self, _: HttpRequest) -> Result<HttpResponse, crate::http::HttpError> {
             unreachable!()
         }
         fn supports_streaming(&self) -> bool {
             true
         }
-        fn execute_streaming(&self, _: HttpRequest) -> Result<StreamingHttpResponse> {
+        fn execute_streaming(
+            &self,
+            _: HttpRequest,
+        ) -> Result<StreamingHttpResponse, crate::http::HttpError> {
             Ok(StreamingHttpResponse::new(
                 200,
                 Box::new(self.0.lock().unwrap().take().unwrap()),
