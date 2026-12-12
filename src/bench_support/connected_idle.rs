@@ -141,6 +141,21 @@ pub const HISTORY_MESSAGES: usize = 256;
 pub const WORKLOAD_SEED: u64 = 0x434f_4e4e_4543_5431;
 const DEADLINE: Duration = Duration::from_secs(30);
 
+/// After readiness, join the finite post-login tasks on the same connection.
+/// Empty IQ waiters alone miss work awaiting storage or not yet polled.
+pub async fn wait_for_startup_tasks(client: &Client) -> Result<()> {
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    tokio::time::timeout(DEADLINE, client.bench_startup.wait())
+        .await
+        .context("finite startup tasks did not finish")?;
+    ensure!(
+        client.is_session_ready()
+            && client.connection_generation.load(Ordering::Acquire) == generation,
+        "connection ended while waiting for startup tasks"
+    );
+    Ok(())
+}
+
 #[derive(Default)]
 struct Counts {
     messages: AtomicUsize,
@@ -679,12 +694,7 @@ impl Session {
             .await?;
         self.client.wait_for_startup_sync(DEADLINE).await?;
         self.client.wait_for_session_ready(DEADLINE).await?;
-        // Connected/empty IQ waiters do not fence startup tasks awaiting storage
-        // or not yet polled. Join their finite descendants before measurement.
-        tokio::time::timeout(DEADLINE, self.client.bench_startup.wait())
-            .await
-            .context("finite startup tasks did not finish")?;
-        Ok(())
+        wait_for_startup_tasks(&self.client).await
     }
 
     async fn settle(&self) -> Result<()> {
@@ -1418,6 +1428,27 @@ pub mod ping_pong;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ready_client_waits_for_late_startup_children_before_teardown() -> Result<()> {
+        let backend = BackendFixture::memory();
+        let session = Session::connect(backend.backend()).await?;
+        session.finish_offline(0).await?;
+        {
+            let parent = session.client.bench_startup.begin();
+            let mut settled = Box::pin(wait_for_startup_tasks(&session.client));
+            ensure!(session.client.is_session_ready());
+            ensure!(futures::poll!(settled.as_mut()).is_pending());
+            let child = parent.child();
+            drop(parent);
+            ensure!(futures::poll!(settled.as_mut()).is_pending());
+            drop(child);
+            settled.await?;
+        }
+        session.shutdown().await?;
+        backend.cleanup()?;
+        Ok(())
+    }
 
     #[cfg(feature = "sqlite-storage")]
     #[tokio::test(start_paused = true)]
