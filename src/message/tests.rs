@@ -116,25 +116,7 @@ async fn self_sync_recipient_pair_warms_then_persists_without_inferring_missing_
 
 #[tokio::test]
 async fn test_parse_message_info_for_status_broadcast() {
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_status_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
-        .await
-        .expect("test client should build")
-        .into_parts();
+    let (client, _sync_rx) = build_message_test_client("status_test").await.into_parts();
 
     let participant_jid_str = "556899336555:42@s.whatsapp.net";
     let status_broadcast_jid_str = "status@broadcast";
@@ -178,24 +160,8 @@ async fn test_status_broadcast_cold_cache_resolves_to_lid() {
     use wacore::types::jid::JidExt as _;
     use wacore_binary::Server;
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_status_cold_cache?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("status_cold_cache")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let pn_user = "559980000001";
@@ -276,24 +242,8 @@ async fn test_status_broadcast_hosted_family_with_device_id_resolves_to_hosted_l
     use wacore::types::jid::JidExt as _;
     use wacore_binary::Server;
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_status_hosted_device?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("status_hosted_device")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let pn_user = "559980000001";
@@ -373,24 +323,8 @@ async fn test_status_broadcast_hosted_family_with_device_id_resolves_to_hosted_l
 async fn test_process_session_enc_batch_handles_session_not_found_gracefully() {
     use wacore::libsignal::protocol::{IdentityKeyPair, KeyPair, SignalMessage};
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_graceful_fail?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("graceful_fail")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let sender_jid: Jid = "1234567890@s.whatsapp.net"
@@ -447,24 +381,8 @@ async fn test_process_session_enc_batch_handles_session_not_found_gracefully() {
 /// exists to protect, exercised through the batch path with multiple payloads.
 #[tokio::test]
 async fn batch_accumulates_undecryptable_and_dispatches_once() {
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_batch_undec_once?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("batch_undec_once")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let recorder = Arc::new(EventRecorder::default());
@@ -523,24 +441,8 @@ async fn batch_accumulates_undecryptable_and_dispatches_once() {
 async fn test_empty_session_record_treated_as_session_not_found() {
     use wacore::libsignal::protocol::{IdentityKeyPair, KeyPair, SessionRecord, SignalMessage};
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_empty_session?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("empty_session")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let sender_jid: Jid = "0000000000000@s.whatsapp.net"
@@ -4403,24 +4305,8 @@ async fn test_prod_scenario_pkmsg_archives_old_session_after_badmac() {
 async fn test_handle_incoming_message_skips_skmsg_after_msg_failure() {
     use wacore::libsignal::protocol::{IdentityKeyPair, KeyPair, SignalMessage};
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_skip_skmsg_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("skip_skmsg_test")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let sender_jid: Jid = "1234567890@s.whatsapp.net"
@@ -5356,28 +5242,10 @@ async fn migration_provider_failure_keeps_a_local_retry_reason_and_recovers() {
 /// 5. The bot continues processing instead of propagating the error
 #[tokio::test]
 async fn test_untrusted_identity_error_is_caught_and_handled() {
-    use crate::store::SqliteStore;
     use std::sync::Arc;
 
-    // Setup
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_untrusted_identity_caught?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm.clone())
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("untrusted_identity_caught")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let sender_jid: Jid = "559981212574@s.whatsapp.net"
@@ -5430,27 +5298,10 @@ async fn test_untrusted_identity_error_is_caught_and_handled() {
 /// other messages in the batch.
 #[tokio::test]
 async fn test_untrusted_identity_does_not_break_batch_processing() {
-    use crate::store::SqliteStore;
     use std::sync::Arc;
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_untrusted_batch?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm.clone())
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("untrusted_batch")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let sender_jid: Jid = "559981212574@s.whatsapp.net"
@@ -5513,27 +5364,10 @@ async fn test_untrusted_identity_does_not_break_batch_processing() {
 /// they should be handled per-sender without affecting other group members.
 #[tokio::test]
 async fn test_untrusted_identity_in_group_context() {
-    use crate::store::SqliteStore;
     use std::sync::Arc;
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_untrusted_group?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm.clone())
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("untrusted_group")
         .await
-        .expect("test client should build")
         .into_parts();
 
     // Simulate a group chat scenario
@@ -5881,25 +5715,8 @@ async fn test_parse_message_info_dm_to_self() {
 /// 3. When sending reply to 559980000001, we can look up the LID and use existing session
 #[tokio::test]
 async fn test_lid_pn_cache_populated_on_message_with_sender_lid() {
-    // Setup client
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_lid_cache_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("lid_cache_test")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let phone = "559980000001";
@@ -5951,25 +5768,8 @@ async fn test_lid_pn_cache_populated_on_message_with_sender_lid() {
 /// This ensures we don't accidentally cache incorrect mappings.
 #[tokio::test]
 async fn test_lid_pn_cache_not_populated_without_sender_lid() {
-    // Setup client
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_no_lid_cache_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("no_lid_cache_test")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let phone = "559980000001";
@@ -6010,25 +5810,8 @@ async fn test_lid_pn_cache_not_populated_without_sender_lid() {
 async fn test_lid_pn_cache_populated_for_lid_sender_with_participant_pn() {
     use wacore::types::message::AddressingMode;
 
-    // Setup client
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_lid_sender_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("lid_sender_test")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let lid = "100000012345678";
@@ -6084,25 +5867,8 @@ async fn test_lid_pn_cache_populated_for_lid_sender_with_participant_pn() {
 /// This ensures the cache handles repeated messages gracefully.
 #[tokio::test]
 async fn test_lid_pn_cache_handles_repeated_messages() {
-    // Setup client
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_repeated_msg_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("repeated_msg_test")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let phone = "559980000001";
@@ -6159,28 +5925,10 @@ async fn test_lid_pn_cache_handles_repeated_messages() {
 #[tokio::test]
 async fn test_pn_message_uses_lid_for_session_lookup_when_mapping_known() {
     use crate::lid_pn_cache::LidPnEntry;
-    use crate::store::SqliteStore;
-    use std::sync::Arc;
     use wacore::types::jid::JidExt;
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_pn_to_lid_session_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("pn_to_lid_session_test")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let lid = "100000012345678";
@@ -6299,28 +6047,10 @@ async fn test_pn_message_uses_lid_for_session_lookup_when_mapping_known() {
 #[tokio::test]
 async fn test_pn_message_uses_cached_lid_without_sender_lid_attribute() {
     use crate::lid_pn_cache::LidPnEntry;
-    use crate::store::SqliteStore;
-    use std::sync::Arc;
     use wacore::types::jid::JidExt;
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_cached_lid_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("cached_lid_test")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let lid = "100000012345678";
@@ -6413,28 +6143,10 @@ async fn test_pn_message_uses_cached_lid_without_sender_lid_attribute() {
 /// the PN address for session lookup.
 #[tokio::test]
 async fn test_pn_message_uses_pn_when_no_lid_mapping() {
-    use crate::store::SqliteStore;
-    use std::sync::Arc;
     use wacore::types::jid::JidExt;
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_no_lid_mapping_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("no_lid_mapping_test")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let phone = "559980000001";
@@ -6556,8 +6268,7 @@ fn create_test_message_info(chat: &str, msg_id: &str, sender: &str) -> MessageIn
     }
 }
 
-/// Helper to create a test client for retry tests with a unique database
-async fn create_test_client_for_retry_with_id(test_id: &str) -> Arc<Client> {
+async fn build_message_test_client(test_id: &str) -> crate::ClientBuild {
     use portable_atomic::AtomicU64;
     use std::sync::atomic::Ordering;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -6580,7 +6291,7 @@ async fn create_test_client_for_retry_with_id(test_id: &str) -> Arc<Client> {
             .await
             .expect("test backend should initialize"),
     );
-    let (client, _sync_rx) = Client::builder()
+    Client::builder()
         .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
         .with_persistence_manager(pm)
         .with_transport_factory_arc(mock_transport())
@@ -6588,8 +6299,11 @@ async fn create_test_client_for_retry_with_id(test_id: &str) -> Arc<Client> {
         .build()
         .await
         .expect("test client should build")
-        .into_parts();
-    client
+}
+
+/// Helper to create a test client for retry tests with a unique database
+async fn create_test_client_for_retry_with_id(test_id: &str) -> Arc<Client> {
+    build_message_test_client(test_id).await.into_parts().0
 }
 
 #[tokio::test]
@@ -7214,24 +6928,8 @@ fn skdm_only_fallback_ack_decision_requires_clean_session_batch() {
 /// must be a hard error rather than defaulting to an empty string.
 #[tokio::test]
 async fn test_parse_message_info_missing_id_returns_error() {
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_missing_id_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("missing_id_test")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let node = NodeBuilder::new("message")
@@ -7260,29 +6958,11 @@ async fn test_no_sender_key_sends_immediate_retry() {
     // This matches WA Web behavior where NoSenderKey → SignalRetryable → RETRY.
     let _ = env_logger::builder().is_test(true).try_init();
 
-    use crate::store::SqliteStore;
-    use crate::store::persistence_manager::PersistenceManager;
     use wacore_binary::NodeContent;
     use wacore_binary::builder::NodeBuilder;
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_retry_immediate?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend.clone())
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm.clone())
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _rx) = build_message_test_client("retry_immediate")
         .await
-        .expect("test client should build")
         .into_parts();
 
     let group_jid: Jid = "120363021033254949@g.us".parse().unwrap();
