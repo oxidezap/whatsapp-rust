@@ -4657,6 +4657,30 @@ impl CallHandle {
             .unwrap_or(0)
     }
 
+    fn video_state_stanza(
+        &self,
+        client: &dyn DirectCallHost,
+        peer: &Jid,
+        state: VideoState,
+    ) -> wacore_binary::Node {
+        let dec = match state {
+            VideoState::UpgradeAccept => Some(VIDEO_DEC_ACCEPT),
+            VideoState::UpgradeRequestV2 | VideoState::Enabled => Some(VIDEO_DEC_REQUEST),
+            _ => None,
+        };
+        // Each stanza needs its own ACK id and the current orientation.
+        // Stopping has no direction to describe, even at rotation zero.
+        build_video_state(&VideoStateParams {
+            call_id: &self.call_id,
+            to: peer,
+            id: &client.generate_request_id(),
+            call_creator: &self.call_creator,
+            state,
+            dec,
+            device_orientation: dec.map(|_| self.local_video_orientation()),
+        })
+    }
+
     /// Read back this call's video negotiation state as `(self, peer)`, or `None`
     /// when the call is gone. Diagnostics for clients driving upgrades from
     /// outside: confirm what the negotiation holds rather than guessing it.
@@ -4728,17 +4752,7 @@ impl CallHandle {
         }
 
         let client = self.upgrade_host()?;
-        let stanza = build_video_state(&VideoStateParams {
-            call_id: &self.call_id,
-            to: &self.peer_jid(),
-            id: &client.generate_request_id(),
-            call_creator: &self.call_creator,
-            state: VideoState::Enabled,
-            dec: Some(VIDEO_DEC_REQUEST),
-            // Read back rather than reusing the argument: under the lock they
-            // agree, and reading makes that the invariant rather than a habit.
-            device_orientation: Some(self.local_video_orientation()),
-        });
+        let stanza = self.video_state_stanza(&*client, &self.peer_jid(), VideoState::Enabled);
         client.send_node(stanza).await?;
         Ok(())
     }
@@ -4829,15 +4843,7 @@ impl CallHandle {
         let _transition_guard = transition_lock.lock().await;
         self.ensure_current()?;
         let client = self.upgrade_host()?;
-        let stanza = build_video_state(&VideoStateParams {
-            call_id: &self.call_id,
-            to: &self.peer_jid(),
-            id: &client.generate_request_id(),
-            call_creator: &self.call_creator,
-            state: VideoState::Enabled,
-            dec: Some(VIDEO_DEC_REQUEST),
-            device_orientation: Some(self.local_video_orientation()),
-        });
+        let stanza = self.video_state_stanza(&*client, &self.peer_jid(), VideoState::Enabled);
         client.send_node(stanza).await?;
         Ok(())
     }
@@ -4886,15 +4892,8 @@ impl CallHandle {
             .ok_or_else(|| {
                 self.unanswerable_upgrade_refusal("no outstanding video upgrade to re-request")
             })?;
-        let stanza = build_video_state(&VideoStateParams {
-            call_id: &self.call_id,
-            to: &self.peer_jid(),
-            id: &client.generate_request_id(),
-            call_creator: &self.call_creator,
-            state: VideoState::UpgradeRequestV2,
-            dec: Some(VIDEO_DEC_REQUEST),
-            device_orientation: Some(self.local_video_orientation()),
-        });
+        let stanza =
+            self.video_state_stanza(&*client, &self.peer_jid(), VideoState::UpgradeRequestV2);
         // Arm the timeout before the send: `send_node` awaits, so a caller
         // cancelling there would otherwise leave the fresh epoch with no live
         // timeout. On send failure the rollback below restores the previous
@@ -4929,17 +4928,7 @@ impl CallHandle {
         self.client_registry
             .stop_local_video(&self.call_id, self.generation);
         let client = self.upgrade_host()?;
-        let stanza = build_video_state(&VideoStateParams {
-            call_id: &self.call_id,
-            to: &self.peer_jid(),
-            id: &client.generate_request_id(),
-            call_creator: &self.call_creator,
-            state: VideoState::Stopped,
-            dec: None,
-            // No direction left for a rotation to describe. `None` omits the
-            // attribute rather than asserting `0`, which is a real rotation.
-            device_orientation: None,
-        });
+        let stanza = self.video_state_stanza(&*client, &self.peer_jid(), VideoState::Stopped);
         client.send_node(stanza).await?;
         Ok(())
     }
@@ -5025,15 +5014,7 @@ impl CallHandle {
         }
         // The peer is already video, so no accept to wait for.
         self.video.send_control(VideoControl::Enable);
-        let stanza = build_video_state(&VideoStateParams {
-            call_id: &self.call_id,
-            to: &self.peer_jid(),
-            id: &client.generate_request_id(),
-            call_creator: &self.call_creator,
-            state: VideoState::Enabled,
-            dec: Some(VIDEO_DEC_REQUEST),
-            device_orientation: Some(self.local_video_orientation()),
-        });
+        let stanza = self.video_state_stanza(client, &self.peer_jid(), VideoState::Enabled);
         if let Err(e) = client.send_node(stanza).await {
             self.release_local_video();
             self.client_registry
@@ -5183,52 +5164,18 @@ impl CallHandle {
         self.video.send_control(ctl);
 
         let peer = self.peer_jid();
-        let send_state = |state: VideoState, dec: Option<&'static str>| {
-            // Each call stanza gets its own wrapper id so the peer's typed ack correlates.
-            let stanza = build_video_state(&VideoStateParams {
-                call_id: &self.call_id,
-                to: &peer,
-                id: &client.generate_request_id(),
-                call_creator: &self.call_creator,
-                state,
-                dec,
-                // The rotation rides every stanza that announces a direction, so
-                // one set before video started is announced by the stanza that
-                // starts it rather than waiting for the next rotation. Read per
-                // stanza, so a rotation between the two an upgrade sends lands on
-                // the second.
-                device_orientation: Some(self.local_video_orientation()),
-            });
-            let client = client.clone();
-            async move { client.send_node(stanza).await }
-        };
+        let send_state = |state| client.send_node(self.video_state_stanza(&*client, &peer, state));
         let send_result = match role {
-            VideoUpgradeRole::Initiate => {
-                if let Err(e) =
-                    send_state(VideoState::UpgradeRequestV2, Some(VIDEO_DEC_REQUEST)).await
-                {
-                    Err(e)
-                } else {
-                    Ok(())
-                }
-            }
-            VideoUpgradeRole::Accept(_) => {
-                if let Err(e) = send_state(VideoState::UpgradeAccept, Some(VIDEO_DEC_ACCEPT)).await
-                {
-                    Err(e)
-                } else if let Err(e) =
-                    send_state(VideoState::Enabled, Some(VIDEO_DEC_REQUEST)).await
-                {
-                    // The peer times out an incomplete handshake; keep local media aligned with it.
+            VideoUpgradeRole::Initiate => send_state(VideoState::UpgradeRequestV2).await,
+            VideoUpgradeRole::Accept(_) => match send_state(VideoState::UpgradeAccept).await {
+                Err(e) => Err(e),
+                Ok(()) => send_state(VideoState::Enabled).await.inspect_err(|e| {
                     warn!(
                         "voip: video upgrade handshake failed call_id={} phase=enabled_after_accept error={e}",
                         self.call_id
                     );
-                    Err(e)
-                } else {
-                    Ok(())
-                }
-            }
+                }),
+            },
         };
         if let Err(e) = send_result {
             self.release_local_video();
