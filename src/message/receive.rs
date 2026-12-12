@@ -3600,37 +3600,6 @@ impl Client {
         result
     }
 
-    /// Edit origin for a suppressed duplicate committed directly from
-    /// its carrier. Same establishment as live prepare: only a secret
-    /// edit whose inner key names the authenticated target claims
-    /// validation, never the carrier's shape alone. Outlined: this
-    /// duplicate-only verdict must not grow the retained-plaintext
-    /// poll frame every receive lane carries.
-    #[inline(never)]
-    fn suppressed_edit_origin(
-        &self,
-        msg: &wa::Message,
-        decrypted: Option<&wa::Message>,
-        info: &Arc<MessageInfo>,
-    ) -> Option<wacore::types::message::MessageEditOrigin> {
-        let secret_validated = match decrypted {
-            Some(inner) => {
-                let device = self.persistence_manager.get_device_snapshot();
-                matches!(
-                    edit_revoke::secret_edit_verdict(
-                        msg,
-                        Some(inner),
-                        info,
-                        [device.pn.as_ref(), device.lid.as_ref()],
-                    ),
-                    edit_revoke::SecretEditVerdict::Validated
-                )
-            }
-            None => false,
-        };
-        edit_revoke::established_origin(decrypted.unwrap_or(msg), secret_validated)
-    }
-
     async fn handle_decrypted_plaintext_retained(
         self: &Arc<Self>,
         enc_type: &'static str,
@@ -3914,41 +3883,70 @@ impl Client {
                     // survived replays instead of being acked, which dispatches the
                     // message again: that is the documented at-least-once shape, not a
                     // suppression, so it is not counted as one.
-                    let (replayed, commit_state) =
-                        if self.inbound_journal_enabled() && carrier.is_some() {
-                            // A consumer claim does not prove that this raw occurrence
-                            // is stored. Commit it directly instead of recursively
-                            // replaying the raw entry that is currently being prepared.
-                            let edit_origin =
-                                self.suppressed_edit_origin(&msg, decrypted.as_deref(), info);
-                            let state = self
-                                .commit_or_batch_pending(
-                                    raw_pending::PendingDelivery {
-                                        item: wacore::types::events::InboundMessage::builder()
-                                            .message(decrypted.unwrap_or_else(|| Arc::new(msg)))
-                                            .info(Arc::clone(info))
-                                            .maybe_edit_origin(edit_origin)
-                                            .build(),
-                                        carrier,
-                                        origin: Some(raw_pending::DeliveryOrigin {
-                                            stanza: stanza_origin,
-                                            position: enc_index,
-                                        }),
-                                        retention: None,
-                                        receipt: receipt.clone(),
-                                        storage_sender: None,
-                                        consumer_claimed: true,
-                                        receipt_pending: false,
-                                    },
-                                    app_state_key_share_job.is_some(),
-                                )
-                                .await;
-                            (matches!(state, InboundCommitState::Durable), Some(state))
-                        } else if receipt.as_ref().is_some_and(|scope| scope.defer()) {
-                            (false, None)
-                        } else {
-                            (self.ack_or_replay_to_hook(info).await, None)
-                        };
+                    let (replayed, commit_state) = if self.inbound_journal_enabled()
+                        && carrier.is_some()
+                    {
+                        // A consumer claim does not prove that this raw occurrence
+                        // is stored. Commit it directly instead of recursively
+                        // replaying the raw entry that is currently being prepared.
+                        // Type-erased box, as in dispatch authorization: the
+                        // duplicate-only establishment must not inline into
+                        // this retained-plaintext poll frame.
+                        let establishment: wacore::runtime::BoxFuture<
+                            '_,
+                            Result<
+                                Option<wacore::types::message::MessageEditOrigin>,
+                                edit_revoke::RejectReason,
+                            >,
+                        > = Box::pin(self.suppressed_duplicate_origin(
+                            &msg,
+                            decrypted.as_deref(),
+                            info,
+                        ));
+                        match establishment.await {
+                            Ok(edit_origin) => {
+                                let state = self
+                                    .commit_or_batch_pending(
+                                        raw_pending::PendingDelivery {
+                                            item: wacore::types::events::InboundMessage::builder()
+                                                .message(decrypted.unwrap_or_else(|| Arc::new(msg)))
+                                                .info(Arc::clone(info))
+                                                .maybe_edit_origin(edit_origin)
+                                                .build(),
+                                            carrier,
+                                            origin: Some(origin),
+                                            retention: None,
+                                            receipt: receipt.clone(),
+                                            storage_sender: None,
+                                            consumer_claimed: true,
+                                            receipt_pending: false,
+                                        },
+                                        app_state_key_share_job.is_some(),
+                                    )
+                                    .await;
+                                (matches!(state, InboundCommitState::Durable), Some(state))
+                            }
+                            // The same verdict live dispatch drops on:
+                            // this occurrence must not reach the journal
+                            // under a provenance it never established.
+                            Err(reason) => {
+                                log::debug!(
+                                    "[msg:{}] dropping suppressed duplicate edit/revoke rejected on establishment: {reason:?}",
+                                    info.id
+                                );
+                                self.drop_rejected_edit_revoke(
+                                    info,
+                                    Some(origin),
+                                    receipt.as_ref(),
+                                );
+                                (false, None)
+                            }
+                        }
+                    } else if receipt.as_ref().is_some_and(|scope| scope.defer()) {
+                        (false, None)
+                    } else {
+                        (self.ack_or_replay_to_hook(info).await, None)
+                    };
                     if !replayed {
                         self.duplicate_dispatch_suppressed
                             .fetch_add(1, Ordering::Relaxed);

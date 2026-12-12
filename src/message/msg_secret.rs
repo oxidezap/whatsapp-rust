@@ -566,8 +566,9 @@ impl Client {
         if env.kind == SecretEncKind::MessageEdit && parent_ts > 0 {
             // Type-erased box, as in dispatch authorization: a concrete
             // `Pin<Box<F>>` poll would inline the AB-prop snapshot state
-            // machine into this materialization frame.
-            let within_window: std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> =
+            // machine into this materialization frame. `BoxFuture`
+            // keeps the `Send` bound off wasm32, where it cannot hold.
+            let within_window: wacore::runtime::BoxFuture<'_, bool> =
                 Box::pin(self.secret_edit_within_window(info, parent_ts));
             if !within_window.await {
                 return None;

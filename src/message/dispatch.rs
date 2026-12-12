@@ -471,7 +471,7 @@ impl Client {
     /// every receive lane carries.
     #[cold]
     #[inline(never)]
-    fn drop_rejected_edit_revoke(
+    pub(super) fn drop_rejected_edit_revoke(
         self: &Arc<Self>,
         info: &Arc<MessageInfo>,
         origin: Option<raw_pending::DeliveryOrigin>,
@@ -567,15 +567,14 @@ impl Client {
             // this poll frame, taxing every ordinary message's icache
             // for a rare candidate. The vtable poll keeps it outlined;
             // the allocation is the one the box already paid.
-            let authorize: std::pin::Pin<
-                Box<
-                    dyn Future<
-                            Output = Result<
-                                Option<wacore::types::message::MessageEditOrigin>,
-                                edit_revoke::RejectReason,
-                            >,
-                        > + Send
-                        + '_,
+            // `BoxFuture` carries the target-correct bound: `Send` on
+            // native, none on wasm32, where the store traits are
+            // `?Send` and an unconditional `+ Send` would not build.
+            let authorize: wacore::runtime::BoxFuture<
+                '_,
+                Result<
+                    Option<wacore::types::message::MessageEditOrigin>,
+                    edit_revoke::RejectReason,
                 >,
             > = Box::pin(self.authorize_legacy_edit_revoke(&dispatch_msg, info));
             match authorize.await {
@@ -601,6 +600,55 @@ impl Client {
                 .maybe_edit_origin(edit_origin)
                 .build(),
         )
+    }
+
+    /// Edit origin for a suppressed duplicate committed directly from
+    /// its carrier, established exactly as live prepare establishes it.
+    /// A fingerprint match proves only that this projection was
+    /// dispatched before, not how: a divergent secret resend of an
+    /// accepted edit, or a plaintext resend of a secret edit whose
+    /// forwarded content the legacy gate would reject, must not be
+    /// journaled as `Legacy` — persisted provenance may never claim an
+    /// authorization that did not occur for this occurrence. Rejection
+    /// here is the same verdict live dispatch drops on, so the caller
+    /// must not commit the occurrence at all.
+    pub(super) async fn suppressed_duplicate_origin(
+        &self,
+        msg: &wa::Message,
+        decrypted: Option<&wa::Message>,
+        info: &MessageInfo,
+    ) -> Result<Option<wacore::types::message::MessageEditOrigin>, edit_revoke::RejectReason> {
+        let projection = decrypted.unwrap_or(msg);
+        // Only a decrypted secret envelope pays for the own-identity
+        // snapshot its inner-key check normalizes against, as in
+        // prepare; only an edit/revoke candidate pays for legacy
+        // authorization. An ordinary suppressed duplicate pays neither.
+        let secret_edit = match decrypted {
+            Some(inner) => {
+                let device = self.persistence_manager.get_device_snapshot();
+                edit_revoke::secret_edit_verdict(
+                    msg,
+                    Some(inner),
+                    info,
+                    [device.pn.as_ref(), device.lid.as_ref()],
+                )
+            }
+            None => edit_revoke::SecretEditVerdict::NotApplicable,
+        };
+        match secret_edit {
+            edit_revoke::SecretEditVerdict::Divergent => {
+                Err(edit_revoke::RejectReason::DivergentSecretEdit)
+            }
+            edit_revoke::SecretEditVerdict::Validated => {
+                Ok(edit_revoke::established_origin(projection, true))
+            }
+            edit_revoke::SecretEditVerdict::NotApplicable
+                if edit_revoke::needs_authorization(projection) =>
+            {
+                self.authorize_legacy_edit_revoke(projection, info).await
+            }
+            edit_revoke::SecretEditVerdict::NotApplicable => Ok(None),
+        }
     }
 
     /// Envelope authorization for a legacy edit/revoke, resolving the

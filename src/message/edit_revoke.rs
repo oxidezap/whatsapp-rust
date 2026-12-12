@@ -43,6 +43,11 @@ pub(super) enum RejectReason {
     /// unwrapped upstream — so a wrapped one is never a legitimate shape
     /// to authorize against a second, divergent view of the message.
     Wrapped,
+    /// A secret edit whose inner key diverges from the target the
+    /// envelope secret authenticated. Decrypting proves the envelope
+    /// target only, so the inner edit must not dispatch or be journaled
+    /// under any origin.
+    DivergentSecretEdit,
 }
 
 /// What the envelope alone proves about a legacy edit/revoke target. The

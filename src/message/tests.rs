@@ -15005,6 +15005,157 @@ async fn mixed_legacy_and_malformed_secret_edit_dispatches_as_legacy() {
     );
 }
 
+/// A suppressed duplicate is journaled directly, so its origin must be
+/// established for this occurrence exactly as live dispatch does: a
+/// fingerprint match proves the projection dispatched before, not how.
+/// A divergent secret resend of an accepted edit and a plaintext resend
+/// of a forwarded secret edit both used to journal as `Legacy` — an
+/// authorization that never occurred — instead of being rejected.
+#[tokio::test]
+async fn suppressed_duplicate_origin_establishes_like_live_dispatch() {
+    use wacore::types::message::{EditAttribute, MessageEditOrigin};
+    let (client, _transport) = capturing_client("suppressed_duplicate_origin").await;
+    let chat = "5511777776666@s.whatsapp.net";
+    let secret = [0x42u8; 32];
+    let info = Arc::new(MessageInfo {
+        id: "EDIT_RESEND".into(),
+        source: crate::types::message::MessageSource {
+            chat: chat.parse().unwrap(),
+            sender: chat.parse().unwrap(),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let key = |id: &str| {
+        let mut proto = wa::MessageKey::default();
+        proto.remote_jid = Some(chat.to_string());
+        proto.from_me = Some(false);
+        proto.id = Some(id.to_string());
+        proto.participant = None;
+        proto
+    };
+
+    // Encrypted under the parent's secret but naming another message:
+    // divergent, never Legacy.
+    let divergent_envelope = encrypted_message_edit_with_inner_key(
+        key("OTHER_MESSAGE"),
+        key("PARENT_EDIT"),
+        chat,
+        chat,
+        "PARENT_EDIT",
+        &secret,
+        "edited",
+        None,
+    );
+    let divergent_inner = inner_message_edit(key("OTHER_MESSAGE"), "edited", None);
+    assert_eq!(
+        client
+            .suppressed_duplicate_origin(&divergent_envelope, Some(&divergent_inner), &info)
+            .await,
+        Err(edit_revoke::RejectReason::DivergentSecretEdit),
+        "a divergent secret resend must be rejected, not journaled as legacy"
+    );
+
+    // The same resend naming the authenticated target stays validated.
+    let validated_envelope = encrypted_message_edit(
+        key("PARENT_EDIT"),
+        chat,
+        chat,
+        "PARENT_EDIT",
+        &secret,
+        "edited",
+        None,
+    );
+    let validated_inner = inner_message_edit(key("PARENT_EDIT"), "edited", None);
+    assert_eq!(
+        client
+            .suppressed_duplicate_origin(&validated_envelope, Some(&validated_inner), &info)
+            .await,
+        Ok(Some(MessageEditOrigin::SecretValidated)),
+        "a secret resend naming its target must stay secret-validated"
+    );
+
+    let group = "120000000001@g.us";
+    let author = "5511000000003@s.whatsapp.net";
+    let other = "5511000000002@s.whatsapp.net";
+    let edit_info = legacy_info("EDIT_RESEND", group, author, EditAttribute::MessageEdit);
+
+    // Plaintext resend of a secret edit carrying forwarded content: the
+    // secret path never ran the legacy forwarding check, so this
+    // occurrence must face it before claiming Legacy.
+    let mut forwarded = legacy_protocol_msg(
+        wa::message::protocol_message::Type::MESSAGE_EDIT,
+        group,
+        Some(author),
+        true,
+    );
+    forwarded
+        .protocol_message
+        .as_option_mut()
+        .unwrap()
+        .edited_message = waproto::protobuf::MessageField::some({
+        let mut proto = wa::Message::default();
+        proto.extended_text_message = waproto::protobuf::MessageField::some({
+            let mut proto = wa::message::ExtendedTextMessage::default();
+            proto.text = Some("edited".to_string());
+            proto.context_info = waproto::protobuf::MessageField::some({
+                let mut proto = wa::ContextInfo::default();
+                proto.is_forwarded = Some(true);
+                proto
+            });
+            proto
+        });
+        proto
+    });
+    assert_eq!(
+        client
+            .suppressed_duplicate_origin(&forwarded, None, &edit_info)
+            .await,
+        Err(edit_revoke::RejectReason::Forwarded),
+        "a forwarded plaintext resend must be rejected, not journaled as legacy"
+    );
+
+    // A legitimate legacy resend still establishes Legacy, an
+    // unauthorized revoke resend is rejected like a live one, and an
+    // ordinary duplicate establishes nothing.
+    let legacy = legacy_protocol_msg(
+        wa::message::protocol_message::Type::MESSAGE_EDIT,
+        group,
+        Some(author),
+        true,
+    );
+    assert_eq!(
+        client
+            .suppressed_duplicate_origin(&legacy, None, &edit_info)
+            .await,
+        Ok(Some(MessageEditOrigin::Legacy)),
+        "an authorized legacy resend must keep its origin"
+    );
+    let forged_revoke = legacy_protocol_msg(
+        wa::message::protocol_message::Type::REVOKE,
+        group,
+        Some(author),
+        false,
+    );
+    let revoke_info = legacy_info("REVOKE_RESEND", group, other, EditAttribute::Empty);
+    assert_eq!(
+        client
+            .suppressed_duplicate_origin(&forged_revoke, None, &revoke_info)
+            .await,
+        Err(edit_revoke::RejectReason::AuthorMismatch),
+        "an unauthorized revoke resend must be rejected, not journaled"
+    );
+    let mut ordinary = wa::Message::default();
+    ordinary.conversation = Some("hi".to_string());
+    assert_eq!(
+        client
+            .suppressed_duplicate_origin(&ordinary, None, &edit_info)
+            .await,
+        Ok(None),
+        "an ordinary duplicate establishes no origin"
+    );
+}
+
 /// A rejected legacy edit/revoke is terminal protocol-only processing:
 /// its staged raw slot must retire instead of leaking bounded live
 /// retention, on every repetition.
