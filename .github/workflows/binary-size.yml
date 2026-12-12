@@ -69,8 +69,16 @@ jobs:
       # measure_binary_size builds an example, which pulls the cpal dev-dependency (alsa-sys).
       - name: Install ALSA dev headers
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev unzip
-      - name: Measure frozen stacked base
-        if: github.event.pull_request.base.ref != 'main'
+      - name: Download validated PR base measurement
+        id: baseline
+        if: github.event.pull_request.base.ref == 'main'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: '"$RUNNER_TEMP/size-xtask" ci workflow size-baseline --out-dir "$RUNNER_TEMP/size-base"'
+      # A main push can still be queued. Build the exact base first so
+      # failure diagnostics always inspect the PR binary left by the next build.
+      - name: Measure frozen PR base
+        if: steps.baseline.outputs.available != 'true'
         env:
           HEAD_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
@@ -80,15 +88,11 @@ jobs:
       - name: Prepare frozen PR comparison
         run: '"$RUNNER_TEMP/size-xtask" ci workflow size-prepare'
       - name: Measure binary size
+        id: measure
         run: |
           "$RUNNER_TEMP/size-xtask" ci measure-binary-size --gate-only --out-dir size-out --event-head "$HEAD_SHA"
           git diff --exit-code
 
-      - name: Download validated PR base measurement
-        if: github.event.pull_request.base.ref == 'main'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: '"$RUNNER_TEMP/size-xtask" ci workflow size-baseline --out-dir "$RUNNER_TEMP/size-base"'
       # Informational (job summary); the real gate is the report script below.
       # Tolerates the window before the first push run creates the series.
       - name: Compare against gh-pages series
@@ -121,14 +125,14 @@ jobs:
         run: |
           "$RUNNER_TEMP/size-xtask" ci binary-size-report --head size-out --out-dir size-out
           "$RUNNER_TEMP/size-xtask" ci workflow append-summary size-out/report.md
-      # This probe selects diagnostics; the unconditional final enforcement
-      # below still fails the job on the canonical size-out/gate.txt result.
+      # The probe selects diagnostics. The final step enforces the same gate
+      # even if a later upload, comment or diagnostic step fails.
       - name: Check whether size diagnostics are needed
         id: budget
         continue-on-error: true
         run: '"$RUNNER_TEMP/size-xtask" ci workflow size-gate'
       - name: Upload size artifacts
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.measure.outcome == 'success' }}
         uses: actions/upload-artifact@v7
         with:
           name: size-metrics
@@ -162,7 +166,7 @@ jobs:
           if-no-files-found: error
           retention-days: 90
       - name: Enforce size budget
-        if: ${{ always() && !cancelled() }}
+        if: ${{ !cancelled() && steps.report.outcome == 'success' }}
         run: '"$RUNNER_TEMP/size-xtask" ci workflow size-gate'
   binary-size-push:
     # Dispatch only publishes from main so stray branches can't pollute the series.

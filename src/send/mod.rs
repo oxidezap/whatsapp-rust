@@ -6455,6 +6455,35 @@ mod tests {
                 .handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&node))
         }
 
+        async fn drive_cold_send_until_marked(
+            &self,
+            send: impl Future,
+        ) -> Arc<wacore_binary::OwnedNodeRef> {
+            let mut index = self.transport.sent_count();
+            let marked = async {
+                let message = loop {
+                    let stanza = self.stanza(index).await;
+                    if stanza.get().tag == "message" {
+                        break stanza;
+                    }
+                    index += 1;
+                };
+                // The cold send holds the distribution lock through marking. Keep
+                // polling it until it releases SQLite's only write permit.
+                drop(self.client.group_distribution_lock(&self.group).await);
+                assert_eq!(self.member_has_sender_key().await, Some(true));
+                message
+            };
+            tokio::select! {
+                biased;
+                _ = send => panic!("send completed before the ACK"),
+                message = marked => message,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                    panic!("cold send did not reach the wire and mark its recipients")
+                }
+            }
+        }
+
         async fn member_has_sender_key(&self) -> Option<bool> {
             let rows = self
                 .client
@@ -13517,11 +13546,8 @@ mod tests {
         assert_eq!(targets[0].attrs().optional_jid("jid"), Some(missed));
     }
 
-    /// #2244: dropping the caller future after the write must not strand the
-    /// ack settler: the guard and receiver live on a detached task, so a
-    /// later 421 still un-marks the cancel's SKDM recipients. The drop waits
-    /// for the explicit handoff signal (the stanza seen on the wire in an
-    /// earlier poll cycle, the future then parked pending), not a warm row.
+    /// #2244: a 421 must still undo the cancel's SKDM marks after the
+    /// caller drops its future while waiting for the ACK.
     #[tokio::test]
     async fn a_dropped_unschedule_still_unmarks_on_421() {
         use std::time::Duration;
@@ -13545,42 +13571,13 @@ mod tests {
         .unwrap();
         let scheduled = client.scheduled();
         let mut unschedule = Box::pin(scheduled.unschedule(&target, "test-key"));
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut cancel_id: Option<String> = None;
-        loop {
-            if cancel_id.is_none() {
-                for index in 0..fixture.transport.sent_count() {
-                    let node = fixture.stanza(index).await;
-                    let node = node.get();
-                    if node.attrs().optional_string("edit").as_deref() == Some("7")
-                        && let Some(id) = node.attrs().optional_string("id")
-                    {
-                        cancel_id = Some(id.into_owned());
-                    }
-                }
-            }
-            if cancel_id.is_some() && fixture.member_has_sender_key().await == Some(true) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the cold cancel must reach the wire and mark its recipients"
-            );
-            tokio::select! {
-                biased;
-                done = &mut unschedule => panic!("unschedule finished before the drop: {done:?}"),
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-            }
-        }
-        // The write poll already handed the ack state to the settler; one
-        // more pending poll proves the caller is parked at its ack wait.
-        for _ in 0..3 {
-            assert!(futures::poll!(&mut unschedule).is_pending());
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let cancel = fixture.drive_cold_send_until_marked(&mut unschedule).await;
+        let cancel = cancel.get();
+        assert_eq!(cancel.attrs().optional_string("edit").as_deref(), Some("7"));
+        let id = cancel.attrs().optional_string("id").unwrap();
+        assert!(futures::poll!(&mut unschedule).is_pending());
         drop(unschedule);
 
-        let id = cancel_id.expect("cancel stanza seen");
         assert!(
             fixture.deliver_nack(&id, "421"),
             "the detached settler must still claim the ack"
@@ -13641,32 +13638,13 @@ mod tests {
         );
         // Drive the publish to its ack wait, then drop the future there.
         let mut publish = Box::pin(prepared.publish());
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut seen_initial = false;
-        loop {
-            if !seen_initial {
-                for index in 0..fixture.transport.sent_count() {
-                    let node = fixture.stanza(index).await;
-                    let node = node.get();
-                    if node.attrs().optional_string("id").as_deref() == Some(id.as_str())
-                        && node.get_optional_child("meta").is_some()
-                    {
-                        seen_initial = true;
-                    }
-                }
-            }
-            if seen_initial && fixture.member_has_sender_key().await == Some(true) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the publish must reach the wire and mark its recipients"
-            );
-            tokio::select! {
-                done = &mut publish => panic!("publish finished before the drop: {done:?}"),
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-            }
-        }
+        let initial = fixture.drive_cold_send_until_marked(&mut publish).await;
+        let initial = initial.get();
+        assert_eq!(
+            initial.attrs().optional_string("id").as_deref(),
+            Some(id.as_str())
+        );
+        assert!(initial.get_optional_child("meta").is_some());
         let user: Arc<str> = fixture.member.user.as_str().into();
         client
             .device_registry_cache
@@ -13689,16 +13667,6 @@ mod tests {
             .refresh(generation, &fixture.group)
             .lock()
             .await = Some(true);
-        // Poll the publish into its ack wait: the write poll handed the ack
-        // state to the settler, and the pending poll proves the caller is
-        // parked there. Only then drop the caller future.
-        for _ in 0..10 {
-            tokio::select! {
-                biased;
-                done = &mut publish => panic!("publish finished before the drop: {done:?}"),
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-            }
-        }
         assert!(futures::poll!(&mut publish).is_pending());
         drop(publish);
 

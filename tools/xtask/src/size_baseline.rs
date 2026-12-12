@@ -61,7 +61,7 @@ struct Artifacts {
 }
 
 pub fn download(
-    head: &Path,
+    rustc: &str,
     destination: &Path,
     repo: &str,
     sha: &str,
@@ -171,7 +171,7 @@ pub fn download(
         std::fs::create_dir_all(parent)?;
         let temporary = tempfile::tempdir_in(parent)?;
         download_artifact(artifact.id, temporary.path())?;
-        if let Err(error) = super::size::validate_baseline(head, temporary.path(), Some(sha)) {
+        if let Err(error) = super::size::validate_baseline(rustc, temporary.path(), Some(sha)) {
             if error.is::<super::size::CompilerMismatch>() {
                 eprintln!(
                     "Ignoring size run {} measured with a different compiler",
@@ -186,9 +186,7 @@ pub fn download(
         println!("Validated size baseline {sha} from main run {}", run.id);
         return Ok(());
     }
-    anyhow::bail!(
-        "No validated size-metrics artifact for PR base {sha} on {repo} main; run Binary Size on that base commit before retrying. The size gate cannot be skipped."
-    )
+    anyhow::bail!("No validated size-metrics artifact for PR base {sha} on {repo} main")
 }
 
 #[cfg(test)]
@@ -200,6 +198,7 @@ mod tests {
     const SHA: &str = "47e1b5b41b63c23b59372828901ea945c8149565";
     const OLD: &str = "2b9a8d799ec2da008cc47fbd1c61d8995d652238";
     const REPO: &str = "example/project";
+    const RUSTC: &str = "rustc 1.98.0-nightly (01dfd7924 2026-06-15)";
 
     struct Fixture {
         runs: Value,
@@ -235,7 +234,7 @@ mod tests {
                 "id":442,"name":"size-metrics","expired":false,"created_at":"2026-09-08T00:33:38Z",
                 "workflow_run":{"id":42,"head_branch":"main","head_sha":SHA}
             }]}]),
-            meta: json!({"commit":SHA,"rustc":"rustc 1.98.0-nightly (01dfd7924 2026-06-15)"}),
+            meta: json!({"commit":SHA,"rustc":RUSTC}),
             metrics: json!([
                 {"name":"bin size (stripped)","unit":"bytes","value":11129496},
                 {"name":"bin .text","unit":"bytes","value":8968502}
@@ -245,19 +244,9 @@ mod tests {
     }
     fn exercise(fixture: Fixture) -> (Result<()>, usize) {
         let root = tempfile::tempdir().unwrap();
-        write_json(
-            &root.path().join("size-out/size-metrics.json"),
-            &self::fixture().metrics,
-        )
-        .unwrap();
-        write_json(
-            &root.path().join("size-out/size-meta.json"),
-            &self::fixture().meta,
-        )
-        .unwrap();
         let mut downloads = 0;
         let result = download(
-            &root.path().join("size-out"),
+            RUSTC,
             &root.path().join("base-out"),
             REPO,
             SHA,
@@ -346,7 +335,7 @@ mod tests {
                 result
                     .unwrap_err()
                     .to_string()
-                    .contains("gate cannot be skipped")
+                    .contains("No validated size-metrics artifact")
             );
             assert_eq!(downloads, 0);
         }
@@ -392,7 +381,7 @@ mod tests {
                     .unwrap_err()
                     .to_string()
                     .contains(if field == "rustc" {
-                        "gate cannot be skipped"
+                        "No validated size-metrics artifact"
                     } else {
                         "invalid size baseline"
                     })
@@ -432,7 +421,7 @@ mod tests {
                 .0
                 .unwrap_err()
                 .to_string()
-                .contains("gate cannot be skipped")
+                .contains("No validated size-metrics artifact")
         );
         let mut f = fixture();
         f.metrics = json!([]);
@@ -449,7 +438,7 @@ mod tests {
         assert!(exercise(f).0.is_err());
         let root = tempfile::tempdir().unwrap();
         let error = download(
-            root.path(),
+            RUSTC,
             &root.path().join("base"),
             REPO,
             SHA,
