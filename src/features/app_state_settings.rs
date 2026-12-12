@@ -141,6 +141,43 @@ impl<'a> AppStateSettings<'a> {
             .send_app_state_action(&schemas::DISABLE_LINK_PREVIEWS, &[], &value)
             .await
     }
+
+    /// Turn "Keep chats archived" on or off for the whole account.
+    ///
+    /// Mirrors WA Web's `WAWebArchiveSettingSync` mutation: a `Set` on the
+    /// `regular_low` collection with an empty index argument list, carrying
+    /// `unarchiveChatsSetting.unarchiveChats`.
+    ///
+    /// The wire flag is the inverse of this switch's label:
+    /// `unarchive_chats` is `true` when "Keep chats archived" is off, so a
+    /// new message moves its chat out of the archive. Callers pass the
+    /// desired behaviour (`keep=true` keeps chats archived) and this setter
+    /// translates it, sending `unarchive_chats=false`. The inbound side
+    /// reports the same wire flag in
+    /// [`UnarchiveChatsSettingUpdate`](wacore::types::events::UnarchiveChatsSettingUpdate),
+    /// so negating it there recovers the caller's `keep`.
+    ///
+    /// This is the account's stored preference, replicated to the linked
+    /// devices. It does not archive or unarchive any chat by itself.
+    pub async fn set_keep_chats_archived(&self, keep: bool) -> Result<(), AppStateError> {
+        // Resolve the wire inversion here, so callers think in terms of the
+        // switch they are toggling rather than the wire flag's vocabulary.
+        let unarchive_chats = !keep;
+        debug!("Setting keep chats archived -> {keep} (unarchiveChats -> {unarchive_chats})");
+        let value = {
+            let mut proto = wa::SyncActionValue::default();
+            proto.unarchive_chats_setting = buffa::MessageField::some({
+                let mut proto = wa::sync_action_value::UnarchiveChatsSetting::default();
+                proto.unarchive_chats = Some(unarchive_chats);
+                proto
+            });
+            proto.timestamp = Some(self.client.runtime.wall_time_millis());
+            proto
+        };
+        self.client
+            .send_app_state_action(&schemas::UNARCHIVE_CHATS_SETTING, &[], &value)
+            .await
+    }
 }
 
 impl Client {
@@ -349,6 +386,66 @@ mod tests {
             AppStateDispatchOutcome::Malformed("UnarchiveChatsSettingUpdate")
         );
         assert!(events.is_empty());
+    }
+
+    /// The exact bytes `set_keep_chats_archived` puts on the wire, and the
+    /// round trip back through the inbound dispatch.
+    ///
+    /// The wire flag is the inverse of the caller's `keep`: keep=true means
+    /// new messages must not unarchive the chat, so it sends
+    /// `unarchive_chats=false`; keep=false sends `unarchive_chats=true`.
+    /// See `UnarchiveChatsSettingUpdate` in wacore types events.
+    #[tokio::test]
+    async fn keep_chats_archived_setting_matches_wa_web_on_the_wire_and_round_trips() {
+        let collection = schemas::UNARCHIVE_CHATS_SETTING.collection.as_str();
+        assert_eq!(collection, "regular_low");
+        assert_eq!(schemas::UNARCHIVE_CHATS_SETTING.version, 4);
+        assert_eq!(
+            schemas::UNARCHIVE_CHATS_SETTING.value_field,
+            Some("unarchiveChatsSetting")
+        );
+        assert_eq!(
+            schemas::UNARCHIVE_CHATS_SETTING.module,
+            "WAWebArchiveSettingSync"
+        );
+        for keep in [true, false] {
+            let wire_unarchive_chats = !keep;
+            let mutation = capture(collection, move |client| async move {
+                client
+                    .app_state_settings()
+                    .set_keep_chats_archived(keep)
+                    .await
+            })
+            .await;
+            assert_eq!(mutation.index, vec!["setting_unarchiveChats"]);
+            assert_eq!(mutation.operation, wa::syncd_mutation::SyncdOperation::Set);
+            assert_eq!(
+                mutation
+                    .action_value
+                    .as_ref()
+                    .and_then(|v| v.unarchive_chats_setting.as_option())
+                    .and_then(|a| a.unarchive_chats),
+                Some(wire_unarchive_chats),
+                "keep={keep} must send unarchive_chats={wire_unarchive_chats} on the wire"
+            );
+
+            // What we emit, a linked device must be able to hand back, and
+            // parsing it must recover the `keep` the caller asked for.
+            let (outcome, events) = run(&mutation);
+            assert_eq!(
+                outcome,
+                AppStateDispatchOutcome::Event("UnarchiveChatsSettingUpdate")
+            );
+            assert_eq!(events.len(), 1);
+            match &*events[0] {
+                Event::UnarchiveChatsSettingUpdate(u) => {
+                    assert_eq!(u.unarchive_chats, wire_unarchive_chats);
+                    assert_eq!(!u.unarchive_chats, keep);
+                    assert_eq!(u.action.unarchive_chats, Some(wire_unarchive_chats));
+                }
+                other => panic!("expected UnarchiveChatsSettingUpdate, got {other:?}"),
+            }
+        }
     }
 
     #[test]
