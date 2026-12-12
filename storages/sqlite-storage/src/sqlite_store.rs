@@ -5574,51 +5574,20 @@ impl ProtocolStore for SqliteStore {
         token_timestamp: i64,
     ) -> Result<()> {
         let device_id = self.device_id;
-        let jid = jid.to_string();
-        let token = token.to_vec();
-        let now = self.wall_time_secs();
-        // IMMEDIATE so the read + conditional write is atomic against concurrent
-        // writers (WAL + busy_timeout serialize them): this is the lock-free
-        // newer-wins that lets history-sync and the privacy path converge without
-        // clobbering a fresher token. with_retry rides out transient SQLITE_BUSY.
+        let input = Arc::new((jid.to_owned(), token.to_vec()));
+        let updated_at = self.wall_time_secs();
         self.with_retry("store_received_tc_token", || {
-            let jid = jid.clone();
-            let token = token.clone();
+            let input = Arc::clone(&input);
             Box::new(move |conn: &mut SqliteConnection| {
-                conn.immediate_transaction(|conn| -> QueryResult<()> {
-                    let existing: Option<(Vec<u8>, i64)> = tc_tokens::table
-                        .filter(tc_tokens::jid.eq(&jid))
-                        .filter(tc_tokens::device_id.eq(device_id))
-                        .select((tc_tokens::token, tc_tokens::token_timestamp))
-                        .first(conn)
-                        .optional()?;
-                    let write = match &existing {
-                        Some((existing_token, existing_ts)) => {
-                            existing_token.is_empty() || token_timestamp >= *existing_ts
-                        }
-                        None => true,
-                    };
-                    if write {
-                        diesel::insert_into(tc_tokens::table)
-                            .values((
-                                tc_tokens::jid.eq(&jid),
-                                tc_tokens::token.eq(&token),
-                                tc_tokens::token_timestamp.eq(token_timestamp),
-                                tc_tokens::sender_timestamp.eq(None::<i64>),
-                                tc_tokens::device_id.eq(device_id),
-                                tc_tokens::updated_at.eq(now),
-                            ))
-                            .on_conflict((tc_tokens::jid, tc_tokens::device_id))
-                            .do_update()
-                            .set((
-                                tc_tokens::token.eq(&token),
-                                tc_tokens::token_timestamp.eq(token_timestamp),
-                                tc_tokens::updated_at.eq(now),
-                            ))
-                            .execute(conn)?;
-                    }
-                    Ok(())
-                })
+                crate::upsert_queries::UpsertReceivedTcToken {
+                    jid: &input.0,
+                    token: &input.1,
+                    token_timestamp,
+                    device_id,
+                    updated_at,
+                }
+                .execute(conn)?;
+                Ok(())
             })
         })
         .await
@@ -9845,6 +9814,23 @@ mod tests {
         let e = store.get_tc_token("c@lid").await.unwrap().unwrap();
         assert_eq!(e.token, vec![3, 3, 3]);
         assert_eq!(e.token_timestamp, 7000);
+
+        store
+            .touch_tc_token_sender_timestamp("c@lid", 8000)
+            .await
+            .unwrap();
+        store
+            .store_received_tc_token("c@lid", &[0, 5], 7000)
+            .await
+            .unwrap();
+        store
+            .store_received_tc_token("c@lid", &[6], 6999)
+            .await
+            .unwrap();
+        let e = store.get_tc_token("c@lid").await.unwrap().unwrap();
+        assert_eq!(e.token, vec![0, 5]);
+        assert_eq!(e.token_timestamp, 7000);
+        assert_eq!(e.sender_timestamp, Some(8000));
 
         // A byte-less placeholder never blocks the first real token, even when
         // that token's timestamp is older than the placeholder's sender epoch.
