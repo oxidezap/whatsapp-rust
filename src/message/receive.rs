@@ -3600,6 +3600,37 @@ impl Client {
         result
     }
 
+    /// Edit origin for a suppressed duplicate committed directly from
+    /// its carrier. Same establishment as live prepare: only a secret
+    /// edit whose inner key names the authenticated target claims
+    /// validation, never the carrier's shape alone. Outlined: this
+    /// duplicate-only verdict must not grow the retained-plaintext
+    /// poll frame every receive lane carries.
+    #[inline(never)]
+    fn suppressed_edit_origin(
+        &self,
+        msg: &wa::Message,
+        decrypted: Option<&wa::Message>,
+        info: &Arc<MessageInfo>,
+    ) -> Option<wacore::types::message::MessageEditOrigin> {
+        let secret_validated = match decrypted {
+            Some(inner) => {
+                let device = self.persistence_manager.get_device_snapshot();
+                matches!(
+                    edit_revoke::secret_edit_verdict(
+                        msg,
+                        Some(inner),
+                        info,
+                        [device.pn.as_ref(), device.lid.as_ref()],
+                    ),
+                    edit_revoke::SecretEditVerdict::Validated
+                )
+            }
+            None => false,
+        };
+        edit_revoke::established_origin(decrypted.unwrap_or(msg), secret_validated)
+    }
+
     async fn handle_decrypted_plaintext_retained(
         self: &Arc<Self>,
         enc_type: &'static str,
@@ -3888,29 +3919,8 @@ impl Client {
                             // A consumer claim does not prove that this raw occurrence
                             // is stored. Commit it directly instead of recursively
                             // replaying the raw entry that is currently being prepared.
-                            // Same establishment as live prepare: only a
-                            // secret edit whose inner key names the
-                            // authenticated target claims validation, never
-                            // the carrier's shape alone.
-                            let secret_validated = match &decrypted {
-                                Some(inner) => {
-                                    let device = self.persistence_manager.get_device_snapshot();
-                                    matches!(
-                                        edit_revoke::secret_edit_verdict(
-                                            &msg,
-                                            Some(inner),
-                                            info,
-                                            [device.pn.as_ref(), device.lid.as_ref()],
-                                        ),
-                                        edit_revoke::SecretEditVerdict::Validated
-                                    )
-                                }
-                                None => false,
-                            };
-                            let edit_origin = edit_revoke::established_origin(
-                                decrypted.as_deref().unwrap_or(&msg),
-                                secret_validated,
-                            );
+                            let edit_origin =
+                                self.suppressed_edit_origin(&msg, decrypted.as_deref(), info);
                             let state = self
                                 .commit_or_batch_pending(
                                     raw_pending::PendingDelivery {

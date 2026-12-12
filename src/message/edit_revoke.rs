@@ -102,13 +102,18 @@ pub(super) fn protocol_kind(msg: &wa::Message) -> Option<EditRevokeKind> {
 /// `get_base_message()` consumers would still act on it. This is the
 /// cheap synchronous check every dispatched message pays; everything
 /// behind it (own-identity snapshot, parent lookup, AB props) runs only
-/// for the rare candidate.
+/// for the rare candidate. Outlined: the wrapper walk must not grow the
+/// prepare/dispatch poll frames every receive lane carries.
+#[inline(never)]
 pub(super) fn needs_authorization(msg: &wa::Message) -> bool {
-    if protocol_kind(msg).is_some() {
-        return true;
-    }
-    let base = msg.get_base_message();
-    !std::ptr::eq(base, msg) && protocol_kind(base).is_some()
+    needs_authorization_with_base(msg, msg.get_base_message())
+}
+
+/// [`needs_authorization`] for a caller that already resolved
+/// `msg.get_base_message()` for its own projection: the common path
+/// then pays only the two protocol-kind checks, not a second walk.
+pub(super) fn needs_authorization_with_base(msg: &wa::Message, base: &wa::Message) -> bool {
+    protocol_kind(msg).is_some() || (!std::ptr::eq(base, msg) && protocol_kind(base).is_some())
 }
 
 pub(super) enum SecretEditVerdict {
@@ -166,6 +171,7 @@ pub(super) fn secret_edit_verdict(
 /// secret envelope beside the legacy edit that actually dispatched, and
 /// the envelope's type alone would claim a verification that never
 /// happened.
+#[inline(never)]
 pub(super) fn established_origin(
     projection: &wa::Message,
     secret_validated: bool,

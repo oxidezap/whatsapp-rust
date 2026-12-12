@@ -428,25 +428,7 @@ impl Client {
             .prepare_shared_inbound_message(msg, info, pre_decrypted)
             .await
         else {
-            // Unauthorized legacy edit/revoke: dropped before dispatch, as
-            // WA Web drops it in its DB processors; nothing reaches the
-            // consumer. This is terminal protocol-only processing, so
-            // retire the staged raw slot exactly as the SKDM-only path
-            // does — bypassing the commit path must not leak bounded
-            // retention one rejected stanza at a time. The commit path
-            // also owns the stanza's ack, and the caller counts this
-            // Durable return as dispatched, so no protocol-only fallback
-            // will ask for one: request it here through the existing
-            // receipt scope, whose failed/withheld state still suppresses
-            // it when a sibling owns the stanza's response.
-            if let Some(origin) = origin {
-                self.finish_retained_raw(origin);
-            }
-            match &receipt {
-                Some(scope) if scope.defer() => {}
-                Some(_) => self.ack_received_message_unscoped(info),
-                None => self.ack_received_message(info),
-            }
+            self.drop_rejected_edit_revoke(info, origin, receipt.as_ref());
             return InboundCommitState::Durable;
         };
         // Newsletters were already transport-acked before the processing permit.
@@ -475,6 +457,36 @@ impl Client {
         .await
     }
 
+    /// Unauthorized legacy edit/revoke: dropped before dispatch, as WA
+    /// Web drops it in its DB processors; nothing reaches the consumer.
+    /// This is terminal protocol-only processing, so retire the staged
+    /// raw slot exactly as the SKDM-only path does — bypassing the
+    /// commit path must not leak bounded retention one rejected stanza
+    /// at a time. The commit path also owns the stanza's ack, and the
+    /// caller counts the Durable return as dispatched, so no
+    /// protocol-only fallback will ask for one: request it here through
+    /// the existing receipt scope, whose failed/withheld state still
+    /// suppresses it when a sibling owns the stanza's response.
+    /// Outlined cold: this tail must not grow the dispatch poll frame
+    /// every receive lane carries.
+    #[cold]
+    #[inline(never)]
+    fn drop_rejected_edit_revoke(
+        self: &Arc<Self>,
+        info: &Arc<MessageInfo>,
+        origin: Option<raw_pending::DeliveryOrigin>,
+        receipt: Option<&Arc<live_retention::ReceiptScope>>,
+    ) {
+        if let Some(origin) = origin {
+            self.finish_retained_raw(origin);
+        }
+        match receipt {
+            Some(scope) if scope.defer() => {}
+            Some(_) => self.ack_received_message_unscoped(info),
+            None => self.ack_received_message(info),
+        }
+    }
+
     /// Prepare the consumer projection before entering the existing commit path.
     pub(crate) async fn prepare_shared_inbound_message(
         self: &Arc<Self>,
@@ -489,7 +501,12 @@ impl Client {
         // Both ride on the `InboundMessage`, not the shared `MessageInfo`:
         // writing them into the `Arc` every `<enc>` of the stanza holds
         // deep-copied the whole info on every disappearing-chat message.
-        let ephemeral_expiration = msg.get_base_message().get_ephemeral_expiration();
+        let base = msg.get_base_message();
+        let ephemeral_expiration = base.get_ephemeral_expiration();
+        // The gate verdict for the undecrypted projection, from the base
+        // just resolved: re-walking the wrappers after materialization
+        // would tax every ordinary message for a rare candidate.
+        let plain_needs_authorization = edit_revoke::needs_authorization_with_base(&msg, base);
 
         // Keep this ordered with dispatch; add-on messages can immediately
         // reference the secret from the stanza just processed.
@@ -529,6 +546,7 @@ impl Client {
             );
             return None;
         }
+        let was_decrypted = decrypted.is_some();
         let dispatch_msg = decrypted.unwrap_or(msg);
 
         // A secret edit was authenticated by the parent secret and window-
@@ -536,11 +554,31 @@ impl Client {
         // from the envelope here, before any consumer sees it. Only that
         // rare candidate pays for authorization: the gate is synchronous,
         // and the boxed future keeps the parent lookup and AB-prop state
-        // out of every receive lane's frame.
+        // out of every receive lane's frame. An undecrypted projection
+        // reuses the gate verdict computed from its base above; only a
+        // decrypted inner message needs its own walk.
         let edit_origin = if matches!(secret_edit, edit_revoke::SecretEditVerdict::Validated) {
             edit_revoke::established_origin(&dispatch_msg, true)
-        } else if edit_revoke::needs_authorization(&dispatch_msg) {
-            match Box::pin(self.authorize_legacy_edit_revoke(&dispatch_msg, info)).await {
+        } else if (was_decrypted && edit_revoke::needs_authorization(&dispatch_msg))
+            || (!was_decrypted && plain_needs_authorization)
+        {
+            // Type-erased, not just boxed: a concrete `Pin<Box<F>>` poll
+            // still inlines the whole authorization state machine into
+            // this poll frame, taxing every ordinary message's icache
+            // for a rare candidate. The vtable poll keeps it outlined;
+            // the allocation is the one the box already paid.
+            let authorize: std::pin::Pin<
+                Box<
+                    dyn Future<
+                            Output = Result<
+                                Option<wacore::types::message::MessageEditOrigin>,
+                                edit_revoke::RejectReason,
+                            >,
+                        > + Send
+                        + '_,
+                >,
+            > = Box::pin(self.authorize_legacy_edit_revoke(&dispatch_msg, info));
+            match authorize.await {
                 Ok(origin) => origin,
                 Err(reason) => {
                     log::debug!(

@@ -285,6 +285,54 @@ impl Client {
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.decrypt_secret", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), msg_id = %info.id)))]
+    /// Whether a secret edit was authored inside its processing window
+    /// (AB-prop duration, newsletter fixed, note-to-self forever exempt).
+    async fn secret_edit_within_window(&self, info: &MessageInfo, parent_ts: i64) -> bool {
+        let props = self.ab_props.snapshot().await;
+        let window = edit_revoke::edit_window_secs(
+            &info.source.chat,
+            props.get_int(wacore::iq::abprops::web::MESSAGE_EDIT_WINDOW_DURATION_SECONDS),
+        );
+        let note_to_self_forever = [self.pn(), self.lid()]
+            .into_iter()
+            .flatten()
+            .any(|own| own.to_non_ad() == info.source.chat.to_non_ad())
+            && props.is_enabled(
+                wacore::iq::abprops::web::MESSAGE_YOURSELF_EDIT_WINDOW_IS_FOREVER_ENABLED,
+            );
+        let edit_ts = info.timestamp.as_secs();
+        if !note_to_self_forever && edit_ts >= parent_ts.saturating_add(window) {
+            log::debug!(
+                "[msg:{}] secret edit authored outside the {window}s window (editTs={edit_ts}, parentTs={parent_ts}); dropping",
+                info.id
+            );
+            return false;
+        }
+        true
+    }
+
+    /// Outlined: the own-identity snapshot and verdict setup belong to
+    /// the rare secret-edit candidate, not the materialization frame
+    /// every secret envelope carries.
+    #[inline(never)]
+    fn secret_edit_validated(
+        &self,
+        msg: &wa::Message,
+        inner: &wa::Message,
+        info: &MessageInfo,
+    ) -> bool {
+        let device = self.persistence_manager.get_device_snapshot();
+        matches!(
+            edit_revoke::secret_edit_verdict(
+                msg,
+                Some(inner),
+                info,
+                [device.pn.as_ref(), device.lid.as_ref()],
+            ),
+            edit_revoke::SecretEditVerdict::Validated
+        )
+    }
+
     pub(crate) async fn maybe_decrypt_secret_encrypted_message(
         self: &Arc<Self>,
         msg: &wa::Message,
@@ -516,24 +564,12 @@ impl Client {
         // when we know the parent's event time; resolver-supplied secrets
         // carry none (parent_ts == 0), so we stay permissive there.
         if env.kind == SecretEncKind::MessageEdit && parent_ts > 0 {
-            let props = self.ab_props.snapshot().await;
-            let window = edit_revoke::edit_window_secs(
-                &info.source.chat,
-                props.get_int(wacore::iq::abprops::web::MESSAGE_EDIT_WINDOW_DURATION_SECONDS),
-            );
-            let note_to_self_forever = [self.pn(), self.lid()]
-                .into_iter()
-                .flatten()
-                .any(|own| own.to_non_ad() == info.source.chat.to_non_ad())
-                && props.is_enabled(
-                    wacore::iq::abprops::web::MESSAGE_YOURSELF_EDIT_WINDOW_IS_FOREVER_ENABLED,
-                );
-            let edit_ts = info.timestamp.as_secs();
-            if !note_to_self_forever && edit_ts >= parent_ts.saturating_add(window) {
-                log::debug!(
-                    "[msg:{}] secret edit authored outside the {window}s window (editTs={edit_ts}, parentTs={parent_ts}); dropping",
-                    info.id
-                );
+            // Type-erased box, as in dispatch authorization: a concrete
+            // `Pin<Box<F>>` poll would inline the AB-prop snapshot state
+            // machine into this materialization frame.
+            let within_window: std::pin::Pin<Box<dyn Future<Output = bool> + Send + '_>> =
+                Box::pin(self.secret_edit_within_window(info, parent_ts));
+            if !within_window.await {
                 return None;
             }
         }
@@ -552,18 +588,8 @@ impl Client {
         // verdict rejects as Wrapped, as the legacy gate does — and
         // dispatch would then validate a bare edit the sender never
         // sent, while rotation had already been skipped.
-        let edit_validated = env.kind != SecretEncKind::MessageEdit || {
-            let device = self.persistence_manager.get_device_snapshot();
-            matches!(
-                edit_revoke::secret_edit_verdict(
-                    msg,
-                    Some(&inner),
-                    info,
-                    [device.pn.as_ref(), device.lid.as_ref()],
-                ),
-                edit_revoke::SecretEditVerdict::Validated
-            )
-        };
+        let edit_validated =
+            env.kind != SecretEncKind::MessageEdit || self.secret_edit_validated(msg, &inner, info);
         let replacement_secret = inner
             .message_context_info
             .as_option()
