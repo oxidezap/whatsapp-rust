@@ -282,6 +282,12 @@ async fn failed_secret_and_prekey_writes_roll_back_without_partial_changes() {
             .await
             .is_err()
     );
+    // Fail in the second chunk after the first one has executed.
+    let mut batch = (0..100)
+        .map(|i| secret(&format!("row-{i}"), 200, 200, 2))
+        .collect::<Vec<_>>();
+    batch.push(secret("reject", 0, 0, 2));
+    assert!(store.put_msg_secrets(batch).await.is_err());
     assert!(
         store
             .store_prekeys_batch(

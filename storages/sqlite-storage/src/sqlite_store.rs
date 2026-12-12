@@ -6,7 +6,6 @@ use diesel::r2d2::ConnectionManager;
 use diesel::result::{DatabaseErrorKind, Error as DieselError};
 use diesel::row::NamedRow;
 use diesel::sqlite::SqliteConnection;
-use diesel::upsert::excluded;
 use log::warn;
 use std::error::Error as StdError;
 use std::future::Future;
@@ -958,8 +957,7 @@ fn apply_sqlite_label_commit(
     Ok(Some(LabelStorage::Entries))
 }
 
-/// Eight bound columns per row keep this below SQLite's default 999-parameter
-/// limit while bounding Diesel's temporary insert-expression allocation.
+/// Six parameters per row and one shared device ID fit SQLite's 999-bind limit.
 const MSG_SECRET_INSERT_CHUNK_SIZE: usize = 100;
 
 /// A read-only closure with its type erased, so the read path monomorphizes
@@ -6146,22 +6144,11 @@ impl MsgSecretStore for SqliteStore {
                     }
                     let mut stored = 0usize;
                     for chunk in entries.chunks(MSG_SECRET_INSERT_CHUNK_SIZE) {
-                        // Materialize only the expressions used by this SQL
-                        // statement. The previous full-batch Vec doubled the
-                        // transient cost before processing these same chunks.
-                        let records: Vec<_> = chunk
-                            .iter()
-                            .map(|entry| MsgSecretBatchRow {
-                                chat: entry.chat.as_ref(),
-                                sender: entry.sender.as_ref(),
-                                msg_id: entry.msg_id.as_ref(),
-                                secret: entry.secret.as_ref(),
-                                device_id,
-                                expires_at: entry.expires_at,
-                                message_ts: entry.message_ts,
-                            })
-                            .collect();
-                        stored += upsert_msg_secret_rows(conn, &records)?;
+                        stored += crate::upsert_queries::UpsertMsgSecretBatch {
+                            device_id,
+                            rows: crate::upsert_queries::SecretRows::Messages(chunk),
+                        }
+                        .execute(conn)?;
                     }
                     Ok(stored)
                 })
@@ -6287,19 +6274,15 @@ impl MsgSecretStore for SqliteStore {
                         }
 
                         for chunk in outcome.upsert_secrets.chunks(120) {
-                            let records: Vec<_> = chunk
-                                .iter()
-                                .map(|(sender, root_id, secret)| MsgSecretBatchRow {
+                            crate::upsert_queries::UpsertMsgSecretBatch {
+                                device_id,
+                                rows: crate::upsert_queries::SecretRows::Wasa {
                                     chat: &bot_jid,
-                                    sender,
-                                    msg_id: root_id,
-                                    secret: secret.as_bytes(),
-                                    device_id,
-                                    expires_at: 0,
-                                    message_ts: now,
-                                })
-                                .collect();
-                            upsert_msg_secret_rows(conn, &records)?;
+                                    entries: chunk,
+                                    timestamp: &now,
+                                },
+                            }
+                            .execute(conn)?;
                         }
 
                         let history_json = serde_json::to_string(&new_state.history)
@@ -6336,51 +6319,6 @@ impl MsgSecretStore for SqliteStore {
         })
         .await
     }
-}
-
-#[derive(diesel::Insertable)]
-#[diesel(table_name = msg_secrets, treat_none_as_default_value = false)]
-struct MsgSecretBatchRow<'a> {
-    chat: &'a str,
-    sender: &'a str,
-    msg_id: &'a str,
-    secret: &'a [u8],
-    device_id: i32,
-    expires_at: i64,
-    message_ts: i64,
-}
-
-#[inline(never)]
-fn upsert_msg_secret_rows(
-    conn: &mut SqliteConnection,
-    records: &[MsgSecretBatchRow<'_>],
-) -> QueryResult<usize> {
-    diesel::insert_into(msg_secrets::table)
-        .values(records)
-        .on_conflict((
-            msg_secrets::chat,
-            msg_secrets::sender,
-            msg_secrets::msg_id,
-            msg_secrets::device_id,
-        ))
-        .do_update()
-        .set((
-            msg_secrets::secret.eq(excluded(msg_secrets::secret)),
-            // Keep the later deadline; 0 (never) wins. Mirrors
-            // merge_msg_secret_expiry so a redelivery or edit
-            // re-persist never shortens an existing window.
-            msg_secrets::expires_at.eq(diesel::dsl::sql::<diesel::sql_types::BigInt>(
-                "CASE WHEN msg_secrets.expires_at = 0 \
-                                     OR excluded.expires_at = 0 THEN 0 \
-                                     ELSE MAX(msg_secrets.expires_at, excluded.expires_at) END",
-            )),
-            // Parent event time is immutable; keep the known
-            // (non-zero / later) value across redeliveries.
-            msg_secrets::message_ts.eq(diesel::dsl::sql::<diesel::sql_types::BigInt>(
-                "MAX(msg_secrets.message_ts, excluded.message_ts)",
-            )),
-        ))
-        .execute(conn)
 }
 
 type WasaRootRow = (
