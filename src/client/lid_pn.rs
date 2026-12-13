@@ -1522,9 +1522,17 @@ impl Client {
 
             // PN wins on conflict — mirrors whatsmeow's `MigratePNToLID`
             // (`ON CONFLICT DO UPDATE SET session=excluded.session`).
-            match self.signal_cache.get_session(&pn_proto, backend).await {
-                Ok(Some(session)) => {
+            match self.signal_cache.checkout_session(&pn_proto, backend).await {
+                Ok((Some(session), checkout)) => {
                     if !self.cold_lid_scope_valid(scope) {
+                        // Return ownership untouched. Dropping the record
+                        // alone would strand the CheckedOut marker and
+                        // make the PN session unusable for later sends.
+                        // Restore is synchronous and token-checked, and
+                        // queues itself when the cache lock is contended.
+                        let _ = self
+                            .signal_cache
+                            .restore_session_from_checkout(&pn_proto, session, checkout, true);
                         return outcome;
                     }
                     outcome.total += 1;
@@ -1537,7 +1545,10 @@ impl Client {
                         lid_jid.observe()
                     );
                 }
-                Ok(None) => {}
+                Ok((None, checkout)) => {
+                    self.signal_cache
+                        .cancel_session_checkout(&pn_proto, checkout);
+                }
                 Err(error) => {
                     outcome.total += 1;
                     outcome.skipped += 1;
@@ -1607,6 +1618,9 @@ impl Client {
                                     self.signal_cache
                                         .put_identity(&lid_proto, &identity_data)
                                         .await;
+                                }
+                                if !self.cold_lid_scope_valid(scope) {
+                                    return outcome;
                                 }
                                 // Divergent or unproven aliases retain primary retirement.
                                 self.signal_cache.delete_identity(&pn_proto).await;

@@ -2116,22 +2116,19 @@ impl Client {
                 if !self.cold_lid_scope_valid(scope) {
                     return;
                 }
-                if let Err(e) = backend.update_device_list(record.clone()).await {
-                    // The backend row may have changed even on error, so the
-                    // change is recorded before the early return; the success
-                    // path records once via the fused cache insert below.
-                    self.device_topology.record_registry(&guard, [pn, lid]);
-                    warn!("Failed to migrate device registry to LID: {}", e);
-                    return;
-                }
-
-                if !self.cold_lid_scope_valid(scope) {
-                    // The backend row already changed, so record that
-                    // topology change even though the cache insert is
-                    // suppressed. Skipping the bump would let memos
-                    // keyed to the old generation keep serving the
-                    // pre-migration registry state.
-                    self.device_topology.record_registry(&guard, [pn, lid]);
+                let update_failed = backend.update_device_list(record.clone()).await.is_err();
+                if update_failed || !self.cold_lid_scope_valid(scope) {
+                    // The backend row may have changed, so evict both
+                    // cached aliases before returning. Batch
+                    // invalidation records the topology change itself,
+                    // and durable PN and LID rows stay in place for the
+                    // next lookup to reload.
+                    self.device_registry_cache
+                        .invalidate_batch(&guard, &[pn, lid])
+                        .await;
+                    if update_failed {
+                        warn!("Failed to migrate device registry to LID");
+                    }
                     return;
                 }
                 self.device_registry_cache

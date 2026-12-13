@@ -1382,7 +1382,9 @@ async fn delayed_migration_stops_at_mutation_point_after_account_move() {
 /// connection retires: the admitted backend write stands, so the
 /// topology change must still be recorded even though the scope check
 /// stops the cache insert. Without the bump, memos keyed to the old
-/// generation keep serving the pre-migration registry state.
+/// generation keep serving the pre-migration registry state. The stale
+/// cached aliases must also be evicted so the next cache-first lookup
+/// reloads the durable rows instead of serving the older rosters.
 #[tokio::test]
 async fn registry_migration_records_topology_when_retired_after_backend_update() {
     use crate::store::release::tests::ProbeBackend;
@@ -1400,6 +1402,34 @@ async fn registry_migration_records_topology_when_retired_after_backend_update()
     let arm_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
     probe.gate_enabled = Some(arm_gate.clone());
     let (client, transport, peer_pn) = pn_recipient_client_on_backend(Arc::new(probe)).await;
+    // Seed the winner/loser pair the migration arbitrates between: a
+    // newer PN roster in the backend (with companion 7) that the cache
+    // has not seen, and an older visible LID roster in cache+backend.
+    let peer_lid: Jid = format!("{PEER_LID}@lid").parse().unwrap();
+    let now = wacore::time::now_secs();
+    raw.update_device_list(wacore::store::traits::DeviceListRecord {
+        user: Arc::from(PEER_PN),
+        devices: [
+            wacore::store::traits::DeviceInfo::new(0, None),
+            wacore::store::traits::DeviceInfo::new(7, None),
+        ]
+        .into(),
+        timestamp: now + 100,
+        phash: None,
+        raw_id: None,
+    })
+    .await
+    .unwrap();
+    client
+        .update_device_list(wacore::store::traits::DeviceListRecord {
+            user: Arc::from(PEER_LID),
+            devices: [wacore::store::traits::DeviceInfo::new(0, None)].into(),
+            timestamp: now - 100,
+            phash: None,
+            raw_id: None,
+        })
+        .await
+        .unwrap();
     arm_gate.store(true, std::sync::atomic::Ordering::Release);
 
     let send1 = spawn_public_send(&client, peer_pn.clone(), "LID_TOPO_1");
@@ -1430,14 +1460,44 @@ async fn registry_migration_records_topology_when_retired_after_backend_update()
         ),
         "send must stop stale after retirement, got {first:?}"
     );
+    let lid_row = raw
+        .get_devices(PEER_LID)
+        .await
+        .unwrap()
+        .expect("the admitted backend update stands");
     assert!(
-        raw.get_devices(PEER_LID).await.unwrap().is_some(),
-        "the admitted backend update stands"
+        lid_row.devices.iter().any(|device| device.device_id() == 7),
+        "persisted LID row carries the newer PN roster"
+    );
+    let pn_row = raw
+        .get_devices(PEER_PN)
+        .await
+        .unwrap()
+        .expect("durable PN row is retained");
+    assert!(
+        pn_row.devices.iter().any(|device| device.device_id() == 7),
+        "the stale stop must not delete the durable PN row"
     );
     assert_ne!(
         client.device_topology.current(),
         topology_before,
         "the admitted backend write must still record its topology change"
+    );
+    let lid_devices = client
+        .get_devices_from_registry(&peer_lid)
+        .await
+        .expect("LID registry lookup");
+    assert!(
+        lid_devices.contains(&peer_lid.with_device(7)),
+        "next LID lookup must see the newer roster, got {lid_devices:?}"
+    );
+    let pn_devices = client
+        .get_devices_from_registry(&peer_pn)
+        .await
+        .expect("PN registry lookup");
+    assert!(
+        pn_devices.contains(&peer_pn.with_device(7)),
+        "next PN lookup must see the newer durable roster, got {pn_devices:?}"
     );
 }
 
@@ -1625,5 +1685,360 @@ async fn session_identity_migration_stops_when_retired_during_lid_read() {
             .unwrap()
             .is_none(),
         "no LID identity may be written after retirement"
+    );
+}
+
+/// Session migration parked inside its checkout backend read, then the
+/// connection retires: the stale return must restore the checkout so a
+/// later PN checkout succeeds with the original record and no LID
+/// session is written. The probe `has_session` read is failed first so
+/// it cannot warm the cache and bypass the gated checkout read; the
+/// failure flag flips while the checkout read is parked.
+#[tokio::test]
+async fn session_checkout_restored_when_retired_before_put() {
+    use crate::store::release::tests::ProbeBackend;
+
+    // Donor session bytes, persisted so the target client starts with a
+    // cold session cache and its checkout really reads the backend.
+    let donor = pn_recipient_client(true).await.0;
+    let donor_backend = donor.persistence_manager.backend();
+    donor
+        .signal_cache
+        .flush(donor_backend.as_ref())
+        .await
+        .unwrap();
+    let peer_pn: Jid = format!("{PEER_PN}@s.whatsapp.net").parse().unwrap();
+    let peer_lid: Jid = format!("{PEER_LID}@lid").parse().unwrap();
+    let pn_addr = peer_pn.to_protocol_address();
+    let lid_addr = peer_lid.to_protocol_address();
+    let stored = donor_backend
+        .get_session(pn_addr.as_str())
+        .await
+        .unwrap()
+        .expect("donor session persisted");
+
+    let (mut probe, _) = ProbeBackend::new();
+    let raw = probe.backend.clone();
+    raw.put_session(pn_addr.as_str(), &stored).await.unwrap();
+    let (release, gate) = async_channel::unbounded();
+    let (entered, arrived) = async_channel::unbounded();
+    probe.gate_method = "get_session";
+    probe.gate = Some(gate);
+    probe.entered = Some(entered);
+    let fail_reads = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    probe.fail_before_method = Some(("get_session", fail_reads.clone()));
+    let arm_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    probe.gate_enabled = Some(arm_gate.clone());
+    let (client, transport) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let own_pn: Jid = format!("{OWN_PN}@s.whatsapp.net").parse().unwrap();
+    let own_lid: Jid = format!("{OWN_LID}@lid").parse().unwrap();
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(own_pn.clone())))
+        .await;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(own_lid)))
+        .await;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetAccount(Some(peer_test_account_proto())))
+        .await;
+    for user in [Arc::from(PEER_PN), Arc::from(OWN_PN)] {
+        client
+            .update_device_list(wacore::store::traits::DeviceListRecord {
+                user,
+                devices: [wacore::store::traits::DeviceInfo::new(0, None)].into(),
+                timestamp: wacore::time::now_secs(),
+                phash: None,
+                raw_id: None,
+            })
+            .await
+            .unwrap();
+    }
+    client.enter_live_mode_for_tests();
+    arm_gate.store(true, std::sync::atomic::Ordering::Release);
+
+    let send1 = spawn_public_send(&client, peer_pn.clone(), "LID_CO_1");
+    let leader_query = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &leader_query,
+        &lid_answer(&leader_query, &peer_pn, Some(PEER_LID)),
+    )
+    .await;
+    // First park: the discovery probe read, which fails after release
+    // and therefore cannot warm the cache for the checkout.
+    tokio::time::timeout(std::time::Duration::from_secs(5), arrived.recv())
+        .await
+        .expect("probe read must park")
+        .unwrap();
+    release.send(()).await.unwrap();
+    // Second park: the checkout read itself.
+    tokio::time::timeout(std::time::Duration::from_secs(5), arrived.recv())
+        .await
+        .expect("checkout read must park")
+        .unwrap();
+    fail_reads.store(false, std::sync::atomic::Ordering::Release);
+    arm_gate.store(false, std::sync::atomic::Ordering::Release);
+    client.notify_connection_shutdown();
+    release.send(()).await.unwrap();
+
+    let first = finish_send(send1).await;
+    assert!(
+        matches!(
+            first,
+            Err(SendError::Client(ClientError::StaleConnectionGeneration))
+        ),
+        "send must stop stale after retirement, got {first:?}"
+    );
+    let backend = client.persistence_manager.backend();
+    let (record, checkout) = client
+        .signal_cache
+        .checkout_session(&pn_addr, backend.as_ref())
+        .await
+        .expect("PN session must be checkoutable again after the stale return");
+    let record = record.expect("original PN session record");
+    assert_eq!(record.serialize().unwrap(), stored.to_vec());
+    assert!(
+        raw.get_session(lid_addr.as_str()).await.unwrap().is_none(),
+        "no LID session may be written after retirement"
+    );
+    let _ = client
+        .signal_cache
+        .restore_session_from_checkout(&pn_addr, record, checkout, true);
+    drop(donor);
+}
+
+/// Seed the migration winner/loser pair: a newer PN roster ([0, 7]) in
+/// the backend only, and an older LID roster ([0]) visible in cache.
+async fn seed_registry_winner_loser(
+    client: &Arc<Client>,
+    raw: &Arc<dyn wacore::store::traits::Backend>,
+) {
+    let now = wacore::time::now_secs();
+    raw.update_device_list(wacore::store::traits::DeviceListRecord {
+        user: Arc::from(PEER_PN),
+        devices: [
+            wacore::store::traits::DeviceInfo::new(0, None),
+            wacore::store::traits::DeviceInfo::new(7, None),
+        ]
+        .into(),
+        timestamp: now + 100,
+        phash: None,
+        raw_id: None,
+    })
+    .await
+    .unwrap();
+    let older_lid = wacore::store::traits::DeviceListRecord {
+        user: Arc::from(PEER_LID),
+        devices: [wacore::store::traits::DeviceInfo::new(0, None)].into(),
+        timestamp: now - 100,
+        phash: None,
+        raw_id: None,
+    };
+    raw.update_device_list(older_lid.clone()).await.unwrap();
+    let guard = client.device_topology.lock_registry().await;
+    client
+        .device_registry_cache
+        .insert(
+            &guard,
+            Arc::clone(&older_lid.user),
+            Arc::new(older_lid),
+            [PEER_LID, PEER_PN],
+        )
+        .await;
+}
+
+/// Success control for the winner/loser seeding: no retirement, the
+/// migration installs the newer roster under the LID and deletes the
+/// PN row, and lookups see companion 7.
+#[tokio::test]
+async fn registry_migration_success_installs_newer_roster_and_deletes_pn() {
+    let (client, _transport, _peer_pn) = pn_recipient_client(true).await;
+    let peer_lid: Jid = format!("{PEER_LID}@lid").parse().unwrap();
+    let raw = client.persistence_manager.backend();
+    seed_registry_winner_loser(&client, &raw).await;
+
+    client
+        .add_lid_pn_mapping(
+            PEER_LID,
+            PEER_PN,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    assert!(
+        raw.get_devices(PEER_PN).await.unwrap().is_none(),
+        "successful migration deletes the PN row"
+    );
+    let lid_devices = client
+        .get_devices_from_registry(&peer_lid)
+        .await
+        .expect("LID registry lookup");
+    assert!(lid_devices.contains(&peer_lid.with_device(7)));
+}
+
+/// Pre-admission control: retirement lands before the migration write,
+/// while it is parked on the first backend read. No LID write happens,
+/// the durable PN roster stays intact, and the cached older LID roster
+/// remains the correct answer.
+#[tokio::test]
+async fn registry_migration_retired_before_update_writes_nothing() {
+    use crate::store::release::tests::ProbeBackend;
+
+    let (mut probe, _) = ProbeBackend::new();
+    let raw = probe.backend.clone();
+    let (release, gate) = async_channel::unbounded();
+    let (entered, arrived) = async_channel::unbounded();
+    probe.gate_method = "get_devices";
+    probe.gate_once = true;
+    probe.gate = Some(gate);
+    probe.entered = Some(entered);
+    let arm_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    probe.gate_enabled = Some(arm_gate.clone());
+    let (client, transport, peer_pn) = pn_recipient_client_on_backend(Arc::new(probe)).await;
+    let peer_lid: Jid = format!("{PEER_LID}@lid").parse().unwrap();
+    seed_registry_winner_loser(&client, &raw).await;
+    arm_gate.store(true, std::sync::atomic::Ordering::Release);
+
+    let send1 = spawn_public_send(&client, peer_pn.clone(), "LID_REG_PRE");
+    let leader_query = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &leader_query,
+        &lid_answer(&leader_query, &peer_pn, Some(PEER_LID)),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), arrived.recv())
+        .await
+        .expect("registry migration must reach the parked read")
+        .unwrap();
+
+    client.notify_connection_shutdown();
+    release.send(()).await.unwrap();
+
+    let first = finish_send(send1).await;
+    assert!(
+        matches!(
+            first,
+            Err(SendError::Client(ClientError::StaleConnectionGeneration))
+        ),
+        "send must stop stale after retirement, got {first:?}"
+    );
+    let lid_row = raw
+        .get_devices(PEER_LID)
+        .await
+        .unwrap()
+        .expect("older LID row remains");
+    assert!(
+        !lid_row.devices.iter().any(|device| device.device_id() == 7),
+        "no LID write may land after pre-admission retirement"
+    );
+    let pn_row = raw
+        .get_devices(PEER_PN)
+        .await
+        .unwrap()
+        .expect("durable PN row remains");
+    assert!(pn_row.devices.iter().any(|device| device.device_id() == 7));
+    let lid_devices = client
+        .get_devices_from_registry(&peer_lid)
+        .await
+        .expect("LID registry lookup");
+    assert!(
+        !lid_devices.contains(&peer_lid.with_device(7)),
+        "cached older LID roster is still correct when nothing was written"
+    );
+}
+
+/// After-commit failure branch: the backend update lands but reports
+/// an error. Both cached aliases must be evicted so the next lookup
+/// reloads the committed durable rows instead of the older rosters.
+#[tokio::test]
+async fn registry_migration_after_commit_failure_evicts_stale_cache() {
+    use crate::store::release::tests::ProbeBackend;
+
+    let (mut probe, _) = ProbeBackend::new();
+    let raw = probe.backend.clone();
+    // Preset before setup: seeding below writes device rows through
+    // the raw backend and direct cache inserts, never through the
+    // gated update method.
+    probe.fail_after_method = Some("update_device_list");
+    let (client, _transport) =
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let own_pn: Jid = format!("{OWN_PN}@s.whatsapp.net").parse().unwrap();
+    let own_lid: Jid = format!("{OWN_LID}@lid").parse().unwrap();
+    let peer_pn: Jid = format!("{PEER_PN}@s.whatsapp.net").parse().unwrap();
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(own_pn.clone())))
+        .await;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(own_lid)))
+        .await;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetAccount(Some(peer_test_account_proto())))
+        .await;
+    {
+        let guard = client.device_topology.lock_registry().await;
+        for user in [Arc::from(PEER_PN), Arc::from(OWN_PN)] {
+            let record = wacore::store::traits::DeviceListRecord {
+                user: Arc::clone(&user),
+                devices: [wacore::store::traits::DeviceInfo::new(0, None)].into(),
+                timestamp: wacore::time::now_secs(),
+                phash: None,
+                raw_id: None,
+            };
+            raw.update_device_list(record.clone()).await.unwrap();
+            client
+                .device_registry_cache
+                .insert(&guard, user, Arc::new(record), [PEER_PN, PEER_LID])
+                .await;
+        }
+    }
+    client.enter_live_mode_for_tests();
+    crate::test_utils::seed_peer_session(&client, &peer_pn).await;
+    let peer_lid: Jid = format!("{PEER_LID}@lid").parse().unwrap();
+    seed_registry_winner_loser(&client, &raw).await;
+
+    // Drive the migration through the plain durable learn. Its worker
+    // swallows the migration backend error, so the learn still succeeds.
+    client
+        .add_lid_pn_mapping(
+            PEER_LID,
+            PEER_PN,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    let lid_row = raw
+        .get_devices(PEER_LID)
+        .await
+        .unwrap()
+        .expect("committed LID row");
+    assert!(
+        lid_row.devices.iter().any(|device| device.device_id() == 7),
+        "the after-commit write landed in the backend"
+    );
+    let lid_devices = client
+        .get_devices_from_registry(&peer_lid)
+        .await
+        .expect("LID registry lookup");
+    assert!(
+        lid_devices.contains(&peer_lid.with_device(7)),
+        "next LID lookup must reload the committed roster, got {lid_devices:?}"
+    );
+    let pn_devices = client
+        .get_devices_from_registry(&peer_pn)
+        .await
+        .expect("PN registry lookup");
+    assert!(
+        pn_devices.contains(&peer_pn.with_device(7)),
+        "next PN lookup must reload the durable roster, got {pn_devices:?}"
     );
 }
