@@ -46,6 +46,25 @@ const STANZA_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 /// so a stanza racing that decision loses the CAS instead of being ignored.
 const INACTIVE_CLAIMED: u64 = u64::MAX;
 
+/// Mirrors `WAWebOfflineResumeConst.OFFLINE_PREVIEW_PERIOD_MS`, measured on
+/// the monotonic clock from the first preview and never sliding.
+const PREVIEW_ACCUMULATE_WINDOW: Duration = Duration::from_millis(1_000);
+
+/// What one preview did to the announcement of its generation.
+/// `schedule_continuation` marks that this repeat revived an exhausted
+/// drain and already marked one continuation pending for the caller to spawn.
+pub(crate) enum PreviewNote {
+    Started {
+        announced: usize,
+    },
+    Accumulated {
+        announced: usize,
+        schedule_continuation: bool,
+    },
+    RejectedLate,
+    Stale,
+}
+
 #[derive(Default)]
 pub(crate) struct OfflineBatchCoordinator {
     armed: AtomicBool,
@@ -61,11 +80,12 @@ impl OfflineBatchCoordinator {
     }
 
     pub fn reset(&self) {
-        // Disarm first: readers stop minting guards before the object they
-        // would count on is gone. Guards already minted keep their own `Arc`
-        // and settle the retired object, where nobody reads them any more.
+        // Disarm and retire under the slot lock. A claim either lands wholly
+        // before this and is cleared, or finds nothing after it. Minted
+        // guards keep their own `Arc` and settle the retired object.
+        let mut slot = self.pacing.lock().unwrap_or_else(|p| p.into_inner());
         self.armed.store(false, Ordering::Release);
-        *self.pacing.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *slot = None;
     }
 
     /// Disarm and report whether this call is the one that did it. The
@@ -100,19 +120,131 @@ impl OfflineBatchCoordinator {
     }
 
     /// Arm the resume for `generation` and hand back the channel its parked
-    /// requests are released on, for the one task that sends them.
+    /// requests are released on, for the one task that sends them. Test
+    /// fixtures only: production previews go through `note_preview` and
+    /// `claim_first_batch`.
+    #[cfg(test)]
     fn arm(&self, generation: u64, total: usize) -> async_channel::Receiver<()> {
-        let (pacing, released) = Pacing::new(generation, total);
-        let pacing = Arc::new(pacing);
+        let pacing = Arc::new(Pacing::new(generation, total));
         // The first request is booked with the arm: the primer that follows is
         // part of the batch it announces.
         pacing.book_first();
         // Set inner state first; `armed` is published last so readers that
         // observe armed=true also see the matching generation, pacing and
         // inflight.
-        *self.pacing.lock().unwrap_or_else(|p| p.into_inner()) = Some(pacing);
+        {
+            let mut slot = self.pacing.lock().unwrap_or_else(|p| p.into_inner());
+            *slot = Some(pacing.clone());
+            self.armed.store(true, Ordering::Release);
+        }
+        pacing
+            .take_receiver()
+            .expect("arm hands out the release channel exactly once")
+    }
+
+    /// Record one preview against its generation announcement. The first
+    /// preview creates pacing unbooked and unarmed. A repeat inside the
+    /// monotonic window adds its count. A later repeat adds nothing. Either
+    /// repeat shifts the inactivity window. Older generations are stale.
+    pub(crate) fn note_preview(
+        &self,
+        generation: u64,
+        total: usize,
+        now: wacore::time::Instant,
+    ) -> PreviewNote {
+        let mut slot = self.pacing.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pacing) = slot.as_ref() {
+            if pacing.generation > generation {
+                return PreviewNote::Stale;
+            }
+            if pacing.generation == generation {
+                let pacing = Arc::clone(pacing);
+                let note = {
+                    let mut state = pacing.state();
+                    let first = *state.first_preview.get_or_insert(now);
+                    if now.saturating_duration_since(first) < PREVIEW_ACCUMULATE_WINDOW {
+                        // Revive an exhausted drain in the transition that
+                        // adds the count. Restore the spent election slot
+                        // and mark one continuation pending, unless a
+                        // debounce is already pending to book the addition.
+                        let revives = state.unbooked == 0 && state.first_booked && total > 0;
+                        state.announced_total = state.announced_total.saturating_add(total);
+                        state.unbooked = state.unbooked.saturating_add(total);
+                        let mut schedule_continuation = false;
+                        if revives {
+                            let _ = pacing.prev_batch_inflight.compare_exchange(
+                                false,
+                                true,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                            if !state.continuation_pending {
+                                state.continuation_pending = true;
+                                schedule_continuation = true;
+                            }
+                        }
+                        PreviewNote::Accumulated {
+                            announced: state.announced_total,
+                            schedule_continuation,
+                        }
+                    } else {
+                        PreviewNote::RejectedLate
+                    }
+                };
+                pacing.note_stanza_activity();
+                return note;
+            }
+        }
+        // A newer generation than the pacing in place, or none at all. Disarm
+        // before replacing the slot so no reader can see the new pacing
+        // through the old generation's armed flag.
+        self.armed.store(false, Ordering::Release);
+        let pacing = Arc::new(Pacing::new(generation, total));
+        pacing.state().first_preview = Some(now);
+        *slot = Some(pacing);
+        PreviewNote::Started { announced: total }
+    }
+
+    /// Shift the inactivity window for a preview that adds no count, and
+    /// report whether this generation has pacing to shift. A zero preview on
+    /// a generation with none is the server announcing an empty backlog.
+    pub(crate) fn note_preview_activity(&self, generation: u64) -> bool {
+        let pacing = {
+            let slot = self.pacing.lock().unwrap_or_else(|p| p.into_inner());
+            slot.as_ref()
+                .filter(|pacing| pacing.generation == generation)
+                .cloned()
+        };
+        match pacing {
+            Some(pacing) => {
+                pacing.note_stanza_activity();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Book the first batch of an already-noted `generation`, or `None` when
+    /// nothing was noted for it, a newer generation owns the slot, a reset
+    /// retired it, or it is already booked. Never creates pacing. The armed
+    /// flag is published under the slot lock.
+    fn claim_first_batch(&self, generation: u64) -> Option<async_channel::Receiver<()>> {
+        let slot = self.pacing.lock().unwrap_or_else(|p| p.into_inner());
+        let pacing = slot
+            .as_ref()
+            .filter(|pacing| pacing.generation == generation)?
+            .clone();
+        {
+            let mut state = pacing.state();
+            if state.first_booked {
+                return None;
+            }
+            state.book();
+            state.first_booked = true;
+        }
         self.armed.store(true, Ordering::Release);
-        released
+        drop(slot);
+        pacing.take_receiver()
     }
 
     fn is_armed_for(&self, generation: u64) -> bool {
@@ -207,6 +339,24 @@ impl OfflineBatchCoordinator {
         self.test_pacing()
             .is_some_and(|pacing| pacing.state().deferred)
     }
+
+    #[cfg(test)]
+    pub(crate) fn unbooked(&self) -> usize {
+        self.test_pacing()
+            .map_or(0, |pacing| pacing.state().unbooked)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn announced_total(&self) -> usize {
+        self.test_pacing()
+            .map_or(0, |pacing| pacing.state().announced_total)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn continuation_pending(&self) -> bool {
+        self.test_pacing()
+            .is_some_and(|pacing| pacing.state().continuation_pending)
+    }
 }
 
 /// Backlog pacing for one connection generation (S2-S4).
@@ -228,6 +378,11 @@ pub(crate) struct Pacing {
     /// timeout fire within [timeout, 2 * timeout) after the last activity.
     stanza_activity: AtomicU64,
     state: std::sync::Mutex<PacingState>,
+    /// The release channel's receiver, held here from creation until the
+    /// first-batch claim hands it to the sender task. Creating the pacing in
+    /// `note_preview`, before that claim, must not drop it: a closed channel
+    /// would lose every parked release.
+    start_receiver: std::sync::Mutex<Option<async_channel::Receiver<()>>>,
     /// One message per released request, for the generation's sender task.
     /// A channel rather than a client handle: whoever settles a finish (a lane
     /// worker, a queue being torn down) only signals, and a queued message
@@ -244,11 +399,28 @@ struct PacingState {
     /// Preview stanzas no request has booked yet. Booking moves one batch from
     /// here to `outstanding`, so no request asks for more than was announced.
     unbooked: usize,
+    /// Everything every accepted preview announced, booked or not. Booking
+    /// moves stanzas out of `unbooked` and finishing settles them out of
+    /// `outstanding`, so neither of those still holds the announcement once
+    /// work has moved.
+    announced_total: usize,
+    /// Monotonic time of the first preview, origin of the accumulation
+    /// window. Set once by the creating note. Monotonic so a wall adjustment
+    /// cannot extend the window.
+    first_preview: Option<wacore::time::Instant>,
+    /// The first batch has been booked. Set in the same transition that books
+    /// it, so no second claim can book, or send, another.
+    first_booked: bool,
     /// Offline work admitted locally, as opposed to silence from the server.
     admitted: usize,
     /// A continuation the gate had to park, owed to the finish that brings
     /// `outstanding` back to one batch.
     deferred: bool,
+    /// A debounced continuation task is already scheduled and has not yet
+    /// taken its reserve decision. Marked in the same transition that elects
+    /// the task, cleared in the transition that reserves, so an arrival and
+    /// a reviving preview cannot each spawn a competing debounce.
+    continuation_pending: bool,
 }
 
 enum Work {
@@ -309,21 +481,32 @@ impl Pacing {
         self.prev_batch_inflight.store(true, Ordering::Release);
     }
 
-    fn new(generation: u64, total: usize) -> (Self, async_channel::Receiver<()>) {
+    fn new(generation: u64, total: usize) -> Self {
         // Unbounded: every release books its own request, so two releases
         // must never coalesce into one send.
         let (released, receiver) = async_channel::unbounded();
-        let pacing = Self {
+        Self {
             generation,
             stanza_activity: AtomicU64::new(0),
             prev_batch_inflight: AtomicBool::new(true),
             state: std::sync::Mutex::new(PacingState {
                 unbooked: total,
+                announced_total: total,
                 ..PacingState::default()
             }),
+            start_receiver: std::sync::Mutex::new(Some(receiver)),
             released,
-        };
-        (pacing, receiver)
+        }
+    }
+
+    /// Hand the release channel to its one sender task. `None` once handed
+    /// out, which is also what stops a second claim from spawning a second
+    /// sender for the same generation.
+    fn take_receiver(&self) -> Option<async_channel::Receiver<()>> {
+        self.start_receiver
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
     }
 
     /// Hand a request a finish released to the sender task. A closed channel
@@ -344,14 +527,35 @@ impl Pacing {
     }
 
     /// The first request of a drain, booked with the arm.
+    #[cfg(test)]
     fn book_first(&self) {
-        self.state().book();
+        let mut state = self.state();
+        if !state.first_booked {
+            state.first_booked = true;
+            state.book();
+        }
     }
 
     /// Decide one continuation: check the gate and book the request as one
-    /// transition, so a request is never sent unreserved.
+    /// transition, so a request is never sent unreserved. Test fixtures use
+    /// it directly. Production debounced tasks take `reserve_after_debounce`.
+    #[cfg(test)]
     fn reserve(&self) -> Reservation {
         let mut state = self.state();
+        self.reserve_locked(&mut state)
+    }
+
+    /// The reserve decision a debounced continuation takes when it wakes.
+    /// Clearing the pending mark and reserving are one transition, so a
+    /// preview revival either lands before it and is booked by this task, or
+    /// after it and marks the next task itself.
+    fn reserve_after_debounce(&self) -> Reservation {
+        let mut state = self.state();
+        state.continuation_pending = false;
+        self.reserve_locked(&mut state)
+    }
+
+    fn reserve_locked(&self, state: &mut PacingState) -> Reservation {
         if state.unbooked == 0 {
             return Reservation::Exhausted;
         }
@@ -362,6 +566,22 @@ impl Pacing {
         state.book();
         self.note_stanza_activity();
         Reservation::Request
+    }
+
+    /// Mark one debounced continuation scheduled, or report that one already
+    /// is. The marker and the election that spawns the task are one
+    /// transition under the state lock.
+    fn try_mark_continuation_pending(&self) -> bool {
+        let mut state = self.state();
+        if state.continuation_pending {
+            return false;
+        }
+        state.continuation_pending = true;
+        true
+    }
+
+    fn clear_continuation_pending(&self) {
+        self.state().continuation_pending = false;
     }
 
     fn track(self: Arc<Self>, work: Work) -> OfflinePendingGuard {
@@ -467,23 +687,81 @@ pub(crate) fn build_offline_batch_request(count: u32) -> Node {
         .build()
 }
 
-/// Called from `IbHandler` on `<ib><offline_preview count="N"/>` with N > 0.
-#[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.offline_first_batch", level = "debug", skip_all, fields(total = total)))]
-pub(crate) async fn send_first_batch(client: Arc<Client>, total: usize) {
-    let generation = client.connection_generation.load(Ordering::Acquire);
-    let released = client.offline_batch.arm(generation, total);
-    spawn_release_sender(Arc::clone(&client), generation, released);
+/// Claim the first batch and, only for the winning claim, start the release
+/// sender and watchdog. Synchronous, so the send decision settles where the
+/// preview was handled.
+fn arm_preview(client: &Arc<Client>, generation: u64, total: usize) -> bool {
+    let Some(released) = client.offline_batch.claim_first_batch(generation) else {
+        return false;
+    };
+    spawn_release_sender(Arc::clone(client), generation, released);
     log::info!(
         target: "Client/OfflineResume",
         "Resume armed: total={}, requesting first batch of {}",
         total,
         BATCH_SIZE,
     );
-    spawn_inactivity_watchdog(Arc::clone(&client), generation, STANZA_INACTIVITY_TIMEOUT);
-    // arm() already published prev_batch_inflight=true. Do NOT republish after
-    // the await: an arrival (primer) processed concurrently with this send may
-    // have legitimately won the CAS already, and republishing would let a
-    // second arrival win again and schedule a duplicate continuation.
+    spawn_inactivity_watchdog(Arc::clone(client), generation, STANZA_INACTIVITY_TIMEOUT);
+    true
+}
+
+/// Whether a first batch claimed for `generation` may still leave. Checked
+/// when the detached send task runs, so a task delayed past a reconnect, a
+/// reset, or the offline end marker sends nothing on the connection that
+/// replaced its own.
+fn first_batch_allowed(client: &Client, generation: u64) -> bool {
+    client.connection_generation.load(Ordering::Acquire) == generation
+        && client.offline_batch.is_armed_for(generation)
+        && !completion_started(client, generation)
+}
+
+/// Whether completion of `generation` has started, published or still in
+/// its finisher. The finish stamp holds `generation + 1` from the moment the
+/// finisher is claimed, well before `offline_sync_completed` flips after
+/// the tail commit, so checking only the flag would admit a preview into a
+/// drain that is already ending.
+pub(crate) fn completion_started(client: &Client, generation: u64) -> bool {
+    client.offline_sync_completed.load(Ordering::Acquire)
+        || client.offline_sync_finish_started.load(Ordering::Acquire) > generation
+}
+
+/// Called from `IbHandler` on `<ib><offline_preview count="N"/>` with N > 0.
+/// Claims already-noted pacing synchronously and spawns only the send. The
+/// second preview finds the batch booked and claims nothing.
+pub(crate) fn spawn_first_batch(client: Arc<Client>, generation: u64, total: usize) {
+    if completion_started(&client, generation) {
+        return;
+    }
+    if !arm_preview(&client, generation, total) {
+        return;
+    }
+    let runtime = client.runtime.clone();
+    runtime
+        .spawn(Box::pin(async move {
+            if !first_batch_allowed(&client, generation) {
+                return;
+            }
+            let _ = send_batch(&client, BATCH_SIZE).await;
+        }))
+        .detach();
+}
+
+/// The same claim as `spawn_first_batch`, awaited inline. Test fixtures use
+/// it to put a client in the armed state without a socket round trip.
+#[cfg(test)]
+pub(crate) async fn send_first_batch(client: Arc<Client>, total: usize) {
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    // Fixtures reach the claim without the read loop tracker, so note first.
+    let _ = client
+        .offline_batch
+        .note_preview(generation, total, client.runtime.monotonic_time());
+    if !arm_preview(&client, generation, total) {
+        return;
+    }
+    // The claim already published prev_batch_inflight=true. Do NOT republish
+    // after the await: an arrival (primer) processed concurrently with this
+    // send may have legitimately won the CAS already, and republishing would
+    // let a second arrival win again and schedule a duplicate continuation.
     let _ = send_batch(&client, BATCH_SIZE).await;
 }
 
@@ -598,17 +876,37 @@ async fn send_batch(client: &Client, count: u32) -> Result<(), ()> {
 }
 
 fn schedule_continuation(client: Arc<Client>, generation: u64) {
+    let Some(pacing) = client.offline_batch.current_pacing(generation) else {
+        return;
+    };
+    // One debounced task per generation. Arrivals and reviving previews
+    // mark the same pending flag, so the loser spawns nothing.
+    if !pacing.try_mark_continuation_pending() {
+        return;
+    }
+    spawn_debounce(client, generation);
+}
+
+/// Spawn the debounced continuation task whose pending mark `note_preview`
+/// already set when a preview revived an exhausted drain. The tracker calls
+/// this only for that marked transition.
+pub(crate) fn spawn_scheduled_continuation(client: Arc<Client>, generation: u64) {
+    spawn_debounce(client, generation);
+}
+
+fn spawn_debounce(client: Arc<Client>, generation: u64) {
     let runtime = client.runtime.clone();
     runtime
         .spawn(Box::pin(async move {
             client.runtime.sleep(REQUEST_DEBOUNCE).await;
-            if !continuation_allowed(&client, generation) {
-                return;
-            }
             let Some(pacing) = client.offline_batch.current_pacing(generation) else {
                 return;
             };
-            match pacing.reserve() {
+            if !continuation_allowed(&client, generation) {
+                pacing.clear_continuation_pending();
+                return;
+            }
+            match pacing.reserve_after_debounce() {
                 Reservation::Request => {
                     debug!(
                         target: "Client/OfflineResume",
@@ -633,11 +931,13 @@ fn schedule_continuation(client: Arc<Client>, generation: u64) {
 }
 
 /// What every continuation send starts with: the resume must still be this
-/// connection's, and that connection must still be draining.
+/// connection's, and that connection must still be draining. Completion
+/// counts from its finish stamp, not only from publication, so neither the
+/// debounce wake nor a deferred release sends while the finisher runs.
 fn continuation_allowed(client: &Client, generation: u64) -> bool {
     client.offline_batch.is_armed_for(generation)
         && client.connection_generation.load(Ordering::Acquire) == generation
-        && !client.offline_sync_completed.load(Ordering::Acquire)
+        && !completion_started(client, generation)
         && !client
             .inbound_queues
             .get()
@@ -695,6 +995,10 @@ fn spawn_release_sender(
 mod tests {
     use super::*;
     use std::sync::Barrier;
+
+    fn at(ms: u64) -> wacore::time::Instant {
+        wacore::time::Instant::ZERO + Duration::from_millis(ms)
+    }
 
     async fn gated_client() -> (
         Arc<Client>,
@@ -884,6 +1188,328 @@ mod tests {
         );
     }
 
+    /// The accumulation window mirrors Web's one second from the first
+    /// preview: inside it a repeat adds to the announcement, at the boundary
+    /// it is dropped, and neither repeat can claim another first batch.
+    #[test]
+    fn repeated_previews_accumulate_early_and_stop_at_the_window_boundary() {
+        let coord = OfflineBatchCoordinator::new();
+        assert!(matches!(
+            coord.note_preview(7, 1_000, at(10_000)),
+            PreviewNote::Started { announced: 1_000 }
+        ));
+        let _released = coord
+            .claim_first_batch(7)
+            .expect("the first preview claims the first batch");
+        assert_eq!(coord.outstanding(), 200);
+        assert_eq!(coord.unbooked(), 800);
+
+        assert!(matches!(
+            coord.note_preview(7, 400, at(10_999)),
+            PreviewNote::Accumulated {
+                announced: 1_400,
+                schedule_continuation: false
+            }
+        ));
+        assert_eq!(coord.announced_total(), 1_400);
+        assert_eq!(
+            coord.unbooked(),
+            1_200,
+            "the added count joins the unbooked remainder"
+        );
+        assert_eq!(coord.outstanding(), 200, "nothing is rebooked");
+
+        let activity = coord.stanza_activity();
+        assert!(matches!(
+            coord.note_preview(7, 400, at(11_000)),
+            PreviewNote::RejectedLate
+        ));
+        assert_eq!(coord.announced_total(), 1_400);
+        assert_eq!(coord.unbooked(), 1_200);
+        assert!(
+            coord.stanza_activity() > activity,
+            "a rejected repeat still shifts the inactivity window"
+        );
+        assert!(
+            coord.claim_first_batch(7).is_none(),
+            "no repeat preview claims a second first batch"
+        );
+    }
+
+    /// An exhausted initial booking spends the first-arrival election. A
+    /// repeat preview that adds the first unbooked backlog since then must
+    /// restore eligibility and mark exactly one continuation, without
+    /// claiming a second first batch or rebooking settled work.
+    #[test]
+    fn an_exhausted_drain_revives_when_a_preview_adds_backlog() {
+        let coord = OfflineBatchCoordinator::new();
+        assert!(matches!(
+            coord.note_preview(7, 2, at(1_000)),
+            PreviewNote::Started { announced: 2 }
+        ));
+        assert!(coord.claim_first_batch(7).is_some());
+        assert_eq!(coord.outstanding(), 2);
+        let pacing = coord.current_pacing(7).expect("armed");
+
+        // The first arrival elects the continuation and its debounce finds
+        // nothing unbooked. The election is spent.
+        assert!(pacing.try_claim_first_arrival());
+        assert!(pacing.try_mark_continuation_pending());
+        assert!(matches!(
+            pacing.reserve_after_debounce(),
+            Reservation::Exhausted
+        ));
+        assert!(!pacing.try_claim_first_arrival(), "the election is spent");
+
+        assert!(matches!(
+            coord.note_preview(7, 400, at(1_500)),
+            PreviewNote::Accumulated {
+                announced: 402,
+                schedule_continuation: true
+            }
+        ));
+        assert!(
+            coord.claim_first_batch(7).is_none(),
+            "revival is a continuation, not a second first batch"
+        );
+        assert_eq!(coord.announced_total(), 402);
+        assert_eq!(coord.unbooked(), 400);
+        assert_eq!(
+            coord.outstanding(),
+            2,
+            "the added backlog is not booked until the continuation decides"
+        );
+
+        // Eligibility is restored, so the next arrival can elect again.
+        assert!(pacing.try_claim_first_arrival());
+        assert!(matches!(
+            coord.note_preview(7, 10, at(1_600)),
+            PreviewNote::Accumulated {
+                announced: 412,
+                schedule_continuation: false
+            }
+        ));
+        assert!(matches!(
+            pacing.reserve_after_debounce(),
+            Reservation::Request
+        ));
+        assert_eq!(coord.outstanding(), 202);
+        assert_eq!(coord.unbooked(), 210);
+    }
+
+    /// The same revival arriving while the original debounce is still
+    /// pending marks no second task. That pending task books the added
+    /// backlog when it wakes.
+    #[test]
+    fn a_preview_added_while_a_debounce_is_pending_books_once() {
+        let coord = OfflineBatchCoordinator::new();
+        assert!(matches!(
+            coord.note_preview(7, 2, at(1_000)),
+            PreviewNote::Started { announced: 2 }
+        ));
+        assert!(coord.claim_first_batch(7).is_some());
+        let pacing = coord.current_pacing(7).expect("armed");
+        assert!(pacing.try_claim_first_arrival());
+        assert!(pacing.try_mark_continuation_pending());
+
+        assert!(matches!(
+            coord.note_preview(7, 400, at(1_500)),
+            PreviewNote::Accumulated {
+                announced: 402,
+                schedule_continuation: false
+            }
+        ));
+        assert!(matches!(
+            pacing.reserve_after_debounce(),
+            Reservation::Request
+        ));
+        assert_eq!(coord.outstanding(), 202);
+        assert_eq!(coord.unbooked(), 200);
+    }
+
+    /// Two previews handled at once still claim exactly one first batch, and
+    /// the announcement holds both counts whichever order they land in.
+    #[test]
+    fn concurrent_previews_claim_exactly_one_first_batch() {
+        let coord = Arc::new(OfflineBatchCoordinator::new());
+        let line_up = Arc::new(Barrier::new(2));
+        let claims = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..2 {
+                let coord = Arc::clone(&coord);
+                let line_up = Arc::clone(&line_up);
+                handles.push(scope.spawn(move || {
+                    line_up.wait();
+                    let _ = coord.note_preview(7, 500, at(1_000));
+                    coord.claim_first_batch(7).is_some()
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| usize::from(handle.join().expect("preview thread")))
+                .sum::<usize>()
+        });
+        assert_eq!(claims, 1, "exactly one caller sends the first batch");
+        assert_eq!(coord.announced_total(), 1_000);
+        assert_eq!(coord.outstanding(), 200);
+        assert_eq!(coord.unbooked(), 800);
+    }
+
+    /// A preview carrying an older generation than the one armed cannot add
+    /// to its announcement or claim its first batch. A newer generation
+    /// starts over cleanly.
+    #[test]
+    fn a_stale_generation_preview_leaves_the_live_announcement_alone() {
+        let coord = OfflineBatchCoordinator::new();
+        assert!(matches!(
+            coord.note_preview(9, 1_000, at(1_000)),
+            PreviewNote::Started { announced: 1_000 }
+        ));
+        assert!(coord.claim_first_batch(9).is_some());
+
+        assert!(matches!(
+            coord.note_preview(7, 500, at(1_010)),
+            PreviewNote::Stale
+        ));
+        assert!(coord.claim_first_batch(7).is_none());
+        assert_eq!(coord.announced_total(), 1_000);
+        assert_eq!(coord.outstanding(), 200);
+
+        assert!(matches!(
+            coord.note_preview(10, 400, at(1_020)),
+            PreviewNote::Started { announced: 400 }
+        ));
+        assert!(coord.claim_first_batch(10).is_some());
+        assert_eq!(coord.announced_total(), 400);
+        assert_eq!(coord.outstanding(), 200);
+    }
+
+    /// A first send that fails keeps its booking, and a duplicate preview
+    /// does not resend it. A delayed preview from the retired generation
+    /// sends nothing on the new one, which claims its own first batch.
+    #[tokio::test]
+    async fn a_failed_first_send_is_not_resent_for_a_duplicate_preview() {
+        struct FailingTransport {
+            sends: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl crate::transport::Transport for FailingTransport {
+            async fn send(&self, _: bytes::Bytes) -> Result<(), crate::transport::TransportError> {
+                self.sends.fetch_add(1, Ordering::AcqRel);
+                Err(std::io::Error::other("synthetic send failure").into())
+            }
+            async fn disconnect(&self) {}
+        }
+        let (client, _) = crate::test_utils::create_iq_test_client().await;
+        client.enter_drain_mode_for_tests();
+        let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // A failed send tears the installed socket down, so the new
+        // generation's attempt below installs a fresh one over the same
+        // counting transport.
+        let install = || {
+            *client.noise_socket.lock().unwrap() = Some(Arc::new(crate::socket::NoiseSocket::new(
+                client.runtime.clone(),
+                Arc::new(FailingTransport {
+                    sends: Arc::clone(&sends),
+                }),
+                wacore::handshake::NoiseCipher::new(&[0; 32]).unwrap(),
+                wacore::handshake::NoiseCipher::new(&[0; 32]).unwrap(),
+            )));
+            client.set_connected_for_test(true);
+        };
+        install();
+        let generation = client.connection_generation.load(Ordering::Acquire);
+
+        // The tracker notes the preview before the handler claims it. These
+        // fixtures drive the claim directly, so note first.
+        let _ = client
+            .offline_batch
+            .note_preview(generation, 1_000, at(1_000));
+        spawn_first_batch(Arc::clone(&client), generation, 1_000);
+        crate::test_utils::poll_until("the first batch send to be attempted", || {
+            sends.load(Ordering::Acquire) == 1
+        })
+        .await;
+        assert_eq!(
+            client.offline_batch.outstanding(),
+            200,
+            "the failed send keeps its booking"
+        );
+
+        let _ = client
+            .offline_batch
+            .note_preview(generation, 400, at(1_500));
+        spawn_first_batch(Arc::clone(&client), generation, 400);
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            sends.load(Ordering::Acquire),
+            1,
+            "a duplicate preview does not resend the first batch"
+        );
+        assert_eq!(client.offline_batch.outstanding(), 200);
+
+        client.offline_batch.reset();
+        client.set_generation_for_test(generation + 1, Ordering::Release);
+        let _ = client
+            .offline_batch
+            .note_preview(generation, 1_000, at(2_000));
+        spawn_first_batch(Arc::clone(&client), generation, 1_000);
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            sends.load(Ordering::Acquire),
+            1,
+            "a delayed old-generation preview sends nothing"
+        );
+        install();
+        let _ = client
+            .offline_batch
+            .note_preview(generation + 1, 1_000, at(2_000));
+        spawn_first_batch(Arc::clone(&client), generation + 1, 1_000);
+        crate::test_utils::poll_until("the new generation's first batch send", || {
+            sends.load(Ordering::Acquire) == 2
+        })
+        .await;
+    }
+
+    /// The detached send task rechecks its generation when it runs. Retiring
+    /// the generation between the claim and the task's first poll, with no
+    /// await in between for the task to run on, leaves the socket untouched.
+    #[tokio::test]
+    async fn a_first_batch_task_delayed_past_reconnect_sends_nothing() {
+        let (client, started, release) = gated_client().await;
+        client.enter_drain_mode_for_tests();
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        let _ = client
+            .offline_batch
+            .note_preview(generation, 1_000, at(1_000));
+        spawn_first_batch(Arc::clone(&client), generation, 1_000);
+
+        client.offline_batch.reset();
+        client.set_generation_for_test(generation + 1, Ordering::Release);
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            started.len(),
+            0,
+            "the retired generation's send never reached the socket"
+        );
+
+        let _ = client
+            .offline_batch
+            .note_preview(generation + 1, 1_000, at(1_010));
+        spawn_first_batch(Arc::clone(&client), generation + 1, 1_000);
+        tokio::time::timeout(Duration::from_secs(5), started.recv())
+            .await
+            .expect("the new generation's first batch is sent")
+            .unwrap();
+        release.send(()).await.unwrap();
+    }
+
     #[test]
     fn reset_disarms_and_clears_inflight() {
         let c = OfflineBatchCoordinator::new();
@@ -1050,7 +1676,7 @@ mod tests {
         let total = 1_000;
         let batch = BATCH_SIZE as usize;
         for _ in 0..200 {
-            let pacing = Arc::new(Pacing::new(7, total).0);
+            let pacing = Arc::new(Pacing::new(7, total));
             // Two requests out, and the whole of both in one lane.
             pacing.book_first();
             assert!(matches!(pacing.reserve(), Reservation::Request));

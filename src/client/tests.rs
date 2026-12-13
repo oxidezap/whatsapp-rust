@@ -10025,6 +10025,342 @@ async fn a_lane_that_keeps_up_still_gets_its_continuation() {
     worker.abort();
 }
 
+/// A repeated preview on one connection must not restart the pull: no second
+/// first batch, no reset of the booked or processed counts. An early repeat
+/// adds its count, a repeat after the offline end marker changes nothing, and
+/// the next generation starts fresh.
+#[tokio::test]
+async fn repeated_offline_previews_do_not_restart_the_pull() {
+    let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+    let chat: Jid = "120363000000000052@g.us".parse().unwrap();
+
+    // A zero preview arms nothing and sends nothing.
+    client
+        .process_node(node_to_owned_ref(offline_preview(0)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(offline_batch_requests(&recorder).is_empty());
+    assert!(!client.offline_sync_metrics.active.load(Ordering::Acquire));
+
+    client
+        .process_node(node_to_owned_ref(offline_preview(1_000)))
+        .await;
+    crate::test_utils::poll_until("the first offline batch request", || {
+        offline_batch_requests(&recorder).len() == 1
+    })
+    .await;
+
+    // One stanza of the first batch arrives. Its continuation is a legitimate
+    // second request and must stay distinguishable from a preview restart.
+    client.process_node(offline_receipt(&chat, 0)).await;
+    crate::test_utils::poll_until("the first batch's continuation", || {
+        offline_batch_requests(&recorder).len() == 2
+    })
+    .await;
+    let booked = client.offline_batch.outstanding();
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .processed_messages
+            .load(Ordering::Acquire),
+        1
+    );
+
+    // The server repeats the preview with an added count, well inside the
+    // window of the first preview. It adds to the announcement and leaves the
+    // booked and processed counts alone, and it sends no batch of its own.
+    client
+        .process_node(node_to_owned_ref(offline_preview(400)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(offline_batch_requests(&recorder), vec![200, 200]);
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .total_messages
+            .load(Ordering::Acquire),
+        1_400
+    );
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .processed_messages
+            .load(Ordering::Acquire),
+        1,
+        "a repeated preview must not reset processed work"
+    );
+    assert_eq!(
+        client.offline_batch.outstanding(),
+        booked,
+        "a repeated preview must not rebook the announcement"
+    );
+
+    // A preview after the offline end marker cannot restart the pull either.
+    let end = NodeBuilder::new("ib")
+        .children([NodeBuilder::new("offline").attr("count", "1").build()])
+        .build();
+    client.process_node(node_to_owned_ref(end)).await;
+    crate::test_utils::poll_until("the offline sync to complete", || {
+        client.offline_sync_completed.load(Ordering::Acquire)
+    })
+    .await;
+    client
+        .process_node(node_to_owned_ref(offline_preview(500)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        offline_batch_requests(&recorder),
+        vec![200, 200],
+        "a preview after completion sends no batch"
+    );
+
+    // The next connection generation starts its own pull.
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    client.offline_batch.reset();
+    client.set_generation_for_test(generation + 1, Ordering::Release);
+    client
+        .offline_sync_completed
+        .store(false, Ordering::Release);
+    client
+        .offline_sync_metrics
+        .active
+        .store(false, Ordering::Release);
+    client
+        .offline_sync_metrics
+        .total_messages
+        .store(0, Ordering::Release);
+    client
+        .offline_sync_metrics
+        .processed_messages
+        .store(0, Ordering::Release);
+    if let Ok(mut start) = client.offline_sync_metrics.start_time.lock() {
+        *start = None;
+    }
+    client
+        .process_node(node_to_owned_ref(offline_preview(300)))
+        .await;
+    crate::test_utils::poll_until("the new generation's first batch request", || {
+        offline_batch_requests(&recorder).len() == 3
+    })
+    .await;
+    assert_eq!(
+        client.offline_batch.outstanding(),
+        200,
+        "the new generation books its own first batch"
+    );
+}
+
+/// A drain small enough to reach its first announced total inside the
+/// accumulation window stops counting there. An incremental preview in the
+/// same window adds items, and counting resumes for them without resetting
+/// what was already processed.
+#[tokio::test]
+async fn an_incremental_preview_extends_a_drain_that_reached_its_first_total() {
+    let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+    let chat: Jid = "120363000000000053@g.us".parse().unwrap();
+
+    client
+        .process_node(node_to_owned_ref(offline_preview(1)))
+        .await;
+    crate::test_utils::poll_until("the first offline batch request", || {
+        offline_batch_requests(&recorder).len() == 1
+    })
+    .await;
+    client.process_node(offline_receipt(&chat, 0)).await;
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .processed_messages
+            .load(Ordering::Acquire),
+        1
+    );
+    assert!(
+        !client.offline_sync_metrics.active.load(Ordering::Acquire),
+        "reaching the announced total stops counting"
+    );
+
+    client
+        .process_node(node_to_owned_ref(offline_preview(400)))
+        .await;
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .total_messages
+            .load(Ordering::Acquire),
+        401
+    );
+    assert!(
+        client.offline_sync_metrics.active.load(Ordering::Acquire),
+        "the added items are counted again"
+    );
+
+    client.process_node(offline_receipt(&chat, 1)).await;
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .processed_messages
+            .load(Ordering::Acquire),
+        2,
+        "counting resumes from the earlier total, not from zero"
+    );
+}
+
+/// The preview event is dispatched before the first-batch claim. A callback
+/// that retires the connection and replaces it must leave the claim with
+/// nothing to book: the claim binds to the generation noted for this stanza
+/// and never creates pacing for a generation nobody noted.
+#[tokio::test]
+async fn a_preview_callback_that_replaces_the_connection_cannot_start_the_old_pull() {
+    use std::sync::Weak;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use wacore::types::events::{Event, EventHandler};
+
+    struct RetireOnPreview {
+        client: Weak<Client>,
+        retired: Arc<AtomicBool>,
+    }
+
+    impl EventHandler for RetireOnPreview {
+        fn handle_event(&self, event: Arc<Event>) {
+            if matches!(&*event, Event::OfflineSyncPreview(_))
+                && !self.retired.swap(true, AtomicOrdering::AcqRel)
+                && let Some(client) = self.client.upgrade()
+            {
+                let generation = client.connection_generation.load(AtomicOrdering::Acquire);
+                client.offline_batch.reset();
+                client.set_generation_for_test(generation + 1, AtomicOrdering::Release);
+            }
+        }
+    }
+
+    let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+    let retired = Arc::new(AtomicBool::new(false));
+    let _retiring = client.subscribe_handler(Arc::new(RetireOnPreview {
+        client: Arc::downgrade(&client),
+        retired: Arc::clone(&retired),
+    }));
+
+    client
+        .process_node(node_to_owned_ref(offline_preview(1_000)))
+        .await;
+    // Let every task queued by the preview run. The claim itself was
+    // synchronous, so an empty recorder after the yields is the proof no
+    // send task was spawned for the retired generation.
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+
+    assert!(retired.load(AtomicOrdering::Acquire), "the callback ran");
+    assert!(
+        offline_batch_requests(&recorder).is_empty(),
+        "no first batch left on either connection"
+    );
+    assert!(!client.offline_batch.is_armed());
+    assert_eq!(client.offline_batch.outstanding(), 0);
+}
+
+/// Completion starting is not completion publishing. The finish stamp is
+/// claimed before the tail commit flips the completed flag, and a preview
+/// arriving in that window must neither note pacing nor claim a batch.
+#[tokio::test]
+async fn a_preview_after_completion_has_started_starts_no_pull() {
+    let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    client
+        .offline_sync_finish_started
+        .store(generation + 1, Ordering::Release);
+    assert!(
+        !client.offline_sync_completed.load(Ordering::Acquire),
+        "only the finish has started"
+    );
+
+    client
+        .process_node(node_to_owned_ref(offline_preview(1_000)))
+        .await;
+    offline_resume::spawn_first_batch(Arc::clone(&client), generation, 1_000);
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+
+    assert!(offline_batch_requests(&recorder).is_empty());
+    assert!(!client.offline_batch.is_armed());
+    assert_eq!(client.offline_batch.outstanding(), 0);
+    assert_eq!(client.offline_batch.announced_total(), 0);
+}
+
+/// A continuation already debounced when completion starts finisher work
+/// must not leave while the finisher runs. The completed flag alone does
+/// not cover that window.
+#[tokio::test]
+async fn a_continuation_does_not_leave_while_completion_is_finishing() {
+    let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+    let chat: Jid = "120363000000000055@g.us".parse().unwrap();
+
+    client
+        .process_node(node_to_owned_ref(offline_preview(1_000)))
+        .await;
+    crate::test_utils::poll_until("the first batch request", || {
+        offline_batch_requests(&recorder).len() == 1
+    })
+    .await;
+    client.process_node(offline_receipt(&chat, 0)).await;
+    assert!(
+        client.offline_batch.continuation_pending(),
+        "the first arrival scheduled the debounced continuation"
+    );
+
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    client
+        .offline_sync_finish_started
+        .store(generation + 1, Ordering::Release);
+    assert!(
+        !client.offline_sync_completed.load(Ordering::Acquire),
+        "completion is finishing, not yet published"
+    );
+
+    // The debounce wakes inside this window. Its pending mark clearing is
+    // the observable that it ran and decided.
+    crate::test_utils::poll_until("the debounced continuation to decide", || {
+        !client.offline_batch.continuation_pending()
+    })
+    .await;
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        offline_batch_requests(&recorder),
+        vec![200],
+        "no continuation frame left while finishing"
+    );
+    // The receipt guard settles asynchronously. 200 booked by the first
+    // batch minus that one settlement is the level a suppressed debounce
+    // leaves behind. A wrongly booked continuation would sit 200 higher.
+    crate::test_utils::poll_until("the receipt guard to settle", || {
+        client.offline_batch.outstanding() == 199
+    })
+    .await;
+}
+
 /// S3/S6(b): the pacing follows each queued message, so no path that ends one
 /// — processed, cancelled, refused, or dropped with its queue — can leave the
 /// resume waiting on a message its lane already let go.
