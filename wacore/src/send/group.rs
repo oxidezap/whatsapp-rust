@@ -49,20 +49,73 @@ pub struct PreparedGroupStanza {
 /// The source chain preserves the concrete crypto or transport failure. When
 /// the failure followed a 406 pre-key response, `stale_device_users` identifies
 /// registry entries the caller should invalidate before the next resolution.
-#[derive(Debug, thiserror::Error)]
-#[error("required sender-key distribution failed")]
+///
+/// `PrimaryIncomplete` holds counts only, so the failure that kept a primary
+/// unkeyed rides in `primary_source` instead of on the variant, and the
+/// public shape of the cause stays as it was. It holds the first concrete
+/// failure recorded against a primary. A companion's earlier failure is
+/// not attached here, because naming it as the primary's cause would blame
+/// the wrong device.
+#[derive(Debug)]
 pub struct RequiredSenderKeyDistributionError {
-    #[source]
     source: RequiredDistributionCause,
+    primary_source: Option<Box<DeviceEncryptionError>>,
     stale_device_users: Vec<String>,
+}
+
+impl std::fmt::Display for RequiredSenderKeyDistributionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("required sender-key distribution failed")
+    }
+}
+
+impl std::error::Error for RequiredSenderKeyDistributionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        if let Some(primary) = &self.primary_source {
+            return Some(&**primary as &(dyn std::error::Error + 'static));
+        }
+        Some(&self.source)
+    }
 }
 
 impl RequiredSenderKeyDistributionError {
     fn new(source: RequiredDistributionCause, stale_device_users: Vec<String>) -> Self {
+        Self::with_primary_source(source, stale_device_users, None)
+    }
+
+    fn with_primary_source(
+        source: RequiredDistributionCause,
+        stale_device_users: Vec<String>,
+        primary_source: Option<Box<DeviceEncryptionError>>,
+    ) -> Self {
         Self {
             source,
+            primary_source,
             stale_device_users,
         }
+    }
+
+    /// Build one for a downstream test, behind the `test-util` feature so a
+    /// caller can exercise its classification of this error without a live
+    /// send. Production code constructs it only through the fan-out.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn new_for_test(
+        source: RequiredDistributionCause,
+        stale_device_users: Vec<String>,
+    ) -> Self {
+        Self::new(source, stale_device_users)
+    }
+
+    /// [`Self::new_for_test`] with the concrete failure that kept a primary
+    /// unkeyed, for the `PrimaryIncomplete` combination downstream tests
+    /// need to classify.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn new_for_test_with_primary_source(
+        source: RequiredDistributionCause,
+        stale_device_users: Vec<String>,
+        primary_source: DeviceEncryptionError,
+    ) -> Self {
+        Self::with_primary_source(source, stale_device_users, Some(Box::new(primary_source)))
     }
 
     pub fn stale_device_users(&self) -> &[String] {
@@ -598,6 +651,8 @@ async fn prepare_group_stanza_inner(
             let EncryptAttempt {
                 result,
                 first_error,
+                first_error_is_primary,
+                primary_first_error,
                 unkeyed_at_encrypt,
             } = encrypt_for_devices_with_sessions_detailed(
                 runtime,
@@ -642,14 +697,25 @@ async fn prepare_group_stanza_inner(
                         &encrypted_devices,
                         group_info,
                     );
+                    // Keep the first concrete failure recorded against a
+                    // primary. It is either the distinct primary slot or,
+                    // when the primary failed first overall, `first_error`
+                    // itself. A companion's earlier failure is never
+                    // attached as the primary's cause.
+                    let primary_source = match primary_first_error {
+                        Some(error) => Some(error),
+                        None if first_error_is_primary => first_error,
+                        None => None,
+                    };
                     return Err(GroupStanzaError::RequiredDistribution(
                         crate::error::BoxedErrorSource::new(
-                            RequiredSenderKeyDistributionError::new(
+                            RequiredSenderKeyDistributionError::with_primary_source(
                                 RequiredDistributionCause::PrimaryIncomplete {
                                     encrypted: encrypted_primaries,
                                     required: primaries,
                                 },
                                 stale_device_users,
+                                primary_source,
                             ),
                         ),
                     ));
