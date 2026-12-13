@@ -1125,11 +1125,24 @@ pub enum Event {
     /// A call that must not ring (e.g. an offer replayed from the offline queue on reconnect).
     /// Surfaced separately from [`IncomingCall`] so a consumer cannot accidentally auto-accept a
     /// dead call. Mirror of WA Web's `cancel_call` + `missed_call`.
+    ///
+    /// For a stale offer carrying a nonempty direct encrypted payload, a
+    /// redelivery of the same payload surfaces this once at ingress, and
+    /// only while its fingerprint remains in the bounded in-memory dedup
+    /// set. A different caller, call ID, or outcome, and eviction from that
+    /// set, can each produce another notice. Each bounded observer may drop
+    /// the event independently, and such a drop does not request replay, so
+    /// ingress dedup is not a guarantee that any observer received it.
     MissedCall(MissedCall),
 
     /// An incoming call we were ringing for was answered/declined on another of our devices, so the
     /// caller dismissed this one. Distinct from [`MissedCall`] -- mirrors WA Web's AcceptedElsewhere /
     /// Rejected call-log outcomes (`<terminate reason="accepted_elsewhere"|"rejected_elsewhere">`).
+    ///
+    /// Like [`MissedCall`], a redelivery of the same encrypted stale offer
+    /// payload surfaces this once at ingress while its fingerprint remains
+    /// in the bounded in-memory dedup set. Each bounded observer may drop
+    /// it independently, and such a drop does not request replay.
     CallEndedElsewhere(CallEndedElsewhere),
 
     /// Retired: nothing dispatches this, and nothing can. The payload promised
@@ -1320,8 +1333,18 @@ pub enum Event {
     /// (`FULL_HISTORY_SYNC_ON_DEMAND` peer data operation).
     FullHistorySyncOnDemandResponse(FullHistorySyncOnDemandResponse),
     /// The server released the key for an incoming scheduled message.
+    ///
+    /// Duplicates are possible. The SDK does not deduplicate this event,
+    /// because it cannot tell whether handling of a first copy finished
+    /// and committed. Deduplicate on `reveal_key_id` after the revealed
+    /// message is durably stored, and drop the retained envelope only then.
     ScheduledMessageRevealed(Box<ScheduledMessageRevealed>),
     /// The server reported the outcome of publishing an outgoing scheduled message.
+    ///
+    /// Duplicates are possible, and a later event for the same reveal key
+    /// id can carry a different `status`. Treat a changed status as new
+    /// information, not a duplicate. Deduplicate on `reveal_key_id` plus
+    /// status after the outcome is durably recorded.
     ScheduledMessagePosted(ScheduledMessagePosted),
 
     /// A participant set or cleared the chat's shared theme
@@ -2311,11 +2334,13 @@ impl UnavailableType {
         }
     }
 
-    /// Bot, hosted and view-once fanouts are the three subtypes
+    /// Bot, hosted and view-once fanouts are subtypes
     /// `WAWebNonMessageDataRequestPlaceholderMessageResendUtils` excludes from
     /// placeholder-resend: the phone won't share that content with a companion,
     /// so a resend to our own device only returns empty. A plain fanout
-    /// (`Unknown`) stays recoverable.
+    /// (`Unknown`) stays recoverable through this classifier. The ACP
+    /// `sender_drop` fanout has no arm here and also reports as `Unknown`, so
+    /// callers must not treat `Unknown` alone as proof of recoverability.
     pub fn is_unrecoverable_fanout(&self) -> bool {
         matches!(self, Self::ViewOnce | Self::Hosted | Self::Bot)
     }

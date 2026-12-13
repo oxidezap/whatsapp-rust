@@ -423,7 +423,9 @@ impl Client {
             self.drop_rejected_edit_revoke(info, origin, receipt.as_ref());
             return InboundCommitState::Durable;
         };
-        // Newsletters were already transport-acked before the processing permit.
+        // Newsletters dispatch event-only here, with no durability hook gate
+        // (see types::durability_hook). Their transport ack is owned by the
+        // classification branch, after this dispatch returns.
         if info.source.chat.is_newsletter() {
             self.core.event_bus.dispatch(Event::Messages(
                 wacore::types::events::MessageBatch::builder()
@@ -707,7 +709,8 @@ impl Client {
 
     /// Respond with a delivery receipt when applicable (including the
     /// `type="sender"` receipt for own-account self-fanouts), else a transport
-    /// ACK. Status responses are owned here; newsletters/empty ids need nothing.
+    /// ACK. Status responses are owned here; newsletters are acked by the
+    /// classification owner after dispatch, and empty ids need nothing.
     pub(crate) fn ack_received_message(self: &Arc<Self>, info: &Arc<MessageInfo>) {
         if self.inbound_journal_enabled()
             && self.inbound_commit_batch.live_retention.defer_receipt(info)

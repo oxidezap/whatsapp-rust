@@ -796,7 +796,7 @@ impl Client {
 
             app_state_processor: std::sync::OnceLock::new(),
             app_state_key_requests: Mutex::new(HashMap::new()),
-            app_state_syncing: app_state::SyncInFlight::new(),
+            app_state_syncing: SyncInFlight::new(),
             app_state_send_lock: Mutex::new(()),
             #[cfg(test)]
             app_state_send_wait_checkpoint: std::sync::Mutex::new(None),
@@ -845,8 +845,14 @@ impl Client {
             inbound_durability_hook: inbound_durability_hook
                 .map(std::sync::OnceLock::from)
                 .unwrap_or_default(),
-            history_sync_durability_hook: history_sync_durability_hook
-                .map(std::sync::OnceLock::from)
+            history_sync_durability_registration: history_sync_durability_hook
+                .map(|hook| {
+                    std::sync::OnceLock::from(Box::new(
+                        crate::types::history_sync_durability::HistoryDurabilityRegistration::new(
+                            hook,
+                        ),
+                    ))
+                })
                 .unwrap_or_default(),
             history_sync_capture_hook: history_sync_capture_hook
                 .map(std::sync::OnceLock::from)
@@ -2768,7 +2774,7 @@ impl Client {
         drop(terminal_gate);
         // Durable hooks and blocking leases can outlive this socket. Their
         // trackers must remain in the accounting generation until they drop.
-        if self.history_sync_durability_hook.get().is_none() {
+        if self.history_sync_durability_hook().is_none() {
             self.history_sync_activity.reset();
         }
         // Drain all pending IQ waiters so they fail fast with InternalChannelClosed

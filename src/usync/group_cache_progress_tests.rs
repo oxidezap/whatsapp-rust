@@ -1,6 +1,10 @@
-use super::tests::{adv_wire_response, adv_wire_response_with_device, signed_key_index_bytes};
+use super::tests::{
+    RefusedIdentityAnswer, adv_wire_response, adv_wire_response_with_device,
+    answer_refused_contact_iq, signed_key_index_bytes,
+};
 use super::*;
 use crate::test_utils::{answer_iq, create_iq_test_client, decode_sent_iq, seed_adv_primary};
+use std::sync::Arc;
 use std::time::Duration;
 use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 use wacore_binary::builder::NodeBuilder;
@@ -571,5 +575,607 @@ async fn group_resolution_falls_back_to_the_primary_of_a_refused_participant() {
     );
     assert!(!devices.contains(&refused.with_device(2)));
     assert!(devices.contains(&accepted.with_device(2)));
+    client.signal_shutdown_sync();
+}
+
+async fn drive_refused_group_resolve(
+    client: &Arc<Client>,
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    users: Vec<Jid>,
+    requests: &mut usize,
+    identity_answer: RefusedIdentityAnswer,
+) -> (Result<(Vec<Jid>, bool), DeviceSyncError>, Vec<&'static str>) {
+    let running = client.clone();
+    let mut operation =
+        tokio::spawn(async move { running.get_group_user_devices_owned(users).await });
+    let mut kinds = Vec::new();
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                result = &mut operation => break result.unwrap(),
+                kind = answer_refused_contact_iq(client, transport, *requests, identity_answer) => {
+                    kinds.push(kind);
+                    *requests += 1;
+                }
+            }
+        }
+    })
+    .await
+    .expect("group resolution must finish");
+    (result, kinds)
+}
+
+/// A completed device-list fetch whose identity query succeeded without
+/// an entry for the refused member is reused by the next sequential
+/// group resolve: no IQ, a partial view, the primary fallback, and no
+/// manufactured registry record (the Web `deviceStale` clear). Forced
+/// refresh, invalidation, a device notification, and a new connection
+/// each end the reuse.
+#[tokio::test]
+async fn group_completed_absent_miss_skips_repeat_device_list() {
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550211");
+    let accepted = Jid::pn("12025550212");
+    seed_adv_primary(&client, &accepted).await;
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut requests = 0usize;
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    let (devices, complete) = first.unwrap();
+    assert!(!complete);
+    assert!(devices.contains(&refused.to_non_ad()));
+    assert!(devices.contains(&accepted.with_device(2)));
+    assert!(client.load_device_record_for_jid(&refused).await.is_none());
+
+    let (second, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert!(
+        kinds.is_empty(),
+        "the second resolve spends no IQ: {kinds:?}"
+    );
+    let (devices, complete) = second.unwrap();
+    assert!(!complete, "the fallback view must not read as complete");
+    assert!(devices.contains(&refused.to_non_ad()));
+    assert!(client.load_device_record_for_jid(&refused).await.is_none());
+
+    let running = client.clone();
+    let refresh_users = users.clone();
+    let mut operation =
+        tokio::spawn(async move { running.refresh_group_user_devices(refresh_users).await });
+    let mut kinds = Vec::new();
+    let refreshed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                result = &mut operation => break result.unwrap().unwrap(),
+                kind = answer_refused_contact_iq(&client, &transport, requests, RefusedIdentityAnswer::Absent) => {
+                    kinds.push(kind);
+                    requests += 1;
+                }
+            }
+        }
+    })
+    .await
+    .expect("forced refresh must finish");
+    assert_eq!(kinds, ["usync"], "forced refresh spends its device-list IQ");
+    assert!(refreshed.contains(&refused.to_non_ad()));
+
+    client.invalidate_device_cache(&refused.user).await;
+    let (third, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    third.unwrap();
+
+    let node = NodeBuilder::new("notification")
+        .attr("type", "devices")
+        .attr("from", &refused)
+        .attr("id", "refused-device-add")
+        .children([NodeBuilder::new("add")
+            .children([
+                NodeBuilder::new("device")
+                    .attr("jid", refused.with_device(7))
+                    .build(),
+                NodeBuilder::new("key-index-list").attr("ts", "1").build(),
+            ])
+            .build()])
+        .build();
+    assert!(
+        crate::handlers::notification::handle_devices_notification(&client, &node.as_node_ref())
+            .await
+    );
+    let (fourth, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(
+        kinds,
+        ["usync", "bundle", "identity"],
+        "a notification ends the reuse"
+    );
+    fourth.unwrap();
+
+    client
+        .connection_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let (fifth, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users,
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(
+        kinds,
+        ["usync", "bundle", "identity"],
+        "a new connection ends the reuse"
+    );
+    fifth.unwrap();
+    client.signal_shutdown_sync();
+}
+
+/// An explicitly errored identity entry is not a completed fetch: Web
+/// throws on it and keeps the group stale, so the next resolve still
+/// spends its device-list IQ. Only the identity stage reuses the
+/// verdict, as before.
+#[tokio::test]
+async fn group_errored_identity_does_not_skip_the_device_list() {
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550213");
+    let accepted = Jid::pn("12025550214");
+    seed_adv_primary(&client, &accepted).await;
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut requests = 0usize;
+
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Errored,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    first.unwrap();
+    let (second, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users,
+        &mut requests,
+        RefusedIdentityAnswer::Errored,
+    )
+    .await;
+    assert_eq!(
+        kinds,
+        ["usync"],
+        "an errored entry never skips the device list"
+    );
+    let (devices, complete) = second.unwrap();
+    assert!(!complete);
+    assert!(devices.contains(&refused.to_non_ad()));
+    client.signal_shutdown_sync();
+}
+
+/// A first identity install does not advance the retirement epoch, so
+/// it must end the skip on its own: the next resolve fetches the
+/// device list and publishes the member instead of dropping them.
+#[tokio::test]
+async fn group_absent_miss_yields_to_a_first_identity_install() {
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550217");
+    let accepted = Jid::pn("12025550218");
+    seed_adv_primary(&client, &accepted).await;
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut requests = 0usize;
+
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    first.unwrap();
+    assert!(client.load_device_record_for_jid(&refused).await.is_none());
+
+    seed_adv_primary(&client, &refused).await;
+    let (second, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users,
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync"], "a stored identity ends the skip");
+    let (devices, complete) = second.unwrap();
+    assert!(complete);
+    assert!(
+        devices.contains(&refused.with_device(2)),
+        "the installed member resolves from the fresh list: {devices:?}"
+    );
+    assert!(devices.contains(&accepted.with_device(2)));
+    client.signal_shutdown_sync();
+}
+
+/// An unreadable stored identity must surface as an error from a fresh
+/// fetch, never as a silently dropped member.
+#[tokio::test]
+async fn group_absent_miss_with_unreadable_identity_fetches_and_fails() {
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550219");
+    let accepted = Jid::pn("12025550220");
+    seed_adv_primary(&client, &accepted).await;
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut requests = 0usize;
+
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    first.unwrap();
+
+    use wacore::types::jid::JidExt as _;
+    client
+        .signal_cache
+        .put_identity(&refused.to_protocol_address(), &[1, 2, 3])
+        .await;
+    let (second, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users,
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync"]);
+    assert!(
+        second.is_err(),
+        "the unreadable identity surfaces, not a drop"
+    );
+    client.signal_shutdown_sync();
+}
+
+async fn alias_pair_client(
+    pn_user: &str,
+    lid_user: &str,
+    accepted_user: &str,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+    Jid,
+    Jid,
+    Vec<Jid>,
+) {
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn(pn_user);
+    let refused_lid = Jid::lid(lid_user);
+    let accepted = Jid::pn(accepted_user);
+    seed_adv_primary(&client, &accepted).await;
+    seed_reciprocal_alias(&client, &refused, &refused_lid).await;
+    let users = vec![refused.clone(), accepted];
+    (client, transport, refused, refused_lid, users)
+}
+
+async fn seed_reciprocal_alias(client: &Arc<Client>, pn: &Jid, lid: &Jid) {
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::new(
+            lid.user.as_str(),
+            pn.user.as_str(),
+            crate::lid_pn_cache::LearningSource::Usync,
+        ))
+        .await;
+}
+
+/// A first identity installed only under the known LID alias ends the
+/// skip: the fallback reads both namespaces, so skipping on the phone
+/// namespace alone would silently drop the member.
+#[tokio::test]
+async fn group_absent_miss_yields_to_an_alias_only_first_install() {
+    let (client, transport, refused, refused_lid, users) =
+        alias_pair_client("12025550223", "100000000000223", "12025550224").await;
+    let mut requests = 0usize;
+
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity", "identity"]);
+    first.unwrap();
+    assert!(client.load_device_record_for_jid(&refused).await.is_none());
+
+    seed_adv_primary(&client, &refused_lid).await;
+    let (second, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users,
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync"], "an alias identity ends the skip");
+    let (devices, complete) = second.unwrap();
+    assert!(complete);
+    assert!(
+        devices.contains(&refused.with_device(2)),
+        "the alias-installed member resolves from the fresh list: {devices:?}"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A refused LID-alias identity query followed by an absent phone
+/// answer is ambiguous, not a completed empty answer: the next
+/// resolve still spends its device-list IQ.
+#[tokio::test]
+async fn group_alias_refusal_then_absent_does_not_skip_the_device_list() {
+    let (client, transport, refused, _refused_lid, users) =
+        alias_pair_client("12025550225", "100000000000225", "12025550226").await;
+    let mut requests = 0usize;
+
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::LidErroredOthersAbsent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity", "identity"]);
+    first.unwrap();
+    let (second, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users,
+        &mut requests,
+        RefusedIdentityAnswer::LidErroredOthersAbsent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync"], "an ambiguous absent never skips");
+    let (devices, complete) = second.unwrap();
+    assert!(!complete);
+    assert!(devices.contains(&refused.to_non_ad()));
+    client.signal_shutdown_sync();
+}
+
+/// An identity answer whose only child the public parser cannot
+/// attribute is not a completed empty answer either.
+#[tokio::test]
+async fn group_unattributed_identity_answer_does_not_skip_the_device_list() {
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550227");
+    let accepted = Jid::pn("12025550228");
+    seed_adv_primary(&client, &accepted).await;
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut requests = 0usize;
+
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Unattributed,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    first.unwrap();
+    let (second, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users,
+        &mut requests,
+        RefusedIdentityAnswer::Unattributed,
+    )
+    .await;
+    assert_eq!(kinds, ["usync"], "an unattributed answer never skips");
+    let (devices, complete) = second.unwrap();
+    assert!(!complete);
+    assert!(devices.contains(&refused.to_non_ad()));
+    client.signal_shutdown_sync();
+}
+
+/// A connection change while the skip decision waits on the primary
+/// lock must not authorize the skip against the retired generation.
+#[tokio::test]
+async fn group_absent_skip_rechecks_the_live_connection_generation() {
+    use wacore::types::jid::JidExt as _;
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550229");
+    let accepted = Jid::pn("12025550230");
+    seed_adv_primary(&client, &accepted).await;
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut requests = 0usize;
+
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    first.unwrap();
+
+    let lock = client
+        .session_lock_for(refused.to_protocol_address().as_str())
+        .await;
+    let guard = lock.lock().await;
+    let baseline = Arc::strong_count(&lock);
+    let running = client.clone();
+    let driving_transport = transport.clone();
+    let drive_users = users.clone();
+    let driving = tokio::spawn(async move {
+        drive_refused_group_resolve(
+            &running,
+            &driving_transport,
+            drive_users,
+            &mut requests,
+            RefusedIdentityAnswer::Absent,
+        )
+        .await
+    });
+    crate::test_utils::wait_for_lock_waiter(&lock, baseline).await;
+    client
+        .connection_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    drop(guard);
+    let (second, kinds) = driving.await.unwrap();
+    assert_eq!(
+        kinds,
+        ["usync", "bundle", "identity"],
+        "a stale generation sample never authorizes the skip"
+    );
+    second.unwrap();
+    client.signal_shutdown_sync();
+}
+
+/// A mixed batch never skips: when cold B still needs its query, A
+/// stays in the ordinary fetch, so an identity installed for A while
+/// that query is outstanding cannot drop A from the fanout.
+#[tokio::test]
+async fn group_mixed_batch_fetches_all_unresolved_despite_absent_miss() {
+    let (client, transport) = create_iq_test_client().await;
+    let absent = Jid::pn("12025550231");
+    let cold = Jid::pn("12025550232");
+    let accepted = Jid::pn("12025550233");
+    seed_adv_primary(&client, &accepted).await;
+    let mut requests = 0usize;
+
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        vec![absent.clone(), accepted.clone()],
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    first.unwrap();
+
+    let running = client.clone();
+    let users = vec![absent.clone(), cold.clone(), accepted.clone()];
+    let mut operation =
+        tokio::spawn(async move { running.get_group_user_devices_owned(users).await });
+    let first_iq = decode_sent_iq(&transport, requests).await;
+    let requested: Vec<Jid> = first_iq
+        .get()
+        .get_optional_child("usync")
+        .unwrap()
+        .get_optional_child("list")
+        .unwrap()
+        .children()
+        .unwrap()
+        .iter()
+        .map(|user| user.attrs().optional_jid("jid").unwrap())
+        .collect();
+    assert!(
+        requested.contains(&absent) && requested.contains(&cold),
+        "the mixed batch fetches every unresolved user: {requested:?}"
+    );
+    seed_adv_primary(&client, &absent).await;
+
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            tokio::select! {
+                result = &mut operation => break result.unwrap(),
+                _kind = answer_refused_contact_iq(
+                    &client,
+                    &transport,
+                    requests,
+                    RefusedIdentityAnswer::Absent,
+                ) => {
+                    requests += 1;
+                }
+            }
+        }
+    })
+    .await
+    .expect("mixed resolution must finish");
+    let (devices, complete) = result.unwrap();
+    assert!(!complete, "cold still only has its primary fallback");
+    assert!(
+        devices.contains(&absent.with_device(2)),
+        "the member installed mid-flight keeps its resolved devices: {devices:?}"
+    );
+    assert!(devices.contains(&cold.to_non_ad()));
+    assert!(devices.contains(&accepted.with_device(2)));
+    client.signal_shutdown_sync();
+}
+
+/// A hosted unresolved user keeps the unmodified fetch and its hosted
+/// primary fallback, never an ordinary-namespace stand-in.
+#[tokio::test]
+async fn group_absent_hosted_user_keeps_hosted_fallback_namespace() {
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::new("12025550234", wacore_binary::Server::Hosted).into_non_ad();
+    let accepted = Jid::pn("12025550235");
+    seed_adv_primary(&client, &accepted).await;
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut requests = 0usize;
+
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    let (devices, complete) = first.unwrap();
+    assert!(!complete);
+    assert!(devices.contains(&refused));
+    assert!(!devices.contains(&Jid::pn("12025550234")));
+
+    let (second, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users,
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync"], "hosted users take the unmodified fetch");
+    let (devices, complete) = second.unwrap();
+    assert!(!complete);
+    assert!(
+        devices.contains(&refused),
+        "the fallback stays in the requested hosted namespace: {devices:?}"
+    );
+    assert!(!devices.contains(&Jid::pn("12025550234")));
     client.signal_shutdown_sync();
 }

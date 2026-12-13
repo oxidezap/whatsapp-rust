@@ -156,20 +156,15 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
 
                 // Drive pull-based delivery: without this the server stops
                 // after the ~5-stanza primer and the rest of the backlog is
-                // never delivered (`WAWebOfflineHandler`).
+                // never delivered (`WAWebOfflineHandler`). The claim binds
+                // to the entry generation and noted pacing. Only the send
+                // is spawned.
                 if total > 0 {
-                    let client_clone = Arc::clone(&client);
-                    let total_usize = total as usize;
-                    client
-                        .runtime
-                        .spawn(Box::pin(async move {
-                            crate::client::offline_resume::send_first_batch(
-                                client_clone,
-                                total_usize,
-                            )
-                            .await;
-                        }))
-                        .detach();
+                    crate::client::offline_resume::spawn_first_batch(
+                        Arc::clone(&client),
+                        scope.generation(),
+                        total as usize,
+                    );
                 }
             }
             InfoBulletinType::Offline => {

@@ -3,7 +3,10 @@
 //! Protocol types are defined in `wacore::iq::mediaconn`.
 
 use crate::client::Client;
-use crate::http::{HTTP_STATUS_FORBIDDEN, HTTP_STATUS_UNAUTHORIZED};
+use crate::http::{
+    HTTP_STATUS_FORBIDDEN, HTTP_STATUS_INSUFFICIENT_STORAGE, HTTP_STATUS_TOO_MANY_REQUESTS,
+    HTTP_STATUS_UNAUTHORIZED,
+};
 use crate::request::{IqError, RejectionStanza};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,6 +31,16 @@ pub(crate) fn is_media_auth_error(status_code: u16) -> bool {
     matches!(
         status_code,
         HTTP_STATUS_UNAUTHORIZED | HTTP_STATUS_FORBIDDEN
+    )
+}
+
+/// Returns `true` if the HTTP status code is a throttle refusal that another
+/// host would only repeat. WA Web maps 507 to its throttle error and treats
+/// a plain 429 as non-retryable, so both end the transfer at once.
+pub(crate) fn is_media_throttle_status(status_code: u16) -> bool {
+    matches!(
+        status_code,
+        HTTP_STATUS_TOO_MANY_REQUESTS | HTTP_STATUS_INSUFFICIENT_STORAGE
     )
 }
 
