@@ -3698,6 +3698,105 @@ mod tests {
         );
     }
 
+    /// A responsive peer does not rescue a rate-limited session. Two 429
+    /// frames arrive in one batch, as a peer that keeps sending would deliver
+    /// them: the first retires the socket through the normal shutdown path,
+    /// the second is never processed, and the driven connection ends at once
+    /// with the penalty paid exactly once.
+    #[tokio::test]
+    async fn a_rate_limited_stream_error_ends_the_driven_connection() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(collector.clone())
+            .detach();
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
+        let before = client.reconnect_errors(Ordering::Relaxed);
+        for _ in 0..2 {
+            client
+                .send_node(NodeBuilder::new("stream:error").attr("code", "429").build())
+                .await
+                .expect("the rate-limit fixture frame must reach the mock transport");
+        }
+        assert_eq!(
+            transport.sent_count(),
+            2,
+            "each send waits for its write, so both frames are captured"
+        );
+        let mut batch = bytes::BytesMut::new();
+        for frame in transport.sent() {
+            batch.extend_from_slice(&frame);
+        }
+        let (events, receiver) = async_channel::bounded(2);
+        *client.transport_events.lock().await = Some(receiver);
+        events
+            .send(crate::transport::TransportEvent::DataReceived(batch.into()))
+            .await
+            .expect("the fixture channel must accept the rate-limit batch");
+
+        let end = tokio::time::timeout(
+            Duration::from_secs(5),
+            client
+                .connection_for_test()
+                .read_until_disconnected_with_outcome(),
+        )
+        .await
+        .expect("a 429 must end the driven connection without waiting for the peer");
+
+        assert_eq!(end.unexpected, Some(DisconnectReason::Unknown));
+        assert_eq!(end.terminal_reason, None);
+        assert!(!client.is_socket_connected(), "cleanup retires the socket");
+        assert!(!client.is_logged_in());
+        assert!(!client.is_terminal(), "429 keeps the session reconnectable");
+        assert!(
+            client.session_state.load(Ordering::Relaxed),
+            "429 keeps auto-reconnect enabled"
+        );
+        assert!(
+            !client.expected_session_disconnect(Ordering::Relaxed),
+            "429 owes its reconnect backoff"
+        );
+        assert_eq!(
+            client.reconnect_errors(Ordering::Relaxed),
+            before + 5,
+            "repeated 429 frames on one connection pay the penalty once"
+        );
+        assert!(
+            client.backoff_penalty_pending(Ordering::Relaxed),
+            "the rate-limit penalty stays pending for the supervisor backoff"
+        );
+        let events = collector.events();
+        let stream_errors: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &**event {
+                Event::StreamError(stream_error) => Some(stream_error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stream_errors.len(),
+            1,
+            "only the first 429 in the batch is processed, got {events:?}"
+        );
+        assert_eq!(stream_errors[0].code, "429");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(***event, Event::Disconnected(_)))
+                .count(),
+            1,
+            "the driven connection reports its unexpected end once, got {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(**event, Event::LoggedOut(_) | Event::StreamReplaced(_))),
+            "429 is neither a logout nor a replacement, got {events:?}"
+        );
+    }
+
     #[tokio::test]
     async fn stream_conflicts_survive_reader_cleanup_and_keep_their_events() {
         for (conflict_type, kind) in [
@@ -6425,6 +6524,55 @@ mod tests {
             client.transport.lock().await.is_none(),
             "cleanup owns the teardown and must leave the slot free"
         );
+    }
+
+    /// The stream-error handler retires the socket through a detached close,
+    /// so that close needs the same deadline as every other bounded close. A
+    /// second cleanup close cannot bound the first one, because the sink is
+    /// already gone by then. The handler still signals shutdown at once, and
+    /// the parked transport is dropped when the deadline passes, with the
+    /// release sender still held so only the timeout can have ended it.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_error_close_is_bounded_by_the_close_deadline() {
+        let client = crate::test_utils::create_test_client().await;
+        let (transport, entered_rx, release_tx, closes) = parked_transport();
+        let parked = Arc::downgrade(&transport);
+        *client.transport.lock().await = Some(transport);
+
+        let error = NodeBuilder::new("stream:error").attr("code", "429").build();
+        client.handle_stream_error(&error.as_node_ref()).await;
+        assert!(
+            client.connection_shutdown_signal().is_fired(),
+            "the handler signals shutdown without waiting for the close"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("the detached close must start")
+            .expect("the observer channel must stay open");
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+
+        // The slot is the only strong reference outside the detached task.
+        let taken = client.transport.lock().await.take();
+        drop(taken);
+        assert!(
+            parked.upgrade().is_some(),
+            "the parked close still owns the transport before the deadline"
+        );
+
+        tokio::time::advance(Client::TRANSPORT_CLOSE_TIMEOUT).await;
+        for _ in 0..100 {
+            if parked.upgrade().is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            parked.upgrade().is_none(),
+            "the close deadline drops the parked transport even though \
+             the release sender is still held"
+        );
+        drop(release_tx);
     }
 
     /// Same for the user-facing path: `shutdown()` closes the socket and hands a cleared
