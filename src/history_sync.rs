@@ -137,7 +137,7 @@ fn encode_history_sync_notification(
 /// reaches the inner processor without passing either live entry point, so
 /// it never frees a slot here, and nothing about how the notification
 /// itself is admitted or processed changes.
-fn complete_on_demand_history_slot(
+pub(crate) fn complete_on_demand_history_slot(
     client: &Client,
     notification: &DetachedHistorySyncNotification,
 ) {
@@ -495,11 +495,10 @@ impl Client {
     }
 
     /// Runs only after the inbound journal has durably retained this carrier.
-    pub(crate) async fn commit_history_sync_carrier_with_intake(
+    pub(crate) async fn commit_history_sync_carrier(
         self: &Arc<Self>,
         info: &crate::types::message::MessageInfo,
         carrier: Bytes,
-        live_intake: bool,
     ) -> Result<(), HistorySyncError> {
         if self.history_sync_durability_hook.get().is_none()
             || !info.source.is_from_me
@@ -510,13 +509,6 @@ impl Client {
         let wire = wacore::messages::history_sync_notification_wire(&carrier)?;
         let (_, notification) = wacore::messages::decode_unpadded_detached_history_sync(carrier)?;
         if let Some(notification) = notification {
-            // The durable live intake answers the same outbound slot the
-            // direct intake in `handle_history_sync` answers. A journal
-            // replay of this carrier already had that intake, so it must
-            // not complete a fresh ask made after the first answer.
-            if live_intake {
-                complete_on_demand_history_slot(self, &notification);
-            }
             let key = HistorySyncKey {
                 chat: info.source.chat.to_string(),
                 sender: info.source.sender.to_string(),
@@ -673,12 +665,6 @@ impl Client {
             );
             return;
         }
-
-        // A live on-demand answer frees the outbound slot that asked for
-        // it. What happens to the notification next is unchanged: matched,
-        // unmatched, duplicated, and later chunks under the same session
-        // all go through admission and processing exactly as before.
-        complete_on_demand_history_slot(self, &notification);
 
         let decision = HistoryAdmission::decide(self.skip_history_sync_enabled(), || {
             self.history_sync_admission

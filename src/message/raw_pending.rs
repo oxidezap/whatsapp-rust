@@ -91,11 +91,6 @@ pub(super) struct PendingDelivery {
     // `prepare_delivery` and released when its commit lands; the scope's
     // ack must wait for every counted sibling.
     pub receipt_pending: bool,
-    // True when this delivery reached the commit path through journal or
-    // retained replay rather than genuine first intake. History slot
-    // completion keys on it, so a replayed carrier never completes a
-    // fresh ask made after the first answer freed its slot.
-    pub history_replay: bool,
 }
 impl Clone for PendingDelivery {
     // Replay and cleanup share the same ownership copy rather than embedding
@@ -111,7 +106,6 @@ impl Clone for PendingDelivery {
             storage_sender: self.storage_sender.clone(),
             consumer_claimed: self.consumer_claimed,
             receipt_pending: self.receipt_pending,
-            history_replay: self.history_replay,
         }
     }
 }
@@ -126,7 +120,6 @@ impl From<InboundMessage> for PendingDelivery {
             storage_sender: None,
             consumer_claimed: false,
             receipt_pending: false,
-            history_replay: false,
         }
     }
 }
@@ -174,7 +167,6 @@ impl PendingDelivery {
             storage_sender: None,
             consumer_claimed: false,
             receipt_pending: false,
-            history_replay: true,
         })
     }
     pub fn retained_wire_bytes(&self) -> usize {

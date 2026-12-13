@@ -63,6 +63,7 @@ impl Client {
                     },
                     producer: entry.origin.stanza,
                     receipt: self.inbound_commit_batch.live_retention.receipt_for(info),
+                    history_replay: true,
                 },
                 &entry.info,
             ))
@@ -707,6 +708,7 @@ mod tests {
                         annotations: Default::default(),
                         producer: origin,
                         receipt: None,
+                        history_replay: false,
                     },
                     &info,
                 )

@@ -443,7 +443,6 @@ impl Client {
                 storage_sender: None,
                 consumer_claimed: false,
                 receipt_pending: false,
-                history_replay: false,
             },
             track_commit,
         )
