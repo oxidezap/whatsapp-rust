@@ -284,6 +284,10 @@ pub(crate) struct AdvBootstrapRegistry {
     /// its alias) since the batch, or the TTL, discards them.
     parked: std::sync::Mutex<std::collections::HashMap<Jid, ParkedIdentityKey>>,
     group_misses: std::sync::OnceLock<Box<GroupIdentityMisses>>,
+    /// Cold device-list fetches in flight. Lives here so the lazy cold
+    /// discovery attachment carries both registries: clients that only ever
+    /// attach ACK delivery allocate neither. See `crate::usync`.
+    pub(crate) device_list_flights: crate::usync::DeviceListFlights,
 }
 
 type GroupIdentityMisses = crate::portable_cache::SyncTtlCache<Jid, GroupIdentityMiss>;
@@ -316,6 +320,7 @@ impl Default for AdvBootstrapRegistry {
             queries: async_lock::Semaphore::new(ADV_BOOTSTRAP_CONCURRENCY),
             parked: Default::default(),
             group_misses: Default::default(),
+            device_list_flights: crate::usync::DeviceListFlights::new(),
         }
     }
 }
@@ -454,6 +459,7 @@ impl AdvBootstrapRegistry {
                         + 2 * size_of::<usize>()
                 })
                 .sum::<usize>()
+            + self.device_list_flights.retained_bytes()
     }
 
     fn park_identity_keys(

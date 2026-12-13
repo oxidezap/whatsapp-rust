@@ -1179,3 +1179,1035 @@ async fn group_absent_hosted_user_keeps_hosted_fallback_namespace() {
     assert!(!devices.contains(&Jid::pn("12025550234")));
     client.signal_shutdown_sync();
 }
+
+async fn answer_usync_request(
+    client: &Arc<Client>,
+    iq: &Arc<wacore_binary::OwnedNodeRef>,
+) -> Vec<Jid> {
+    let node = iq.get();
+    let id = node.attrs().optional_string("id").unwrap().into_owned();
+    let requested: Vec<Jid> = node
+        .get_optional_child("usync")
+        .unwrap()
+        .get_optional_child("list")
+        .unwrap()
+        .children()
+        .unwrap()
+        .iter()
+        .map(|user| user.attrs().optional_jid("jid").unwrap())
+        .collect();
+    let rows: Vec<_> = requested
+        .iter()
+        .map(|user| {
+            adv_wire_response(user, signed_key_index_bytes(vec![1], 1))
+                .get_optional_child("usync")
+                .unwrap()
+                .get_optional_child("list")
+                .unwrap()
+                .children()
+                .unwrap()[0]
+                .clone()
+        })
+        .collect();
+    let response = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list").children(rows).build()])
+            .build()])
+        .build();
+    answer_iq(client, &id, &response).await;
+    requested
+}
+
+/// Park until a waiter has joined the cold flight covering `user`. The join
+/// counter makes the negative assertion that follows a proof, not a timing
+/// guess: once the waiter is counted it has passed the registry probe and
+/// is waiting on the flight, so anything it sends would already be sent.
+async fn wait_for_flight_join(client: &Client, user: &Jid) {
+    let generation = client
+        .connection_generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if client
+                .inbound_queues()
+                .adv_bootstrap()
+                .device_list_flights
+                .joins(generation, user)
+                >= 1
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("waiter must join the cold flight");
+}
+
+fn assert_devices_for(devices: &[Jid], users: &[&Jid]) {
+    for user in users {
+        assert!(
+            devices.contains(&user.with_device(0)),
+            "primary present for {user}: {devices:?}"
+        );
+        assert!(
+            devices.contains(&user.with_device(2)),
+            "companion present for {user}: {devices:?}"
+        );
+    }
+}
+
+/// Two simultaneous identical cold group resolves share one USync IQ. The
+/// waiter parks on the leader flight, then serves itself from the registry
+/// the leader published into, so both callers win independently.
+#[tokio::test]
+async fn concurrent_cold_group_resolves_share_one_usync_iq() {
+    let (client, transport) = create_iq_test_client().await;
+    let a = Jid::pn("12025550231");
+    let b = Jid::pn("12025550232");
+    for user in [&a, &b] {
+        seed_adv_primary(&client, user).await;
+    }
+    let users = vec![a.clone(), b.clone()];
+    let leader_users = users.clone();
+    let leader = tokio::spawn({
+        let running = client.clone();
+        async move { running.get_group_user_devices_owned(leader_users).await }
+    });
+    let first = decode_sent_iq(&transport, 0).await;
+    let waiter = tokio::spawn({
+        let running = client.clone();
+        async move { running.get_group_user_devices_owned(users).await }
+    });
+    wait_for_flight_join(&client, &a).await;
+    assert_eq!(
+        transport.sent_count(),
+        1,
+        "the identical concurrent resolve must not send a second IQ"
+    );
+    let requested = answer_usync_request(&client, &first).await;
+    assert_eq!(requested, vec![a.clone(), b.clone()]);
+    let (leader_devices, leader_complete) = leader.await.unwrap().unwrap();
+    let (waiter_devices, waiter_complete) = waiter.await.unwrap().unwrap();
+    assert!(leader_complete && waiter_complete);
+    assert_devices_for(&leader_devices, &[&a, &b]);
+    assert_devices_for(&waiter_devices, &[&a, &b]);
+    assert_eq!(transport.sent_count(), 1);
+    // A later sequential resolve is a warm registry hit and sends nothing.
+    let (warm_devices, warm_complete) = client
+        .get_group_user_devices_owned(vec![a.clone(), b.clone()])
+        .await
+        .unwrap();
+    assert!(warm_complete);
+    assert_devices_for(&warm_devices, &[&a, &b]);
+    assert_eq!(transport.sent_count(), 1, "warm resolve sent an IQ");
+    client.signal_shutdown_sync();
+}
+
+/// A group resolve and a DM resolve racing over the same cold users share
+/// the leader fetch even though their apply policies differ. The waiter
+/// still computes its own completeness from the published registry.
+#[tokio::test]
+async fn concurrent_cold_group_and_dm_resolves_share_one_usync_iq() {
+    let (client, transport) = create_iq_test_client().await;
+    let a = Jid::pn("12025550241");
+    let b = Jid::pn("12025550242");
+    for user in [&a, &b] {
+        seed_adv_primary(&client, user).await;
+    }
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone(), b.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    let first = decode_sent_iq(&transport, 0).await;
+    let waiter = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone(), b.clone()];
+        async move { running.get_group_user_devices_owned(users).await }
+    });
+    wait_for_flight_join(&client, &b).await;
+    assert_eq!(transport.sent_count(), 1);
+    let requested = answer_usync_request(&client, &first).await;
+    assert_eq!(requested, vec![a.clone(), b.clone()]);
+    let leader_devices = leader.await.unwrap().unwrap();
+    let (waiter_devices, waiter_complete) = waiter.await.unwrap().unwrap();
+    assert!(waiter_complete);
+    assert_devices_for(&leader_devices, &[&a, &b]);
+    assert_devices_for(&waiter_devices, &[&a, &b]);
+    assert_eq!(transport.sent_count(), 1);
+    client.signal_shutdown_sync();
+}
+
+/// Partial overlap: the second caller leads only the users no flight
+/// covers. Its IQ carries exactly the uncovered user, and it does not
+/// finish until the flight covering its other user also lands.
+#[tokio::test]
+async fn cold_resolve_fetches_only_users_no_flight_covers() {
+    let (client, transport) = create_iq_test_client().await;
+    let a = Jid::pn("12025550251");
+    let b = Jid::pn("12025550252");
+    let c = Jid::pn("12025550253");
+    for user in [&a, &b, &c] {
+        seed_adv_primary(&client, user).await;
+    }
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone(), b.clone()];
+        async move { running.get_group_user_devices_owned(users).await }
+    });
+    let first = decode_sent_iq(&transport, 0).await;
+    let waiter = tokio::spawn({
+        let running = client.clone();
+        let users = vec![b.clone(), c.clone()];
+        async move { running.get_group_user_devices_owned(users).await }
+    });
+    wait_for_flight_join(&client, &b).await;
+    let second = decode_sent_iq(&transport, 1).await;
+    let second_requested = answer_usync_request(&client, &second).await;
+    assert_eq!(
+        second_requested,
+        vec![c.clone()],
+        "the overlapping caller fetches only the uncovered user"
+    );
+    // Barrier: the waiter's own flight for c has retired, so it is parked
+    // on the leader flight covering b and cannot have finished.
+    wait_for_flight_entries(&client, 2).await;
+    assert!(
+        !waiter.is_finished(),
+        "waiter finished before the flight covering b landed"
+    );
+    let first_requested = answer_usync_request(&client, &first).await;
+    assert_eq!(first_requested, vec![a.clone(), b.clone()]);
+    let (leader_devices, leader_complete) = leader.await.unwrap().unwrap();
+    let (waiter_devices, waiter_complete) = waiter.await.unwrap().unwrap();
+    assert!(leader_complete && waiter_complete);
+    assert_devices_for(&leader_devices, &[&a, &b]);
+    assert_devices_for(&waiter_devices, &[&b, &c]);
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+/// A leader whose fetch the server refuses hands the refusal to its
+/// joiner. The joiner returns the same typed refusal (code and backoff
+/// included) instead of re-sending the refused request, so N concurrent
+/// callers cost one refused IQ, not N serial retries.
+#[tokio::test]
+async fn cold_dm_resolve_shares_leader_refusal_without_retry() {
+    let (client, transport) = create_iq_test_client().await;
+    let a = Jid::pn("12025550261");
+    seed_adv_primary(&client, &a).await;
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    let first = decode_sent_iq(&transport, 0).await;
+    let waiter = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    wait_for_flight_join(&client, &a).await;
+    assert_eq!(transport.sent_count(), 1);
+    let id = first
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    let error = NodeBuilder::new("iq")
+        .attr("id", id.as_str())
+        .attr("type", "error")
+        .attr("from", "s.whatsapp.net")
+        .children([NodeBuilder::new("error")
+            .attr("code", "500")
+            .attr("text", "internal-server-error")
+            .attr("backoff", "30")
+            .build()])
+        .build();
+    answer_iq(&client, &id, &error).await;
+    let leader_result = tokio::time::timeout(Duration::from_secs(5), leader)
+        .await
+        .expect("leader must finish")
+        .unwrap();
+    let leader_error = leader_result.unwrap_err();
+    assert!(
+        leader_error.to_string().contains("code=500"),
+        "leader keeps the refusal: {leader_error}"
+    );
+    let waiter_result = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("waiter must finish")
+        .unwrap();
+    let waiter_error = waiter_result.unwrap_err();
+    assert!(
+        waiter_error.to_string().contains("code=500"),
+        "joiner returns the shared refusal: {waiter_error}"
+    );
+    assert!(
+        waiter_error.to_string().contains("backoff=Some(30)"),
+        "joiner keeps the server backoff: {waiter_error}"
+    );
+    assert_eq!(
+        transport.sent_count(),
+        1,
+        "the shared refusal must not turn into a per-caller retry"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Cancelling the leader releases its joiner to lead the user itself: the
+/// lease drops with the future and records no refusal, the joiner wakes,
+/// and a fresh attempt stays possible instead of inheriting cancellation.
+#[tokio::test]
+async fn cold_dm_resolve_retries_after_leader_cancellation() {
+    let (client, transport) = create_iq_test_client().await;
+    let a = Jid::pn("12025550271");
+    seed_adv_primary(&client, &a).await;
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    let _first = decode_sent_iq(&transport, 0).await;
+    let waiter = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    wait_for_flight_join(&client, &a).await;
+    assert_eq!(transport.sent_count(), 1);
+    leader.abort();
+    let leader_error = leader.await.unwrap_err();
+    assert!(leader_error.is_cancelled());
+    let second = decode_sent_iq(&transport, 1).await;
+    let requested = answer_usync_request(&client, &second).await;
+    assert_eq!(requested, vec![a.clone()]);
+    let waiter_devices = waiter.await.unwrap().unwrap();
+    assert_devices_for(&waiter_devices, &[&a]);
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+async fn wait_for_flight_entries(client: &Client, expected: usize) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if client
+                .inbound_queues()
+                .adv_bootstrap()
+                .device_list_flights
+                .debug_counts()
+                .0
+                == expected
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("flight entries must settle");
+}
+
+/// `notify_connection_shutdown` fires the connection signal with no
+/// generation bump. A joiner parked on a leader flight must stop promptly
+/// with the connection error: it cannot loop on the fired signal, park on
+/// the dead leader, or spend a new fetch on the same connection.
+#[tokio::test]
+async fn cold_joiner_stops_on_connection_shutdown_without_a_new_fetch() {
+    let (client, transport) = create_iq_test_client().await;
+    let a = Jid::pn("12025550291");
+    seed_adv_primary(&client, &a).await;
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    let _first = decode_sent_iq(&transport, 0).await;
+    let waiter = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    wait_for_flight_join(&client, &a).await;
+    assert_eq!(transport.sent_count(), 1);
+    let generation_before = client
+        .connection_generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    client.notify_connection_shutdown();
+    assert_eq!(
+        client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire),
+        generation_before,
+        "this shutdown path must not bump the generation"
+    );
+    let waiter_result = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("joiner must stop promptly on shutdown")
+        .unwrap();
+    let error = waiter_result.unwrap_err();
+    assert!(
+        error.to_string().contains("not connected"),
+        "joiner stops with the connection error: {error}"
+    );
+    assert_eq!(transport.sent_count(), 1, "no new fetch was sent");
+    leader.abort();
+    let _ = leader.await;
+    client.signal_shutdown_sync();
+}
+
+/// Partial overlap under shutdown: the waiter's own fetch for its uncovered
+/// user completes and its flight retires at once, while it is still joined
+/// on the leader for the shared user. Shutdown then stops the waiter with
+/// the connection error and no retry fetch for the shared user.
+#[tokio::test]
+async fn cold_partial_joiner_retires_own_flight_then_stops_on_shutdown() {
+    let (client, transport) = create_iq_test_client().await;
+    let a = Jid::pn("12025550301");
+    let b = Jid::pn("12025550302");
+    let c = Jid::pn("12025550303");
+    for user in [&a, &b, &c] {
+        seed_adv_primary(&client, user).await;
+    }
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone(), b.clone()];
+        async move { running.get_group_user_devices_owned(users).await }
+    });
+    let _first = decode_sent_iq(&transport, 0).await;
+    let waiter = tokio::spawn({
+        let running = client.clone();
+        let users = vec![b.clone(), c.clone()];
+        async move { running.get_group_user_devices_owned(users).await }
+    });
+    wait_for_flight_join(&client, &b).await;
+    let second = decode_sent_iq(&transport, 1).await;
+    let second_requested = answer_usync_request(&client, &second).await;
+    assert_eq!(second_requested, vec![c.clone()]);
+    // The covered flight (a, b) stays; the waiter's own flight for c is
+    // retired as soon as its fetch ends, not when the joined flight does.
+    wait_for_flight_entries(&client, 2).await;
+    assert!(
+        !waiter.is_finished(),
+        "waiter is parked on the shared flight"
+    );
+    client.notify_connection_shutdown();
+    let waiter_result = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("waiter must stop promptly on shutdown")
+        .unwrap();
+    let error = waiter_result.unwrap_err();
+    assert!(
+        error.to_string().contains("not connected"),
+        "waiter stops with the connection error: {error}"
+    );
+    assert_eq!(
+        transport.sent_count(),
+        2,
+        "no retry fetch for the shared user"
+    );
+    leader.abort();
+    let _ = leader.await;
+    client.signal_shutdown_sync();
+}
+
+/// Strict Refresh is an authoritative fetch, not a cache-preferred resolve.
+/// It never joins a cold flight: while a cold fetch for the same users is
+/// in flight, a refresh sends its own IQ over the full set.
+#[tokio::test]
+async fn strict_refresh_never_joins_a_cold_flight() {
+    let (client, transport) = create_iq_test_client().await;
+    let a = Jid::pn("12025550281");
+    let b = Jid::pn("12025550282");
+    for user in [&a, &b] {
+        seed_adv_primary(&client, user).await;
+    }
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone(), b.clone()];
+        async move { running.get_group_user_devices_owned(users).await }
+    });
+    let first = decode_sent_iq(&transport, 0).await;
+    let refresh = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone(), b.clone()];
+        async move { running.refresh_group_user_devices(users).await }
+    });
+    let second = decode_sent_iq(&transport, 1).await;
+    let refresh_requested = answer_usync_request(&client, &second).await;
+    assert_eq!(
+        refresh_requested,
+        vec![a.clone(), b.clone()],
+        "strict refresh re-queries the full set instead of joining"
+    );
+    let refresh_devices = refresh.await.unwrap().unwrap();
+    assert_devices_for(&refresh_devices, &[&a, &b]);
+    let cold_requested = answer_usync_request(&client, &first).await;
+    assert_eq!(cold_requested, vec![a.clone(), b.clone()]);
+    let (leader_devices, leader_complete) = leader.await.unwrap().unwrap();
+    assert!(leader_complete);
+    assert_devices_for(&leader_devices, &[&a, &b]);
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+/// A drained burst leaves no flight state behind. The per-generation table
+/// is removed with its last lease, so neither entries nor their capacity
+/// stay retained. The proof is exact: a second identical cold burst after
+/// invalidation returns retained bytes to precisely the post-first-burst
+/// steady state, with no tolerance band.
+#[tokio::test]
+async fn cold_flights_release_their_tables_after_a_burst() {
+    let (client, transport) = create_iq_test_client().await;
+    let users: Vec<Jid> = (1..=48u32)
+        .map(|n| Jid::pn(format!("120255503{n:02}")))
+        .collect();
+    for user in &users {
+        seed_adv_primary(&client, user).await;
+    }
+    assert!(
+        client
+            .inbound_queues()
+            .adv_bootstrap_if_initialized()
+            .is_none(),
+        "cold discovery registry existed before first cold use"
+    );
+    let flights = &client.inbound_queues().adv_bootstrap().device_list_flights;
+    assert_eq!(flights.debug_counts(), (0, 0));
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = users.clone();
+        async move { running.get_user_devices_owned(users).await }
+    });
+    let first = decode_sent_iq(&transport, 0).await;
+    let waiter = tokio::spawn({
+        let running = client.clone();
+        let users = users.clone();
+        async move { running.get_user_devices_owned(users).await }
+    });
+    wait_for_flight_join(&client, &users[0]).await;
+    let requested = answer_usync_request(&client, &first).await;
+    assert_eq!(requested.len(), users.len());
+    let leader_devices = leader.await.unwrap().unwrap();
+    let waiter_devices = waiter.await.unwrap().unwrap();
+    assert_eq!(leader_devices.len(), users.len() * 2);
+    assert_eq!(waiter_devices.len(), users.len() * 2);
+    assert_eq!(transport.sent_count(), 1);
+    let flights = &client.inbound_queues().adv_bootstrap().device_list_flights;
+    assert_eq!(
+        flights.debug_counts(),
+        (0, 0),
+        "drained flights keep their tables retained"
+    );
+    assert_eq!(
+        flights.retained_bytes(),
+        0,
+        "drained flights retain dynamic bytes"
+    );
+    let retained_after_first = flights.retained_bytes();
+
+    // Second identical cold burst, now sequential. Retained bytes must land
+    // exactly on the post-first-burst steady state.
+    for user in &users {
+        client.invalidate_device_cache(&user.user).await;
+    }
+    let second_leader = tokio::spawn({
+        let running = client.clone();
+        let users = users.clone();
+        async move { running.get_user_devices_owned(users).await }
+    });
+    let second = decode_sent_iq(&transport, 1).await;
+    let second_requested = answer_usync_request(&client, &second).await;
+    assert_eq!(second_requested.len(), users.len());
+    let second_devices = second_leader.await.unwrap().unwrap();
+    assert_eq!(second_devices.len(), users.len() * 2);
+    let flights = &client.inbound_queues().adv_bootstrap().device_list_flights;
+    assert_eq!(flights.debug_counts(), (0, 0));
+    assert_eq!(flights.retained_bytes(), 0);
+    assert_eq!(
+        flights.retained_bytes(),
+        retained_after_first,
+        "retained flight bytes drifted between identical drained bursts"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Generation-only retirement: the leader is cancelled and the connection
+/// generation moves before the joiner re-claims. The joiner stops with the
+/// connection error and sends no replacement fetch on the new connection,
+/// even though its covered user is still missing.
+#[tokio::test]
+async fn cold_joiner_stops_when_generation_retires_after_leader_cancellation() {
+    let (client, transport) = create_iq_test_client().await;
+    let a = Jid::pn("12025550401");
+    seed_adv_primary(&client, &a).await;
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    let _first = decode_sent_iq(&transport, 0).await;
+    let waiter = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    wait_for_flight_join(&client, &a).await;
+    assert_eq!(transport.sent_count(), 1);
+    // Retire the scope first, while the joiner is still parked, then cancel
+    // the leader. No interleaving lets the joiner re-claim in between: it
+    // only wakes when the lease drops, and by then its generation is gone.
+    client
+        .connection_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    leader.abort();
+    let leader_error = leader.await.unwrap_err();
+    assert!(leader_error.is_cancelled());
+    let waiter_result = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("joiner must stop promptly on retirement")
+        .unwrap();
+    let error = waiter_result.unwrap_err();
+    assert!(
+        error.to_string().contains("not connected"),
+        "joiner stops with the connection error: {error}"
+    );
+    assert_eq!(transport.sent_count(), 1, "no replacement fetch was issued");
+    client.signal_shutdown_sync();
+}
+
+/// Omitted covered user: the leader answer carries no row for the shared
+/// user. The joiner does not inherit the omission as complete. It fetches
+/// that user itself, under its own group policy, and completes.
+#[tokio::test]
+async fn cold_joiner_fetches_omitted_user_under_own_policy() {
+    let (client, transport) = create_iq_test_client().await;
+    let a = Jid::pn("12025550411");
+    let b = Jid::pn("12025550412");
+    for user in [&a, &b] {
+        seed_adv_primary(&client, user).await;
+    }
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone(), b.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    let first = decode_sent_iq(&transport, 0).await;
+    let waiter = tokio::spawn({
+        let running = client.clone();
+        let users = vec![b.clone()];
+        async move { running.get_group_user_devices_owned(users).await }
+    });
+    wait_for_flight_join(&client, &b).await;
+    assert_eq!(transport.sent_count(), 1);
+    // Answer the leader with a row for a only. b is omitted.
+    let id = first
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    let row_a = adv_wire_response(&a, signed_key_index_bytes(vec![1], 1))
+        .get_optional_child("usync")
+        .unwrap()
+        .get_optional_child("list")
+        .unwrap()
+        .children()
+        .unwrap()[0]
+        .clone();
+    let response = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list").children([row_a]).build()])
+            .build()])
+        .build();
+    answer_iq(&client, &id, &response).await;
+    let leader_devices = leader.await.unwrap().unwrap();
+    assert_devices_for(&leader_devices, &[&a]);
+    let second = decode_sent_iq(&transport, 1).await;
+    let requested = answer_usync_request(&client, &second).await;
+    assert_eq!(
+        requested,
+        vec![b.clone()],
+        "the joiner fetches the omitted user itself"
+    );
+    let (waiter_devices, waiter_complete) = waiter.await.unwrap().unwrap();
+    assert!(waiter_complete);
+    assert_devices_for(&waiter_devices, &[&b]);
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+/// ACK delivery attaches the queue sidecar without touching cold
+/// discovery. The flight registry lives inside that cold attachment, so an
+/// ACK-only client allocates nothing for device-list flights and its
+/// predecessor sidecar layout is unchanged.
+#[tokio::test]
+async fn ack_only_client_allocates_no_cold_discovery_registry() {
+    let (client, _transport) = create_iq_test_client().await;
+    assert!(
+        client
+            .inbound_queues()
+            .adv_bootstrap_if_initialized()
+            .is_none(),
+        "cold discovery registry existed before any use"
+    );
+    let _ack = client.inbound_queues().ack_queue();
+    assert!(
+        client
+            .inbound_queues()
+            .adv_bootstrap_if_initialized()
+            .is_none(),
+        "attaching ACK delivery allocated the cold discovery registry"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// The generation a cold operation started under must still be current
+/// when its first miss captures the scope. A moved generation stops the
+/// operation before any claim.
+#[tokio::test]
+async fn cold_scope_for_miss_rejects_a_retired_generation() {
+    let (client, _transport) = create_iq_test_client().await;
+    let generation = client
+        .connection_generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    assert!(client.cold_scope_for_miss(generation).is_ok());
+    client
+        .connection_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    assert!(
+        client.cold_scope_for_miss(generation).is_err(),
+        "a scope from the retired generation must not be accepted"
+    );
+    assert!(client.cold_scope_for_miss(generation + 1).is_ok());
+    client.signal_shutdown_sync();
+}
+
+/// A refusal that lands after the scope retired is stale for every caller
+/// on that scope. The leader records it for its flight, then stops with
+/// the connection error instead of returning the refusal, and the joiner
+/// stops the same way. Neither re-sends the refused request.
+#[tokio::test]
+async fn cold_resolve_returns_retirement_before_a_delayed_refusal() {
+    let (client, transport) = create_iq_test_client().await;
+    let a = Jid::pn("12025550421");
+    seed_adv_primary(&client, &a).await;
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    let first = decode_sent_iq(&transport, 0).await;
+    let waiter = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    wait_for_flight_join(&client, &a).await;
+    assert_eq!(transport.sent_count(), 1);
+    client
+        .connection_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let id = first
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    let refusal = NodeBuilder::new("iq")
+        .attr("id", id.as_str())
+        .attr("type", "error")
+        .attr("from", "s.whatsapp.net")
+        .children([NodeBuilder::new("error")
+            .attr("code", "500")
+            .attr("text", "internal-server-error")
+            .attr("backoff", "30")
+            .build()])
+        .build();
+    answer_iq(&client, &id, &refusal).await;
+    let leader_result = tokio::time::timeout(Duration::from_secs(5), leader)
+        .await
+        .expect("leader must finish")
+        .unwrap();
+    let leader_error = leader_result.unwrap_err();
+    assert!(
+        leader_error.to_string().contains("not connected"),
+        "retired leader stops with the connection error: {leader_error}"
+    );
+    assert!(
+        !leader_error.to_string().contains("code=500"),
+        "stale refusal must not be the leader outcome: {leader_error}"
+    );
+    let waiter_result = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .expect("waiter must finish")
+        .unwrap();
+    let waiter_error = waiter_result.unwrap_err();
+    assert!(
+        waiter_error.to_string().contains("not connected"),
+        "waiter stops with the connection error: {waiter_error}"
+    );
+    assert_eq!(transport.sent_count(), 1);
+    client.signal_shutdown_sync();
+}
+
+/// The confirmed-absent batch rides to the result on the guarded verdict
+/// alone. The refused primary comes back directly, the cached sibling
+/// keeps its probed devices, no IQ is spent, and the view stays partial.
+#[tokio::test]
+async fn group_confirmed_absent_batch_keeps_primaries_directly() {
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550441");
+    let accepted = Jid::pn("12025550442");
+    seed_adv_primary(&client, &accepted).await;
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut requests = 0usize;
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    first.unwrap();
+    let (second, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert!(kinds.is_empty(), "confirmed batch spends no IQ: {kinds:?}");
+    let (devices, complete) = second.unwrap();
+    assert!(!complete, "the fallback view must not read as complete");
+    assert!(
+        devices.contains(&refused.to_non_ad()),
+        "confirmed primary preserved directly: {devices:?}"
+    );
+    assert!(devices.contains(&accepted.with_device(2)));
+    assert_eq!(
+        devices
+            .iter()
+            .filter(|device| device.user == refused.user)
+            .count(),
+        1,
+        "confirmed primary must not be duplicated: {devices:?}"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A generation move while the absent check waits must not combine warm
+/// rows probed under the old generation with the replacement fetch. The
+/// operation re-reads the full input under the live generation before
+/// claiming, so the cached sibling serves its replacement row, not the
+/// stale one from the first probe.
+#[tokio::test]
+async fn group_generation_change_rereads_cached_sibling_before_fetch() {
+    use wacore::types::jid::JidExt as _;
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550431");
+    let accepted = Jid::pn("12025550432");
+    seed_adv_primary(&client, &accepted).await;
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut requests = 0usize;
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    let (first_devices, _) = first.unwrap();
+    assert!(first_devices.contains(&accepted.with_device(2)));
+
+    let lock = client
+        .session_lock_for(refused.to_protocol_address().as_str())
+        .await;
+    let guard = lock.lock().await;
+    let baseline = Arc::strong_count(&lock);
+    let running = client.clone();
+    let driving_transport = transport.clone();
+    let drive_users = users.clone();
+    let driving = tokio::spawn(async move {
+        let mut requests = 3usize;
+        drive_refused_group_resolve(
+            &running,
+            &driving_transport,
+            drive_users,
+            &mut requests,
+            RefusedIdentityAnswer::Absent,
+        )
+        .await
+    });
+    crate::test_utils::wait_for_lock_waiter(&lock, baseline).await;
+    client
+        .update_device_list(registry_record_with_device(&accepted, 9))
+        .await
+        .unwrap();
+    client
+        .connection_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    drop(guard);
+    let (second, kinds) = driving.await.unwrap();
+    assert_eq!(
+        kinds,
+        ["usync", "bundle", "identity"],
+        "the stale sample loses only the skip, on the live generation"
+    );
+    let (devices, complete) = second.unwrap();
+    assert!(!complete);
+    assert!(
+        devices.contains(&accepted.with_device(9)),
+        "sibling serves its replacement row: {devices:?}"
+    );
+    assert!(
+        !devices.contains(&accepted.with_device(2)),
+        "stale sibling row leaked into the result: {devices:?}"
+    );
+    assert!(devices.contains(&refused.to_non_ad()));
+    client.signal_shutdown_sync();
+}
+
+/// The same barrier with the shutdown signal fired and no generation
+/// move. The pre-claim restart must not claim a replacement fetch on the
+/// fired signal. The operation stops with the connection error and
+/// spends no IQ.
+#[tokio::test]
+async fn group_shutdown_during_absent_check_stops_without_a_fetch() {
+    use wacore::types::jid::JidExt as _;
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550451");
+    let accepted = Jid::pn("12025550452");
+    seed_adv_primary(&client, &accepted).await;
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut requests = 0usize;
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    first.unwrap();
+
+    let lock = client
+        .session_lock_for(refused.to_protocol_address().as_str())
+        .await;
+    let guard = lock.lock().await;
+    let baseline = Arc::strong_count(&lock);
+    let running = client.clone();
+    let driving_transport = transport.clone();
+    let drive_users = users.clone();
+    let driving = tokio::spawn(async move {
+        let mut requests = 3usize;
+        drive_refused_group_resolve(
+            &running,
+            &driving_transport,
+            drive_users,
+            &mut requests,
+            RefusedIdentityAnswer::Absent,
+        )
+        .await
+    });
+    crate::test_utils::wait_for_lock_waiter(&lock, baseline).await;
+    let generation_before = client
+        .connection_generation
+        .load(std::sync::atomic::Ordering::Acquire);
+    client.notify_connection_shutdown();
+    assert_eq!(
+        client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire),
+        generation_before,
+        "this shutdown path must not bump the generation"
+    );
+    drop(guard);
+    let (second, kinds) = driving.await.unwrap();
+    assert!(
+        kinds.is_empty(),
+        "no replacement fetch was claimed: {kinds:?}"
+    );
+    let error = second.unwrap_err();
+    assert!(
+        error.to_string().contains("not connected"),
+        "operation stops with the connection error: {error}"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Real connection cleanup fires the old shutdown signal, moves the
+/// generation, and installs a fresh unfired signal. A scope captured
+/// before that cleanup must stop, not recapture into the fresh signal and
+/// claim a replacement fetch. The joiner is parked before its first
+/// claim, exactly like the generation-only sibling control.
+#[tokio::test]
+async fn group_fired_old_signal_with_generation_move_never_recaptures() {
+    use wacore::types::jid::JidExt as _;
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550461");
+    let accepted = Jid::pn("12025550462");
+    seed_adv_primary(&client, &accepted).await;
+    let users = vec![refused.clone(), accepted.clone()];
+    let mut requests = 0usize;
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    first.unwrap();
+
+    let lock = client
+        .session_lock_for(refused.to_protocol_address().as_str())
+        .await;
+    let guard = lock.lock().await;
+    let baseline = Arc::strong_count(&lock);
+    let running = client.clone();
+    let driving_transport = transport.clone();
+    let drive_users = users.clone();
+    let driving = tokio::spawn(async move {
+        let mut requests = 3usize;
+        drive_refused_group_resolve(
+            &running,
+            &driving_transport,
+            drive_users,
+            &mut requests,
+            RefusedIdentityAnswer::Absent,
+        )
+        .await
+    });
+    crate::test_utils::wait_for_lock_waiter(&lock, baseline).await;
+    // Cleanup order: fire the old signal, move the generation, install a
+    // fresh unfired signal. The parked operation captured the old signal.
+    client.notify_connection_shutdown();
+    client
+        .connection_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    client.reset_connection_shutdown();
+    drop(guard);
+    let (second, kinds) = driving.await.unwrap();
+    assert!(
+        kinds.is_empty(),
+        "no replacement fetch may be claimed: {kinds:?}"
+    );
+    let error = second.unwrap_err();
+    assert!(
+        error.to_string().contains("not connected"),
+        "operation stops with the connection error: {error}"
+    );
+    client.signal_shutdown_sync();
+}
