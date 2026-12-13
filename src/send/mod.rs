@@ -7754,6 +7754,64 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn warm_skdm_memo_lookup_allocations_stay_flat_as_group_grows() {
+        async fn measure(member_count: usize) -> crate::test_alloc::HeapSample {
+            use futures::FutureExt;
+
+            let fixture = GroupSendFixture::new_lid(member_count).await;
+            let companion = fixture.add_own_companion(1).await;
+            fixture.send_text("cold send").await;
+            fixture
+                .send_text("first warm send, populates both memos")
+                .await;
+            let group_info = fixture
+                .client
+                .get_group_cache()
+                .get(&fixture.group)
+                .await
+                .expect("group metadata must be cached");
+            let group_jid = fixture.group.to_string();
+            let lookup = || {
+                fixture.client.resolve_skdm_targets_memoized(
+                    &fixture.group,
+                    &group_jid,
+                    &group_info,
+                    &fixture.own_sending,
+                )
+            };
+            lookup().await.expect("warm lookup must resolve");
+            let before = fixture.client.device_memo_stats();
+            // heap_sample is thread local, so poll the lookup once on this
+            // thread instead of letting the executor run it elsewhere.
+            let (sample, measured) = crate::test_alloc::heap_sample(|| lookup().now_or_never());
+            let (devices, needs) = measured
+                .expect("warm lookup must complete in one poll on this thread")
+                .expect("warm lookup must resolve");
+            assert_eq!(needs, vec![companion]);
+            assert_eq!(devices.devices().len(), member_count + 2);
+            let window = fixture.client.device_memo_stats().since(&before);
+            assert_eq!(window.group_devices.hits, 1, "{window}");
+            assert_eq!(window.skdm_targets.hits, 1, "{window}");
+            sample
+        }
+
+        let small = measure(2).await;
+        let large = measure(64).await;
+        assert!(
+            large.allocations <= small.allocations + 4,
+            "took {} allocations for 64 members and {} for 2",
+            large.allocations,
+            small.allocations
+        );
+        assert!(
+            large.peak <= small.peak + 1024,
+            "took {} peak bytes for 64 members and {} for 2",
+            large.peak,
+            small.peak
+        );
+    }
+
     /// Exact SKDM recipient devices of the message stanza at `index`.
     /// Panics on a `<to>` without a `jid`, so a missing attribute cannot
     /// pass as an omitted recipient.
