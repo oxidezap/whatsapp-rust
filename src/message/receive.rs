@@ -3652,7 +3652,7 @@ impl Client {
         if let Some(history_sync) = history_sync_taken {
             if info.source.is_from_me
                 && info.source.sender.device == 0
-                && self.history_sync_durability_hook.get().is_none()
+                && self.history_sync_durability_hook().is_none()
             {
                 self.handle_history_sync(info.id.to_string(), history_sync)
                     .await;

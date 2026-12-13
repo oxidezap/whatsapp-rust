@@ -2112,7 +2112,7 @@ impl Client {
             // Use every original carrier, before projection deduplication can
             // collapse distinct history notifications to the same empty message.
             // The same journal supplies these bytes on redelivery after restart.
-            if self.history_sync_durability_hook.get().is_some() {
+            if self.history_sync_durability_hook().is_some() {
                 for delivery in pending.iter() {
                     let Some((_, carrier)) = &delivery.carrier else {
                         continue;

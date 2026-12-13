@@ -1691,7 +1691,7 @@ mod tests {
         assert!(client.inbound_durability_hook.get().is_none());
         assert!(client.history_sync_capture_hook.get().is_none());
         assert!(Arc::ptr_eq(
-            client.history_sync_durability_hook.get().unwrap(),
+            client.history_sync_durability_hook().unwrap(),
             &hook
         ));
 

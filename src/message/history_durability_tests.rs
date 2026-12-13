@@ -239,8 +239,10 @@ async fn client_with_http_and_runtime(
         ..Default::default()
     });
     client
-        .history_sync_durability_hook
-        .set(hook.clone())
+        .history_sync_durability_registration
+        .set(Box::new(
+            crate::types::history_sync_durability::HistoryDurabilityRegistration::new(hook.clone()),
+        ))
         .ok()
         .unwrap();
     (client, hook, transport, receiver)
@@ -1369,4 +1371,497 @@ async fn durable_history_intake_retains_unknown_notification_fields() {
     assert_eq!(hook.records.lock().unwrap()[0].1, wire);
     drop(receiver.recv().await.unwrap());
     history_idle(&client).await;
+}
+
+fn on_demand_notification(
+    chunk_order: u32,
+    msg_id: &str,
+    text: &str,
+) -> wa::message::HistorySyncNotification {
+    let chat = "15550000002@s.whatsapp.net";
+    let mut history = wa::HistorySync::default();
+    history.sync_type = wa::history_sync::HistorySyncType::ON_DEMAND;
+    history.conversations = vec![{
+        let mut proto_value = wa::Conversation::default();
+        proto_value.id = chat.into();
+        proto_value.messages = vec![{
+            let mut proto_value = wa::HistorySyncMsg::default();
+            proto_value.message = waproto::protobuf::MessageField::some({
+                let mut proto_value = wa::WebMessageInfo::default();
+                proto_value.key = waproto::protobuf::MessageField::some({
+                    let mut proto_value = wa::MessageKey::default();
+                    proto_value.remote_jid = Some(chat.to_string());
+                    proto_value.from_me = Some(false);
+                    proto_value.id = Some(msg_id.to_string());
+                    proto_value
+                });
+                proto_value.message = waproto::protobuf::MessageField::some({
+                    let mut proto_value = wa::Message::default();
+                    proto_value.conversation = Some(text.to_string());
+                    proto_value
+                });
+                proto_value
+            });
+            proto_value.msg_order_id = Some(1);
+            proto_value
+        }];
+        proto_value
+    }];
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&waproto::codec::history_sync_to_vec(&history))
+        .unwrap();
+    let compressed = encoder.finish().unwrap();
+    let mut notification = wa::message::HistorySyncNotification::default();
+    notification.sync_type = Some(wa::message::HistorySyncType::ON_DEMAND);
+    notification.file_length = Some(compressed.len() as u64);
+    notification.chunk_order = Some(chunk_order);
+    notification.progress = Some(50);
+    notification.peer_data_request_session_id = Some("synthetic-ondemand-session".into());
+    notification.initial_hist_bootstrap_inline_payload = Some(compressed);
+    notification
+}
+
+async fn hist_receipt_count(
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    message_id: &str,
+) -> usize {
+    let mut receipts = 0;
+    for index in 0..transport.sent().len() {
+        let frame = crate::test_utils::decode_sent_iq(transport, index).await;
+        let node = frame.get();
+        let mut attrs = node.attrs();
+        if node.tag.as_ref() == "receipt"
+            && attrs.optional_string("type").as_deref() == Some("hist_sync")
+            && attrs.optional_string("id").as_deref() == Some(message_id)
+        {
+            receipts += 1;
+        }
+    }
+    receipts
+}
+
+#[tokio::test]
+async fn on_demand_exact_duplicate_after_completion_is_coalesced_at_durable_intake() {
+    let (client, hook, transport) = memory_client().await;
+    let third_info = info("ONDEMAND_CHUNK2");
+    let dup_info = info("ONDEMAND_DUP");
+    let first = on_demand_notification(0, "HISTMSG1", "one");
+    assert!(receive(&client, &dup_info, first.clone()).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 1);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_DUP").await, 1);
+
+    // The exact copy still reaches admission and the durability hook, commits
+    // and acks its carrier, and attempts its completion receipt. The worker
+    // does not download, capture a chunk, or dispatch it again.
+    assert!(receive(&client, &dup_info, first).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_DUP").await, 2);
+    assert!(pending(&client, &dup_info).await.is_none());
+
+    // A second distinct chunk under the same session still processes.
+    let third = on_demand_notification(1, "HISTMSG2", "two");
+    assert!(receive(&client, &third_info, third).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 3);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_CHUNK2").await, 1);
+}
+
+#[tokio::test]
+async fn on_demand_same_stanza_from_different_sender_still_processes() {
+    let (client, hook, transport) = memory_client().await;
+    let pn_info = info("ONDEMAND_SENDER");
+    assert!(
+        receive(
+            &client,
+            &pn_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    let mut lid_source = (*pn_info).clone();
+    lid_source.source.sender = "15550000001@lid".parse().unwrap();
+    let lid_info = Arc::new(lid_source);
+    assert!(
+        receive(
+            &client,
+            &lid_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    {
+        let records = hook.records.lock().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_ne!(records[0].0.sender, records[1].0.sender);
+    }
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_SENDER").await, 2);
+}
+
+#[tokio::test]
+async fn on_demand_conflicting_copy_still_reaches_the_durability_hook() {
+    let (client, hook, transport) = memory_client().await;
+    let dup_info = info("ONDEMAND_CONFLICT");
+    assert!(
+        receive(
+            &client,
+            &dup_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+
+    // Only encHandle differs. The hook contract rejects conflicting bytes
+    // under one key, so this copy must reach the hook and stay unacked.
+    let mut enc_changed = on_demand_notification(0, "HISTMSG1", "one");
+    enc_changed.enc_handle = Some("synthetic-other-handle".to_string());
+    assert!(!receive(&client, &dup_info, enc_changed).await);
+    assert!(pending(&client, &dup_info).await.is_some());
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_CONFLICT").await, 1);
+
+    // An unknown wire field differs. Same expectation through the raw carrier.
+    fn nested(field: u32, body: &[u8]) -> Bytes {
+        let mut wire = Vec::new();
+        waproto::protobuf::encoding::encode_varint(u64::from(field) << 3 | 2, &mut wire);
+        waproto::protobuf::encoding::encode_varint(body.len() as u64, &mut wire);
+        wire.extend_from_slice(body);
+        Bytes::from(wire)
+    }
+    let mut wire = waproto::codec::history_sync_notification_to_vec(&on_demand_notification(
+        0, "HISTMSG1", "one",
+    ));
+    wire.extend_from_slice(&[0xc0, 0x3e, 0x7b]);
+    let protocol = nested(
+        waproto::tags::message::protocol_message::HISTORY_SYNC_NOTIFICATION,
+        &wire,
+    );
+    let carrier = nested(waproto::tags::message::PROTOCOL_MESSAGE, &protocol);
+    assert!(
+        client
+            .commit_history_sync_carrier(&dup_info, carrier)
+            .await
+            .is_err()
+    );
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 3);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn on_demand_duplicate_repeats_receipt_attempt_after_first_receipt_fails() {
+    let (client, hook, transport) = memory_client().await;
+    let dup_info = info("ONDEMAND_RECEIPT_RETRY");
+    // No socket: the completion receipt send fails, but inline processing
+    // still completes. Account identity stays put, as it would for a
+    // transport failure on a healthy client.
+    let saved_socket = client.noise_socket.lock().unwrap().take();
+    assert!(
+        receive(
+            &client,
+            &dup_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_RECEIPT_RETRY").await,
+        0
+    );
+
+    *client.noise_socket.lock().unwrap() = saved_socket;
+    assert!(
+        receive(
+            &client,
+            &dup_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        hook.chunks.load(Ordering::SeqCst),
+        1,
+        "the healthy redelivery repeats the receipt, not the processing"
+    );
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_RECEIPT_RETRY").await,
+        1
+    );
+    assert!(pending(&client, &dup_info).await.is_none());
+}
+
+struct CountingHistoryHttp {
+    body: Vec<u8>,
+    requests: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl crate::http::HttpClient for CountingHistoryHttp {
+    async fn execute(
+        &self,
+        _request: crate::http::HttpRequest,
+    ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        Ok(crate::http::HttpResponse::new(200, self.body.clone()))
+    }
+}
+
+fn on_demand_external_notification() -> (wa::message::HistorySyncNotification, Vec<u8>) {
+    let mut notification = on_demand_notification(0, "HISTMSG1", "one");
+    let compressed = notification
+        .initial_hist_bootstrap_inline_payload
+        .take()
+        .unwrap();
+    let encrypted =
+        wacore::upload::encrypt_media(&compressed, wacore::download::MediaType::History).unwrap();
+    notification.direct_path = Some("/synthetic-history".to_string());
+    notification.media_key = Some(encrypted.media_key.to_vec());
+    notification.file_sha256 = Some(encrypted.file_sha256.to_vec());
+    notification.file_enc_sha256 = Some(encrypted.file_enc_sha256.to_vec());
+    (notification, encrypted.data_to_upload)
+}
+
+#[tokio::test]
+async fn on_demand_external_duplicate_skips_second_download_but_repeats_receipt() {
+    let (notification_proto, body) = on_demand_external_notification();
+    let http = Arc::new(CountingHistoryHttp {
+        body,
+        requests: AtomicUsize::new(0),
+    });
+    let (client, hook, transport, receiver) = client_with_http_and_runtime(
+        Arc::new(wacore::store::in_memory::InMemoryBackend::new()),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        http.clone(),
+    )
+    .await;
+    client.start_sync_task_worker(receiver);
+    *client.media_conn.write().await = Some(crate::mediaconn::MediaConn {
+        auth: "synthetic-history-auth".to_string(),
+        ttl: 300,
+        auth_ttl: Some(300),
+        hosts: vec![crate::mediaconn::MediaConnHost::new(
+            "cdn.example.invalid".to_string(),
+        )],
+        fetched_at: wacore::time::Instant::now(),
+    });
+    let dup_info = info("ONDEMAND_EXTERNAL");
+    assert!(receive(&client, &dup_info, notification_proto.clone()).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(http.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_EXTERNAL").await, 1);
+
+    // Exact live copy: the hook runs again per delivery, but the blob is not
+    // downloaded or processed a second time. The receipt attempt repeats.
+    assert!(receive(&client, &dup_info, notification_proto.clone()).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(http.requests.load(Ordering::SeqCst), 1);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_EXTERNAL").await, 2);
+
+    // Explicit host replay bypasses coalescing and downloads again.
+    hook.require_journal.store(false, Ordering::SeqCst);
+    let wire = waproto::codec::history_sync_notification_to_vec(&notification_proto);
+    client
+        .replay_history_sync_notification(&key(&dup_info), &wire)
+        .await
+        .unwrap();
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(http.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_EXTERNAL").await, 3);
+
+    // Admission still runs per delivery and short-circuits before the hook.
+    let notifications_before = hook.notifications.load(Ordering::SeqCst);
+    client.set_skip_history_sync(true);
+    assert!(receive(&client, &dup_info, notification_proto.clone()).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(
+        hook.notifications.load(Ordering::SeqCst),
+        notifications_before
+    );
+    assert_eq!(http.requests.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_EXTERNAL").await, 4);
+}
+
+async fn completed_match_receipt_count_after_permit(shutdown: bool) -> usize {
+    let (client, hook, transport) = memory_client().await;
+    let digest = [7u8; 32];
+    client.record_completed_on_demand(digest);
+    let match_info = info("ONDEMAND_TERMINAL");
+    let mut tracker = client.begin_history_sync_task(0);
+    tracker.set_durable_context(key(&match_info), Some(digest));
+    let permit = client.acquire_history_sync_permit().await.unwrap();
+    if shutdown {
+        client.signal_shutdown_sync();
+    }
+    client
+        .process_history_sync_task_with_permit(
+            "ONDEMAND_TERMINAL".to_string(),
+            on_demand_notification(0, "HISTMSG1", "one").into(),
+            &mut tracker,
+            permit,
+        )
+        .await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(
+        hook.chunks.load(Ordering::SeqCst),
+        0,
+        "the completed-match shortcut must not run the inner processor"
+    );
+    hist_receipt_count(&transport, "ONDEMAND_TERMINAL").await
+}
+
+#[tokio::test]
+async fn on_demand_completed_match_attempts_receipt_when_running() {
+    assert_eq!(completed_match_receipt_count_after_permit(false).await, 1);
+}
+
+#[tokio::test]
+async fn on_demand_completed_match_skips_receipt_after_terminal_shutdown() {
+    assert_eq!(completed_match_receipt_count_after_permit(true).await, 0);
+}
+
+#[tokio::test]
+async fn on_demand_failed_chunk_still_processes_on_redelivery() {
+    let (client, hook, transport) = memory_client().await;
+    let dup_info = info("ONDEMAND_CHUNK_RETRY");
+    hook.fail.store(2, Ordering::SeqCst);
+    assert!(
+        receive(
+            &client,
+            &dup_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_CHUNK_RETRY").await,
+        0
+    );
+
+    hook.fail.store(0, Ordering::SeqCst);
+    assert!(
+        receive(
+            &client,
+            &dup_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_CHUNK_RETRY").await,
+        1
+    );
+}
+
+struct ToggleCaptureHook {
+    fail: AtomicBool,
+    attempts: AtomicUsize,
+    successes: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl crate::types::durability_hook::HistorySyncCaptureHook for ToggleCaptureHook {
+    async fn on_history_sync(
+        &self,
+        _client: Arc<Client>,
+        _message_id: &str,
+        _sync_type: Option<wa::message::HistorySyncType>,
+        _compressed: &[u8],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        if self.fail.load(Ordering::SeqCst) {
+            return Err("capture store unavailable".into());
+        }
+        self.successes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn on_demand_failed_capture_with_durability_still_processes_on_redelivery() {
+    let (client, hook, transport) = memory_client().await;
+    let capture = Arc::new(ToggleCaptureHook {
+        fail: AtomicBool::new(true),
+        attempts: AtomicUsize::new(0),
+        successes: AtomicUsize::new(0),
+    });
+    client
+        .history_sync_capture_hook
+        .set(capture.clone())
+        .ok()
+        .unwrap();
+    let dup_info = info("ONDEMAND_CAPTURE_RETRY");
+    assert!(
+        receive(
+            &client,
+            &dup_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(capture.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(capture.successes.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_CAPTURE_RETRY").await,
+        0
+    );
+
+    capture.fail.store(false, Ordering::SeqCst);
+    assert!(
+        receive(
+            &client,
+            &dup_info,
+            on_demand_notification(0, "HISTMSG1", "one")
+        )
+        .await
+    );
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(capture.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(capture.successes.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_CAPTURE_RETRY").await,
+        1
+    );
 }
