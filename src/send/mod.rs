@@ -1159,6 +1159,15 @@ mod group_direct_tests {
     }
 }
 
+/// Handed the filled ack context to its settler at the write boundary.
+/// Native tasks require the closure to be `Send`. Wasm tasks are local,
+/// and the context itself is not `Send` there because the waiter map
+/// holds a non-`Send` stream sink, so the wasm shape drops the bound.
+#[cfg(not(target_arch = "wasm32"))]
+type SendAckDetach = Box<dyn FnOnce(SendAckContext) + Send>;
+#[cfg(target_arch = "wasm32")]
+type SendAckDetach = Box<dyn FnOnce(SendAckContext)>;
+
 #[derive(Default)]
 pub(crate) struct SendAckContext {
     pub(crate) expected_phash: Option<wacore_binary::CompactString>,
@@ -1184,7 +1193,7 @@ pub(crate) struct SendAckContext {
     /// already-queued reply still settles. When the worker claimed the job
     /// but this future drops before the pipeline gets to detach, the
     /// context drop below transfers ownership the same way.
-    pub(crate) detach: Option<Box<dyn FnOnce(SendAckContext) + Send>>,
+    pub(crate) detach: Option<SendAckDetach>,
 }
 
 impl SendAckContext {
