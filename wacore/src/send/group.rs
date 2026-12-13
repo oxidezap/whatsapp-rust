@@ -51,30 +51,35 @@ pub struct PreparedGroupStanza {
 /// registry entries the caller should invalidate before the next resolution.
 ///
 /// `PrimaryIncomplete` holds counts only, so the failure that kept a primary
-/// unkeyed rides in `primary_source` instead of on the variant, and the
+/// unkeyed rides in the source chain instead of on the variant, and the
 /// public shape of the cause stays as it was. It holds the first concrete
 /// failure recorded against a primary. A companion's earlier failure is
 /// not attached here, because naming it as the primary's cause would blame
 /// the wrong device.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("required sender-key distribution failed")]
 pub struct RequiredSenderKeyDistributionError {
-    source: RequiredDistributionCause,
-    primary_source: Option<Box<DeviceEncryptionError>>,
+    #[source]
+    source: RequiredSenderKeyDistributionSource,
     stale_device_users: Vec<String>,
 }
 
-impl std::fmt::Display for RequiredSenderKeyDistributionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("required sender-key distribution failed")
-    }
+// No Error impl on purpose. Deref to the selected leaf is how the derive
+// exposes it as the source, as with BoxedErrorSource.
+#[derive(Debug)]
+struct RequiredSenderKeyDistributionSource {
+    cause: RequiredDistributionCause,
+    primary: Option<Box<DeviceEncryptionError>>,
 }
 
-impl std::error::Error for RequiredSenderKeyDistributionError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        if let Some(primary) = &self.primary_source {
-            return Some(&**primary as &(dyn std::error::Error + 'static));
+impl std::ops::Deref for RequiredSenderKeyDistributionSource {
+    type Target = dyn std::error::Error + 'static;
+
+    fn deref(&self) -> &Self::Target {
+        match self.primary.as_deref() {
+            Some(primary) => primary,
+            None => &self.cause,
         }
-        Some(&self.source)
     }
 }
 
@@ -89,8 +94,10 @@ impl RequiredSenderKeyDistributionError {
         primary_source: Option<Box<DeviceEncryptionError>>,
     ) -> Self {
         Self {
-            source,
-            primary_source,
+            source: RequiredSenderKeyDistributionSource {
+                cause: source,
+                primary: primary_source,
+            },
             stale_device_users,
         }
     }
@@ -123,7 +130,7 @@ impl RequiredSenderKeyDistributionError {
     }
 
     pub fn cause(&self) -> &RequiredDistributionCause {
-        &self.source
+        &self.source.cause
     }
 }
 

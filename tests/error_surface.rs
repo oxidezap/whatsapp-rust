@@ -612,6 +612,26 @@ fn required_distribution_is_its_own_send_error_variant() {
         &error,
         "SendError::RequiredSenderKeyDistribution",
     );
+    assert_eq!(error.to_string(), "required sender-key distribution failed");
+    let failure: &RequiredSenderKeyDistributionError = StdError::source(&error)
+        .expect("the typed failure is the immediate source")
+        .downcast_ref()
+        .expect("the immediate source is the typed failure");
+    assert_eq!(
+        failure.to_string(),
+        "required sender-key distribution failed"
+    );
+    let immediate = StdError::source(failure).expect("the cause stays immediate in the chain");
+    assert!(
+        matches!(
+            immediate.downcast_ref::<RequiredDistributionCause>(),
+            Some(RequiredDistributionCause::PrimaryIncomplete {
+                encrypted: 1,
+                required: 2
+            })
+        ),
+        "with no concrete primary failure, the cause itself is the immediate source"
+    );
     assert!(
         !error.is_transport_unavailable(),
         "a recipient refusal is not a transport loss"
@@ -653,6 +673,26 @@ fn required_distribution_carries_counts_and_a_concrete_primary_source() {
         }
     ));
     assert_eq!(failure.stale_device_users(), ["5511000000099"]);
+    assert_eq!(error.to_string(), "required sender-key distribution failed");
+    assert_eq!(
+        failure.to_string(),
+        "required sender-key distribution failed"
+    );
+    let required: &RequiredSenderKeyDistributionError = StdError::source(&error)
+        .expect("the typed failure is the immediate source")
+        .downcast_ref()
+        .expect("the immediate source is the typed failure");
+    let immediate = required
+        .source()
+        .expect("the concrete primary failure stays immediate");
+    assert!(
+        matches!(
+            immediate.downcast_ref::<DeviceEncryptionError>(),
+            Some(DeviceEncryptionError::Encrypt { address, .. })
+                if address == "5511000000099:0"
+        ),
+        "with a concrete primary failure, it is the immediate source, got {immediate}"
+    );
     let device_error = error
         .sources()
         .find_map(|source| source.downcast_ref::<DeviceEncryptionError>())
