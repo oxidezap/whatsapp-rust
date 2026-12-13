@@ -752,10 +752,12 @@ fn spawn_scheduled_ack_settler(settler: DetachedAckSettler) {
             None => false,
         };
         if discarded {
+            // Free the waiter before the wire becomes visible again, so
+            // no retry can observe the restored wire under the old id.
+            drop(context.ack_waiter_guard.take());
             if let Some(guard) = context.scheduled.as_mut() {
                 guard.restore();
             }
-            drop(context.ack_waiter_guard.take());
             drop(context);
             let _ = result_tx.send(ScheduledAcknowledgement::Indeterminate);
             return;
@@ -773,16 +775,17 @@ fn spawn_scheduled_ack_settler(settler: DetachedAckSettler) {
             message_id: &message_id,
         };
         let acknowledgement = settle_scheduled_ack(ack.as_ref(), &mut context, &settle);
+        // Free the waiter before any restoration makes the wire visible
+        // again, and before the result goes out, so a caller that retries
+        // on either can immediately re-register this id. The detached
+        // wire guard in the context drops right after without restoring,
+        // so only the rejection below puts the wire back.
+        drop(context.ack_waiter_guard.take());
         if matches!(acknowledgement, ScheduledAcknowledgement::Rejected { .. })
             && let Some(guard) = context.scheduled.as_mut()
         {
             guard.restore();
         }
-        // Removing the ack waiter runs before the result goes out so a
-        // caller that retries on it can immediately re-register this id.
-        // The detached wire guard in the context drops right after without
-        // restoring, so only the rejection above puts the wire back.
-        drop(context.ack_waiter_guard.take());
         drop(context);
         let _ = result_tx.send(acknowledgement);
     }));
@@ -1347,6 +1350,7 @@ mod tests {
         observer: ScheduledWriteObserver,
         result_rx: futures::channel::oneshot::Receiver<ScheduledAcknowledgement>,
         cell: Arc<std::sync::Mutex<Option<ScheduledWire>>>,
+        ack_tx: Option<futures::channel::oneshot::Sender<Arc<wacore_binary::OwnedNodeRef>>>,
     }
 
     fn settler_waiter_is_free(client: &Arc<Client>) -> bool {
@@ -1364,11 +1368,31 @@ mod tests {
 
     /// Worker claims the job, the caller context drops into the real
     /// settler, and the settler parks waiting for the claim to resolve.
-    async fn settler_claimed_attempt() -> SettlerAttempt {
+    async fn settler_claimed_attempt(direct_ack: bool) -> SettlerAttempt {
         use wacore::socket::noise_socket::SendObserver;
 
         let (client, _transport) = crate::test_utils::create_iq_test_client().await;
-        let (ack_rx, generation) = client.try_register_ack_waiter("CLAIMED-ID").unwrap();
+        // With a direct ack channel the registered entry is a dummy whose
+        // receiver is dropped unused, so the entry stays registered until
+        // the settler guard drops it and the test can deliver the ack
+        // without resolving the entry through the waiter map.
+        let (ack_rx, ack_tx, generation) = if direct_ack {
+            let (dummy_tx, _dummy_rx) = futures::channel::oneshot::channel();
+            let generation = client
+                .response_waiters
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .try_insert_guarded(
+                    "CLAIMED-ID".to_owned(),
+                    crate::client::ResponseWaiter::Iq(dummy_tx),
+                )
+                .unwrap();
+            let (ack_tx, ack_rx) = futures::channel::oneshot::channel();
+            (ack_rx, Some(ack_tx), generation)
+        } else {
+            let (ack_rx, generation) = client.try_register_ack_waiter("CLAIMED-ID").unwrap();
+            (ack_rx, None, generation)
+        };
         let waiter_guard = crate::request::ResponseWaiterGuard::new(
             client.response_waiters.clone(),
             "CLAIMED-ID".to_owned(),
@@ -1435,11 +1459,31 @@ mod tests {
             observer,
             result_rx,
             cell,
+            ack_tx,
         }
     }
 
     async fn wait_for_settler_claim(attempt: &SettlerAttempt) {
         crate::test_utils::wait_for_notifier_listeners(&attempt.handoff.resolved, 1).await;
+    }
+
+    /// Hold the wire cell, run the settlement trigger, and require the
+    /// waiter to free while restoration is still blocked on the held
+    /// cell. Holding the cell across the trigger is the point.
+    #[allow(clippy::await_holding_lock)]
+    async fn waiter_freed_while_cell_held<T>(
+        client: &Arc<Client>,
+        cell: &Arc<std::sync::Mutex<Option<ScheduledWire>>>,
+        trigger: impl FnOnce() -> T,
+    ) -> T {
+        let cell_hold = cell.lock().unwrap_or_else(|p| p.into_inner());
+        let output = trigger();
+        crate::test_utils::poll_until("waiter freed while restoration is held", || {
+            settler_waiter_is_free(client)
+        })
+        .await;
+        drop(cell_hold);
+        output
     }
 
     /// Worker claims, caller drops, then the observer drops without
@@ -1448,7 +1492,7 @@ mod tests {
     /// merely claimed proves no deadline started.
     #[tokio::test]
     async fn claimed_job_dropped_before_sending_restores_wire_and_frees_waiter() {
-        let mut attempt = settler_claimed_attempt().await;
+        let mut attempt = settler_claimed_attempt(false).await;
         wait_for_settler_claim(&attempt).await;
 
         tokio::time::pause();
@@ -1498,7 +1542,7 @@ mod tests {
     async fn claimed_job_then_sending_settles_accepted() {
         use wacore::socket::noise_socket::SendObserver;
 
-        let mut attempt = settler_claimed_attempt().await;
+        let mut attempt = settler_claimed_attempt(false).await;
         wait_for_settler_claim(&attempt).await;
         attempt.observer.sending();
 
@@ -1538,7 +1582,7 @@ mod tests {
     async fn claimed_job_then_sending_times_out_under_paused_time() {
         use wacore::socket::noise_socket::SendObserver;
 
-        let mut attempt = settler_claimed_attempt().await;
+        let mut attempt = settler_claimed_attempt(false).await;
         wait_for_settler_claim(&attempt).await;
 
         tokio::time::pause();
@@ -1547,12 +1591,40 @@ mod tests {
             attempt.handoff.resolved.total_listeners() == 0
         })
         .await;
-        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::advance(Duration::from_secs(29)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            futures::poll!(&mut attempt.result_rx).is_pending(),
+            "the ack deadline must not fire before 30 seconds"
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
 
-        let result = tokio::time::timeout(Duration::from_secs(120), &mut attempt.result_rx)
-            .await
-            .expect("ack deadline must expire under paused time")
-            .expect("settler must report a result");
+        // Poll the result directly instead of wrapping it in a second
+        // virtual timer, which would let the clock slip past the
+        // deadline being measured. A real-time bound caps a hang, and
+        // the virtual instant must not move while polling.
+        let virtual_at_deadline = tokio::time::Instant::now();
+        let real_started = wacore::time::Instant::now();
+        let result = loop {
+            match futures::poll!(&mut attempt.result_rx) {
+                std::task::Poll::Ready(result) => {
+                    break result.expect("settler must report a result");
+                }
+                std::task::Poll::Pending => {
+                    assert!(
+                        real_started.elapsed() < Duration::from_secs(5),
+                        "ack deadline must expire just past 30 seconds"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+        assert_eq!(
+            tokio::time::Instant::now(),
+            virtual_at_deadline,
+            "polling must not advance virtual time"
+        );
         assert_eq!(result, ScheduledAcknowledgement::Indeterminate);
         assert!(
             attempt
@@ -1566,6 +1638,138 @@ mod tests {
             settler_waiter_is_free(&attempt.client),
             "the settler releases the waiter after the timeout"
         );
+    }
+
+    /// Hold the wire cell while the proven-discard settlement runs. The
+    /// settler must free the waiter before it tries to restore the wire,
+    /// so a retry can never observe a restored wire whose id is still
+    /// occupied by the old waiter.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn discarded_settlement_frees_waiter_before_restoring_wire() {
+        let mut attempt = settler_claimed_attempt(false).await;
+        wait_for_settler_claim(&attempt).await;
+
+        let observer = attempt.observer;
+        waiter_freed_while_cell_held(&attempt.client, &attempt.cell, move || {
+            drop(observer);
+        })
+        .await;
+
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut attempt.result_rx)
+            .await
+            .expect("discard settlement must complete")
+            .expect("settler must report a result");
+        assert_eq!(result, ScheduledAcknowledgement::Indeterminate);
+        assert!(
+            attempt
+                .cell
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some(),
+            "the wire is restored after the waiter is freed"
+        );
+    }
+
+    /// Same ordering on the rejected-ack settlement. The ack arrives
+    /// over a direct channel so the dummy waiter entry stays registered
+    /// until the settler guard drops it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rejected_settlement_frees_waiter_before_restoring_wire() {
+        use wacore::socket::noise_socket::SendObserver;
+
+        let mut attempt = settler_claimed_attempt(true).await;
+        wait_for_settler_claim(&attempt).await;
+
+        let observer = attempt.observer;
+        let ack_tx = attempt.ack_tx.take().expect("direct ack channel");
+        let nack = wacore_binary::builder::NodeBuilder::new("ack")
+            .attr("class", "message")
+            .attr("id", "CLAIMED-ID")
+            .attr("error", "420")
+            .build();
+        let ack = crate::test_utils::node_to_owned_ref(&nack);
+        waiter_freed_while_cell_held(&attempt.client, &attempt.cell, move || {
+            observer.sending();
+            let _ = ack_tx.send(ack);
+        })
+        .await;
+
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut attempt.result_rx)
+            .await
+            .expect("rejected settlement must complete")
+            .expect("settler must report a result");
+        assert_eq!(
+            result,
+            ScheduledAcknowledgement::Rejected {
+                code: "420".to_owned()
+            }
+        );
+        assert!(
+            attempt
+                .cell
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some(),
+            "the wire is restored after the waiter is freed"
+        );
+    }
+
+    /// Same ordering on the caller-drop discard path. The context drops
+    /// on a plain thread while the test holds the wire cell. The waiter
+    /// guard must drop before the wire guard field restores.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn caller_drop_frees_waiter_before_restoring_wire() {
+        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        let (ack_rx, generation) = client.try_register_ack_waiter("CLAIMED-ID").unwrap();
+        drop(ack_rx);
+        let waiter_guard = crate::request::ResponseWaiterGuard::new(
+            client.response_waiters.clone(),
+            "CLAIMED-ID".to_owned(),
+            generation,
+        );
+        let handoff = Arc::new(ScheduledAckHandoff::new());
+        let cell = Arc::new(std::sync::Mutex::new(Some(ScheduledWire::new(
+            ScheduledRetry {
+                kind: ScheduledKind::Text,
+                scheduled_at: 1,
+            },
+            None,
+            [7u8; 32],
+        ))));
+        let wire = cell
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .unwrap();
+        let (parts_tx, _parts_rx) = futures::channel::oneshot::channel::<SendAckContext>();
+        let context = SendAckContext {
+            expected_phash: None,
+            scheduled: Some(ScheduledWireGuard::new(
+                cell.clone(),
+                wire,
+                Arc::clone(&handoff),
+            )),
+            scheduled_cancel_rkid: None,
+            repair: None,
+            ack_waiter_guard: Some(waiter_guard),
+            handoff: Some(handoff),
+            detach: Some(Box::new(move |parts| {
+                let _ = parts_tx.send(parts);
+            })),
+        };
+
+        let handle = waiter_freed_while_cell_held(&client, &cell, move || {
+            std::thread::spawn(move || drop(context))
+        })
+        .await;
+        handle.join().expect("context drop thread must finish");
+
+        assert!(
+            cell.lock().unwrap_or_else(|p| p.into_inner()).is_some(),
+            "the wire is restored after the waiter is freed"
+        );
+        assert!(settler_waiter_is_free(&client));
     }
 
     #[test]

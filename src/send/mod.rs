@@ -1225,9 +1225,11 @@ impl Drop for SendAckContext {
         };
         if handoff.claim_discard() {
             // The caller won against the worker, or the attempt was
-            // already discarded. Dropping the detach closure closes the
-            // settler's wait, and the field drops below restore the wire
-            // and free the waiter.
+            // already discarded. Free the waiter here, before the field
+            // drops below restore the wire, so no retry can observe a
+            // restored wire under the old id. Dropping the detach closure
+            // with the fields below closes the settler's wait.
+            drop(self.ack_waiter_guard.take());
             return;
         }
         // The worker won. Invoke the pending detach so the whole filled
@@ -1239,6 +1241,8 @@ impl Drop for SendAckContext {
         }
     }
 }
+
+pub(crate) type MarkedDevicesRecord = std::sync::Arc<std::sync::Mutex<Option<Vec<Jid>>>>;
 
 pub(crate) struct ScheduledAckRepair {
     pub(crate) generation: u64,
@@ -1252,6 +1256,12 @@ pub(crate) struct ScheduledAckRepair {
     /// in every `ResponseWaiter::GroupPhash` entry of the retained waiter
     /// map, where a field only this path sets would grow every bucket.
     pub(crate) resend_payload: Option<std::sync::Arc<Vec<u8>>>,
+    /// Devices this attempt's epilogue actually marked warm, written
+    /// under the distribution guard before that guard drops. `None`
+    /// until marking completes. A 420/421 rollback un-marks exactly
+    /// this list, never the planned targets, so a dropped attempt that
+    /// never marked cannot erase a newer send's marks.
+    pub(crate) marked_devices: Option<MarkedDevicesRecord>,
 }
 
 pub(crate) struct ScheduledDmRepair {
@@ -2780,8 +2790,26 @@ impl Client {
         topology_generation: u64,
         group_info: Option<&wacore::client::context::GroupRoutingInfo>,
     ) {
+        self.update_sender_key_devices_inner(
+            group_jid,
+            devices,
+            topology_generation,
+            group_info,
+            false,
+        )
+        .await;
+    }
+
+    async fn update_sender_key_devices_inner(
+        &self,
+        group_jid: &str,
+        devices: &[Jid],
+        topology_generation: u64,
+        group_info: Option<&wacore::client::context::GroupRoutingInfo>,
+        record: bool,
+    ) -> Vec<Jid> {
         if devices.is_empty() {
-            return;
+            return Vec::new();
         }
 
         // Callers retain the distribution lock. Registry cleanup must finish either
@@ -2839,11 +2867,11 @@ impl Client {
                 .device_topology
                 .touched_since(topology_generation, &candidates)
             else {
-                return;
+                return Vec::new();
             };
             match touched.iter().filter(|&&is_touched| is_touched).count() {
                 0 => devices,
-                count if count == touched.len() => return,
+                count if count == touched.len() => return Vec::new(),
                 _ => {
                     kept_devices = devices
                         .iter()
@@ -2892,7 +2920,55 @@ impl Client {
                     ObservedJid::from(group_jid)
                 );
             }
+            return Vec::new();
         }
+        if record {
+            devices_to_mark.to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Apply one send's SKDM marking and stale-user invalidations.
+    /// When a record is supplied it receives the devices actually
+    /// marked, while the caller still holds the distribution guard.
+    async fn apply_skdm_update(&self, update: SkdmUpdate, record: Option<&MarkedDevicesRecord>) {
+        let marked = self
+            .update_sender_key_devices_inner(
+                &update.to_str,
+                &update.devices,
+                update.topology_generation,
+                Some(&update.group_info),
+                record.is_some(),
+            )
+            .await;
+        if let Some(record) = record {
+            *record.lock().unwrap_or_else(|p| p.into_inner()) = Some(marked);
+        }
+        for user in &update.stale_users {
+            self.invalidate_device_cache(user).await;
+        }
+    }
+
+    /// Run one caller-owned group marking as a detached owned operation
+    /// holding `guard` until the marking and record update complete.
+    /// The returned receiver resolves when that work is done. Keeping
+    /// the spawned future in this helper keeps its state out of the
+    /// send pipeline future.
+    fn spawn_owned_skdm_marking(
+        &self,
+        client: std::sync::Arc<Client>,
+        update: SkdmUpdate,
+        record: MarkedDevicesRecord,
+        guard: Option<async_lock::MutexGuardArc<()>>,
+    ) -> futures::channel::oneshot::Receiver<()> {
+        let (done_tx, done_rx) = futures::channel::oneshot::channel::<()>();
+        self.runtime.spawn_detached(Box::pin(async move {
+            client.apply_skdm_update(update, Some(&record)).await;
+            drop(guard);
+            let _ = done_tx.send(());
+        }));
+        done_rx
     }
 
     /// Cold path of the phash check: the server's phash disagreed with ours, so
@@ -3731,7 +3807,7 @@ impl Client {
             msg_secret: mut outbound_msg_secret,
             group_sender_identity: outbound_group_sender_identity,
             skdm_update,
-            distribution_guard,
+            mut distribution_guard,
             issue_tc_token_after_send: should_issue_tc_token_after_send,
             ack_phash,
             recipient_fanout,
@@ -3848,6 +3924,7 @@ impl Client {
             return Err(SendInternalError::ConnectionChangedDuringGroupPrepare.into());
         }
         let caller_handles_ack = caller_ack.is_some();
+        let mut ack_marking_record: Option<MarkedDevicesRecord> = None;
         if let Some(context) = caller_ack.as_deref_mut() {
             context.expected_phash = ack_phash.clone();
             if let Some(scheduled) = context.scheduled_wire() {
@@ -3899,11 +3976,12 @@ impl Client {
                         jid: to.clone(),
                         invalidate_group_cache: to.is_group(),
                         dm_devices: covered_dm_devices.clone(),
+                        // Group rollbacks un-mark from the marked record,
+                        // and group mismatch repair uses the send
+                        // snapshot, so the planned list is not cloned
+                        // here. DM mismatch repair still needs it.
                         ack_devices: if to.is_group() {
-                            skdm_update
-                                .as_ref()
-                                .map(|update| update.devices.clone())
-                                .unwrap_or_default()
+                            Vec::new()
                         } else {
                             dm_unreached.clone()
                         },
@@ -3911,6 +3989,19 @@ impl Client {
                     },
                     group,
                     resend_payload,
+                    marked_devices: {
+                        // Only a group attempt that can mark sender-key
+                        // devices allocates tracking. DM repairs never
+                        // read the record, and a group attempt with no
+                        // SKDM devices to mark has nothing to record.
+                        let marked = (to.is_group()
+                            && skdm_update
+                                .as_ref()
+                                .is_some_and(|update| !update.devices.is_empty()))
+                        .then(|| std::sync::Arc::new(std::sync::Mutex::new(None)));
+                        ack_marking_record = marked.clone();
+                        marked
+                    },
                 });
             }
         }
@@ -4025,15 +4116,24 @@ impl Client {
         }
 
         if let Some(update) = skdm_update {
-            Box::pin(self.update_sender_key_devices(
-                &update.to_str,
-                &update.devices,
-                update.topology_generation,
-                Some(&update.group_info),
-            ))
-            .await;
-            for user in &update.stale_users {
-                Box::pin(self.invalidate_device_cache(user)).await;
+            // Caller-owned group marking runs as a small owned operation
+            // holding the distribution guard until the durable write,
+            // the cache invalidation inside it, and the record update
+            // all complete. Dropping this caller future mid-marking
+            // cannot strand a committed warm write with an empty record
+            // for the rollback to miss. Other paths apply inline below.
+            if let Some(record) = &ack_marking_record
+                && let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade())
+            {
+                let done_rx = self.spawn_owned_skdm_marking(
+                    client,
+                    update,
+                    std::sync::Arc::clone(record),
+                    distribution_guard.take(),
+                );
+                let _ = done_rx.await;
+            } else {
+                Box::pin(self.apply_skdm_update(update, ack_marking_record.as_ref())).await;
             }
         }
         // Warm marking is visible; a waiting cold send may now re-resolve.
@@ -6635,12 +6735,29 @@ mod tests {
             Self::with_addressing(AddressingMode::Lid, member_count).await
         }
 
+        async fn with_probe_backend(backend: Arc<dyn wacore::store::traits::Backend>) -> Self {
+            Self::with_addressing_and_backend(AddressingMode::Pn, 2, Some(backend)).await
+        }
+
         async fn with_addressing(addressing_mode: AddressingMode, member_count: usize) -> Self {
+            Self::with_addressing_and_backend(addressing_mode, member_count, None).await
+        }
+
+        async fn with_addressing_and_backend(
+            addressing_mode: AddressingMode,
+            member_count: usize,
+            backend: Option<Arc<dyn wacore::store::traits::Backend>>,
+        ) -> Self {
             use wacore::client::context::GroupRoutingInfo;
             use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 
             let is_lid = addressing_mode == AddressingMode::Lid;
-            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let (client, transport) = match backend {
+                Some(backend) => {
+                    crate::test_utils::create_iq_test_client_with_backend(backend).await
+                }
+                None => crate::test_utils::create_iq_test_client().await,
+            };
             client
                 .persistence_manager
                 .process_command(DeviceCommand::SetAccount(Some(peer_test_account_proto())))
@@ -7130,6 +7247,23 @@ mod tests {
             generation,
         ));
         true
+    }
+
+    async fn wait_for_group_cache_invalidation(fixture: &GroupSendFixture) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while fixture
+            .client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .is_some()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "rollback must invalidate the group cache"
+            );
+            tokio::task::yield_now().await;
+        }
     }
 
     async fn scheduled_message_frame_count(
@@ -15792,6 +15926,285 @@ mod tests {
         drop(_write_guard);
         filler.abort();
         let _ = filler.await;
+    }
+
+    /// A dropped group publish that never marked its SKDM recipients
+    /// must not un-mark a newer send's marks when its late rejection
+    /// lands. The rejection still invalidates the group metadata.
+    async fn dropped_group_publish_reject_preserves_newer_marks(code: &'static str) {
+        use crate::client::NodeFilter;
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+        use wacore::store::traits::MsgSecretEntry;
+
+        let fixture = GroupSendFixture::new().await;
+        let client = Arc::clone(&fixture.client);
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        client.msg_secret_buffer.set_pending_limit_for_tests(1);
+        let write_guard = client.msg_secret_buffer.hold_write_lock_for_tests().await;
+        let filler = {
+            let buffer = Arc::clone(&client.msg_secret_buffer);
+            let chat = fixture.group.clone();
+            let sender = fixture.own_sending.clone();
+            tokio::spawn(async move {
+                let now = wacore::time::now_secs();
+                let entry = MsgSecretEntry::new(
+                    &chat,
+                    &sender,
+                    "FILLER-SECRET",
+                    [7u8; wacore::reporting_token::MESSAGE_SECRET_SIZE],
+                    now + 3600,
+                    now,
+                );
+                buffer.queue_one(entry).await
+            })
+        };
+        crate::test_utils::poll_until("filler secret to take the pending slot", || {
+            client.msg_secret_buffer.pending_count_for_tests() == 1
+        })
+        .await;
+
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let capture = client.wait_for_sent_node(
+            NodeFilter::tag("message")
+                .attr("id", id.as_str())
+                .with_child("meta"),
+        );
+        let mut publish = Box::pin(prepared.publish());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                done = &mut publish => panic!("publish finished before the drop: {done:?}"),
+                stanza = capture => {
+                    let stanza = stanza.expect("capture must survive");
+                    assert_eq!(
+                        stanza.attrs().optional_string("id").as_deref(),
+                        Some(id.as_str())
+                    );
+                }
+            }
+        })
+        .await
+        .expect("publish stanza must reach the wire");
+        assert!(futures::poll!(&mut publish).is_pending());
+        assert_ne!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "marking is still behind the parked persistence wait"
+        );
+        drop(publish);
+
+        let newer = tokio::spawn({
+            let client = Arc::clone(&client);
+            let group = fixture.group.clone();
+            async move {
+                client
+                    .send_message_with_options(
+                        group,
+                        wa::Message::text("newer"),
+                        SendOptions::default()
+                            .with_message_id(crate::MessageId::new("NEWER-SEND").unwrap()),
+                    )
+                    .await
+            }
+        });
+        let newer_capture =
+            client.wait_for_sent_node(NodeFilter::tag("message").attr("id", "NEWER-SEND"));
+        tokio::time::timeout(Duration::from_secs(10), newer_capture)
+            .await
+            .expect("newer stanza must reach the wire")
+            .expect("capture must survive");
+        drop(write_guard);
+        let _ = tokio::time::timeout(Duration::from_secs(5), filler)
+            .await
+            .expect("filler must drain after the write lock opens");
+        tokio::time::timeout(Duration::from_secs(10), newer)
+            .await
+            .expect("newer send must finish")
+            .expect("newer task must not panic")
+            .expect("newer send must reach the wire");
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "the newer send marks the recipients warm"
+        );
+
+        assert!(
+            fixture.deliver_nack(id.as_str(), code),
+            "the settler must claim the late rejection"
+        );
+        wait_for_group_cache_invalidation(&fixture).await;
+        // The rollback holds the distribution guard through invalidation
+        // and un-marking. Acquiring it proves the rollback task finished.
+        let _guard = client.group_distribution_lock(&fixture.group).await;
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "a dropped publish that never marked must preserve newer marks"
+        );
+        assert!(
+            fixture
+                .client
+                .get_group_cache()
+                .get(&fixture.group)
+                .await
+                .is_none(),
+            "the rejection still invalidates stale group metadata"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_group_publish_reject_preserves_newer_sender_key_marks() {
+        for code in ["420", "421"] {
+            dropped_group_publish_reject_preserves_newer_marks(code).await;
+        }
+    }
+
+    /// The durable sender-key write lands before the caller learns the
+    /// marked list. Dropping the caller while that write is parked after
+    /// commit must not lose the rollback binding: once the gate opens,
+    /// the late rejection un-marks this attempt's real marks.
+    async fn dropped_group_publish_gate_marking_rolls_back(code: &'static str) {
+        use crate::client::NodeFilter;
+        use crate::store::release::tests::ProbeBackend;
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let (unpark, parked) = async_channel::bounded(1);
+        let (entered, entry) = async_channel::bounded(1);
+        probe.gate_method = "after:set_sender_key_status";
+        probe.gate_once = true;
+        probe.gate = Some(parked);
+        probe.entered = Some(entered);
+        let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        let client = Arc::clone(&fixture.client);
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let capture = client.wait_for_sent_node(
+            NodeFilter::tag("message")
+                .attr("id", id.as_str())
+                .with_child("meta"),
+        );
+        let mut publish = Box::pin(prepared.publish());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                done = &mut publish => panic!("publish finished before the drop: {done:?}"),
+                stanza = capture => {
+                    let stanza = stanza.expect("capture must survive");
+                    assert_eq!(
+                        stanza.attrs().optional_string("id").as_deref(),
+                        Some(id.as_str())
+                    );
+                }
+            }
+        })
+        .await
+        .expect("publish stanza must reach the wire");
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                done = &mut publish => panic!("publish finished before the drop: {done:?}"),
+                entered = entry.recv() => {
+                    entered.expect("entered channel must survive");
+                }
+            }
+        })
+        .await
+        .expect("marking write must park at the gate");
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "the durable warm write landed before the gate"
+        );
+        assert!(futures::poll!(&mut publish).is_pending());
+
+        let lock = client
+            .group_distribution_locks
+            .get(&fixture.group)
+            .await
+            .expect("cached distribution lock");
+        let lock_refs = Arc::strong_count(&lock);
+        drop(publish);
+        assert!(
+            fixture.deliver_nack(id.as_str(), code),
+            "the settler must claim the rejection"
+        );
+        wait_for_lock_waiter(&lock, lock_refs).await;
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "rollback must wait for the gated marking to finish"
+        );
+        assert!(
+            fixture
+                .client
+                .get_group_cache()
+                .get(&fixture.group)
+                .await
+                .is_some(),
+            "rollback must not run ahead of the gated marking"
+        );
+
+        unpark.send(()).await.expect("gate receiver must live");
+        wait_for_group_cache_invalidation(&fixture).await;
+        let _guard = client.group_distribution_lock(&fixture.group).await;
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(false),
+            "the gated marking rolls back once it completes"
+        );
+        assert!(
+            fixture
+                .client
+                .get_group_cache()
+                .get(&fixture.group)
+                .await
+                .is_none(),
+            "the rejection invalidates stale group metadata"
+        );
+        crate::test_utils::poll_until("rejected wire restored", || {
+            prepared.has_retry_wire_for_tests()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_dropped_group_publish_reject_rolls_back_gated_marking() {
+        for code in ["420", "421"] {
+            dropped_group_publish_gate_marking_rolls_back(code).await;
+        }
     }
 
     /// Cubic #2250: a dropped publish rejected after the drop settles its

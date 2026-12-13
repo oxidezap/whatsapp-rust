@@ -2580,10 +2580,10 @@ impl Client {
                 }
             }
             ResponseWaiter::Phash(waiter) => {
-                self.check_phash_against_ack(node.get(), waiter, None, None)
+                self.check_phash_against_ack(node.get(), waiter, None, None, None)
             }
             ResponseWaiter::GroupPhash(waiter, devices) => {
-                self.check_phash_against_ack(node.get(), waiter, Some(devices), None)
+                self.check_phash_against_ack(node.get(), waiter, Some(devices), None, None)
             }
             ResponseWaiter::StatusSkdm(waiter) => self.settle_status_skdm_ack(node.get(), waiter),
             ResponseWaiter::Stream(_) => Self::warn_ack_for_stream_waiter(),
@@ -2610,10 +2610,10 @@ impl Client {
                 }
             }
             ResponseWaiter::Phash(waiter) => {
-                self.check_phash_against_ack(node.get(), waiter, None, None)
+                self.check_phash_against_ack(node.get(), waiter, None, None, None)
             }
             ResponseWaiter::GroupPhash(waiter, devices) => {
-                self.check_phash_against_ack(node.get(), waiter, Some(devices), None)
+                self.check_phash_against_ack(node.get(), waiter, Some(devices), None, None)
             }
             ResponseWaiter::StatusSkdm(waiter) => self.settle_status_skdm_ack(node.get(), waiter),
             ResponseWaiter::Stream(_) => Self::warn_ack_for_stream_waiter(),
@@ -2735,7 +2735,13 @@ impl Client {
                 );
             }
         } else {
-            self.check_phash_against_ack(node, repair.waiter, repair.group, repair.resend_payload);
+            self.check_phash_against_ack(
+                node,
+                repair.waiter,
+                repair.group,
+                repair.resend_payload,
+                repair.marked_devices,
+            );
         }
     }
 
@@ -2748,6 +2754,7 @@ impl Client {
         waiter: PhashWaiter,
         group_devices: Option<crate::send::group_repair::GroupSendSnapshot>,
         resend_payload: Option<Arc<Vec<u8>>>,
+        marked_devices: Option<crate::send::MarkedDevicesRecord>,
     ) {
         // Same precedence as the scheduled path's `parse_ack`.
         if let Some(sent) = group_devices.as_ref()
@@ -2759,6 +2766,7 @@ impl Client {
                     waiter.jid,
                     waiter.ack_devices,
                     sent.connection_generation,
+                    marked_devices,
                 );
             }
             return;
@@ -2869,15 +2877,19 @@ impl Client {
     /// A group stanza acked with 420 (MessageNotAllowed) or 421
     /// (StaleGroupAddressingMode). WA Web's `WAWebSendGroupSkmsgJob` returns
     /// before `markHasSenderKey` on these codes and re-queries the group
-    /// (`sendQueryGroup`, a full query with no participant phash). The send
-    /// epilogue has already marked the SKDM recipients warm, so un-mark them
-    /// and drop the cached metadata: the next send then re-queries in full
-    /// and redistributes to the devices this stanza never reached.
+    /// (`sendQueryGroup`, a full query with no participant phash). Un-mark
+    /// the SKDM recipients this attempt marked and drop the cached
+    /// metadata: the next send then re-queries in full and redistributes
+    /// to the devices this stanza never reached. Caller-owned attempts
+    /// carry their recorded marks, so a dropped attempt that never
+    /// reached marking un-marks nothing instead of erasing a newer
+    /// send's marks under the same guard.
     fn spawn_group_send_rejected(
         self: &Arc<Self>,
         group: Jid,
         skdm_devices: Vec<Jid>,
         generation: u64,
+        marked_devices: Option<crate::send::MarkedDevicesRecord>,
     ) {
         let client = Arc::clone(self);
         self.runtime.spawn_detached(Box::pin(async move {
@@ -2891,12 +2903,24 @@ impl Client {
                 return;
             }
             metadata.invalidate().await;
-            if skdm_devices.is_empty() {
+            // The record is written under this same guard before the
+            // epilogue drops it, so it is settled by the time the guard
+            // reaches this task. Ordinary sends carry no record and keep
+            // the planned-target un-marking their in-order guard gives.
+            let to_unmark = match &marked_devices {
+                Some(record) => record
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .take()
+                    .unwrap_or_default(),
+                None => skdm_devices,
+            };
+            if to_unmark.is_empty() {
                 return;
             }
             let group_str = group.to_string();
             if let Err(e) = client
-                .set_sender_key_status_for_devices(&group_str, &skdm_devices, false, true)
+                .set_sender_key_status_for_devices(&group_str, &to_unmark, false, true)
                 .await
             {
                 // The persisted rows still say warm; reloading them would skip
@@ -4212,7 +4236,7 @@ mod tests {
             .attr("id", "OLDGROUPACK")
             .attr("phash", "2:new")
             .build();
-        client.check_phash_against_ack(&ack.as_node_ref(), waiter, Some(sent), None);
+        client.check_phash_against_ack(&ack.as_node_ref(), waiter, Some(sent), None, None);
         assert_eq!(
             client.pending_group_device_resync.retained_message_count(),
             0
