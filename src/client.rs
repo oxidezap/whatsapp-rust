@@ -9,8 +9,8 @@ pub mod bench_retry;
 pub use app_state::prefetch_bench::{PrefetchCompletionGate, PrefetchHarness};
 pub(crate) use app_state::{
     AppStateDispatchOutcome, AppStateDownloads, AppStateSyncFailure, BatchedSyncOutcome,
-    BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome, SyncScope, SyncSettles, fingerprint_id,
-    redact_jid,
+    BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome, SyncInFlight, SyncScope, SyncSettles,
+    fingerprint_id, redact_jid,
 };
 #[cfg(test)]
 pub(crate) use app_state::{SyncHolder, batched_sync_outcome_tests::batch_result};
@@ -852,6 +852,10 @@ pub struct MemoryReport {
     pub session_recreate_history: u64,
     /// Groups whose sender-key distribution is memoised as already warm.
     pub skdm_warm_memo: u64,
+    /// Accepted unschedule results remembered for repeat-call suppression,
+    /// capped at 64 entries. Each entry retains one small protocol message
+    /// beside its identifiers. Zero until the first accepted unschedule.
+    pub scheduled_cancel_records: usize,
     // -- Unbounded collections --
     /// Deferred encoded ACKs, bounded by item count and retained byte budget.
     /// Full incoming payload nodes are never retained by this queue.
@@ -901,6 +905,11 @@ pub struct MemoryReport {
     /// wait alone; the reply in flight is not counted. Reads 0 until the first
     /// recovery reply builds the state that holds them.
     pub app_state_unrequested_recoveries_queued_bytes: u64,
+    /// On-demand history asks sent and still awaiting the primary's answer.
+    ///
+    /// Bounded at 64 entries. Reads 0 until the first on-demand fetch
+    /// builds the state that holds them.
+    pub pdo_on_demand_history_pending: usize,
     pub app_state_syncing: usize,
     /// Synced audience retention. `entries` counts top-level JIDs, custom-list
     /// records, and JIDs inside those lists. `bytes` attributes the shared
@@ -1155,6 +1164,11 @@ impl std::fmt::Display for MemoryReport {
         writeln!(f, "  dispatched_messages:    {}", self.dispatched_messages)?;
         writeln!(f, "  pdo_pending_requests:   {}", self.pdo_pending_requests)?;
         writeln!(f, "  pdo_requested:          {}", self.pdo_requested)?;
+        writeln!(
+            f,
+            "  pdo_on_demand_history:  {}",
+            self.pdo_on_demand_history_pending
+        )?;
         writeln!(f, "--- LID/PN maps (bounded by the contact list) ---")?;
         for (name, c) in &collections[TTL_BOUNDED..LID_PN_END] {
             line(f, name, c)?;
@@ -1187,6 +1201,11 @@ impl std::fmt::Display for MemoryReport {
             self.session_recreate_history
         )?;
         writeln!(f, "  skdm_warm_memo:         {}", self.skdm_warm_memo)?;
+        writeln!(
+            f,
+            "  scheduled_cancels:      {}",
+            self.scheduled_cancel_records
+        )?;
         writeln!(f, "--- Byte-bounded receive queues ---")?;
         line(f, "inbound_chat_budgets:", &self.inbound_chat_budgets)?;
         writeln!(
@@ -2466,7 +2485,7 @@ pub struct Client {
     pub(crate) app_state_key_requests: Mutex<HashMap<Vec<u8>, wacore::time::Instant>>,
     /// Tracks collections currently being synced to prevent duplicate sync tasks.
     /// Matches WA Web's in-flight tracking set in WAWebSyncdCollectionsStateMachine.
-    pub(crate) app_state_syncing: Arc<app_state::SyncInFlight>,
+    pub(crate) app_state_syncing: Arc<SyncInFlight>,
     /// Serializes outgoing app-state patch sends.
     ///
     /// `w:sync:app:state` is optimistic-concurrency: a patch names the base
@@ -2482,8 +2501,9 @@ pub struct Client {
     pub(crate) app_state_send_wait_checkpoint:
         std::sync::Mutex<Option<futures::channel::oneshot::Sender<()>>>,
     /// The state behind snapshot recoveries from the primary, built when the
-    /// first recovery reply arrives. Most clients never receive one, so they
-    /// pay for this cell and nothing else; what it holds, and why, is on
+    /// first recovery reply arrives, and behind pending on-demand history
+    /// asks, built when the first one is sent. Most clients use neither, so
+    /// they pay for this cell and nothing else; what it holds, and why, is on
     /// `crate::pdo::SnapshotRecoveryState`.
     pub(crate) snapshot_recovery: std::sync::OnceLock<Box<crate::pdo::SnapshotRecoveryState>>,
     pub(crate) catalog_owner_token: std::sync::OnceLock<Box<Mutex<Option<CatalogOwnerToken>>>>,
@@ -2627,8 +2647,10 @@ pub struct Client {
     >,
 
     /// Notification recovery shares the inbound journal, independently of capture.
-    pub(crate) history_sync_durability_hook:
-        std::sync::OnceLock<Arc<dyn crate::HistorySyncDurabilityHook>>,
+    /// The boxed registration exists only when a hook is installed.
+    pub(crate) history_sync_durability_registration: std::sync::OnceLock<
+        Box<crate::types::history_sync_durability::HistoryDurabilityRegistration>,
+    >,
 
     /// History capture is independent of message durability and immutable after build.
     pub(crate) history_sync_capture_hook:

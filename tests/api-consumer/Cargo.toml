@@ -14,7 +14,7 @@ resolver = "3"
 [features]
 default = []
 core = ["dep:anyhow"]
-contracts = []
+contracts = ["wacore/test-util"]
 sdk-deps = ["dep:whatsapp-rust", "dep:anyhow", "anyhow/std"]
 sdk = ["sdk-deps"]
 native = ["sdk", "whatsapp-rust/tokio-runtime", "dep:tokio", "dep:anyhow", "anyhow/std", "dep:async-channel", "dep:async-trait"]

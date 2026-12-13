@@ -469,10 +469,15 @@ impl Client {
         let (
             app_state_unrequested_recoveries_queued,
             app_state_unrequested_recoveries_queued_bytes,
-        ) = self
-            .snapshot_recovery
-            .get()
-            .map_or((0, 0), |state| state.queued_unrequested());
+            pdo_on_demand_history_pending,
+        ) = self.snapshot_recovery.get().map_or((0, 0, 0), |state| {
+            let (queued, queued_bytes) = state.queued_unrequested();
+            (
+                queued,
+                queued_bytes,
+                state.on_demand_history.pending_count(),
+            )
+        });
         let offline_receipt_buffer = {
             let buffer = self
                 .offline_receipt_buffer
@@ -661,6 +666,7 @@ impl Client {
             sent_node_waiters: self.sent_node_waiter_count.load(Ordering::Relaxed),
             media_reuploads,
             pending_retries: pending_retries_count,
+            scheduled_cancel_records: self.persistence_manager.scheduled_cancel_record_count(),
             pending_lid_refreshes: pending_lid_refreshes_count,
             history_payload_ids,
             presence_subscriptions,
@@ -669,6 +675,7 @@ impl Client {
             app_state_recovery_requests,
             app_state_unrequested_recoveries_queued,
             app_state_unrequested_recoveries_queued_bytes,
+            pdo_on_demand_history_pending,
             app_state_syncing,
             status_privacy,
             signal_sessions,

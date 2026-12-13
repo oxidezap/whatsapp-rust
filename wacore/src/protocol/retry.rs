@@ -36,51 +36,75 @@ pub const RECREATE_SESSION_TIMEOUT: std::time::Duration = std::time::Duration::f
 pub enum RetryCount {
     /// Below the cap; `0` is WA Web's missing-attribute value.
     Admitted(u8),
-    /// At or above the cap, however large the declared value.
+    /// At or above the cap, however large the declared value, or a present
+    /// count with no integer prefix to parse.
     Refused,
 }
 
-/// Parse a retry receipt `count` the way WA Web's parser does
-/// (`WAWebRetryRequestParser`: `maybeAttrInt("count") ?? 0`, refused at
-/// `MAX_RETRY` in `WAWebHandleRetryRequest`): a missing or unparsable
-/// attribute is `0`, never a fabricated first retry, and any value at or
-/// above the cap is refused instead of wrapping or falling back.
-pub fn parse_retry_count(raw: Option<&str>) -> RetryCount {
-    let Some(raw) = raw else {
-        return RetryCount::Admitted(0);
-    };
-    let raw = raw.trim();
-    // Saturating accumulation: a digit string too wide for any integer is
-    // still a declared count far above the cap, not a parse failure.
+/// Parse a present `count` value the way JS `parseInt(value, 10)` does:
+/// skip leading JS whitespace, take an optional sign, then the longest
+/// ASCII digit run, ignoring the rest. `None` means the value held no
+/// digit run at all, which is where WA Web's `attrInt` throws.
+fn parse_declared_count(raw: &str) -> Option<RetryCount> {
+    // JS whitespace is Rust's Unicode `White_Space` set plus U+FEFF and
+    // minus U+0085.
+    let raw =
+        raw.trim_start_matches(|c: char| (c.is_whitespace() && c != '\u{0085}') || c == '\u{feff}');
     let (negative, digits) = match raw.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, raw.strip_prefix('+').unwrap_or(raw)),
     };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return RetryCount::Admitted(0);
-    }
+    let mut digit_bytes = digits.bytes();
+    let first = digit_bytes.next().filter(|b| b.is_ascii_digit())?;
     if negative {
         // WA Web admits a negative count (it is below the cap); every
         // downstream decision treats it like the missing-attribute `0`.
-        return RetryCount::Admitted(0);
+        return Some(RetryCount::Admitted(0));
     }
-    let mut count: u32 = 0;
-    for digit in digits.bytes() {
+    // Saturating accumulation with an early cap exit: a digit run too wide
+    // for any integer is still a declared count far above the cap.
+    let mut count = u32::from(first - b'0');
+    if count >= u32::from(MAX_RETRY_COUNT) {
+        return Some(RetryCount::Refused);
+    }
+    for digit in digit_bytes.take_while(|b| b.is_ascii_digit()) {
         count = count
             .saturating_mul(10)
             .saturating_add(u32::from(digit - b'0'));
         if count >= u32::from(MAX_RETRY_COUNT) {
-            return RetryCount::Refused;
+            return Some(RetryCount::Refused);
         }
     }
-    RetryCount::Admitted(count as u8)
+    // The loop only reaches here below the cap, so narrowing cannot wrap.
+    Some(RetryCount::Admitted(count as u8))
+}
+
+/// Parse a retry receipt `count` the way WA Web's parser does
+/// (`WAWebRetryRequestParser`: `maybeAttrInt("count") ?? 0`; `attrInt` is
+/// `parseInt(value, 10)`, refused at `MAX_RETRY` in
+/// `WAWebHandleRetryRequest`): a missing attribute is `0`, a present value
+/// with no digit run is refused rather than admitted as `0`, and otherwise
+/// the leading digit run decides, so `"1.5"` is `1` and `"5abc"` is refused.
+pub fn parse_retry_count(raw: Option<&str>) -> RetryCount {
+    let Some(raw) = raw else {
+        return RetryCount::Admitted(0);
+    };
+    parse_declared_count(raw).unwrap_or(RetryCount::Refused)
 }
 
 /// An echoed `<enc count>` at or above the cap exhausts the local retry budget.
+///
+/// A present value with no digit run declares no integer. WA Web's message
+/// parser throws on it rather than treating it as an exhausted budget, so
+/// this consumer keeps its established `0` fallback for that case.
 pub fn parse_sender_retry_count(raw: Option<&str>) -> u8 {
-    match parse_retry_count(raw) {
-        RetryCount::Admitted(count) => count,
-        RetryCount::Refused => MAX_RETRY_COUNT,
+    let Some(raw) = raw else {
+        return 0;
+    };
+    match parse_declared_count(raw) {
+        Some(RetryCount::Admitted(count)) => count,
+        Some(RetryCount::Refused) => MAX_RETRY_COUNT,
+        None => 0,
     }
 }
 
@@ -639,17 +663,31 @@ mod tests {
 
     #[test]
     fn retry_count_parse_refuses_at_and_above_the_cap() {
-        for raw in ["5", "6", "255", "256", "99999999999999999999999999", "+5"] {
+        for raw in [
+            "5",
+            "6",
+            "255",
+            "256",
+            "99999999999999999999999999",
+            "+5",
+            "5abc",
+            "\u{feff}5",
+        ] {
             assert_eq!(parse_retry_count(Some(raw)), RetryCount::Refused, "{raw}");
+        }
+        // Present values with no digit run are refused, never the missing `0`.
+        // U+0085 is Rust whitespace but not JS whitespace, so it starts no run.
+        for raw in ["", "abc", " ", "+", "-", "-abc", ".5", "\u{0085}5"] {
+            assert_eq!(parse_retry_count(Some(raw)), RetryCount::Refused, "{raw:?}");
         }
         for (raw, admitted) in [
             (None, 0),
-            (Some(""), 0),
-            (Some("abc"), 0),
-            (Some("1.5"), 0),
             (Some("-1"), 0),
+            (Some("-5abc"), 0),
             (Some("0"), 0),
             (Some("1"), 1),
+            (Some("1.5"), 1),
+            (Some("4abc"), 4),
             (Some(" 4 "), 4),
             (Some("04"), 4),
         ] {
@@ -658,6 +696,25 @@ mod tests {
                 RetryCount::Admitted(admitted),
                 "{raw:?}"
             );
+        }
+    }
+
+    #[test]
+    fn sender_retry_count_agrees_with_the_receipt_parser_except_on_invalid() {
+        // The `<enc>` echo keeps its established fallback: only a declared
+        // integer at or above the cap exhausts the local budget.
+        for (raw, expected) in [
+            (None, 0),
+            (Some(""), 0),
+            (Some("abc"), 0),
+            (Some("-1"), 0),
+            (Some("0"), 0),
+            (Some("1.5"), 1),
+            (Some("4abc"), 4),
+            (Some("5abc"), MAX_RETRY_COUNT),
+            (Some("99999999999999999999999999"), MAX_RETRY_COUNT),
+        ] {
+            assert_eq!(parse_sender_retry_count(raw), expected, "{raw:?}");
         }
     }
 

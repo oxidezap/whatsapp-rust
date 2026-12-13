@@ -34,6 +34,9 @@ use super::direct_ingress::{
     reject_is_device_busy, routed_call_sender, send_offer_receipt,
 };
 use crate::client::CallError;
+use crate::handlers::call::pending_offers::{
+    stale_claim_key, stale_notice_outcome, stale_offer_enc_bytes,
+};
 
 /// A call outcome the host surfaces next to (and before) the stanza's own call event.
 #[derive(Debug)]
@@ -328,13 +331,27 @@ pub(crate) async fn ingest_stanza_observed(
     // offline-flag rule.
     if (is_offer && call.is_stale_offer()) || (is_offer_notice && call.offline) {
         learn_identity(&*host, &call).await;
+        // WA Web dedups its stale missed log only by enc fingerprint (nonempty
+        // direct `<enc>` child). Claim the digest synchronously after learning,
+        // with no await before the notice below. Cancellation during
+        // learning claims nothing. Enc-less deliveries have no
+        // key and always surface, as in WA Web. No timestamp means no notice
+        // and no claim. `out.ack` is untouched either way.
+        let duplicate = call.timestamp.is_some()
+            && stale_claim_key(
+                call.action.call_creator(),
+                call.action.call_id(),
+                stale_offer_enc_bytes(nr),
+                stale_notice_outcome(call.call_ended, call.terminate_reason.as_deref()),
+            )
+            .is_some_and(|key| !host.call_state().claim_stale_offer_notice(key));
         // Stale offer or offline-replayed offer_notice: the call is dead (no relay, not
         // connectable). Don't ack or ring it -- surface a non-ringing outcome so a consumer
         // can't auto-accept it (WA Web drops the stale notice rather than ringing; its
         // cancel_call + missed_call for offerReceivedWhileOffline). An ended offer whose
         // terminate_reason says another device answered or declined is that device's outcome,
         // not a missed call -- the same routing the live <terminate> form gets below.
-        if let Some(timestamp) = call.timestamp {
+        if !duplicate && let Some(timestamp) = call.timestamp {
             let from = call.from.clone();
             let call_id = call.action.call_id().to_string();
             out.notices
