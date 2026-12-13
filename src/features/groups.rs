@@ -96,9 +96,9 @@ impl std::fmt::Debug for SharedGroupQueryFailed {
 /// server this client holds rosters it does not hold.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GroupRefreshError {
-    #[error(transparent)]
+    #[error("{0}")]
     Iq(#[from] IqError),
-    #[error(transparent)]
+    #[error("{0}")]
     Store(#[from] GroupMetadataStoreError),
     #[error("group refresh incomplete: {0}")]
     Incomplete(&'static str),

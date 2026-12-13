@@ -1834,12 +1834,11 @@ impl IqSpec for GroupParticipatingIq {
 
 /// Bulk participating-groups query for roster refresh callers.
 ///
-/// Same wire request as [`GroupParticipatingIq`], but each entry is classified
-/// with [`batch_group_shape`] so a truncated entry stays visible as
+/// Sends the same request as [`GroupParticipatingIq`], but returns
+/// [`BatchGroupMetadataResult`] rows so a truncated entry stays visible as
 /// [`BatchGroupMetadataResult::Truncated`] instead of being parsed as a full
-/// group with an empty roster. The generic participating parser cannot make
-/// that distinction, so a caller that publishes rosters batch-fetches the
-/// truncated entries instead. Generic callers keep [`GroupParticipatingIq`]
+/// group with an empty roster. Callers that publish rosters refetch the
+/// truncated rows in batches. Generic callers keep [`GroupParticipatingIq`]
 /// and its semantics unchanged.
 #[derive(Debug, Clone, Default)]
 pub struct GroupParticipatingRefreshIq;
