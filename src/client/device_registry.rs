@@ -35,6 +35,40 @@ fn store_error_classification(error: &wacore::store::error::StoreError) -> Strin
     }
 }
 
+/// Append devices whose IDs are not already present. Backend
+/// metadata wins on shared IDs because callers pass the backend
+/// devices as the base list.
+pub(crate) fn merge_cleanup_devices(
+    devices: &mut Vec<wacore::store::traits::DeviceInfo>,
+    extras: &[wacore::store::traits::DeviceInfo],
+) {
+    let mut known: HashSet<u16> = devices.iter().map(|device| device.device_id()).collect();
+    for device in extras {
+        if known.insert(device.device_id()) {
+            devices.push(*device);
+        }
+    }
+}
+
+/// Cleanup-only union of a backend record and the cached record it
+/// replaced. The backend record stays authoritative for projection.
+/// Cache-only companions ride along solely so retirement also covers
+/// ids that only ever reached the cache.
+pub(crate) fn union_cleanup_record(
+    backend_record: &wacore::store::traits::DeviceListRecord,
+    cached_record: &wacore::store::traits::DeviceListRecord,
+) -> wacore::store::traits::DeviceListRecord {
+    let mut devices = backend_record.devices.to_vec();
+    merge_cleanup_devices(&mut devices, &cached_record.devices);
+    wacore::store::traits::DeviceListRecord {
+        user: backend_record.user.clone(),
+        devices: devices.into_boxed_slice(),
+        timestamp: backend_record.timestamp,
+        phash: backend_record.phash.clone(),
+        raw_id: backend_record.raw_id,
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RegistryReadKind {
     Single { include_empty: bool },
@@ -1456,6 +1490,7 @@ impl Client {
                 let backend = self.persistence_manager.backend();
                 let supports_types = backend.supports_device_account_types();
                 let mut stored_type = None;
+                let mut cleanup_record: Option<wacore::store::traits::DeviceListRecord> = None;
                 if supports_types {
                     match backend.get_devices(&record.user).await {
                         Ok(Some(backend_record)) => {
@@ -1464,6 +1499,8 @@ impl Client {
                                 || backend_record.phash != record.phash
                                 || backend_record.devices != record.devices
                             {
+                                cleanup_record =
+                                    Some(union_cleanup_record(&backend_record, &record));
                                 record = backend_record;
                             }
                             match backend.get_device_account_type(&record.user).await {
@@ -1507,7 +1544,8 @@ impl Client {
                         verified.account_type(),
                     );
                 let identity_changed = raw_changed || account_type_changed;
-                for previous in &record.devices {
+                let cleanup_source = cleanup_record.as_ref().unwrap_or(&record);
+                for previous in &cleanup_source.devices {
                     if previous.device_id() != 0
                         && (identity_changed
                             || !wacore::adv::is_key_index_valid(previous.key_index(), decoded))
@@ -1534,14 +1572,16 @@ impl Client {
                         wacore_binary::jid::ObservedJid::from(user),
                         decoded.raw_id
                     );
-                    if let Err(error) = maintenance.clear_device_record(user, &record).await {
+                    if let Err(error) = maintenance.clear_device_record(user, cleanup_source).await
+                    {
                         warn!("patch_device_add: cannot persist session retirement: {error}");
                         return false;
                     }
                     record.edit_devices(|devices| devices.retain(|device| device.device_id() == 0));
                 } else {
                     if account_type_changed
-                        && let Err(error) = maintenance.clear_device_record(user, &record).await
+                        && let Err(error) =
+                            maintenance.clear_device_record(user, cleanup_source).await
                     {
                         warn!("patch_device_add: cannot persist session retirement: {error}");
                         return false;

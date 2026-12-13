@@ -105,14 +105,7 @@ impl ProbeBackend {
 impl DeviceStore for ProbeBackend {
     async fn save(&self, device: &wacore::store::Device) -> Result<()> {
         self.before_call("save").await;
-        if self.fail_save
-            || self
-                .fail_before_method
-                .as_ref()
-                .is_some_and(|(method, failing)| {
-                    *method == "save" && failing.load(Ordering::Relaxed)
-                })
-        {
+        if self.fail_save || self.failing_before("save") {
             return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
                 "synthetic save failure",
             )));
