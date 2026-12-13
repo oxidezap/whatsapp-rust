@@ -9,8 +9,8 @@ pub mod bench_retry;
 pub use app_state::prefetch_bench::{PrefetchCompletionGate, PrefetchHarness};
 pub(crate) use app_state::{
     AppStateDispatchOutcome, AppStateDownloads, AppStateSyncFailure, BatchedSyncOutcome,
-    BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome, SyncScope, SyncSettles, fingerprint_id,
-    redact_jid,
+    BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome, SyncInFlight, SyncScope, SyncSettles,
+    fingerprint_id, redact_jid,
 };
 #[cfg(test)]
 pub(crate) use app_state::{SyncHolder, batched_sync_outcome_tests::batch_result};
@@ -871,6 +871,10 @@ pub struct MemoryReport {
     pub session_recreate_history: u64,
     /// Groups whose sender-key distribution is memoised as already warm.
     pub skdm_warm_memo: u64,
+    /// Accepted unschedule results remembered for repeat-call suppression,
+    /// capped at 64 entries. Each entry retains one small protocol message
+    /// beside its identifiers. Zero until the first accepted unschedule.
+    pub scheduled_cancel_records: usize,
     // -- Unbounded collections --
     /// Deferred encoded ACKs, bounded by item count and retained byte budget.
     /// Full incoming payload nodes are never retained by this queue.
@@ -1215,6 +1219,11 @@ impl std::fmt::Display for MemoryReport {
         // unbounded_counts. Its bytes ride collections() for the total,
         // and the line prints here beside the other capped caches.
         line(f, "blocklist_cache:", &self.blocklist_cache)?;
+        writeln!(
+            f,
+            "  scheduled_cancels:      {}",
+            self.scheduled_cancel_records
+        )?;
         writeln!(f, "--- Byte-bounded receive queues ---")?;
         line(f, "inbound_chat_budgets:", &self.inbound_chat_budgets)?;
         writeln!(
@@ -2496,7 +2505,7 @@ pub struct Client {
     pub(crate) app_state_key_requests: Mutex<HashMap<Vec<u8>, wacore::time::Instant>>,
     /// Tracks collections currently being synced to prevent duplicate sync tasks.
     /// Matches WA Web's in-flight tracking set in WAWebSyncdCollectionsStateMachine.
-    pub(crate) app_state_syncing: Arc<app_state::SyncInFlight>,
+    pub(crate) app_state_syncing: Arc<SyncInFlight>,
     /// Serializes outgoing app-state patch sends.
     ///
     /// `w:sync:app:state` is optimistic-concurrency: a patch names the base

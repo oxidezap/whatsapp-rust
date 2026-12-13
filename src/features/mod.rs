@@ -130,9 +130,9 @@ pub use message_edit::{
 };
 
 pub use mex::{
-    CappingMvStatus, CappingOteStatus, CappingStatus, Mex, MexError, MexErrorExtensions,
-    MexFatalError, MexGraphQLError, MexRequest, MexResponse, NewChatMessageCapping, OwnUsername,
-    ReachoutTimelock,
+    CappingMvStatus, CappingOteStatus, CappingStatus, Mex, MexDetailedQueryError,
+    MexDetailedQuerySpec, MexError, MexErrorExtensions, MexFatalError, MexGraphQLError, MexRequest,
+    MexResponse, NewChatMessageCapping, OwnUsername, ReachoutTimelock,
 };
 pub use mex::{MexDoc, MexOperation};
 

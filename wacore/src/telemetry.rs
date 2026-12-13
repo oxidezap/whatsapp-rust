@@ -78,8 +78,10 @@ mod imp {
     pub fn retry_unknown_device(sender_type: &'static str) {
         counter!("wa_retry_unknown_device_total", "sender_type" => sender_type).increment(1);
     }
-    /// Retry refused at the MAX_RETRY loop guard. Aggregate health signal for a
-    /// chronically thrashing peer (WA Web logs this via WALogger.LOG, no WAM).
+    /// Retry receipt refused before repair, for a declared count at the
+    /// MAX_RETRY loop guard or with no parseable integer. Aggregate health
+    /// signal for a chronically thrashing peer (WA Web logs the refusal via
+    /// WALogger.LOG, no WAM).
     pub fn retry_refused() {
         counter!("wa_retry_refused_total").increment(1);
     }
@@ -195,7 +197,7 @@ mod imp {
         describe_counter!(
             "wa_retry_refused_total",
             Unit::Count,
-            "Retries refused at the MAX_RETRY loop guard"
+            "Retry receipts refused for a count at the MAX_RETRY loop guard or with no parseable integer"
         );
         describe_counter!(
             "wa_unkeyable_device_total",

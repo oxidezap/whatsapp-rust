@@ -41,7 +41,7 @@ fn gate_key(info: &MessageInfo) -> SenderMessageId {
     SenderMessageId::new(
         info.source.chat.clone(),
         info.id.clone(),
-        info.source.sender.clone(),
+        info.source.sender.to_non_ad(),
     )
 }
 
@@ -148,8 +148,19 @@ async fn top_level_participant_does_not_bypass_stale_owner() {
     assert_eq!(delivered[0].info.source.sender, info.source.sender);
 }
 
-async fn check_short_circuited_retry(evict_gate: bool, evict_pending: bool) {
+async fn check_short_circuited_retry(
+    evict_gate: bool,
+    evict_pending: bool,
+    holder_sender: &str,
+    retry_sender: &str,
+) {
     let (client, info) = client_with_session().await;
+    let mut holder = (*info).clone();
+    holder.source.sender = holder_sender.parse().unwrap();
+    let holder = Arc::new(holder);
+    let mut retry_info = (*info).clone();
+    retry_info.source.sender = retry_sender.parse().unwrap();
+    let retry_info = Arc::new(retry_info);
     let peer: Jid = "12025550100@s.whatsapp.net".parse().unwrap();
     let session = client
         .session_lock_for(peer.to_protocol_address().as_str())
@@ -157,7 +168,7 @@ async fn check_short_circuited_retry(evict_gate: bool, evict_pending: bool) {
     let lock = session.lock().await;
     let automatic = tokio::spawn({
         let client = client.clone();
-        let info = info.clone();
+        let info = holder.clone();
         async move { client.send_pdo_placeholder_resend_request(&info).await }
     });
     let owner = tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -182,7 +193,7 @@ async fn check_short_circuited_retry(evict_gate: bool, evict_pending: bool) {
     }
     let retry = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         tokio::select! {
-            result = client.retry_pdo_placeholder_resend_request(&info) => result.unwrap(),
+            result = client.retry_pdo_placeholder_resend_request(&retry_info) => result.unwrap(),
             replacement = async {
                 loop {
                     if let Some((_, memo)) = client.pdo_pending_requests.get(&pending_key(&info)).await {
@@ -252,19 +263,26 @@ async fn check_short_circuited_retry(evict_gate: bool, evict_pending: bool) {
     );
 }
 
+const GROUP_SENDER: &str = "12025550101@s.whatsapp.net";
+
 #[tokio::test]
 async fn short_circuited_retry_preserves_inflight_automatic_gate() {
-    check_short_circuited_retry(false, false).await;
+    check_short_circuited_retry(false, false, GROUP_SENDER, GROUP_SENDER).await;
 }
 
 #[tokio::test]
 async fn short_circuited_retry_restores_evicted_inflight_automatic_gate() {
-    check_short_circuited_retry(true, false).await;
+    check_short_circuited_retry(true, false, GROUP_SENDER, GROUP_SENDER).await;
+}
+
+#[tokio::test]
+async fn short_circuited_retry_restores_evicted_gate_across_sender_device_spellings() {
+    check_short_circuited_retry(true, false, "12025550101:5@s.whatsapp.net", GROUP_SENDER).await;
 }
 
 #[tokio::test]
 async fn retained_inflight_gate_short_circuits_retry_after_pending_eviction() {
-    check_short_circuited_retry(false, true).await;
+    check_short_circuited_retry(false, true, GROUP_SENDER, GROUP_SENDER).await;
 }
 
 #[tokio::test]
