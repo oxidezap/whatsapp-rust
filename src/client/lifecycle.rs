@@ -3698,6 +3698,104 @@ mod tests {
         );
     }
 
+    /// A responsive peer does not rescue a rate-limited session. Two 429
+    /// frames arrive in one batch, as a peer that keeps sending would deliver
+    /// them: the first retires the socket through the normal shutdown path,
+    /// the second is never processed, and the driven connection ends at once
+    /// with the penalty paid exactly once.
+    #[tokio::test]
+    async fn a_rate_limited_stream_error_ends_the_driven_connection() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(collector.clone())
+            .detach();
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
+        let before = client.reconnect_errors(Ordering::Relaxed);
+        for _ in 0..2 {
+            client
+                .send_node(NodeBuilder::new("stream:error").attr("code", "429").build())
+                .await
+                .expect("the rate-limit fixture frame must reach the mock transport");
+            crate::test_utils::poll_until("the rate-limit fixture frame to be written", || {
+                transport.sent_count() >= 1
+            })
+            .await;
+        }
+        let mut batch = bytes::BytesMut::new();
+        for frame in transport.sent() {
+            batch.extend_from_slice(&frame);
+        }
+        let (events, receiver) = async_channel::bounded(2);
+        *client.transport_events.lock().await = Some(receiver);
+        events
+            .send(crate::transport::TransportEvent::DataReceived(batch.into()))
+            .await
+            .expect("the fixture channel must accept the rate-limit batch");
+
+        let end = tokio::time::timeout(
+            Duration::from_secs(5),
+            client
+                .connection_for_test()
+                .read_until_disconnected_with_outcome(),
+        )
+        .await
+        .expect("a 429 must end the driven connection without waiting for the peer");
+
+        assert_eq!(end.unexpected, Some(DisconnectReason::Unknown));
+        assert_eq!(end.terminal_reason, None);
+        assert!(!client.is_socket_connected(), "cleanup retires the socket");
+        assert!(!client.is_logged_in());
+        assert!(!client.is_terminal(), "429 keeps the session reconnectable");
+        assert!(
+            client.session_state.load(Ordering::Relaxed),
+            "429 keeps auto-reconnect enabled"
+        );
+        assert!(
+            !client.expected_session_disconnect(Ordering::Relaxed),
+            "429 owes its reconnect backoff"
+        );
+        assert_eq!(
+            client.reconnect_errors(Ordering::Relaxed),
+            before + 5,
+            "repeated 429 frames on one connection pay the penalty once"
+        );
+        assert!(
+            client.backoff_penalty_pending(Ordering::Relaxed),
+            "the rate-limit penalty stays pending for the supervisor backoff"
+        );
+        let events = collector.events();
+        let stream_errors: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &**event {
+                Event::StreamError(stream_error) => Some(stream_error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            stream_errors.len(),
+            1,
+            "only the first 429 in the batch is processed, got {events:?}"
+        );
+        assert_eq!(stream_errors[0].code, "429");
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(***event, Event::Disconnected(_)))
+                .count(),
+            1,
+            "the driven connection reports its unexpected end once, got {events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(**event, Event::LoggedOut(_) | Event::StreamReplaced(_))),
+            "429 is neither a logout nor a replacement, got {events:?}"
+        );
+    }
+
     #[tokio::test]
     async fn stream_conflicts_survive_reader_cleanup_and_keep_their_events() {
         for (conflict_type, kind) in [
