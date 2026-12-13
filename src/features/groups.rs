@@ -132,6 +132,52 @@ impl std::fmt::Debug for GroupError {
     }
 }
 
+/// Typed category for a store failure, safe to log. Backend message text
+/// never reaches the log through this. I/O errors keep their kind and OS
+/// code through [`wacore::diagnostics::ErrorSummary`].
+pub(crate) fn store_failure_reason(error: &wacore::store::error::StoreError) -> String {
+    use wacore::store::error::StoreError;
+
+    match error {
+        StoreError::Io(io) => format!("io {}", wacore::diagnostics::ErrorSummary(io)),
+        StoreError::Serialization(_) => "serialization".into(),
+        StoreError::Validation(_) | StoreError::InvalidMessageSecret(_) => "validation".into(),
+        StoreError::Connection(_)
+        | StoreError::Database(_)
+        | StoreError::RetriesExhausted { .. } => "database".into(),
+        StoreError::Migration(_) => "migration".into(),
+        StoreError::InvalidConfig(_) => "configuration".into(),
+        StoreError::DeviceNotFound(_) => "not found".into(),
+        _ => "storage".into(),
+    }
+}
+
+/// Typed category for a group metadata publish failure, safe to log
+/// alongside an observed JID. The raw error can carry the snapshot JID,
+/// whose legacy form embeds a creator phone number, and arbitrary backend
+/// validation text, so neither is ever formatted here.
+pub(crate) fn publish_failure_reason(error: &GroupMetadataStoreError) -> String {
+    match error {
+        GroupMetadataStoreError::StaleScope => "stale scope".into(),
+        GroupMetadataStoreError::Corrupt { .. } => "corrupt".into(),
+        GroupMetadataStoreError::Serialize { .. } => "serialization".into(),
+        GroupMetadataStoreError::Persist { source, .. } => store_failure_reason(source),
+        GroupMetadataStoreError::Store(source) => store_failure_reason(source),
+    }
+}
+
+/// Typed category for a sender-key retirement failure, safe to log
+/// alongside an observed JID. Raw backend text never reaches the log.
+pub(crate) fn sender_key_failure_reason(error: &crate::client::SenderKeyResetError) -> String {
+    use crate::client::SenderKeyResetError;
+
+    match error {
+        SenderKeyResetError::Store(source) => store_failure_reason(source),
+        SenderKeyResetError::FallbackRead { .. } => "fallback read".into(),
+        SenderKeyResetError::FallbackWrite { .. } => "fallback write".into(),
+    }
+}
+
 /// Outcome of adding group members and optionally sharing consumer-provided
 /// group history with the successful, explicitly opted-in receivers.
 #[derive(Debug, Clone)]
@@ -1897,8 +1943,9 @@ impl GroupMetadataGuard<'_> {
             }
             Err(error) => {
                 log::warn!(
-                    "Failed to invalidate persisted group metadata for {}",
-                    self.jid.observe()
+                    "Failed to invalidate persisted group metadata for {}: {}",
+                    self.jid.observe(),
+                    store_failure_reason(&error)
                 );
                 undeleted_blob::remember(self.client, self.jid);
                 Err(error.into())
@@ -5166,6 +5213,64 @@ mod tests {
         undeleted_blob::remember(&client, &group);
         assert!(metadata.current_or_persisted().await.unwrap().is_none());
         undeleted_blob::forget(&client, &group);
+    }
+
+    #[test]
+    fn notification_failure_reasons_keep_categories_without_raw_text() {
+        use crate::client::SenderKeyResetError;
+        use wacore::store::error::StoreError;
+
+        let jid: Jid = "15550009999@s.whatsapp.net".parse().unwrap();
+        let secret = "synthetic backend secret 15550009999";
+        let validation = GroupMetadataStoreError::Persist {
+            jid: jid.clone(),
+            source: StoreError::Validation(secret.into()),
+        };
+        let reason = publish_failure_reason(&validation);
+        assert_eq!(reason, "validation");
+        assert!(!reason.contains("15550009999"), "{reason}");
+        assert!(!reason.contains("synthetic backend secret"), "{reason}");
+
+        let io = GroupMetadataStoreError::Store(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            secret,
+        )));
+        let reason = publish_failure_reason(&io);
+        assert!(reason.contains("PermissionDenied"), "{reason}");
+        assert!(!reason.contains("synthetic backend secret"), "{reason}");
+
+        let database = GroupMetadataStoreError::Persist {
+            jid: jid.clone(),
+            source: StoreError::Database(Box::new(std::io::Error::other(secret))),
+        };
+        assert_eq!(publish_failure_reason(&database), "database");
+
+        let corrupt = GroupMetadataStoreError::Corrupt {
+            jid: jid.clone(),
+            source: serde_json::from_slice::<serde_json::Value>(b"not json").unwrap_err(),
+        };
+        assert_eq!(publish_failure_reason(&corrupt), "corrupt");
+        assert_eq!(
+            publish_failure_reason(&GroupMetadataStoreError::StaleScope),
+            "stale scope"
+        );
+
+        let store = sender_key_failure_reason(&SenderKeyResetError::Store(StoreError::Validation(
+            secret.into(),
+        )));
+        assert_eq!(store, "validation");
+        let fallback_read = sender_key_failure_reason(&SenderKeyResetError::FallbackRead {
+            clear: StoreError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, secret)),
+            fallback: StoreError::Validation(secret.into()),
+        });
+        assert_eq!(fallback_read, "fallback read");
+        assert!(!fallback_read.contains(secret), "{fallback_read}");
+        let fallback_write = sender_key_failure_reason(&SenderKeyResetError::FallbackWrite {
+            clear: StoreError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, secret)),
+            fallback: StoreError::Validation(secret.into()),
+        });
+        assert_eq!(fallback_write, "fallback write");
+        assert_ne!(fallback_read, fallback_write);
     }
 
     #[derive(Clone, Copy)]

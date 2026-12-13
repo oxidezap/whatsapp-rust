@@ -1,5 +1,7 @@
 use crate::client::Client;
-use crate::features::PatchableSnapshot;
+use crate::features::{
+    GroupMetadataStoreError, PatchableSnapshot, publish_failure_reason, sender_key_failure_reason,
+};
 use crate::types::events::{Event, EventKind};
 use log::{debug, warn};
 use serde::Deserialize;
@@ -228,8 +230,12 @@ pub(crate) async fn handle_group_notification(
                     .await
                 {
                     Ok(snapshot) => snapshot,
-                    Err(_) => {
-                        warn!(target: "Client/Group", "Failed to load patchable group metadata for {}; ACK withheld", notification.group_jid.observe());
+                    Err(GroupMetadataStoreError::StaleScope) => {
+                        debug!(target: "Client/Group", "Group notification scope retired for {}; ACK withheld", notification.group_jid.observe());
+                        return false;
+                    }
+                    Err(err) => {
+                        warn!(target: "Client/Group", "Failed to load patchable group metadata for {}: {}; ACK withheld", notification.group_jid.observe(), publish_failure_reason(&err));
                         return false;
                     }
                 };
@@ -242,8 +248,8 @@ pub(crate) async fn handle_group_notification(
                                 .map(|p| (&p.jid, p.phone_number.as_ref())),
                         );
                         let write = metadata.publish_patch_scoped(loaded, Some(scope)).await;
-                        if write.is_err() {
-                            warn!(target: "Client/Group", "Failed to persist group metadata on {} for {}; ACK withheld", action.tag_name(), notification.group_jid.observe());
+                        if let Err(err) = write {
+                            warn!(target: "Client/Group", "Failed to persist group metadata on {} for {}: {}; ACK withheld", action.tag_name(), notification.group_jid.observe(), publish_failure_reason(&err));
                             return false;
                         }
                         debug!(
@@ -264,7 +270,7 @@ pub(crate) async fn handle_group_notification(
                         }
                     }
                     PatchableSnapshot::RecoveryFailed => {
-                        warn!(target: "Client/Group", "Failed to delete stale group metadata for {}; ACK withheld", notification.group_jid.observe());
+                        debug!(target: "Client/Group", "Stale group metadata delete failed for {}; ACK withheld", notification.group_jid.observe());
                         return false;
                     }
                 }
@@ -282,8 +288,12 @@ pub(crate) async fn handle_group_notification(
                     .await
                 {
                     Ok(snapshot) => snapshot,
-                    Err(_) => {
-                        warn!(target: "Client/Group", "Failed to load patchable group metadata for {}; ACK withheld", notification.group_jid.observe());
+                    Err(GroupMetadataStoreError::StaleScope) => {
+                        debug!(target: "Client/Group", "Group notification scope retired for {}; ACK withheld", notification.group_jid.observe());
+                        return false;
+                    }
+                    Err(err) => {
+                        warn!(target: "Client/Group", "Failed to load patchable group metadata for {}: {}; ACK withheld", notification.group_jid.observe(), publish_failure_reason(&err));
                         return false;
                     }
                 };
@@ -295,9 +305,9 @@ pub(crate) async fn handle_group_notification(
                 if matches!(
                     snapshot,
                     PatchableSnapshot::Invalidated | PatchableSnapshot::RecoveryFailed
-                ) && let Err(_error) = metadata.force_rotate_own_sender_key().await
+                ) && let Err(error) = metadata.force_rotate_own_sender_key().await
                 {
-                    warn!(target: "Client/Group", "Sender-key retirement failed for {}; ACK withheld", notification.group_jid.observe());
+                    warn!(target: "Client/Group", "Sender-key retirement failed for {}: {}; ACK withheld", notification.group_jid.observe(), sender_key_failure_reason(&error));
                     return false;
                 }
                 if !scope.is_current(client) {
@@ -309,7 +319,7 @@ pub(crate) async fn handle_group_notification(
                         loaded.info_mut().remove_participants(&users);
                         let write = metadata.publish_patch_scoped(loaded, Some(scope)).await;
                         if let Err(err) = write {
-                            warn!(target: "Client/Group", "Failed to persist group metadata on remove for {}; ACK withheld", notification.group_jid.observe());
+                            warn!(target: "Client/Group", "Failed to persist group metadata on remove for {}: {}; ACK withheld", notification.group_jid.observe(), publish_failure_reason(&err));
                             publish_err = Some(err);
                         }
                         debug!(
@@ -317,11 +327,11 @@ pub(crate) async fn handle_group_notification(
                             "Patched group metadata for {}: removed {} participants",
                             notification.group_jid.observe(), participants.len()
                         );
-                        if let Err(_error) = metadata
+                        if let Err(error) = metadata
                             .rotate_sender_key_on_remove(&users, participants)
                             .await
                         {
-                            warn!(target: "Client/Group", "Sender-key retirement failed for {}; ACK withheld", notification.group_jid.observe());
+                            warn!(target: "Client/Group", "Sender-key retirement failed for {}: {}; ACK withheld", notification.group_jid.observe(), sender_key_failure_reason(&error));
                             return false;
                         }
                     }
@@ -331,11 +341,11 @@ pub(crate) async fn handle_group_notification(
                             "No patchable group metadata for {}: skipping in-place patch (remove)",
                             notification.group_jid.observe()
                         );
-                        if let Err(_error) = metadata
+                        if let Err(error) = metadata
                             .rotate_sender_key_on_remove(&users, participants)
                             .await
                         {
-                            warn!(target: "Client/Group", "Sender-key retirement failed for {}; ACK withheld", notification.group_jid.observe());
+                            warn!(target: "Client/Group", "Sender-key retirement failed for {}: {}; ACK withheld", notification.group_jid.observe(), sender_key_failure_reason(&error));
                             return false;
                         }
                     }
@@ -347,7 +357,7 @@ pub(crate) async fn handle_group_notification(
                         );
                     }
                     PatchableSnapshot::RecoveryFailed => {
-                        warn!(target: "Client/Group", "Failed to delete stale group metadata on remove for {}; ACK withheld", notification.group_jid.observe());
+                        debug!(target: "Client/Group", "Stale group metadata delete failed for {}; ACK withheld", notification.group_jid.observe());
                         return false;
                     }
                 }
