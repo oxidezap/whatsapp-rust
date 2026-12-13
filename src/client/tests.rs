@@ -3404,6 +3404,16 @@ async fn test_stream_error_429_keeps_reconnect_with_backoff() {
         !client.expected_session_disconnect(Ordering::Relaxed),
         "429 must not mark the disconnect as expected (auto-reconnect path)"
     );
+    assert!(
+        client.connection_shutdown_signal().is_fired(),
+        "429 must retire the rate-limited socket itself, not wait for a peer \
+         that may keep answering pings on the logged-out session"
+    );
+    assert_eq!(
+        client.close_cause(),
+        wacore::session_engine::lifecycle::CloseCause::Unexpected,
+        "429 must report as an unexpected disconnect so the reconnect owes its backoff"
+    );
     let after = client.reconnect_errors(Ordering::Relaxed);
     assert_eq!(
         after,
@@ -8722,8 +8732,7 @@ async fn a_terminal_session_ends_the_wait_however_it_became_terminal() {
     );
 }
 
-/// A 429 clears the session and leaves everything else standing: the socket is
-/// open, the generation unchanged, `is_connected` still true. Reading it as
+/// A 429 clears the session and retires its socket: reading the session as
 /// ready would send the very traffic the server just penalised straight back
 /// down the same connection.
 #[tokio::test]
@@ -8734,8 +8743,8 @@ async fn a_rate_limited_session_is_not_a_reachable_one() {
     client.handle_stream_error(&error.as_node_ref()).await;
 
     assert!(
-        client.is_socket_connected(),
-        "the socket the rate limit arrived on is still open"
+        client.connection_shutdown_signal().is_fired(),
+        "the socket the rate limit arrived on is retired, not left answering pings"
     );
     assert!(!client.is_terminal(), "and the session is not over");
     assert_eq!(

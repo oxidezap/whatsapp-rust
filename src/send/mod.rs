@@ -3588,6 +3588,16 @@ impl Client {
                     .into(),
             ));
         }
+        // Broadcast list JIDs have no sender in this client. Without this
+        // guard a list JID falls into the DM branch and spends
+        // device-resolution IQs on a destination nothing can encrypt for.
+        // status@broadcast is a different JID class and stays on its own
+        // paths below.
+        if to.is_broadcast_list() {
+            return Err(SendError::InvalidRequest(
+                "broadcast list JIDs are unsupported on the ordinary send path".into(),
+            ));
+        }
 
         // status@broadcast reactions fan out pairwise to the author's devices;
         // status posts keep going through send_status_message (owns recipients).
@@ -5734,6 +5744,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn broadcast_list_jid_rejected_on_send_path_without_frames() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let broadcast: Jid = "1234567890@broadcast".parse().unwrap();
+        assert!(broadcast.is_broadcast_list());
+        assert!(!broadcast.is_status_broadcast());
+        for _ in 0..2 {
+            let err = client
+                .send_text(broadcast.clone(), "hi")
+                .await
+                .expect_err("broadcast list send must be rejected");
+            assert!(
+                matches!(err, SendError::InvalidRequest(_)),
+                "unexpected error: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("broadcast list"),
+                "error should name the broadcast list destination, got: {err}"
+            );
+        }
+        assert_eq!(
+            transport.sent_count(),
+            0,
+            "a rejected broadcast list send must not emit device-resolution IQs"
+        );
+    }
+
+    #[tokio::test]
     async fn status_send_waits_for_distribution_guard() {
         let client = crate::test_utils::create_test_client().await;
         let own_pn: Jid = "15551234001@s.whatsapp.net".parse().unwrap();
@@ -5785,10 +5822,24 @@ mod tests {
 
     /// A status client whose one recipient can receive an SKDM without a
     /// single IQ: LID mapping, device list and pairwise session all seeded.
-    async fn status_skdm_client() -> (Arc<Client>, Jid) {
+    async fn status_skdm_client() -> (
+        Arc<Client>,
+        Jid,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+    ) {
+        status_skdm_client_with_recipient_devices(&[0]).await
+    }
+
+    async fn status_skdm_client_with_recipient_devices(
+        recipient_devices: &[u16],
+    ) -> (
+        Arc<Client>,
+        Jid,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+    ) {
         use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 
-        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
         let own_pn: Jid = "5511000000001@s.whatsapp.net".parse().unwrap();
         let own_lid: Jid = "100000000000001@lid".parse().unwrap();
         let recipient_pn: Jid = "5511000000010@s.whatsapp.net".parse().unwrap();
@@ -5814,13 +5865,19 @@ mod tests {
                 )
                 .await
                 .expect("seed lid-pn mapping");
+        }
+        let own_devices: &[u16] = &[0];
+        for (pn, devices) in [(&own_pn, own_devices), (&recipient_pn, recipient_devices)] {
             client
                 .device_registry_cache
                 .raw_insert_for_tests(
                     Arc::from(pn.user.as_str()),
                     Arc::new(DeviceListRecord {
                         user: pn.user.as_str().into(),
-                        devices: [DeviceInfo::new(0, None)].into(),
+                        devices: devices
+                            .iter()
+                            .map(|device| DeviceInfo::new(*device, None))
+                            .collect(),
                         timestamp: wacore::time::now_secs(),
                         phash: None,
                         raw_id: None,
@@ -5829,17 +5886,95 @@ mod tests {
                 .await;
         }
         crate::test_utils::seed_peer_session(&client, &recipient).await;
-        (client, recipient)
+        (client, recipient, transport)
     }
 
-    async fn status_recipient_has_key(client: &Arc<Client>, recipient: &Jid) -> Option<bool> {
+    async fn status_device_has_key(client: &Arc<Client>, user: &str, device: u16) -> Option<bool> {
         let rows = client
             .persistence_manager
             .get_sender_key_devices(&Jid::status_broadcast().to_string())
             .await
             .unwrap();
         crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&rows)
-            .device_has_key(&recipient.user, 0)
+            .device_has_key(user, device)
+    }
+
+    async fn status_recipient_has_key(client: &Arc<Client>, recipient: &Jid) -> Option<bool> {
+        status_device_has_key(client, &recipient.user, 0).await
+    }
+
+    /// Send a status whose only missing session is `companion`. The fixture
+    /// seeds everything else, so the next frame is the companion's prekey
+    /// fetch. Assert that exact request, answer it with a 503, and return
+    /// the send result.
+    async fn send_status_failing_companion_fetch(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        recipient: &Jid,
+        companion: &Jid,
+        text: &str,
+    ) -> SendResult {
+        let frame_index = transport.sent_count();
+        let send = client.send_status_message(
+            wa::Message::text(text),
+            std::slice::from_ref(recipient),
+            crate::features::status::StatusSendOptions::default(),
+        );
+        let answer = async {
+            let frame = crate::test_utils::decode_sent_iq(transport, frame_index).await;
+            let node = frame.get();
+            assert_eq!(
+                node.tag.as_ref(),
+                "iq",
+                "frame {frame_index} is the prekey fetch, {} xmlns {:?}",
+                node.tag.as_ref(),
+                node.attrs().optional_string("xmlns")
+            );
+            assert_eq!(
+                node.attrs().optional_string("xmlns").as_deref(),
+                Some("encrypt")
+            );
+            let id = node
+                .attrs()
+                .optional_string("id")
+                .expect("the prekey fetch carries an id")
+                .into_owned();
+            assert_eq!(
+                node.children().unwrap_or_default().len(),
+                1,
+                "the iq carries only the key node, not an identity query"
+            );
+            let key = node
+                .get_optional_child("key")
+                .expect("the prekey fetch carries a key node");
+            let users = key.children().unwrap_or_default();
+            assert_eq!(users.len(), 1, "the fetch asks only for the companion");
+            assert_eq!(users[0].tag.as_ref(), "user");
+            assert_eq!(
+                users[0].attrs().optional_jid("jid"),
+                Some(companion.clone())
+            );
+            let response = NodeBuilder::new("iq")
+                .attr("id", id.as_str())
+                .attr("type", "result")
+                .children([NodeBuilder::new("list")
+                    .children([NodeBuilder::new("user")
+                        .attr("jid", wacore_binary::NodeValue::Jid(companion.clone()))
+                        .children([NodeBuilder::new("error")
+                            .attr("code", "503")
+                            .attr("text", "service-unavailable")
+                            .build()])
+                        .build()])
+                    .build()])
+                .build();
+            crate::test_utils::answer_iq(client, &id, &response).await;
+        };
+        let (sent, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(send, answer)
+        })
+        .await
+        .expect("the status send and its prekey answer complete");
+        sent.expect("the status send reaches the wire")
     }
 
     fn deliver_status_ack(client: &Arc<Client>, message_id: &str, error: Option<&str>) -> bool {
@@ -5859,7 +5994,7 @@ mod tests {
     /// warms them. A second, warm status then retains no waiter at all.
     #[tokio::test]
     async fn status_skdm_recipients_are_marked_only_on_ack() {
-        let (client, recipient) = status_skdm_client().await;
+        let (client, recipient, _transport) = status_skdm_client().await;
         let result = client
             .send_status_message(
                 wa::Message::text("status"),
@@ -5902,12 +6037,68 @@ mod tests {
         );
     }
 
+    /// WA Web status marks only the devices that encrypted successfully
+    /// (`keyedDevices` in `WAWebEncryptAndSendStatusMsg`), unlike a group,
+    /// which marks the full distribution list. A companion whose prekey
+    /// fetch fails therefore stays cold after a clean ack that keyed its
+    /// primary, and the next status still distributes to it.
+    #[tokio::test]
+    async fn a_status_companion_that_got_no_skdm_stays_cold_after_a_clean_ack() {
+        let (client, recipient, transport) =
+            status_skdm_client_with_recipient_devices(&[0, 5]).await;
+        let companion = recipient.with_device(5);
+
+        let first = send_status_failing_companion_fetch(
+            &client,
+            &transport,
+            &recipient,
+            &companion,
+            "status one",
+        )
+        .await;
+        assert!(deliver_status_ack(&client, first.message_id.as_str(), None));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while status_recipient_has_key(&client, &recipient).await != Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a clean ack must mark the delivered primary warm"
+            );
+            tokio::task::yield_now().await;
+        }
+        // The ack settles under this lock. Acquiring it waits for that task
+        // to finish marking, so the companion check below is not a race.
+        {
+            let _settle_barrier = client
+                .group_distribution_lock(&Jid::status_broadcast())
+                .await;
+        }
+        assert_ne!(
+            status_device_has_key(&client, &recipient.user, 5).await,
+            Some(true),
+            "a companion that produced no enc node must not be marked warm by the ack"
+        );
+
+        let _second = send_status_failing_companion_fetch(
+            &client,
+            &transport,
+            &recipient,
+            &companion,
+            "status two",
+        )
+        .await;
+        assert!(
+            client.response_waiters_guard().is_empty(),
+            "the second status distributed to no device, so it retains no SKDM waiter"
+        );
+    }
+
     /// A nacked status stanza delivered no SKDM, so its recipients stay cold
     /// and the next status redistributes to them instead of skipping them as
     /// warm forever.
     #[tokio::test]
     async fn a_nacked_status_leaves_recipients_cold_for_the_next_send() {
-        let (client, recipient) = status_skdm_client().await;
+        let (client, recipient, _transport) = status_skdm_client().await;
         let result = client
             .send_status_message(
                 wa::Message::text("status"),
@@ -5955,7 +6146,7 @@ mod tests {
     /// replacement key, or no later status would redistribute to them.
     #[tokio::test]
     async fn a_status_ack_after_rotation_does_not_mark_recipients_warm() {
-        let (client, recipient) = status_skdm_client().await;
+        let (client, recipient, _transport) = status_skdm_client().await;
         let result = client
             .send_status_message(
                 wa::Message::text("status"),
@@ -6003,7 +6194,7 @@ mod tests {
     /// first send's ack waiter: one ack cannot settle both markings.
     #[tokio::test]
     async fn a_duplicate_pending_status_id_is_refused_before_the_write() {
-        let (client, recipient) = status_skdm_client().await;
+        let (client, recipient, _transport) = status_skdm_client().await;
         let options = || {
             crate::features::status::StatusSendOptions::default()
                 .with_message_id(crate::MessageId::try_from("DUP-STATUS-ID".to_string()).unwrap())
@@ -6031,7 +6222,7 @@ mod tests {
     /// the delayed ack of that same stanza must not overwrite the forget.
     #[tokio::test]
     async fn a_status_ack_after_retry_forget_does_not_mark_recipients_warm() {
-        let (client, recipient) = status_skdm_client().await;
+        let (client, recipient, _transport) = status_skdm_client().await;
         let result = client
             .send_status_message(
                 wa::Message::text("status"),
