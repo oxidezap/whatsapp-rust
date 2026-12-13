@@ -3171,8 +3171,17 @@ impl Client {
             self.invalidate_session_authentication();
             let transport_opt = self.transport.lock().await.clone();
             if let Some(transport) = transport_opt {
+                // The detached close needs its own deadline: a later cleanup
+                // close cannot bound this one once the sink is taken, so an
+                // unbounded write here would hold the transport forever.
+                let runtime = self.runtime.clone();
                 self.runtime.spawn_detached(Box::pin(async move {
-                    transport.disconnect().await;
+                    let _ = rt_timeout(
+                        &*runtime,
+                        Self::TRANSPORT_CLOSE_TIMEOUT,
+                        transport.disconnect(),
+                    )
+                    .await;
                 }));
             }
             info!("Notifying connection shutdown from stream error handler");

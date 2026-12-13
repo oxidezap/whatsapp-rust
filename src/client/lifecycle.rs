@@ -3719,11 +3719,12 @@ mod tests {
                 .send_node(NodeBuilder::new("stream:error").attr("code", "429").build())
                 .await
                 .expect("the rate-limit fixture frame must reach the mock transport");
-            crate::test_utils::poll_until("the rate-limit fixture frame to be written", || {
-                transport.sent_count() >= 1
-            })
-            .await;
         }
+        assert_eq!(
+            transport.sent_count(),
+            2,
+            "each send waits for its write, so both frames are captured"
+        );
         let mut batch = bytes::BytesMut::new();
         for frame in transport.sent() {
             batch.extend_from_slice(&frame);
@@ -6523,6 +6524,55 @@ mod tests {
             client.transport.lock().await.is_none(),
             "cleanup owns the teardown and must leave the slot free"
         );
+    }
+
+    /// The stream-error handler retires the socket through a detached close,
+    /// so that close needs the same deadline as every other bounded close. A
+    /// second cleanup close cannot bound the first one, because the sink is
+    /// already gone by then. The handler still signals shutdown at once, and
+    /// the parked transport is dropped when the deadline passes, with the
+    /// release sender still held so only the timeout can have ended it.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_error_close_is_bounded_by_the_close_deadline() {
+        let client = crate::test_utils::create_test_client().await;
+        let (transport, entered_rx, release_tx, closes) = parked_transport();
+        let parked = Arc::downgrade(&transport);
+        *client.transport.lock().await = Some(transport);
+
+        let error = NodeBuilder::new("stream:error").attr("code", "429").build();
+        client.handle_stream_error(&error.as_node_ref()).await;
+        assert!(
+            client.connection_shutdown_signal().is_fired(),
+            "the handler signals shutdown without waiting for the close"
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("the detached close must start")
+            .expect("the observer channel must stay open");
+        assert_eq!(closes.load(Ordering::SeqCst), 1);
+
+        // The slot is the only strong reference outside the detached task.
+        let taken = client.transport.lock().await.take();
+        drop(taken);
+        assert!(
+            parked.upgrade().is_some(),
+            "the parked close still owns the transport before the deadline"
+        );
+
+        tokio::time::advance(Client::TRANSPORT_CLOSE_TIMEOUT).await;
+        for _ in 0..100 {
+            if parked.upgrade().is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            parked.upgrade().is_none(),
+            "the close deadline drops the parked transport even though \
+             the release sender is still held"
+        );
+        drop(release_tx);
     }
 
     /// Same for the user-facing path: `shutdown()` closes the socket and hands a cleared
