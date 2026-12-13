@@ -204,8 +204,16 @@ pub(crate) async fn handle_group_notification(
         match &action {
             GroupNotificationAction::Add { participants, .. }
             | GroupNotificationAction::Promote { participants, .. } => {
+                let is_add = matches!(action, GroupNotificationAction::Add { .. });
                 let Some(metadata) = scope
-                    .run(client, client.lock_group_metadata(&notification.group_jid))
+                    .run(
+                        client,
+                        client.lock_group_membership_change(
+                            &notification.group_jid,
+                            Some(scope),
+                            is_add,
+                        ),
+                    )
                     .await
                 else {
                     return false;
@@ -218,7 +226,6 @@ pub(crate) async fn handle_group_notification(
                     }
                     None => return false,
                 };
-                let is_add = matches!(action, GroupNotificationAction::Add { .. });
                 if let Some(info) = current {
                     let mut info = Arc::unwrap_or_clone(info);
                     info.add_participants(
@@ -248,7 +255,14 @@ pub(crate) async fn handle_group_notification(
             GroupNotificationAction::Remove { participants, .. } => {
                 let users: Vec<&str> = participants.iter().map(|p| p.jid.user.as_str()).collect();
                 let Some(metadata) = scope
-                    .run(client, client.lock_group_metadata(&notification.group_jid))
+                    .run(
+                        client,
+                        client.lock_group_membership_change(
+                            &notification.group_jid,
+                            Some(scope),
+                            true,
+                        ),
+                    )
                     .await
                 else {
                     return false;

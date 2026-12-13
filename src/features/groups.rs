@@ -1751,10 +1751,29 @@ impl GroupMetadataGuard<'_> {
         }
     }
 
-    async fn cache(&self, info: Arc<GroupRoutingInfo>) {
+    /// Record an admitted membership change in the running bulk refresh's
+    /// journal, called with this lane held at admission, before any
+    /// fallible snapshot read, patch, publish, or rotation work. Recording
+    /// at admission, whether or not a snapshot exists to patch, is what
+    /// stops a refresh whose answer predates the change from publishing
+    /// over it. Outside a refresh the journal note is a no-op and allocates
+    /// nothing. Returns false only when the scope has retired; callers must
+    /// stop before proceeding in that case.
+    pub(crate) fn note_membership_mutation(
+        &self,
+        scope: Option<crate::client::NotificationScope<'_>>,
+    ) -> bool {
+        if scope.is_some_and(|scope| !scope.is_current(self.client)) {
+            return false;
+        }
         self.client
             .group_metadata_inflight
             .note_bulk_mutation(self.jid);
+        true
+    }
+
+    async fn cache(&self, info: Arc<GroupRoutingInfo>) {
+        self.note_membership_mutation(None);
         self.client
             .get_group_cache()
             .insert(self.jid.clone(), info)
@@ -1835,12 +1854,9 @@ impl GroupMetadataGuard<'_> {
         &self,
         scope: Option<crate::client::NotificationScope<'_>>,
     ) {
-        if scope.is_some_and(|scope| !scope.is_current(self.client)) {
+        if !self.note_membership_mutation(scope) {
             return;
         }
-        self.client
-            .group_metadata_inflight
-            .note_bulk_mutation(self.jid);
         self.client.get_group_cache().invalidate(self.jid).await;
         match self
             .client
@@ -2820,7 +2836,10 @@ impl<'a> Groups<'a> {
 
         let result = self.client.execute(iq).await?;
         if result.iter().any(|r| r.is_ok()) {
-            let metadata = self.client.lock_group_metadata(jid).await;
+            let metadata = self
+                .client
+                .lock_group_membership_change(jid, None, true)
+                .await;
             if let Some(info) = metadata.current().await {
                 let mut info = Arc::unwrap_or_clone(info);
                 info.add_participants(
@@ -3877,7 +3896,10 @@ impl<'a> Groups<'a> {
         if !accepted.is_empty() {
             match scope {
                 ParticipantRemovalScope::Group => {
-                    let metadata = self.client.lock_group_metadata(jid).await;
+                    let metadata = self
+                        .client
+                        .lock_group_membership_change(jid, None, true)
+                        .await;
                     match metadata.current_or_persisted().await {
                         Ok(Some(info)) => {
                             let mut info = Arc::unwrap_or_clone(info);
@@ -4616,6 +4638,23 @@ impl Client {
             jid,
             _guard: self.group_distribution_lock(jid).await,
         }
+    }
+
+    /// Lane plus admission journal entry for a membership change, recorded
+    /// inside the lock acquisition before any snapshot read. Voluntary
+    /// calls pass no scope (the successful IQ is the admission); notification
+    /// calls pass theirs and record only for membership-changing actions.
+    pub(crate) async fn lock_group_membership_change<'a>(
+        &'a self,
+        jid: &'a Jid,
+        scope: Option<crate::client::NotificationScope<'_>>,
+        record: bool,
+    ) -> GroupMetadataGuard<'a> {
+        let metadata = self.lock_group_metadata(jid).await;
+        if record {
+            metadata.note_membership_mutation(scope);
+        }
+        metadata
     }
 }
 
@@ -7345,13 +7384,7 @@ mod tests {
         // The removal patch lands under the lane while the batch IQ is out.
         {
             let metadata = client.lock_group_metadata(&group).await;
-            let mut info = Arc::unwrap_or_clone(
-                metadata
-                    .current_or_persisted()
-                    .await
-                    .unwrap()
-                    .expect("seeded snapshot"),
-            );
+            let mut info = Arc::unwrap_or_clone(metadata.current().await.expect("seeded snapshot"));
             info.remove_participants(&[leaving.user.as_str()]);
             metadata.publish(Arc::new(info)).await;
         }
@@ -7637,13 +7670,7 @@ mod tests {
         // therefore covers it and its fresh answer may publish.
         {
             let metadata = client.lock_group_metadata(&group).await;
-            let mut info = Arc::unwrap_or_clone(
-                metadata
-                    .current_or_persisted()
-                    .await
-                    .unwrap()
-                    .expect("seeded snapshot"),
-            );
+            let mut info = Arc::unwrap_or_clone(metadata.current().await.expect("seeded snapshot"));
             info.remove_participants(&[leaving.user.as_str()]);
             metadata.publish(Arc::new(info)).await;
         }
@@ -7794,6 +7821,333 @@ mod tests {
             bulk_cached_participants(&client, &group).await,
             Some(vec![seeded]),
             "no guessed roster is published"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    fn bulk_participant_notification(
+        group: &Jid,
+        id: &str,
+        action: &'static str,
+        participant: &Jid,
+    ) -> Arc<wacore_binary::OwnedNodeRef> {
+        use wacore_binary::builder::NodeBuilder;
+        crate::test_utils::node_to_owned_ref(
+            &NodeBuilder::new("notification")
+                .attr("type", "w:gp2")
+                .attr("from", group.to_string())
+                .attr("id", id)
+                .attr("offline", "1")
+                .children([NodeBuilder::new(action)
+                    .children([NodeBuilder::new("participant")
+                        .attr("jid", participant.to_string())
+                        .build()])
+                    .build()])
+                .build(),
+        )
+    }
+
+    #[tokio::test]
+    async fn bulk_refresh_aborts_on_remove_notification_with_no_snapshot() {
+        use crate::test_utils::TestEventCollector;
+        use crate::types::events::Event;
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let collector = Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(collector.clone());
+        let group: Jid = "120363000000000223@g.us".parse().unwrap();
+        let unrelated: Jid = "120363000000000299@g.us".parse().unwrap();
+        let removed = Jid::pn("1555000381");
+        let staying = Jid::pn("1555000382");
+        client
+            .get_group_cache()
+            .insert(
+                unrelated.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![staying.clone()],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+        assert_eq!(bulk_cached_participants(&client, &group).await, None);
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        client
+            .process_node(bulk_participant_notification(
+                &group, "remove-1", "remove", &removed,
+            ))
+            .await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![bulk_full_group_node(
+                    &group,
+                    &[removed.clone(), staying.clone()],
+                )],
+            ),
+        )
+        .await;
+
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, GroupRefreshError::Incomplete(_)),
+            "the no-snapshot removal must stale the refresh: {error}"
+        );
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            None,
+            "no stale roster is published for the mutated group"
+        );
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&group.to_string())
+                .await
+                .unwrap()
+                .is_none(),
+            "no stale blob is written"
+        );
+        assert_eq!(
+            bulk_cached_participants(&client, &unrelated).await,
+            Some(vec![staying]),
+            "the unrelated group is untouched"
+        );
+        let ack = crate::test_utils::decode_sent_iq(&transport, 1).await;
+        assert_eq!(ack.get().tag.as_ref(), "ack", "the notification was ACKed");
+        assert!(
+            collector
+                .events()
+                .iter()
+                .any(|event| matches!(&**event, Event::GroupUpdate(_))),
+            "the notification event still dispatched"
+        );
+        assert_eq!(
+            transport.sent_count(),
+            2,
+            "refresh IQ plus notification ACK"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refresh_aborts_on_add_notification_with_no_snapshot() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000224@g.us".parse().unwrap();
+        let added = Jid::pn("1555000391");
+        let existing = Jid::pn("1555000392");
+        assert_eq!(bulk_cached_participants(&client, &group).await, None);
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        client
+            .process_node(bulk_participant_notification(
+                &group, "add-1", "add", &added,
+            ))
+            .await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![bulk_full_group_node(
+                    &group,
+                    std::slice::from_ref(&existing),
+                )],
+            ),
+        )
+        .await;
+
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, GroupRefreshError::Incomplete(_)),
+            "the no-snapshot add must stale the refresh: {error}"
+        );
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            None,
+            "a roster omitting the new member is not published"
+        );
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&group.to_string())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refetch_aborts_on_remove_notification_with_no_snapshot() {
+        use wacore_binary::builder::NodeBuilder;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000225@g.us".parse().unwrap();
+        let removed = Jid::pn("1555000401");
+        let staying = Jid::pn("1555000402");
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![
+                    NodeBuilder::new("group")
+                        .attr("id", group.to_string())
+                        .attr("truncated", "true")
+                        .attr("size", "2")
+                        .build(),
+                ],
+            ),
+        )
+        .await;
+        let (batch_id, _batch_frame) = bulk_sent_frame(&transport, 1).await;
+        // The removal is processed only after the batch IQ went out, so it
+        // lands after the batch checkpoint and must stale its answer.
+        // (Frame 2 will be this notification's ACK.)
+        client
+            .process_node(bulk_participant_notification(
+                &group, "remove-2", "remove", &removed,
+            ))
+            .await;
+        crate::test_utils::answer_iq(
+            &client,
+            &batch_id,
+            &bulk_groups_result(
+                &batch_id,
+                vec![bulk_full_group_node(
+                    &group,
+                    &[removed.clone(), staying.clone()],
+                )],
+            ),
+        )
+        .await;
+
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, GroupRefreshError::Incomplete(_)),
+            "the batch checkpoint must stale on the no-snapshot removal: {error}"
+        );
+        assert_eq!(bulk_cached_participants(&client, &group).await, None);
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&group.to_string())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn voluntary_remove_with_no_snapshot_aborts_the_refresh() {
+        use wacore::protocol::ProtocolNode;
+        use wacore_binary::builder::NodeBuilder;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000226@g.us".parse().unwrap();
+        let removed = Jid::pn("1555000411");
+        assert_eq!(bulk_cached_participants(&client, &group).await, None);
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        let response = ParticipantChangeResponse::try_from_node(
+            &NodeBuilder::new("participant")
+                .attr("jid", &removed)
+                .build(),
+        )
+        .expect("participant response should parse");
+        client
+            .groups()
+            .apply_participant_removals(&group, &[response], ParticipantRemovalScope::Group)
+            .await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![bulk_full_group_node(&group, std::slice::from_ref(&removed))],
+            ),
+        )
+        .await;
+
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, GroupRefreshError::Incomplete(_)),
+            "the voluntary removal must stale the refresh: {error}"
+        );
+        assert_eq!(bulk_cached_participants(&client, &group).await, None);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refresh_aborts_on_remove_notification_with_corrupt_snapshot() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000227@g.us".parse().unwrap();
+        let removed = Jid::pn("1555000421");
+        let staying = Jid::pn("1555000422");
+        client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&group.to_string(), b"not-json")
+            .await
+            .unwrap();
+        assert_eq!(bulk_cached_participants(&client, &group).await, None);
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        // The snapshot read fails after admission was journaled, so the
+        // notification is withheld but the refresh must still stale.
+        client
+            .process_node(bulk_participant_notification(
+                &group, "remove-3", "remove", &removed,
+            ))
+            .await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![bulk_full_group_node(
+                    &group,
+                    &[removed.clone(), staying.clone()],
+                )],
+            ),
+        )
+        .await;
+
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, GroupRefreshError::Incomplete(_)),
+            "admission before the failed read must stale the refresh: {error}"
+        );
+        assert_eq!(bulk_cached_participants(&client, &group).await, None);
+        assert_eq!(
+            client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&group.to_string())
+                .await
+                .unwrap(),
+            Some(b"not-json".to_vec()),
+            "the corrupt blob is untouched"
         );
         client.signal_shutdown_sync();
     }
