@@ -1,5 +1,6 @@
 //! A genuinely separate downstream crate; operations compile but do not send.
 use std::{future::Future, pin::Pin};
+use wacore::iq::prekeys::{PreKeyFetchReason, PreKeyFetchSpec};
 use whatsapp_rust::prelude::MessageBuilderExt;
 use whatsapp_rust::{
     Client, EditOptions, EditRequest, Jid, MessageId, MessageRef, MessageSecret, SendError,
@@ -166,6 +167,20 @@ pub fn generated_id_requests(client: &Client, chat: &Jid) -> whatsapp_rust::Mess
     )
 }
 
+/// A pre-key fetch built through the typed constructors, not a literal.
+/// The caller decides the reason and whether Kyber keys are requested.
+pub fn prekey_fetch_spec(
+    jids: Vec<Jid>,
+    reason: Option<PreKeyFetchReason>,
+    pq_support: bool,
+) -> PreKeyFetchSpec {
+    let spec = match reason {
+        Some(reason) => PreKeyFetchSpec::with_reason(jids, reason),
+        None => PreKeyFetchSpec::new(jids),
+    };
+    spec.with_pq_support(pq_support)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,6 +191,7 @@ mod tests {
         assert_host::<Client>();
         let _ = boxed;
         let _ = result_ids;
+        let _ = prekey_fetch_spec;
     }
 
     #[test]
