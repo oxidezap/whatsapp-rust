@@ -88,6 +88,19 @@ pub enum SendError {
     /// immediate retry resolves them again rather than repeating the question.
     #[error("{0}")]
     PrimaryDeviceRejected(#[source] wacore::send::PrimaryDeviceRejected),
+    /// A group or status send was refused because the required sender-key
+    /// distribution could not reach every primary device, so nothing was
+    /// sent. The attached error names the stale users behind any 406 in its
+    /// chain. On the client send paths, those users are invalidated before
+    /// this error returns, so a retry resolves their device lists again.
+    /// The same primary can stay unreachable and fail the retry the same
+    /// way. A 406 here is a recipient device with no server prekey. It is not
+    /// the server rate limiting this sender, which arrives as a different
+    /// error.
+    #[error("{0}")]
+    RequiredSenderKeyDistribution(
+        #[source] wacore::error::BoxedErrorSource<wacore::send::RequiredSenderKeyDistributionError>,
+    ),
     /// A PN recipient with no known LID and no existing PN session. The LID
     /// lookup was answered with no mapping, so establishing a new session
     /// would need a prekey fetch in the PN namespace, which the server
@@ -201,7 +214,12 @@ impl From<wacore::store::error::StoreError> for SendError {
 
 impl From<wacore::send::GroupStanzaError> for SendError {
     fn from(error: wacore::send::GroupStanzaError) -> Self {
-        Self::Internal(Box::new(error))
+        match error {
+            wacore::send::GroupStanzaError::RequiredDistribution(failure) => {
+                Self::RequiredSenderKeyDistribution(failure)
+            }
+            other => Self::Internal(Box::new(other)),
+        }
     }
 }
 
@@ -5903,6 +5921,142 @@ mod tests {
         status_device_has_key(client, &recipient.user, 0).await
     }
 
+    /// A status send refused by PrimaryRequired surfaces the same typed
+    /// error as a group send. The stale recipient's registry entry is
+    /// invalidated, the keyed recipient's entry stays, and no status stanza
+    /// reaches the wire.
+    #[tokio::test]
+    async fn status_primary_refusal_surfaces_typed_send_error_and_invalidates() {
+        use crate::error::ErrorChainExt;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let (client, recipient, transport) = status_skdm_client().await;
+        let extra_pn: Jid = "5511000000099@s.whatsapp.net".parse().unwrap();
+        let extra_lid: Jid = "200000000000099@lid".parse().unwrap();
+        client
+            .add_lid_pn_mapping(
+                &extra_lid.user,
+                &extra_pn.user,
+                crate::lid_pn_cache::LearningSource::Usync,
+            )
+            .await
+            .expect("seed lid-pn mapping");
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(
+                Arc::from(extra_pn.user.as_str()),
+                Arc::new(DeviceListRecord {
+                    user: extra_pn.user.as_str().into(),
+                    devices: [DeviceInfo::new(0, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                }),
+            )
+            .await;
+        assert!(
+            client
+                .device_registry_cache
+                .get(extra_pn.user.as_str())
+                .await
+                .is_some(),
+            "the fixture seeds the extra recipient's device list"
+        );
+
+        let frame_index = transport.sent_count();
+        let send_client = Arc::clone(&client);
+        let recipients = vec![recipient.clone(), extra_lid.clone()];
+        let send = tokio::spawn(async move {
+            send_client
+                .send_status_message(
+                    wa::Message::text("status"),
+                    &recipients,
+                    crate::features::status::StatusSendOptions::default(),
+                )
+                .await
+        });
+        let frame = crate::test_utils::decode_sent_iq(&transport, frame_index).await;
+        let node = frame.get();
+        assert_eq!(
+            node.attrs().optional_string("xmlns").as_deref(),
+            Some("encrypt"),
+            "the first new frame is the prekey fetch"
+        );
+        let iq_id = node
+            .attrs()
+            .optional_string("id")
+            .expect("the prekey fetch carries an id")
+            .into_owned();
+        let refusal = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", &iq_id)
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("error")
+                .attr("code", "406")
+                .attr("text", "not-acceptable")
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&client, &iq_id, &refusal).await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), send)
+            .await
+            .expect("the refused send settles")
+            .unwrap();
+        let Err(error) = result else {
+            panic!("an unkeyed primary refuses the status send");
+        };
+        let SendError::RequiredSenderKeyDistribution(failure) = &error else {
+            panic!("the refusal reaches callers as its own variant, got {error:?}");
+        };
+        assert!(
+            matches!(
+                failure.cause(),
+                wacore::send::RequiredDistributionCause::PrimaryIncomplete {
+                    encrypted: 1,
+                    required: 2
+                }
+            ),
+            "the cause names the primary shortfall: {}",
+            failure.cause()
+        );
+        assert!(
+            failure
+                .stale_device_users()
+                .iter()
+                .any(|user| user == extra_lid.user.as_str() || user == extra_pn.user.as_str()),
+            "the stale list names the refused recipient: {:?}",
+            failure.stale_device_users()
+        );
+        assert_eq!(
+            error.server_rejection().map(|rejection| rejection.code),
+            Some(406),
+            "the 406 stays classified through the send error"
+        );
+        assert!(
+            client
+                .device_registry_cache
+                .get(extra_pn.user.as_str())
+                .await
+                .is_none(),
+            "the stale registry entry is invalidated before the error returns"
+        );
+        assert!(
+            client
+                .device_registry_cache
+                .get("5511000000010")
+                .await
+                .is_some(),
+            "the keyed recipient's registry entry stays cached"
+        );
+        for index in 0..transport.sent_count() {
+            let frame = crate::test_utils::decode_sent_iq(&transport, index).await;
+            assert_ne!(
+                frame.get().tag,
+                "message",
+                "no status stanza reaches the wire"
+            );
+        }
+    }
+
     /// Send a status whose only missing session is `companion`. The fixture
     /// seeds everything else, so the next frame is the companion's prekey
     /// fetch. Assert that exact request, answer it with a 503, and return
@@ -8157,6 +8311,123 @@ mod tests {
         );
         assert!(targets.contains(&fixture.member));
         assert!(targets.contains(&member2));
+    }
+
+    /// A group send whose distribution cannot reach a primary surfaces the
+    /// typed refusal to the caller instead of the catch-all variant, sends
+    /// nothing, and invalidates the stale registry entry the 406 named
+    /// before the error returns.
+    #[tokio::test]
+    async fn group_primary_refusal_surfaces_typed_send_error_and_invalidates() {
+        use crate::error::ErrorChainExt;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let fixture = GroupSendFixture::new().await;
+        let extra: Jid = "5511000099998@s.whatsapp.net".parse().unwrap();
+        let record = DeviceListRecord {
+            user: Arc::from(extra.user.as_str()),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: wacore::time::now_secs(),
+            phash: None,
+            raw_id: None,
+        };
+        fixture
+            .client
+            .device_registry_cache
+            .raw_insert_for_tests(Arc::from(extra.user.as_str()), Arc::new(record))
+            .await;
+        assert!(
+            fixture
+                .client
+                .device_registry_cache
+                .get(extra.user.as_str())
+                .await
+                .is_some(),
+            "the fixture seeds the extra primary's device list"
+        );
+        let mut routing = (*fixture
+            .client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .unwrap())
+        .clone();
+        routing.participants.push(extra.clone());
+        fixture
+            .client
+            .get_group_cache()
+            .insert(fixture.group.clone(), Arc::new(routing))
+            .await;
+
+        let client = Arc::clone(&fixture.client);
+        let group = fixture.group.clone();
+        let send =
+            tokio::spawn(async move { client.send_message(group, wa::Message::text("hi")).await });
+        let iq_id = fixture
+            .next_iq_id_with_xmlns(0, "encrypt")
+            .await
+            .expect("the send fetches a prekey bundle for the unkeyed primary");
+        let refusal = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", &iq_id)
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("error")
+                .attr("code", "406")
+                .attr("text", "not-acceptable")
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&fixture.client, &iq_id, &refusal).await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), send)
+            .await
+            .expect("the refused send settles")
+            .unwrap();
+        let Err(error) = result else {
+            panic!("an unkeyed primary refuses the send");
+        };
+        let SendError::RequiredSenderKeyDistribution(failure) = &error else {
+            panic!("the refusal reaches callers as its own variant, got {error:?}");
+        };
+        assert!(
+            matches!(
+                failure.cause(),
+                wacore::send::RequiredDistributionCause::PrimaryIncomplete {
+                    encrypted: 2,
+                    required: 3
+                }
+            ),
+            "the cause names the primary shortfall: {}",
+            failure.cause()
+        );
+        assert!(
+            failure
+                .stale_device_users()
+                .iter()
+                .any(|user| user == extra.user.as_str()),
+            "the stale list names the refused primary: {:?}",
+            failure.stale_device_users()
+        );
+        assert_eq!(
+            error.server_rejection().map(|rejection| rejection.code),
+            Some(406),
+            "the 406 stays classified through the send error"
+        );
+        assert!(
+            fixture
+                .client
+                .device_registry_cache
+                .get(extra.user.as_str())
+                .await
+                .is_none(),
+            "the stale registry entry is invalidated before the error returns"
+        );
+        for index in 0..fixture.transport.sent_count() {
+            let frame = crate::test_utils::decode_sent_iq(&fixture.transport, index).await;
+            assert_ne!(
+                frame.get().tag,
+                "message",
+                "no message stanza reaches the wire"
+            );
+        }
     }
 
     /// The same queued window with the recovery reset failing too: the send

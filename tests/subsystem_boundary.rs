@@ -148,15 +148,13 @@ const DISCIPLINED: &[Disciplined] = &[
             "src/voip_control",
             "src/client/voip.rs",
             "src/handlers/call.rs",
+            "src/handlers/call/pending_offers.rs",
         ],
-        // 16 gates, every one accounted for: 3 declarations (`pub mod voip;`,
-        // `pub mod voip_control;`, the subsystems! entry); 7 builder lines for the
-        // media-backend injection point (field, two constructors, default install,
-        // docsrs); 3 control-plane-driven core hooks (ack waiter, pkmsg emission,
-        // tc-token issue); 3 test-scaffolding gates. The call control plane compiles
-        // under `voip-control` with the engine off; this budget stops the feature
-        // spreading one field at a time from here.
-        budget: 16,
+        // The call handler owns pending_offers.rs. Its two gates select the
+        // signal-only claim store. VoIP ingress tracks claims in host state.
+        // The 15 external gates cover three declarations, seven builder lines,
+        // two production hooks (pkmsg and tc-token) and three test helpers.
+        budget: 15,
     },
 ];
 
