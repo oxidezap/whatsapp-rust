@@ -866,6 +866,10 @@ pub struct MemoryReport {
     /// Counts operations, not subscribers; each retains one target and media key.
     pub media_reuploads: usize,
     pub pending_retries: usize,
+    /// Accepted unschedule results remembered for repeat-call suppression,
+    /// capped at 64 entries. Each entry retains one small protocol message
+    /// beside its identifiers. Zero until the first accepted unschedule.
+    pub scheduled_cancel_records: usize,
     /// Numbers with a `refresh_lid` re-resolve in flight. Bounded by the
     /// number of distinct peers acked at once; a value that stays high
     /// means refreshes are not completing, not that many were requested.
@@ -1090,6 +1094,7 @@ impl MemoryReport {
             ("sent_node_waiters", n(self.sent_node_waiters)),
             ("media_reuploads", n(self.media_reuploads)),
             ("pending_retries", n(self.pending_retries)),
+            ("scheduled_cancel_records", n(self.scheduled_cancel_records)),
             ("pending_lid_refreshes", n(self.pending_lid_refreshes)),
             ("presence_subscriptions", n(self.presence_subscriptions)),
             ("app_state_key_requests", n(self.app_state_key_requests)),
@@ -1215,6 +1220,11 @@ impl std::fmt::Display for MemoryReport {
         writeln!(f, "  sent_node_waiters:      {}", self.sent_node_waiters)?;
         writeln!(f, "  media_reuploads:        {}", self.media_reuploads)?;
         writeln!(f, "  pending_retries:        {}", self.pending_retries)?;
+        writeln!(
+            f,
+            "  scheduled_cancels:      {}",
+            self.scheduled_cancel_records
+        )?;
         writeln!(f, "  history_payload_ids:    {}", self.history_payload_ids)?;
         writeln!(
             f,

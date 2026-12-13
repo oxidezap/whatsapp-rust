@@ -1320,8 +1320,18 @@ pub enum Event {
     /// (`FULL_HISTORY_SYNC_ON_DEMAND` peer data operation).
     FullHistorySyncOnDemandResponse(FullHistorySyncOnDemandResponse),
     /// The server released the key for an incoming scheduled message.
+    ///
+    /// Duplicates are possible. The SDK does not deduplicate this event,
+    /// because it cannot tell whether handling of a first copy finished
+    /// and committed. Deduplicate on `reveal_key_id` after the revealed
+    /// message is durably stored, and drop the retained envelope only then.
     ScheduledMessageRevealed(Box<ScheduledMessageRevealed>),
     /// The server reported the outcome of publishing an outgoing scheduled message.
+    ///
+    /// Duplicates are possible, and a later event for the same reveal key
+    /// id can carry a different `status`. Treat a changed status as new
+    /// information, not a duplicate. Deduplicate on `reveal_key_id` plus
+    /// status after the outcome is durably recorded.
     ScheduledMessagePosted(ScheduledMessagePosted),
 
     /// A participant set or cleared the chat's shared theme
