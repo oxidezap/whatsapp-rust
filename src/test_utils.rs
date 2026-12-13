@@ -358,6 +358,82 @@ use crate::store::persistence_manager::PersistenceManager;
 use crate::store::traits::Backend;
 use crate::transport::mock::MockTransportFactory;
 
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+
+/// In-memory cache store with switchable set/delete failures, for
+/// publish and invalidation failure tests.
+#[derive(Debug, Default)]
+pub struct FailingCacheStore {
+    pub fail_set: Arc<AtomicBool>,
+    pub fail_set_on_call: Option<usize>,
+    pub(crate) set_calls: std::sync::atomic::AtomicUsize,
+    pub fail_delete: Arc<AtomicBool>,
+    pub(crate) map: Mutex<HashMap<(String, String), Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl crate::cache_store::CacheStore for FailingCacheStore {
+    async fn get(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+        Ok(self
+            .map
+            .lock()
+            .unwrap()
+            .get(&(namespace.to_owned(), key.to_owned()))
+            .cloned())
+    }
+
+    async fn set(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        _ttl: Option<std::time::Duration>,
+    ) -> crate::cache_store::CacheResult<()> {
+        let call = self
+            .set_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        if self.fail_set.load(std::sync::atomic::Ordering::SeqCst)
+            || self.fail_set_on_call == Some(call)
+        {
+            return Err(crate::cache_store::CacheError::new(std::io::Error::other(
+                "synthetic cache set failure",
+            )));
+        }
+        self.map
+            .lock()
+            .unwrap()
+            .insert((namespace.to_owned(), key.to_owned()), value.to_vec());
+        Ok(())
+    }
+
+    async fn delete(&self, namespace: &str, key: &str) -> crate::cache_store::CacheResult<()> {
+        if self.fail_delete.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::cache_store::CacheError::new(std::io::Error::other(
+                "synthetic cache delete failure",
+            )));
+        }
+        self.map
+            .lock()
+            .unwrap()
+            .remove(&(namespace.to_owned(), key.to_owned()));
+        Ok(())
+    }
+
+    async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+        self.map
+            .lock()
+            .unwrap()
+            .retain(|(ns, _), _| ns != namespace);
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MockHttpClient;
 

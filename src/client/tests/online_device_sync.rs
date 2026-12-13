@@ -485,8 +485,8 @@ async fn account_replacement_claim_is_not_blocked_by_stale_guard() {
     wait(completion_new).await;
     assert_eq!(
         record_devices(&client, &target).await,
-        Vec::<u16>::new(),
-        "the current account's refresh invalidates as before"
+        vec![0],
+        "the current account's failed query keeps the previous record"
     );
     assert_eq!(client.pending_device_sync.len(), 0);
 }
@@ -550,33 +550,15 @@ async fn delayed_online_refresh_blocked_on_registry_lock_skips_after_retire() {
     assert_eq!(client.pending_device_sync.len(), 0);
 }
 
-/// The same gap one step later: the refresh invalidates, reads the
-/// registry in one batch, and parks after that read while its connection
-/// retires by signal alone. Releasing the park must not let it issue the
-/// query on the replacement socket.
+/// The same gap one step later: the direct refresh query is in flight
+/// when its connection retires by signal alone and a replacement socket
+/// is installed. The late error reply must not publish or send anything
+/// on the replacement, and the previous record stays intact.
 #[tokio::test]
-async fn delayed_online_refresh_parked_after_registry_read_sends_nothing_after_retire() {
+async fn delayed_online_refresh_retired_before_reply_sends_nothing_on_replacement() {
     use crate::store::commands::DeviceCommand;
 
-    let runtime = Arc::new(RefreshRuntime::default());
-    let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
-    let enabled = Arc::new(AtomicBool::new(false));
-    let (entered_tx, entered) = async_channel::unbounded();
-    let (gate_tx, gate) = async_channel::unbounded();
-    probe.gate_method = "after:get_devices_batch";
-    probe.gate = Some(gate);
-    probe.entered = Some(entered_tx);
-    probe.gate_enabled = Some(enabled.clone());
-    probe.gate_once = true;
-    let (client, _initial) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
-        Arc::new(probe),
-        runtime.clone(),
-        CacheConfig::default(),
-    )
-    .await;
-    crate::test_utils::wait_for_lid_pn_startup(&client).await;
-    crate::test_utils::authenticate_iq_test_client(&client);
-
+    let (client, runtime, transport) = socket_fixture().await;
     let target: Jid = "15550000071@s.whatsapp.net".parse().unwrap();
     client
         .persistence_manager
@@ -585,28 +567,44 @@ async fn delayed_online_refresh_parked_after_registry_read_sends_nothing_after_r
     seed_device_record(&client, &target).await;
     crate::test_utils::seed_adv_primary(&client, &target).await;
 
-    enabled.store(true, Ordering::SeqCst);
     let completion = runtime.observe_next(None);
     client
         .schedule_unknown_device_sync(target.clone(), false)
         .await;
-    tokio::time::timeout(Duration::from_secs(5), entered.recv())
-        .await
-        .expect("refresh parks after the registry read")
-        .expect("entered channel stays open");
+    let frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
+    let id = frame
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
 
     client.notify_connection_shutdown();
     let replacement = Arc::new(crate::transport::mock::CapturingMockTransport::new());
     crate::test_utils::install_iq_test_socket(&client, replacement.clone());
     client.reset_connection_shutdown();
     crate::test_utils::authenticate_iq_test_client(&client);
-    gate_tx.send(()).await.expect("gate receiver lives");
+    assert!(
+        client.capture_connection_scope().is_ok(),
+        "the replacement connection is fully usable"
+    );
+
+    let error = NodeBuilder::new("iq")
+        .attr("type", "error")
+        .children([NodeBuilder::new("error").attr("code", "500").build()])
+        .build();
+    crate::test_utils::answer_iq(&client, &id, &error).await;
 
     wait(completion).await;
     assert_eq!(
         replacement.sent_count(),
         0,
-        "retired refresh must not issue its query on the replacement socket"
+        "retired refresh sends nothing on the replacement socket"
+    );
+    assert_eq!(
+        record_devices(&client, &target).await,
+        vec![0],
+        "previous record survives the retired refresh"
     );
     assert_eq!(
         client.pending_device_sync.len(),

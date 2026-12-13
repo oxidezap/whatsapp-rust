@@ -260,7 +260,7 @@ impl DeviceTopology {
 
 /// The device registry cache plus its topology tracker, fused so every write
 /// records the change. Reads are pass-through; the only write entry points
-/// are [`insert`](Self::insert), [`invalidate`](Self::invalidate) and the
+/// are [`try_insert`](Self::try_insert), [`invalidate`](Self::invalidate) and the
 /// non-recording [`promote_guarded`](Self::promote_guarded), whose caller
 /// orders the DB fallback under the registry guard.
 pub(crate) struct DeviceRegistryCache {
@@ -293,40 +293,75 @@ impl DeviceRegistryCache {
         self.cache.get(key).await
     }
 
-    /// Write a record and log the touched users. `touched` carries the keys
-    /// whose answers change (canonical key, plus the original alias when the
-    /// canonical flipped).
-    pub(crate) async fn insert<'a>(
+    /// Write a record and log the touched users only after the cache
+    /// write confirms. `touched` carries the keys whose answers change
+    /// (canonical key, plus the original alias when the canonical
+    /// flipped).
+    pub(crate) async fn try_insert<'a>(
         &self,
         guard: &DeviceRegistryMutationGuard<'_>,
         key: Arc<str>,
         record: Arc<wacore::store::traits::DeviceListRecord>,
         touched: impl IntoIterator<Item = &'a str>,
-    ) {
-        self.cache.insert(key, record).await;
+    ) -> crate::cache_store::CacheResult<()> {
+        self.cache.try_insert(key, record).await?;
         self.topology.record_registry(guard, touched);
+        Ok(())
     }
 
-    /// Batched [`insert`](Self::insert): every record lands in the cache and
-    /// the batch is logged as ONE topology change. A usync response for a
-    /// large group is hundreds of records; recorded one at a time they were
-    /// hundreds of generation bumps and lock round trips, and enough log
-    /// entries to overflow it, so a refresh that touched one group forced
-    /// every other group's memo to recompute.
-    pub(crate) async fn insert_batch<'a>(
+    /// Fallible batch insert: writes every row and returns the failed
+    /// row positions (empty on full success, so the common path
+    /// allocates no failure list) plus the first failure. Topology
+    /// recording stays with the caller, which records successful rows
+    /// before the durable write and failed aliases only after their
+    /// eviction, so a memo can never restamp a stale failed entry.
+    pub(crate) async fn try_insert_batch(
         &self,
-        guard: &DeviceRegistryMutationGuard<'_>,
         records: impl IntoIterator<Item = (Arc<str>, Arc<wacore::store::traits::DeviceListRecord>)>,
-        touched: impl IntoIterator<Item = &'a str>,
-    ) {
-        for (key, record) in records {
-            self.cache.insert(key, record).await;
+    ) -> (Vec<usize>, Option<crate::cache_store::CacheError>) {
+        let mut failed = Vec::new();
+        let mut failure = None;
+        for (index, (key, record)) in records.into_iter().enumerate() {
+            if let Err(error) = self.cache.try_insert(key, record).await {
+                failed.push(index);
+                failure.get_or_insert(error);
+            }
         }
-        self.topology.record_registry(guard, touched);
+        (failed, failure)
+    }
+
+    /// Cache-only eviction with no topology record, for clearing stale
+    /// aliases after a cache write failed on a row whose durable write
+    /// landed. A database failure deliberately leaves the published
+    /// cache row in place, so callers do not use this for that case.
+    pub(crate) async fn try_evict(&self, key: &str) -> crate::cache_store::CacheResult<()> {
+        self.cache.try_invalidate(key).await
     }
 
     pub(crate) async fn invalidate(&self, guard: &DeviceRegistryMutationGuard<'_>, key: &str) {
         self.cache.invalidate(key).await;
+        self.topology.record_registry(guard, [key]);
+    }
+
+    /// Fallible [`invalidate`](Self::invalidate): topology is recorded
+    /// only after the cache removal is confirmed, so a failing custom
+    /// store leaves both the entry and the topology untouched for the
+    /// caller to retry or abort.
+    pub(crate) async fn try_invalidate(
+        &self,
+        guard: &DeviceRegistryMutationGuard<'_>,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<()> {
+        self.cache.try_invalidate(key).await?;
+        self.record_invalidation(guard, key);
+        Ok(())
+    }
+
+    /// Record one invalidation in topology without touching the cache.
+    /// For callers whose durable delete succeeded while the cache
+    /// removal stayed unconfirmed: memos must not survive the mutation
+    /// even though the stale entry itself may remain.
+    pub(crate) fn record_invalidation(&self, guard: &DeviceRegistryMutationGuard<'_>, key: &str) {
         self.topology.record_registry(guard, [key]);
     }
 

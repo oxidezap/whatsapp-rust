@@ -171,12 +171,17 @@ where
     }
 
     /// Insert or update a value (takes ownership of key and value).
+    /// Best-effort: failures are logged inside
+    /// [`try_insert`](Self::try_insert) and discarded.
     pub async fn insert(&self, key: K, value: V) {
         let _ = self.try_insert(key, value).await;
     }
 
     /// Checked insert: callers that must know a replacement actually landed
     /// observe a failed host-cache write instead of trusting the attempt.
+    /// A custom store failure is returned instead of logged away, so
+    /// publish paths can evict or retry instead of leaving a stale
+    /// entry in front of new durable data. Failures are logged once.
     pub(crate) async fn try_insert(&self, key: K, value: V) -> CacheResult<()> {
         match &self.inner {
             Inner::Local(cache) => {
@@ -190,19 +195,18 @@ where
                 ..
             } => {
                 let key_str = key.to_string();
-                match serde_json::to_vec(&value) {
-                    Ok(bytes) => {
-                        if let Err(e) = store.set(namespace, &key_str, &bytes, *ttl).await {
-                            log::warn!("TypedCache[{namespace}]: set({key_str}) error: {e}");
-                            return Err(e);
-                        }
-                        Ok(())
-                    }
+                let bytes = match serde_json::to_vec(&value) {
+                    Ok(bytes) => bytes,
                     Err(e) => {
                         log::warn!("TypedCache[{namespace}]: serialise failed for {key_str}: {e}");
-                        Err(CacheError::new(e))
+                        return Err(CacheError::new(e));
                     }
+                };
+                if let Err(e) = store.set(namespace, &key_str, &bytes, *ttl).await {
+                    log::warn!("TypedCache[{namespace}]: set({key_str}) error: {e}");
+                    return Err(e);
                 }
+                Ok(())
             }
         }
     }

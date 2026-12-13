@@ -53,13 +53,23 @@ struct PendingQueueState {
 pub(crate) struct PendingDeviceSync {
     /// Sync lock: no critical section here does anything but set operations.
     state: std::sync::Mutex<Option<Box<PendingQueueState>>>,
+    /// Terminal seal, set under the lock by [`Self::clear_all`] even
+    /// when no state was ever allocated. Admission checks it under the
+    /// same lock, so work arriving after shutdown is rejected instead
+    /// of resurrecting state a dead client will never flush.
+    sealed: std::sync::atomic::AtomicBool,
 }
 
 impl PendingDeviceSync {
     pub(crate) fn new() -> Self {
         Self {
             state: std::sync::Mutex::new(None),
+            sealed: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    fn is_sealed(&self) -> bool {
+        self.sealed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Box<PendingQueueState>>> {
@@ -89,6 +99,9 @@ impl PendingDeviceSync {
         current_identity: impl FnOnce() -> Option<Jid>,
     ) -> bool {
         let mut guard = self.lock();
+        if self.is_sealed() {
+            return false;
+        }
         // Validate the originating account against the identity read
         // under the lock, before allocating, binding, or inserting. A
         // producer whose account moved while it waited for the lock is
@@ -122,6 +135,9 @@ impl PendingDeviceSync {
         current_identity: impl FnOnce() -> Option<Jid>,
     ) -> Option<(u64, Option<Jid>)> {
         let mut guard = self.lock();
+        if self.is_sealed() {
+            return None;
+        }
         // Same originating-account validation as add_offline, before
         // allocating, binding, or inserting the claim.
         let current = current_identity();
@@ -233,6 +249,9 @@ impl PendingDeviceSync {
     /// after terminal clearing.
     pub(crate) fn requeue_offline(&self, jids: &[Jid], epoch: u64) {
         let mut guard = self.lock();
+        if self.is_sealed() {
+            return;
+        }
         if let Some(state) = guard.as_mut()
             && state.epoch == epoch
         {
@@ -257,6 +276,7 @@ impl PendingDeviceSync {
     /// flush this queue.
     pub(crate) fn clear_all(&self) {
         let mut guard = self.lock();
+        self.sealed.store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(state) = guard.as_mut() {
             state.offline.clear();
             state.online.clear();
@@ -350,6 +370,27 @@ mod tests {
         assert!(pending.take_offline_scoped(None, 0, || None).is_none());
         assert!(!pending.has_allocated_state());
     }
+    #[test]
+    fn sealed_queue_rejects_adds_and_requeues_without_allocating() {
+        let pending = PendingDeviceSync::new();
+        let account = Jid::pn("12025550801");
+        let user = Jid::pn("12025550811");
+        pending.clear_all();
+
+        assert!(!pending.add_offline(&user, Some(&account), || { Some(account.clone()) }));
+        assert!(
+            pending
+                .add_online(&user, 7, Some(&account), || Some(account.clone()))
+                .is_none()
+        );
+        pending.requeue_offline(std::slice::from_ref(&user), 0);
+        assert_eq!(pending.len(), 0);
+        assert!(
+            !pending.has_allocated_state(),
+            "sealed admission allocates no state"
+        );
+    }
+
     #[test]
     fn stale_add_offline_rejected_before_bind_or_insert() {
         let pending = PendingDeviceSync::new();

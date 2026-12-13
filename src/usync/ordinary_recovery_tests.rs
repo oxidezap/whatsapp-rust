@@ -1012,6 +1012,7 @@ async fn adv_review_round8_busy_after_mapping_ack_keeps_the_original_generation(
                     DeviceListAuthentication {
                         prepared: Vec::new(),
                         primary_epoch: epoch,
+                        scope: None,
                     },
                     None,
                 )
@@ -1103,6 +1104,7 @@ async fn adv_review_round7_unavailable_request_epoch_cannot_publish_a_hosted_lis
                 None,
                 None,
                 epoch,
+                None,
             )
             .await;
         assert_eq!(result.is_ok(), available);
@@ -3373,7 +3375,7 @@ async fn prepared_primary_survives_known_namespace_migration() {
             lid_mappings: vec![],
         };
         let anchors = client
-            .prepare_device_list_identities(&response, DeviceListApplyMode::StrictRefresh)
+            .prepare_device_list_identities(&response, DeviceListApplyMode::StrictRefresh, None)
             .await
             .unwrap();
         let prepared = client.cached_adv_account_identity(&pn).await.unwrap();
@@ -3398,6 +3400,7 @@ async fn prepared_primary_survives_known_namespace_migration() {
                     prepared: &anchors,
                     recovered: None,
                     publication_started: None,
+                    refresh_scope: None,
                     authentication_epoch: None,
                     reactions: None,
                 },
@@ -3446,7 +3449,7 @@ async fn prepared_primary_rejects_missing_changed_and_conflicting_identity() {
         let response = migration_response(&pn);
         crate::test_utils::seed_adv_primary(&client, &pn).await;
         let prepared = client
-            .prepare_device_list_identities(&response, DeviceListApplyMode::StrictRefresh)
+            .prepare_device_list_identities(&response, DeviceListApplyMode::StrictRefresh, None)
             .await
             .unwrap();
         if case == "unknown-alias" {
@@ -3480,6 +3483,7 @@ async fn prepared_primary_rejects_missing_changed_and_conflicting_identity() {
                         prepared: &prepared,
                         recovered: None,
                         publication_started: None,
+                        refresh_scope: None,
                         authentication_epoch: None,
                         reactions: None,
                     },
@@ -3641,6 +3645,7 @@ async fn stale_reverse_alias_cannot_supply_an_adv_primary() {
         .prepare_device_list_identities(
             &migration_response(&old_lid),
             DeviceListApplyMode::StrictRefresh,
+            None,
         )
         .await
         .err()
@@ -3772,8 +3777,11 @@ async fn group_refresh_reuses_only_a_definitive_missing_identity() {
     let cold = Jid::lid("100000000000410");
     let response = migration_response(&cold);
     for _ in 0..2 {
-        let prepare = client
-            .prepare_device_list_identities(&response, DeviceListApplyMode::StrictGroupRefresh);
+        let prepare = client.prepare_device_list_identities(
+            &response,
+            DeviceListApplyMode::StrictGroupRefresh,
+            None,
+        );
         tokio::pin!(prepare);
         loop {
             tokio::select! {
@@ -3949,6 +3957,7 @@ async fn group_identity_conflicts_retain_only_the_affected_contact() {
                             } else {
                                 DeviceListApplyMode::StrictRefresh
                             },
+                            None,
                         )
                         .await
                         .unwrap(),
@@ -4002,6 +4011,7 @@ async fn group_identity_conflicts_retain_only_the_affected_contact() {
                             prepared,
                             recovered: None,
                             publication_started: None,
+                            refresh_scope: None,
                             authentication_epoch: None,
                             reactions: None,
                         },
@@ -4324,7 +4334,7 @@ async fn group_identity_storage_failure_is_not_partial_success() {
         .device_lists
         .extend(migration_response(&users[1]).device_lists);
     let prepared = client
-        .prepare_device_list_identities(&response, DeviceListApplyMode::GroupRefresh)
+        .prepare_device_list_identities(&response, DeviceListApplyMode::GroupRefresh, None)
         .await
         .unwrap();
     client.signal_cache.clear().await;
@@ -4348,6 +4358,7 @@ async fn group_identity_storage_failure_is_not_partial_success() {
                 prepared: &prepared,
                 recovered: None,
                 publication_started: None,
+                refresh_scope: None,
                 authentication_epoch: None,
                 reactions: None,
             },
@@ -4412,9 +4423,11 @@ async fn migrated_primary_cancellation_releases_adv_guards() {
         .await;
     let blocked = second.lock_arc().await;
     let response = migration_response(&pn);
-    let mut preparation = Box::pin(
-        client.prepare_device_list_identities(&response, DeviceListApplyMode::StrictRefresh),
-    );
+    let mut preparation = Box::pin(client.prepare_device_list_identities(
+        &response,
+        DeviceListApplyMode::StrictRefresh,
+        None,
+    ));
     assert!(futures::poll!(preparation.as_mut()).is_pending());
     assert!(first.try_lock().is_none());
     drop(preparation);
@@ -5904,6 +5917,7 @@ async fn adv_review_round4_retirement_during_preflight_cannot_publish_mapping() 
                 prepared: &[],
                 recovered: Some(&recovered),
                 publication_started: None,
+                refresh_scope: None,
                 authentication_epoch: recovered.snapshot.primary_epoch,
                 reactions: Some(&reactions),
             },
@@ -7918,6 +7932,7 @@ async fn adv_review_round2_registry_io_does_not_publish_unadmitted_mapping() {
                         prepared: &prepared,
                         recovered: None,
                         publication_started: None,
+                        refresh_scope: None,
                         authentication_epoch: None,
                         reactions: None,
                     },

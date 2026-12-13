@@ -461,7 +461,7 @@ async fn refuse_group_lookup(
 ) {
     let first = transport.sent_count();
     let (result, ()) = tokio::join!(
-        client.ensure_adv_account_identity_for_refresh(primary, true),
+        client.ensure_adv_account_identity_for_refresh(primary, true, None),
         async {
             let bundle = decode_sent_iq(transport, first).await;
             assert_eq!(request_jid(&bundle, "key"), *primary);
@@ -513,7 +513,7 @@ async fn group_identity_miss_excludes_backoff_throttling_and_faults() {
     for code in ["400", "429", "503"] {
         let first = transport.sent_count();
         let (result, ()) = tokio::join!(
-            client.ensure_adv_account_identity_for_refresh(&primary, true),
+            client.ensure_adv_account_identity_for_refresh(&primary, true, None),
             async {
                 let bundle = decode_sent_iq(&transport, first).await;
                 answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
@@ -563,7 +563,7 @@ async fn group_identity_miss_yields_to_parked_and_stored_keys() {
     for _ in 0..2 {
         assert_eq!(
             client
-                .ensure_adv_account_identity_for_refresh(&primary, true)
+                .ensure_adv_account_identity_for_refresh(&primary, true, None)
                 .await
                 .unwrap(),
             key
@@ -598,7 +598,7 @@ async fn group_identity_miss_cannot_cover_an_alias_learned_during_the_query() {
     refuse_group_lookup(&client, &transport, &primary, Some(&lid)).await;
     let account = crate::test_utils::adv_test_account();
     let (result, ()) = tokio::join!(
-        client.ensure_adv_account_identity_for_refresh(&primary, true),
+        client.ensure_adv_account_identity_for_refresh(&primary, true, None),
         async {
             let bundle = decode_sent_iq(&transport, 2).await;
             answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
@@ -646,7 +646,7 @@ async fn group_identity_miss_waits_for_a_primary_install_in_progress() {
     let address = primary.to_protocol_address();
     let lock = client.session_lock_for(address.as_str()).await;
     let guard = lock.lock().await;
-    let lookup = client.ensure_adv_account_identity_for_refresh(&primary, true);
+    let lookup = client.ensure_adv_account_identity_for_refresh(&primary, true, None);
     tokio::pin!(lookup);
     assert!(futures::poll!(&mut lookup).is_pending());
     client
@@ -2506,5 +2506,74 @@ async fn batch_persist_skips_a_rotated_member_without_holding_the_rest() {
         leader.await.unwrap().unwrap(),
         *accounts[0].public_key.public_key_bytes()
     );
+    client.signal_shutdown_sync();
+}
+
+/// A scoped bootstrap whose account moved after the identity reply
+/// arrived must not publish the stale anchor. The account moves on the
+/// same generation while persistence waits on the session lock.
+#[tokio::test]
+async fn scoped_bootstrap_does_not_publish_anchor_after_account_move() {
+    use crate::store::commands::DeviceCommand;
+
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let account_a = Jid::pn("12025550901");
+    let primary = Jid::pn("12025550941");
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(account_a.clone())))
+        .await;
+    assert!(
+        client
+            .pending_device_sync
+            .add_offline(&primary, Some(&account_a), || client.device_sync_account())
+    );
+    let epoch = client.pending_device_sync.current_epoch_for_test();
+    let generation = client.connection_generation.load(Ordering::SeqCst);
+    let scope = client
+        .capture_device_refresh_scope(&Some(account_a.clone()), epoch, generation)
+        .expect("live scope captured");
+
+    let scoped_client = client.clone();
+    let primary_owned = primary.clone();
+    let leader = tokio::spawn(async move {
+        scoped_client
+            .ensure_adv_account_identity_for_refresh(&primary_owned, false, Some(&scope))
+            .await
+    });
+    let bundle = decode_sent_iq(&transport, 0).await;
+    assert_eq!(request_jid(&bundle, "key"), primary);
+
+    let session_lock = client
+        .session_lock_for(primary.to_protocol_address().as_str())
+        .await;
+    let session_guard = session_lock.lock().await;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(Jid::pn("12025550902"))))
+        .await;
+    let account = crate::test_utils::adv_test_account();
+    answer(&client, &iq_id(&bundle), &primary, account, true).await;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !leader.is_finished(),
+        "bootstrap parks on the session lock before persistence"
+    );
+    drop(session_guard);
+
+    let result = tokio::time::timeout(Duration::from_secs(5), leader)
+        .await
+        .expect("bootstrap settles after the lock releases")
+        .unwrap();
+    assert!(result.is_err(), "stale scoped bootstrap must not succeed");
+    assert_eq!(
+        client.cached_adv_account_identity(&primary).await.unwrap(),
+        None,
+        "no stale anchor is published"
+    );
+    assert_eq!(transport.sent_count(), 1, "only the bundle query was sent");
     client.signal_shutdown_sync();
 }

@@ -3472,9 +3472,11 @@ impl Client {
         // guard carries the client, so the task needs no second clone.
         // The task rechecks the schedule-time scope (originating
         // generation, shutdown signal, socket, and binding) before
-        // invalidating, at send time, and before querying: the claim
+        // querying and at send time inside the scoped fetch: the claim
         // guard only protects the removal, and a delayed task must not act
-        // on a replacement connection or account.
+        // on a replacement connection or account. The fetch bypasses
+        // cache reads, so no pre-fetch deletion is needed and the
+        // previous record survives a failed reply.
         let release_jid = user_jid.clone();
         let release = scopeguard::guard(Arc::clone(self), move |client| {
             client
@@ -3486,24 +3488,9 @@ impl Client {
                 let _release = release;
                 if let Some(scope) = &scope
                     && scope.is_live(&_release)
+                    && let Err(e) = _release.get_user_devices_scoped(&[user_jid], scope).await
                 {
-                    match _release
-                        .try_invalidate_device_cache_if_live(&user_jid.user, scope)
-                        .await
-                    {
-                        Ok(true) => {
-                            if scope.is_live(&_release)
-                                && let Err(e) =
-                                    _release.get_user_devices_scoped(&[user_jid], scope).await
-                            {
-                                log::warn!("Immediate device sync failed: {e:?}");
-                            }
-                        }
-                        Ok(false) => {}
-                        Err(e) => {
-                            log::warn!("Immediate device sync invalidation failed: {e:?}");
-                        }
-                    }
+                    log::warn!("Immediate device sync failed: {e:?}");
                 }
             }))
             .detach();
