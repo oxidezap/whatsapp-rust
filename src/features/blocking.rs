@@ -283,29 +283,34 @@ impl<'a> Blocking<'a> {
     }
 
     /// Send one block or unblock update on a freshly bound connection.
-    /// The cached pair is invalidated on exit only once submission became
-    /// possible, tracked at the send boundary. A timed-out or cancelled
-    /// update whose stanza went out may have applied server-side, so it
-    /// always invalidates. A stopped driver or a failed capture rejects
-    /// before that boundary and leaves the pair and parked reads intact.
-    /// Callers resolve first, so a failed preflight never reaches here.
+    /// The cached pair is invalidated on exit only once the sender
+    /// accepted the stanza, and only if this connection and account are
+    /// still current when the guard drops. An accepted update cancelled
+    /// or timed out may have applied server-side, so it invalidates. A
+    /// stopped driver, a capacity wait cancelled before acceptance, or a
+    /// failed capture never reaches that point and leaves the pair and
+    /// parked reads intact. Callers resolve first, so a failed preflight
+    /// never reaches here.
     async fn execute_blocklist_update(
         &self,
         spec: UpdateBlocklistSpec,
     ) -> Result<(), BlockingError> {
-        let attempted = std::sync::atomic::AtomicBool::new(false);
-        let _invalidate_if_attempted =
-            scopeguard::guard((self.client, &attempted), |(client, attempted)| {
-                if attempted.load(Ordering::Acquire) {
-                    client.invalidate_blocklist_cache();
-                }
-            });
         let scope = self
             .client
             .capture_connection_scope()
             .map_err(|_| BlockingError::Iq(IqError::NotConnected))?;
+        let accepted = std::sync::atomic::AtomicBool::new(false);
+        let owner = self.client.blocklist_owner();
+        let _invalidate_if_accepted = scopeguard::guard(
+            (self.client, &owner, &scope, &accepted),
+            |(client, owner, scope, accepted)| {
+                if accepted.load(Ordering::Acquire) {
+                    client.invalidate_blocklist_cache_scoped(owner, scope);
+                }
+            },
+        );
         self.client
-            .execute_in_scope_tracked(spec, &scope, &attempted)
+            .execute_in_scope_accepted(spec, &scope, Some(&accepted))
             .await?;
         Ok(())
     }
@@ -663,12 +668,22 @@ impl Client {
         }
     }
 
-    /// Invalidate after a block/unblock attempt. Bumping the epoch is what
-    /// stops an older in-flight fetch from repopulating the cache.
-    fn invalidate_blocklist_cache(&self) {
+    /// Invalidate for one accepted update, only while its captured
+    /// account and bound connection are still current. Validation runs
+    /// under the cache lock, so a retired-scope guard dropping late
+    /// cannot bump the epoch or clear a replacement-validated pair, and
+    /// cannot stale reads parked on the new scope. Bumping the epoch is
+    /// what stops an older in-flight fetch from repopulating the cache.
+    fn invalidate_blocklist_cache_scoped(
+        &self,
+        owner: &(Option<Jid>, Option<Jid>),
+        scope: &crate::client::BoundConnection<'_>,
+    ) {
         let mut state = self.blocklist_cache_cell_or_init().lock();
-        state.epoch = state.epoch.wrapping_add(1);
-        state.entry = None;
+        if self.blocklist_owner() == *owner && scope.ensure_current().is_ok() {
+            state.epoch = state.epoch.wrapping_add(1);
+            state.entry = None;
+        }
     }
 
     /// Retained size for `memory_report`, and the one home that charges
@@ -829,10 +844,14 @@ mod tests {
     }
 
     fn list_response(id: &str, dhash: &str, blocked: &[Jid]) -> wacore_binary::Node {
-        let mut list = NodeBuilder::new("list").attr("dhash", dhash);
-        for entry in blocked {
-            list = list.children([NodeBuilder::new("item").attr("jid", entry).build()]);
-        }
+        // One children call with every item. Looping here would replace
+        // the list each round and silently keep only the last entry.
+        let items = blocked
+            .iter()
+            .map(|entry| NodeBuilder::new("item").attr("jid", entry).build());
+        let list = NodeBuilder::new("list")
+            .attr("dhash", dhash)
+            .children(items);
         NodeBuilder::new("iq")
             .attr("id", id)
             .attr("type", "result")
@@ -1426,18 +1445,7 @@ mod tests {
             tokio::spawn(async move { client.blocking().get_blocklist().await })
         };
         answer_next(&client, &transport, 0, |id| {
-            let items: Vec<wacore_binary::Node> = many
-                .iter()
-                .map(|jid| NodeBuilder::new("item").attr("jid", jid).build())
-                .collect();
-            NodeBuilder::new("iq")
-                .attr("id", id)
-                .attr("type", "result")
-                .children([NodeBuilder::new("list")
-                    .attr("dhash", "2:hash1")
-                    .children(items)
-                    .build()])
-                .build()
+            list_response(id, "2:hash1", &many)
         })
         .await;
         let entries = task.await.unwrap().unwrap();
@@ -2068,7 +2076,7 @@ mod tests {
         let ctx = client
             .blocklist_fetch_context()
             .expect("authenticated capture should succeed");
-        client.invalidate_blocklist_cache();
+        client.invalidate_blocklist_cache_scoped(&ctx.owner, &ctx.scope);
         assert_eq!(
             client.admit_blocklist_mismatch(
                 &ctx,
@@ -2674,6 +2682,553 @@ mod tests {
         answer_iq(&client, &id, &bare_result(&id)).await;
         assert!(task.await.unwrap().is_ok());
         assert_eq!(transport.sent().len(), 2);
+    }
+
+    struct GatedTransport {
+        inner: Arc<crate::transport::mock::CapturingMockTransport>,
+        entered: Arc<std::sync::atomic::AtomicUsize>,
+        release_sender: tokio::sync::watch::Sender<bool>,
+        release_receiver: tokio::sync::watch::Receiver<bool>,
+    }
+
+    impl GatedTransport {
+        fn new(inner: Arc<crate::transport::mock::CapturingMockTransport>) -> Self {
+            // Starts open, so warm-up traffic flows. Tests close it to
+            // stall the writer, then reopen to drain.
+            let (release_sender, release_receiver) = tokio::sync::watch::channel(true);
+            Self {
+                inner,
+                entered: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                release_sender,
+                release_receiver,
+            }
+        }
+
+        fn open(&self) {
+            let _ = self.release_sender.send(true);
+        }
+
+        fn close(&self) {
+            let _ = self.release_sender.send(false);
+        }
+    }
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl crate::transport::Transport for GatedTransport {
+        async fn send(&self, data: bytes::Bytes) -> Result<(), crate::transport::TransportError> {
+            self.entered.fetch_add(1, Ordering::SeqCst);
+            let mut release = self.release_receiver.clone();
+            let _ = release.wait_for(|open| *open).await;
+            self.inner.send(data).await
+        }
+
+        async fn disconnect(&self) {}
+    }
+
+    fn install_gated_socket(
+        client: &Arc<Client>,
+        gated: Arc<GatedTransport>,
+    ) -> Arc<crate::socket::NoiseSocket> {
+        use wacore::handshake::NoiseCipher;
+        let socket = crate::socket::NoiseSocket::with_observers(
+            client.runtime.clone(),
+            gated as Arc<dyn crate::transport::Transport>,
+            NoiseCipher::new(&[0u8; 32]).expect("cipher should build"),
+            NoiseCipher::new(&[0u8; 32]).expect("cipher should build"),
+            crate::socket::noise_socket::SendObservers::with_stats(client.stats.clone())
+                .with_sent_frames(client.sent_frame_tap.clone()),
+        );
+        let socket = Arc::new(socket);
+        *client.noise_socket.lock().unwrap() = Some(Arc::clone(&socket));
+        socket
+    }
+
+    async fn decode_frame_with_counter(
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        index: usize,
+        counter: u32,
+    ) -> Arc<wacore_binary::OwnedNodeRef> {
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(frame) = transport.sent().get(index) {
+                    return frame.clone();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("frame should reach the transport");
+        let cipher = wacore::handshake::NoiseCipher::new(&[0u8; 32]).expect("cipher should build");
+        let mut buf = frame[3..].to_vec();
+        cipher
+            .decrypt_in_place_with_counter(counter, &mut buf)
+            .expect("frame should decrypt at its socket counter");
+        let node_bytes = wacore_binary::util::unpack(&buf).expect("frame should unpack");
+        Arc::new(
+            wacore_binary::OwnedNodeRef::new(node_bytes.into_owned()).expect("frame should decode"),
+        )
+    }
+
+    #[tokio::test]
+    async fn update_cancelled_while_waiting_for_queue_capacity_leaves_pair_intact() {
+        let (client, transport) = authed_iq_client().await;
+        let pn = Jid::pn("15555550100");
+        let lid = Jid::lid("100000000000001");
+        // One gated socket for the whole test, so the parked read's
+        // captured scope stays current while the writer stalls.
+        let gated = Arc::new(GatedTransport::new(transport.clone()));
+        let socket = install_gated_socket(&client, Arc::clone(&gated));
+        let task = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        answer_next(&client, &transport, 0, |id| {
+            list_response(id, "2:hash1", std::slice::from_ref(&pn))
+        })
+        .await;
+        assert!(task.await.unwrap().is_ok());
+
+        // Park a conditional read on the cached hash.
+        let parked = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        let (request, parked_id) = pending_iq(&transport, 1).await;
+        assert_eq!(sent_dhash(&request).as_deref(), Some("2:hash1"));
+
+        // Stall the writer at the transport gate, then fill its
+        // eight-slot sender queue behind the stalled batch.
+        gated.close();
+        let entered_before = gated.entered.load(Ordering::SeqCst);
+        let first_filler = {
+            let socket = Arc::clone(&socket);
+            tokio::spawn(async move {
+                socket
+                    .enqueue_send_observed(bytes::Bytes::new(), None)
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while gated.entered.load(Ordering::SeqCst) <= entered_before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("sender should stall at the gate");
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut fillers = Vec::new();
+        for _ in 0..8 {
+            let socket = Arc::clone(&socket);
+            let accepted = Arc::clone(&accepted);
+            fillers.push(tokio::spawn(async move {
+                if socket
+                    .enqueue_send_observed(bytes::Bytes::new(), None)
+                    .await
+                    .is_ok()
+                {
+                    accepted.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while accepted.load(Ordering::SeqCst) < 8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("queue should fill behind the stalled batch");
+
+        // The update now waits for queue capacity. It has not been
+        // accepted by the sender, so cancelling it must not invalidate.
+        let waiter_count = client.response_waiters_guard().len();
+        let update = {
+            let client = client.clone();
+            let lid = lid.clone();
+            tokio::spawn(async move { client.blocking().unblock(&lid).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while client.response_waiters_guard().len() <= waiter_count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("update should register its waiter");
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        update.abort();
+        assert!(update.await.is_err(), "the queued update was cancelled");
+        assert_eq!(
+            transport.sent().len(),
+            2,
+            "no update frame reached the transport"
+        );
+
+        // Release the writer, drain the fillers, and the parked read
+        // still matches its captured pair.
+        gated.open();
+        drop(first_filler.await.unwrap().expect("first filler enqueue"));
+        for filler in fillers {
+            filler.await.unwrap();
+        }
+        answer_iq(&client, &parked_id, &bare_result(&parked_id)).await;
+        assert_eq!(parked.await.unwrap().unwrap()[0].jid.to_non_ad(), pn);
+
+        // Frames on this socket: warm and parked reads at counters 0
+        // and 1, nine fillers at counters 2..11, so the next read is
+        // index 11 at counter 11 and must still send the cached hash.
+        let task = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        let request = decode_frame_with_counter(&transport, 11, 11).await;
+        assert_eq!(sent_dhash(&request).as_deref(), Some("2:hash1"));
+        let id = request
+            .get()
+            .attrs()
+            .optional_string("id")
+            .unwrap()
+            .into_owned();
+        answer_iq(&client, &id, &bare_result(&id)).await;
+        assert!(task.await.unwrap().is_ok());
+        assert_eq!(transport.sent().len(), 12);
+    }
+
+    #[tokio::test]
+    async fn accepted_queued_update_cancelled_before_completion_still_invalidates() {
+        let (client, transport) = authed_iq_client().await;
+        let pn = Jid::pn("15555550100");
+        let lid = Jid::lid("100000000000001");
+        let task = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        answer_next(&client, &transport, 0, |id| {
+            list_response(id, "2:hash1", std::slice::from_ref(&pn))
+        })
+        .await;
+        assert!(task.await.unwrap().is_ok());
+
+        let parked = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        let (_request, parked_id) = pending_iq(&transport, 1).await;
+
+        let gated = Arc::new(GatedTransport::new(transport.clone()));
+        install_gated_socket(&client, Arc::clone(&gated));
+        gated.close();
+
+        // The update is accepted into the sender batch and stalls at
+        // the transport gate, before any response can arrive.
+        let update = {
+            let client = client.clone();
+            let lid = lid.clone();
+            tokio::spawn(async move { client.blocking().unblock(&lid).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while gated.entered.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("accepted update should stall at the gate");
+        update.abort();
+        assert!(update.await.is_err(), "the accepted update was cancelled");
+
+        // Acceptance was real, so the parked read is stale and the next
+        // read goes out unconditional. The gated update frame, counter 0
+        // on the replacement socket, lands first after release.
+        answer_iq(&client, &parked_id, &bare_result(&parked_id)).await;
+        await_stale(parked).await;
+        gated.open();
+
+        let task = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        let request = decode_frame_with_counter(&transport, 3, 1).await;
+        assert_eq!(sent_dhash(&request), None);
+        let id = request
+            .get()
+            .attrs()
+            .optional_string("id")
+            .unwrap()
+            .into_owned();
+        answer_iq(
+            &client,
+            &id,
+            &list_response(&id, "2:hash2", std::slice::from_ref(&pn)),
+        )
+        .await;
+        assert!(task.await.unwrap().is_ok());
+        assert_eq!(transport.sent().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn list_response_helper_preserves_order_and_cardinality() {
+        let (client, transport) = authed_iq_client().await;
+        let first = Jid::pn("15555550100");
+        let second = Jid::pn("15555550101");
+        let task = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        answer_next(&client, &transport, 0, |id| {
+            list_response(id, "2:hash1", &[first.clone(), second.clone()])
+        })
+        .await;
+        let entries = task.await.unwrap().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].jid.to_non_ad(), first);
+        assert_eq!(entries[1].jid.to_non_ad(), second);
+    }
+
+    #[tokio::test]
+    async fn old_scope_update_dropped_after_replacement_does_not_clear_new_pair() {
+        let (client, transport) = authed_iq_client().await;
+        let seeded = Jid::pn("15555550109");
+        let fresh = Jid::pn("15555550101");
+        let lid = Jid::lid("100000000000001");
+        let task = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        answer_next(&client, &transport, 0, |id| {
+            list_response(id, "2:hash1", std::slice::from_ref(&seeded))
+        })
+        .await;
+        assert!(task.await.unwrap().is_ok());
+
+        // Submit an update on the original socket and leave it parked
+        // awaiting its answer.
+        let old_update = {
+            let client = client.clone();
+            let lid = lid.clone();
+            tokio::spawn(async move { client.blocking().unblock(&lid).await })
+        };
+        let (update_request, update_id) = pending_iq(&transport, 1).await;
+        assert!(update_request.get().get_optional_child("item").is_some());
+
+        // Replace the socket and reconnect in a new generation, then a
+        // fresh read validates and stores a replacement pair.
+        crate::test_utils::install_iq_test_socket(&client, transport.clone());
+        client.connection_generation.fetch_add(1, Ordering::SeqCst);
+        client.authenticated_generation.store(
+            client.connection_generation.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        let fresh_read = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        let request = decode_replacement_first_frame(&transport, 2).await;
+        assert_eq!(sent_dhash(&request).as_deref(), Some("2:hash1"));
+        let fresh_id = request
+            .get()
+            .attrs()
+            .optional_string("id")
+            .unwrap()
+            .into_owned();
+        answer_iq(
+            &client,
+            &fresh_id,
+            &list_response(&fresh_id, "2:hash2", std::slice::from_ref(&fresh)),
+        )
+        .await;
+        assert_eq!(fresh_read.await.unwrap().unwrap()[0].jid.to_non_ad(), fresh);
+
+        // Park a conditional read on the fresh pair.
+        let parked = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        let request = decode_frame_with_counter(&transport, 3, 1).await;
+        assert_eq!(sent_dhash(&request).as_deref(), Some("2:hash2"));
+        let parked_id = request
+            .get()
+            .attrs()
+            .optional_string("id")
+            .unwrap()
+            .into_owned();
+
+        // Now drop the old update. Its deferred invalidation is scoped
+        // to the retired socket and must not clear the fresh pair or
+        // stale the parked read.
+        old_update.abort();
+        assert!(old_update.await.is_err(), "the old update was cancelled");
+        answer_iq(&client, &parked_id, &bare_result(&parked_id)).await;
+        assert_eq!(parked.await.unwrap().unwrap()[0].jid.to_non_ad(), fresh);
+        assert_eq!(transport.sent().len(), 4);
+        let _ = update_id;
+    }
+
+    /// Small direct-encoding spec for the encoded prepared branch.
+    struct DirectProbeSpec;
+
+    impl wacore::iq::spec::IqSpec for DirectProbeSpec {
+        type Response = ();
+        type Error = std::convert::Infallible;
+
+        fn build_iq(&self) -> wacore::request::InfoQuery<'static> {
+            wacore::request::InfoQuery::get(
+                "blocklist",
+                Jid::new("", wacore_binary::Server::Pn),
+                None,
+            )
+        }
+
+        fn encode_iq_direct(
+            &self,
+            id: &str,
+            out: &mut Vec<u8>,
+        ) -> Result<bool, wacore_binary::error::BinaryError> {
+            let node = wacore::request::RequestUtils::new("blocklist-probe".to_owned())
+                .build_iq_node(self.build_iq(), Some(id.to_owned()));
+            wacore_binary::marshal_to_vec(&node, out)?;
+            Ok(true)
+        }
+
+        fn parse_response(
+            &self,
+            _: &wacore_binary::NodeRef<'_>,
+        ) -> Result<Self::Response, Self::Error> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn encoded_acceptance_stays_false_while_blocked_at_capacity_then_true_after_enqueue() {
+        let (client, transport) = authed_iq_client().await;
+        let gated = Arc::new(GatedTransport::new(transport.clone()));
+        let socket = install_gated_socket(&client, Arc::clone(&gated));
+        gated.close();
+
+        // Stall the writer inside the transport gate, then fill the
+        // eight-slot sender queue behind that batch.
+        let first_filler = {
+            let socket = Arc::clone(&socket);
+            tokio::spawn(async move {
+                socket
+                    .enqueue_send_observed(bytes::Bytes::new(), None)
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while gated.entered.load(Ordering::SeqCst) < 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("sender should stall at the gate");
+        let accepted_fillers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut fillers = Vec::new();
+        for _ in 0..8 {
+            let socket = Arc::clone(&socket);
+            let accepted_fillers = Arc::clone(&accepted_fillers);
+            fillers.push(tokio::spawn(async move {
+                if socket
+                    .enqueue_send_observed(bytes::Bytes::new(), None)
+                    .await
+                    .is_ok()
+                {
+                    accepted_fillers.fetch_add(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while accepted_fillers.load(Ordering::SeqCst) < 8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("queue should fill behind the stalled batch");
+
+        // The encoded execute now waits for capacity. Poll it directly:
+        // it borrows the captured scope, so it cannot move to a spawned
+        // task. Acceptance must stay false until the queue admits it.
+        let scope = client.capture_connection_scope().expect("scope capture");
+        let accepted = std::sync::atomic::AtomicBool::new(false);
+        let waiter_count = client.response_waiters_guard().len();
+        let mut execute =
+            Box::pin(client.execute_in_scope_accepted(DirectProbeSpec, &scope, Some(&accepted)));
+        use std::future::Future as _;
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        for _ in 0..10_000 {
+            assert!(
+                matches!(execute.as_mut().poll(&mut cx), std::task::Poll::Pending),
+                "the blocked execute must stay pending at capacity"
+            );
+            if client.response_waiters_guard().len() > waiter_count {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            client.response_waiters_guard().len() > waiter_count,
+            "encoded execute should register its waiter"
+        );
+        assert!(
+            matches!(execute.as_mut().poll(&mut cx), std::task::Poll::Pending),
+            "one more poll drives it into the capacity wait"
+        );
+        assert!(
+            !accepted.load(Ordering::SeqCst),
+            "acceptance must stay false while blocked at capacity"
+        );
+        drop(execute);
+        assert!(
+            !accepted.load(Ordering::SeqCst),
+            "cancellation before acceptance leaves the flag false"
+        );
+
+        // Release the writer and drain. A fresh encoded execute is
+        // accepted promptly and completes once answered. Nine filler
+        // frames precede it on this socket, at counters 0-8.
+        gated.open();
+        drop(first_filler.await.unwrap().expect("first filler enqueue"));
+        for filler in fillers {
+            filler.await.unwrap();
+        }
+        let accepted = std::sync::atomic::AtomicBool::new(false);
+        let scope = client.capture_connection_scope().expect("scope capture");
+        let mut execute =
+            Box::pin(client.execute_in_scope_accepted(DirectProbeSpec, &scope, Some(&accepted)));
+        for _ in 0..10_000 {
+            if accepted.load(Ordering::SeqCst) {
+                break;
+            }
+            match execute.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(result) => {
+                    result.expect("encoded execute should succeed after acceptance");
+                    break;
+                }
+                std::task::Poll::Pending => tokio::task::yield_now().await,
+            }
+        }
+        assert!(
+            accepted.load(Ordering::SeqCst),
+            "accepted right after enqueue"
+        );
+        let request = decode_frame_with_counter(&transport, 9, 9).await;
+        let id = request
+            .get()
+            .attrs()
+            .optional_string("id")
+            .unwrap()
+            .into_owned();
+        answer_iq(&client, &id, &bare_result(&id)).await;
+        loop {
+            match execute.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(result) => {
+                    result.expect("encoded execute should succeed");
+                    break;
+                }
+                std::task::Poll::Pending => tokio::task::yield_now().await,
+            }
+        }
+        assert!(accepted.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
