@@ -1772,6 +1772,13 @@ impl GroupMetadataGuard<'_> {
         true
     }
 
+    /// Remove only the L1 entry, leaving any durable blob untouched.
+    /// Fallible so a store that cannot confirm removal is not mistaken
+    /// for an eviction.
+    pub(crate) async fn evict_cache(&self) -> Result<(), crate::cache_store::CacheError> {
+        self.client.get_group_cache().try_invalidate(self.jid).await
+    }
+
     async fn cache(&self, info: Arc<GroupRoutingInfo>) {
         self.note_membership_mutation(None);
         self.client
@@ -2440,7 +2447,16 @@ impl<'a> Groups<'a> {
         if !wire_map.is_empty() {
             info.set_lid_to_pn_map(wire_map.clone());
         }
-        self.fill_group_info_pns(&mut info).await;
+        // The PN fill is read-only backend work parked before the lane: it
+        // runs through the captured scope so retirement cancels it (and
+        // releases the bulk gate) instead of holding the refresh open.
+        // Owned side effects (learning, publishing) stay outside this race.
+        let Some(()) = nscope
+            .run(self.client, self.fill_group_info_pns(&mut info))
+            .await
+        else {
+            return Err(GroupRefreshError::StaleScope);
+        };
         let info = Arc::new(info);
 
         // The lane wait is idle time: retirement cancels it promptly. Once
@@ -2455,8 +2471,80 @@ impl<'a> Groups<'a> {
         self.check_publishable(&jid, checkpoint, scope, nscope)?;
         self.learn_wire_mappings(&wire_map).await;
         self.check_publishable(&jid, checkpoint, scope, nscope)?;
-        metadata.publish_scoped(info, None).await?;
+        metadata.publish_scoped(Arc::clone(&info), None).await?;
+        self.verify_retention(&metadata, &info, nscope).await?;
         Ok(())
+    }
+
+    /// Prove the exact published snapshot is retained somewhere before the
+    /// caller may clean. The common local-cache path matches by pointer and
+    /// reads nothing else. Otherwise the complete serialized snapshot must
+    /// match either the durable blob or the cached value (a custom store
+    /// decodes a fresh Arc on every get, so pointer equality never holds
+    /// there). A mismatching cached entry shadows the correct copy, so it
+    /// is evicted under the lane; failure to evict withholds the clean. The
+    /// reads here are cancellable on retirement; an eviction once started
+    /// runs to completion.
+    async fn verify_retention(
+        &self,
+        metadata: &GroupMetadataGuard<'_>,
+        info: &Arc<GroupRoutingInfo>,
+        nscope: crate::client::NotificationScope<'_>,
+    ) -> Result<(), GroupRefreshError> {
+        let jid = metadata.jid;
+        let Some(cached) = nscope.run(self.client, metadata.current()).await else {
+            return Err(GroupRefreshError::StaleScope);
+        };
+        if cached
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, info))
+        {
+            return Ok(());
+        }
+        let expected = serde_json::to_vec(info.as_ref()).map_err(|source| {
+            GroupMetadataStoreError::Serialize {
+                jid: jid.clone(),
+                source,
+            }
+        })?;
+        // A matching deserialized custom-cache copy is retention by itself:
+        // no backend read is needed, whatever durable storage holds.
+        if cached.as_ref().is_some_and(|current| {
+            serde_json::to_vec(current.as_ref()).ok().as_deref() == Some(expected.as_slice())
+        }) {
+            return Ok(());
+        }
+        let cache_absent_unconfirmed = cached.is_none();
+        let client = self.client;
+        let backend = self.client.persistence_manager.backend();
+        let jid_string = jid.to_string();
+        let cache = self.client.get_group_cache().clone();
+        let verification = async {
+            let blob_matches = matches!(
+                backend.get_group_metadata(&jid_string).await,
+                Ok(Some(bytes)) if bytes == expected
+            );
+            // Only an explicit Ok(false) from a cache that read as empty
+            // confirms absence. An errored custom get stays unconfirmed,
+            // so a possible stale shadow must still be evicted below.
+            let confirmed_absent = cache_absent_unconfirmed
+                && matches!(cache.contains_key_checked(jid).await, Ok(false));
+            (blob_matches, confirmed_absent)
+        };
+        let Some((blob_matches, confirmed_absent)) = nscope.run(client, verification).await else {
+            return Err(GroupRefreshError::StaleScope);
+        };
+        if !confirmed_absent {
+            metadata.evict_cache().await.map_err(|_| {
+                GroupRefreshError::Incomplete("stale cached roster could not be evicted")
+            })?;
+        }
+        if blob_matches {
+            return Ok(());
+        }
+        Err(GroupRefreshError::Incomplete(
+            "published roster was not retained",
+        ))
     }
 
     /// Refresh admission: sync scope, per-connection signal, and teardown
@@ -8148,6 +8236,640 @@ mod tests {
                 .unwrap(),
             Some(b"not-json".to_vec()),
             "the corrupt blob is untouched"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refresh_fill_cancels_on_shutdown_and_replacement_proceeds() {
+        use crate::store::release::tests::ProbeBackend;
+        use wacore_binary::builder::NodeBuilder;
+
+        let (mut probe, _) = ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        probe.gate_method = "get_lid_mapping";
+        probe.gate_once = true;
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000230@g.us".parse().unwrap();
+        let lid_member = Jid::lid("1555000501");
+        let full_lid_group = NodeBuilder::new("group")
+            .attr("id", group.to_string())
+            .attr("subject", "Synthetic group")
+            .attr("addressing_mode", "lid")
+            .children([NodeBuilder::new("participant")
+                .attr("jid", lid_member.to_string())
+                .build()])
+            .build();
+
+        let first = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(&id, vec![full_lid_group.clone()]),
+        )
+        .await;
+        // The PN fill is parked inside the backend lookup.
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("fill reaches the gated backend lookup")
+            .unwrap();
+
+        client.notify_connection_shutdown();
+        let first_error = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+            .await
+            .expect("parked fill cancels on retirement without gate release")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(first_error, GroupRefreshError::StaleScope),
+            "{first_error}"
+        );
+
+        // A replacement refresh on the fresh connection signal proceeds.
+        client.reset_connection_shutdown();
+        let second = spawn_bulk_refresh(&client);
+        let (second_id, _frame) = bulk_sent_frame(&transport, 1).await;
+        release_tx.send(()).await.unwrap();
+        crate::test_utils::answer_iq(
+            &client,
+            &second_id,
+            &bulk_groups_result(&second_id, vec![full_lid_group]),
+        )
+        .await;
+        second.await.unwrap().unwrap();
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(vec![lid_member])
+        );
+        client.signal_shutdown_sync();
+    }
+
+    fn capacity_zero_config() -> crate::cache_config::CacheConfig {
+        crate::cache_config::CacheConfig {
+            group_cache: crate::cache_config::CacheEntryConfig::new(None, 0),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_publish_retains_roster_in_storage_when_l1_capacity_is_zero() {
+        use wacore_binary::builder::NodeBuilder;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            crate::test_utils::create_test_backend().await,
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            capacity_zero_config(),
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000231@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000511"), Jid::pn("1555000512")];
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![
+                    NodeBuilder::new("group")
+                        .attr("id", group.to_string())
+                        .attr("truncated", "true")
+                        .attr("size", "2")
+                        .build(),
+                ],
+            ),
+        )
+        .await;
+        let (batch_id, _batch_frame) = bulk_sent_frame(&transport, 1).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &batch_id,
+            &bulk_groups_result(&batch_id, vec![bulk_full_group_node(&group, &members)]),
+        )
+        .await;
+
+        refresh.await.unwrap().unwrap();
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            None,
+            "capacity-zero L1 retains nothing"
+        );
+        let blob = client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .expect("the roster is retained in storage");
+        let stored: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
+        assert_eq!(stored.participants, members);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_publish_fails_when_capacity_zero_retention_is_absent() {
+        use crate::store::release::tests::ProbeBackend;
+
+        let (mut probe, _) = ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        probe.gate_method = "get_group_metadata";
+        probe.gate_once = true;
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            capacity_zero_config(),
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000232@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000521")];
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(&id, vec![bulk_full_group_node(&group, &members)]),
+        )
+        .await;
+        // The retention readback is parked inside the backend; drop the
+        // blob it is about to read, then let it through.
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("retention readback reaches the gated backend")
+            .unwrap();
+        client
+            .persistence_manager
+            .backend()
+            .delete_group_metadata(&group.to_string())
+            .await
+            .unwrap();
+        release_tx.send(()).await.unwrap();
+
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, GroupRefreshError::Incomplete(_)),
+            "absent retention must withhold the clean: {error}"
+        );
+        assert_eq!(bulk_cached_participants(&client, &group).await, None);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_publish_fails_when_capacity_zero_readback_is_stale() {
+        use crate::store::release::tests::ProbeBackend;
+        use wacore::types::message::AddressingMode;
+
+        let (mut probe, _) = ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        probe.gate_method = "get_group_metadata";
+        probe.gate_once = true;
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            capacity_zero_config(),
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000234@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000541")];
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(&id, vec![bulk_full_group_node(&group, &members)]),
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("retention readback reaches the gated backend")
+            .unwrap();
+        // Same roster, different announcement flag: the stored snapshot is
+        // stale even though its participant list matches.
+        let mut stale = GroupRoutingInfo::new(members.clone(), AddressingMode::Pn);
+        stale.is_community_announce = Some(true);
+        client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&stale).unwrap())
+            .await
+            .unwrap();
+        release_tx.send(()).await.unwrap();
+
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, GroupRefreshError::Incomplete(_)),
+            "a stale stored snapshot must not count as retention: {error}"
+        );
+        assert_eq!(bulk_cached_participants(&client, &group).await, None);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_publish_survives_a_custom_store_that_silently_keeps_a_stale_entry() {
+        use std::collections::HashMap as StdHashMap;
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::cache::{CacheError, CacheResult, CacheStore};
+        use wacore::types::message::AddressingMode;
+
+        struct SilentStaleStore {
+            entries: StdMutex<StdHashMap<(String, String), Vec<u8>>>,
+            fail_set: AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl CacheStore for SilentStaleStore {
+            async fn get(&self, namespace: &str, key: &str) -> CacheResult<Option<Vec<u8>>> {
+                Ok(self
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .get(&(namespace.to_string(), key.to_string()))
+                    .cloned())
+            }
+
+            async fn set(
+                &self,
+                namespace: &str,
+                key: &str,
+                value: &[u8],
+                _ttl: Option<std::time::Duration>,
+            ) -> CacheResult<()> {
+                if self.fail_set.load(Ordering::SeqCst) {
+                    return Err(CacheError::new(std::io::Error::other(
+                        "synthetic silent set failure",
+                    )));
+                }
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .insert((namespace.to_string(), key.to_string()), value.to_vec());
+                Ok(())
+            }
+
+            async fn delete(&self, namespace: &str, key: &str) -> CacheResult<()> {
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .remove(&(namespace.to_string(), key.to_string()));
+                Ok(())
+            }
+
+            async fn clear(&self, namespace: &str) -> CacheResult<()> {
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .retain(|(ns, _), _| ns != namespace);
+                Ok(())
+            }
+        }
+
+        let group: Jid = "120363000000000235@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000551")];
+        let mut stale = GroupRoutingInfo::new(members.clone(), AddressingMode::Pn);
+        stale.is_community_announce = Some(true);
+        let stale_bytes = serde_json::to_vec(&stale).unwrap();
+        let store = Arc::new(SilentStaleStore {
+            entries: StdMutex::new(StdHashMap::from([(
+                ("group".to_string(), group.to_string()),
+                stale_bytes.clone(),
+            )])),
+            fail_set: AtomicBool::new(true),
+        });
+        let config = crate::cache_config::CacheConfig::default().with_cache_stores(
+            crate::cache_config::CacheStores {
+                group_cache: Some(store.clone()),
+                ..Default::default()
+            },
+        );
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            crate::test_utils::create_test_backend().await,
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            config,
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(&id, vec![bulk_full_group_node(&group, &members)]),
+        )
+        .await;
+        refresh.await.unwrap().unwrap();
+
+        // Retention was proven against the durable blob, and the stale
+        // custom entry was evicted instead of shadowing it: a following
+        // CachePreferred routing read cannot return the old roster. The
+        // store's set still fails, so the eviction is what removed it.
+        let blob = client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .expect("durable blob retained");
+        let stored: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
+        assert_eq!(stored.participants, members);
+        assert_eq!(stored.is_community_announce, Some(false));
+        assert_eq!(
+            store.get("group", &group.to_string()).await.unwrap(),
+            None,
+            "the stale custom entry was evicted, not silently kept"
+        );
+        // The eviction forced the next routing read down the cold path,
+        // whose phash query is answered not-modified from the blob.
+        let routed_task = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move { client.groups().routing_info(&group).await })
+        };
+        let query_frame = crate::test_utils::decode_sent_iq(&transport, 1).await;
+        let query_id = query_frame
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("an IQ carries an id")
+            .into_owned();
+        crate::test_utils::answer_iq(&client, &query_id, &iq_result(&query_id, &group)).await;
+        let routed = routed_task.await.unwrap().unwrap();
+        assert_eq!(routed.participants, members);
+        assert_eq!(
+            routed.is_community_announce,
+            Some(false),
+            "the next routing read cannot return the stale roster"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_publish_accepts_a_matching_custom_cache_when_the_blob_is_absent() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::collections::HashMap as StdHashMap;
+        use std::sync::Mutex as StdMutex;
+        use wacore::store::cache::{CacheResult, CacheStore};
+
+        struct MapStore {
+            entries: StdMutex<StdHashMap<(String, String), Vec<u8>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl CacheStore for MapStore {
+            async fn get(&self, namespace: &str, key: &str) -> CacheResult<Option<Vec<u8>>> {
+                Ok(self
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .get(&(namespace.to_string(), key.to_string()))
+                    .cloned())
+            }
+
+            async fn set(
+                &self,
+                namespace: &str,
+                key: &str,
+                value: &[u8],
+                _ttl: Option<std::time::Duration>,
+            ) -> CacheResult<()> {
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .insert((namespace.to_string(), key.to_string()), value.to_vec());
+                Ok(())
+            }
+
+            async fn delete(&self, namespace: &str, key: &str) -> CacheResult<()> {
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .remove(&(namespace.to_string(), key.to_string()));
+                Ok(())
+            }
+
+            async fn clear(&self, namespace: &str) -> CacheResult<()> {
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .retain(|(ns, _), _| ns != namespace);
+                Ok(())
+            }
+        }
+
+        let (mut probe, _) = ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        probe.gate_method = "get_group_metadata";
+        probe.gate_once = true;
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let config = crate::cache_config::CacheConfig::default().with_cache_stores(
+            crate::cache_config::CacheStores {
+                group_cache: Some(Arc::new(MapStore {
+                    entries: StdMutex::new(StdHashMap::new()),
+                })),
+                ..Default::default()
+            },
+        );
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            config,
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000236@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000561")];
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(&id, vec![bulk_full_group_node(&group, &members)]),
+        )
+        .await;
+
+        // The matching deserialized custom copy proves retention on its
+        // own: the gated backend read is never reached, so nothing parks.
+        tokio::time::timeout(std::time::Duration::from_secs(5), refresh)
+            .await
+            .expect("matching custom cache retains without a backend read")
+            .unwrap()
+            .unwrap();
+        assert!(
+            entered_rx.try_recv().is_err(),
+            "the backend readback was never entered"
+        );
+        let _ = &release_tx;
+        let routed = client.groups().routing_info(&group).await.unwrap();
+        assert_eq!(
+            routed.participants, members,
+            "the matching custom-cache copy serves the roster"
+        );
+        assert_eq!(transport.sent_count(), 1, "no extra query was needed");
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_publish_withholds_when_custom_cache_cannot_confirm_absence() {
+        use wacore::store::cache::{CacheError, CacheResult, CacheStore};
+
+        struct FailingStore;
+
+        #[async_trait::async_trait]
+        impl CacheStore for FailingStore {
+            async fn get(&self, _namespace: &str, _key: &str) -> CacheResult<Option<Vec<u8>>> {
+                Err(CacheError::new(std::io::Error::other(
+                    "synthetic get failure",
+                )))
+            }
+
+            async fn set(
+                &self,
+                _namespace: &str,
+                _key: &str,
+                _value: &[u8],
+                _ttl: Option<std::time::Duration>,
+            ) -> CacheResult<()> {
+                Err(CacheError::new(std::io::Error::other(
+                    "synthetic set failure",
+                )))
+            }
+
+            async fn delete(&self, _namespace: &str, _key: &str) -> CacheResult<()> {
+                Err(CacheError::new(std::io::Error::other(
+                    "synthetic delete failure",
+                )))
+            }
+
+            async fn clear(&self, _namespace: &str) -> CacheResult<()> {
+                Err(CacheError::new(std::io::Error::other(
+                    "synthetic clear failure",
+                )))
+            }
+        }
+
+        let config = crate::cache_config::CacheConfig::default().with_cache_stores(
+            crate::cache_config::CacheStores {
+                group_cache: Some(Arc::new(FailingStore)),
+                ..Default::default()
+            },
+        );
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            crate::test_utils::create_test_backend().await,
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            config,
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000237@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000571")];
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(&id, vec![bulk_full_group_node(&group, &members)]),
+        )
+        .await;
+
+        // The durable blob retained the roster, but the unavailable custom
+        // cache can neither prove absence nor be evicted, so a possible
+        // stale shadow withholds the clean.
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, GroupRefreshError::Incomplete(_)),
+            "unconfirmed cache absence must withhold: {error}"
+        );
+        let blob = client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .expect("durable blob retained");
+        let stored: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
+        assert_eq!(stored.participants, members);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refresh_rejects_conflicting_rows_across_duplicate_containers() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+        use wacore_binary::builder::NodeBuilder;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000233@g.us".parse().unwrap();
+        let seeded = Jid::pn("1555000531");
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![seeded.clone()],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", &id)
+            .attr(
+                "from",
+                Jid::new("", wacore_binary::Server::Group).to_string(),
+            )
+            .children([
+                NodeBuilder::new("groups")
+                    .children([bulk_full_group_node(&group, &[Jid::pn("1555000532")])])
+                    .build(),
+                NodeBuilder::new("groups")
+                    .children([bulk_full_group_node(&group, &[Jid::pn("1555000533")])])
+                    .build(),
+            ])
+            .build();
+        crate::test_utils::answer_iq(&client, &id, &response).await;
+
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, GroupRefreshError::Incomplete(_)),
+            "conflicting duplicate containers must fail the refresh: {error}"
+        );
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(vec![seeded]),
+            "no guessed roster is published"
         );
         client.signal_shutdown_sync();
     }

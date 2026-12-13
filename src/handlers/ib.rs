@@ -314,29 +314,43 @@ async fn run_dirty_batch(
     // queryAndUpdateAllGroupMetadata under the same offline wait and only
     // then clears.
     let bits = if bits.iter().any(|bit| bit.dirty_type == DirtyType::Groups) {
-        let refreshed = match client_clone
-            .groups()
-            .refresh_participating_groups(scope, &shutdown)
-            .await
-        {
-            Ok(()) => true,
-            Err(error) => {
-                if !client_clone.is_shutting_down() {
-                    warn!(
-                        "Groups dirty-bit refresh did not complete ({error}); leaving the groups bits dirty"
-                    );
+        // One guard for both paths: a wait that timed out with the drain
+        // still running has not reached the point Web refreshes at, and a
+        // refresh that outlasted its connection must not clean on the
+        // replacement socket. Either way only the groups bits are withheld;
+        // newsletter bits still clean below. Other wait callers keep their
+        // timeout-and-proceed shape.
+        let drained = !wait_for_offline
+            || client_clone
+                .offline_sync_completed
+                .load(std::sync::atomic::Ordering::Acquire);
+        let refreshed = drained
+            && match client_clone
+                .groups()
+                .refresh_participating_groups(scope, &shutdown)
+                .await
+            {
+                Ok(()) => true,
+                Err(error) => {
+                    if !client_clone.is_shutting_down() {
+                        warn!(
+                            "Groups dirty-bit refresh did not complete ({error}); leaving the groups bits dirty"
+                        );
+                    }
+                    false
                 }
-                false
-            }
-        };
-        // Rechecked after the refresh: it can outlast its connection, and a
-        // retired scope or teardown must not clean on the replacement
-        // socket.
+            };
         if client_clone.is_shutting_down()
             || shutdown.is_fired()
             || client_clone.admits(scope).is_err()
         {
             return;
+        }
+        if !drained {
+            debug!(
+                target: "Client/AppState",
+                "Groups dirty bits withheld: offline sync still draining after the wait"
+            );
         }
         if refreshed {
             bits
@@ -1461,6 +1475,46 @@ mod tests {
         );
         assert_eq!(transport.sent_count(), 1, "neither bit cleans");
         drop(held);
+        client.signal_shutdown_sync();
+    }
+
+    /// The still-draining timeout path on a virtual clock: the 60-second
+    /// wait elapses with the drain incomplete, so groups are withheld
+    /// unrefreshed while the newsletter bit still cleans.
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn waiting_batch_withholds_groups_when_offline_wait_times_out() {
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_backend(
+            crate::test_utils::create_test_backend().await,
+        )
+        .await;
+        client.enter_drain_mode_for_tests();
+
+        let listeners_before = client.offline_sync_notifier.total_listeners();
+        let task = spawn_groups_batch(
+            &client,
+            vec![
+                DirtyBit::with_timestamp(DirtyType::Groups, 1725000201),
+                DirtyBit::with_timestamp(DirtyType::NewsletterMetadata, 1725000204),
+            ],
+        );
+        // The waiting batch subscribes to offline completion before it
+        // parks; only then is the virtual clock free to jump the full wait.
+        crate::test_utils::poll_until("offline wait registered", || {
+            client.offline_sync_notifier.total_listeners() > listeners_before
+        })
+        .await;
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        let cleaned = answer_clean_iq(&client, &transport, 0).await;
+        assert_eq!(
+            cleaned,
+            vec![(
+                "newsletter_metadata".to_string(),
+                Some("1725000204".to_string())
+            )],
+            "only the newsletter bit cleans after a still-draining timeout"
+        );
+        task.await.unwrap();
+        assert_eq!(transport.sent_count(), 1, "no refresh IQ was sent");
         client.signal_shutdown_sync();
     }
 

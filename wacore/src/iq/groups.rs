@@ -1866,21 +1866,45 @@ impl IqSpec for GroupParticipatingRefreshIq {
 fn parse_participating_refresh_response(
     response: &NodeRef<'_>,
 ) -> Result<Vec<BatchGroupMetadataResult>, GroupNodeError> {
+    // Every container occurrence and every direct row is collected: a
+    // second container or a direct row beside a container must not hide
+    // rows from the caller's duplicate validation. Identical duplicates
+    // are the caller's to dedupe; contradictions fail there.
     let mut groups = Vec::new();
     let mut seen_shape = false;
-    for (container_tag, child_tag, is_community) in [
-        ("groups", "group", false),
-        ("communities", "community", true),
-    ] {
-        if response.tag == container_tag {
-            groups.extend(parse_refresh_entries(response, child_tag, is_community)?);
+    if response.tag == "groups" || response.tag == "communities" {
+        let (child_tag, is_community) = if response.tag == "groups" {
+            ("group", false)
+        } else {
+            ("community", true)
+        };
+        groups.extend(parse_refresh_entries(response, child_tag, is_community)?);
+        seen_shape = true;
+    } else {
+        let mut direct_group = false;
+        let mut direct_community = false;
+        for child in response.children().unwrap_or_default() {
+            match child.tag.as_ref() {
+                "groups" => {
+                    seen_shape = true;
+                    groups.extend(parse_refresh_entries(child, "group", false)?);
+                }
+                "communities" => {
+                    seen_shape = true;
+                    groups.extend(parse_refresh_entries(child, "community", true)?);
+                }
+                "group" => direct_group = true,
+                "community" => direct_community = true,
+                _ => {}
+            }
+        }
+        if direct_group {
             seen_shape = true;
-        } else if let Some(container) = response.get_optional_child(container_tag) {
-            groups.extend(parse_refresh_entries(container, child_tag, is_community)?);
+            groups.extend(parse_refresh_entries(response, "group", false)?);
+        }
+        if direct_community {
             seen_shape = true;
-        } else if response.get_optional_child(child_tag).is_some() {
-            groups.extend(parse_refresh_entries(response, child_tag, is_community)?);
-            seen_shape = true;
+            groups.extend(parse_refresh_entries(response, "community", true)?);
         }
     }
     if !seen_shape {
@@ -1913,7 +1937,7 @@ fn parse_refresh_entries(
             child: child_tag,
         });
     }
-    parent
+    let rows: Vec<BatchGroupMetadataResult> = parent
         .get_children_by_tag(child_tag)
         .map(|node| {
             Ok(match batch_group_shape(node)? {
@@ -1931,7 +1955,24 @@ fn parse_refresh_entries(
                 BatchGroupShape::NotFound(id) => BatchGroupMetadataResult::NotFound(id),
             })
         })
-        .collect()
+        .collect::<Result<Vec<BatchGroupMetadataResult>, GroupNodeError>>()?;
+    // A populated container with no recognized rows is malformed, not an
+    // empty roster. A genuinely empty container (no children) stays empty.
+    let populated = matches!(
+        &parent.content,
+        Some(wacore_binary::NodeContentRef::Nodes(nodes)) if !nodes.is_empty()
+    );
+    if populated && rows.is_empty() {
+        return Err(GroupNodeError::MissingParticipating {
+            container: if is_community {
+                "communities"
+            } else {
+                "groups"
+            },
+            child: child_tag,
+        });
+    }
+    Ok(rows)
 }
 
 /// IQ specification for getting slim overviews of all groups the user is
@@ -6157,6 +6198,76 @@ mod tests {
             assert!(
                 error.to_string().contains("missing <"),
                 "non-node list content must not read as an empty list: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn participating_refresh_returns_rows_from_every_container() {
+        // Duplicate containers and mixed direct/container forms must not
+        // hide rows from the caller's duplicate validation.
+        let duplicate_containers = NodeBuilder::new("iq")
+            .children([
+                NodeBuilder::new("groups")
+                    .children([NodeBuilder::new("group")
+                        .attr("id", "120363000000000050@g.us")
+                        .attr("subject", "First")
+                        .build()])
+                    .build(),
+                NodeBuilder::new("groups")
+                    .children([NodeBuilder::new("group")
+                        .attr("id", "120363000000000050@g.us")
+                        .attr("subject", "Second")
+                        .build()])
+                    .build(),
+            ])
+            .build();
+        let entries = GroupParticipatingRefreshIq::new()
+            .parse_response(&duplicate_containers.as_node_ref())
+            .unwrap();
+        assert_eq!(entries.len(), 2, "both container rows are returned");
+
+        let mixed_forms = NodeBuilder::new("iq")
+            .children([
+                NodeBuilder::new("group")
+                    .attr("id", "120363000000000051@g.us")
+                    .attr("subject", "Direct")
+                    .build(),
+                NodeBuilder::new("groups")
+                    .children([NodeBuilder::new("group")
+                        .attr("id", "120363000000000052@g.us")
+                        .attr("subject", "Container")
+                        .build()])
+                    .build(),
+            ])
+            .build();
+        let entries = GroupParticipatingRefreshIq::new()
+            .parse_response(&mixed_forms.as_node_ref())
+            .unwrap();
+        assert_eq!(
+            entries.len(),
+            2,
+            "direct and container rows are both returned"
+        );
+    }
+
+    #[test]
+    fn participating_refresh_rejects_populated_container_without_recognized_rows() {
+        for container in [
+            NodeBuilder::new("groups")
+                .children([NodeBuilder::new("unexpected").build()])
+                .build(),
+            NodeBuilder::new("communities")
+                .children([NodeBuilder::new("unexpected").build()])
+                .build(),
+        ] {
+            let response = NodeBuilder::new("iq").children([container]).build();
+            let error = GroupParticipatingRefreshIq::new()
+                .parse_response(&response.as_node_ref())
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("missing <"),
+                "a populated container with no recognized rows is not an empty list: {error}"
             );
         }
     }
