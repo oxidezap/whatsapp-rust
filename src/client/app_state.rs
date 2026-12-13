@@ -561,10 +561,26 @@ fn attach_settlement(
     }
 }
 
+/// Decision from the scheduler admission step, taken after holders were
+/// waited out and reservations held, immediately before the fetch starts.
+#[derive(Debug)]
+pub(crate) enum AdmissionStep {
+    /// Start the fetch with the reserved names.
+    Admitted,
+    /// A merged floor still stands. Nothing was sent or sealed.
+    Floored,
+    /// New names joined during the holder wait. Release the reservations,
+    /// wait those holders out guard-free, and admit again.
+    Joined(Vec<WAPatchName>),
+    /// Nothing is sendable and nothing new joined. Seal nothing.
+    HeldOnly,
+}
+
 /// Outcome of trying to start a fetch attempt under the owner lock.
+#[derive(Debug)]
 enum BeginAttempt {
-    /// The attempt starts now, carrying these merged names.
-    Started(Vec<WAPatchName>),
+    /// The attempt starts now. Merged extras were taken with it.
+    Started,
     /// A merged floor still stands. Nothing was marked or taken.
     Floored,
 }
@@ -747,12 +763,11 @@ impl RetrySchedulerShared {
         true
     }
 
-    /// Start one fetch attempt: test the merged floor against `now`, and
-    /// only then mark the attempt started and take the merged extras, all
-    /// in the same lock acquisition. A floor raised after any preliminary
-    /// read defers here with state untouched, and a fold either lands in
-    /// the taken set or finds the attempt started and takes its own owner,
-    /// so no name or floor slips between the checks and the send decision.
+    /// Prepare one fetch attempt: test the merged floor against `now` and
+    /// take the merged extras in the same lock acquisition. Marking the
+    /// attempt started is separate, at the point the fetch actually
+    /// reaches the server, so a name joining while this owner waits out a
+    /// holder still finds the fold window open.
     fn begin_attempt(&self, now: wacore::time::Instant) -> BeginAttempt {
         let mut state = self.lock_state();
         if let Some(deadline) = state.not_before
@@ -760,8 +775,45 @@ impl RetrySchedulerShared {
         {
             return BeginAttempt::Floored;
         }
+        let _ = std::mem::take(&mut state.extra);
+        BeginAttempt::Started
+    }
+
+    /// The scheduler's admission step, taken under this lock with the
+    /// reservations already held: validate the final floor against the
+    /// full set under consideration, and seal only when a fetch is
+    /// actually going to start. New names go back as Joined for the caller
+    /// to wait and reserve before admitting again, with the attempt still
+    /// unmarked and the extras still recorded here, so an error return or
+    /// a dropped round re-offers them on the next attempt instead of
+    /// losing them inside the failed fetch.
+    fn admit_for_fetch(
+        &self,
+        collections: &[WAPatchName],
+        sendable: bool,
+        now: wacore::time::Instant,
+    ) -> AdmissionStep {
+        let mut state = self.lock_state();
+        if let Some(deadline) = state.not_before
+            && deadline > now
+        {
+            return AdmissionStep::Floored;
+        }
+        let new_names: Vec<WAPatchName> = state
+            .extra
+            .iter()
+            .filter(|name| !collections.contains(name))
+            .copied()
+            .collect();
+        if !new_names.is_empty() {
+            return AdmissionStep::Joined(new_names);
+        }
+        if !sendable {
+            return AdmissionStep::HeldOnly;
+        }
+        state.extra.clear();
         state.attempted = true;
-        BeginAttempt::Started(std::mem::take(&mut state.extra))
+        AdmissionStep::Admitted
     }
 
     /// Register split-settlement participation. Returns false when this
@@ -812,8 +864,16 @@ impl RetrySchedulerShared {
         self.lock_state().accepting
     }
 
-    fn drain_extra(&self) -> Vec<WAPatchName> {
-        std::mem::take(&mut self.lock_state().extra)
+    /// Fold merged extras into the caller's authoritative set, in place
+    /// and under this lock, so no cloned snapshot is taken before the
+    /// holder waits. Extras stay recorded here until admission seals.
+    fn merge_extra_into(&self, collections: &mut Vec<WAPatchName>) {
+        let state = self.lock_state();
+        for &name in &state.extra {
+            if !collections.contains(&name) {
+                collections.push(name);
+            }
+        }
     }
 
     /// Take merged upgrades at or before `generation`, preserving newer
@@ -2075,7 +2135,7 @@ impl Client {
         settles: SyncSettles,
         requested: &[WAPatchName],
         result: Result<BatchedSyncOutcome, AppStateSyncFailure>,
-    ) {
+    ) -> bool {
         self.report_background_sync_stranded(label, scope, settles, requested, false, result)
     }
 
@@ -2085,6 +2145,9 @@ impl Client {
     /// A collection the server refused is not in `requested` — retrying it is
     /// pointless — but it is still why the bootstrap is unfinished, and a later
     /// clean round would otherwise settle the gate on its behalf.
+    /// Returns whether the outcome was admitted at all. A caller retiring
+    /// marks on the assumption that this report registered retry work must
+    /// only discharge when this returns true.
     pub(crate) fn report_background_sync_stranded(
         self: &Arc<Self>,
         label: &str,
@@ -2093,10 +2156,10 @@ impl Client {
         requested: &[WAPatchName],
         stranded_elsewhere: bool,
         result: Result<BatchedSyncOutcome, AppStateSyncFailure>,
-    ) {
+    ) -> bool {
         if let Err(lost) = self.admits(scope) {
             debug!(target: "Client/AppState", "{label}: outcome dropped ({lost:?})");
-            return;
+            return false;
         }
         match result {
             Ok(outcome) if outcome.all_synced() => {}
@@ -2139,6 +2202,40 @@ impl Client {
                 );
             }
         }
+        true
+    }
+
+    /// Register owed retry work without publishing a failure event for it.
+    /// For a report whose scope retired or whose connection signal fired
+    /// while its fetch was in flight: the work still hands over to the
+    /// scheduler under the live scope and waits there for the replacement
+    /// connection, but nothing is dispatched to consumers about the
+    /// retired socket's outcome. Returns whether the work was admitted.
+    pub(crate) fn retain_background_retry_quiet(
+        self: &Arc<Self>,
+        scope: SyncScope,
+        settles: SyncSettles,
+        requested: &[WAPatchName],
+        result: &Result<BatchedSyncOutcome, AppStateSyncFailure>,
+    ) -> bool {
+        if self.admits(scope).is_err() {
+            return false;
+        }
+        match result {
+            Ok(outcome) => {
+                let already_stranded = !outcome.fatal.is_empty() || !outcome.skipped.is_empty();
+                self.schedule_app_state_retry(
+                    outcome.retryable.clone(),
+                    scope,
+                    settles,
+                    already_stranded,
+                );
+            }
+            Err(_) => {
+                self.schedule_app_state_retry(requested.to_vec(), scope, settles, false);
+            }
+        }
+        true
     }
 
     /// Wait until there is a connection to work on, or the client is finished.
@@ -2478,18 +2575,20 @@ impl Client {
             let mut budget = RetryBudget::default();
             while let Some(delay) = budget.next_delay() {
                 runtime.sleep(delay).await;
-                // Duplicates merged before this round are covered by it: the
-                // collection is the one this loop fetches. Draining here is
-                // what makes the close handshake below see only merges that
-                // landed during the round itself.
-                let _ = shared.drain_extra();
-                // Settle the round's preconditions without holding the client
-                // through a floor wait: wait the floor out, take the client,
-                // wait for a connection, rebind, and if a floor landed during
-                // the connection wait, release the client and settle again.
-                // Scope and reachability are therefore rechecked after the
-                // last awaited floor, on the generation that floor expired on.
-                let client = loop {
+                // Settle and admit without holding the client through a floor
+                // wait, and without spending a round on deferrals: wait the
+                // floor out, take the client, wait for a connection, rebind,
+                // reserve, then start the attempt in one transition that
+                // retests the floor and takes merged duplicates. Scope and
+                // reachability are rechecked after the last awaited floor.
+                // Draining only there is what makes the close handshake below
+                // see only merges that landed during the fetch itself, so a
+                // duplicate arriving during any wait is covered by this fetch.
+                enum Admission {
+                    Ready(Arc<Client>, SyncInFlightGuard),
+                    RetryRound,
+                }
+                let admission = loop {
                     wait_for_retry_floor(&runtime, &shared).await;
                     let Some(client) = weak_client.upgrade() else {
                         debug!(target: "Client/AppState", "App state task retry cancelled: client is gone");
@@ -2522,54 +2621,55 @@ impl Client {
                     // connection re-issues a consumer's task, and a `full_sync` one
                     // is the snapshot request this scheduler exists to keep alive.
                     scope.rebind(client.connection_generation.load(Ordering::SeqCst));
-                    if !retry_floor_remaining(&runtime, &shared).is_zero() {
-                        drop(client);
-                        continue;
-                    }
-                    break client;
-                };
 
-                let guard = match client
-                    .reserve_for_sync(name, ReservationWait::Always, scope)
-                    .await
-                {
-                    Ok(guard) => guard,
-                    // Someone equivalent picked it up, so the request is covered,
-                    // unless a duplicate merged during the wait for the holder:
-                    // that request predates the equivalent fetch landing and
-                    // gets its own round instead of being settled over.
-                    Err(ReservationSkip::EquivalentSyncInFlight) => {
-                        if client
-                            .app_state_syncing
-                            .close_retry_scheduler(&shared)
-                        {
-                            return;
+                    let guard = match client
+                        .reserve_for_sync(name, ReservationWait::Always, scope)
+                        .await
+                    {
+                        Ok(guard) => guard,
+                        // Someone equivalent picked it up, so the request is covered,
+                        // unless a duplicate merged during the wait for the holder:
+                        // that request predates the equivalent fetch landing and
+                        // gets its own round instead of being settled over.
+                        Err(ReservationSkip::EquivalentSyncInFlight) => {
+                            if client
+                                .app_state_syncing
+                                .close_retry_scheduler(&shared)
+                            {
+                                return;
+                            }
+                            drop(client);
+                            break Admission::RetryRound;
                         }
+                        Err(ReservationSkip::WaitTimedOut) => {
+                            warn!(target: "Client/AppState", "Still waiting on the writer holding {name:?}");
+                            drop(client);
+                            break Admission::RetryRound;
+                        }
+                    };
+                    // The reservation wait is itself an await, so the connection can
+                    // go inside it and the answer above is already stale. Asked
+                    // again before an attempt is counted, so a round spent waiting
+                    // is not charged as one spent asking.
+                    if !client.can_reach_server() || client.admits(scope).is_err() {
+                        debug!(target: "Client/AppState", "Dropping the {name:?} attempt: state moved while reserving");
+                        drop(guard);
                         drop(client);
-                        continue;
+                        break Admission::RetryRound;
                     }
-                    Err(ReservationSkip::WaitTimedOut) => {
-                        warn!(target: "Client/AppState", "Still waiting on the writer holding {name:?}");
-                        continue;
+                    match shared.begin_attempt(runtime.monotonic_time()) {
+                        BeginAttempt::Floored => {
+                            drop(guard);
+                            drop(client);
+                            continue;
+                        }
+                        BeginAttempt::Started => break Admission::Ready(client, guard),
                     }
                 };
-                // The reservation wait is itself an await, so the connection can
-                // go inside it and the answer above is already stale. Asked
-                // again before an attempt is counted, so a round spent waiting
-                // is not charged as one spent asking.
-                if !client.can_reach_server() || client.admits(scope).is_err() {
-                    debug!(target: "Client/AppState", "Dropping the {name:?} attempt: state moved while reserving");
-                    drop(guard);
-                    continue;
-                }
-                // A floor that landed during the reservation wait is honoured
-                // the same way: release everything, wait it out client-free
-                // at the next round's settle loop, and spend no attempt here.
-                if !retry_floor_remaining(&runtime, &shared).is_zero() {
-                    drop(guard);
-                    drop(client);
-                    continue;
-                }
+                let (client, guard) = match admission {
+                    Admission::Ready(client, guard) => (client, guard),
+                    Admission::RetryRound => continue,
+                };
                 budget.record_attempt();
                 let outcome = client.process_app_state_sync_task(name, full_sync).await;
                 if let Err(e) = &outcome {
@@ -2596,7 +2696,24 @@ impl Client {
                 }
                 debug!(target: "Client/AppState", "The {name:?} attempt did not settle it; keeping it queued");
             }
-            let _ = registry.close_retry_and_take_extra(&shared);
+            // Duplicates that merged during the final fetch were never
+            // fetched by this owner. They get a successor with their own
+            // budget under the same identity, carrying whatever floor is
+            // still owed. A quiet exhaustion respawns nothing, and a
+            // terminal or gone client rearms nothing either.
+            let extras = registry.close_retry_and_take_extra(&shared);
+            if !extras.is_empty()
+                && let Some(client) = weak_client.upgrade()
+                && !client.is_terminal()
+            {
+                let remaining_floor = retry_floor_remaining(&runtime, &shared);
+                debug!(target: "Client/AppState", "App state task for {name:?} exhausted with a late duplicate pending; scheduling its successor");
+                client.schedule_app_state_task_retry_with_delay_floor(
+                    name,
+                    full_sync,
+                    remaining_floor,
+                );
+            }
             let attempts = budget.attempts();
             warn!(
                 target: "Client/AppState",
@@ -2839,9 +2956,13 @@ impl Client {
             // Split-settlement attachment for this owner, once taken.
             let mut obligation: Option<SplitSettlementAttach> = None;
             // This slice's stranded evidence for the current generation
-            // only. Reset when the scope rebinds, so facts from a retired
-            // generation cannot poison a replacement settlement.
-            let mut slice_stranded = already_stranded;
+            // only, split by source: collection refusals observed here, and
+            // stranded facts absorbed from merged reports. Both reset when
+            // the scope rebinds, so retired-generation facts cannot poison
+            // a replacement settlement. A transient skip is in neither set:
+            // it stays pending and clears when a later fetch lands it.
+            let mut gen_fatal_stranded = false;
+            let mut gen_absorbed_stranded = already_stranded;
             // Attempts and rounds are counted separately. A round spent waiting
             // for a socket never reached the server, and the reconnect backoff
             // runs far longer than these delays do, so charging it as an attempt
@@ -2855,7 +2976,7 @@ impl Client {
                 // last awaited floor. A floor landing during the connection
                 // wait releases the client and settles again, so no strong
                 // reference is held through the long delay.
-                let client = loop {
+                let result = 'attempts: loop {
                     wait_for_retry_floor(&runtime, &shared).await;
                     let Some(client) = weak_client.upgrade() else {
                         debug!(target: "Client/AppState", "App state retry cancelled: client is gone");
@@ -2873,7 +2994,8 @@ impl Client {
                     // arrives is the one this attempt belongs to.
                     if recovery.rebind(&mut scope, client.connection_generation.load(Ordering::SeqCst))
                     {
-                        slice_stranded = false;
+                        gen_fatal_stranded = false;
+                        gen_absorbed_stranded = false;
                     }
                     // The same guard the task retry makes, and for the same reason:
                     // the wait can resolve just as a planned reconnect begins, and
@@ -2883,52 +3005,41 @@ impl Client {
                     if !client.can_reach_server() {
                         debug!(target: "Client/AppState", "Dropping the batched {pending:?} attempt: the connection is retiring");
                         drop(client);
-                        break None;
+                        break 'attempts None;
                     }
-                    // The floor is tested against a sampled instant inside
-                    // the same transition that marks the attempt and takes
-                    // the merged extras. A floor raised after the
-                    // preliminary wait defers here, client-free at the top
-                    // of this loop, with no budget round consumed and no
-                    // state marked or taken.
-                    match shared.begin_attempt(runtime.monotonic_time()) {
-                        BeginAttempt::Floored => {
-                            drop(client);
-                            continue;
-                        }
-                        BeginAttempt::Started(extras) => {
-                            for name in extras {
-                                if !pending.contains(&name) {
-                                    pending.push(name);
-                                }
-                            }
-                            break Some(client);
-                        }
+
+                    debug!(
+                        target: "Client/AppState",
+                        "Retrying app state {pending:?} (attempt {}/{APP_STATE_RETRY_MAX_ROUNDS})",
+                        budget.attempts() + 1
+                    );
+                    // The fetch waits holders guard-free and runs the
+                    // admission step against `&mut pending` directly, so
+                    // names joining during the wait are recorded in this
+                    // authoritative set before the send and survive an
+                    // error return, a rebind drop, or a floor deferral.
+                    let result = client
+                        .sync_collections_batched_impl(
+                            &mut pending,
+                            scope,
+                            BatchedSyncRequest {
+                                rebuild: false,
+                                wait_for_holder: true,
+                            },
+                            Some(shared.as_ref()),
+                        )
+                        .await;
+                    if matches!(&result, Ok(outcome) if !outcome.reached_server())
+                        && !retry_floor_remaining(&runtime, &shared).is_zero()
+                    {
+                        drop(client);
+                        continue 'attempts;
                     }
+                    break 'attempts Some((client, result));
                 };
-                let Some(client) = client else {
+                let Some((client, result)) = result else {
                     continue;
                 };
-
-                debug!(
-                    target: "Client/AppState",
-                    "Retrying app state {pending:?} (attempt {}/{APP_STATE_RETRY_MAX_ROUNDS})",
-                    budget.attempts() + 1
-                );
-                // Wait out an equivalent holder instead of skipping behind
-                // it. A skipped outcome has no retryable names, so the
-                // recovery state would complete and drop the owed work
-                // when the holder retires without applying anything.
-                let result = client
-                    .sync_collections_batched_with(
-                        pending.clone(),
-                        scope,
-                        BatchedSyncRequest {
-                            rebuild: false,
-                            wait_for_holder: true,
-                        },
-                    )
-                    .await;
                 // Charged after the call, for what reached the server. A round
                 // where every collection was held by another writer sent no IQ;
                 // eight of those in a row would otherwise spend the whole budget
@@ -2945,7 +3056,8 @@ impl Client {
                 // retired socket's refusal could have a consumer log out the
                 // live session, while abandoning the names would strand them.
                 if recovery.rebind(&mut scope, client.connection_generation.load(Ordering::SeqCst)) {
-                    slice_stranded = false;
+                    gen_fatal_stranded = false;
+                    gen_absorbed_stranded = false;
                     debug!(target: "Client/AppState", "App state retry outcome dropped; rebound");
                     continue;
                 }
@@ -2976,12 +3088,20 @@ impl Client {
                             _ => SyncSettles::JustTheCollections,
                         };
                         recovery.absorb(settles_upgrade, merged_stranded);
-                        slice_stranded |= merged_stranded
-                            || !outcome.fatal.is_empty()
-                            || !outcome.skipped.is_empty();
+                        gen_absorbed_stranded |= merged_stranded;
+                        gen_fatal_stranded |= !outcome.fatal.is_empty();
                         let progress = recovery.observe(&outcome);
-                        pending = outcome.retryable;
-                        if let RetryProgress::Complete { bootstrap_outstanding } = progress {
+                        // Skipped names stay owed: a holder retaken in the
+                        // gap after the admission wait must not complete
+                        // the recovery state and drop its collection.
+                        // Retain only what this outcome left owed, in
+                        // place in the authoritative set.
+                        pending.retain(|name| {
+                            outcome.retryable.contains(name) || outcome.skipped.contains(name)
+                        });
+                        if pending.is_empty()
+                            && let RetryProgress::Complete { bootstrap_outstanding } = progress
+                        {
                             // Close before settling: a merge that landed
                             // during the round must be fetched by another
                             // round here, not settled over and dropped.
@@ -2999,8 +3119,10 @@ impl Client {
                                     // split attached. A since-attachment flag
                                     // would open the gate over a collection
                                     // stranded earlier on this generation.
-                                    if let Some(outstanding) =
-                                        arc.report(slice_stranded, scope.generation)
+                                    if let Some(outstanding) = arc.report(
+                                        gen_fatal_stranded || gen_absorbed_stranded,
+                                        scope.generation,
+                                    )
                                     {
                                         client.settle_bootstrap(scope, outstanding);
                                     }
@@ -3013,14 +3135,19 @@ impl Client {
                                 // is this generation's own stranded evidence.
                                 _ => {
                                     if bootstrap_outstanding.is_some() {
-                                        client.settle_bootstrap(scope, slice_stranded);
+                                        client.settle_bootstrap(
+                                            scope,
+                                            gen_fatal_stranded || gen_absorbed_stranded,
+                                        );
                                     }
                                 }
                             }
                             return;
                         }
                     }
-                    Err(e) => client.log_sync_error("app state retry", &e),
+                    Err(e) => {
+                        client.log_sync_error("app state retry", &e);
+                    }
                 }
             }
             // Fold anything merged in after the last drain into the exhausted
@@ -3198,6 +3325,20 @@ impl Client {
         }
     }
 
+    /// Insert `name` in `reservation_rank` order, skipping duplicates.
+    /// Placed one by one rather than sorted: the set is at most six
+    /// elements, and a generic sort over them monomorphizes to kilobytes.
+    fn insert_by_reservation_rank(collections: &mut Vec<WAPatchName>, name: WAPatchName) {
+        if collections.contains(&name) {
+            return;
+        }
+        let at = collections
+            .iter()
+            .position(|placed| placed.reservation_rank() > name.reservation_rank())
+            .unwrap_or(collections.len());
+        collections.insert(at, name);
+    }
+
     /// Sync multiple collections in a single IQ request, re-fetching those with `has_more_patches`.
     /// Mirrors WA Web's `serverSync()` outer loop (`WAWebSyncdServerSync`).
     ///
@@ -3283,50 +3424,50 @@ impl Client {
         scope: SyncScope,
         request: BatchedSyncRequest,
     ) -> Result<BatchedSyncOutcome, AppStateSyncFailure> {
+        let mut collections = collections;
+        self.sync_collections_batched_impl(&mut collections, scope, request, None)
+            .await
+    }
+
+    /// Shared batched fetch. `collections` is the caller's authoritative
+    /// set, taken by mutable borrow so names joining through the
+    /// scheduler admission step are recorded in it before the fetch
+    /// starts. When `scheduler` is present, its admission step runs
+    /// after holders were waited out and reservations taken, under the
+    /// scheduler's own lock, immediately before the fetch starts.
+    async fn sync_collections_batched_impl(
+        &self,
+        collections: &mut Vec<WAPatchName>,
+        scope: SyncScope,
+        request: BatchedSyncRequest,
+        scheduler: Option<&RetrySchedulerShared>,
+    ) -> Result<BatchedSyncOutcome, AppStateSyncFailure> {
         let authoritative = self.authoritative_app_state()?;
         if authoritative && request.rebuild {
             return Err(AppStateSyncFailureKind::AuthoritativeCannotRestoreSnapshot.into());
         }
         let mut outcome = BatchedSyncOutcome::default();
+        // Initial extras merged before the first attempt, or during the
+        // floor and connection waits that precede this call, join the
+        // authoritative set here, under the scheduler lock.
+        if let Some(scheduler) = scheduler {
+            scheduler.merge_extra_into(collections);
+        }
         if collections.is_empty() {
             return Ok(outcome);
         }
 
-        // In-flight dedup. The guards release on every exit path, including
-        // cancellation. A collection we could not reserve is reported skipped
-        // rather than silently dropped: this call did nothing for it, and only
-        // the caller knows whether that is acceptable.
-        // A caller can name the same collection twice — a `server_sync`
-        // notification may repeat a `<collection>` child. Reserving it once and
-        // then hitting our own reservation on the second pass would file one
-        // collection under both `synced` and `skipped`, making `all_synced()`
-        // false and publishing a failure that blames a writer who never existed.
-        let mut seen = HashSet::with_capacity(collections.len());
-        let collections: Vec<WAPatchName> = collections
-            .into_iter()
-            .filter(|name| seen.insert(*name))
-            .collect();
-
-        // Reserved in a fixed order, because the loop below holds every guard it
-        // has taken while waiting for the next one. Two batches that wait —
-        // `ReservationWait::Always` — and name overlapping collections in
-        // opposite orders would otherwise each hold the other's next collection
-        // and make no progress until both waits time out, minutes later, for
-        // work neither was slow at. A single order over a shared set is what
-        // makes that cycle unconstructible, and `reservation_rank` is where that
-        // order lives, as a property of the collection rather than a list a new
-        // variant can be left out of. Placed one by one rather than sorted,
-        // because the set is at most six elements and a generic sort over them
-        // monomorphizes to kilobytes of code.
+        // Dedup and order in place. A caller can name a collection twice
+        // (a `server_sync` may repeat a child); reserving it twice would
+        // file it under both synced and skipped. Reservation follows the
+        // fixed `reservation_rank` order so two waiting batches naming
+        // overlapping sets in opposite orders cannot deadlock each
+        // holding the other's next collection.
         let mut ordered: Vec<WAPatchName> = Vec::with_capacity(collections.len());
-        for name in collections {
-            let at = ordered
-                .iter()
-                .position(|placed| placed.reservation_rank() > name.reservation_rank())
-                .unwrap_or(ordered.len());
-            ordered.insert(at, name);
+        for &name in collections.iter() {
+            Self::insert_by_reservation_rank(&mut ordered, name);
         }
-        let collections = ordered;
+        *collections = ordered;
 
         // The bootstrap cannot skip: it has to know the collection is synced
         // before it dispatches Connected, and an equivalent sync in flight only
@@ -3336,11 +3477,9 @@ impl Client {
         // Background callers still skip, because for them the in-flight sync
         // genuinely does the work.
         let wait = if request.wait_for_holder {
-            // The waiting already happened, above, holding nothing. Waiting again
-            // here would do it holding every collection reserved before this one
-            // — and a collection taken back in the gap between the two passes is
-            // the one case that gap can produce, so it is reported rather than
-            // waited on.
+            // Holders were waited out guard-free below, so reserving does
+            // not wait again holding earlier guards. A collection taken
+            // back in the gap is reported rather than waited on.
             ReservationWait::TryOnce
         } else if scope.is_bootstrap() {
             ReservationWait::Always
@@ -3348,58 +3487,85 @@ impl Client {
             ReservationWait::SkipBehindSync
         };
 
-        // A caller that waits does not wait *holding*. The loop below keeps every
-        // guard it has taken while it waits for the next collection, which for a
-        // wait of [`APP_STATE_RESERVATION_WAIT`] blocks writers to a collection
-        // this call is not even asking about yet — and `send_app_state_patch`
-        // takes the global send lock before it waits for its own reservation, so
-        // one held collection stalls patch sends to all of them. Clearing the way
-        // first costs a pass over an at-most-five-element set and leaves the wait
-        // holding nothing. It is not atomic — a collection can be taken again in
-        // the gap between the two passes — which is why the pass below does not
-        // wait: it reports what it cannot get, so the gap costs a retry rather
-        // than reopening the blocking this exists to prevent.
+        // Wait holding nothing: the reservation loop keeps every guard it
+        // has taken, and waiting while holding one blocks writers to the
+        // other collections (a patch send takes the global send lock
+        // before waiting for its own reservation). Admission may then
+        // join names that arrived during the wait; those wait on their
+        // own, guard-free, and re-admit. Each join adds a name from a
+        // six-name universe, so the loop is bounded.
         if request.wait_for_holder {
-            self.wait_for_contended(&collections, scope).await;
+            self.wait_for_contended(collections.as_slice(), scope).await;
         }
-
-        let mut guards = Vec::with_capacity(collections.len());
-        let mut pending = Vec::with_capacity(collections.len());
-        for name in collections {
-            // Asked per reservation, not once for the batch: each wait can burn
-            // the remaining deadline, and the watchdog fires on wall-clock
-            // regardless of which collection the batch is stuck on.
-            if let Err(lost) = self.admits(scope) {
-                warn!(target: "Client/AppState", "Not reserving {name:?}: {lost:?}");
-                outcome.retryable.push(name);
-                continue;
-            }
-            match self.reserve_for_sync(name, wait, scope).await {
-                Ok(guard) => {
-                    guards.push(guard);
-                    pending.push(name);
-                }
-                // An equivalent sync in flight is doing this work, so the
-                // collection is covered and only worth reporting. A wait that ran
-                // out is not covered by anyone, so it belongs with the misses
-                // that deserve another attempt.
-                Err(ReservationSkip::EquivalentSyncInFlight) => {
-                    debug!(target: "Client/AppState", "Skipping {name:?} in batch: an equivalent sync holds it");
-                    outcome.skipped.push(name);
-                }
-                Err(ReservationSkip::WaitTimedOut) => {
-                    warn!(target: "Client/AppState", "Gave up waiting for the writer holding {name:?}");
+        let mut guards = Vec::new();
+        let mut reserved = Vec::new();
+        loop {
+            outcome = BatchedSyncOutcome::default();
+            guards.clear();
+            reserved.clear();
+            for &name in collections.iter() {
+                // Asked per reservation, not once for the batch: each wait can burn
+                // the remaining deadline, and the watchdog fires on wall-clock
+                // regardless of which collection the batch is stuck on.
+                if let Err(lost) = self.admits(scope) {
+                    warn!(target: "Client/AppState", "Not reserving {name:?}: {lost:?}");
                     outcome.retryable.push(name);
+                    continue;
+                }
+                match self.reserve_for_sync(name, wait, scope).await {
+                    Ok(guard) => {
+                        guards.push(guard);
+                        reserved.push(name);
+                    }
+                    // An equivalent sync in flight is doing this work, so the
+                    // collection is covered and only worth reporting. A wait that ran
+                    // out is not covered by anyone, so it belongs with the misses
+                    // that deserve another attempt.
+                    Err(ReservationSkip::EquivalentSyncInFlight) => {
+                        debug!(target: "Client/AppState", "Skipping {name:?} in batch: an equivalent sync holds it");
+                        outcome.skipped.push(name);
+                    }
+                    Err(ReservationSkip::WaitTimedOut) => {
+                        warn!(target: "Client/AppState", "Gave up waiting for the writer holding {name:?}");
+                        outcome.retryable.push(name);
+                    }
                 }
             }
-        }
 
-        if pending.is_empty() {
-            return Ok(outcome);
+            if let Some(scheduler) = scheduler {
+                match scheduler.admit_for_fetch(
+                    collections,
+                    !reserved.is_empty(),
+                    self.runtime.monotonic_time(),
+                ) {
+                    AdmissionStep::Floored => {
+                        drop(guards);
+                        outcome.retryable.extend(reserved.iter().copied());
+                        return Ok(outcome);
+                    }
+                    AdmissionStep::HeldOnly => {
+                        return Ok(outcome);
+                    }
+                    AdmissionStep::Joined(new_names) => {
+                        guards.clear();
+                        self.wait_for_contended(&new_names, scope).await;
+                        for &name in &new_names {
+                            Self::insert_by_reservation_rank(collections, name);
+                        }
+                        continue;
+                    }
+                    AdmissionStep::Admitted => {}
+                }
+            }
+
+            if reserved.is_empty() {
+                return Ok(outcome);
+            }
+            break;
         }
 
         Box::pin(self.sync_collections_batched_inner(
-            pending,
+            reserved,
             scope,
             request.rebuild,
             &mut outcome,
@@ -8937,9 +9103,11 @@ mod sync_in_flight_tests {
         );
     }
 
-    /// The attempt boundary is one transition: extras merged before it are
-    /// taken by that attempt, and a fold attempted after it is refused so
-    /// the name takes its own owner instead of riding this budget.
+    /// The attempt boundary is one transition at the fetch itself: extras
+    /// merged before it are taken by that attempt, a fold before the fetch
+    /// reaches the server still lands (the holder-wait window), and a fold
+    /// after the attempt is marked takes its own owner instead of riding
+    /// this budget.
     #[test]
     fn begin_attempt_takes_extras_and_closes_the_fold_window() {
         let shared = RetrySchedulerShared::new();
@@ -8948,21 +9116,21 @@ mod sync_in_flight_tests {
             shared.merge_if_unattempted(&[WAPatchName::Regular], None, None, None),
             "a fold before the first attempt lands"
         );
-        match shared.begin_attempt(now) {
-            BeginAttempt::Started(extras) => assert_eq!(extras, [WAPatchName::Regular]),
-            BeginAttempt::Floored => panic!("no floor was merged"),
+        match shared.admit_for_fetch(&[WAPatchName::Regular], true, now) {
+            AdmissionStep::Admitted => {}
+            other => panic!("expected admission, got {other:?}"),
         }
         assert!(
             !shared.merge_if_unattempted(&[WAPatchName::RegularLow], None, None, None),
-            "a fold after the attempt started must take its own owner"
+            "a fold after admission must take its own owner"
         );
         assert!(
             shared.merge(&[WAPatchName::RegularLow], None, None, None),
             "already-claimed duplicates still merge after the attempt"
         );
-        match shared.begin_attempt(now) {
-            BeginAttempt::Started(extras) => assert_eq!(extras, [WAPatchName::RegularLow]),
-            BeginAttempt::Floored => panic!("no floor was merged"),
+        match shared.admit_for_fetch(&[WAPatchName::Regular, WAPatchName::RegularLow], true, now) {
+            AdmissionStep::Admitted => {}
+            other => panic!("expected admission, got {other:?}"),
         }
     }
 
@@ -9000,7 +9168,7 @@ mod sync_in_flight_tests {
                     "the later raised deadline stands"
                 )
             }
-            BeginAttempt::Started(_) => panic!("a raised floor must defer the attempt"),
+            BeginAttempt::Started => panic!("a raised floor must defer the attempt"),
         }
         assert!(
             shared.merge_if_unattempted(
@@ -9011,16 +9179,25 @@ mod sync_in_flight_tests {
             ),
             "deferral leaves the fold window open"
         );
-        match shared.begin_attempt(now + Duration::from_secs(10)) {
-            BeginAttempt::Started(extras) => assert_eq!(
-                extras,
-                [
-                    WAPatchName::Regular,
-                    WAPatchName::RegularLow,
-                    WAPatchName::RegularHigh
-                ]
+        match shared.admit_for_fetch(&[WAPatchName::Regular], true, now + Duration::from_secs(10)) {
+            AdmissionStep::Joined(new_names) => assert_eq!(
+                new_names,
+                [WAPatchName::RegularLow, WAPatchName::RegularHigh],
+                "extras taken by neither attempt survived the deferral"
             ),
-            BeginAttempt::Floored => panic!("the floor has expired"),
+            other => panic!("expected the preserved extras to join, got {other:?}"),
+        }
+        match shared.admit_for_fetch(
+            &[
+                WAPatchName::Regular,
+                WAPatchName::RegularLow,
+                WAPatchName::RegularHigh,
+            ],
+            true,
+            now + Duration::from_secs(10),
+        ) {
+            AdmissionStep::Admitted => {}
+            other => panic!("expected admission at expiry, got {other:?}"),
         }
     }
 
@@ -10008,11 +10185,6 @@ mod retry_scheduler_coalescing_tests {
         (client, transport)
     }
 
-    #[cfg(all(
-        feature = "instance-clock",
-        feature = "tokio-runtime",
-        not(target_arch = "wasm32")
-    ))]
     /// Answer the pending frame that asked about exactly `collection`, for
     /// the per-collection outcome in `code` (None means synced). Frames are
     /// matched by the collection they asked about, never by index, so the
@@ -11679,6 +11851,716 @@ mod retry_scheduler_coalescing_tests {
             !client.needs_initial_full_sync.is_armed(),
             "the prior generation's fatal must not keep the new bootstrap armed"
         );
+    }
+
+    /// A duplicate task request arriving while the first waits for its
+    /// holder is covered by that first fetch. Draining before the waits
+    /// settles the duplicate over, then pays a second snapshot for it.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_task_duplicate_during_the_holder_wait_is_covered_by_the_first_fetch() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let held = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("hold regular first");
+
+        client.schedule_app_state_task_retry(WAPatchName::Regular, false);
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        await_sleep_registered(&clock).await;
+        client.schedule_app_state_task_retry(WAPatchName::Regular, false);
+
+        drop(held);
+        crate::test_utils::poll_until("the task fetch frame", || !transport.sent().is_empty())
+            .await;
+        answer_frame_at(&client, &transport, 0, &[("regular", None)]).await;
+        crate::test_utils::poll_until("the task claim to be released", || {
+            retry_shared(
+                &client,
+                RetryClaimKey::Task {
+                    name: WAPatchName::Regular,
+                    full_sync: false,
+                },
+            )
+            .is_none()
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(2)).unwrap();
+        spin_yields(1000).await;
+        assert_eq!(
+            transport.sent().len(),
+            1,
+            "the duplicate covered by the first fetch must not pay a second fetch"
+        );
+    }
+
+    /// A duplicate arriving during the eighth fetch is new work the
+    /// exhausted owner never fetched. It gets a successor with its own
+    /// budget whether the eighth answer is an error or a success, and a
+    /// quiet exhaustion spawns nothing.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_task_duplicate_during_the_eighth_fetch_gets_a_successor() {
+        for late_success in [false, true] {
+            let clock = signaling_clock();
+            let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+            let key = RetryClaimKey::Task {
+                name: WAPatchName::Regular,
+                full_sync: false,
+            };
+            client.schedule_app_state_task_retry(WAPatchName::Regular, false);
+            await_sleep_registered(&clock).await;
+            let mut delay = Duration::from_secs(1);
+            for index in 0..7usize {
+                clock.inner.advance(delay).unwrap();
+                crate::test_utils::poll_until("a task attempt frame", || {
+                    transport.sent().len() > index
+                })
+                .await;
+                let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+                answer_frame_at(&client, &transport, index, &[("regular", Some("500"))]).await;
+                crate::test_utils::poll_until("the owner to park again", || {
+                    clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+                })
+                .await;
+                delay *= 2;
+            }
+            clock.inner.advance(delay).unwrap();
+            crate::test_utils::poll_until("the eighth task frame", || transport.sent().len() >= 8)
+                .await;
+            client.schedule_app_state_task_retry(WAPatchName::Regular, false);
+            let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+
+            if late_success {
+                answer_frame_at(&client, &transport, 7, &[("regular", None)]).await;
+            } else {
+                answer_frame_at(&client, &transport, 7, &[("regular", Some("500"))]).await;
+            }
+            crate::test_utils::poll_until("the successor to park", || {
+                clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+            })
+            .await;
+            clock.inner.advance(Duration::from_secs(1)).unwrap();
+            crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9)
+                .await;
+            assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+            answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+            crate::test_utils::poll_until("the successor claim to be released", || {
+                retry_shared(&client, key).is_none()
+            })
+            .await;
+            assert_eq!(transport.sent().len(), 9);
+        }
+
+        // Control: no duplicate during the eighth fetch, no successor.
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        client.schedule_app_state_task_retry(WAPatchName::Regular, false);
+        await_sleep_registered(&clock).await;
+        let mut delay = Duration::from_secs(1);
+        for index in 0..8usize {
+            clock.inner.advance(delay).unwrap();
+            crate::test_utils::poll_until("a task attempt frame", || {
+                transport.sent().len() > index
+            })
+            .await;
+            let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+            answer_frame_at(&client, &transport, index, &[("regular", Some("500"))]).await;
+            if index < 7 {
+                crate::test_utils::poll_until("the owner to park again", || {
+                    clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+                })
+                .await;
+            }
+            delay *= 2;
+        }
+        crate::test_utils::poll_until("the claim to be released", || {
+            retry_shared(
+                &client,
+                RetryClaimKey::Task {
+                    name: WAPatchName::Regular,
+                    full_sync: false,
+                },
+            )
+            .is_none()
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(129)).unwrap();
+        spin_yields(1000).await;
+        assert_eq!(transport.sent().len(), 8, "a lone trigger rearms nothing");
+    }
+
+    /// A name joining while its owner waits out a holder, before any fetch
+    /// reached the server, joins that same owner. It must not start a
+    /// separate scheduler merely because the attempt boundary passed while
+    /// the holder wait was still running.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_name_joining_during_the_holder_wait_shares_the_owner() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let held = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("hold regular first");
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        await_sleep_registered(&clock).await;
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            SyncSettles::JustTheCollections,
+        );
+        let regular = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular))
+            .expect("regular owner");
+        let regular_low = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularLow))
+            .expect("regular_low owner");
+        assert!(
+            Arc::ptr_eq(&regular, &regular_low),
+            "a name joining before the first fetch shares the waiting owner"
+        );
+
+        drop(held);
+        crate::test_utils::poll_until("the first fetch frame", || !transport.sent().is_empty())
+            .await;
+        assert_eq!(
+            asked_collections(&transport, 0).await,
+            ["regular", "regular_low"],
+            "the joined name rides the same owner's first fetch"
+        );
+        answer_frame_at(
+            &client,
+            &transport,
+            0,
+            &[("regular", None), ("regular_low", None)],
+        )
+        .await;
+        crate::test_utils::poll_until("the shared claim to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+    }
+
+    /// A floor raised while the owner waits out a holder is honoured
+    /// after the wait, before any fetch. The deferred attempt spends no
+    /// server attempt, holds no reservation against free writers, and
+    /// sends exactly one covered frame once the floor expires.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_floor_raised_during_the_holder_wait_defers_the_first_fetch() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let held = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("hold regular first");
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        await_sleep_registered(&clock).await;
+        client.schedule_app_state_retry_with_delay_floor(
+            vec![WAPatchName::Regular],
+            client.sync_scope(None),
+            SyncSettles::JustTheCollections,
+            false,
+            Duration::from_secs(10),
+        );
+
+        drop(held);
+        clock.inner.advance(Duration::from_secs(9)).unwrap();
+        spin_yields(1000).await;
+        assert!(
+            transport.sent().is_empty(),
+            "no frame may leave ahead of the raised floor"
+        );
+        let writer = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("a free writer proceeds while the retry is floored");
+        drop(writer);
+
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the floored fetch frame", || !transport.sent().is_empty())
+            .await;
+        assert_eq!(asked_collections(&transport, 0).await, ["regular"]);
+        answer_frame_at(&client, &transport, 0, &[("regular", None)]).await;
+        crate::test_utils::poll_until("the claim to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 1);
+    }
+
+    /// A long-held collection must not starve its free sibling. The
+    /// holder wait runs out for the held name, the free name fetches in
+    /// the same round, and the held name recovers on a later round.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_long_held_name_does_not_starve_its_free_sibling() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let held = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("hold regular first");
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(450)).unwrap();
+        crate::test_utils::poll_until("the free sibling frame", || !transport.sent().is_empty())
+            .await;
+        assert_eq!(asked_collections(&transport, 0).await, ["regular_low"]);
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_at(&client, &transport, 0, &[("regular_low", None)]).await;
+        crate::test_utils::poll_until("the owner to park again", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+
+        drop(held);
+        clock.inner.advance(Duration::from_secs(2)).unwrap();
+        crate::test_utils::poll_until("the held name frame", || transport.sent().len() >= 2).await;
+        assert_eq!(asked_collections(&transport, 1).await, ["regular"]);
+        answer_frame_at(&client, &transport, 1, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+    }
+
+    /// A floor raised while the owner waits out a later holder is honoured
+    /// after that wait, before any fetch. The deferred attempt spends no
+    /// server attempt and holds no reservation against free writers.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_floor_raised_during_the_later_holder_wait_defers_the_fetch() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let held_regular = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("hold regular first");
+        let held_low = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::RegularLow, SyncHolder::PatchSend)
+            .expect("hold regular_low second");
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        await_sleep_registered(&clock).await;
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            SyncSettles::JustTheCollections,
+        );
+        let regular = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular))
+            .expect("regular owner");
+        let regular_low = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularLow))
+            .expect("regular_low owner");
+        assert!(
+            Arc::ptr_eq(&regular, &regular_low),
+            "a name joining during the holder wait shares the owner"
+        );
+        client.schedule_app_state_retry_with_delay_floor(
+            vec![WAPatchName::Regular],
+            client.sync_scope(None),
+            SyncSettles::JustTheCollections,
+            false,
+            Duration::from_secs(10),
+        );
+
+        drop(held_regular);
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::wait_for_notifier_listeners(&client.app_state_syncing.released, 1).await;
+        drop(held_low);
+        clock.inner.advance(Duration::from_secs(8)).unwrap();
+        spin_yields(1000).await;
+        assert!(
+            transport.sent().is_empty(),
+            "no frame may leave ahead of the raised floor"
+        );
+        let writer = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("a free writer proceeds while the retry is floored");
+        drop(writer);
+
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the floored fetch frame", || !transport.sent().is_empty())
+            .await;
+        assert_eq!(
+            asked_collections(&transport, 0).await,
+            ["regular", "regular_low"]
+        );
+        answer_frame_at(
+            &client,
+            &transport,
+            0,
+            &[("regular", None), ("regular_low", None)],
+        )
+        .await;
+        crate::test_utils::poll_until("the claim to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 1);
+    }
+
+    /// A name first covered after the owner's first IQ is on the wire
+    /// takes its own scheduler, even while that IQ is still unanswered.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_name_added_after_the_first_iq_gets_independent_ownership() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the first fetch frame", || !transport.sent().is_empty())
+            .await;
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularHigh],
+            SyncSettles::JustTheCollections,
+        );
+        let regular = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular))
+            .expect("regular owner");
+        let regular_high = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularHigh))
+            .expect("regular_high owner");
+        assert!(
+            !Arc::ptr_eq(&regular, &regular_high),
+            "a name covered after the first IQ must not ride the sealed budget"
+        );
+        assert_eq!(batched_owner_count(&client), 2);
+
+        // Frame 0 stays unanswered while the independent owner runs its
+        // course, so the two owners' sleep registrations never alias.
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the independent owner to park", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the independent frame", || transport.sent().len() >= 2)
+            .await;
+        assert_eq!(asked_collections(&transport, 1).await, ["regular_high"]);
+        answer_frame_at(&client, &transport, 1, &[("regular_high", None)]).await;
+        crate::test_utils::poll_until("the independent claim to be released", || {
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularHigh)).is_none()
+        })
+        .await;
+        assert!(
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular))
+                .is_some_and(|shared| shared.lock_state().extra.contains(&WAPatchName::Regular)),
+            "the original owner still carries the duplicate from its fetch"
+        );
+
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_at(&client, &transport, 0, &[("regular", None)]).await;
+        crate::test_utils::poll_until("the original owner to park again", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(2)).unwrap();
+        crate::test_utils::poll_until("the original owner's second frame", || {
+            transport.sent().len() >= 3
+        })
+        .await;
+        assert_eq!(asked_collections(&transport, 2).await, ["regular"]);
+        answer_frame_at(&client, &transport, 2, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+    }
+
+    /// Initial bootstrap through retaken holders. The holder outlasts the
+    /// bounded wait twice, the name stays pending instead of being
+    /// dropped as skipped, and a later clean fetch settles the gate.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_bootstrap_retaken_holder_eventually_settles_cleanly() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        let held = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("hold regular first");
+
+        report_retryable(&client, &[WAPatchName::Regular], SyncSettles::InitialSync);
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(450)).unwrap();
+        spin_yields(1000).await;
+        assert!(
+            transport.sent().is_empty(),
+            "no frame leaves while every name is held"
+        );
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(450)).unwrap();
+        spin_yields(1000).await;
+        assert!(transport.sent().is_empty());
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "retaken holders keep the bootstrap owed"
+        );
+
+        drop(held);
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the recovered fetch frame", || !transport.sent().is_empty())
+            .await;
+        answer_frame_at(&client, &transport, 0, &[("regular", None)]).await;
+        crate::test_utils::poll_until("the claim to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the eventual clean fetch settles the bootstrap"
+        );
+    }
+
+    /// Joined work must survive an error return and a rebind drop. B joins
+    /// during A's holder wait and rides the first A+B fetch; when that
+    /// fetch fails globally, the next attempt still carries both names.
+    /// The rebind variant drops the A+B outcome the same way.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn joined_work_survives_an_error_return_and_a_rebind_drop() {
+        for drop_outcome in [false, true] {
+            let clock = signaling_clock();
+            let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+            let held = client
+                .app_state_syncing
+                .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+                .expect("hold regular first");
+
+            report_retryable(
+                &client,
+                &[WAPatchName::Regular],
+                SyncSettles::JustTheCollections,
+            );
+            await_sleep_registered(&clock).await;
+            clock.inner.advance(Duration::from_secs(1)).unwrap();
+            await_sleep_registered(&clock).await;
+            report_retryable(
+                &client,
+                &[WAPatchName::Regular, WAPatchName::RegularLow],
+                SyncSettles::JustTheCollections,
+            );
+            let regular = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular))
+                .expect("regular owner");
+            let regular_low =
+                retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularLow))
+                    .expect("regular_low owner");
+            assert!(
+                Arc::ptr_eq(&regular, &regular_low),
+                "the joined name shares the waiting owner"
+            );
+
+            drop(held);
+            crate::test_utils::poll_until("the joined fetch frame", || {
+                !transport.sent().is_empty()
+            })
+            .await;
+            assert_eq!(
+                asked_collections(&transport, 0).await,
+                ["regular", "regular_low"]
+            );
+
+            let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+            if drop_outcome {
+                let scope = client.sync_scope(None);
+                rotate_generation(&client, scope);
+                answer_frame_at(
+                    &client,
+                    &transport,
+                    0,
+                    &[("regular", None), ("regular_low", None)],
+                )
+                .await;
+            } else {
+                let (_, frame_id) = {
+                    let sent = crate::test_utils::decode_sent_iq(&transport, 0).await;
+                    let sent = sent.get().to_owned();
+                    let id = sent
+                        .attrs()
+                        .optional_string("id")
+                        .expect("every IQ carries an id")
+                        .into_owned();
+                    (sent, id)
+                };
+                let response = NodeBuilder::new("iq")
+                    .attr("type", "error")
+                    .attr("id", &frame_id)
+                    .attr("from", "s.whatsapp.net")
+                    .children([NodeBuilder::new("error")
+                        .attr("code", "500")
+                        .attr("text", "boom")
+                        .build()])
+                    .build();
+                crate::test_utils::answer_iq(&client, &frame_id, &response).await;
+            }
+            crate::test_utils::poll_until("the owner to park again", || {
+                clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+            })
+            .await;
+
+            clock.inner.advance(Duration::from_secs(4)).unwrap();
+            crate::test_utils::poll_until("the recovery fetch frame", || {
+                transport.sent().len() >= 2
+            })
+            .await;
+            assert_eq!(
+                asked_collections(&transport, 1).await,
+                ["regular", "regular_low"],
+                "the next attempt still contains both joined names"
+            );
+            answer_frame_at(
+                &client,
+                &transport,
+                1,
+                &[("regular", None), ("regular_low", None)],
+            )
+            .await;
+            crate::test_utils::poll_until("all claims to be released", || {
+                batched_owner_count(&client) == 0
+            })
+            .await;
+        }
+    }
+
+    /// A free name joining while every initial name is held must progress
+    /// after one bounded holder wait, without sealing the held attempt.
+    /// The held name follows on a later round once released.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_free_name_joining_a_held_only_batch_progresses_without_sealing() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let held = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("hold regular first");
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        await_sleep_registered(&clock).await;
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            SyncSettles::JustTheCollections,
+        );
+        assert_eq!(
+            batched_owner_count(&client),
+            1,
+            "the free name joins the waiting owner"
+        );
+
+        clock.inner.advance(Duration::from_secs(450)).unwrap();
+        crate::test_utils::poll_until("the free sibling frame", || !transport.sent().is_empty())
+            .await;
+        assert_eq!(asked_collections(&transport, 0).await, ["regular_low"]);
+        answer_frame_at(&client, &transport, 0, &[("regular_low", None)]).await;
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the owner to park again", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+
+        drop(held);
+        clock.inner.advance(Duration::from_secs(2)).unwrap();
+        crate::test_utils::poll_until("the held name frame", || transport.sent().len() >= 2).await;
+        assert_eq!(asked_collections(&transport, 1).await, ["regular"]);
+        answer_frame_at(&client, &transport, 1, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 2, "no name was fetched twice");
     }
 
     /// A retryable server_sync recheck hands its mark to the retry
