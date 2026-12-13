@@ -770,7 +770,9 @@ pub fn unpad_plaintext(
 }
 
 /// Decode an unpadded plaintext while detaching an inline history-sync payload
-/// as a zero-copy `Bytes` slice.
+/// as `Bytes`. The payload stays a zero-copy slice of the plaintext unless
+/// sibling bytes dwarf it, where a copy keeps the queued notification from
+/// retaining the whole buffer.
 ///
 /// Only the generated schema tags needed to reach the inline byte field are
 /// inspected. The field is removed from a lazily rewritten wire buffer before
@@ -822,7 +824,7 @@ pub fn decode_unpadded_detached_history_sync(
         let detached = history_sync
             .as_mut()
             .ok_or(PlaintextDecodeError::MissingHistoryNotification)?;
-        detached.inline_payload = Some(source.slice(payload_range));
+        detached.inline_payload = Some(detached_payload_bytes(&source, payload_range));
     }
 
     Ok((message, history_sync))
@@ -842,6 +844,26 @@ fn take_history_sync_notification(
         .as_option_mut()?
         .history_sync_notification
         .take()
+}
+
+/// Copy a detached payload out only when it is tiny beside material slack:
+/// at most 64 KiB of payload with at least 256 KiB of sibling slack. On
+/// allocation failure the shared slice is kept, and siblings can still
+/// retain the parent regardless.
+const DETACHED_PAYLOAD_COPY_MIN_SLACK: usize = 256 * 1024;
+const DETACHED_PAYLOAD_MAX_COPY: usize = 64 * 1024;
+
+fn detached_payload_bytes(source: &bytes::Bytes, range: std::ops::Range<usize>) -> bytes::Bytes {
+    let payload_len = range.len();
+    let slack = source.len().saturating_sub(payload_len);
+    if slack >= DETACHED_PAYLOAD_COPY_MIN_SLACK && payload_len <= DETACHED_PAYLOAD_MAX_COPY {
+        let mut copy = Vec::new();
+        if copy.try_reserve_exact(payload_len).is_ok() {
+            copy.extend_from_slice(&source[range]);
+            return bytes::Bytes::from(copy);
+        }
+    }
+    source.slice(range)
 }
 
 #[derive(Default)]
@@ -1973,6 +1995,30 @@ mod plaintext_view_tests {
         assert!(
             (plaintext_start..plaintext_end).contains(&(payload.as_ptr() as usize)),
             "the detached payload must remain a slice of the original decrypt buffer"
+        );
+    }
+
+    #[test]
+    fn detached_payload_above_the_copy_cap_stays_a_slice() {
+        let inline_payload = vec![0xA5; 64 * 1024 + 1];
+        let padded = padded(&message_with_history(
+            inline_payload.clone(),
+            &"x".repeat(320 * 1024),
+        ));
+        let plaintext_start = padded.as_ptr() as usize;
+        let plaintext_end = plaintext_start + padded.len();
+
+        let (_, detached) = decode_plaintext_detached_history_sync(padded, 2)
+            .expect("owned view decode should succeed");
+        let payload = detached
+            .expect("history notification should be detached")
+            .inline_payload
+            .expect("inline history payload should be detached");
+
+        assert_eq!(payload.as_ref(), inline_payload);
+        assert!(
+            (plaintext_start..plaintext_end).contains(&(payload.as_ptr() as usize)),
+            "a payload above the copy cap must remain a slice of the original decrypt buffer"
         );
     }
 

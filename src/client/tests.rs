@@ -3404,6 +3404,16 @@ async fn test_stream_error_429_keeps_reconnect_with_backoff() {
         !client.expected_session_disconnect(Ordering::Relaxed),
         "429 must not mark the disconnect as expected (auto-reconnect path)"
     );
+    assert!(
+        client.connection_shutdown_signal().is_fired(),
+        "429 must retire the rate-limited socket itself, not wait for a peer \
+         that may keep answering pings on the logged-out session"
+    );
+    assert_eq!(
+        client.close_cause(),
+        wacore::session_engine::lifecycle::CloseCause::Unexpected,
+        "429 must report as an unexpected disconnect so the reconnect owes its backoff"
+    );
     let after = client.reconnect_errors(Ordering::Relaxed);
     assert_eq!(
         after,
@@ -5602,6 +5612,29 @@ async fn memory_report_display_sections_stay_aligned() {
     let unbounded_start = rendered.find("--- Unbounded collections ---").unwrap();
     assert!(rendered[bounded_start..unbounded_start].contains("chat_lane_backlog:"));
     assert!(!rendered[unbounded_start..signal_start].contains("chat_lane_backlog:"));
+
+    // scheduled_cancel_records is bounded at 64 entries, so it renders
+    // under Capacity-only caches and stays out of unbounded_counts, whose
+    // soak growth check would otherwise flag healthy growth toward the cap.
+    let capacity_start = rendered
+        .find("--- Capacity-only caches ---")
+        .expect("capacity-only section");
+    assert_eq!(rendered.matches("scheduled_cancels:").count(), 1);
+    assert!(
+        rendered[capacity_start..bounded_start].contains("scheduled_cancels:"),
+        "scheduled_cancels must render under the capacity-only heading, got:\n{rendered}"
+    );
+    assert!(
+        !rendered[unbounded_start..signal_start].contains("scheduled_cancels:"),
+        "scheduled_cancels must not render under the unbounded heading, got:\n{rendered}"
+    );
+    assert!(
+        report
+            .unbounded_counts()
+            .iter()
+            .all(|(name, _)| *name != "scheduled_cancel_records"),
+        "a capacity-bounded count must not enter the unbounded growth check"
+    );
 
     // The last two `collections()` entries are transient retention, one section
     // each. Their order is what the two boundary constants encode, so a cache
@@ -8722,8 +8755,7 @@ async fn a_terminal_session_ends_the_wait_however_it_became_terminal() {
     );
 }
 
-/// A 429 clears the session and leaves everything else standing: the socket is
-/// open, the generation unchanged, `is_connected` still true. Reading it as
+/// A 429 clears the session and retires its socket: reading the session as
 /// ready would send the very traffic the server just penalised straight back
 /// down the same connection.
 #[tokio::test]
@@ -8734,8 +8766,8 @@ async fn a_rate_limited_session_is_not_a_reachable_one() {
     client.handle_stream_error(&error.as_node_ref()).await;
 
     assert!(
-        client.is_socket_connected(),
-        "the socket the rate limit arrived on is still open"
+        client.connection_shutdown_signal().is_fired(),
+        "the socket the rate limit arrived on is retired, not left answering pings"
     );
     assert!(!client.is_terminal(), "and the session is not over");
     assert_eq!(

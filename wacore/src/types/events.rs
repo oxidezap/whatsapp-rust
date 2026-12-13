@@ -1320,8 +1320,18 @@ pub enum Event {
     /// (`FULL_HISTORY_SYNC_ON_DEMAND` peer data operation).
     FullHistorySyncOnDemandResponse(FullHistorySyncOnDemandResponse),
     /// The server released the key for an incoming scheduled message.
+    ///
+    /// Duplicates are possible. The SDK does not deduplicate this event,
+    /// because it cannot tell whether handling of a first copy finished
+    /// and committed. Deduplicate on `reveal_key_id` after the revealed
+    /// message is durably stored, and drop the retained envelope only then.
     ScheduledMessageRevealed(Box<ScheduledMessageRevealed>),
     /// The server reported the outcome of publishing an outgoing scheduled message.
+    ///
+    /// Duplicates are possible, and a later event for the same reveal key
+    /// id can carry a different `status`. Treat a changed status as new
+    /// information, not a duplicate. Deduplicate on `reveal_key_id` plus
+    /// status after the outcome is durably recorded.
     ScheduledMessagePosted(ScheduledMessagePosted),
 
     /// A participant set or cleared the chat's shared theme
@@ -2311,11 +2321,13 @@ impl UnavailableType {
         }
     }
 
-    /// Bot, hosted and view-once fanouts are the three subtypes
+    /// Bot, hosted and view-once fanouts are subtypes
     /// `WAWebNonMessageDataRequestPlaceholderMessageResendUtils` excludes from
     /// placeholder-resend: the phone won't share that content with a companion,
     /// so a resend to our own device only returns empty. A plain fanout
-    /// (`Unknown`) stays recoverable.
+    /// (`Unknown`) stays recoverable through this classifier. The ACP
+    /// `sender_drop` fanout has no arm here and also reports as `Unknown`, so
+    /// callers must not treat `Unknown` alone as proof of recoverability.
     pub fn is_unrecoverable_fanout(&self) -> bool {
         matches!(self, Self::ViewOnce | Self::Hosted | Self::Bot)
     }
