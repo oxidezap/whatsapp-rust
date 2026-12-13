@@ -207,6 +207,40 @@ impl std::fmt::Debug for GroupError {
     }
 }
 
+/// Typed category for a store failure, safe to log. Backend message text
+/// never reaches the log through this. I/O errors keep their kind and OS
+/// code through [`wacore::diagnostics::ErrorSummary`].
+fn store_failure_reason(error: &wacore::store::error::StoreError) -> String {
+    use wacore::store::error::StoreError;
+
+    match error {
+        StoreError::Io(io) => format!("io {}", wacore::diagnostics::ErrorSummary(io)),
+        StoreError::Serialization(_) => "serialization".into(),
+        StoreError::Validation(_) | StoreError::InvalidMessageSecret(_) => "validation".into(),
+        StoreError::Connection(_)
+        | StoreError::Database(_)
+        | StoreError::RetriesExhausted { .. } => "database".into(),
+        StoreError::Migration(_) => "migration".into(),
+        StoreError::InvalidConfig(_) => "configuration".into(),
+        StoreError::DeviceNotFound(_) => "not found".into(),
+        _ => "storage".into(),
+    }
+}
+
+/// Typed category for a group metadata publish failure, safe to log
+/// alongside an observed JID. The raw error can carry the snapshot JID,
+/// whose legacy form embeds a creator phone number, and arbitrary backend
+/// validation text, so neither is ever formatted here.
+fn publish_failure_reason(error: &GroupMetadataStoreError) -> String {
+    match error {
+        GroupMetadataStoreError::StaleScope => "stale scope".into(),
+        GroupMetadataStoreError::Corrupt { .. } => "corrupt".into(),
+        GroupMetadataStoreError::Serialize { .. } => "serialization".into(),
+        GroupMetadataStoreError::Persist { source, .. } => store_failure_reason(source),
+        GroupMetadataStoreError::Store(source) => store_failure_reason(source),
+    }
+}
+
 /// Outcome of adding group members and optionally sharing consumer-provided
 /// group history with the successful, explicitly opted-in receivers.
 #[derive(Debug, Clone)]
@@ -1908,6 +1942,23 @@ impl GroupMetadataGuard<'_> {
         }
         self.invalidate().await;
     }
+
+    /// Publish on a best-effort basis, logging one redacted warning on
+    /// failure. Returns whether the durable publish succeeded, so proof
+    /// admission can gate on the same single attempt and warning.
+    pub(crate) async fn publish_best_effort(&self, info: Arc<GroupRoutingInfo>) -> bool {
+        match self.publish_scoped(info, None).await {
+            Ok(()) => true,
+            Err(error) => {
+                log::warn!(
+                    "Failed to publish group metadata for {}: {}",
+                    self.jid.observe(),
+                    publish_failure_reason(&error)
+                );
+                false
+            }
+        }
+    }
 }
 
 impl GroupMetadataGuard<'_> {
@@ -1993,9 +2044,7 @@ impl GroupMetadataGuard<'_> {
     }
 
     pub(crate) async fn publish(&self, info: Arc<GroupRoutingInfo>) {
-        if let Err(error) = self.publish_scoped(info, None).await {
-            log::warn!("Failed to publish group metadata for {}: {error}", self.jid);
-        }
+        self.publish_best_effort(info).await;
     }
 
     pub(crate) async fn publish_scoped(
@@ -2340,16 +2389,10 @@ impl<'a> Groups<'a> {
                     (query_notice_seq != 0).then(|| (query_notice_seq, Arc::downgrade(&info)));
                 match proof {
                     Some((seq, snapshot)) => {
-                        if metadata
-                            .publish_scoped(Arc::clone(&info), None)
-                            .await
-                            .is_ok()
-                        {
+                        if metadata.publish_best_effort(Arc::clone(&info)).await {
                             self.client
                                 .group_metadata_inflight
                                 .record_group_server_refresh(jid, seq, snapshot);
-                        } else {
-                            log::warn!("Failed to publish group metadata for {}", jid.observe());
                         }
                     }
                     None => metadata.publish(Arc::clone(&info)).await,
@@ -5679,6 +5722,52 @@ mod tests {
         }
         registry.finish_groups_dirty(third);
         assert!(registry.lock_inner().is_none());
+    }
+
+    #[test]
+    fn publish_failure_reason_keeps_categories_without_raw_text() {
+        use wacore::store::error::StoreError;
+
+        let jid: Jid = "15550009999@s.whatsapp.net".parse().unwrap();
+        let validation = GroupMetadataStoreError::Persist {
+            jid: jid.clone(),
+            source: StoreError::Validation("synthetic backend secret 15550009999".into()),
+        };
+        let reason = publish_failure_reason(&validation);
+        assert_eq!(reason, "validation");
+        assert!(!reason.contains("15550009999"), "{reason}");
+        assert!(!reason.contains("synthetic backend secret"), "{reason}");
+
+        let io = GroupMetadataStoreError::Persist {
+            jid: jid.clone(),
+            source: StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "synthetic backend secret",
+            )),
+        };
+        let reason = publish_failure_reason(&io);
+        assert!(reason.contains("PermissionDenied"), "{reason}");
+        assert!(!reason.contains("synthetic backend secret"), "{reason}");
+
+        let database = GroupMetadataStoreError::Persist {
+            jid: jid.clone(),
+            source: StoreError::Database(Box::new(std::io::Error::other(
+                "synthetic backend secret",
+            ))),
+        };
+        let reason = publish_failure_reason(&database);
+        assert_eq!(reason, "database");
+        assert!(!reason.contains("synthetic backend secret"), "{reason}");
+
+        let serialize_source =
+            serde_json::from_slice::<serde_json::Value>(b"not json").unwrap_err();
+        let serialize = GroupMetadataStoreError::Serialize {
+            jid: jid.clone(),
+            source: serialize_source,
+        };
+        let reason = publish_failure_reason(&serialize);
+        assert_eq!(reason, "serialization");
+        assert!(!reason.contains("15550009999"), "{reason}");
     }
 
     #[test]
