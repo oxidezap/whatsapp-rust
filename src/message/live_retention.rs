@@ -1336,4 +1336,48 @@ mod tests {
         assert!(scope.defer());
         assert!(producer.finish());
     }
+
+    #[test]
+    fn retain_fresh_message_arc_without_charge_matches_after_assignment() {
+        let retention = LiveRetention::default();
+        let info = Arc::new(MessageInfo::default());
+        let producer = StanzaOrigin::new();
+        let admission = retention
+            .reserve_with_info(producer, 4096, 2, &info)
+            .unwrap();
+        let origin = super::super::raw_pending::DeliveryOrigin {
+            stanza: producer,
+            position: 0,
+        };
+        let mut retained_message = waproto::whatsapp::Message::default();
+        retained_message.conversation = Some("alias".into());
+        let mut retained = PendingDelivery::from(
+            wacore::types::events::InboundMessage::builder()
+                .info(Arc::clone(&info))
+                .message(Arc::new(retained_message))
+                .build(),
+        );
+        retained.origin = Some(origin);
+        let mut alias = retained.clone();
+        alias.item.message = Arc::new((*retained.message).clone());
+        assert!(!Arc::ptr_eq(&retained.message, &alias.message));
+        assert!(alias.retention.is_none());
+        retention.retain(&mut retained).unwrap();
+        // Rechecking entries after retain assigns the charge is what matches this fresh Arc.
+        retention.retain(&mut alias).unwrap();
+        assert!(
+            alias.retention.as_ref().is_some_and(|charge| {
+                Arc::ptr_eq(charge, retained.retention.as_ref().unwrap())
+            })
+        );
+        assert_eq!(lock(&retention.state).reservations.len(), 1);
+        assert_eq!(lock(&retention.state).reservations[0].entries.len(), 1);
+        retention.stored(std::slice::from_ref(&alias));
+        drop(admission);
+        drop(retained);
+        drop(alias);
+        assert!(lock(&retention.state).reservations.is_empty());
+        assert_eq!(lock(&retention.budget).bytes, 0);
+        assert_eq!(lock(&retention.budget).admissions, 0);
+    }
 }
