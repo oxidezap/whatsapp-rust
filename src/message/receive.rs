@@ -282,6 +282,21 @@ impl std::fmt::Debug for PlaintextHandleError {
     }
 }
 
+/// Values of the `<unavailable>` `type` attribute that WA Web's parser
+/// flags separately. `sender_drop` is the ACP fanout. It stays internal
+/// because the public `UnavailableType` event payload has no ACP arm, so a
+/// `sender_drop` stub still reports as `Unknown` there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, wacore::WireEnum)]
+enum UnavailableFanoutAttr {
+    #[wire_default]
+    #[wire = "unknown"]
+    Unknown,
+    #[wire = "view_once"]
+    ViewOnce,
+    #[wire = "sender_drop"]
+    SenderDrop,
+}
+
 impl Client {
     async fn preseed_sender_retry_count(&self, info: &MessageInfo, sender_count: u8) {
         if sender_count == 0 {
@@ -795,40 +810,48 @@ impl Client {
         if let Some(unavailable) = unavailable_node
             && all_enc_nodes.is_empty()
         {
-            // WA Web never placeholder-resends bot, hosted or view-once
-            // <unavailable> fanouts (WAWebNonMessageDataRequestPlaceholderMessageResendUtils
-            // skips those subtypes). The phone won't share that content with a
-            // companion, so a resend to our own device only comes back empty and
-            // surfaces a spurious "Finished syncing" notification for each one.
-            // Detect the three the way WA Web's parser does (bot via a <bot>
-            // child, hosted via the `hosted` attr, view-once via the `type`
-            // attr) and skip the PDO for them, still dispatching the event and
-            // acking. A plain fanout (Unknown) stays recoverable via PDO.
+            // WA Web skips placeholder resend for bot, hosted, view-once and
+            // ACP fanouts, because the phone will not share that content with
+            // a companion. Detect them as its parser does and ack directly,
+            // still dispatching the event. Sender_drop has no public event
+            // arm, so it reports as Unknown. A plain fanout stays recoverable.
             let is_bot = nr.get_optional_child("bot").is_some();
             // `hosted` is a wire boolean (server sends "true"/"1"), so coerce it
             // instead of matching one spelling and misclassifying the rest.
             let is_hosted = unavailable.attrs().optional_bool("hosted");
-            let is_view_once = unavailable.get_attr("type").map(|v| v.as_str()).as_deref()
-                == Some(crate::types::events::UnavailableType::ViewOnce.as_str());
+            let unavailable_attr = unavailable
+                .get_attr("type")
+                .map(|v| v.as_str())
+                .as_deref()
+                .and_then(|value| UnavailableFanoutAttr::try_from(value).ok())
+                .unwrap_or_default();
+            let is_view_once = unavailable_attr == UnavailableFanoutAttr::ViewOnce;
+            let is_sender_drop = unavailable_attr == UnavailableFanoutAttr::SenderDrop;
             let unavailable_type = crate::types::events::UnavailableType::from_fanout_flags(
                 is_bot,
                 is_hosted,
                 is_view_once,
             );
-            let unrecoverable = unavailable_type.is_unrecoverable_fanout();
+            // WA Web ranks ACP after bot, hosted and view_once. A bot or
+            // hosted marker already makes the subtype unrecoverable, and one
+            // `type` attr cannot be both view_once and sender_drop, so this
+            // OR keeps that precedence for the event type above.
+            let unrecoverable = unavailable_type.is_unrecoverable_fanout() || is_sender_drop;
 
             if unrecoverable {
                 log::info!(
-                    "[msg:{}] Message has unrecoverable <unavailable> child (type: {:?}); \
+                    "[msg:{}] Message has unrecoverable <unavailable> child (type: {:?}, attr: {:?}); \
                      skipping futile PDO placeholder-resend and acking directly",
                     ObservedId::new(info.id.as_str()),
                     unavailable_type,
+                    unavailable_attr,
                 );
             } else {
                 log::info!(
-                    "[msg:{}] Message has <unavailable> child (type: {:?}), requesting from phone via PDO",
+                    "[msg:{}] Message has <unavailable> child (type: {:?}, attr: {:?}), requesting from phone via PDO",
                     ObservedId::new(info.id.as_str()),
                     unavailable_type,
+                    unavailable_attr,
                 );
             }
 
