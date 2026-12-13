@@ -1504,9 +1504,15 @@ impl GroupMetadataGuard<'_> {
     pub(crate) async fn current_or_persisted(
         &self,
     ) -> Result<Option<Arc<GroupRoutingInfo>>, GroupMetadataStoreError> {
-        if let Some(info) = self.client.get_group_cache().get(self.jid).await {
+        if let Some(info) = self.current().await {
             return Ok(Some(info));
         }
+        self.persisted().await
+    }
+
+    /// Load the persisted snapshot only, without consulting L1. Callers that
+    /// patch from disk alone use this to tell a warm source from a cold one.
+    async fn persisted(&self) -> Result<Option<Arc<GroupRoutingInfo>>, GroupMetadataStoreError> {
         // Patching a blob an invalidation meant to drop and publishing the
         // result would resurrect it and clear the mark; treat it as absent.
         if undeleted_blob::contains(self.client, self.jid) {
@@ -1562,6 +1568,43 @@ impl GroupMetadataGuard<'_> {
         }
     }
 
+    fn serialize(info: &GroupRoutingInfo, jid: &Jid) -> Result<Vec<u8>, GroupMetadataStoreError> {
+        serde_json::to_vec(info).map_err(|error| GroupMetadataStoreError::Serialize {
+            jid: jid.clone(),
+            source: error,
+        })
+    }
+
+    async fn put_blob(&self, blob: &[u8]) -> Result<(), GroupMetadataStoreError> {
+        let res = self
+            .client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&self.jid.to_string(), blob)
+            .await;
+        if res.is_ok() {
+            undeleted_blob::forget(self.client, self.jid);
+        }
+        res.map_err(|error| GroupMetadataStoreError::Persist {
+            jid: self.jid.clone(),
+            source: error,
+        })
+    }
+
+    /// Persist without installing the snapshot in L1. A roster patched from
+    /// a disk-only snapshot stays uncached, so the next routing read sends
+    /// its phash and validates it before trusting it.
+    async fn persist_only(&self, info: &GroupRoutingInfo) -> Result<(), GroupMetadataStoreError> {
+        let blob = Self::serialize(info, self.jid)?;
+        self.put_blob(&blob).await
+    }
+
+    /// Mark the persisted blob unusable after a failed write left it stale
+    /// behind a newer roster. The next durable replacement clears the mark.
+    fn mark_blob_unusable(&self) {
+        undeleted_blob::remember(self.client, self.jid);
+    }
+
     pub(crate) async fn publish_scoped(
         &self,
         info: Arc<GroupRoutingInfo>,
@@ -1570,32 +1613,14 @@ impl GroupMetadataGuard<'_> {
         if scope.is_some_and(|scope| !scope.is_current(self.client)) {
             return Err(GroupMetadataStoreError::StaleScope);
         }
-        let jid = self.jid.to_string();
-        let blob = serde_json::to_vec(info.as_ref()).map_err(|error| {
-            GroupMetadataStoreError::Serialize {
-                jid: self.jid.clone(),
-                source: error,
-            }
-        })?;
-
-        let res = self
-            .client
-            .persistence_manager
-            .backend()
-            .put_group_metadata(&jid, &blob)
-            .await;
-        if res.is_ok() {
-            undeleted_blob::forget(self.client, self.jid);
-        }
+        let blob = Self::serialize(&info, self.jid)?;
+        let res = self.put_blob(&blob).await;
 
         // Once storage starts, finish cache publication under the same lock.
         // Retirement cannot undo a storage commit.
         self.cache(info).await;
 
-        res.map_err(|error| GroupMetadataStoreError::Persist {
-            jid: self.jid.clone(),
-            source: error,
-        })
+        res
     }
 
     /// Drop this group's snapshot, in memory and on disk.
@@ -2325,8 +2350,16 @@ impl<'a> Groups<'a> {
         let result = self.client.execute(iq).await?;
         if result.iter().any(|r| r.is_ok()) {
             let metadata = self.client.lock_group_metadata(jid).await;
-            match metadata.current_or_persisted().await {
-                Ok(Some(info)) => {
+            let loaded: Result<Option<(Arc<GroupRoutingInfo>, bool)>, GroupMetadataStoreError> =
+                match metadata.current().await {
+                    Some(info) => Ok(Some((info, true))),
+                    None => metadata
+                        .persisted()
+                        .await
+                        .map(|info| info.map(|info| (info, false))),
+                };
+            match loaded {
+                Ok(Some((info, warm))) => {
                     // The response parser accepts any parseable JID namespace and
                     // `add_participants` trusts its pairs, so a snapshot whose mode
                     // predates a namespace migration would patch into a mixed
@@ -2353,7 +2386,25 @@ impl<'a> Groups<'a> {
                                 .filter(|r| r.is_ok())
                                 .map(|r| (&r.jid, r.phone_number.as_ref())),
                         );
-                        metadata.publish(Arc::new(info)).await;
+                        // A disk-only source stays out of L1 until the next
+                        // routing read validates its phash. A warm source
+                        // publishes as before. Either write failing leaves
+                        // the old blob stale behind the accepted result, so
+                        // mark it unusable instead of letting it patch or
+                        // supply a phash after eviction.
+                        let write_result = if warm {
+                            metadata.publish_scoped(Arc::new(info), None).await
+                        } else {
+                            metadata.persist_only(&info).await
+                        };
+                        if write_result.is_err() {
+                            log::warn!(
+                                "Failed to persist group metadata for addition to {}: \
+                                 marking the persisted blob unusable",
+                                jid.observe()
+                            );
+                            metadata.mark_blob_unusable();
+                        }
                     } else {
                         log::warn!(
                             "Skipping in-place addition for {}: accepted participants \
@@ -2370,8 +2421,12 @@ impl<'a> Groups<'a> {
                         jid.observe()
                     );
                 }
-                Err(e) => {
-                    log::warn!("Failed to read group metadata for addition: {e}");
+                Err(_) => {
+                    log::warn!(
+                        "Failed to read group metadata for addition to {}: \
+                         invalidating the snapshot",
+                        jid.observe()
+                    );
                     metadata.invalidate().await;
                 }
             }
@@ -4906,6 +4961,7 @@ mod tests {
         Corrupt,
         FailedRead,
         FailedWrite,
+        WarmFailedWrite,
     }
 
     #[derive(Clone, Copy)]
@@ -4934,6 +4990,7 @@ mod tests {
         result: Vec<ParticipantChangeResponse>,
         persisted: Option<GroupRoutingInfo>,
         cached: Option<GroupRoutingInfo>,
+        tombstoned: bool,
     }
 
     fn voluntary_responded(
@@ -4945,18 +5002,77 @@ mod tests {
         }
     }
 
+    /// Answer the add IQ at `frame_index` with `(jid, phone_number, error)`
+    /// entries and return the public API result.
+    async fn add_participants_roundtrip(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        group: &Jid,
+        requested: &[Jid],
+        responded: &[(Jid, Option<Jid>, Option<&str>)],
+        frame_index: usize,
+    ) -> Vec<ParticipantChangeResponse> {
+        use wacore_binary::builder::NodeBuilder;
+
+        let adding = tokio::spawn({
+            let client = Arc::clone(client);
+            let group = group.clone();
+            let requested = requested.to_vec();
+            async move { client.groups().add_participants(group, &requested).await }
+        });
+        let sent_frame = crate::test_utils::decode_sent_iq(transport, frame_index).await;
+        let sent_frame = sent_frame.get();
+        assert_eq!(
+            sent_frame.attrs().optional_string("xmlns").as_deref(),
+            Some("w:g2"),
+            "frame {frame_index} should be the add-participants IQ"
+        );
+        assert!(sent_frame.get_optional_child("add").is_some());
+        let id = sent_frame
+            .attrs()
+            .optional_string("id")
+            .expect("iq id")
+            .into_owned();
+        let entries = responded
+            .iter()
+            .map(|(jid, phone_number, error)| {
+                let mut node = NodeBuilder::new("participant").attr("jid", jid);
+                if let Some(phone_number) = phone_number {
+                    node = node.attr("phone_number", phone_number);
+                }
+                if let Some(error) = error {
+                    node = node.attr("error", *error);
+                }
+                node.build()
+            })
+            .collect::<Vec<_>>();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", &id)
+            .attr("from", group)
+            .children([NodeBuilder::new("add").children(entries).build()])
+            .build();
+        crate::test_utils::answer_iq(client, &id, &response).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), adding)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+    }
+
     /// Seed one group per the case, run the public add over the mock IQ
     /// transport, and capture the result with both snapshots.
     async fn run_voluntary_add(case: &VoluntaryAddCase, group: &Jid) -> VoluntaryAddOutcome {
         use crate::store::release::tests::ProbeBackend;
         use std::sync::atomic::{AtomicBool, Ordering};
-        use wacore_binary::builder::NodeBuilder;
 
         let (seed, mode, _, initial, requested, _) = case;
         let responded = voluntary_responded(case);
         let probing = matches!(
             *seed,
-            VoluntaryAddSeed::FailedRead | VoluntaryAddSeed::FailedWrite
+            VoluntaryAddSeed::FailedRead
+                | VoluntaryAddSeed::FailedWrite
+                | VoluntaryAddSeed::WarmFailedWrite
         );
         let failing = Arc::new(AtomicBool::new(matches!(
             *seed,
@@ -4988,7 +5104,10 @@ mod tests {
                 .await
                 .unwrap();
         }
-        if matches!(*seed, VoluntaryAddSeed::Warm) {
+        if matches!(
+            *seed,
+            VoluntaryAddSeed::Warm | VoluntaryAddSeed::WarmFailedWrite
+        ) {
             client
                 .get_group_cache()
                 .insert(
@@ -5000,53 +5119,15 @@ mod tests {
         if matches!(*seed, VoluntaryAddSeed::Tombstone) {
             undeleted_blob::remember(&client, group);
         }
-        if matches!(*seed, VoluntaryAddSeed::FailedWrite) {
+        if matches!(
+            *seed,
+            VoluntaryAddSeed::FailedWrite | VoluntaryAddSeed::WarmFailedWrite
+        ) {
             failing.store(true, Ordering::Relaxed);
         }
 
-        let adding = tokio::spawn({
-            let client = Arc::clone(&client);
-            let group = group.clone();
-            let requested = requested.clone();
-            async move { client.groups().add_participants(group, &requested).await }
-        });
-        let sent_frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
-        let sent_frame = sent_frame.get();
-        assert_eq!(
-            sent_frame.attrs().optional_string("xmlns").as_deref(),
-            Some("w:g2")
-        );
-        assert!(sent_frame.get_optional_child("add").is_some());
-        let id = sent_frame
-            .attrs()
-            .optional_string("id")
-            .expect("iq id")
-            .into_owned();
-        let entries = responded
-            .iter()
-            .map(|(jid, phone_number, error)| {
-                let mut node = NodeBuilder::new("participant").attr("jid", jid);
-                if let Some(phone_number) = phone_number {
-                    node = node.attr("phone_number", phone_number);
-                }
-                if let Some(error) = error {
-                    node = node.attr("error", *error);
-                }
-                node.build()
-            })
-            .collect::<Vec<_>>();
-        let response = NodeBuilder::new("iq")
-            .attr("type", "result")
-            .attr("id", &id)
-            .attr("from", group)
-            .children([NodeBuilder::new("add").children(entries).build()])
-            .build();
-        crate::test_utils::answer_iq(&client, &id, &response).await;
-        let result = tokio::time::timeout(std::time::Duration::from_secs(5), adding)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+        let result =
+            add_participants_roundtrip(&client, &transport, group, requested, &responded, 0).await;
 
         if probing {
             failing.store(false, Ordering::Relaxed);
@@ -5058,8 +5139,8 @@ mod tests {
         let persisted = persisted_raw
             .as_deref()
             .map(|blob| serde_json::from_slice(blob).expect("persisted blob must parse after add"));
+        let tombstoned = undeleted_blob::contains(&client, group);
         if matches!(*seed, VoluntaryAddSeed::Tombstone) {
-            assert!(undeleted_blob::contains(&client, group));
             undeleted_blob::forget(&client, group);
         }
         let cached = client
@@ -5073,11 +5154,12 @@ mod tests {
             result,
             persisted,
             cached,
+            tombstoned,
         }
     }
 
     fn assert_voluntary_case(case: &VoluntaryAddCase, outcome: &VoluntaryAddOutcome) {
-        let (_, _, expect, initial, _, _) = case;
+        let (seed, _, expect, initial, _, _) = case;
         let responded = voluntary_responded(case);
         assert_eq!(outcome.result.len(), responded.len());
         for (result, (jid, _, error)) in outcome.result.iter().zip(&responded) {
@@ -5091,12 +5173,27 @@ mod tests {
                 patched.push(jid.clone());
             }
         }
+        // Only a warm source publishes to L1. A cold source patches disk
+        // only, so the next routing read validates before trusting it.
+        let warm_source = matches!(
+            *seed,
+            VoluntaryAddSeed::Warm | VoluntaryAddSeed::WarmFailedWrite
+        );
+        let cached_patched = warm_source.then_some(patched.clone());
         let (persisted, cached) = match *expect {
-            VoluntaryAddExpect::Patched => (Some(patched.clone()), Some(patched)),
+            VoluntaryAddExpect::Patched => (Some(patched), cached_patched),
             VoluntaryAddExpect::NoSnapshot => (None, None),
             VoluntaryAddExpect::KeptInitial => (Some(initial.clone()), None),
-            VoluntaryAddExpect::FailedWrite => (Some(initial.clone()), Some(patched)),
+            VoluntaryAddExpect::FailedWrite => (Some(initial.clone()), cached_patched),
         };
+        if matches!(
+            *seed,
+            VoluntaryAddSeed::Tombstone
+                | VoluntaryAddSeed::FailedWrite
+                | VoluntaryAddSeed::WarmFailedWrite
+        ) {
+            assert!(outcome.tombstoned);
+        }
         assert_eq!(
             outcome.persisted.as_ref().map(|info| &info.participants),
             persisted.as_ref()
@@ -5120,56 +5217,109 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voluntary_add_on_cold_cache_patches_persisted_roster() {
-        let group: Jid = "120363000000000981@g.us".parse().unwrap();
+    async fn voluntary_add_on_cold_cache_validates_on_first_routing_read() {
+        use wacore_binary::builder::NodeBuilder;
+
         let p1 = Jid::pn("15555550101");
         let p2 = Jid::pn("15555550102");
-        let case: VoluntaryAddCase = (
-            VoluntaryAddSeed::Cold,
-            AddressingMode::Pn,
-            VoluntaryAddExpect::Patched,
-            vec![p1.clone()],
-            vec![p2.clone()],
-            None,
-        );
-        let outcome = run_voluntary_add(&case, &group).await;
-        assert_voluntary_case(&case, &outcome);
-
-        // The patch publishes to L1, so the next ordinary routing read is a
-        // warm hit and sends no group query at all.
-        let info = outcome.client.groups().routing_info(&group).await.unwrap();
-        assert_eq!(info.participants, vec![p1.clone(), p2.clone()]);
-        assert_eq!(outcome.transport.sent().len(), 1);
-
-        // After an L1 eviction (the restart shape), one conditional query
-        // carrying the patched roster phash is required and sufficient. An
-        // unconditional full fetch would carry no phash.
-        outcome.client.get_group_cache().invalidate(&group).await;
-        let query = {
-            let client = Arc::clone(&outcome.client);
-            let group = group.clone();
-            tokio::spawn(async move { client.groups().routing_info(&group).await })
-        };
-        let id = pending_group_query(&outcome.transport, 1).await;
-        let sent = crate::test_utils::decode_sent_iq(&outcome.transport, 1).await;
-        assert_eq!(
-            sent.get()
-                .get_optional_child("query")
-                .unwrap()
-                .attrs()
-                .optional_string("phash")
-                .as_deref(),
-            Some(
-                wacore::messages::MessageUtils::participant_list_hash(&[p1.clone(), p2.clone()])
-                    .unwrap()
-                    .as_str()
+        let departed = Jid::pn("15555550109");
+        // The persisted roster lags the server in both rows. The first still
+        // lists a departed user, so the conditional answer is a full group.
+        // The second only lacks the new participant, so it answers
+        // not-modified against the patched phash.
+        let scenarios: Vec<(Vec<Jid>, Option<Vec<Jid>>)> = vec![
+            (
+                vec![p1.clone(), departed],
+                Some(vec![p1.clone(), p2.clone()]),
             ),
-            "the cold routing read must send the phash of the patched roster"
-        );
-        crate::test_utils::answer_iq(&outcome.client, &id, &iq_result(&id, &group)).await;
-        let info = query.await.unwrap().unwrap();
-        assert_eq!(info.participants, vec![p1, p2]);
-        assert_eq!(outcome.transport.sent().len(), 2);
+            (vec![p1.clone()], None),
+        ];
+        for (index, (initial, full_answer)) in scenarios.into_iter().enumerate() {
+            let group: Jid = format!("120363000000000{:03}@g.us", 981 + index)
+                .parse()
+                .unwrap();
+            let mut patched = initial.clone();
+            patched.push(p2.clone());
+            let case: VoluntaryAddCase = (
+                VoluntaryAddSeed::Cold,
+                AddressingMode::Pn,
+                VoluntaryAddExpect::Patched,
+                initial,
+                vec![p2.clone()],
+                None,
+            );
+            let outcome = run_voluntary_add(&case, &group).await;
+            assert_voluntary_case(&case, &outcome);
+
+            // No L1 eviction: the first routing read after the cold add must
+            // validate the patched persisted roster with a conditional query
+            // carrying the patched phash before any roster is trusted.
+            let query = {
+                let client = Arc::clone(&outcome.client);
+                let group = group.clone();
+                tokio::spawn(async move { client.groups().routing_info(&group).await })
+            };
+            let id = pending_group_query(&outcome.transport, 1).await;
+            let sent = crate::test_utils::decode_sent_iq(&outcome.transport, 1).await;
+            assert_eq!(
+                sent.get()
+                    .get_optional_child("query")
+                    .unwrap()
+                    .attrs()
+                    .optional_string("phash")
+                    .as_deref(),
+                Some(
+                    wacore::messages::MessageUtils::participant_list_hash(&patched)
+                        .unwrap()
+                        .as_str()
+                ),
+                "the first routing read must send the patched roster phash"
+            );
+            let expected = if let Some(roster) = &full_answer {
+                let response = NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .attr("id", &id)
+                    .attr("from", &group)
+                    .children([NodeBuilder::new("group")
+                        .attr("id", group.to_string())
+                        .attr("subject", "Test Group")
+                        .attr("addressing_mode", "pn")
+                        .children(
+                            roster
+                                .iter()
+                                .map(|jid| NodeBuilder::new("participant").attr("jid", jid).build())
+                                .collect::<Vec<_>>(),
+                        )
+                        .build()])
+                    .build();
+                crate::test_utils::answer_iq(&outcome.client, &id, &response).await;
+                roster.clone()
+            } else {
+                crate::test_utils::answer_iq(&outcome.client, &id, &iq_result(&id, &group)).await;
+                patched.clone()
+            };
+            let info = query.await.unwrap().unwrap();
+            assert_eq!(info.participants, expected);
+            let blob = outcome
+                .client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&group.to_string())
+                .await
+                .unwrap()
+                .unwrap();
+            let persisted: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
+            assert_eq!(persisted.participants, expected);
+            assert_eq!(outcome.transport.sent().len(), 2);
+
+            let warm = outcome.client.groups().routing_info(&group).await.unwrap();
+            assert_eq!(warm.participants, expected);
+            assert_eq!(
+                outcome.transport.sent().len(),
+                2,
+                "the validated roster is warm and sends no further query"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5180,8 +5330,9 @@ mod tests {
 
         let p1 = Jid::pn("15555550101");
         let p2 = Jid::pn("15555550102");
-        // One PN add against every seed. The failed write keeps the old blob
-        // while caching the new roster. Expectations derive in the assert.
+        // One PN add against every seed. A failed write keeps the old blob,
+        // marks it unusable, and leaves a cold source cold while a warm
+        // source retains its patched roster. Expectations derive in assert.
         let seeds = [
             (Warm, Patched),
             (Absent, NoSnapshot),
@@ -5189,6 +5340,7 @@ mod tests {
             (Corrupt, NoSnapshot),
             (FailedRead, NoSnapshot),
             (VoluntaryAddSeed::FailedWrite, FailedWrite),
+            (VoluntaryAddSeed::WarmFailedWrite, FailedWrite),
         ];
         for (index, (seed, expect)) in seeds.into_iter().enumerate() {
             let initial = if matches!(seed, Absent) {
@@ -5200,7 +5352,23 @@ mod tests {
             let group: Jid = format!("120363000000000{:03}@g.us", 960 + index)
                 .parse()
                 .unwrap();
-            assert_voluntary_case(&case, &run_voluntary_add(&case, &group).await);
+            let outcome = run_voluntary_add(&case, &group).await;
+            assert_voluntary_case(&case, &outcome);
+            if matches!(seed, Warm | VoluntaryAddSeed::WarmFailedWrite) {
+                let info = outcome.client.groups().routing_info(&group).await.unwrap();
+                assert_eq!(info.participants, vec![p1.clone(), p2.clone()]);
+                assert_eq!(
+                    outcome.transport.sent().len(),
+                    1,
+                    "the warm routing read sends no query"
+                );
+            }
+            if matches!(
+                seed,
+                VoluntaryAddSeed::FailedWrite | VoluntaryAddSeed::WarmFailedWrite
+            ) {
+                undeleted_blob::forget(&outcome.client, &group);
+            }
         }
 
         let l1 = Jid::lid("100000000000201");
@@ -5217,7 +5385,7 @@ mod tests {
                 (l3, Some(Jid::pn("15555550203")), Some("403")),
             ]),
         );
-        let group: Jid = "120363000000000966@g.us".parse().unwrap();
+        let group: Jid = "120363000000000967@g.us".parse().unwrap();
         assert_voluntary_case(&partial, &run_voluntary_add(&partial, &group).await);
 
         let rejected: VoluntaryAddCase = (
@@ -5228,8 +5396,115 @@ mod tests {
             vec![p2.clone()],
             Some(vec![(p2, None, Some("403"))]),
         );
-        let group: Jid = "120363000000000967@g.us".parse().unwrap();
+        let group: Jid = "120363000000000968@g.us".parse().unwrap();
         assert_voluntary_case(&rejected, &run_voluntary_add(&rejected, &group).await);
+    }
+
+    #[tokio::test]
+    async fn voluntary_add_failed_write_marks_blob_until_routing_replaces_it() {
+        use wacore_binary::builder::NodeBuilder;
+
+        let group: Jid = "120363000000000983@g.us".parse().unwrap();
+        let a = Jid::pn("15555550301");
+        let b = Jid::pn("15555550302");
+        let c = Jid::pn("15555550303");
+        let first: VoluntaryAddCase = (
+            VoluntaryAddSeed::WarmFailedWrite,
+            AddressingMode::Pn,
+            VoluntaryAddExpect::FailedWrite,
+            vec![a.clone()],
+            vec![b.clone()],
+            None,
+        );
+        let outcome = run_voluntary_add(&first, &group).await;
+        assert_voluntary_case(&first, &outcome);
+        assert!(outcome.tombstoned);
+
+        // Evict L1 only. The failed write disabled in the runner, so the
+        // next accepted add runs against a marked stale blob and must not
+        // patch it.
+        outcome.client.get_group_cache().invalidate(&group).await;
+        let second = add_participants_roundtrip(
+            &outcome.client,
+            &outcome.transport,
+            &group,
+            std::slice::from_ref(&c),
+            &[(c.clone(), None, None)],
+            1,
+        )
+        .await;
+        assert!(second.iter().all(|result| result.is_ok()));
+        let blob = outcome
+            .client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        let persisted: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
+        assert_eq!(persisted.participants, vec![a.clone()]);
+        assert!(outcome.client.get_group_cache().get(&group).await.is_none());
+        assert!(undeleted_blob::contains(&outcome.client, &group));
+
+        // The next routing read sends no phash from the marked blob. The
+        // authoritative reply holding both added participants replaces the
+        // persisted roster and clears the mark on durable replacement.
+        let query = {
+            let client = Arc::clone(&outcome.client);
+            let group = group.clone();
+            tokio::spawn(async move { client.groups().routing_info(&group).await })
+        };
+        let id = pending_group_query(&outcome.transport, 2).await;
+        let sent = crate::test_utils::decode_sent_iq(&outcome.transport, 2).await;
+        assert!(
+            sent.get()
+                .get_optional_child("query")
+                .unwrap()
+                .attrs()
+                .optional_string("phash")
+                .is_none(),
+            "a marked stale blob must not supply the routing phash"
+        );
+        let roster = vec![a.clone(), b.clone(), c.clone()];
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", &id)
+            .attr("from", &group)
+            .children([NodeBuilder::new("group")
+                .attr("id", group.to_string())
+                .attr("subject", "Test Group")
+                .attr("addressing_mode", "pn")
+                .children(
+                    roster
+                        .iter()
+                        .map(|jid| NodeBuilder::new("participant").attr("jid", jid).build())
+                        .collect::<Vec<_>>(),
+                )
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&outcome.client, &id, &response).await;
+        let info = query.await.unwrap().unwrap();
+        assert_eq!(info.participants, roster);
+        let blob = outcome
+            .client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        let persisted: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
+        assert_eq!(persisted.participants, roster);
+        assert!(
+            !undeleted_blob::contains(&outcome.client, &group),
+            "the durable replacement clears the mark"
+        );
+        assert_eq!(outcome.transport.sent().len(), 3);
+
+        let warm = outcome.client.groups().routing_info(&group).await.unwrap();
+        assert_eq!(warm.participants, roster);
+        assert_eq!(outcome.transport.sent().len(), 3);
     }
 
     #[tokio::test]
