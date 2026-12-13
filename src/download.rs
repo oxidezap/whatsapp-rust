@@ -3,7 +3,9 @@ use crate::http::{
     HTTP_STATUS_GONE, HTTP_STATUS_NOT_FOUND, HTTP_STATUS_OK, HTTP_STATUS_REDIRECTION_START,
     HTTP_STATUS_UNAUTHORIZED, HttpClient, HttpStatusError,
 };
-use crate::mediaconn::{MEDIA_AUTH_REFRESH_RETRY_ATTEMPTS, MediaConn, is_media_auth_error};
+use crate::mediaconn::{
+    MEDIA_AUTH_REFRESH_RETRY_ATTEMPTS, MediaConn, is_media_auth_error, is_media_throttle_status,
+};
 #[cfg(test)]
 use anyhow::Result;
 use smallvec::SmallVec;
@@ -580,9 +582,9 @@ impl DownloadRequestError {
         ))
     }
 
-    /// A status this path does not act on itself (429, 5xx, …). Still carries
-    /// the status: the retry loop ignoring it does not mean the caller will,
-    /// and "back off" and "upstream is broken" are its calls to make.
+    /// A status with no dedicated arm here. Still carries the status: the
+    /// caller decides what to do next, and the retry loop stops at once for
+    /// a throttle status (429, 507) instead of asking the next host.
     fn refused_status(status_code: u16) -> Self {
         Self::Other(Self::refused(
             status_code,
@@ -677,6 +679,16 @@ impl DownloadRequestError {
 
     fn is_not_found(&self) -> bool {
         matches!(self, Self::NotFound(_))
+    }
+
+    /// Throttle statuses arrive as `Other` from `validate_download_status`,
+    /// the only constructor that wraps a status without a dedicated arm.
+    /// They are terminal for the retry loops: the next host would only
+    /// repeat the same refusal.
+    fn is_throttle(&self) -> bool {
+        matches!(self, Self::Other(err)
+            if crate::error::ErrorChainExt::http_status(err.as_ref())
+                .is_some_and(is_media_throttle_status))
     }
 
     /// A download's signed reference can expire independently of upload auth.
@@ -832,7 +844,9 @@ where
                     retry_with_fresh_route = true;
                     break;
                 }
-                Err(err) if err.is_auth() || err.is_not_found() => return Err(err),
+                Err(err) if err.is_auth() || err.is_not_found() || err.is_throttle() => {
+                    return Err(err);
+                }
                 Err(err) => {
                     let err = err.into_cause();
                     // Transport error text can include the signed URL too.
@@ -998,7 +1012,7 @@ where
                     retry_with_fresh_route = true;
                     break;
                 }
-                err if err.is_auth() || err.is_not_found() => {
+                err if err.is_auth() || err.is_not_found() || err.is_throttle() => {
                     return Err(discard_failed_write(runtime, writer, err).await);
                 }
                 err => {
@@ -2860,6 +2874,15 @@ mod tests {
             validate_download_status(HTTP_STATUS_REDIRECTION_START),
             Err(DownloadRequestError::Other(_))
         ));
+        for status in [429, 507] {
+            let error = validate_download_status(status).unwrap_err();
+            assert!(error.is_throttle(), "status {status} must be terminal");
+            assert_eq!(error.into_cause().http_status(), Some(status));
+        }
+        assert!(
+            !validate_download_status(500).unwrap_err().is_throttle(),
+            "a transient status must still fail over"
+        );
     }
 
     #[test]
@@ -6893,5 +6916,94 @@ mod tests {
                 );
             }
         }
+    }
+
+    // A throttle status is terminal: WA Web asks one host, then surfaces the
+    // error. Trying the next host spends another request against the same
+    // throttle. The typed status must survive on the public error.
+    #[tokio::test]
+    async fn download_throttle_status_tries_only_one_host_in_memory() {
+        let plaintext = b"throttled payload";
+        let (params, _encrypted) = encrypted_params(plaintext);
+        for status in [429, 507] {
+            for streaming in [false, true] {
+                let http = if streaming {
+                    RoutedHttpClient::streaming(Vec::new(), (status, Vec::new()))
+                } else {
+                    RoutedHttpClient::new(Vec::new(), (status, Vec::new()))
+                };
+                let dl = downloader(http.clone(), &["cdn1.example.com", "cdn2.example.com"]);
+                let err = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    dl.download(&params, Default::default()),
+                )
+                .await
+                .expect("download must finish promptly")
+                .unwrap_err();
+                let seen = http.urls();
+                assert_eq!(
+                    seen.len(),
+                    1,
+                    "status {status} streaming={streaming} must not fail over: {seen:?}"
+                );
+                assert_eq!(err.http_status(), Some(status));
+                assert!(matches!(err, MediaDownloadError::HostsUnreachable(_)));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn download_throttle_status_tries_only_one_host_to_writer() {
+        let plaintext = b"throttled payload";
+        let (params, _encrypted) = encrypted_params(plaintext);
+        for status in [429, 507] {
+            for streaming in [false, true] {
+                let http = if streaming {
+                    RoutedHttpClient::streaming(Vec::new(), (status, Vec::new()))
+                } else {
+                    RoutedHttpClient::new(Vec::new(), (status, Vec::new()))
+                };
+                let dl = downloader(http.clone(), &["cdn1.example.com", "cdn2.example.com"]);
+                let err = tokio::time::timeout(
+                    std::time::Duration::from_secs(10),
+                    dl.download_to_writer(&params, Cursor::new(Vec::new()), Default::default()),
+                )
+                .await
+                .expect("download_to_writer must finish promptly")
+                .unwrap_err();
+                let seen = http.urls();
+                assert_eq!(
+                    seen.len(),
+                    1,
+                    "status {status} streaming={streaming} must not fail over: {seen:?}"
+                );
+                assert_eq!(err.http_status(), Some(status));
+                assert!(matches!(err, MediaDownloadError::HostsUnreachable(_)));
+            }
+        }
+    }
+
+    // Positive control: a transient status still fails over to the next host.
+    #[tokio::test]
+    async fn download_transient_status_still_fails_over_in_memory() {
+        let plaintext = b"failover payload";
+        let (params, encrypted) = encrypted_params(plaintext);
+        let http = RoutedHttpClient::new(
+            vec![("cdn1.example.com", 500, Vec::new())],
+            (200, encrypted),
+        );
+        let dl = downloader(http.clone(), &["cdn1.example.com", "cdn2.example.com"]);
+        let downloaded = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            dl.download(&params, Default::default()),
+        )
+        .await
+        .expect("download must finish promptly")
+        .expect("transient failure on the first host must fail over");
+        assert_eq!(downloaded, plaintext);
+        let seen = http.urls();
+        assert_eq!(seen.len(), 2, "expected one request per host: {seen:?}");
+        assert!(seen[0].contains("cdn1.example.com"));
+        assert!(seen[1].contains("cdn2.example.com"));
     }
 }
