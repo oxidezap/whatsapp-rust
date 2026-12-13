@@ -10,7 +10,7 @@ use crate::features::group_history::{
 use crate::features::mex::{MexError, mex_request};
 use crate::request::{IqError, RejectionStanza};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::Arc;
 use thiserror::Error;
@@ -23,12 +23,12 @@ use wacore::iq::groups::{
     BatchGetGroupInfoIq, BatchGetGroupOverviewIq, CancelMembershipRequestsIq, DemoteParticipantsIq,
     GetGroupInviteInfoIq, GetGroupInviteLinkIq, GetGroupProfilePicturesIq, GetMembershipRequestsIq,
     GetReportedGroupMessagesIq, GroupCreateIq, GroupMetadataOutcome, GroupMetadataResponse,
-    GroupParticipantResponse, GroupParticipatingOverviewIq, GroupQueryIq, LeaveGroupIq,
-    MembershipRequestActionIq, PromoteParticipantsIq, RemoveParticipantsIncludingLinkedGroupsIq,
-    RemoveParticipantsIq, ReportGroupMessagesIq, RevokeRequestCodeIq, SetAllowAdminReportsIq,
-    SetGroupAnnouncementIq, SetGroupDescriptionIq, SetGroupEphemeralIq, SetGroupHistoryIq,
-    SetGroupLockedIq, SetGroupMembershipApprovalIq, SetGroupSubjectIq, SetMemberAddModeIq,
-    SetNoFrequentlyForwardedIq, normalize_participants,
+    GroupParticipantResponse, GroupParticipatingOverviewIq, GroupParticipatingRefreshIq,
+    GroupQueryIq, LeaveGroupIq, MembershipRequestActionIq, PromoteParticipantsIq,
+    RemoveParticipantsIncludingLinkedGroupsIq, RemoveParticipantsIq, ReportGroupMessagesIq,
+    RevokeRequestCodeIq, SetAllowAdminReportsIq, SetGroupAnnouncementIq, SetGroupDescriptionIq,
+    SetGroupEphemeralIq, SetGroupHistoryIq, SetGroupLockedIq, SetGroupMembershipApprovalIq,
+    SetGroupSubjectIq, SetMemberAddModeIq, SetNoFrequentlyForwardedIq, normalize_participants,
 };
 use wacore::iq::mex_operations::update_group_property;
 use wacore::iq::props::GroupPropsSpec;
@@ -89,6 +89,82 @@ impl std::fmt::Debug for SharedGroupQueryFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(self, f)
     }
+}
+
+/// Why a participating-groups refresh did not complete. Every variant means
+/// the caller must leave the groups dirty bit set: cleaning it would tell the
+/// server this client holds rosters it does not hold.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum GroupRefreshError {
+    #[error(transparent)]
+    Iq(#[from] IqError),
+    #[error(transparent)]
+    Store(#[from] GroupMetadataStoreError),
+    #[error("group refresh incomplete: {0}")]
+    Incomplete(&'static str),
+    #[error("group refresh aborted: connection scope no longer current")]
+    StaleScope,
+}
+
+fn bulk_result_id(result: &RawBatchResult) -> Jid {
+    match result {
+        RawBatchResult::Full(info) => info.id.clone(),
+        RawBatchResult::Truncated { id, .. } => id.clone(),
+        RawBatchResult::Forbidden(id) | RawBatchResult::NotFound(id) => id.clone(),
+    }
+}
+
+/// Whether two rows for one group agree on everything publication uses:
+/// variant, roster with wire phone numbers, addressing mode, and the
+/// announcement-group flag. Anything else is a contradiction the refresh
+/// must not guess between.
+fn same_bulk_outcome(left: &RawBatchResult, right: &RawBatchResult) -> bool {
+    match (left, right) {
+        (RawBatchResult::Full(left), RawBatchResult::Full(right)) => {
+            left.addressing_mode == right.addressing_mode
+                && left.is_default_sub_group == right.is_default_sub_group
+                && left.participants.len() == right.participants.len()
+                && left
+                    .participants
+                    .iter()
+                    .zip(&right.participants)
+                    .all(|(p, q)| p.jid == q.jid && p.phone_number == q.phone_number)
+        }
+        (
+            RawBatchResult::Truncated { size: left, .. },
+            RawBatchResult::Truncated { size: right, .. },
+        ) => left == right,
+        (RawBatchResult::Forbidden(left), RawBatchResult::Forbidden(right))
+        | (RawBatchResult::NotFound(left), RawBatchResult::NotFound(right)) => left == right,
+        _ => false,
+    }
+}
+
+/// Cumulative participant-count budget for one truncated-refetch batch,
+/// matching WA Web `WAWebQueryAndUpdateGroupMetadataJob` (5e4).
+const TRUNCATED_REFETCH_PARTICIPANT_BUDGET: u32 = 50_000;
+
+/// Split truncated entries into sequential refetch batches bounded by both
+/// cumulative participant count and [`BATCH_GROUP_INFO_LIMIT`] groups.
+fn truncated_refetch_batches(truncated: Vec<(Jid, u32)>) -> Vec<Vec<Jid>> {
+    let mut batches = Vec::new();
+    let mut batch: Vec<Jid> = Vec::new();
+    let mut participants_in_batch: u32 = 0;
+    for (jid, size) in truncated {
+        if !batch.is_empty()
+            && (participants_in_batch.saturating_add(size) > TRUNCATED_REFETCH_PARTICIPANT_BUDGET
+                || batch.len() >= wacore::iq::groups::BATCH_GROUP_INFO_LIMIT)
+        {
+            batches.push(std::mem::take(&mut batch));
+            participants_in_batch = 0;
+        }
+        participants_in_batch = participants_in_batch.saturating_add(size);
+        batch.push(jid);
+    }
+    if !batch.is_empty() {
+        batches.push(batch);
+    }
+    batches
 }
 
 #[derive(thiserror::Error)]
@@ -1202,7 +1278,63 @@ pub struct Groups<'a> {
 /// group cache, whose cold path is already serialized by the per-group lock.
 #[derive(Default)]
 pub(crate) struct GroupMetadataRegistry {
-    inflight: std::sync::Mutex<HashMap<Jid, Arc<MetadataFlight>>>,
+    /// Flights and bulk state behind one mutex, allocated on first use of
+    /// either and freed when neither remains. An idle registry is one
+    /// nullable pointer, matching the pre-bulk registry's footprint class
+    /// rather than growing it.
+    inner: std::sync::Mutex<Option<Box<RegistryInner>>>,
+}
+
+#[derive(Default)]
+struct RegistryInner {
+    flights: HashMap<Jid, Arc<MetadataFlight>>,
+    bulk: Option<Box<BulkState>>,
+}
+
+/// Serialized bulk refresh state. One refresh runs at a time behind
+/// `gate`; queued refreshes each run their own query afterwards, so a
+/// newer marker never cleans off an older answer. The journal records the
+/// revision of each group's last guard-mediated change; a refresh compares
+/// against the revision checkpointed when its IQ went out.
+struct BulkState {
+    gate: Arc<async_lock::Mutex<()>>,
+    tenants: usize,
+    revision: u64,
+    changed_at: HashMap<Jid, u64>,
+}
+
+impl BulkState {
+    fn new() -> Self {
+        Self {
+            gate: Arc::new(async_lock::Mutex::new(())),
+            tenants: 0,
+            revision: 0,
+            changed_at: HashMap::new(),
+        }
+    }
+}
+
+/// One refresh's tenancy. The tenant count is incremented and retired
+/// inside the registry mutex, so the state cannot be freed under a caller
+/// that has already counted itself in.
+struct BulkRefreshGuard {
+    registry: Arc<GroupMetadataRegistry>,
+    gate: Arc<async_lock::Mutex<()>>,
+}
+
+impl Drop for BulkRefreshGuard {
+    fn drop(&mut self) {
+        let mut inner = self.registry.lock_inner();
+        if let Some(inner) = inner.as_mut()
+            && let Some(state) = inner.bulk.as_mut()
+        {
+            state.tenants = state.tenants.saturating_sub(1);
+            if state.tenants == 0 {
+                inner.bulk = None;
+            }
+        }
+        GroupMetadataRegistry::reclaim_idle(&mut inner);
+    }
 }
 
 /// The server refusal behind a group error, if that is what it was.
@@ -1379,14 +1511,21 @@ impl MetadataLease {
     /// participants just to drop the copy.
     fn finish(&self, outcome: impl FnOnce() -> FlightOutcome) {
         let publish = {
-            let mut inflight = self.registry.map();
+            let mut inner = self.registry.lock_inner();
             // Retired first, so nobody else can join; the count read after it,
             // still under the lock, therefore covers everyone who could.
-            Self::retire(&mut inflight, &self.jid, &self.flight);
-            self.flight
-                .waiters
-                .load(std::sync::atomic::Ordering::Acquire)
-                > 0
+            let publish = match inner.as_mut() {
+                Some(inner) => {
+                    Self::retire(&mut inner.flights, &self.jid, &self.flight);
+                    self.flight
+                        .waiters
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        > 0
+                }
+                None => false,
+            };
+            GroupMetadataRegistry::reclaim_idle(&mut inner);
+            publish
         };
 
         // Built after the lock is released. The clone is a whole participant
@@ -1420,18 +1559,93 @@ impl Drop for MetadataLease {
     fn drop(&mut self) {
         // Idempotent: a leader that reached `finish` is already gone from the
         // map, and one that died never got there.
-        let mut inflight = self.registry.map();
-        Self::retire(&mut inflight, &self.jid, &self.flight);
+        let mut inner = self.registry.lock_inner();
+        if let Some(inner) = inner.as_mut() {
+            Self::retire(&mut inner.flights, &self.jid, &self.flight);
+        }
+        GroupMetadataRegistry::reclaim_idle(&mut inner);
     }
 }
 
 impl GroupMetadataRegistry {
-    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<Jid, Arc<MetadataFlight>>> {
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, Option<Box<RegistryInner>>> {
         // Nothing in these critical sections can unwind, so honouring poison
         // would strand a group with no way to ever query it again.
-        self.inflight
+        self.inner
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Free the inner state once neither flights nor bulk refreshes remain.
+    fn reclaim_idle(inner: &mut Option<Box<RegistryInner>>) {
+        if inner
+            .as_ref()
+            .is_some_and(|inner| inner.flights.is_empty() && inner.bulk.is_none())
+        {
+            *inner = None;
+        }
+    }
+
+    /// Count this caller in and hand it the gate. The state is allocated
+    /// on first use; the count is incremented inside the same lock that
+    /// retires it, so a counted caller can never lose its state.
+    fn begin_bulk_refresh(self: &Arc<Self>) -> BulkRefreshGuard {
+        let gate = {
+            let mut inner = self.lock_inner();
+            let state = inner
+                .get_or_insert_default()
+                .bulk
+                .get_or_insert_with(|| Box::new(BulkState::new()));
+            state.tenants += 1;
+            Arc::clone(&state.gate)
+        };
+        BulkRefreshGuard {
+            registry: Arc::clone(self),
+            gate,
+        }
+    }
+
+    /// Start the journal over for the refresh that just took the gate.
+    fn reset_bulk_journal(&self) {
+        let mut inner = self.lock_inner();
+        if let Some(state) = inner.as_mut().and_then(|inner| inner.bulk.as_mut()) {
+            state.revision = 0;
+            state.changed_at.clear();
+        }
+    }
+
+    /// Record one guard-mediated snapshot change for the running refresh,
+    /// if any. No-op outside a refresh, so warm hits allocate nothing.
+    fn note_bulk_mutation(&self, jid: &Jid) {
+        let mut inner = self.lock_inner();
+        if let Some(state) = inner.as_mut().and_then(|inner| inner.bulk.as_mut()) {
+            state.revision = state.revision.wrapping_add(1);
+            let revision = state.revision;
+            state.changed_at.insert(jid.clone(), revision);
+        }
+    }
+
+    /// The journal revision a request about to go out is measured against:
+    /// changes at or before it predate the request, later ones land during
+    /// its flight.
+    fn bulk_checkpoint(&self) -> u64 {
+        self.lock_inner()
+            .as_ref()
+            .and_then(|inner| inner.bulk.as_ref())
+            .map(|state| state.revision)
+            .unwrap_or(0)
+    }
+
+    fn bulk_changed_after(&self, jid: &Jid, checkpoint: u64) -> bool {
+        self.lock_inner()
+            .as_ref()
+            .and_then(|inner| inner.bulk.as_ref())
+            .is_some_and(|state| {
+                state
+                    .changed_at
+                    .get(jid)
+                    .is_some_and(|revision| *revision > checkpoint)
+            })
     }
 
     /// Callers admitted to this group's flight, if one is in flight.
@@ -1442,15 +1656,19 @@ impl GroupMetadataRegistry {
     /// scheduler.
     #[cfg(test)]
     pub(crate) fn waiters_for(&self, jid: &Jid) -> Option<usize> {
-        self.map()
-            .get(jid)
+        self.lock_inner()
+            .as_ref()
+            .and_then(|inner| inner.flights.get(jid))
             .map(|flight| flight.waiters.load(std::sync::atomic::Ordering::Acquire))
     }
 
     /// Number of groups currently being queried. Reported by `memory_report()`;
-    /// normally zero.
+    /// normally zero. Never allocates: an absent inner state reads as zero.
     pub(crate) fn len(&self) -> usize {
-        self.map().len()
+        self.lock_inner()
+            .as_ref()
+            .map(|inner| inner.flights.len())
+            .unwrap_or(0)
     }
 
     /// Become the caller that queries this group, or join the one that already
@@ -1460,8 +1678,9 @@ impl GroupMetadataRegistry {
     /// there is no second lookup for the leader to finish and vanish between.
     /// Synchronous, so two callers cannot both come away as leader.
     fn claim(self: &Arc<Self>, jid: &Jid) -> MetadataClaim {
-        let mut inflight = self.map();
-        if let Some(flight) = inflight.get(jid) {
+        let mut inner = self.lock_inner();
+        let flights = &mut inner.get_or_insert_default().flights;
+        if let Some(flight) = flights.get(jid) {
             // Counted under the registry lock, which is the same one the leader
             // publishes under — so a caller either lands before the leader
             // decides, and is seen, or cannot land at all.
@@ -1476,7 +1695,7 @@ impl GroupMetadataRegistry {
             result: std::sync::Mutex::new(None),
             released,
         });
-        inflight.insert(jid.clone(), flight.clone());
+        flights.insert(jid.clone(), flight.clone());
         MetadataClaim::Leader(MetadataLease {
             registry: self.clone(),
             jid: jid.clone(),
@@ -1533,6 +1752,9 @@ impl GroupMetadataGuard<'_> {
     }
 
     async fn cache(&self, info: Arc<GroupRoutingInfo>) {
+        self.client
+            .group_metadata_inflight
+            .note_bulk_mutation(self.jid);
         self.client
             .get_group_cache()
             .insert(self.jid.clone(), info)
@@ -1616,6 +1838,9 @@ impl GroupMetadataGuard<'_> {
         if scope.is_some_and(|scope| !scope.is_current(self.client)) {
             return;
         }
+        self.client
+            .group_metadata_inflight
+            .note_bulk_mutation(self.jid);
         self.client.get_group_cache().invalidate(self.jid).await;
         match self
             .client
@@ -1866,50 +2091,7 @@ impl<'a> Groups<'a> {
                     GroupMetadataOutcome::Full(group) => *group,
                 };
 
-                // Single pass: move participants out and build lid_to_pn_map alongside.
-                let participant_count = group.participants.len();
-                let is_lid = group.addressing_mode == AddressingMode::Lid;
-                let mut participants = Vec::with_capacity(participant_count);
-                let mut lid_to_pn_map: HashMap<wacore_binary::CompactString, Jid> = if is_lid {
-                    HashMap::with_capacity(participant_count)
-                } else {
-                    HashMap::new()
-                };
-                for participant in group.participants {
-                    if is_lid && let Some(pn) = participant.phone_number {
-                        lid_to_pn_map.insert(participant.jid.user.clone(), pn);
-                    }
-                    participants.push(participant.jid);
-                }
-
-                // Populate lid_pn_cache so silent-observer participants (no messages
-                // from them) get their mapping; otherwise `invalidate_device_cache`
-                // can't resolve the PN alias and leaves zombie registry entries.
-                if !lid_to_pn_map.is_empty()
-                    && let Some(client_arc) = self.client.self_weak.get().and_then(|w| w.upgrade())
-                {
-                    let mut batch = Vec::with_capacity(lid_to_pn_map.len());
-                    for (lid_user, pn_jid) in &lid_to_pn_map {
-                        if pn_jid.is_pn() {
-                            batch.push((lid_user.as_str().to_string(), pn_jid.user.to_string()));
-                        }
-                    }
-                    client_arc
-                        .learn_lid_pn_mappings_batch(
-                            batch,
-                            crate::lid_pn_cache::LearningSource::Other,
-                            false,
-                        )
-                        .await;
-                }
-
-                let mut info = GroupRoutingInfo::new(participants, group.addressing_mode);
-                info.is_community_announce = Some(group.is_default_sub_group);
-                if !lid_to_pn_map.is_empty() {
-                    info.set_lid_to_pn_map(lid_to_pn_map);
-                }
-                self.fill_group_info_pns(&mut info).await;
-                let info = Arc::new(info);
+                let info = self.routing_info_from_response(group).await;
 
                 // Compare and publish while holding the same lane as participant
                 // mutations. Persisting inside the guard prevents the durable blob
@@ -1939,6 +2121,75 @@ impl<'a> Groups<'a> {
                 return Ok(info);
             }
         }
+    }
+
+    /// Convert one full group answer into the cached routing view: participant
+    /// roster, LID-to-PN map learned from the wire, and announcement-group flag.
+    /// Runs no lane guard; callers compare and publish under the lane.
+    async fn routing_info_from_response(
+        &self,
+        group: GroupMetadataResponse,
+    ) -> Arc<GroupRoutingInfo> {
+        let (mut info, wire_map) = Self::build_routing_info(group);
+        self.learn_wire_mappings(&wire_map).await;
+        if !wire_map.is_empty() {
+            info.set_lid_to_pn_map(wire_map);
+        }
+        self.fill_group_info_pns(&mut info).await;
+        Arc::new(info)
+    }
+
+    /// Local half of the conversion: roster and wire LID map, no writes.
+    /// The caller sets the map into the info once it decides to keep both.
+    fn build_routing_info(
+        group: GroupMetadataResponse,
+    ) -> (GroupRoutingInfo, HashMap<wacore_binary::CompactString, Jid>) {
+        // Single pass: move participants out and build lid_to_pn_map alongside.
+        let participant_count = group.participants.len();
+        let is_lid = group.addressing_mode == AddressingMode::Lid;
+        let mut participants = Vec::with_capacity(participant_count);
+        let mut lid_to_pn_map: HashMap<wacore_binary::CompactString, Jid> = if is_lid {
+            HashMap::with_capacity(participant_count)
+        } else {
+            HashMap::new()
+        };
+        for participant in group.participants {
+            if is_lid && let Some(pn) = participant.phone_number {
+                lid_to_pn_map.insert(participant.jid.user.clone(), pn);
+            }
+            participants.push(participant.jid);
+        }
+
+        let mut info = GroupRoutingInfo::new(participants, group.addressing_mode);
+        info.is_community_announce = Some(group.is_default_sub_group);
+        (info, lid_to_pn_map)
+    }
+
+    /// Write side of the conversion: populate lid_pn_cache so
+    /// silent-observer participants (no messages from them) get their
+    /// mapping; otherwise `invalidate_device_cache` can't resolve the PN
+    /// alias and leaves zombie registry entries. Callers that must not
+    /// publish mappings for a stale answer learn only after their final
+    /// freshness check.
+    async fn learn_wire_mappings(
+        &self,
+        lid_to_pn_map: &HashMap<wacore_binary::CompactString, Jid>,
+    ) {
+        if lid_to_pn_map.is_empty() {
+            return;
+        }
+        let Some(client_arc) = self.client.self_weak.get().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        let mut batch = Vec::with_capacity(lid_to_pn_map.len());
+        for (lid_user, pn_jid) in lid_to_pn_map {
+            if pn_jid.is_pn() {
+                batch.push((lid_user.as_str().to_string(), pn_jid.user.to_string()));
+            }
+        }
+        client_arc
+            .learn_lid_pn_mappings_batch(batch, crate::lid_pn_cache::LearningSource::Other, false)
+            .await;
     }
 
     async fn fill_group_info_pns(&self, info: &mut GroupRoutingInfo) {
@@ -2051,6 +2302,251 @@ impl<'a> Groups<'a> {
             .iter()
             .map(GroupOverview::from_overview_data)
             .collect())
+    }
+
+    /// Refresh every participating group's routing snapshot from one bulk
+    /// participating IQ, for the groups dirty bit. Truncated entries are
+    /// batch-fetched by cumulative participant size and count, never one IQ
+    /// per group. Refreshes serialize behind a client-local gate, each
+    /// running its own query, and a revision journal records guard-mediated
+    /// mutations per IQ checkpoint; a group changed during its request
+    /// flight stops the refresh, and the caller must leave the dirty bit
+    /// set instead of cleaning it.
+    pub(crate) async fn refresh_participating_groups(
+        &self,
+        scope: wacore::sync_engine::app_state::SyncScope,
+        shutdown: &wacore::runtime::ShutdownSignal,
+    ) -> Result<(), GroupRefreshError> {
+        let nscope = crate::client::NotificationScope::new(scope.generation(), shutdown);
+        if !self.refresh_admits(scope, nscope) {
+            return Err(GroupRefreshError::StaleScope);
+        }
+        let registry = &self.client.group_metadata_inflight;
+        let _bulk = registry.begin_bulk_refresh();
+        // Idle waits cancel promptly on retirement; nothing has started
+        // yet, so cancelling here leaves no partial effect.
+        let Some(_gate) = nscope.run(self.client, _bulk.gate.lock_arc()).await else {
+            return Err(GroupRefreshError::StaleScope);
+        };
+        registry.reset_bulk_journal();
+        // Rechecked on acquisition, before the first IQ: a caller that
+        // queued behind an older refresh sends nothing once retired.
+        if !self.refresh_admits(scope, nscope) {
+            return Err(GroupRefreshError::StaleScope);
+        }
+        let checkpoint = registry.bulk_checkpoint();
+        let entries = self
+            .client
+            .execute(GroupParticipatingRefreshIq::new())
+            .await?;
+        // An empty answer is still an answer from a connection that may
+        // have retired underneath it.
+        if !self.refresh_admits(scope, nscope) {
+            return Err(GroupRefreshError::StaleScope);
+        }
+
+        // Validate the whole answer before publishing any of it: duplicate
+        // rows for one group that disagree are contradicted state, and
+        // picking the first would publish a guessed roster and clean.
+        {
+            let mut first_outcomes: HashMap<Jid, &RawBatchResult> = HashMap::new();
+            for entry in &entries {
+                let id = bulk_result_id(entry);
+                match first_outcomes.entry(id) {
+                    std::collections::hash_map::Entry::Occupied(first) => {
+                        if !same_bulk_outcome(first.get(), entry) {
+                            return Err(GroupRefreshError::Incomplete(
+                                "participating answer carried conflicting rows for one group",
+                            ));
+                        }
+                    }
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(entry);
+                    }
+                }
+            }
+        }
+
+        let mut truncated: Vec<(Jid, u32)> = Vec::new();
+        let mut seen: HashSet<Jid> = HashSet::new();
+        for entry in entries {
+            match entry {
+                RawBatchResult::Full(info) => {
+                    let jid = info.id.clone();
+                    if !seen.insert(jid.clone()) {
+                        continue;
+                    }
+                    if info.participants.is_empty() {
+                        return Err(GroupRefreshError::Incomplete(
+                            "participating answer carried a group with no participants",
+                        ));
+                    }
+                    self.publish_refreshed_group(*info, checkpoint, scope, nscope)
+                        .await?;
+                }
+                RawBatchResult::Truncated { id, size } => {
+                    if seen.insert(id.clone()) {
+                        truncated.push((id, size));
+                    }
+                }
+                RawBatchResult::Forbidden(_) | RawBatchResult::NotFound(_) => {
+                    return Err(GroupRefreshError::Incomplete(
+                        "participating answer carried a forbidden or missing group",
+                    ));
+                }
+            }
+        }
+
+        for batch in truncated_refetch_batches(truncated) {
+            self.refetch_truncated_batch(batch, scope, shutdown).await?;
+        }
+        Ok(())
+    }
+
+    /// Publish one refreshed roster unless the group changed after this
+    /// request's checkpoint. The local build and the cache-read PN fill run
+    /// before the lane and write nothing; under the lane the checkpoint and
+    /// scope are checked, mappings are learned, and the check repeats
+    /// before the storage commit starts, so a stale answer leaves no side
+    /// effects behind. A commit already started is never cancelled.
+    async fn publish_refreshed_group(
+        &self,
+        group: GroupMetadataResponse,
+        checkpoint: u64,
+        scope: wacore::sync_engine::app_state::SyncScope,
+        nscope: crate::client::NotificationScope<'_>,
+    ) -> Result<(), GroupRefreshError> {
+        let jid = group.id.clone();
+        if !self.refresh_admits(scope, nscope) {
+            return Err(GroupRefreshError::StaleScope);
+        }
+        let (mut info, wire_map) = Self::build_routing_info(group);
+        if !wire_map.is_empty() {
+            info.set_lid_to_pn_map(wire_map.clone());
+        }
+        self.fill_group_info_pns(&mut info).await;
+        let info = Arc::new(info);
+
+        // The lane wait is idle time: retirement cancels it promptly. Once
+        // the lane is held, learning runs to completion (already started);
+        // the recheck after it gates the storage commit.
+        let Some(metadata) = nscope
+            .run(self.client, self.client.lock_group_metadata(&jid))
+            .await
+        else {
+            return Err(GroupRefreshError::StaleScope);
+        };
+        self.check_publishable(&jid, checkpoint, scope, nscope)?;
+        self.learn_wire_mappings(&wire_map).await;
+        self.check_publishable(&jid, checkpoint, scope, nscope)?;
+        metadata.publish_scoped(info, None).await?;
+        Ok(())
+    }
+
+    /// Refresh admission: sync scope, per-connection signal, and teardown
+    /// all still current. Generation alone misses a connection that ended
+    /// through its shutdown signal without a generation change.
+    fn refresh_admits(
+        &self,
+        scope: wacore::sync_engine::app_state::SyncScope,
+        nscope: crate::client::NotificationScope<'_>,
+    ) -> bool {
+        self.client.admits(scope).is_ok()
+            && nscope.is_current(self.client)
+            && !self.client.is_shutting_down()
+    }
+
+    /// Whether this connection may still publish for `jid` and nothing
+    /// mutated it during the refresh. Called with the group lane held, so
+    /// the answer cannot change before the publish that follows it.
+    fn check_publishable(
+        &self,
+        jid: &Jid,
+        checkpoint: u64,
+        scope: wacore::sync_engine::app_state::SyncScope,
+        nscope: crate::client::NotificationScope<'_>,
+    ) -> Result<(), GroupRefreshError> {
+        if !self.refresh_admits(scope, nscope) {
+            return Err(GroupRefreshError::StaleScope);
+        }
+        if self
+            .client
+            .group_metadata_inflight
+            .bulk_changed_after(jid, checkpoint)
+        {
+            return Err(GroupRefreshError::Incomplete(
+                "group changed while its refresh was in flight",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Batch-fetch one group of truncated entries and publish each answer.
+    /// The checkpoint is taken as this batch's IQ goes out, so a mutation
+    /// that landed earlier in the refresh does not block these answers and
+    /// one during the batch flight still aborts them.
+    async fn refetch_truncated_batch(
+        &self,
+        batch: Vec<Jid>,
+        scope: wacore::sync_engine::app_state::SyncScope,
+        shutdown: &wacore::runtime::ShutdownSignal,
+    ) -> Result<(), GroupRefreshError> {
+        let nscope = crate::client::NotificationScope::new(scope.generation(), shutdown);
+        if !self.refresh_admits(scope, nscope) {
+            return Err(GroupRefreshError::StaleScope);
+        }
+        let checkpoint = self.client.group_metadata_inflight.bulk_checkpoint();
+        let results = self
+            .client
+            .execute(BatchGetGroupInfoIq::new(&batch))
+            .await?;
+
+        let mut by_id: HashMap<Jid, RawBatchResult> = HashMap::with_capacity(results.len());
+        for result in results {
+            let id = bulk_result_id(&result);
+            match by_id.entry(id) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(result);
+                }
+                std::collections::hash_map::Entry::Occupied(first) => {
+                    if !same_bulk_outcome(first.get(), &result) {
+                        return Err(GroupRefreshError::Incomplete(
+                            "batch refetch carried conflicting rows for one group",
+                        ));
+                    }
+                }
+            }
+        }
+
+        for jid in &batch {
+            match by_id.remove(jid) {
+                Some(RawBatchResult::Full(info)) => {
+                    if info.participants.is_empty() {
+                        return Err(GroupRefreshError::Incomplete(
+                            "batch refetch carried a group with no participants",
+                        ));
+                    }
+                    self.publish_refreshed_group(*info, checkpoint, scope, nscope)
+                        .await?;
+                }
+                Some(RawBatchResult::Truncated { .. }) => {
+                    return Err(GroupRefreshError::Incomplete(
+                        "batch refetch returned a still-truncated group",
+                    ));
+                }
+                Some(RawBatchResult::Forbidden(_)) | Some(RawBatchResult::NotFound(_)) => {
+                    return Err(GroupRefreshError::Incomplete(
+                        "batch refetch returned a forbidden or missing group",
+                    ));
+                }
+                None => {
+                    return Err(GroupRefreshError::Incomplete(
+                        "batch refetch omitted a truncated group",
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Fetch the complete, user-facing metadata of a group.
@@ -6526,6 +7022,801 @@ mod tests {
             GroupOverviewResult::NotFound(id) => assert_eq!(id, &missing),
             other => panic!("expected NotFound, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn truncated_refetch_batches_respect_participant_and_count_budgets() {
+        let group = |n: u64| Jid::group(n.to_string());
+        // Three groups whose sizes cross the participant budget split after
+        // the second: 30,000 + 20,000 fits exactly, the next starts a batch.
+        let batches =
+            truncated_refetch_batches(vec![(group(1), 30_000), (group(2), 20_000), (group(3), 1)]);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), 2);
+        assert_eq!(batches[1], vec![group(3)]);
+
+        // Sizes just under the per-group participant limit still split on
+        // the cumulative budget, never inside one entry.
+        let batches = truncated_refetch_batches(vec![
+            (group(1), 19_999),
+            (group(2), 19_999),
+            (group(3), 19_999),
+        ]);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), 2);
+        assert_eq!(batches[1], vec![group(3)]);
+
+        // The count cap splits even when sizes are tiny.
+        let many: Vec<(Jid, u32)> = (0..wacore::iq::groups::BATCH_GROUP_INFO_LIMIT as u64 + 1)
+            .map(|n| (group(100 + n), 1))
+            .collect();
+        let batches = truncated_refetch_batches(many);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].len(), wacore::iq::groups::BATCH_GROUP_INFO_LIMIT);
+        assert_eq!(batches[1].len(), 1);
+
+        assert!(truncated_refetch_batches(vec![]).is_empty());
+    }
+
+    fn bulk_full_group_node(group: &Jid, participants: &[Jid]) -> wacore_binary::Node {
+        use wacore_binary::builder::NodeBuilder;
+        NodeBuilder::new("group")
+            .attr("id", group.to_string())
+            .attr("subject", "Synthetic group")
+            .children(
+                participants
+                    .iter()
+                    .map(|participant| {
+                        NodeBuilder::new("participant")
+                            .attr("jid", participant.to_string())
+                            .build()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .build()
+    }
+
+    fn bulk_groups_result(id: &str, children: Vec<wacore_binary::Node>) -> wacore_binary::Node {
+        use wacore_binary::builder::NodeBuilder;
+        NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", id)
+            .attr(
+                "from",
+                Jid::new("", wacore_binary::Server::Group).to_string(),
+            )
+            .children([NodeBuilder::new("groups").children(children).build()])
+            .build()
+    }
+
+    fn spawn_bulk_refresh(
+        client: &Arc<Client>,
+    ) -> tokio::task::JoinHandle<Result<(), GroupRefreshError>> {
+        let scope = client.sync_scope(None);
+        let shutdown = client.connection_shutdown_signal();
+        let client = Arc::clone(client);
+        tokio::spawn(async move {
+            client
+                .groups()
+                .refresh_participating_groups(scope, &shutdown)
+                .await
+        })
+    }
+
+    async fn bulk_sent_frame(
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        index: usize,
+    ) -> (String, Arc<wacore_binary::OwnedNodeRef>) {
+        let node = crate::test_utils::decode_sent_iq(transport, index).await;
+        assert_eq!(
+            node.get().attrs().optional_string("xmlns").as_deref(),
+            Some("w:g2"),
+            "frame {index} should be a group IQ"
+        );
+        let id = node
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("an IQ carries an id")
+            .into_owned();
+        (id, node)
+    }
+
+    async fn bulk_cached_participants(client: &Arc<Client>, group: &Jid) -> Option<Vec<Jid>> {
+        client
+            .get_group_cache()
+            .get(group)
+            .await
+            .map(|info| info.participants.clone())
+    }
+
+    #[tokio::test]
+    async fn bulk_refresh_publishes_full_and_batch_fetched_truncated_groups() {
+        use wacore_binary::builder::NodeBuilder;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let full_group: Jid = "120363000000000211@g.us".parse().unwrap();
+        let truncated_group: Jid = "120363000000000212@g.us".parse().unwrap();
+        let full_members = vec![Jid::pn("1555000271")];
+        let truncated_members = vec![Jid::pn("1555000272"), Jid::pn("1555000273")];
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, frame) = bulk_sent_frame(&transport, 0).await;
+        assert!(
+            frame.get().get_optional_child("participating").is_some(),
+            "the first frame is the bulk participating query"
+        );
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![
+                    bulk_full_group_node(&full_group, &full_members),
+                    NodeBuilder::new("group")
+                        .attr("id", truncated_group.to_string())
+                        .attr("truncated", "true")
+                        .attr("size", "2")
+                        .build(),
+                ],
+            ),
+        )
+        .await;
+
+        let (batch_id, batch_frame) = bulk_sent_frame(&transport, 1).await;
+        let query = batch_frame
+            .get()
+            .get_optional_child("query")
+            .expect("the refetch carries <query>");
+        let asked: Vec<String> = query
+            .children()
+            .expect("batch group children")
+            .iter()
+            .map(|child| {
+                child
+                    .attrs()
+                    .optional_string("jid")
+                    .expect("batch child jid")
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            asked,
+            vec![truncated_group.to_string()],
+            "only the truncated group is refetched, in one batch IQ"
+        );
+        crate::test_utils::answer_iq(
+            &client,
+            &batch_id,
+            &bulk_groups_result(
+                &batch_id,
+                vec![bulk_full_group_node(&truncated_group, &truncated_members)],
+            ),
+        )
+        .await;
+
+        refresh.await.unwrap().unwrap();
+        assert_eq!(
+            bulk_cached_participants(&client, &full_group).await,
+            Some(full_members)
+        );
+        assert_eq!(
+            bulk_cached_participants(&client, &truncated_group).await,
+            Some(truncated_members),
+            "the truncated group publishes from the batch answer, never as an empty roster"
+        );
+        assert_eq!(transport.sent_count(), 2);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refresh_aborts_on_invalidation_during_the_bulk_flight() {
+        use wacore::types::message::AddressingMode;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000213@g.us".parse().unwrap();
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![Jid::pn("1555000281")],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        client.lock_group_metadata(&group).await.invalidate().await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![bulk_full_group_node(&group, &[Jid::pn("1555000282")])],
+            ),
+        )
+        .await;
+
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(matches!(error, GroupRefreshError::Incomplete(_)), "{error}");
+        assert_eq!(bulk_cached_participants(&client, &group).await, None);
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&group.to_string())
+                .await
+                .unwrap()
+                .is_none(),
+            "the stale answer must not rewrite the deleted blob"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refresh_aborts_on_cold_blob_deletion_during_the_bulk_flight() {
+        use wacore::types::message::AddressingMode;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000214@g.us".parse().unwrap();
+        let persisted = GroupRoutingInfo::new(vec![Jid::pn("1555000291")], AddressingMode::Pn);
+        client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&persisted).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(bulk_cached_participants(&client, &group).await, None);
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        client.lock_group_metadata(&group).await.invalidate().await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![bulk_full_group_node(&group, &[Jid::pn("1555000292")])],
+            ),
+        )
+        .await;
+
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(matches!(error, GroupRefreshError::Incomplete(_)), "{error}");
+        assert_eq!(bulk_cached_participants(&client, &group).await, None);
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&group.to_string())
+                .await
+                .unwrap()
+                .is_none(),
+            "a cold deletion during the flight must never be resurrected"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refresh_aborts_when_removal_lands_during_truncated_refetch() {
+        use wacore::types::message::AddressingMode;
+        use wacore_binary::builder::NodeBuilder;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000215@g.us".parse().unwrap();
+        let staying = Jid::pn("1555000301");
+        let leaving = Jid::pn("1555000302");
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![staying.clone(), leaving.clone()],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![
+                    NodeBuilder::new("group")
+                        .attr("id", group.to_string())
+                        .attr("truncated", "true")
+                        .attr("size", "2")
+                        .build(),
+                ],
+            ),
+        )
+        .await;
+        let (batch_id, _batch_frame) = bulk_sent_frame(&transport, 1).await;
+
+        // The removal patch lands under the lane while the batch IQ is out.
+        {
+            let metadata = client.lock_group_metadata(&group).await;
+            let mut info = Arc::unwrap_or_clone(
+                metadata
+                    .current_or_persisted()
+                    .await
+                    .unwrap()
+                    .expect("seeded snapshot"),
+            );
+            info.remove_participants(&[leaving.user.as_str()]);
+            metadata.publish(Arc::new(info)).await;
+        }
+
+        crate::test_utils::answer_iq(
+            &client,
+            &batch_id,
+            &bulk_groups_result(
+                &batch_id,
+                vec![bulk_full_group_node(
+                    &group,
+                    &[staying.clone(), leaving.clone()],
+                )],
+            ),
+        )
+        .await;
+
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(matches!(error, GroupRefreshError::Incomplete(_)), "{error}");
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(vec![staying]),
+            "the newer removal patch survives the stale batch answer"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refresh_fails_when_the_roster_blob_cannot_be_persisted() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::AtomicBool;
+        use wacore::types::message::AddressingMode;
+
+        let (mut probe, _) = ProbeBackend::new();
+        let failing = Arc::new(AtomicBool::new(true));
+        probe.fail_before_method = Some(("put_group_metadata", failing.clone()));
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000216@g.us".parse().unwrap();
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![Jid::pn("1555000311")],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![bulk_full_group_node(&group, &[Jid::pn("1555000312")])],
+            ),
+        )
+        .await;
+
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, GroupRefreshError::Store(_)),
+            "persist failure must fail the refresh: {error}"
+        );
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&group.to_string())
+                .await
+                .unwrap()
+                .is_none(),
+            "the failed write stored no blob"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[test]
+    fn bulk_state_is_lazy_and_pointer_sized() {
+        let registry = GroupMetadataRegistry::default();
+        assert!(
+            registry.lock_inner().is_none(),
+            "no registry state exists until a flight or refresh begins"
+        );
+        assert_eq!(
+            size_of::<Option<Box<BulkState>>>(),
+            size_of::<usize>(),
+            "the idle slot is one nullable pointer"
+        );
+        assert!(
+            size_of::<GroupMetadataRegistry>()
+                <= size_of::<std::sync::Mutex<HashMap<Jid, Arc<MetadataFlight>>>>(),
+            "the merged registry stays within the pre-bulk registry footprint"
+        );
+    }
+
+    #[test]
+    fn registry_inner_frees_after_flight_and_bulk_retire_in_both_orders() {
+        let registry = Arc::new(GroupMetadataRegistry::default());
+        let group: Jid = "120363000000000220@g.us".parse().unwrap();
+
+        // Bulk begins first, flight second; bulk retires first.
+        let bulk = registry.begin_bulk_refresh();
+        let MetadataClaim::Leader(lease) = registry.claim(&group) else {
+            panic!("first claim leads");
+        };
+        drop(bulk);
+        assert!(
+            registry.lock_inner().is_some(),
+            "the flight keeps the inner state alive"
+        );
+        drop(lease);
+        assert!(
+            registry.lock_inner().is_none(),
+            "the last retirement frees the inner state"
+        );
+
+        // Flight begins first, bulk second; flight retires first.
+        let MetadataClaim::Leader(lease) = registry.claim(&group) else {
+            panic!("first claim leads");
+        };
+        let bulk = registry.begin_bulk_refresh();
+        drop(lease);
+        assert!(
+            registry.lock_inner().is_some(),
+            "the bulk tenant keeps the inner state alive"
+        );
+        drop(bulk);
+        assert!(
+            registry.lock_inner().is_none(),
+            "the last retirement frees the inner state"
+        );
+    }
+
+    #[tokio::test]
+    async fn newer_bulk_refresh_waits_for_the_older_flight_then_refreshes_again() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000217@g.us".parse().unwrap();
+        let older_member = Jid::pn("1555000321");
+        let newer_member = Jid::pn("1555000322");
+
+        let first = spawn_bulk_refresh(&client);
+        let (first_id, _frame) = bulk_sent_frame(&transport, 0).await;
+        // A newer trigger while the first IQ is pending queues behind the
+        // gate instead of cleaning off the older answer. Wait until it is
+        // counted in before answering anything.
+        let second = spawn_bulk_refresh(&client);
+        crate::test_utils::poll_until("second refresh parked on the gate", || {
+            client
+                .group_metadata_inflight
+                .lock_inner()
+                .as_ref()
+                .and_then(|inner| inner.bulk.as_ref())
+                .map(|state| state.tenants)
+                == Some(2)
+        })
+        .await;
+
+        crate::test_utils::answer_iq(
+            &client,
+            &first_id,
+            &bulk_groups_result(
+                &first_id,
+                vec![bulk_full_group_node(&group, &[older_member])],
+            ),
+        )
+        .await;
+        first.await.unwrap().unwrap();
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(vec![Jid::pn("1555000321")])
+        );
+
+        // Only now does the second refresh send its own query.
+        let (second_id, _frame) = bulk_sent_frame(&transport, 1).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &second_id,
+            &bulk_groups_result(
+                &second_id,
+                vec![bulk_full_group_node(
+                    &group,
+                    std::slice::from_ref(&newer_member),
+                )],
+            ),
+        )
+        .await;
+        second.await.unwrap().unwrap();
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(vec![newer_member]),
+            "the newer refresh publishes over the older one"
+        );
+        assert_eq!(transport.sent_count(), 2);
+        assert!(
+            client.group_metadata_inflight.lock_inner().is_none(),
+            "the state is freed when the last tenant leaves"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn queued_refresh_on_a_retired_connection_sends_nothing() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000218@g.us".parse().unwrap();
+        let old_member = Jid::pn("1555000331");
+
+        let first = spawn_bulk_refresh(&client);
+        let (first_id, _frame) = bulk_sent_frame(&transport, 0).await;
+        let second = spawn_bulk_refresh(&client);
+        crate::test_utils::poll_until("second refresh parked on the gate", || {
+            client
+                .group_metadata_inflight
+                .lock_inner()
+                .as_ref()
+                .and_then(|inner| inner.bulk.as_ref())
+                .map(|state| state.tenants)
+                == Some(2)
+        })
+        .await;
+        client
+            .connection_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        crate::test_utils::answer_iq(
+            &client,
+            &first_id,
+            &bulk_groups_result(&first_id, vec![bulk_full_group_node(&group, &[old_member])]),
+        )
+        .await;
+        let first_error = first.await.unwrap().unwrap_err();
+        assert!(
+            matches!(first_error, GroupRefreshError::StaleScope),
+            "the retired owner stops at its scope check: {first_error}"
+        );
+        let second_error = second.await.unwrap().unwrap_err();
+        assert!(
+            matches!(second_error, GroupRefreshError::StaleScope),
+            "the queued caller rechecks scope on gate acquisition: {second_error}"
+        );
+        assert_eq!(
+            transport.sent_count(),
+            1,
+            "the queued refresh sends no IQ after the retire"
+        );
+        assert_eq!(bulk_cached_participants(&client, &group).await, None);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refresh_refetch_publishes_the_post_mutation_roster() {
+        use wacore::types::message::AddressingMode;
+        use wacore_binary::builder::NodeBuilder;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000219@g.us".parse().unwrap();
+        let staying = Jid::pn("1555000341");
+        let leaving = Jid::pn("1555000342");
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![staying.clone(), leaving.clone()],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+
+        // The removal lands while the bulk IQ is still pending, before the
+        // truncated answer can trigger the batch IQ. The batch checkpoint
+        // therefore covers it and its fresh answer may publish.
+        {
+            let metadata = client.lock_group_metadata(&group).await;
+            let mut info = Arc::unwrap_or_clone(
+                metadata
+                    .current_or_persisted()
+                    .await
+                    .unwrap()
+                    .expect("seeded snapshot"),
+            );
+            info.remove_participants(&[leaving.user.as_str()]);
+            metadata.publish(Arc::new(info)).await;
+        }
+
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![
+                    NodeBuilder::new("group")
+                        .attr("id", group.to_string())
+                        .attr("truncated", "true")
+                        .attr("size", "2")
+                        .build(),
+                ],
+            ),
+        )
+        .await;
+
+        let (batch_id, _batch_frame) = bulk_sent_frame(&transport, 1).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &batch_id,
+            &bulk_groups_result(
+                &batch_id,
+                vec![bulk_full_group_node(&group, std::slice::from_ref(&staying))],
+            ),
+        )
+        .await;
+
+        refresh.await.unwrap().unwrap();
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(vec![staying]),
+            "the post-mutation batch answer publishes"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refresh_rejects_conflicting_duplicate_rosters() {
+        use wacore::types::message::AddressingMode;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000221@g.us".parse().unwrap();
+        let seeded = Jid::pn("1555000351");
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![seeded.clone()],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![
+                    bulk_full_group_node(&group, &[Jid::pn("1555000352")]),
+                    bulk_full_group_node(&group, &[Jid::pn("1555000353")]),
+                ],
+            ),
+        )
+        .await;
+
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, GroupRefreshError::Incomplete(_)),
+            "conflicting duplicates must fail the refresh: {error}"
+        );
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(vec![seeded]),
+            "no guessed roster is published"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refetch_rejects_full_followed_by_forbidden_for_the_same_group() {
+        use wacore::types::message::AddressingMode;
+        use wacore_binary::builder::NodeBuilder;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000222@g.us".parse().unwrap();
+        let seeded = Jid::pn("1555000361");
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![seeded.clone()],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![
+                    NodeBuilder::new("group")
+                        .attr("id", group.to_string())
+                        .attr("truncated", "true")
+                        .attr("size", "1")
+                        .build(),
+                ],
+            ),
+        )
+        .await;
+        let (batch_id, _batch_frame) = bulk_sent_frame(&transport, 1).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &batch_id,
+            &bulk_groups_result(
+                &batch_id,
+                vec![
+                    bulk_full_group_node(&group, &[Jid::pn("1555000362")]),
+                    NodeBuilder::new("group")
+                        .attr("id", group.to_string())
+                        .attr("error", "403")
+                        .build(),
+                ],
+            ),
+        )
+        .await;
+
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, GroupRefreshError::Incomplete(_)),
+            "a full row contradicted by forbidden must fail the refresh: {error}"
+        );
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(vec![seeded]),
+            "no guessed roster is published"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn empty_bulk_refresh_on_a_retired_connection_is_stale() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        client
+            .connection_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        crate::test_utils::answer_iq(&client, &id, &bulk_groups_result(&id, vec![])).await;
+
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, GroupRefreshError::StaleScope),
+            "an empty answer from a retired connection is stale: {error}"
+        );
+        assert_eq!(transport.sent_count(), 1);
+        client.signal_shutdown_sync();
     }
 
     #[tokio::test]
