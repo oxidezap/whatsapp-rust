@@ -27654,41 +27654,45 @@ async fn raw_pending_group_legacy_device_row_replays_on_bare_sender() {
     group_pending_recreation(Some(true), true).await;
 }
 
+#[derive(Default)]
+struct PendingReject(std::sync::atomic::AtomicUsize);
+
+#[async_trait::async_trait]
+impl crate::types::durability_hook::InboundDurabilityHook for PendingReject {
+    async fn on_messages(
+        &self,
+        _: Arc<Client>,
+        items: &[wacore::types::events::InboundMessage],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.0.fetch_add(items.len(), Ordering::SeqCst);
+        Err("consumer unavailable".into())
+    }
+}
+
+#[derive(Default)]
+struct PendingAccept(std::sync::Mutex<Vec<String>>);
+
+#[async_trait::async_trait]
+impl crate::types::durability_hook::InboundDurabilityHook for PendingAccept {
+    async fn on_messages(
+        &self,
+        _: Arc<Client>,
+        items: &[wacore::types::events::InboundMessage],
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.0.lock().unwrap().extend(
+            items
+                .iter()
+                .map(|item| item.message.conversation.clone().unwrap()),
+        );
+        Ok(())
+    }
+}
+
 async fn group_pending_recreation(change_spelling: Option<bool>, legacy_device_row: bool) {
-    use crate::types::durability_hook::InboundDurabilityHook;
-    use std::sync::Mutex;
-    use wacore::types::events::InboundMessage;
-    struct Reject;
-    #[async_trait::async_trait]
-    impl InboundDurabilityHook for Reject {
-        async fn on_messages(
-            &self,
-            _: Arc<Client>,
-            _: &[InboundMessage],
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            Err("consumer unavailable".into())
-        }
-    }
-    struct Accept(Mutex<Vec<String>>);
-    #[async_trait::async_trait]
-    impl InboundDurabilityHook for Accept {
-        async fn on_messages(
-            &self,
-            _: Arc<Client>,
-            items: &[InboundMessage],
-        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            self.0.lock().unwrap().extend(
-                items
-                    .iter()
-                    .map(|item| item.message.conversation.clone().unwrap()),
-            );
-            Ok(())
-        }
-    }
     let (client, _) = capturing_client("raw_pending_recreated_client").await;
     client
         .inbound_durability_hook
-        .set(Arc::new(Reject))
+        .set(Arc::new(PendingReject::default()))
         .ok()
         .unwrap();
     let backend = client.persistence_manager.backend();
@@ -27741,7 +27745,7 @@ async fn group_pending_recreation(change_spelling: Option<bool>, legacy_device_r
     client.flush_signal_cache().await.unwrap();
     drop(client);
     let restarted = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
-    let hook = Arc::new(Accept(Mutex::new(Vec::new())));
+    let hook = Arc::new(PendingAccept::default());
     restarted
         .inbound_durability_hook
         .set(hook.clone())
@@ -27775,6 +27779,150 @@ async fn group_pending_recreation(change_spelling: Option<bool>, legacy_device_r
             .is_none(),
         "legacy physical spelling is conditionally cleaned up"
     );
+}
+
+/// A stored pending row replays after all SDK and test backend owners are
+/// released and a fresh SQLite pool opens the same file. No OS close claim.
+#[tokio::test]
+async fn raw_pending_replays_after_file_reopen() {
+    use crate::store::{SqliteDatabase, SqliteDatabaseConfig, traits::Backend};
+    use std::sync::atomic::Ordering;
+
+    async fn release(client: Arc<Client>) {
+        let released = client.store_release();
+        drop(client);
+        tokio::time::timeout(std::time::Duration::from_secs(5), released.wait())
+            .await
+            .expect("store ownership must release after the client drops");
+    }
+
+    let directory =
+        std::env::temp_dir().join(format!("wa-pending-reopen-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&directory).unwrap();
+    let cleanup = scopeguard::guard(directory, |directory| {
+        let _ = std::fs::remove_dir_all(directory);
+    });
+    let path = cleanup.join("pending.db");
+    let uri = path.to_str().unwrap();
+
+    let database = SqliteDatabase::open(uri, SqliteDatabaseConfig::default())
+        .await
+        .unwrap();
+    let account_a = database.create_device().await.unwrap();
+    let account_b = database.create_device().await.unwrap();
+    let (device_a, device_b) = (account_a.device_id(), account_b.device_id());
+    drop(database);
+
+    let group: Jid = "120363000000000092@g.us".parse().unwrap();
+    let chat = group.to_string();
+    const ID: &str = "REOPEN_PENDING";
+    let backend_a: Arc<dyn Backend> = Arc::new(account_a);
+    let client = crate::test_utils::create_test_client_with_backend(backend_a.clone()).await;
+    seed_test_pn(&client).await;
+    let reject = Arc::new(PendingReject::default());
+    client
+        .inbound_durability_hook
+        .set(reject.clone())
+        .ok()
+        .unwrap();
+    let mut alice = joined_group_sender(&client, "100000000000001:75@lid", &group).await;
+    let ciphertext = encrypt_group_text(&mut alice, &group, "durable across reopen").await;
+    let sender = alice.jid.to_non_ad_string();
+    let has_pending = async |backend: &Arc<dyn Backend>| {
+        backend
+            .get_pending_inbound(&chat, &sender, ID)
+            .await
+            .unwrap()
+            .is_some()
+    };
+    client
+        .clone()
+        .handle_incoming_message(group_skmsg_stanza(&group, &alice.jid, ID, ciphertext))
+        .await;
+    assert_eq!(
+        reject.0.load(Ordering::SeqCst),
+        1,
+        "the rejecting hook must see the message once"
+    );
+    assert!(
+        has_pending(&backend_a).await,
+        "rejection must leave the pending row on the real receive path"
+    );
+    client.flush_signal_cache().await.unwrap();
+    let weak_a = Arc::downgrade(&backend_a);
+    drop(account_b);
+    drop(backend_a);
+    release(client).await;
+    assert!(
+        weak_a.upgrade().is_none(),
+        "the original backend Arc must be gone before reopen"
+    );
+
+    let database = SqliteDatabase::open(uri, SqliteDatabaseConfig::default())
+        .await
+        .unwrap();
+    let backend_a: Arc<dyn Backend> = Arc::new(database.store(device_a));
+    let backend_b: Arc<dyn Backend> = Arc::new(database.store(device_b));
+    drop(database);
+    assert!(
+        has_pending(&backend_a).await,
+        "the pending row must survive closing and reopening the file"
+    );
+    assert!(
+        !has_pending(&backend_b).await,
+        "the sibling device scope must not see the row after reopen"
+    );
+
+    let info = Arc::new(create_test_message_info(&chat, ID, &sender));
+    let sibling = crate::test_utils::create_test_client_with_backend(backend_b).await;
+    let sibling_hook = Arc::new(PendingAccept::default());
+    sibling
+        .inbound_durability_hook
+        .set(sibling_hook.clone())
+        .ok()
+        .unwrap();
+    assert!(
+        !sibling.ack_or_replay_to_hook(&info).await,
+        "the sibling scope has no row to replay"
+    );
+    assert!(
+        sibling_hook.0.lock().unwrap().is_empty(),
+        "the sibling hook must not run"
+    );
+    release(sibling).await;
+    assert!(
+        has_pending(&backend_a).await,
+        "the sibling attempt must leave the owner row intact"
+    );
+
+    let restarted = crate::test_utils::create_test_client_with_backend(backend_a.clone()).await;
+    let hook = Arc::new(PendingAccept::default());
+    restarted
+        .inbound_durability_hook
+        .set(hook.clone())
+        .ok()
+        .unwrap();
+    assert!(
+        restarted.ack_or_replay_to_hook(&info).await,
+        "the reopened owner must replay the stored row"
+    );
+    assert_eq!(*hook.0.lock().unwrap(), ["durable across reopen"]);
+    assert!(
+        !has_pending(&backend_a).await,
+        "the completed replay must clear the row"
+    );
+    assert!(
+        !restarted.ack_or_replay_to_hook(&info).await,
+        "no row remains for a second replay"
+    );
+    assert_eq!(
+        hook.0.lock().unwrap().len(),
+        1,
+        "the hook must not run again for the cleared row"
+    );
+    release(restarted).await;
+    drop(backend_a);
+    std::fs::remove_dir_all(scopeguard::ScopeGuard::into_inner(cleanup)).unwrap();
 }
 
 #[tokio::test]
