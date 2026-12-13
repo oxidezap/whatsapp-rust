@@ -132,6 +132,26 @@ fn encode_history_sync_notification(
     (notification, encoded, tracker)
 }
 
+/// Frees the outbound on-demand slot a live notification answers, if this
+/// client has one pending for that session. Intake only: durable replay
+/// reaches the inner processor without passing either live entry point, so
+/// it never frees a slot here, and nothing about how the notification
+/// itself is admitted or processed changes.
+fn complete_on_demand_history_slot(
+    client: &Client,
+    notification: &DetachedHistorySyncNotification,
+) {
+    if notification.notification.sync_type
+        == Some(waproto::whatsapp::message::HistorySyncType::ON_DEMAND)
+        && let Some(session_id) = notification
+            .notification
+            .peer_data_request_session_id
+            .as_deref()
+    {
+        client.complete_on_demand_history_request(session_id);
+    }
+}
+
 fn history_sync_metadata<'a>(
     notification: &'a DetachedHistorySyncNotification,
 ) -> HistorySyncMetadata<'a> {
@@ -489,6 +509,9 @@ impl Client {
         let wire = wacore::messages::history_sync_notification_wire(&carrier)?;
         let (_, notification) = wacore::messages::decode_unpadded_detached_history_sync(carrier)?;
         if let Some(notification) = notification {
+            // The durable live intake answers the same outbound slot the
+            // direct intake in `handle_history_sync` answers.
+            complete_on_demand_history_slot(self, &notification);
             let key = HistorySyncKey {
                 chat: info.source.chat.to_string(),
                 sender: info.source.sender.to_string(),
@@ -645,6 +668,12 @@ impl Client {
             );
             return;
         }
+
+        // A live on-demand answer frees the outbound slot that asked for
+        // it. What happens to the notification next is unchanged: matched,
+        // unmatched, duplicated, and later chunks under the same session
+        // all go through admission and processing exactly as before.
+        complete_on_demand_history_slot(self, &notification);
 
         let decision = HistoryAdmission::decide(self.skip_history_sync_enabled(), || {
             self.history_sync_admission
