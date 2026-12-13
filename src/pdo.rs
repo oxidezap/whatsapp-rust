@@ -19,7 +19,9 @@ use crate::types::message::MessageInfo;
 use log::{debug, info, warn};
 use std::sync::Arc;
 use wa::message::PeerDataOperationRequestType as PdoType;
-use wacore::types::message::{ChatMessageId, EditAttribute, MessageCategory, MessageSource};
+use wacore::types::message::{
+    ChatMessageId, EditAttribute, MessageCategory, MessageSource, SenderMessageId,
+};
 use wacore_binary::{Jid, JidExt};
 use waproto::whatsapp as wa;
 
@@ -358,6 +360,52 @@ fn pdo_source_matches(info: &MessageInfo, from_me: bool, participant: Option<&st
             .is_some_and(|alt| alt.to_non_ad() == participant)
 }
 
+fn opposite_pn_lid_family(primary: &Jid, alternate: &Jid) -> bool {
+    (primary.server.is_pn_family() && alternate.server.is_lid_family())
+        || (primary.server.is_lid_family() && alternate.server.is_pn_family())
+}
+
+/// The gate key this message would carry under the alternate PN/LID
+/// spelling its own stanza names, mirroring `Client::dispatch_alias`.
+/// Explicit alt fields only: a learned mapping is not per-message
+/// evidence, and matching digits alone never merge namespaces.
+fn placeholder_gate_alias(info: &MessageInfo) -> Option<SenderMessageId> {
+    let source = &info.source;
+    let participant = source.chat.is_group()
+        || source.chat.is_broadcast_list()
+        || source.chat.is_status_broadcast();
+    if participant {
+        let alternate = source.sender_alt.as_ref()?;
+        if !opposite_pn_lid_family(&source.sender, alternate) {
+            return None;
+        }
+        return Some(SenderMessageId::new(
+            source.chat.clone(),
+            info.id.clone(),
+            alternate.to_non_ad(),
+        ));
+    }
+    // Outgoing DMs get no alias key: the parser produces `recipient_alt`
+    // only on LID-recipient deliveries, so neither order carries the
+    // reciprocal evidence a read-only probe needs. Fails open.
+    if source.is_from_me {
+        return None;
+    }
+    if source.sender.to_non_ad() != source.chat.to_non_ad() {
+        return None;
+    }
+    let alternate = source.sender_alt.as_ref()?;
+    if !opposite_pn_lid_family(&source.chat, alternate) {
+        return None;
+    }
+    let alternate = alternate.to_non_ad();
+    Some(SenderMessageId::new(
+        alternate.clone(),
+        info.id.clone(),
+        alternate,
+    ))
+}
+
 #[cfg(test)]
 pub(crate) fn test_pending(
     pending: PendingPdoRequest,
@@ -560,11 +608,14 @@ impl Client {
         // Wire spelling, unresolved: this key is never compared against
         // anything the phone produces, so it has no namespace to agree with,
         // and a key that resolves would move when a LID mapping is learned.
-        // Why it names the sender at all is on `Client::pdo_requested`.
-        let gate_key = wacore::types::message::SenderMessageId::new(
+        // Why it names the sender at all is on `Client::pdo_requested`. The
+        // sender device is dropped, as in `dispatch_participant`: skmsg and
+        // pkmsg spell the same sender with and without one. The probe before
+        // the claim covers a respelling without moving this key.
+        let gate_key = SenderMessageId::new(
             info.source.chat.clone(),
             info.id.clone(),
-            info.source.sender.clone(),
+            info.source.sender.to_non_ad(),
         );
 
         // One request per message, like WA Web's session-lifetime set in
@@ -590,6 +641,36 @@ impl Client {
                     memo.outcome.load(std::sync::atomic::Ordering::Acquire) == PDO_FAILED
                 })
                 .await;
+        }
+        // Probe the alternate gate key this stanza names before claiming.
+        // Read-only: claim, pending reservation, failure release and TTL
+        // keep operating on the raw gate key below.
+        if let Some(alias_key) = placeholder_gate_alias(info)
+            && let Some(memo) = self.pdo_requested.get(&alias_key).await
+        {
+            let outcome = memo.outcome.load(std::sync::atomic::Ordering::Acquire);
+            // The reservation itself governs while unsent. Otherwise the
+            // live owner does, so a failed replacement cannot hide the
+            // sent memo behind it.
+            let governing = if outcome == PDO_IN_FLIGHT {
+                Some(Arc::clone(&memo))
+            } else {
+                memo.live_owner()
+            };
+            // Reciprocal naming is the corroboration: the governing memo's
+            // own alternate key must be this call's raw gate key.
+            if let Some(owner) = governing.as_ref()
+                && owner.info.source.is_from_me == info.source.is_from_me
+                && placeholder_gate_alias(&owner.info).as_ref() == Some(&gate_key)
+                && (outcome == PDO_IN_FLIGHT || !explicit_retry)
+            {
+                debug!(
+                    "PDO request already sent under alternate spelling for message {} from {}",
+                    info.id,
+                    info.source.sender.observe()
+                );
+                return Ok(None);
+            }
         }
         let request_id = self.generate_message_id_at(self.runtime.wall_time_secs_u64());
         let mut admission = None;
@@ -715,7 +796,13 @@ impl Client {
             // and removing it would let a later redelivery send a second
             // request for a message that already has one out.
             if claimed {
-                let same_owner = holder.message_info.source.sender == info.source.sender
+                // Gate identity, not wire spelling: exact chat, sender
+                // device dropped (whole-Jid equality after stripping keeps
+                // server and integrator), same direction and id.
+                let same_owner = holder.message_info.id == info.id
+                    && holder.message_info.source.chat == info.source.chat
+                    && holder.message_info.source.sender.to_non_ad()
+                        == info.source.sender.to_non_ad()
                     && holder.message_info.source.is_from_me == info.source.is_from_me;
                 self.pdo_requested
                     .upsert_with_by_ref(
@@ -4818,6 +4905,380 @@ mod tests {
             assert_eq!(transport.sent().len(), 1);
             let key = ChatMessageId::new(info.source.chat.clone(), info.id.clone());
             assert!(client.pdo_pending_requests.get(&key).await.is_some());
+        }
+
+        fn alias_info(
+            chat: &str,
+            sender: &str,
+            sender_alt: Option<&str>,
+            is_from_me: bool,
+            is_group: bool,
+            id: &str,
+        ) -> Arc<MessageInfo> {
+            Arc::new(MessageInfo {
+                id: id.into(),
+                source: wacore::types::message::MessageSource {
+                    chat: chat.parse().unwrap(),
+                    sender: sender.parse().unwrap(),
+                    sender_alt: sender_alt.map(|alt| alt.parse().unwrap()),
+                    is_from_me,
+                    is_group,
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+        }
+
+        fn alias_dm_info(chat: &str, alt: &str, id: &str) -> Arc<MessageInfo> {
+            alias_info(chat, chat, Some(alt), false, false, id)
+        }
+
+        fn alias_group_info(sender: &str, alt: &str, id: &str) -> Arc<MessageInfo> {
+            alias_info(
+                "120363000000000001@g.us",
+                sender,
+                Some(alt),
+                false,
+                true,
+                id,
+            )
+        }
+
+        async fn complete_pending(client: &Arc<Client>, key: &ChatMessageId) {
+            assert!(
+                client.pdo_pending_requests.get(key).await.is_some(),
+                "pending slot must exist before completing it"
+            );
+            client.pdo_pending_requests.remove(key).await;
+            assert!(
+                client.pdo_pending_requests.get(key).await.is_none(),
+                "pending slot cleared as a phone answer would clear it"
+            );
+        }
+
+        async fn alias_send_count(
+            client: &Arc<Client>,
+            transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+            first: &Arc<MessageInfo>,
+            second: &Arc<MessageInfo>,
+            key: &ChatMessageId,
+        ) -> usize {
+            client
+                .send_pdo_placeholder_resend_request(first)
+                .await
+                .unwrap();
+            assert_eq!(transport.sent().len(), 1, "first spelling sends once");
+            complete_pending(client, key).await;
+            client
+                .send_pdo_placeholder_resend_request(second)
+                .await
+                .unwrap();
+            transport.sent().len()
+        }
+
+        fn alias_pending_key(info: &Arc<MessageInfo>) -> ChatMessageId {
+            let source = &info.source;
+            let chat = if !source.is_group && source.chat.server.is_lid_family() {
+                let peer_alt = if source.is_from_me {
+                    &source.recipient_alt
+                } else {
+                    &source.sender_alt
+                };
+                peer_alt
+                    .as_ref()
+                    .map(|jid| jid.to_non_ad())
+                    .unwrap_or_else(|| source.chat.clone())
+            } else {
+                source.chat.clone()
+            };
+            ChatMessageId::new(chat, info.id.clone())
+        }
+
+        #[tokio::test]
+        async fn automatic_pdo_alias_send_counts_by_case() {
+            let pn = "12025550130@s.whatsapp.net";
+            let lid = "777000000000130@lid";
+            let pn131 = "12025550131@s.whatsapp.net";
+            let lid131 = "777000000000131@lid";
+            let id = "ALIAS_CASE_1";
+            // (first, second spelling, expected captured stanzas)
+            let cases: Vec<(Arc<MessageInfo>, Arc<MessageInfo>, usize, &str)> = vec![
+                (
+                    alias_dm_info(pn, lid, id),
+                    alias_dm_info(lid, pn, id),
+                    1,
+                    "dm pn then lid",
+                ),
+                (
+                    alias_dm_info(lid, pn, id),
+                    alias_dm_info(pn, lid, id),
+                    1,
+                    "dm lid then pn",
+                ),
+                (
+                    alias_info(
+                        pn,
+                        "12025550130:5@s.whatsapp.net",
+                        Some(lid),
+                        false,
+                        false,
+                        id,
+                    ),
+                    alias_info(lid, "777000000000130:5@lid", Some(pn), false, false, id),
+                    1,
+                    "dm same-device transition",
+                ),
+                (
+                    alias_info(lid, "777000000000130:5@lid", Some(pn), false, false, id),
+                    alias_info(
+                        pn,
+                        "12025550130:9@s.whatsapp.net",
+                        Some(lid),
+                        false,
+                        false,
+                        id,
+                    ),
+                    1,
+                    "dm device is not identity",
+                ),
+                (
+                    alias_group_info(pn131, lid131, id),
+                    alias_group_info(lid131, pn131, id),
+                    1,
+                    "group sender respelled",
+                ),
+                (
+                    alias_dm_info(pn, lid, id),
+                    alias_dm_info(lid131, pn, id),
+                    2,
+                    "distinct lid user with stale alt",
+                ),
+                (
+                    alias_info(pn, pn, None, false, false, id),
+                    alias_info("12025550130@lid", "12025550130@lid", None, false, false, id),
+                    2,
+                    "same digits, no mapping",
+                ),
+                (
+                    alias_group_info(pn131, lid131, id),
+                    alias_group_info("12025550132@s.whatsapp.net", "777000000000132@lid", id),
+                    2,
+                    "group second sender",
+                ),
+            ];
+            for (first, second, expected, label) in cases {
+                let (client, transport, _) = manual_retry_client().await;
+                let key = alias_pending_key(&first);
+                assert_eq!(
+                    alias_send_count(&client, &transport, &first, &second, &key).await,
+                    expected,
+                    "{label}"
+                );
+                if expected == 1 {
+                    assert!(
+                        client.pdo_pending_requests.get(&key).await.is_none(),
+                        "{label}: gated spelling reserves no pending slot"
+                    );
+                }
+            }
+        }
+
+        async fn self_sync_info(
+            client: &Arc<Client>,
+            recipient: &str,
+            peer_recipient_pn: Option<&str>,
+        ) -> Arc<MessageInfo> {
+            let mut builder = wacore_binary::builder::NodeBuilder::new("message")
+                .attr("from", "12025550100@s.whatsapp.net")
+                .attr("recipient", recipient)
+                .attr("id", "ALIAS_SELF_SYNC_1")
+                .attr("t", "1700000000");
+            if let Some(pn) = peer_recipient_pn {
+                builder = builder.attr("peer_recipient_pn", pn);
+            }
+            let node = builder.build();
+            let owned = crate::test_utils::node_to_owned_ref(&node);
+            Arc::new(client.parse_message_info(owned.get()).await.unwrap())
+        }
+
+        // Documented limitation: parser-real outgoing respellings carry no
+        // reciprocal alt evidence, so both orders fail open (2 sends).
+        #[tokio::test]
+        async fn automatic_pdo_self_sync_outgoing_alias_fails_open() {
+            let pn_peer = "12025550130@s.whatsapp.net";
+            let lid_peer = "777000000000130@lid";
+            for lid_first in [false, true] {
+                let (client, transport, _) = manual_retry_client().await;
+                let pn_info = self_sync_info(&client, pn_peer, None).await;
+                let lid_info = self_sync_info(&client, lid_peer, Some(pn_peer)).await;
+                let own_pn: Jid = "12025550100@s.whatsapp.net".parse().unwrap();
+                assert_eq!(pn_info.source.sender, own_pn);
+                assert_eq!(lid_info.source.sender, own_pn, "sender stays constant");
+                assert!(pn_info.source.recipient_alt.is_none());
+                assert_eq!(
+                    lid_info
+                        .source
+                        .recipient_alt
+                        .as_ref()
+                        .map(|jid| jid.to_string()),
+                    Some(pn_peer.to_string())
+                );
+                let (first, second) = if lid_first {
+                    (&lid_info, &pn_info)
+                } else {
+                    (&pn_info, &lid_info)
+                };
+                let key = ChatMessageId::new(pn_peer.parse().unwrap(), "ALIAS_SELF_SYNC_1".into());
+                assert_eq!(
+                    alias_send_count(&client, &transport, first, second, &key).await,
+                    2,
+                    "lid_first={lid_first}: outgoing respelling fails open, never suppressed"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn concurrent_automatic_pdo_alias_sends_once() {
+            let (client, transport, _) = manual_retry_client().await;
+            let pn_info = alias_dm_info(
+                "12025550130@s.whatsapp.net",
+                "777000000000130@lid",
+                "ALIAS_CONCURRENT_1",
+            );
+            let lid_info = alias_dm_info(
+                "777000000000130@lid",
+                "12025550130@s.whatsapp.net",
+                "ALIAS_CONCURRENT_1",
+            );
+            let (pn_result, lid_result) = tokio::join!(
+                client.send_pdo_placeholder_resend_request(&pn_info),
+                client.send_pdo_placeholder_resend_request(&lid_info),
+            );
+            pn_result.unwrap();
+            lid_result.unwrap();
+            assert_eq!(transport.sent().len(), 1);
+            // Concurrent control: the shared PN pending slot coalesces this
+            // pair even without the gate probe, unlike the sequential cases.
+            let key = ChatMessageId::new(
+                "12025550130@s.whatsapp.net".parse().unwrap(),
+                "ALIAS_CONCURRENT_1".into(),
+            );
+            assert!(
+                client.pdo_pending_requests.get(&key).await.is_some(),
+                "the concurrent winner keeps its pending slot"
+            );
+        }
+
+        #[tokio::test]
+        async fn explicit_pdo_retry_bypasses_alias_gate() {
+            let (client, transport, _) = manual_retry_client().await;
+            let pn_info = alias_dm_info(
+                "12025550130@s.whatsapp.net",
+                "777000000000130@lid",
+                "ALIAS_EXPLICIT_1",
+            );
+            let lid_info = alias_dm_info(
+                "777000000000130@lid",
+                "12025550130@s.whatsapp.net",
+                "ALIAS_EXPLICIT_1",
+            );
+            client
+                .send_pdo_placeholder_resend_request(&pn_info)
+                .await
+                .unwrap();
+            let key = ChatMessageId::new(
+                "12025550130@s.whatsapp.net".parse().unwrap(),
+                "ALIAS_EXPLICIT_1".into(),
+            );
+            complete_pending(&client, &key).await;
+            let retried = client
+                .retry_pdo_placeholder_resend_request(&lid_info)
+                .await
+                .unwrap();
+            assert!(retried.is_some(), "explicit retry must bypass a spent gate");
+            crate::test_utils::decode_sent_iq(&transport, 1).await;
+            assert_eq!(transport.sent().len(), 2);
+        }
+
+        #[tokio::test]
+        async fn automatic_pdo_alias_failed_replacement_keeps_sent_owner() {
+            let (client, transport, _) = manual_retry_client().await;
+            let pn_info = alias_dm_info(
+                "12025550130@s.whatsapp.net",
+                "777000000000130@lid",
+                "ALIAS_GOVERNING_1",
+            );
+            let lid_info = alias_dm_info(
+                "777000000000130@lid",
+                "12025550130@s.whatsapp.net",
+                "ALIAS_GOVERNING_1",
+            );
+            let sent =
+                PdoRequestMemo::new(&pn_info, "SENT_OWNER".into(), false, None).winning_owner(None);
+            sent.outcome
+                .store(super::super::PDO_SENT, std::sync::atomic::Ordering::Release);
+            let failed = PdoRequestMemo::new(&pn_info, "FAILED_RETRY".into(), true, Some(sent));
+            failed.outcome.store(
+                super::super::PDO_FAILED,
+                std::sync::atomic::Ordering::Release,
+            );
+            client
+                .pdo_requested
+                .insert(
+                    wacore::types::message::SenderMessageId::new(
+                        pn_info.source.chat.clone(),
+                        pn_info.id.clone(),
+                        pn_info.source.sender.to_non_ad(),
+                    ),
+                    failed,
+                )
+                .await;
+            client
+                .send_pdo_placeholder_resend_request(&lid_info)
+                .await
+                .unwrap();
+            assert!(
+                transport.sent().is_empty(),
+                "a failed replacement must not hide the sent owner behind it"
+            );
+        }
+
+        #[tokio::test]
+        async fn failed_automatic_pdo_send_does_not_block_alias_retry() {
+            let (client, transport, _) = manual_retry_client().await;
+            let pn_info = alias_dm_info(
+                "12025550130@s.whatsapp.net",
+                "777000000000130@lid",
+                "ALIAS_FAILED_1",
+            );
+            let lid_info = alias_dm_info(
+                "777000000000130@lid",
+                "12025550130@s.whatsapp.net",
+                "ALIAS_FAILED_1",
+            );
+            // No socket is the failure the existing memo tests use: the
+            // send errors after claiming, so its release path runs.
+            let socket = client.noise_socket.lock().unwrap().clone();
+            *client.noise_socket.lock().unwrap() = None;
+            assert!(
+                client
+                    .send_pdo_placeholder_resend_request(&pn_info)
+                    .await
+                    .is_err(),
+                "the socketless send must fail"
+            );
+            assert!(transport.sent().is_empty());
+            *client.noise_socket.lock().unwrap() = socket;
+            client
+                .send_pdo_placeholder_resend_request(&lid_info)
+                .await
+                .unwrap();
+            crate::test_utils::decode_sent_iq(&transport, 0).await;
+            assert_eq!(
+                transport.sent().len(),
+                1,
+                "a failed send releases its gate in either spelling"
+            );
         }
 
         #[tokio::test]
