@@ -3140,13 +3140,11 @@ impl Client {
     /// task after this returns and the locks are released. With no late
     /// names, or when terminal, no successor state is allocated and the
     /// pending obligation comes back for the tail to resolve.
-    #[allow(clippy::too_many_arguments)]
     fn close_retry_and_prepare_successor(
         &self,
         shared: &RetrySchedulerShared,
         absorbed_generation: Option<u64>,
-        gen_absorbed_stranded: bool,
-        gen_fatal_stranded: bool,
+        local_stranded_generation: Option<u64>,
         pending_names: &[WAPatchName],
         local_obligation: Option<SplitSettlementAttach>,
         local_obligation_mask: CollectionSet,
@@ -3261,12 +3259,14 @@ impl Client {
         } else {
             SyncSettles::JustTheCollections
         };
-        let successor_seed = successor_settles == SyncSettles::InitialSync
-            && (stranded_generation == Some(live_generation)
-                || gen_absorbed_stranded
-                || gen_fatal_stranded);
-        let stranded_live =
-            (stranded_generation == Some(live_generation)).then_some(live_generation);
+        // Local fatal and absorbed evidence counts only at the
+        // generation it was observed on. Evidence from a retired scope
+        // never seeds or dirties the live generation's settlement.
+        let stranded_live = (stranded_generation == Some(live_generation)
+            || local_stranded_generation == Some(live_generation))
+        .then_some(live_generation);
+        let successor_seed =
+            successor_settles == SyncSettles::InitialSync && stranded_live.is_some();
         let pending_obligation = if transfer_pending_obligation {
             None
         } else {
@@ -3578,8 +3578,7 @@ impl Client {
             let mut prepared = client.close_retry_and_prepare_successor(
                 &shared,
                 absorbed_generation,
-                gen_absorbed_stranded,
-                gen_fatal_stranded,
+                (gen_absorbed_stranded || gen_fatal_stranded).then_some(scope.generation()),
                 &pending,
                 obligation.take(),
                 obligation_mask,
@@ -3605,10 +3604,7 @@ impl Client {
                 .filter(|name| !prepared.late_names.contains(name))
                 .copied()
                 .collect();
-            let slice_dirty = gen_fatal_stranded
-                || gen_absorbed_stranded
-                || prepared.stranded_generation.is_some()
-                || !pending.is_empty();
+            let slice_dirty = prepared.stranded_generation.is_some() || !pending.is_empty();
             let mut resolved_obligation = false;
             let mut resolve_obligation = |arc: SplitSettlementAttach| {
                 if arc.generation() == live_generation {
@@ -13828,8 +13824,7 @@ mod retry_scheduler_coalescing_tests {
         let prepared = client.close_retry_and_prepare_successor(
             &old,
             None,
-            false,
-            false,
+            Some(stale_generation),
             &[WAPatchName::Regular],
             None,
             CollectionSet::default(),
@@ -13911,8 +13906,7 @@ mod retry_scheduler_coalescing_tests {
         let prepared = client.close_retry_and_prepare_successor(
             &old,
             Some(generation),
-            false,
-            false,
+            Some(generation),
             &[WAPatchName::Regular],
             None,
             CollectionSet::default(),
@@ -13964,8 +13958,7 @@ mod retry_scheduler_coalescing_tests {
         let prepared = client.close_retry_and_prepare_successor(
             &retired,
             Some(generation),
-            false,
-            false,
+            Some(generation),
             &[WAPatchName::RegularLow],
             None,
             CollectionSet::default(),
@@ -13976,6 +13969,97 @@ mod retry_scheduler_coalescing_tests {
             "a retired fact surfaces nothing"
         );
         assert_eq!(prepared.successor_settles, SyncSettles::JustTheCollections);
+
+        // Fresh authority, old fatal evidence. The worker last rebound
+        // on the old generation, then a fresh report merged before
+        // closure sampled the new one. The old fatal boolean must not
+        // seed the fresh successor or its split obligation.
+        let fresh = RetrySchedulerShared::new();
+        {
+            let mut claims = client
+                .app_state_syncing
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            claims.entries.insert(
+                SyncRegistryKey::Claim(RetryClaimKey::Batched(WAPatchName::Regular)),
+                SyncRegistryEntry::Claim(Arc::clone(&fresh)),
+            );
+        }
+        let fresh_obligation = SplitSettlement::new(generation + 1, 2);
+        fresh.merge(
+            &[WAPatchName::Regular],
+            None,
+            Some((SyncSettles::InitialSync, generation + 1)),
+            None,
+        );
+        assert!(fresh.merge_settlement(
+            Arc::clone(&fresh_obligation),
+            [WAPatchName::Regular].into_iter().collect()
+        ));
+        let prepared = client.close_retry_and_prepare_successor(
+            &fresh,
+            None,
+            Some(generation),
+            &[WAPatchName::Regular],
+            None,
+            CollectionSet::default(),
+        );
+        assert_eq!(prepared.live_generation, generation + 1);
+        assert_eq!(prepared.successor_settles, SyncSettles::InitialSync);
+        assert!(
+            !prepared.successor_seed,
+            "old-generation fatal evidence cannot seed fresh authority"
+        );
+        assert_eq!(prepared.stranded_generation, None);
+        let successor = prepared.successor_shared.expect("fresh successor prepared");
+        {
+            let state = successor.lock_state();
+            assert!(
+                state
+                    .settlement
+                    .as_ref()
+                    .is_some_and(|pending| Arc::ptr_eq(pending, &fresh_obligation)),
+                "the exact fresh obligation transfers"
+            );
+            assert_eq!(state.stranded_generation, None);
+        }
+
+        // Same-generation control. Fatal evidence tagged with the live
+        // generation still seeds and surfaces.
+        let same_gen = RetrySchedulerShared::new();
+        {
+            let mut claims = client
+                .app_state_syncing
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            claims.entries.insert(
+                SyncRegistryKey::Claim(RetryClaimKey::Batched(WAPatchName::RegularLow)),
+                SyncRegistryEntry::Claim(Arc::clone(&same_gen)),
+            );
+        }
+        same_gen.merge(
+            &[WAPatchName::RegularLow],
+            None,
+            Some((SyncSettles::InitialSync, generation + 1)),
+            None,
+        );
+        let prepared = client.close_retry_and_prepare_successor(
+            &same_gen,
+            None,
+            Some(generation + 1),
+            &[WAPatchName::RegularLow],
+            None,
+            CollectionSet::default(),
+        );
+        assert_eq!(prepared.live_generation, generation + 1);
+        assert_eq!(prepared.successor_settles, SyncSettles::InitialSync);
+        assert!(
+            prepared.successor_seed,
+            "same-generation fatal evidence still seeds"
+        );
+        assert_eq!(prepared.stranded_generation, Some(generation + 1));
     }
 
     /// Drives a plain two-name carrier through seven refused rounds,
