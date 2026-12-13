@@ -331,24 +331,31 @@ async fn run_dirty_batch(
         let (outcome, error) = client_clone
             .sync_collections_batched_attempt(requested.clone(), scope)
             .await;
-        // Rebound again after the batch. The scope was pinned before
-        // it, so a reconnect during the sync would have the report
-        // discard the outcome — and with it the retry — for collections
-        // whose dirty bit the server already considers clean. Reporting
-        // against the live connection keeps the retry, and the outcome
-        // describes the collections either way.
+        // A reconnect during the batch moved the generation: this outcome
+        // belongs to the retired socket. Drop its classification entirely
+        // and schedule the owed work plainly on the live connection
+        // instead. Same generation reports as before.
         let mut scope = scope;
-        scope.rebind(
+        let moved = scope.rebind(
             client_clone
                 .connection_generation
                 .load(std::sync::atomic::Ordering::SeqCst),
         );
-        // Reported unless the client is going away for good. A planned
-        // reconnect used to drop this, which took the retry with it —
-        // and the server already considers the dirty bit clean, so
-        // nothing would ask again. The scheduler rebinds once the
-        // replacement is live.
-        if !client_clone.is_terminal() {
+        if moved {
+            if !client_clone.is_terminal() {
+                client_clone.schedule_app_state_retry(
+                    requested,
+                    scope,
+                    crate::client::SyncSettles::JustTheCollections,
+                    false,
+                );
+            }
+        } else if !client_clone.is_terminal() {
+            // Reported unless the client is going away for good. A planned
+            // reconnect used to drop this, which took the retry with it —
+            // and the server already considers the dirty bit clean, so
+            // nothing would ask again. The scheduler rebinds once the
+            // replacement is live.
             client_clone.report_background_attempt(
                 "app state re-sync after dirty notification",
                 scope,
@@ -993,6 +1000,207 @@ mod tests {
             "a retired scope sends no clean in either class"
         );
         client.signal_shutdown_sync();
+    }
+
+    /// One dirty batch against a scripted transport: the clean IQ answers
+    /// at once, the sync IQ answer is held until `release_sync` permits it.
+    async fn dirty_batch_fixture() -> (
+        Arc<Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+        Arc<tokio::sync::Semaphore>,
+        crate::test_utils::AppStateFailureRecorder,
+        crate::types::events::Subscription,
+    ) {
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime(
+            crate::test_utils::create_test_backend().await,
+            Arc::new(crate::runtime_impl::TokioRuntime),
+        )
+        .await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let recorder = crate::test_utils::AppStateFailureRecorder::default();
+        let subscription = recorder.subscribe(&client);
+        let answers = Arc::new(tokio::sync::Semaphore::new(0));
+        (client, transport, answers, recorder, subscription)
+    }
+
+    fn spawn_dirty_server(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        sync_code: &'static str,
+        sync_backoff: Option<&'static str>,
+        answers: Arc<tokio::sync::Semaphore>,
+    ) -> tokio::task::JoinHandle<()> {
+        let client = Arc::clone(client);
+        let transport = Arc::clone(transport);
+        tokio::spawn(async move {
+            let mut frame = 0usize;
+            loop {
+                let node = crate::test_utils::decode_sent_iq(&transport, frame).await;
+                let node = node.get().to_owned();
+                let id = node
+                    .attrs()
+                    .optional_string("id")
+                    .expect("every IQ carries an id")
+                    .into_owned();
+                let response = if frame == 0 {
+                    NodeBuilder::new("iq")
+                        .attr("type", "result")
+                        .attr("id", &id)
+                        .attr("from", "s.whatsapp.net")
+                        .build()
+                } else if frame == 1 {
+                    answers
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .expect("answer gate is never closed")
+                        .forget();
+                    let mut error = NodeBuilder::new("error")
+                        .attr("code", sync_code)
+                        .attr("text", "global");
+                    if let Some(backoff) = sync_backoff {
+                        error = error.attr("backoff", backoff);
+                    }
+                    NodeBuilder::new("iq")
+                        .attr("type", "error")
+                        .attr("id", &id)
+                        .attr("from", "s.whatsapp.net")
+                        .children([error.build()])
+                        .build()
+                } else {
+                    let collections: Vec<_> = node
+                        .get_optional_child("sync")
+                        .expect("sync child")
+                        .get_children_by_tag("collection")
+                        .map(|collection| {
+                            NodeBuilder::new("collection")
+                                .attr(
+                                    "name",
+                                    collection
+                                        .attrs()
+                                        .optional_string("name")
+                                        .expect("every collection is named")
+                                        .into_owned(),
+                                )
+                                .build()
+                        })
+                        .collect();
+                    NodeBuilder::new("iq")
+                        .attr("type", "result")
+                        .attr("id", &id)
+                        .attr("from", "s.whatsapp.net")
+                        .children([NodeBuilder::new("sync").children(collections).build()])
+                        .build()
+                };
+                crate::test_utils::answer_iq(&client, &id, &response).await;
+                frame += 1;
+            }
+        })
+    }
+
+    fn syncd_dirty_node() -> wacore_binary::Node {
+        NodeBuilder::new("ib")
+            .children([NodeBuilder::new("dirty")
+                .attr("type", "syncd_app_state")
+                .build()])
+            .build()
+    }
+
+    async fn retire_generation(client: &Client) {
+        let generation = client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        client.set_generation_for_test(generation + 1, std::sync::atomic::Ordering::SeqCst);
+        client
+            .authenticated_generation
+            .store(generation + 1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// A global 400 that lands after the generation moved belongs to the
+    /// retired socket. It publishes no fatal event on the replacement, and
+    /// the owed work is scheduled there as ordinary recovery.
+    #[tokio::test]
+    async fn dirty_sync_fatal_after_generation_change_schedules_recovery_without_event() {
+        let (client, transport, answers, recorder, _subscription) = dirty_batch_fixture().await;
+        let server = spawn_dirty_server(&client, &transport, "400", None, Arc::clone(&answers));
+
+        let node = syncd_dirty_node();
+        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+        crate::test_utils::poll_until("the sync IQ", || transport.sent().len() >= 2).await;
+
+        retire_generation(&client).await;
+        answers.add_permits(1);
+
+        // Ordinary recovery fetches on the replacement after its budget sleep.
+        crate::test_utils::poll_until("the recovery IQ", || transport.sent().len() >= 3).await;
+        assert!(
+            recorder.records().is_empty(),
+            "the stale fatal must not publish on the new generation: {:?}",
+            recorder.records()
+        );
+        server.abort();
+    }
+
+    /// The stale-classification twin for a retryable answer with a large
+    /// hint: no floor crosses the generation boundary either.
+    #[tokio::test]
+    async fn dirty_sync_backoff_after_generation_change_schedules_without_floor() {
+        let (client, transport, answers, recorder, _subscription) = dirty_batch_fixture().await;
+        let server = spawn_dirty_server(
+            &client,
+            &transport,
+            "503",
+            Some("3600"),
+            Arc::clone(&answers),
+        );
+
+        let node = syncd_dirty_node();
+        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+        crate::test_utils::poll_until("the sync IQ", || transport.sent().len() >= 2).await;
+
+        retire_generation(&client).await;
+        answers.add_permits(1);
+
+        crate::test_utils::poll_until("the recovery IQ", || transport.sent().len() >= 3).await;
+        assert!(recorder.records().is_empty());
+        server.abort();
+    }
+
+    /// Same-generation control: the fatal publishes as before.
+    #[tokio::test]
+    async fn dirty_sync_fatal_same_generation_still_publishes() {
+        let (client, transport, answers, recorder, _subscription) = dirty_batch_fixture().await;
+        let server = spawn_dirty_server(&client, &transport, "400", None, Arc::clone(&answers));
+
+        let node = syncd_dirty_node();
+        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+        crate::test_utils::poll_until("the sync IQ", || transport.sent().len() >= 2).await;
+        answers.add_permits(1);
+
+        crate::test_utils::poll_until("the fatal dispatch", || !recorder.records().is_empty())
+            .await;
+        assert_eq!(recorder.records()[0].fatal.len(), 5);
+        server.abort();
+    }
+
+    /// Same-generation shutdown control: a late fatal publishes nothing.
+    #[tokio::test]
+    async fn dirty_sync_fatal_after_shutdown_is_not_published() {
+        let (client, transport, answers, recorder, _subscription) = dirty_batch_fixture().await;
+        let server = spawn_dirty_server(&client, &transport, "400", None, Arc::clone(&answers));
+
+        let node = syncd_dirty_node();
+        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+        crate::test_utils::poll_until("the sync IQ", || transport.sent().len() >= 2).await;
+        client.signal_shutdown_sync();
+        answers.add_permits(1);
+
+        crate::test_utils::yield_to_spawned().await;
+        assert!(
+            recorder.records().is_empty(),
+            "a fatal that lands after shutdown is not published"
+        );
+        server.abort();
     }
 
     #[tokio::test]

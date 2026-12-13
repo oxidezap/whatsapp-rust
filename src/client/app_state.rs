@@ -2703,7 +2703,15 @@ impl Client {
                                     &global_fatal_outcome(&[name]),
                                     client.session_ready_reached(Ordering::Relaxed),
                                 );
-                                return;
+                                // A duplicate merged during the fetch, or
+                                // reentrantly by the handler above, is a new
+                                // request under this claim. The close
+                                // handshake refuses while one is pending;
+                                // fall through and let the loop fetch it, or
+                                // the loop-exit rescue hand it on.
+                                if client.app_state_syncing.close_retry_scheduler(&shared) {
+                                    return;
+                                }
                             }
                             Some(GlobalIqOutcome::RetryAfter(next_floor)) => {
                                 let _ = shared.merge(
@@ -2737,12 +2745,22 @@ impl Client {
                 }
                 debug!(target: "Client/AppState", "The {name:?} attempt did not settle it; keeping it queued");
             }
-            let _ = registry.close_retry_and_take_extra(&shared);
+            let extras = registry.close_retry_and_take_extra(&shared);
             let attempts = budget.attempts();
             warn!(
                 target: "Client/AppState",
                 "App state task for {name:?} still unsynced after {attempts} attempts"
             );
+            // Extras merged after the last drain are new requests, not this
+            // trigger's retries. Hand them to a fresh schedule, floor kept,
+            // unless the client finished meanwhile.
+            if !extras.is_empty()
+                && let Some(client) = weak_client.upgrade()
+                && !client.is_terminal()
+            {
+                let floor = retry_floor_remaining(&runtime, &shared);
+                client.schedule_app_state_task_retry_with_delay_floor(name, full_sync, floor);
+            }
         }));
     }
 
@@ -11203,6 +11221,320 @@ mod global_iq_tests {
             "a fatal that lands after shutdown is not published: {:?}",
             recorder.records()
         );
+        server.abort();
+    }
+
+    /// A duplicate that merges while the scheduler's fetch is in flight is
+    /// a new request, not a retry of the refused attempt. The fatal return
+    /// must not drop it: the close handshake refuses, the loop continues,
+    /// and the duplicate gets its own fetch.
+    #[tokio::test]
+    async fn task_fatal_preserves_duplicate_queued_during_the_iq() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let server = spawn_global_server(
+            &client,
+            &transport,
+            vec![
+                GlobalStep::Error("503", None),
+                GlobalStep::Error("400", None),
+                GlobalStep::Clean,
+            ],
+            0,
+            Arc::clone(&answers),
+        );
+        let task_client = Arc::clone(&client);
+        let task = tokio::spawn(async move {
+            task_client
+                .process_sync_task(MajorSyncTask::AppStateSync {
+                    name: WAPatchName::Regular,
+                    full_sync: false,
+                })
+                .await;
+        });
+        await_frames(&transport, 1).await;
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+        task.await.expect("the task sync should not panic");
+        await_sleeps(&runtime, 1).await;
+
+        runtime.release(1);
+        await_frames(&transport, 2).await;
+        // Queue the duplicate while the scheduler fetch is in flight.
+        client.schedule_app_state_task_retry_with_delay_floor(
+            WAPatchName::Regular,
+            false,
+            Duration::ZERO,
+        );
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+
+        await_sleeps(&runtime, 2).await;
+        assert_eq!(runtime.recorded()[1], Duration::from_secs(2));
+        crate::test_utils::poll_until("the fatal dispatch", || !recorder.records().is_empty())
+            .await;
+        assert_eq!(recorder.records()[0].fatal, vec!["regular".to_owned()]);
+
+        runtime.release(1);
+        await_frames(&transport, 3).await;
+        answers.add_permits(1);
+        await_claim_released(
+            &client,
+            RetryClaimKey::Task {
+                name: WAPatchName::Regular,
+                full_sync: false,
+            },
+        )
+        .await;
+        assert_eq!(transport.sent().len(), 3);
+        assert_eq!(recorder.records().len(), 1);
+        server.abort();
+    }
+
+    /// The same preservation when the duplicate arrives reentrantly from
+    /// the fatal event handler itself, synchronously during dispatch.
+    #[tokio::test]
+    async fn task_fatal_preserves_duplicate_merged_by_the_failure_handler() {
+        struct ReschedulingHandler {
+            weak: std::sync::Weak<Client>,
+            fired: AtomicBool,
+        }
+
+        impl crate::types::events::EventHandler for ReschedulingHandler {
+            fn handle_event(&self, event: Arc<Event>) {
+                if let Event::AppStateSyncFailed(failed) = &*event
+                    && failed.fatal.iter().any(|name| name == "regular")
+                    && !self.fired.swap(true, Ordering::SeqCst)
+                    && let Some(client) = self.weak.upgrade()
+                {
+                    client.schedule_app_state_task_retry_with_delay_floor(
+                        WAPatchName::Regular,
+                        false,
+                        Duration::ZERO,
+                    );
+                }
+            }
+        }
+
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let _handler_subscription = client.subscribe_handler(Arc::new(ReschedulingHandler {
+            weak: Arc::downgrade(&client),
+            fired: AtomicBool::new(false),
+        }));
+        let answers = answer_gate();
+        let server = spawn_global_server(
+            &client,
+            &transport,
+            vec![
+                GlobalStep::Error("503", None),
+                GlobalStep::Error("400", None),
+                GlobalStep::Clean,
+            ],
+            0,
+            Arc::clone(&answers),
+        );
+        let task_client = Arc::clone(&client);
+        let task = tokio::spawn(async move {
+            task_client
+                .process_sync_task(MajorSyncTask::AppStateSync {
+                    name: WAPatchName::Regular,
+                    full_sync: false,
+                })
+                .await;
+        });
+        await_frames(&transport, 1).await;
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+        task.await.expect("the task sync should not panic");
+        await_sleeps(&runtime, 1).await;
+
+        runtime.release(1);
+        await_frames(&transport, 2).await;
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+
+        await_sleeps(&runtime, 2).await;
+        assert_eq!(runtime.recorded()[1], Duration::from_secs(2));
+        assert_eq!(recorder.records().len(), 1);
+
+        runtime.release(1);
+        await_frames(&transport, 3).await;
+        answers.add_permits(1);
+        await_claim_released(
+            &client,
+            RetryClaimKey::Task {
+                name: WAPatchName::Regular,
+                full_sync: false,
+            },
+        )
+        .await;
+        assert_eq!(transport.sent().len(), 3);
+        assert_eq!(
+            recorder.records().len(),
+            1,
+            "the handler fired once, one dispatch"
+        );
+        server.abort();
+    }
+
+    /// The duplicate survives even when it merges during the last budgeted
+    /// attempt: exhaustion hands it to a fresh scheduler instead of
+    /// dropping it with the spent budget.
+    #[tokio::test]
+    async fn task_fatal_on_last_attempt_preserves_duplicate_as_fresh_schedule() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let mut script: Vec<GlobalStep> = vec![GlobalStep::Error("503", None)];
+        script.extend((0..7).map(|_| GlobalStep::Error("503", None)));
+        script.push(GlobalStep::Error("400", None));
+        script.push(GlobalStep::Clean);
+        let server = spawn_global_server(&client, &transport, script, 0, Arc::clone(&answers));
+        let task_client = Arc::clone(&client);
+        let task = tokio::spawn(async move {
+            task_client
+                .process_sync_task(MajorSyncTask::AppStateSync {
+                    name: WAPatchName::Regular,
+                    full_sync: false,
+                })
+                .await;
+        });
+        await_frames(&transport, 1).await;
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+        task.await.expect("the task sync should not panic");
+
+        // Scheduler attempts 1..=7 answer 503; attempt 8 answers 400 with
+        // the duplicate queued during its flight.
+        for attempt in 1..=8usize {
+            await_sleeps(&runtime, attempt).await;
+            assert_eq!(
+                runtime.recorded()[attempt - 1],
+                Duration::from_secs(1u64 << (attempt - 1)),
+                "budget step for attempt {attempt}"
+            );
+            if attempt == 8 {
+                runtime.release(1);
+                await_frames(&transport, 9).await;
+                client.schedule_app_state_task_retry_with_delay_floor(
+                    WAPatchName::Regular,
+                    false,
+                    Duration::ZERO,
+                );
+                runtime.arm_next_sleep();
+                answers.add_permits(1);
+            } else {
+                runtime.release(1);
+                await_frames(&transport, attempt + 1).await;
+                runtime.arm_next_sleep();
+                answers.add_permits(1);
+            }
+        }
+
+        // The fresh schedule sleeps on a new budget's first step.
+        await_sleeps(&runtime, 9).await;
+        assert_eq!(runtime.recorded()[8], Duration::from_secs(1));
+        crate::test_utils::poll_until("the fatal dispatch", || !recorder.records().is_empty())
+            .await;
+        assert_eq!(recorder.records()[0].fatal, vec!["regular".to_owned()]);
+
+        runtime.release(1);
+        await_frames(&transport, 10).await;
+        answers.add_permits(1);
+        await_claim_released(
+            &client,
+            RetryClaimKey::Task {
+                name: WAPatchName::Regular,
+                full_sync: false,
+            },
+        )
+        .await;
+        assert_eq!(transport.sent().len(), 10);
+        assert_eq!(recorder.records().len(), 1);
+        server.abort();
+    }
+
+    /// A failure handler that merges a duplicate and then shuts the client
+    /// down must not produce a fresh schedule. The loop-end rescue checks
+    /// terminal state before spawning, exactly like the settle loop does.
+    #[tokio::test]
+    async fn task_fatal_on_last_attempt_with_handler_shutdown_spawns_nothing() {
+        struct MergeAndShutdownHandler {
+            weak: std::sync::Weak<Client>,
+            fired: AtomicBool,
+        }
+
+        impl crate::types::events::EventHandler for MergeAndShutdownHandler {
+            fn handle_event(&self, event: Arc<Event>) {
+                if let Event::AppStateSyncFailed(failed) = &*event
+                    && failed.fatal.iter().any(|name| name == "regular")
+                    && !self.fired.swap(true, Ordering::SeqCst)
+                    && let Some(client) = self.weak.upgrade()
+                {
+                    client.schedule_app_state_task_retry_with_delay_floor(
+                        WAPatchName::Regular,
+                        false,
+                        Duration::ZERO,
+                    );
+                    client.signal_shutdown_sync();
+                }
+            }
+        }
+
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let _handler_subscription = client.subscribe_handler(Arc::new(MergeAndShutdownHandler {
+            weak: Arc::downgrade(&client),
+            fired: AtomicBool::new(false),
+        }));
+        let answers = answer_gate();
+        let mut script: Vec<GlobalStep> = vec![GlobalStep::Error("503", None)];
+        script.extend((0..7).map(|_| GlobalStep::Error("503", None)));
+        script.push(GlobalStep::Error("400", None));
+        script.push(GlobalStep::Clean);
+        let server = spawn_global_server(&client, &transport, script, 0, Arc::clone(&answers));
+        let task_client = Arc::clone(&client);
+        let task = tokio::spawn(async move {
+            task_client
+                .process_sync_task(MajorSyncTask::AppStateSync {
+                    name: WAPatchName::Regular,
+                    full_sync: false,
+                })
+                .await;
+        });
+        await_frames(&transport, 1).await;
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+        task.await.expect("the task sync should not panic");
+
+        for attempt in 1..=8usize {
+            await_sleeps(&runtime, attempt).await;
+            runtime.release(1);
+            await_frames(&transport, attempt + 1).await;
+            if attempt < 8 {
+                runtime.arm_next_sleep();
+            }
+            answers.add_permits(1);
+        }
+
+        await_claim_released(
+            &client,
+            RetryClaimKey::Task {
+                name: WAPatchName::Regular,
+                full_sync: false,
+            },
+        )
+        .await;
+        assert_eq!(
+            runtime.recorded().len(),
+            8,
+            "no fresh schedule sleeps after the handler shutdown: {:?}",
+            runtime.recorded()
+        );
+        assert_eq!(transport.sent().len(), 9);
+        assert_eq!(recorder.records().len(), 1);
         server.abort();
     }
 
