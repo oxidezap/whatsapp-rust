@@ -495,10 +495,11 @@ impl Client {
     }
 
     /// Runs only after the inbound journal has durably retained this carrier.
-    pub(crate) async fn commit_history_sync_carrier(
+    pub(crate) async fn commit_history_sync_carrier_with_intake(
         self: &Arc<Self>,
         info: &crate::types::message::MessageInfo,
         carrier: Bytes,
+        live_intake: bool,
     ) -> Result<(), HistorySyncError> {
         if self.history_sync_durability_hook.get().is_none()
             || !info.source.is_from_me
@@ -510,8 +511,12 @@ impl Client {
         let (_, notification) = wacore::messages::decode_unpadded_detached_history_sync(carrier)?;
         if let Some(notification) = notification {
             // The durable live intake answers the same outbound slot the
-            // direct intake in `handle_history_sync` answers.
-            complete_on_demand_history_slot(self, &notification);
+            // direct intake in `handle_history_sync` answers. A journal
+            // replay of this carrier already had that intake, so it must
+            // not complete a fresh ask made after the first answer.
+            if live_intake {
+                complete_on_demand_history_slot(self, &notification);
+            }
             let key = HistorySyncKey {
                 chat: info.source.chat.to_string(),
                 sender: info.source.sender.to_string(),

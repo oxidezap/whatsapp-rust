@@ -1211,6 +1211,7 @@ mod tests {
             storage_sender: None,
             consumer_claimed: false,
             receipt_pending: false,
+            history_replay: false,
         };
         let worker = item.retention.clone().expect("existing live charge");
         assert_eq!(lock(&retention.budget).admissions, 1);

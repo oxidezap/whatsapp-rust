@@ -220,10 +220,13 @@ struct OnDemandHistoryScope {
 
 /// One exact on-demand page ask, as written to the wire. Every field the
 /// phone is told is part of the identity, so a different cursor, count, or
-/// chat spelling never coalesces.
-#[derive(Clone, PartialEq, Eq, Hash)]
+/// chat spelling never coalesces. The chat is stored only in its rendered
+/// form, which is the form the proto carries: derived `Jid` equality also
+/// compares the integrator, which the rendering omits, so two interop
+/// spellings of one rendered chat would otherwise count as two asks.
+#[derive(Clone, PartialEq, Eq)]
 struct OnDemandHistoryKey {
-    chat: Jid,
+    chat_rendered: String,
     oldest_msg_id: String,
     oldest_msg_from_me: bool,
     oldest_msg_timestamp_ms: i64,
@@ -239,7 +242,7 @@ impl OnDemandHistoryKey {
         count: i32,
     ) -> Self {
         Self {
-            chat: chat_jid.clone(),
+            chat_rendered: chat_jid.to_string(),
             oldest_msg_id: oldest_msg_id.to_string(),
             oldest_msg_from_me,
             oldest_msg_timestamp_ms,
@@ -266,12 +269,14 @@ impl OnDemandHistoryEntry {
     /// Moves out of the sending state once. An answer that beat the send
     /// returns keeps `ODHS_ANSWERED`, so the send finishing afterwards
     /// cannot resurrect a pending entry the answer already completed.
-    fn settle_send(&self, outcome: u8) {
-        let _ = self.outcome.try_update(
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-            |state| (state == ODHS_SENDING).then_some(outcome),
-        );
+    fn settle_send(&self, outcome: u8) -> bool {
+        self.outcome
+            .try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |state| (state == ODHS_SENDING).then_some(outcome),
+            )
+            .is_ok()
     }
 }
 
@@ -372,13 +377,29 @@ impl OnDemandHistoryRegistry {
     }
 }
 
-/// Marks a claimed entry failed when the owning send future is dropped
-/// mid-send, so a cancelled ask frees its slot and wakes any caller that
-/// attached to it. A settled send has already left `ODHS_SENDING`, and an
-/// early answer has left it too, so the guard stays out of both.
+/// Settles a claimed entry from whichever side owns the send at the time.
+/// Before the socket writer accepts the frame the guard lives in the
+/// caller's send future, so cancelling that future frees the slot at
+/// once. Once the writer owns it, this observer rides the socket job:
+/// `sent` resolves the entry even if the originating caller was
+/// cancelled while the frame sat queued, and dropping before `sent`
+/// fails the entry and wakes attached callers to take over. Settlement is
+/// a single transition out of `ODHS_SENDING`, so an early answer already
+/// recorded is never overwritten. The client is held weakly, matching
+/// the socket job lifetime against the registry's own.
 struct OnDemandHistoryGuard {
-    client: Arc<Client>,
+    client: std::sync::Weak<Client>,
     entry: Arc<OnDemandHistoryEntry>,
+}
+
+impl wacore::socket::noise_socket::SendObserver for OnDemandHistoryGuard {
+    fn sending(&self) {}
+
+    fn sent(&self) {
+        if self.entry.settle_send(ODHS_SENT) {
+            self.entry.settled.notify(usize::MAX);
+        }
+    }
 }
 
 impl Drop for OnDemandHistoryGuard {
@@ -389,7 +410,9 @@ impl Drop for OnDemandHistoryGuard {
             |state| (state == ODHS_SENDING).then_some(ODHS_FAILED),
         );
         if cancelled.is_ok() {
-            self.client.remove_on_demand_history_entry(&self.entry);
+            if let Some(client) = self.client.upgrade() {
+                client.remove_on_demand_history_entry(&self.entry);
+            }
             self.entry.settled.notify(usize::MAX);
         }
     }
@@ -418,7 +441,7 @@ async fn wait_on_demand_send_settled(
     client: &Client,
     entry: &Arc<OnDemandHistoryEntry>,
     bound_scope: &OnDemandHistoryScope,
-    bound_connection: &wacore::runtime::ShutdownSignal,
+    bound_connection: &crate::client::BoundConnection<'_>,
 ) -> OnDemandWait {
     use futures::FutureExt as _;
     if entry.scope != *bound_scope {
@@ -427,20 +450,16 @@ async fn wait_on_demand_send_settled(
     loop {
         let settled = entry.settled.listen();
         let session_changed = client.session_state_notifier.listen();
+        let identity_changed = client.persistence_manager.save_notification().listen();
         let terminal = client.shutdown_signal();
-        let connection_fut = wacore::runtime::wait_for_shutdown(bound_connection);
+        let connection_fut = wacore::runtime::wait_for_shutdown(&bound_connection.shutdown);
         let terminal_fut = wacore::runtime::wait_for_shutdown(&terminal);
-        if bound_connection.is_fired()
+        if bound_connection.ensure_current().is_err()
             || terminal.is_fired()
             || client.is_permanently_stopped()
             || client.on_demand_history_scope() != *bound_scope
         {
             return OnDemandWait::Shutdown;
-        }
-        match entry.outcome.load(std::sync::atomic::Ordering::Acquire) {
-            ODHS_SENT | ODHS_ANSWERED => return OnDemandWait::SettledOk,
-            ODHS_FAILED => return OnDemandWait::SettledFailed,
-            _ => {}
         }
         let elapsed = client
             .runtime
@@ -450,12 +469,18 @@ async fn wait_on_demand_send_settled(
         if remaining.is_zero() {
             return OnDemandWait::Retry;
         }
+        match entry.outcome.load(std::sync::atomic::Ordering::Acquire) {
+            ODHS_SENT | ODHS_ANSWERED => return OnDemandWait::SettledOk,
+            ODHS_FAILED => return OnDemandWait::SettledFailed,
+            _ => {}
+        }
         let listens = async move {
             futures::select_biased! {
                 _ = connection_fut.fuse() => {}
                 _ = terminal_fut.fuse() => {}
                 _ = settled.fuse() => {}
                 _ = session_changed.fuse() => {}
+                _ = identity_changed.fuse() => {}
             }
         };
         let timed_out = wacore::runtime::timeout(&*client.runtime, remaining, listens)
@@ -703,7 +728,7 @@ fn self_peer_target(device: &wacore::store::Device) -> Result<Jid, crate::client
 }
 
 fn history_sync_on_demand_message(
-    chat_jid: &Jid,
+    chat_jid_rendered: &str,
     oldest_msg_id: &str,
     oldest_msg_from_me: bool,
     oldest_msg_timestamp_ms: i64,
@@ -715,7 +740,7 @@ fn history_sync_on_demand_message(
             Some(wa::message::PeerDataOperationRequestType::HISTORY_SYNC_ON_DEMAND);
         proto.history_sync_on_demand_request = waproto::protobuf::MessageField::some({
             let mut proto = wa::message::peer_data_operation_request_message::HistorySyncOnDemandRequest::default();
-            proto.chat_jid = Some(chat_jid.to_string());
+            proto.chat_jid = Some(chat_jid_rendered.to_string());
             proto.oldest_msg_id = Some(oldest_msg_id.to_string());
             proto.oldest_msg_from_me = Some(oldest_msg_from_me);
             proto.oldest_msg_timestamp_ms = Some(oldest_msg_timestamp_ms);
@@ -1266,9 +1291,9 @@ impl Client {
         // resending under a later account or connection. A genuinely new
         // call binds the then-current scope afresh.
         let bound_scope = self.on_demand_history_scope();
-        let bound_connection = self.connection_shutdown_signal();
+        let bound_connection = self.capture_connection_scope()?;
         let retired = |client: &Self| {
-            bound_connection.is_fired()
+            bound_connection.ensure_current().is_err()
                 || client.is_permanently_stopped()
                 || client.on_demand_history_scope() != bound_scope
         };
@@ -1305,6 +1330,12 @@ impl Client {
                             if retired(self) {
                                 return Err(crate::client::ClientError::NotConnected.into());
                             }
+                            if entry.expired(self.runtime.monotonic_time()) {
+                                // Expiry beats a late settle for a reused
+                                // id. Claiming again sends under the bound
+                                // scope or joins a live entry.
+                                continue;
+                            }
                             return Ok(entry.request_id.clone());
                         }
                         OnDemandWait::SettledFailed | OnDemandWait::Retry => {
@@ -1321,28 +1352,55 @@ impl Client {
                     }
                 }
                 OnDemandHistoryClaim::Owner(entry) => {
-                    let _guard = OnDemandHistoryGuard {
-                        client: self.clone(),
+                    let observer = OnDemandHistoryGuard {
+                        client: Arc::downgrade(self),
                         entry: entry.clone(),
                     };
                     let peer_target =
                         self_peer_target(&self.persistence_manager.get_device_snapshot())?;
-                    let msg = history_sync_on_demand_message(
-                        &key.chat,
-                        &key.oldest_msg_id,
-                        key.oldest_msg_from_me,
-                        key.oldest_msg_timestamp_ms,
-                        key.count,
-                    );
-                    info!(
-                        "Sending PDO history sync on-demand request for chat {} (count={}) to {}",
-                        key.chat.observe(),
-                        key.count,
-                        peer_target.observe()
-                    );
-                    let result = self
-                        .send_peer_message_with_id(peer_target, &msg, request_id)
-                        .await;
+                    let result = {
+                        let scope = (bound_connection.generation, bound_connection.socket.clone());
+                        async {
+                            self.ensure_e2e_sessions(std::slice::from_ref(&peer_target))
+                                .await?;
+                            if bound_connection.ensure_current().is_err()
+                                || self.is_permanently_stopped()
+                                || self.on_demand_history_scope() != bound_scope
+                            {
+                                return Err(crate::client::ClientError::NotConnected.into());
+                            }
+                            let Some(socket) = scope.1.upgrade() else {
+                                return Err(crate::client::ClientError::NotConnected.into());
+                            };
+                            let msg = history_sync_on_demand_message(
+                                &key.chat_rendered,
+                                &key.oldest_msg_id,
+                                key.oldest_msg_from_me,
+                                key.oldest_msg_timestamp_ms,
+                                key.count,
+                            );
+                            info!(
+                                "Sending PDO history sync on-demand request for chat {} (count={}) to {}",
+                                wacore_binary::jid::ObservedJid::from(&key.chat_rendered),
+                                key.count,
+                                peer_target.observe()
+                            );
+                            self.send_message_impl(
+                                peer_target,
+                                &msg,
+                                crate::send::SendPipelineOptions {
+                                    request_id: Some(request_id),
+                                    peer: true,
+                                    send_scope: Some((scope.0, socket)),
+                                    send_observer: Some(Box::new(observer)),
+                                    ..Default::default()
+                                },
+                            )
+                            .await?;
+                            Ok::<(), PdoError>(())
+                        }
+                        .await
+                    };
                     return match result {
                         Ok(()) => {
                             entry.settle_send(ODHS_SENT);
@@ -2602,7 +2660,8 @@ mod tests {
     #[test]
     fn history_request_preserves_all_anchor_metadata() {
         let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
-        let message = history_sync_on_demand_message(&chat, "OLDEST", true, 1_700_000_123, 50);
+        let message =
+            history_sync_on_demand_message(&chat.to_string(), "OLDEST", true, 1_700_000_123, 50);
         let protocol = message.protocol_message.as_option().unwrap();
         assert_eq!(
             protocol.r#type,
@@ -2630,8 +2689,13 @@ mod tests {
         // The chat JID reaches the wire exactly as the caller wrote it,
         // device part included.
         let device_chat: Jid = "12025550123:4@s.whatsapp.net".parse().unwrap();
-        let device_message =
-            history_sync_on_demand_message(&device_chat, "OLDEST", true, 1_700_000_123, 50);
+        let device_message = history_sync_on_demand_message(
+            &device_chat.to_string(),
+            "OLDEST",
+            true,
+            1_700_000_123,
+            50,
+        );
         let device_request = device_message
             .protocol_message
             .as_option()
@@ -3901,6 +3965,19 @@ mod tests {
             (client, transport, info)
         }
 
+        /// The manual retry fixture leaves the client unauthenticated for
+        /// the recovery tests that share it. On-demand sends bind to an
+        /// authenticated generation, so fetch tests authenticate here.
+        async fn on_demand_client() -> (
+            Arc<Client>,
+            Arc<crate::transport::mock::CapturingMockTransport>,
+            Arc<MessageInfo>,
+        ) {
+            let (client, transport, info) = manual_retry_client().await;
+            crate::test_utils::authenticate_iq_test_client(&client);
+            (client, transport, info)
+        }
+
         #[cfg(feature = "instance-clock")]
         async fn manual_retry_client_with_clock(
             clock: Arc<dyn crate::Clock>,
@@ -3917,12 +3994,13 @@ mod tests {
             let (client, transport) =
                 crate::test_utils::create_iq_test_client_with_runtime(backend, runtime).await;
             let info = manual_retry_setup(&client).await;
+            crate::test_utils::authenticate_iq_test_client(&client);
             (client, transport, info)
         }
 
         #[tokio::test]
         async fn supplied_history_session_id_is_the_outgoing_stanza_id() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let request_id = crate::MessageId::new("HISTORY_SESSION_SUPPLIED").unwrap();
             assert!(crate::MessageId::new("").is_err());
@@ -4023,7 +4101,7 @@ mod tests {
 
         #[tokio::test]
         async fn duplicate_on_demand_fetch_sends_once_and_returns_original_id() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let first = client
                 .fetch_message_history(&chat, "OLDEST", false, 1_700_000_123, 50)
@@ -4054,7 +4132,7 @@ mod tests {
 
         #[tokio::test]
         async fn distinct_on_demand_pages_are_not_coalesced() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let other_chat: Jid = "12025550124@s.whatsapp.net".parse().unwrap();
             client
@@ -4080,7 +4158,7 @@ mod tests {
 
         #[tokio::test]
         async fn on_demand_fetch_can_repeat_after_matching_notification() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let first = client
                 .fetch_message_history(&chat, "OLDEST", false, 1_700_000_123, 50)
@@ -4134,7 +4212,7 @@ mod tests {
 
         #[tokio::test]
         async fn on_demand_fetch_with_explicit_id_keeps_its_semantics() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             // A: a generated ask for the page.
             let generated = client
@@ -4227,7 +4305,7 @@ mod tests {
 
         #[tokio::test]
         async fn same_explicit_id_on_two_pages_completes_oldest_first() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let shared = crate::MessageId::new("HISTORY_SHARED_ID").unwrap();
             for oldest in ["PAGE_ONE", "PAGE_TWO"] {
@@ -4279,7 +4357,7 @@ mod tests {
 
         #[tokio::test]
         async fn failed_on_demand_send_leaves_no_pending_entry_and_retries() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let (entered, release) = failure_socket(&client);
             let job = {
@@ -4326,7 +4404,7 @@ mod tests {
 
         #[tokio::test]
         async fn attached_on_demand_caller_retries_after_first_send_fails() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let (entered, release) = failure_socket(&client);
             let first = spawn_generated_fetch(&client, chat.clone(), "OLDEST");
@@ -4358,7 +4436,7 @@ mod tests {
 
         #[tokio::test]
         async fn early_on_demand_answer_completes_a_send_still_running() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let (entered, release, sends) = gated_success_socket(&client);
             let request_id = crate::MessageId::new("EARLY_ON_DEMAND_1").unwrap();
@@ -4427,42 +4505,8 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn cancelled_on_demand_send_frees_its_pending_slot() {
-            let (client, transport, _) = manual_retry_client().await;
-            let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
-            let (entered, _release, _sends) = gated_success_socket(&client);
-            let job = {
-                let client = client.clone();
-                let chat = chat.clone();
-                tokio::spawn(async move {
-                    client
-                        .fetch_message_history(&chat, "OLDEST", false, 1_700_000_123, 50)
-                        .await
-                })
-            };
-            tokio::time::timeout(std::time::Duration::from_secs(5), entered.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            job.abort();
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), job).await;
-            assert_eq!(
-                client.snapshot_recovery().on_demand_history.lock().len(),
-                0,
-                "dropping the send future must free the pending slot"
-            );
-
-            install_socket(&client, transport.clone());
-            client
-                .fetch_message_history(&chat, "OLDEST", false, 1_700_000_123, 50)
-                .await
-                .unwrap();
-            assert_eq!(transport.sent().len(), 1);
-        }
-
-        #[tokio::test]
         async fn expired_on_demand_entry_no_longer_coalesces() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let first = client
                 .fetch_message_history(&chat, "OLDEST", false, 1_700_000_123, 50)
@@ -4489,8 +4533,8 @@ mod tests {
 
         #[tokio::test]
         async fn on_demand_pending_state_is_per_client() {
-            let (first_client, first_transport, _) = manual_retry_client().await;
-            let (second_client, second_transport, _) = manual_retry_client().await;
+            let (first_client, first_transport, _) = on_demand_client().await;
+            let (second_client, second_transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let first = first_client
                 .fetch_message_history(&chat, "OLDEST", false, 1_700_000_123, 50)
@@ -4513,7 +4557,7 @@ mod tests {
 
         #[tokio::test]
         async fn device_qualified_and_bare_chat_spellings_are_distinct_asks() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let bare: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let qualified: Jid = "12025550123:4@s.whatsapp.net".parse().unwrap();
             let first = client
@@ -4536,7 +4580,7 @@ mod tests {
 
         #[tokio::test]
         async fn pending_on_demand_entry_does_not_cross_account_change() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let first = client
                 .fetch_message_history(&chat, "OLDEST", false, ON_DEMAND_PAGE_TS, 50)
@@ -4564,7 +4608,7 @@ mod tests {
 
         #[tokio::test]
         async fn pending_on_demand_entry_does_not_cross_reconnect() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let first = client
                 .fetch_message_history(&chat, "OLDEST", false, ON_DEMAND_PAGE_TS, 50)
@@ -4576,6 +4620,9 @@ mod tests {
             client
                 .connection_generation
                 .store(generation + 1, std::sync::atomic::Ordering::SeqCst);
+            client
+                .authenticated_generation
+                .store(generation + 1, std::sync::atomic::Ordering::SeqCst);
             let second = client
                 .fetch_message_history(&chat, "OLDEST", false, ON_DEMAND_PAGE_TS, 50)
                 .await
@@ -4586,7 +4633,7 @@ mod tests {
 
         #[tokio::test]
         async fn attached_waiter_stops_on_shutdown_without_resending() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let (entered, release, sends) = gated_success_socket(&client);
             let first = spawn_generated_fetch(&client, chat.clone(), "OLDEST");
@@ -4620,7 +4667,7 @@ mod tests {
 
         #[tokio::test]
         async fn seeded_zero_timeout_expires_pending_entry_immediately() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             // A non-default timeout applied before the first ask. The
             // registry default would coalesce the second call instead.
@@ -4713,7 +4760,7 @@ mod tests {
 
         #[tokio::test]
         async fn attached_waiter_stops_on_connection_retirement_same_generation() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let (entered, release, sends) = gated_success_socket(&client);
             let first = spawn_generated_fetch(&client, chat.clone(), "OLDEST");
@@ -4748,7 +4795,7 @@ mod tests {
 
         #[tokio::test]
         async fn attached_waiter_retirement_beats_a_late_answer() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let (entered, release, sends) = gated_success_socket(&client);
             let first = spawn_generated_fetch(&client, chat.clone(), "OLDEST");
@@ -4780,7 +4827,7 @@ mod tests {
 
         #[tokio::test]
         async fn account_replacement_while_attached_retires_waiter_and_keeps_new_claim() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let (entered, release, sends) = gated_success_socket(&client);
             let first = spawn_generated_fetch(&client, chat.clone(), "OLDEST");
@@ -4828,7 +4875,6 @@ mod tests {
             .await
             .unwrap();
 
-            client.notify_session_state();
             assert!(
                 join_bounded(second).await.is_err(),
                 "the old-account waiter must stop, not resend under the new account"
@@ -4861,7 +4907,7 @@ mod tests {
 
         #[tokio::test]
         async fn completion_by_id_only_completes_the_current_scope() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
             let shared = crate::MessageId::new("SCOPE_SHARED_ID").unwrap();
             client
@@ -4934,8 +4980,267 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn interop_chats_differing_only_by_integrator_coalesce() {
+            let (client, transport, _) = on_demand_client().await;
+            let interop = |integrator: u16| Jid {
+                user: "12025550123".into(),
+                server: wacore_binary::Server::Interop,
+                agent: 0,
+                device: 0,
+                integrator,
+            };
+            let first = client
+                .fetch_message_history(&interop(1), "OLDEST", false, ON_DEMAND_PAGE_TS, 50)
+                .await
+                .unwrap();
+            let second = client
+                .fetch_message_history(&interop(2), "OLDEST", false, ON_DEMAND_PAGE_TS, 50)
+                .await
+                .unwrap();
+            assert_eq!(second, first, "the rendered chat JID is identical");
+            assert_eq!(transport.sent().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn cancelled_on_demand_send_before_enqueue_frees_its_slot() {
+            let (client, transport, _) = on_demand_client().await;
+            let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
+            let peer: Jid = "12025550100@s.whatsapp.net".parse().unwrap();
+            let mutex = client
+                .session_lock_for(peer.to_protocol_address().as_str())
+                .await;
+            let held = mutex.lock().await;
+            let job = spawn_generated_fetch(&client, chat.clone(), "OLDEST");
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while client.snapshot_recovery().on_demand_history.lock().len() != 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            job.abort();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), job).await;
+            assert_eq!(
+                client.snapshot_recovery().on_demand_history.lock().len(),
+                0,
+                "a send cancelled before enqueue frees its slot at once"
+            );
+            drop(held);
+            client
+                .fetch_message_history(&chat, "OLDEST", false, ON_DEMAND_PAGE_TS, 50)
+                .await
+                .unwrap();
+            assert_eq!(transport.sent().len(), 1);
+        }
+
+        #[tokio::test]
+        async fn cancelled_queued_on_demand_send_still_completes_attached_caller() {
+            let (client, transport, _) = on_demand_client().await;
+            let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
+            let (entered, release, sends) = gated_success_socket(&client);
+            let first = spawn_generated_fetch(&client, chat.clone(), "OLDEST");
+            wait_gate_entered(&entered).await;
+            let first_entry = client
+                .snapshot_recovery()
+                .on_demand_history
+                .lock()
+                .front()
+                .cloned()
+                .expect("the first ask is pending");
+            let second = spawn_generated_fetch(&client, chat.clone(), "OLDEST");
+            crate::test_utils::wait_for_notifier_listeners(&first_entry.settled, 1).await;
+
+            // Cancel the first caller after the writer accepted its frame.
+            // The queued frame still settles the shared entry.
+            first.abort();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), first).await;
+            release.send(()).await.unwrap();
+            let _ = release.send(()).await;
+            let attached = join_bounded(second)
+                .await
+                .expect("the attached caller receives the queued send's result");
+            assert_eq!(attached, first_entry.request_id);
+            assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 1);
+            assert!(transport.sent().is_empty());
+        }
+
+        #[cfg(feature = "instance-clock")]
+        #[tokio::test]
+        async fn attached_waiter_expiry_beats_a_late_answer() {
+            let clock = Arc::new(
+                crate::VirtualClock::new(1_700_000_000_000, wacore::time::Instant::ZERO).unwrap(),
+            );
+            let (client, transport, _) = manual_retry_client_with_clock(clock.clone()).await;
+            let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
+            let (entered, release, sends) = gated_success_socket(&client);
+            let first = spawn_generated_fetch(&client, chat.clone(), "OLDEST");
+            wait_gate_entered(&entered).await;
+            let first_entry = client
+                .snapshot_recovery()
+                .on_demand_history
+                .lock()
+                .front()
+                .cloned()
+                .expect("the first ask is pending");
+            let second = spawn_generated_fetch(&client, chat.clone(), "OLDEST");
+            crate::test_utils::wait_for_notifier_listeners(&first_entry.settled, 1).await;
+
+            // Expiry and the answer are both ready before the waiter polls.
+            clock.advance(std::time::Duration::from_secs(11)).unwrap();
+            client.complete_on_demand_history_request(&first_entry.request_id.clone());
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    let replaced = client
+                        .snapshot_recovery()
+                        .on_demand_history
+                        .lock()
+                        .iter()
+                        .any(|entry| !Arc::ptr_eq(entry, &first_entry));
+                    if replaced {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            release.send(()).await.unwrap();
+            wait_gate_entered(&entered).await;
+            let _ = release.send(()).await;
+            let first_id = join_bounded(first).await.expect("the sender succeeds");
+            let second_id = join_bounded(second)
+                .await
+                .expect("the expired waiter sends for itself");
+            assert_eq!(first_id, first_entry.request_id);
+            assert_ne!(
+                second_id, first_id,
+                "an expired entry's answer is not reused"
+            );
+            assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 2);
+            assert!(transport.sent().is_empty());
+        }
+
+        #[tokio::test]
+        async fn reconnect_during_send_preparation_never_uses_the_replacement_socket() {
+            let (client, transport, _) = on_demand_client().await;
+            let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
+            let peer: Jid = "12025550100@s.whatsapp.net".parse().unwrap();
+            let (_entered, _release, sends) = gated_success_socket(&client);
+            let mutex = client
+                .session_lock_for(peer.to_protocol_address().as_str())
+                .await;
+            let held = mutex.lock().await;
+            let first = spawn_generated_fetch(&client, chat.clone(), "OLDEST");
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while client
+                    .snapshot_recovery()
+                    .on_demand_history
+                    .lock()
+                    .is_empty()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            // Reconnect publishes a new generation and a working
+            // replacement socket while the first send holds no lock yet.
+            let generation = client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+            client
+                .connection_generation
+                .store(generation + 1, std::sync::atomic::Ordering::SeqCst);
+            client
+                .authenticated_generation
+                .store(generation + 1, std::sync::atomic::Ordering::SeqCst);
+            install_socket(&client, transport.clone());
+            drop(held);
+
+            assert!(
+                join_bounded(first).await.is_err(),
+                "the bound send must fail on the retired generation"
+            );
+            assert_eq!(sends.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(
+                transport.sent().is_empty(),
+                "no stanza may go out on the replacement socket for the old call"
+            );
+
+            client
+                .fetch_message_history(&chat, "OLDEST", false, ON_DEMAND_PAGE_TS, 50)
+                .await
+                .unwrap();
+            assert_eq!(transport.sent().len(), 1, "a new call uses the new scope");
+        }
+
+        #[tokio::test]
+        async fn account_change_during_preparation_sends_no_stale_stanza() {
+            let (client, transport, _) = on_demand_client().await;
+            let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
+            // Park preparation in the offline-delivery wait inside session
+            // ensure, before anything is enqueued.
+            client
+                .offline_sync_completed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let first = spawn_generated_fetch(&client, chat.clone(), "OLDEST");
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while client
+                    .snapshot_recovery()
+                    .on_demand_history
+                    .lock()
+                    .is_empty()
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+
+            use crate::store::commands::DeviceCommand;
+            client
+                .persistence_manager
+                .process_command(DeviceCommand::SetId(Some(
+                    "19990000000:2@s.whatsapp.net".parse().unwrap(),
+                )))
+                .await;
+            client
+                .persistence_manager
+                .process_command(DeviceCommand::SetAccount(Some(
+                    wa::ADVSignedDeviceIdentity::default(),
+                )))
+                .await;
+            crate::test_utils::seed_peer_session(
+                &client,
+                &"19990000000@s.whatsapp.net".parse().unwrap(),
+            )
+            .await;
+            client
+                .offline_sync_completed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            client.offline_sync_notifier.notify(usize::MAX);
+
+            assert!(
+                join_bounded(first).await.is_err(),
+                "the bound call must stop after preparation when its account retired"
+            );
+            assert!(
+                transport.sent().is_empty(),
+                "no stale history stanza may go out for the old account"
+            );
+
+            client
+                .fetch_message_history(&chat, "OLDEST", false, ON_DEMAND_PAGE_TS, 50)
+                .await
+                .unwrap();
+            assert_eq!(transport.sent().len(), 1, "a new call uses the new account");
+        }
+
+        #[tokio::test]
         async fn generated_history_session_ids_remain_unique_and_are_returned() {
-            let (client, transport, _) = manual_retry_client().await;
+            let (client, transport, _) = on_demand_client().await;
             let chat: Jid = "12025550123@s.whatsapp.net".parse().unwrap();
 
             let first = client

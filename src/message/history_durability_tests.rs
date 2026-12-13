@@ -132,6 +132,13 @@ fn notification() -> wa::message::HistorySyncNotification {
     notification
 }
 
+fn on_demand_notification_for_session(session_id: &str) -> wa::message::HistorySyncNotification {
+    let mut notification = notification();
+    notification.sync_type = Some(wa::message::HistorySyncType::ON_DEMAND);
+    notification.peer_data_request_session_id = Some(session_id.to_string());
+    notification
+}
+
 fn info(id: &str) -> Arc<MessageInfo> {
     Arc::new(MessageInfo {
         id: id.into(),
@@ -233,6 +240,7 @@ async fn client_with_http_and_runtime(
             "15550000001:1@s.whatsapp.net".parse().unwrap(),
         )))
         .await;
+    crate::test_utils::authenticate_iq_test_client(&client);
     let hook = Arc::new(RecordingHistory {
         backend: Some(backend),
         require_journal: AtomicBool::new(true),
@@ -286,6 +294,24 @@ async fn pending(client: &Client, info: &MessageInfo) -> Option<Vec<u8>> {
         .get_pending_inbound(&key.chat, &key.sender, &key.id)
         .await
         .unwrap()
+}
+
+async fn settle_history(client: &Arc<Client>) {
+    history_idle(client).await;
+    crate::test_utils::wait_for_outbound_tasks(client).await;
+}
+
+/// Genuine live intake entry for tests. Production journal processing
+/// goes through the provenance-aware inner path in `history_sync.rs`.
+impl Client {
+    async fn commit_history_sync_carrier(
+        self: &Arc<Self>,
+        info: &crate::types::message::MessageInfo,
+        carrier: Bytes,
+    ) -> Result<(), crate::HistorySyncError> {
+        self.commit_history_sync_carrier_with_intake(info, carrier, true)
+            .await
+    }
 }
 
 async fn history_idle(client: &Client) {
@@ -594,6 +620,166 @@ async fn durable_history_ambiguous_journal_write_replays_the_committed_carrier()
     history_idle(&client).await;
     assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
     assert!(pending(&client, &info).await.is_none());
+}
+
+#[tokio::test]
+async fn journal_replay_does_not_complete_a_fresh_on_demand_slot() {
+    let (client, hook, transport) = memory_client().await;
+    crate::test_utils::seed_peer_session(&client, &"15550000001@s.whatsapp.net".parse().unwrap())
+        .await;
+    client
+        .persistence_manager
+        .process_command(wacore::store::commands::DeviceCommand::SetAccount(Some(
+            wa::ADVSignedDeviceIdentity::default(),
+        )))
+        .await;
+    let session = crate::MessageId::new("REPLAY_SLOT_X").unwrap();
+    let first_info = info("REPLAY_LIVE_1");
+    let chat = first_info.source.chat.clone();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+
+    // The first live answer frees the slot at intake, then the hook fails
+    // and the carrier stays journaled for redelivery.
+    hook.fail.store(1, Ordering::SeqCst);
+    assert!(
+        !receive(
+            &client,
+            &first_info,
+            on_demand_notification_for_session(session.as_str())
+        )
+        .await
+    );
+    hook.fail.store(0, Ordering::SeqCst);
+    let before = transport.sent().len();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.sent().len(),
+        before + 1,
+        "the live answer freed X"
+    );
+
+    // Journal redelivery replays the same carrier. It must not free the
+    // fresh X ask made after the first answer.
+    assert!(client.ack_or_replay_to_hook(&first_info).await);
+    settle_history(&client).await;
+    let before = transport.sent().len();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.sent().len(),
+        before,
+        "replay must not free the fresh slot"
+    );
+
+    // A later live answer still completes the fresh ask.
+    let second_info = info("REPLAY_LIVE_2");
+    assert!(
+        receive(
+            &client,
+            &second_info,
+            on_demand_notification_for_session(session.as_str())
+        )
+        .await
+    );
+    settle_history(&client).await;
+    let before = transport.sent().len();
+    client
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.sent().len(),
+        before + 1,
+        "the live answer freed X again"
+    );
+}
+
+#[tokio::test]
+async fn journal_replay_after_restart_does_not_complete_a_fresh_on_demand_slot() {
+    let backend = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+    let (client1, hook, _) = client(backend.clone()).await;
+    crate::test_utils::seed_peer_session(&client1, &"15550000001@s.whatsapp.net".parse().unwrap())
+        .await;
+    client1
+        .persistence_manager
+        .process_command(wacore::store::commands::DeviceCommand::SetAccount(Some(
+            wa::ADVSignedDeviceIdentity::default(),
+        )))
+        .await;
+    let session = crate::MessageId::new("REPLAY_RESTART_X").unwrap();
+    let first_info = info("REPLAY_RESTART_LIVE");
+    let chat = first_info.source.chat.clone();
+    client1
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    hook.fail.store(1, Ordering::SeqCst);
+    assert!(
+        !receive(
+            &client1,
+            &first_info,
+            on_demand_notification_for_session(session.as_str())
+        )
+        .await
+    );
+    client1.signal_shutdown_sync();
+    drop(client1);
+
+    let (client2, _hook2, transport) = client(backend.clone()).await;
+    crate::test_utils::seed_peer_session(&client2, &"15550000001@s.whatsapp.net".parse().unwrap())
+        .await;
+    client2
+        .persistence_manager
+        .process_command(wacore::store::commands::DeviceCommand::SetAccount(Some(
+            wa::ADVSignedDeviceIdentity::default(),
+        )))
+        .await;
+    client2
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+
+    assert!(client2.ack_or_replay_to_hook(&first_info).await);
+    settle_history(&client2).await;
+    let before = transport.sent().len();
+    client2
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.sent().len(),
+        before,
+        "restart replay must not free the fresh slot"
+    );
+
+    let second_info = info("REPLAY_RESTART_LIVE_2");
+    assert!(
+        receive(
+            &client2,
+            &second_info,
+            on_demand_notification_for_session(session.as_str())
+        )
+        .await
+    );
+    settle_history(&client2).await;
+    let before = transport.sent().len();
+    client2
+        .fetch_message_history_with_id(&chat, "OLDEST", false, 1_700_000_123, 50, &session)
+        .await
+        .unwrap();
+    assert_eq!(
+        transport.sent().len(),
+        before + 1,
+        "the live answer freed X again"
+    );
 }
 
 #[tokio::test]

@@ -1100,6 +1100,10 @@ impl Client {
                 .live_pending_retry_batch(&retained, true)
                 .await?
                 .unwrap_or(retained);
+            let mut retained = retained;
+            for delivery in &mut retained {
+                delivery.history_replay = true;
+            }
             if !self
                 .commit_pending_batch_result(retained.into(), BatchOrigin::Live, None, false)
                 .await
@@ -1935,9 +1939,19 @@ impl Client {
 
     pub(super) async fn replay_pending_batch(
         self: &Arc<Self>,
-        items: Arc<[PendingDelivery]>,
+        mut items: Arc<[PendingDelivery]>,
         acknowledge: bool,
     ) -> bool {
+        // Explicit replay provenance, independent of the Live origin this
+        // pass re-enters with: a journaled carrier already had its genuine
+        // first intake, so redelivery must not complete a fresh ask. Only
+        // a batch carrying a history carrier needs marking, and marking
+        // reuses the owned Arc when it is not shared.
+        if items.iter().any(|delivery| delivery.carrier.is_some()) {
+            Arc::make_mut(&mut items)
+                .iter_mut()
+                .for_each(|delivery| delivery.history_replay = true);
+        }
         self.commit_pending_batch_result(items, BatchOrigin::Live, None, acknowledge)
             .await
             .delivered
@@ -2121,7 +2135,11 @@ impl Client {
                     // do not traverse history capture and its traced receipts
                     // through the send pipeline's Signal flush path.
                     let history_commit: wacore::runtime::BoxFuture<'_, _> =
-                        Box::pin(self.commit_history_sync_carrier(&delivery.info, carrier.clone()));
+                        Box::pin(self.commit_history_sync_carrier_with_intake(
+                            &delivery.info,
+                            carrier.clone(),
+                            !delivery.history_replay,
+                        ));
                     if let Err(error) = history_commit.await {
                         log::warn!("History sync durability failed; withholding ACK: {error:?}");
                         return PendingCommitOutcome::BUFFERED;
@@ -3998,6 +4016,7 @@ mod tests {
                 storage_sender: None,
                 consumer_claimed: false,
                 receipt_pending: false,
+                history_replay: false,
                 origin: Some(raw_pending::DeliveryOrigin {
                     stanza: origin,
                     position,
@@ -4038,6 +4057,7 @@ mod tests {
             storage_sender: None,
             consumer_claimed: claimed,
             receipt_pending: false,
+            history_replay: false,
             origin: None,
         };
         let outcome = client
@@ -4746,6 +4766,7 @@ mod tests {
             storage_sender: None,
             consumer_claimed: false,
             receipt_pending: false,
+            history_replay: false,
             origin: Some(raw_pending::DeliveryOrigin {
                 stanza: raw_pending::StanzaOrigin::new(),
                 position: 0,

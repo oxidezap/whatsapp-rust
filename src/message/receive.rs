@@ -3738,6 +3738,7 @@ impl Client {
                                             storage_sender: None,
                                             consumer_claimed: true,
                                             receipt_pending: false,
+                                            history_replay: false,
                                         },
                                         app_state_key_share_job.is_some(),
                                     )
