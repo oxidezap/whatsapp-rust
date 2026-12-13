@@ -5558,6 +5558,20 @@ mod tests {
             vec![a.clone(), departed.clone(), b.clone(), c.clone()]
         );
         assert!(outcome.client.get_group_cache().get(&group).await.is_none());
+        // The notification ACK leaves through a worker, so frame 1 is not
+        // guaranteed to have reached the transport yet. Wait for that exact
+        // frame and identify it before counting frames.
+        let ack = crate::test_utils::decode_sent_iq(&outcome.transport, 1).await;
+        let ack = ack.get();
+        assert!(ack.tag == "ack");
+        assert_eq!(
+            ack.attrs().optional_string("id").as_deref(),
+            Some("cold-add-then-notify-add")
+        );
+        assert_eq!(
+            ack.attrs().optional_string("class").as_deref(),
+            Some("notification")
+        );
         assert_eq!(outcome.transport.sent().len(), 2);
 
         let query = {
