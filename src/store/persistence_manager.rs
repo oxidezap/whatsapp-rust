@@ -170,10 +170,10 @@ fn prune_pref_slot(slot: &mut Option<Box<ReadReceiptsPrefSlot>>) {
 /// with a known one, so learning a LID mid-flight keeps the scope. A
 /// known identifier becoming unknown or different conflicts.
 pub(crate) fn pref_identity_compatible(
-    scope_pn: &Option<wacore_binary::Jid>,
-    scope_lid: &Option<wacore_binary::Jid>,
-    device_pn: &Option<wacore_binary::Jid>,
-    device_lid: &Option<wacore_binary::Jid>,
+    scope_pn: Option<&wacore_binary::Jid>,
+    scope_lid: Option<&wacore_binary::Jid>,
+    device_pn: Option<&wacore_binary::Jid>,
+    device_lid: Option<&wacore_binary::Jid>,
 ) -> bool {
     (scope_pn.is_none() || (device_pn.is_some() && scope_pn == device_pn))
         && (scope_lid.is_none() || (device_lid.is_some() && scope_lid == device_lid))
@@ -207,7 +207,12 @@ fn pref_admission(
         !state.superseded
             && Arc::ptr_eq(&state.owner, owner)
             && state.generation == generation
-            && pref_identity_compatible(&state.pn, &state.lid, &snapshot.pn, &snapshot.lid)
+            && pref_identity_compatible(
+                state.pn.as_ref(),
+                state.lid.as_ref(),
+                snapshot.pn.as_ref(),
+                snapshot.lid.as_ref(),
+            )
             && pref_socket_matches(&state.socket, socket)
             && state
                 .shutdown
@@ -311,6 +316,15 @@ pub(crate) struct ReadReceiptsPrefTicket {
 impl ReadReceiptsPrefTicket {
     fn is_set(&self) -> bool {
         self.is_set
+    }
+
+    pub(crate) fn identity_compatible(&self, snapshot: &Device) -> bool {
+        pref_identity_compatible(
+            self.pn.as_ref(),
+            self.lid.as_ref(),
+            snapshot.pn.as_ref(),
+            snapshot.lid.as_ref(),
+        )
     }
 }
 
@@ -1077,14 +1091,16 @@ impl PersistenceManager {
         self: &Arc<Self>,
         generation: u64,
         owner: &Arc<AtomicU64>,
-        socket: &std::sync::Weak<crate::socket::NoiseSocket>,
-        shutdown: &ShutdownSignal,
-        expected_identity: &(Option<wacore_binary::Jid>, Option<wacore_binary::Jid>),
+        bound: &crate::client::OwnedBoundConnection,
+        expected_pn: &Option<wacore_binary::Jid>,
+        expected_lid: &Option<wacore_binary::Jid>,
         validate: impl FnOnce() -> bool,
     ) -> Option<(ReadReceiptsPrefTicket, u64)> {
-        if shutdown.is_fired() {
+        if bound.shutdown.is_fired() {
             return None;
         }
+        let socket = &bound.socket;
+        let shutdown = &bound.shutdown;
         let mut slot = self
             .read_receipts_pref
             .lock()
@@ -1096,10 +1112,10 @@ impl PersistenceManager {
         // cannot displace a live leader on a successor connection.
         if !validate()
             || !pref_identity_compatible(
-                &expected_identity.0,
-                &expected_identity.1,
-                &snapshot.pn,
-                &snapshot.lid,
+                expected_pn.as_ref(),
+                expected_lid.as_ref(),
+                snapshot.pn.as_ref(),
+                snapshot.lid.as_ref(),
             )
         {
             return None;
@@ -1185,10 +1201,10 @@ impl PersistenceManager {
                         .is_some_and(|signal| signal.is_fired())
                     || generation.load(Ordering::Acquire) != state.generation
                     || !pref_identity_compatible(
-                        &state.pn,
-                        &state.lid,
-                        &snapshot.pn,
-                        &snapshot.lid,
+                        state.pn.as_ref(),
+                        state.lid.as_ref(),
+                        snapshot.pn.as_ref(),
+                        snapshot.lid.as_ref(),
                     )
                     || !pref_socket_matches(&state.socket, Some(socket));
                 if retired {
@@ -1267,7 +1283,12 @@ impl PersistenceManager {
         };
         if state.superseded
             || generation.load(Ordering::Acquire) != ticket.generation
-            || !pref_identity_compatible(&ticket.pn, &ticket.lid, &snapshot.pn, &snapshot.lid)
+            || !pref_identity_compatible(
+                ticket.pn.as_ref(),
+                ticket.lid.as_ref(),
+                snapshot.pn.as_ref(),
+                snapshot.lid.as_ref(),
+            )
         {
             return false;
         }
@@ -1284,7 +1305,7 @@ impl PersistenceManager {
         token: u64,
         stamp: u64,
         generation: &AtomicU64,
-        identity: &(Option<wacore_binary::Jid>, Option<wacore_binary::Jid>),
+        identity: &(Option<&wacore_binary::Jid>, Option<&wacore_binary::Jid>),
     ) -> ReadReceiptsRetryDecision {
         let mut slot = self
             .read_receipts_pref
@@ -1296,11 +1317,20 @@ impl PersistenceManager {
             inner.scopes.iter().any(|other| {
                 !other.superseded
                     && other.pending_sets > 0
-                    && pref_identity_compatible(&other.pn, &other.lid, &snapshot.pn, &snapshot.lid)
+                    && pref_identity_compatible(
+                        other.pn.as_ref(),
+                        other.lid.as_ref(),
+                        snapshot.pn.as_ref(),
+                        snapshot.lid.as_ref(),
+                    )
             })
         });
-        let identity_ok =
-            pref_identity_compatible(&identity.0, &identity.1, &snapshot.pn, &snapshot.lid);
+        let identity_ok = pref_identity_compatible(
+            identity.0,
+            identity.1,
+            snapshot.pn.as_ref(),
+            snapshot.lid.as_ref(),
+        );
         let decision = match slot
             .as_mut()
             .and_then(|inner| inner.scopes.iter_mut().find(|state| state.token == token))
@@ -1472,7 +1502,12 @@ impl PersistenceManager {
                 inner.scopes.iter().any(|state| {
                     !state.superseded
                         && state.pending_sets > 0
-                        && pref_identity_compatible(&state.pn, &state.lid, &device.pn, &device.lid)
+                        && pref_identity_compatible(
+                            state.pn.as_ref(),
+                            state.lid.as_ref(),
+                            device.pn.as_ref(),
+                            device.lid.as_ref(),
+                        )
                 })
             });
             let mut outcome = ReadReceiptsPublishOutcome::Suppressed;
@@ -1487,10 +1522,10 @@ impl PersistenceManager {
                             && bound.is_none_or(|bound| bound.ensure_current().is_ok())
                             && generation.load(Ordering::Acquire) == state.generation
                             && pref_identity_compatible(
-                                &ticket.pn,
-                                &ticket.lid,
-                                &device.pn,
-                                &device.lid,
+                                ticket.pn.as_ref(),
+                                ticket.lid.as_ref(),
+                                device.pn.as_ref(),
+                                device.lid.as_ref(),
                             ) =>
                     {
                         let decision = if ticket.is_set() {
@@ -2541,21 +2576,25 @@ mod tests {
             Some("100000000000099")
         );
 
-        let decision = pm.read_receipts_retry_decision(token, stamp, &generation_b, &(pn, lid));
+        let decision = pm.read_receipts_retry_decision(
+            token,
+            stamp,
+            &generation_b,
+            &(pn.as_ref(), lid.as_ref()),
+        );
         assert!(
             matches!(decision, ReadReceiptsRetryDecision::Wait(_)),
             "the decision must wait while A's set is pending"
         );
 
         drop(ticket_a);
+        let expected_pn: wacore_binary::Jid = "12025550199@s.whatsapp.net".parse().unwrap();
+        let expected_lid: wacore_binary::Jid = "100000000000099@lid".parse().unwrap();
         let decision = pm.read_receipts_retry_decision(
             token,
             stamp,
             &generation_b,
-            &(
-                Some("12025550199@s.whatsapp.net".parse().unwrap()),
-                Some("100000000000099@lid".parse().unwrap()),
-            ),
+            &(Some(&expected_pn), Some(&expected_lid)),
         );
         assert!(
             matches!(decision, ReadReceiptsRetryDecision::Due(_)),
@@ -2607,11 +2646,12 @@ mod tests {
         let (token2, stamp2, episode2) = suppress(&pm, &generation_b).await;
 
         pm.clear_read_receipts_retry(token, episode1);
+        let expected_pn: wacore_binary::Jid = "12025550199@s.whatsapp.net".parse().unwrap();
         let decision = pm.read_receipts_retry_decision(
             token2,
             stamp2,
             &generation_b,
-            &(Some("12025550199@s.whatsapp.net".parse().unwrap()), None),
+            &(Some(&expected_pn), None),
         );
         assert!(
             matches!(decision, ReadReceiptsRetryDecision::Wait(_)),
@@ -2666,43 +2706,29 @@ mod tests {
         let generation = Arc::new(AtomicU64::new(0));
         let socket = std::sync::Weak::<crate::socket::NoiseSocket>::new();
         let shutdown = wacore::runtime::ShutdownNotifier::new().subscribe();
+        let bound = crate::client::OwnedBoundConnection {
+            generation: 0,
+            socket: socket.clone(),
+            shutdown: shutdown.clone(),
+        };
 
         for cycle in 0..2 {
             let base_gen = cycle * 2;
             generation.store(base_gen, Ordering::SeqCst);
             let (ticket_a, token_a) = pm
-                .claim_account_sync_refresh(
-                    base_gen,
-                    &generation,
-                    &socket,
-                    &shutdown,
-                    &(None, None),
-                    || true,
-                )
+                .claim_account_sync_refresh(base_gen, &generation, &bound, &None, &None, || true)
                 .expect("first claim leads");
             assert!(
-                pm.claim_account_sync_refresh(
-                    base_gen,
-                    &generation,
-                    &socket,
-                    &shutdown,
-                    &(None, None),
-                    || true
-                )
-                .is_none(),
+                pm.claim_account_sync_refresh(base_gen, &generation, &bound, &None, &None, || true)
+                    .is_none(),
                 "second claim queues the trailing refresh"
             );
 
             generation.store(base_gen + 1, Ordering::SeqCst);
             let (ticket_b, _token_b) = pm
-                .claim_account_sync_refresh(
-                    base_gen + 1,
-                    &generation,
-                    &socket,
-                    &shutdown,
-                    &(None, None),
-                    || true,
-                )
+                .claim_account_sync_refresh(base_gen + 1, &generation, &bound, &None, &None, || {
+                    true
+                })
                 .expect("new generation leads its own scope");
 
             generation.store(base_gen, Ordering::SeqCst);

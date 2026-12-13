@@ -59,17 +59,16 @@ pub(crate) async fn handle_account_sync_notification(
     // privacy child is present, from the dispatcher's own generation
     // and shutdown signal. Pushname and device waits below therefore
     // cannot rebind the refresh to a successor connection or account.
-    let has_privacy = nr.get_optional_child("privacy").is_some();
-    let bound = if has_privacy {
-        crate::client::OwnedBoundConnection::capture(client, generation, shutdown.clone())
+    // The snapshot Arc is borrowed through validation and admission
+    // and dropped by the scheduler once admission has validated the
+    // identity, so no JID clones are made on this path.
+    let privacy_capture = if nr.get_optional_child("privacy").is_some() {
+        Some((
+            crate::client::OwnedBoundConnection::capture(client, generation, shutdown.clone()),
+            client.persistence_manager.get_device_snapshot(),
+        ))
     } else {
         None
-    };
-    let privacy_identity = if has_privacy {
-        let snapshot = client.persistence_manager.get_device_snapshot();
-        (snapshot.pn.clone(), snapshot.lid.clone())
-    } else {
-        (None, None)
     };
     if let Some(new_push_name) = nr.attrs().optional_string("pushname") {
         client
@@ -117,8 +116,8 @@ pub(crate) async fn handle_account_sync_notification(
     // WA Web maps a `<privacy>` child to a background settings refresh
     // (`forceUpdatePrivacySettings`). The child carries no values, so
     // the work is only to schedule that refresh off the dispatch lane.
-    if has_privacy {
-        handle_account_sync_privacy(client, nr, bound, &privacy_identity);
+    if let Some((bound, snapshot)) = privacy_capture {
+        handle_account_sync_privacy(client, nr, bound, snapshot);
     }
 }
 
@@ -131,7 +130,7 @@ fn handle_account_sync_privacy(
     client: &Arc<Client>,
     nr: &NodeRef<'_>,
     bound: Option<crate::client::OwnedBoundConnection>,
-    identity: &(Option<Jid>, Option<Jid>),
+    snapshot: Arc<crate::store::Device>,
 ) {
     let Some(bound) = bound else {
         debug!(target: "Client/AccountSync", "account_sync privacy without a bound connection");
@@ -142,13 +141,13 @@ fn handle_account_sync_privacy(
         return;
     };
     let is_own_account = if from_jid.server.is_pn_family() {
-        identity
-            .0
+        snapshot
+            .pn
             .as_ref()
             .is_some_and(|pn| pn.user == from_jid.user)
     } else if from_jid.server.is_lid_family() {
-        identity
-            .1
+        snapshot
+            .lid
             .as_ref()
             .is_some_and(|lid| lid.user == from_jid.user)
     } else {
@@ -163,7 +162,7 @@ fn handle_account_sync_privacy(
         return;
     }
 
-    client.schedule_account_sync_refresh(bound, identity.clone());
+    client.schedule_account_sync_refresh(bound, snapshot);
 }
 
 /// Handle encrypt/count notification (PreKey Low).

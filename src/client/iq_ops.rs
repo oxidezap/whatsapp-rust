@@ -164,7 +164,7 @@ impl Client {
         let ticket = self
             .persistence_manager
             .begin_read_receipts_fetch(generation, &self.connection_generation);
-        self.fetch_and_publish_read_receipts(ticket, generation, None, None)
+        self.fetch_and_publish_read_receipts(ticket, generation, None)
             .await
     }
 
@@ -192,7 +192,6 @@ impl Client {
         self: &Arc<Self>,
         ticket: crate::store::persistence_manager::ReadReceiptsPrefTicket,
         generation: u64,
-        expected_identity: Option<&(Option<Jid>, Option<Jid>)>,
         bound: Option<&OwnedBoundConnection>,
     ) -> Result<wacore::iq::privacy::PrivacySettingsResponse, crate::request::IqError> {
         use crate::store::persistence_manager::ReadReceiptsPublishOutcome;
@@ -200,14 +199,9 @@ impl Client {
         if self.connection_generation.load(Ordering::Acquire) != generation {
             return Err(crate::request::IqError::NotConnected);
         }
-        if let Some((pn, lid)) = expected_identity {
+        {
             let snapshot = self.persistence_manager.get_device_snapshot();
-            if !crate::store::persistence_manager::pref_identity_compatible(
-                pn,
-                lid,
-                &snapshot.pn,
-                &snapshot.lid,
-            ) {
+            if !ticket.identity_compatible(&snapshot) {
                 return Err(crate::request::IqError::NotConnected);
             }
         }
@@ -318,7 +312,7 @@ impl Client {
     pub(crate) fn schedule_account_sync_refresh(
         self: &Arc<Self>,
         bound: OwnedBoundConnection,
-        expected_identity: (Option<Jid>, Option<Jid>),
+        snapshot: Arc<crate::store::Device>,
     ) {
         struct RefreshGuard {
             pm: Arc<PersistenceManager>,
@@ -337,13 +331,17 @@ impl Client {
         let Some((ticket, token)) = self.persistence_manager.claim_account_sync_refresh(
             generation,
             &self.connection_generation,
-            &bound.socket,
-            &bound.shutdown,
-            &expected_identity,
+            &bound,
+            &snapshot.pn,
+            &snapshot.lid,
             || bound.bind(self).ensure_current().is_ok(),
         ) else {
             return;
         };
+        // Admission validated the captured identity under the slot
+        // lock. The leader rechecks each ticket's own identity before
+        // sending, so the stale snapshot is not pinned for the loop.
+        drop(snapshot);
         let guard = RefreshGuard {
             pm: self.persistence_manager.clone(),
             token,
@@ -355,12 +353,7 @@ impl Client {
             let mut ticket = ticket;
             loop {
                 let _ = client
-                    .fetch_and_publish_read_receipts(
-                        ticket,
-                        generation,
-                        Some(&expected_identity),
-                        Some(&bound),
-                    )
+                    .fetch_and_publish_read_receipts(ticket, generation, Some(&bound))
                     .await;
                 match client.persistence_manager.next_account_sync_refresh(
                     token,
@@ -426,11 +419,12 @@ impl Client {
                 let Some(client) = weak.upgrade() else {
                     return;
                 };
+                let identity_refs = (identity.0.as_ref(), identity.1.as_ref());
                 match guard.pm.read_receipts_retry_decision(
                     token,
                     stamp,
                     &client.connection_generation,
-                    &identity,
+                    &identity_refs,
                 ) {
                     ReadReceiptsRetryDecision::Due(ticket) => {
                         guard.disarm();
@@ -438,7 +432,6 @@ impl Client {
                             .fetch_and_publish_read_receipts(
                                 ticket,
                                 scope_generation,
-                                Some(&identity),
                                 bound.as_ref(),
                             )
                             .await;
