@@ -1437,28 +1437,31 @@ mod tests {
         keys: wacore::appstate::keys::ExpandedAppStateKeys,
     }
 
-    /// Seed `regular` at v1 and start one equivalent sync whose only IQ is
-    /// already on the wire and unanswered. Dispatching the announcement is
-    /// left to the caller so each scenario chooses its entry point.
-    async fn start_held_sync() -> HeldSync {
+    /// Seed `collections` at v1 on the supplied client and start one
+    /// equivalent sync whose only IQ is already on the wire and unanswered.
+    /// Dispatching the announcement is left to the caller so each scenario
+    /// chooses its entry point.
+    async fn start_held_sync_with(
+        client: Arc<Client>,
+        transport: Arc<crate::transport::mock::CapturingMockTransport>,
+        collections: &[WAPatchName],
+    ) -> HeldSync {
         use crate::test_utils::TestEventCollector;
 
-        let (client, transport) = crate::test_utils::create_iq_test_client().await;
-        // The retry scheduler waits for a reachable session before its first
-        // attempt, which the plain IQ fixture does not model.
-        crate::test_utils::authenticate_iq_test_client(&client);
         let backend = client.persistence_manager.backend();
-        backend
-            .set_version(
-                WAPatchName::Regular.as_str(),
-                wacore::appstate::hash::HashState {
-                    version: 1,
-                    bootstrapped: true,
-                    ..Default::default()
-                },
-            )
-            .await
-            .expect("the test backend should accept a version");
+        for name in collections {
+            backend
+                .set_version(
+                    name.as_str(),
+                    wacore::appstate::hash::HashState {
+                        version: 1,
+                        bootstrapped: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("the test backend should accept a version");
+        }
         let key_id = b"server-sync-test-key".to_vec();
         let master = [0x42u8; 32];
         let keys = wacore::appstate::keys::expand_app_state_keys(&master);
@@ -1477,10 +1480,11 @@ mod tests {
         client.subscribe_handler(collector.clone()).detach();
 
         let holder_client = client.clone();
+        let requested = collections.to_vec();
         let holder = tokio::spawn(async move {
             let scope = holder_client.sync_scope(None);
             holder_client
-                .sync_collections_batched(vec![WAPatchName::Regular], scope)
+                .sync_collections_batched(requested, scope)
                 .await
         });
         let sent = crate::test_utils::decode_sent_iq(&transport, 0).await;
@@ -1502,24 +1506,61 @@ mod tests {
         }
     }
 
+    async fn start_held_sync() -> HeldSync {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        // The retry scheduler waits for a reachable session before its first
+        // attempt, which the plain IQ fixture does not model.
+        crate::test_utils::authenticate_iq_test_client(&client);
+        start_held_sync_with(client, transport, &[WAPatchName::Regular]).await
+    }
+
+    fn skipped_event_count(
+        collector: &crate::test_utils::TestEventCollector,
+        expected: &[&str],
+    ) -> usize {
+        collector
+            .events()
+            .iter()
+            .filter(|event| {
+                matches!(event.as_ref(), Event::AppStateSyncFailed(failed)
+                    if failed.skipped.len() == expected.len()
+                    && failed.skipped.iter().zip(expected).all(|(name, want)| name == want))
+            })
+            .count()
+    }
+
     async fn wait_for_skipped_barrier(
         collector: &crate::test_utils::TestEventCollector,
+        expected: &[&str],
         notifications: usize,
     ) {
         crate::test_utils::poll_until(
             "every server_sync task to stand down behind the holder",
-            || {
-                collector
-                    .events()
-                    .iter()
-                    .filter(|event| {
-                        matches!(event.as_ref(), Event::AppStateSyncFailed(failed) if failed.skipped == ["regular"])
-                    })
-                    .count()
-                    >= notifications
-            },
+            || skipped_event_count(collector, expected) >= notifications,
         )
         .await;
+    }
+
+    async fn finish_held_sync_with_response(
+        held: HeldSync,
+        response: Node,
+    ) -> (
+        Arc<Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+        Arc<crate::test_utils::TestEventCollector>,
+    ) {
+        crate::test_utils::answer_iq(&held.client, &held.holder_id, &response).await;
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), held.holder)
+            .await
+            .expect("the holder must finish once its IQ is answered")
+            .expect("the holder task should not panic")
+            .expect("the holder sync should be answered, not fail");
+        assert!(
+            outcome.all_synced(),
+            "the holder's own answers applied: {outcome:?}"
+        );
+        (held.client, held.transport, held.collector)
     }
 
     async fn finish_held_sync(
@@ -1537,19 +1578,7 @@ mod tests {
         } else {
             batch_result(&held.holder_id, &[("regular", None)])
         };
-        crate::test_utils::answer_iq(&held.client, &held.holder_id, &response).await;
-
-        let outcome = tokio::time::timeout(Duration::from_secs(5), held.holder)
-            .await
-            .expect("the holder must finish once its IQ is answered")
-            .expect("the holder task should not panic")
-            .expect("the holder sync should be answered, not fail");
-        assert_eq!(
-            outcome.synced,
-            vec![WAPatchName::Regular],
-            "the holder's own answer applied"
-        );
-        (held.client, held.transport, held.collector)
+        finish_held_sync_with_response(held, response).await
     }
 
     async fn held_sync_then_server_syncs(
@@ -1566,18 +1595,8 @@ mod tests {
             let node = server_sync_node(&[("regular", announced_version)]);
             dispatch_server_sync(&held.client, &node);
         }
-        wait_for_skipped_barrier(&held.collector, notifications).await;
+        wait_for_skipped_barrier(&held.collector, &["regular"], notifications).await;
         finish_held_sync(held, answer_at_announced).await
-    }
-
-    fn skipped_event_count(collector: &crate::test_utils::TestEventCollector) -> usize {
-        collector
-            .events()
-            .iter()
-            .filter(|event| {
-                matches!(event.as_ref(), Event::AppStateSyncFailed(failed) if failed.skipped == ["regular"])
-            })
-            .count()
     }
 
     /// The runner removes its mark only after its version decision and any
@@ -1699,7 +1718,7 @@ mod tests {
             "a stale recheck answer must not wake the duplicates into more IQs"
         );
         assert_eq!(
-            skipped_event_count(&collector),
+            skipped_event_count(&collector, &["regular"]),
             4,
             "each duplicate stood down once, with no further reports"
         );
@@ -1760,7 +1779,7 @@ mod tests {
         let node = server_sync_node(&[("regular", 3)]);
         dispatch_server_sync(&client, &node);
         crate::test_utils::poll_until("the newer announcement to register its mark", || {
-            skipped_event_count(&collector) >= 2
+            skipped_event_count(&collector, &["regular"]) >= 2
         })
         .await;
 
@@ -1857,7 +1876,7 @@ mod tests {
         let node = crate::test_utils::node_to_owned_ref(&node);
         super::super::handle_notification_scoped(&client, node, &shutdown, generation).await;
 
-        wait_for_skipped_barrier(&collector, 1).await;
+        wait_for_skipped_barrier(&collector, &["regular"], 1).await;
         crate::test_utils::poll_until("the runner to park behind the holder", || {
             client
                 .app_state_syncing
@@ -1891,6 +1910,168 @@ mod tests {
             transport.sent().is_empty(),
             "no recheck may follow a shutdown exit once the holder releases"
         );
+    }
+
+    /// Like `start_held_sync`, but the client runtime and backend share a
+    /// virtual clock, so the retry scheduler's backoff only elapses when the
+    /// test advances it. That ordering window is what lets a holder be
+    /// interposed deterministically before the retry wakes.
+    #[cfg(feature = "instance-clock")]
+    async fn start_clocked_held_sync(
+        collections: &[WAPatchName],
+    ) -> (HeldSync, Arc<crate::VirtualClock>) {
+        let clock = Arc::new(
+            crate::VirtualClock::new(1_700_000_000_000, wacore::time::Instant::ZERO).unwrap(),
+        );
+        let backend: Arc<dyn wacore::store::traits::Backend> =
+            Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone()));
+        let runtime = Arc::new(crate::ClockedRuntime::new(
+            Arc::new(TokioRuntime),
+            clock.clone(),
+        ));
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_runtime(backend, runtime).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let held = start_held_sync_with(client, transport, collections).await;
+        (held, clock)
+    }
+
+    /// Drive a failed recheck for `collections` into the retry scheduler,
+    /// interpose a holder on the first collection before the retry wakes,
+    /// then retire it and return the retry frame's id.
+    #[cfg(feature = "instance-clock")]
+    async fn drive_retry_behind_interposed_holder(
+        collections: &[WAPatchName],
+    ) -> (
+        Arc<Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+        String,
+    ) {
+        use crate::client::{SyncHolder, batch_result};
+
+        let (held, clock) = start_clocked_held_sync(collections).await;
+        let announce: Vec<(&str, u64)> =
+            collections.iter().map(|name| (name.as_str(), 2)).collect();
+        dispatch_server_sync(&held.client, &server_sync_node(&announce));
+        let mut expected: Vec<&str> = collections.iter().map(|name| name.as_str()).collect();
+        expected.sort_unstable();
+        wait_for_skipped_barrier(&held.collector, &expected, 1).await;
+
+        let held_answers: Vec<(&str, Option<&str>)> =
+            expected.iter().map(|name| (*name, None)).collect();
+        let response = batch_result(&held.holder_id, &held_answers);
+        let (client, transport, _) = finish_held_sync_with_response(held, response).await;
+
+        crate::test_utils::poll_until("the recheck IQ to reach the wire", || {
+            transport.sent().len() >= 2
+        })
+        .await;
+        let (_, recheck_id) = sent_iq_id(&transport, 1).await;
+        let retryable_answers: Vec<(&str, Option<&str>)> =
+            expected.iter().map(|name| (*name, Some("500"))).collect();
+        crate::test_utils::answer_iq(
+            &client,
+            &recheck_id,
+            &batch_result(&recheck_id, &retryable_answers),
+        )
+        .await;
+
+        // The marks clearing proves the runner handed off and released the
+        // reservations. The scheduler is a separate task sleeping on the
+        // virtual clock, so interposing the holder now cannot be overtaken
+        // by its wake unless it has not registered the sleep yet.
+        crate::test_utils::poll_until("the recheck marks to clear", || {
+            collections
+                .iter()
+                .all(|name| !client.app_state_syncing.has_server_sync_mark(*name))
+        })
+        .await;
+        let interposed = client
+            .app_state_syncing
+            .try_begin_as(collections[0], SyncHolder::Sync)
+            .expect("reserve the collection before the retry wakes");
+
+        // Advance in bounded steps until the retry attempt parks behind the
+        // holder. That listener registration proves the sleep was installed
+        // and its deadline passed, however late the scheduler first polled.
+        for _ in 0..40 {
+            if client.app_state_syncing.released.total_listeners() >= 1 {
+                break;
+            }
+            clock.advance(Duration::from_millis(50)).unwrap();
+            tokio::task::yield_now().await;
+        }
+        crate::test_utils::poll_until("the retry attempt to park behind the holder", || {
+            client.app_state_syncing.released.total_listeners() >= 1
+        })
+        .await;
+
+        drop(interposed);
+        crate::test_utils::poll_until("the retry IQ to reach the wire", || {
+            transport.sent().len() >= 3
+        })
+        .await;
+        assert_eq!(
+            transport.sent().len(),
+            3,
+            "the held retry must fetch once the interposed holder retires"
+        );
+        let (sent, retry_id) = sent_iq_id(&transport, 2).await;
+        let frame_names: Vec<String> = sent
+            .get_optional_child("sync")
+            .expect("the retry is a sync IQ")
+            .children()
+            .expect("the retry carries collections")
+            .iter()
+            .filter(|child| child.tag == "collection")
+            .filter_map(|child| child.attrs().optional_string("name"))
+            .map(|name| name.into_owned())
+            .collect();
+        let expected_owned: Vec<String> = expected.iter().map(|name| name.to_string()).collect();
+        assert_eq!(
+            frame_names, expected_owned,
+            "the retry fetches every owed collection in one attempt"
+        );
+        (client, transport, retry_id)
+    }
+
+    /// A retryable recheck hands the collection to the scheduler. If another
+    /// sync holds the collection when the retry wakes and then retires
+    /// without applying anything, the collection must still be fetched. No
+    /// fresh trigger arrives in this scenario.
+    #[cfg(feature = "instance-clock")]
+    #[tokio::test]
+    async fn a_retry_behind_an_interposed_holder_still_fetches_after_it_retires() {
+        use crate::client::batch_result;
+
+        let (client, _transport, retry_id) =
+            drive_retry_behind_interposed_holder(&[WAPatchName::Regular]).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &retry_id,
+            &batch_result(&retry_id, &[("regular", None)]),
+        )
+        .await;
+    }
+
+    /// Mixed scheduler batch. The unheld sibling cannot complete ahead of
+    /// the held collection in the waiting pass, but both must be fetched in
+    /// the attempt that follows the holder retiring.
+    #[cfg(feature = "instance-clock")]
+    #[tokio::test]
+    async fn a_retry_behind_a_holder_still_fetches_its_unheld_sibling() {
+        use crate::client::batch_result;
+
+        let (client, _transport, retry_id) =
+            drive_retry_behind_interposed_holder(&[WAPatchName::Regular, WAPatchName::RegularLow])
+                .await;
+        crate::test_utils::answer_iq(
+            &client,
+            &retry_id,
+            &batch_result(&retry_id, &[("regular", None), ("regular_low", None)]),
+        )
+        .await;
     }
 
     fn counter(tag: &'static str, count: u64) -> Node {

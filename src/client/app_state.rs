@@ -2110,8 +2110,19 @@ impl Client {
                     "Retrying app state {pending:?} (attempt {}/{APP_STATE_RETRY_MAX_ROUNDS})",
                     budget.attempts() + 1
                 );
+                // Wait out an equivalent holder instead of skipping behind
+                // it. A skipped outcome has no retryable names, so the
+                // recovery state would complete and drop the owed work
+                // when the holder retires without applying anything.
                 let result = client
-                    .sync_collections_batched(pending.clone(), scope)
+                    .sync_collections_batched_with(
+                        pending.clone(),
+                        scope,
+                        BatchedSyncRequest {
+                            rebuild: false,
+                            wait_for_holder: true,
+                        },
+                    )
                     .await;
                 // Charged after the call, for what reached the server. A round
                 // where every collection was held by another writer sent no IQ;
