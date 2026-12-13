@@ -25,7 +25,7 @@ impl Client {
     /// ordering, including when no live-message consumer hook is installed.
     pub(crate) fn inbound_journal_enabled(&self) -> bool {
         self.inbound_durability_hook.get().is_some()
-            || self.history_sync_durability_hook.get().is_some()
+            || self.history_sync_durability_hook().is_some()
     }
 
     /// The registered live-message consumer, independent of history recovery.

@@ -661,6 +661,7 @@ impl Client {
             sent_node_waiters: self.sent_node_waiter_count.load(Ordering::Relaxed),
             media_reuploads,
             pending_retries: pending_retries_count,
+            scheduled_cancel_records: self.persistence_manager.scheduled_cancel_record_count(),
             pending_lid_refreshes: pending_lid_refreshes_count,
             history_payload_ids,
             presence_subscriptions,

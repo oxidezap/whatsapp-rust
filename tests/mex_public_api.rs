@@ -200,6 +200,39 @@ fn defaults_omit_keys_and_explicit_false_is_preserved() {
     );
 }
 
+/// The original MEX error literals stay constructible from downstream
+/// crates. The detailed hint path is additive and does not extend them.
+#[test]
+fn original_mex_error_literals_still_construct() {
+    use whatsapp_rust::{MexError, MexErrorExtensions, MexFatalError, MexGraphQLError};
+
+    let extensions = MexErrorExtensions {
+        error_code: Some(429),
+        is_summary: Some(false),
+        is_retryable: Some(false),
+        severity: Some("WARNING".to_string()),
+    };
+    let graphq = MexGraphQLError {
+        message: "slow down".to_string(),
+        extensions: Some(extensions),
+    };
+    assert_eq!(graphq.error_code(), Some(429));
+
+    let fatal = MexFatalError {
+        query: "ConsumerQuery",
+        code: 429,
+        message: "slow down".to_string(),
+    };
+    assert_eq!(fatal.code, 429);
+
+    let error = MexError::GraphQl {
+        code: 429,
+        message: "slow down".to_string(),
+        source: Box::new(fatal),
+    };
+    assert!(matches!(error, MexError::GraphQl { code: 429, .. }));
+}
+
 #[test]
 fn historical_shapes_use_the_same_construction_path() {
     use whatsapp_rust::wacore::iq::mex_operations::create_labyrinth_backup as op;

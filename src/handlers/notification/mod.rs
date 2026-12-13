@@ -149,7 +149,9 @@ async fn handle_notification_scoped(
 
     match parsed {
         Some(NotificationType::Encrypt) => Box::pin(handle_encrypt_notification(client, nr)).await,
-        Some(NotificationType::ServerSync) => handle_server_sync_notification(client, nr),
+        Some(NotificationType::ServerSync) => {
+            handle_server_sync_notification(client, nr, generation, shutdown)
+        }
         Some(NotificationType::AccountSync) => {
             Box::pin(handle_account_sync_notification(
                 client, nr, shutdown, generation,

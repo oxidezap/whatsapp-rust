@@ -687,6 +687,16 @@ pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &Nod
         warn!("Failed to add LID-PN mapping from device notification: {e}");
     }
 
+    // A patch can be a no-op for a contact with no record, so drop any
+    // remembered verdict explicitly: the next resolve must see this
+    // notification instead of serving the short-lived miss.
+    client
+        .forget_group_identity_miss_for(&notification.from)
+        .await;
+    if let Some(lid) = &notification.lid_user {
+        client.forget_group_identity_miss_for(lid).await;
+    }
+
     // Process the single operation (per WhatsApp Web: one operation per notification).
     // Granularly patch caches instead of invalidating — matches WA Web's
     // bulkCreateOrReplace pattern and avoids a usync IQ round-trip.

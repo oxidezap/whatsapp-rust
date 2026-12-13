@@ -39,18 +39,15 @@ impl std::fmt::Debug for ReceiptError {
 /// |---|---|---|---|
 /// | Direct chat | `*-self` while `readreceipts` is `none`, else visible | visible | `*-self` |
 /// | Group | visible | visible | `*-self` |
-/// | Status, broadcast list | visible | visible | `*-self` |
+/// | Status, broadcast list | `*-self` while `readreceipts` is `none`, else visible | visible | `*-self` |
 /// | Newsletter | `*-self` | `*-self` | `*-self` |
 ///
-/// WA Web sends only what `AccountPrivacy` sends (`WAWebSendReadReceiptJob`,
-/// `WAWebSendPlayedReceiptJob`). Baileys' `readMessages` sends `read-self` to
-/// every chat, groups and Status included, whenever `readreceipts` is not
-/// `all`. A newsletter takes no visible form.
+/// The default follows the persisted `readreceipts` value. A group stays
+/// visible under `AccountPrivacy`. A newsletter always takes `*-self`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ReceiptVisibility {
-    /// What WA Web sends, gated on the account's persisted `readreceipts`
-    /// privacy (refreshed on each connect). Used by
+    /// Follows the account's persisted `readreceipts` privacy. Used by
     /// [`Client::mark_as_read`] and [`Client::mark_as_played`].
     #[default]
     AccountPrivacy,
@@ -59,26 +56,21 @@ pub enum ReceiptVisibility {
     Visible,
     /// Only the account's own devices are told, in every chat. For a client
     /// whose own "send read receipts" choice is off while the account's
-    /// privacy has them on, or that keeps its reads from a group. Outside
-    /// direct chats and newsletters this is Baileys' behaviour, not WA Web's.
+    /// privacy has them on, or that keeps its reads from a group. For a group
+    /// this is Baileys' behaviour, not WA Web's.
     SelfOnly,
 }
 
 impl ReceiptVisibility {
     /// Whether a read/played receipt to `chat` takes the `-self` form.
-    /// `account_hides` is the persisted `readreceipts == none` value; only
-    /// `AccountPrivacy` reads it, and only for a direct chat, as WA Web does.
+    /// `account_hides` is the persisted `readreceipts == none` value and
+    /// only `AccountPrivacy` reads it, for every non-group chat.
     fn self_only(self, chat: &Jid, account_hides: bool) -> bool {
         if chat.is_newsletter() {
             return true;
         }
         match self {
-            Self::AccountPrivacy => {
-                account_hides
-                    && !chat.is_group()
-                    && !chat.is_status_broadcast()
-                    && !chat.is_broadcast_list()
-            }
+            Self::AccountPrivacy => account_hides && !chat.is_group(),
             Self::Visible => false,
             Self::SelfOnly => true,
         }
@@ -1442,8 +1434,8 @@ impl Client {
     /// Mirrors WA Web `WAWebSendPlayedReceiptJob`. For group/broadcast chats pass
     /// the message sender as `sender` so the receipt carries `participant`; in DMs
     /// pass `None`. Newsletters emit `played-self`. When `readreceipts` privacy is
-    /// `none`, a DM emits `played-self` too (the sender is not notified), matching
-    /// [`mark_as_read`](Self::mark_as_read). Use
+    /// `none`, a DM, Status or broadcast list emits `played-self` too (the sender
+    /// is not notified), matching [`mark_as_read`](Self::mark_as_read). Use
     /// [`mark_as_played_with_visibility`](Self::mark_as_played_with_visibility)
     /// to choose the form.
     pub async fn mark_as_played(
@@ -2024,17 +2016,80 @@ mod tests {
     }
 
     #[test]
-    fn broadcast_list_receipts_ignore_privacy_gate() {
-        // Broadcast lists are group-adjacent (they carry `participant`), so the
-        // privacy gate must not downgrade them to `*-self` — matching WA Web.
+    fn status_and_broadcast_list_receipts_follow_the_privacy_gate() {
         let sender = dm();
-        let types = receipt_types(
-            &broadcast_list(),
-            Some(&sender),
-            ReceiptVisibility::AccountPrivacy,
-            true,
-        );
-        assert_eq!(types, visible());
+        for chat in [Jid::status_broadcast(), broadcast_list()] {
+            for (disabled, expected) in [(true, self_only()), (false, visible())] {
+                assert_eq!(
+                    receipt_types(
+                        &chat,
+                        Some(&sender),
+                        ReceiptVisibility::AccountPrivacy,
+                        disabled,
+                    ),
+                    expected,
+                    "{chat}",
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn status_and_broadcast_receipts_follow_account_privacy_on_the_wire() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let sender = dm();
+        let mut index = transport.sent().len();
+        for (chat, disabled, read_type, played_type) in [
+            (Jid::status_broadcast(), true, "read-self", "played-self"),
+            (broadcast_list(), true, "read-self", "played-self"),
+            (Jid::status_broadcast(), false, "read", "played"),
+            (broadcast_list(), false, "read", "played"),
+        ] {
+            client
+                .persistence_manager
+                .process_command(
+                    crate::store::commands::DeviceCommand::SetReadReceiptsDisabled(disabled),
+                )
+                .await;
+            client
+                .mark_as_read(&chat, Some(&sender), &["MID"])
+                .await
+                .unwrap();
+            let node = crate::test_utils::decode_sent_iq(&transport, index).await;
+            let read = node.get();
+            assert_eq!(
+                read.attrs().optional_string("type").as_deref(),
+                Some(read_type)
+            );
+            assert_eq!(read.attrs().optional_jid("to"), Some(chat.clone()));
+            assert_eq!(
+                read.attrs().optional_jid("participant"),
+                Some(sender.clone())
+            );
+            assert_eq!(
+                read.attrs().optional_string("class").as_deref(),
+                chat.is_status_broadcast().then_some("status")
+            );
+            index += 1;
+
+            client
+                .mark_as_played(&chat, Some(&sender), &["MID"])
+                .await
+                .unwrap();
+            let node = crate::test_utils::decode_sent_iq(&transport, index).await;
+            let played = node.get();
+            assert_eq!(
+                played.attrs().optional_string("type").as_deref(),
+                Some(played_type)
+            );
+            assert_eq!(played.attrs().optional_jid("to"), Some(chat.clone()));
+            assert_eq!(
+                played.attrs().optional_jid("participant"),
+                Some(sender.clone())
+            );
+            index += 1;
+        }
+        assert_eq!(transport.sent().len(), index);
     }
 
     #[test]

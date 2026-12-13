@@ -68,7 +68,15 @@ pub struct PersistenceManager {
     pending_save: Mutex<Option<PendingDeviceSave>>,
     save_notify: Arc<Event>,
     /// Set to true when the background saver halts due to repeated flush failures.
-    saver_halted: Arc<AtomicBool>,
+    /// Inline: every access goes through the manager, and the saver task
+    /// reaches it through its own weak upgrade, so no shared allocation
+    /// is retained for this flag alone.
+    saver_halted: AtomicBool,
+    /// Accepted unschedule results, lazily allocated on the first one.
+    /// Uninitialized on an idle client. See `Scheduled::unschedule`.
+    pub(crate) scheduled_cancels: std::sync::OnceLock<
+        Box<std::sync::Mutex<crate::features::scheduled::ScheduledCancelRecords>>,
+    >,
     #[cfg(test)]
     fail_sender_key_device_clears: AtomicBool,
     #[cfg(test)]
@@ -451,7 +459,8 @@ impl PersistenceManager {
             read_receipts_save_drive: std::sync::Mutex::new(SaveDriveState::Idle),
             pending_save: Mutex::new(None),
             save_notify: Arc::new(Event::new()),
-            saver_halted: Arc::new(AtomicBool::new(false)),
+            saver_halted: AtomicBool::new(false),
+            scheduled_cancels: std::sync::OnceLock::new(),
             #[cfg(test)]
             fail_sender_key_device_clears: AtomicBool::new(false),
             #[cfg(test)]

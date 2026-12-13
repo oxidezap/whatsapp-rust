@@ -528,18 +528,49 @@ const RECOVERY_HOLDER: SyncHolder = SyncHolder::PatchSend;
 /// (timeout, abort, teardown) can never strand a collection as "in flight".
 /// The mutex is synchronous and never held across an await.
 pub(crate) struct SyncInFlight {
-    entries: std::sync::Mutex<HashMap<WAPatchName, (u64, SyncHolder)>>,
-    next_token: AtomicU64,
+    state: std::sync::Mutex<SyncInFlightState>,
     /// Notified whenever a reservation is released, so [`SyncInFlight::begin`]
     /// can wait for one instead of spinning.
     pub(crate) released: event_listener::Event,
 }
 
+/// The locked half of the registry. Marks live behind a pointer that stays
+/// `None` until a `server_sync` task actually skips behind a holder, and is
+/// taken back when the last mark clears, so an idle registry allocates no
+/// mark storage at all. Sharing this lock with the reservation entries also
+/// keeps claim validation and the entries on one critical section.
+#[allow(clippy::box_collection)]
+struct SyncInFlightState {
+    entries: HashMap<WAPatchName, (u64, SyncHolder)>,
+    /// Announced versions a `server_sync` task still owes a recheck for, one
+    /// mark per collection. Duplicate announcements raise the mark and share
+    /// the one active runner instead of each becoming a waiter that syncs.
+    server_sync_marks: Option<Box<HashMap<WAPatchName, ServerSyncMark>>>,
+}
+
+/// Reservation tokens only have to differ within one registry, because that
+/// is the map they are compared against. One process-wide counter keeps the
+/// registry itself free of a counter field while staying unique per begin.
+static NEXT_SYNC_TOKEN: AtomicU64 = AtomicU64::new(0);
+
+/// The highest version one connection has announced for a collection while a
+/// sync was already fetching it, plus whether a task on that connection owns
+/// the recheck. A mark from another generation never discharges work for
+/// this one, and finishing one only ever touches a mark of the caller's own
+/// generation.
+struct ServerSyncMark {
+    version: u64,
+    generation: u64,
+    runner_active: bool,
+}
+
 impl SyncInFlight {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            entries: std::sync::Mutex::new(HashMap::new()),
-            next_token: AtomicU64::new(0),
+            state: std::sync::Mutex::new(SyncInFlightState {
+                entries: HashMap::new(),
+                server_sync_marks: None,
+            }),
             released: event_listener::Event::new(),
         })
     }
@@ -551,9 +582,10 @@ impl SyncInFlight {
     /// sync that looked in that window would stand down and report a collection
     /// skipped that nothing was actually doing.
     pub(crate) fn is_held(&self, name: WAPatchName) -> bool {
-        self.entries
+        self.state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .entries
             .contains_key(&name)
     }
 
@@ -563,12 +595,12 @@ impl SyncInFlight {
         name: WAPatchName,
         holder: SyncHolder,
     ) -> Result<SyncInFlightGuard, SyncHolder> {
-        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
-        let mut entries = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(&(_, current)) = entries.get(&name) {
+        let token = NEXT_SYNC_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(&(_, current)) = state.entries.get(&name) {
             return Err(current);
         }
-        entries.insert(name, (token, holder));
+        state.entries.insert(name, (token, holder));
         Ok(SyncInFlightGuard {
             registry: Arc::clone(self),
             name,
@@ -610,15 +642,152 @@ impl SyncInFlight {
         }
     }
 
+    /// Record that `generation` announced `name` at `version` while another
+    /// sync held it. Returns the effective mark version when the caller became
+    /// the runner, or `None` when the announcement rides on an existing
+    /// runner or the caller is no longer the live generation.
+    ///
+    /// The live generation is read inside the lock, after any clear, so a
+    /// task from a retired connection that reaches this claim late cannot
+    /// displace the live runner. A mark from a newer generation is likewise
+    /// never replaced or raised by an older claim, because its runner stops
+    /// at its next scope check for reasons of its own and must not take the
+    /// newer runner's ownership with it. Only a mark from an older
+    /// generation is replaced, since that runner is the retired one.
+    pub(crate) fn claim_server_sync_recheck(
+        &self,
+        name: WAPatchName,
+        version: u64,
+        generation: u64,
+        live_generation: &AtomicU64,
+    ) -> Option<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if live_generation.load(Ordering::SeqCst) != generation {
+            return None;
+        }
+        let marks = state
+            .server_sync_marks
+            .get_or_insert_with(|| Box::new(HashMap::new()));
+        match marks.get_mut(&name) {
+            Some(mark) if mark.generation == generation => {
+                mark.version = mark.version.max(version);
+                if mark.runner_active {
+                    return None;
+                }
+                mark.runner_active = true;
+                Some(mark.version)
+            }
+            Some(mark) if mark.generation > generation => None,
+            _ => {
+                marks.insert(
+                    name,
+                    ServerSyncMark {
+                        version,
+                        generation,
+                        runner_active: true,
+                    },
+                );
+                Some(version)
+            }
+        }
+    }
+
+    /// The mark version `generation` has registered for `name`, if any.
+    pub(crate) fn server_sync_recheck_version(
+        &self,
+        name: WAPatchName,
+        generation: u64,
+    ) -> Option<u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .server_sync_marks
+            .as_deref()?
+            .get(&name)
+            .filter(|mark| mark.generation == generation)
+            .map(|mark| mark.version)
+    }
+
+    /// Discharge one runner attempt at `discharged_version`. Returns a higher
+    /// version announced while the attempt ran, which the caller keeps owning,
+    /// or `None` when nothing newer is owed. Passing `u64::MAX` hands the
+    /// collection to the retry scheduler wholesale, leftover included. The
+    /// mark storage itself is handed back when the last mark clears.
+    pub(crate) fn finish_server_sync_recheck(
+        &self,
+        name: WAPatchName,
+        generation: u64,
+        discharged_version: u64,
+    ) -> Option<u64> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let leftover = {
+            let marks = state.server_sync_marks.as_mut()?;
+            let mark = marks.get(&name)?;
+            if mark.generation != generation {
+                return None;
+            }
+            (mark.version > discharged_version).then_some(mark.version)
+        };
+        if leftover.is_none()
+            && let Some(marks) = state.server_sync_marks.as_mut()
+        {
+            marks.remove(&name);
+            if marks.is_empty() {
+                state.server_sync_marks = None;
+            }
+        }
+        leftover
+    }
+
+    /// Give up ownership without discharging, for a runner stopped by its
+    /// scope or shutdown. The mark stays for the next claim on this
+    /// generation, and a mark from a newer generation is left alone.
+    pub(crate) fn abandon_server_sync_recheck(&self, name: WAPatchName, generation: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(marks) = state.server_sync_marks.as_mut()
+            && let Some(mark) = marks.get_mut(&name)
+            && mark.generation == generation
+        {
+            mark.runner_active = false;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_active_server_sync_runner(&self, name: WAPatchName) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .server_sync_marks
+            .as_deref()
+            .is_some_and(|marks| marks.get(&name).is_some_and(|mark| mark.runner_active))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_server_sync_mark(&self, name: WAPatchName) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .server_sync_marks
+            .as_deref()
+            .is_some_and(|marks| marks.contains_key(&name))
+    }
+
     /// Drop every reservation, releasing backing storage. Guards from before
     /// the clear become no-ops thanks to the token check.
     pub(crate) fn clear(&self) {
-        *self.entries.lock().unwrap_or_else(|p| p.into_inner()) = HashMap::new();
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.entries = HashMap::new();
+        state.server_sync_marks = None;
+        drop(state);
         self.released.notify(usize::MAX);
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.entries.lock().unwrap_or_else(|p| p.into_inner()).len()
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entries
+            .len()
     }
 }
 
@@ -630,18 +799,19 @@ pub(crate) struct SyncInFlightGuard {
 
 impl Drop for SyncInFlightGuard {
     fn drop(&mut self) {
-        let mut entries = self
+        let mut state = self
             .registry
-            .entries
+            .state
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        if entries
+        if state
+            .entries
             .get(&self.name)
             .is_some_and(|&(t, _)| t == self.token)
         {
-            entries.remove(&self.name);
+            state.entries.remove(&self.name);
         }
-        drop(entries);
+        drop(state);
         // Waiters are keyed by nothing, so wake all of them and let each
         // re-check its own collection.
         self.registry.released.notify(usize::MAX);
@@ -1940,8 +2110,19 @@ impl Client {
                     "Retrying app state {pending:?} (attempt {}/{APP_STATE_RETRY_MAX_ROUNDS})",
                     budget.attempts() + 1
                 );
+                // Wait out an equivalent holder instead of skipping behind
+                // it. A skipped outcome has no retryable names, so the
+                // recovery state would complete and drop the owed work
+                // when the holder retires without applying anything.
                 let result = client
-                    .sync_collections_batched(pending.clone(), scope)
+                    .sync_collections_batched_with(
+                        pending.clone(),
+                        scope,
+                        BatchedSyncRequest {
+                            rebuild: false,
+                            wait_for_holder: true,
+                        },
+                    )
                     .await;
                 // Charged after the call, for what reached the server. A round
                 // where every collection was held by another writer sent no IQ;
@@ -5271,9 +5452,25 @@ impl Client {
         &self,
         bit: wacore::iq::dirty::DirtyBit,
     ) -> Result<(), crate::request::IqError> {
+        self.clean_dirty_bits_batch(vec![bit]).await
+    }
+
+    /// Clear every bit in one dirty IQ, preserving each type/timestamp pair.
+    ///
+    /// The `<ib>` handler collects the markers of one bulletin and cleans
+    /// them together, as WA Web's `WAWebClearDirtyBitsJob` sends one IQ for
+    /// the whole list. An empty batch sends nothing, matching that job's
+    /// early return, instead of an IQ with no clean children.
+    pub(crate) async fn clean_dirty_bits_batch(
+        &self,
+        bits: Vec<wacore::iq::dirty::DirtyBit>,
+    ) -> Result<(), crate::request::IqError> {
         use wacore::iq::dirty::CleanDirtyBitsSpec;
 
-        let spec = CleanDirtyBitsSpec::single(bit);
+        if bits.is_empty() {
+            return Ok(());
+        }
+        let spec = CleanDirtyBitsSpec::multiple(bits);
         self.execute(spec).await
     }
 }
@@ -7602,6 +7799,84 @@ mod sync_in_flight_tests {
 
         drop(fresh);
         assert!(registry.try_begin(WAPatchName::Regular).is_some());
+    }
+
+    /// A claim from a retired generation must not replace or raise the live
+    /// generation's mark. The live generation is consulted inside the claim,
+    /// so this holds even when the stale task only reaches the claim after
+    /// the newer connection has taken the collection.
+    #[test]
+    fn a_stale_generation_claim_preserves_the_live_mark() {
+        let registry = SyncInFlight::new();
+        let live = AtomicU64::new(2);
+
+        assert_eq!(
+            registry.claim_server_sync_recheck(WAPatchName::Regular, 5, 2, &live),
+            Some(5),
+            "the live generation claims its runner"
+        );
+        assert_eq!(
+            registry.claim_server_sync_recheck(WAPatchName::Regular, 9, 1, &live),
+            None,
+            "a stale claim must not displace the live runner"
+        );
+        assert_eq!(
+            registry.server_sync_recheck_version(WAPatchName::Regular, 2),
+            Some(5),
+            "the live mark keeps its version and owner"
+        );
+        assert_eq!(
+            registry.claim_server_sync_recheck(WAPatchName::Regular, 5, 2, &live),
+            None,
+            "the live runner is still the active one"
+        );
+        assert_eq!(
+            registry.finish_server_sync_recheck(WAPatchName::Regular, 2, 5),
+            None,
+            "discharging the live version clears the mark, with no leftover from the stale claim"
+        );
+
+        registry.clear();
+        assert_eq!(
+            registry.claim_server_sync_recheck(WAPatchName::Regular, 9, 1, &live),
+            None,
+            "a stale claim after the clear finds the live generation moved on"
+        );
+        assert!(
+            !registry.has_server_sync_mark(WAPatchName::Regular),
+            "the refused claim allocated no mark"
+        );
+    }
+
+    /// Marks allocate on first claim and hand their storage back when the
+    /// last one clears. An idle registry carries no mark map.
+    #[test]
+    fn server_sync_marks_allocate_lazily_and_reclaim_when_empty() {
+        let registry = SyncInFlight::new();
+        let live = AtomicU64::new(1);
+        let marks_present = |registry: &SyncInFlight| {
+            registry
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .server_sync_marks
+                .is_some()
+        };
+
+        assert!(!marks_present(&registry), "no marks, no map");
+        assert_eq!(
+            registry.claim_server_sync_recheck(WAPatchName::Regular, 3, 1, &live),
+            Some(3)
+        );
+        assert!(marks_present(&registry), "the first claim allocates");
+        assert_eq!(
+            registry.finish_server_sync_recheck(WAPatchName::Regular, 1, 3),
+            None
+        );
+        assert!(
+            !marks_present(&registry),
+            "clearing the last mark returns the storage"
+        );
     }
 
     /// A patch send cannot treat "already in flight" as "nothing to do": it has
