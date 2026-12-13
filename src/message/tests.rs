@@ -4372,32 +4372,15 @@ async fn test_handle_incoming_message_skips_skmsg_after_msg_failure() {
 /// 3. Attempting retrieval with LID address (the fix) - should succeed
 #[tokio::test]
 async fn test_self_sent_lid_group_message_sender_key_mismatch() {
-    use crate::store::SqliteStore;
-    use std::sync::Arc;
     use wacore::libsignal::protocol::{
         SenderKeyStore, create_sender_key_distribution_message,
         process_sender_key_distribution_message,
     };
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_sender_key_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (_client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm.clone())
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("sender_key_test")
         .await
-        .expect("test client should build")
         .into_parts();
+    let pm = client.persistence_manager();
 
     let own_lid: Jid = "100000000000001.1:75@lid"
         .parse()
@@ -4473,33 +4456,15 @@ async fn test_self_sent_lid_group_message_sender_key_mismatch() {
 /// sender key stored under their LID address, not mixed up with phone numbers.
 #[tokio::test]
 async fn test_multiple_lid_participants_sender_key_isolation() {
-    use crate::store::SqliteStore;
-    use std::sync::Arc;
     use wacore::libsignal::protocol::{
         SenderKeyStore, create_sender_key_distribution_message,
         process_sender_key_distribution_message,
     };
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_multi_lid_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let transport_factory = Arc::new(crate::transport::mock::MockTransportFactory::new());
-    let (_client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm.clone())
-        .with_transport_factory_arc(transport_factory)
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("multi_lid_test")
         .await
-        .expect("test client should build")
         .into_parts();
+    let pm = client.persistence_manager();
 
     let group_jid: Jid = "120363021033254949@g.us"
         .parse()
@@ -4680,21 +4645,10 @@ fn test_lid_protocol_address_consistency() {
 /// - Mixed addressing modes
 #[tokio::test]
 async fn test_parse_message_info_sender_alt_extraction() {
-    use crate::store::SqliteStore;
-    use std::sync::Arc;
     use wacore::types::message::AddressingMode;
     use wacore_binary::builder::NodeBuilder;
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_sender_alt_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
+    let pm = message_test_persistence_manager("sender_alt_test").await;
 
     // Set up own phone number and LID
     pm.modify_device(|device| {
@@ -4711,15 +4665,7 @@ async fn test_parse_message_info_sender_alt_extraction() {
     })
     .await;
 
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
-        .await
-        .expect("test client should build")
-        .into_parts();
+    let (client, _sync_rx) = build_message_test_client_with_pm(pm).await.into_parts();
 
     // Test case 1: LID group message with participant_pn
     let lid_group_node = NodeBuilder::new("message")
@@ -4938,29 +4884,12 @@ fn test_own_jid_check_in_lid_mode() {
 /// regardless of what JID is used for E2E session decryption
 #[tokio::test]
 async fn test_sender_key_always_uses_display_jid() {
-    use crate::store::SqliteStore;
-    use std::sync::Arc;
     use wacore::libsignal::protocol::{SenderKeyStore, create_sender_key_distribution_message};
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_display_jid_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (_client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm.clone())
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("display_jid_test")
         .await
-        .expect("test client should build")
         .into_parts();
+    let pm = client.persistence_manager();
 
     let group_jid: Jid = "120363021033254949@g.us"
         .parse()
@@ -5028,8 +4957,6 @@ async fn test_sender_key_always_uses_display_jid() {
 /// causing it to skip skmsg decryption for all messages after the first.
 #[tokio::test]
 async fn test_second_message_with_only_skmsg_decrypts() {
-    use crate::store::SqliteStore;
-    use std::sync::Arc;
     use wacore::libsignal::protocol::{
         create_sender_key_distribution_message, process_sender_key_distribution_message,
     };
@@ -5037,25 +4964,10 @@ async fn test_second_message_with_only_skmsg_decrypts() {
     use wacore::types::message::AddressingMode;
     use wacore_binary::builder::NodeBuilder;
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_second_msg_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm.clone())
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
+    let (client, _sync_rx) = build_message_test_client("second_msg_test")
         .await
-        .expect("test client should build")
         .into_parts();
+    let pm = client.persistence_manager();
 
     let sender_jid: Jid = "100000000000001.1:75@lid"
         .parse()
@@ -5425,20 +5337,9 @@ async fn test_untrusted_identity_in_group_context() {
 /// 3. Decryption uses own PN via the is_from_me fallback path
 #[tokio::test]
 async fn test_parse_message_info_self_sent_dm_via_lid() {
-    use crate::store::SqliteStore;
-    use std::sync::Arc;
     use wacore_binary::builder::NodeBuilder;
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_self_dm_lid_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
+    let pm = message_test_persistence_manager("self_dm_lid_test").await;
 
     // Set up own phone number and LID
     pm.modify_device(|device| {
@@ -5455,15 +5356,7 @@ async fn test_parse_message_info_self_sent_dm_via_lid() {
     })
     .await;
 
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
-        .await
-        .expect("test client should build")
-        .into_parts();
+    let (client, _sync_rx) = build_message_test_client_with_pm(pm).await.into_parts();
 
     // Simulate self-sent DM to another user (from your phone to your bot echo)
     // Real log example:
@@ -5524,20 +5417,9 @@ async fn test_parse_message_info_self_sent_dm_via_lid() {
 /// 3. Decryption uses sender_alt for session lookup
 #[tokio::test]
 async fn test_parse_message_info_dm_from_other_via_lid() {
-    use crate::store::SqliteStore;
-    use std::sync::Arc;
     use wacore_binary::builder::NodeBuilder;
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_other_dm_lid_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
+    let pm = message_test_persistence_manager("other_dm_lid_test").await;
 
     // Set up own phone number and LID
     pm.modify_device(|device| {
@@ -5554,15 +5436,7 @@ async fn test_parse_message_info_dm_from_other_via_lid() {
     })
     .await;
 
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
-        .await
-        .expect("test client should build")
-        .into_parts();
+    let (client, _sync_rx) = build_message_test_client_with_pm(pm).await.into_parts();
 
     // Simulate DM from another user via their LID
     // The sender_pn attribute should contain their phone number for session lookup
@@ -5619,20 +5493,9 @@ async fn test_parse_message_info_dm_from_other_via_lid() {
 /// This is the original bug case that was fixed earlier.
 #[tokio::test]
 async fn test_parse_message_info_dm_to_self() {
-    use crate::store::SqliteStore;
-    use std::sync::Arc;
     use wacore_binary::builder::NodeBuilder;
 
-    let backend = Arc::new(
-        SqliteStore::open("file:memdb_dm_to_self_test?mode=memory&cache=shared")
-            .await
-            .expect("Failed to create test backend"),
-    );
-    let pm = Arc::new(
-        PersistenceManager::new(backend)
-            .await
-            .expect("test backend should initialize"),
-    );
+    let pm = message_test_persistence_manager("dm_to_self_test").await;
 
     // Set up own phone number and LID
     pm.modify_device(|device| {
@@ -5649,15 +5512,7 @@ async fn test_parse_message_info_dm_to_self() {
     })
     .await;
 
-    let (client, _sync_rx) = Client::builder()
-        .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
-        .with_persistence_manager(pm)
-        .with_transport_factory_arc(mock_transport())
-        .with_http_client_arc(mock_http_client())
-        .build()
-        .await
-        .expect("test client should build")
-        .into_parts();
+    let (client, _sync_rx) = build_message_test_client_with_pm(pm).await.into_parts();
 
     // Simulate DM to self (like "Notes to Myself" or pinging yourself)
     // from=your_LID, recipient=your_LID, peer_recipient_pn=your_PN
@@ -6269,6 +6124,10 @@ fn create_test_message_info(chat: &str, msg_id: &str, sender: &str) -> MessageIn
 }
 
 async fn build_message_test_client(test_id: &str) -> crate::ClientBuild {
+    build_message_test_client_with_pm(message_test_persistence_manager(test_id).await).await
+}
+
+async fn message_test_persistence_manager(test_id: &str) -> Arc<PersistenceManager> {
     use portable_atomic::AtomicU64;
     use std::sync::atomic::Ordering;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -6286,11 +6145,14 @@ async fn build_message_test_client(test_id: &str) -> crate::ClientBuild {
             .await
             .expect("Failed to create test backend"),
     );
-    let pm = Arc::new(
+    Arc::new(
         PersistenceManager::new(backend)
             .await
             .expect("test backend should initialize"),
-    );
+    )
+}
+
+async fn build_message_test_client_with_pm(pm: Arc<PersistenceManager>) -> crate::ClientBuild {
     Client::builder()
         .with_runtime_arc(Arc::new(crate::runtime_impl::TokioRuntime))
         .with_persistence_manager(pm)
