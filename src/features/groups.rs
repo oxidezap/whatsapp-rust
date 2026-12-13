@@ -1289,6 +1289,7 @@ pub(crate) struct GroupMetadataRegistry {
 struct RegistryInner {
     flights: HashMap<Jid, Arc<MetadataFlight>>,
     bulk: Option<Box<BulkState>>,
+    groups_dirty: Option<Box<GroupsDirtyTracker>>,
 }
 
 /// Serialized bulk refresh state. One refresh runs at a time behind
@@ -1334,6 +1335,170 @@ impl Drop for BulkRefreshGuard {
             }
         }
         GroupMetadataRegistry::reclaim_idle(&mut inner);
+    }
+}
+
+/// Outstanding `groups_dirty` notices and the full refreshes that answered
+/// them. A proof pairs the capture sequence of one publish with a weak
+/// pointer to the exact snapshot Arc that publish cached.
+#[derive(Default)]
+struct GroupsDirtyTracker {
+    outstanding: std::collections::BTreeSet<u64>,
+    refreshed: HashMap<Jid, (u64, std::sync::Weak<GroupRoutingInfo>)>,
+}
+
+/// Notice sequence, process-wide so it never resets when a client's
+/// tracker drops between notices. `portable_atomic` follows the repository
+/// precedent for targets without a native atomic u64.
+static GROUPS_DIRTY_SEQ: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
+
+/// Most groups one client can hold proofs for while notices are
+/// outstanding. A stalled drain must not let unrelated refreshes grow this
+/// map without bound. Past the limit a new group simply records no proof
+/// and its drain invalidates conservatively. Replacing a tracked group
+/// always works.
+const MAX_GROUP_SERVER_REFRESH_PROOFS: usize = 64;
+
+impl GroupMetadataRegistry {
+    /// Record a notice at receipt and return its sequence. One entry,
+    /// whatever the notice named.
+    pub(crate) fn note_groups_dirty(&self) -> u64 {
+        let seq = loop {
+            let seq = GROUPS_DIRTY_SEQ
+                .fetch_add(1, portable_atomic::Ordering::AcqRel)
+                .wrapping_add(1);
+            if seq != 0 {
+                break seq;
+            }
+        };
+        let mut inner = self.lock_inner();
+        inner
+            .get_or_insert_default()
+            .groups_dirty
+            .get_or_insert_with(Box::default)
+            .outstanding
+            .insert(seq);
+        seq
+    }
+
+    pub(crate) fn groups_dirty_seq(&self) -> u64 {
+        GROUPS_DIRTY_SEQ.load(portable_atomic::Ordering::Acquire)
+    }
+
+    /// Record a successfully stored full publish. The capture and the weak
+    /// pointer come from the same publish. Nothing is recorded unless a
+    /// drain at or below the capture is outstanding.
+    pub(crate) fn record_group_server_refresh(
+        &self,
+        jid: &Jid,
+        capture_seq: u64,
+        snapshot: std::sync::Weak<GroupRoutingInfo>,
+    ) {
+        if capture_seq == 0 {
+            return;
+        }
+        let mut inner = self.lock_inner();
+        let Some(tracker) = inner.as_mut().and_then(|inner| inner.groups_dirty.as_mut()) else {
+            return;
+        };
+        if tracker
+            .outstanding
+            .first()
+            .is_some_and(|oldest| *oldest <= capture_seq)
+        {
+            let tracked = tracker.refreshed.len();
+            match tracker.refreshed.entry(jid.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.insert((capture_seq, snapshot));
+                }
+                std::collections::hash_map::Entry::Vacant(entry)
+                    if tracked < MAX_GROUP_SERVER_REFRESH_PROOFS =>
+                {
+                    entry.insert((capture_seq, snapshot));
+                }
+                std::collections::hash_map::Entry::Vacant(_) => {}
+            }
+        }
+    }
+
+    /// The proof snapshot for a drain turn, when one covers this notice.
+    /// A proof older than the notice is dropped here. A covering proof is
+    /// left in place for duplicate turns and for other outstanding notices
+    /// until [`Self::finish_groups_dirty`] releases it.
+    pub(crate) fn peek_group_server_refresh(
+        &self,
+        jid: &Jid,
+        notice_seq: u64,
+    ) -> Option<std::sync::Weak<GroupRoutingInfo>> {
+        let mut inner = self.lock_inner();
+        let tracker = inner
+            .as_mut()
+            .and_then(|inner| inner.groups_dirty.as_mut())?;
+        let (capture_seq, snapshot) = tracker.refreshed.get(jid)?;
+        if capture_seq < &notice_seq {
+            tracker.refreshed.remove(jid);
+            return None;
+        }
+        Some(snapshot.clone())
+    }
+
+    /// Whether `current` is still the snapshot the peeked proof names.
+    /// A mismatch drops the proof, since a later publish replaced it.
+    pub(crate) fn confirm_group_server_refresh(
+        &self,
+        jid: &Jid,
+        snapshot: &std::sync::Weak<GroupRoutingInfo>,
+        current: &Arc<GroupRoutingInfo>,
+    ) -> bool {
+        let mut inner = self.lock_inner();
+        let Some(tracker) = inner.as_mut().and_then(|inner| inner.groups_dirty.as_mut()) else {
+            return false;
+        };
+        let matched = matches!(
+            tracker.refreshed.get(jid),
+            Some((_, recorded)) if std::ptr::eq(recorded.as_ptr(), snapshot.as_ptr())
+        );
+        if !matched {
+            return false;
+        }
+        let same = snapshot
+            .upgrade()
+            .is_some_and(|live| Arc::ptr_eq(&live, current));
+        if !same {
+            tracker.refreshed.remove(jid);
+        }
+        same
+    }
+
+    /// Finish one notice. The tracker box drops when its last notice
+    /// finishes, and the inner state is reclaimed only once flights and
+    /// bulk refreshes have also retired.
+    pub(crate) fn finish_groups_dirty(&self, notice_seq: u64) {
+        let mut inner = self.lock_inner();
+        if let Some(inner) = inner.as_mut()
+            && let Some(tracker) = inner.groups_dirty.as_mut()
+            && tracker.outstanding.remove(&notice_seq)
+            && tracker.outstanding.is_empty()
+        {
+            inner.groups_dirty = None;
+        }
+        Self::reclaim_idle(&mut inner);
+    }
+}
+
+impl Client {
+    /// Record a `groups_dirty` notice at receipt and return its sequence.
+    /// The handler calls this before spawning the detached drain, so the
+    /// sequence exists even while the drain is still queued behind other
+    /// groups or behind this group's lane.
+    pub(crate) fn note_groups_dirty(&self) -> u64 {
+        self.group_metadata_inflight.note_groups_dirty()
+    }
+
+    /// The most recent `groups_dirty` notice sequence recorded in this
+    /// process, or zero before the first one.
+    pub(crate) fn groups_dirty_notice_seq(&self) -> u64 {
+        self.group_metadata_inflight.groups_dirty_seq()
     }
 }
 
@@ -1576,12 +1741,12 @@ impl GroupMetadataRegistry {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Free the inner state once neither flights nor bulk refreshes remain.
+    /// Free the inner state once no flights, bulk refreshes, or dirty
+    /// notices remain.
     fn reclaim_idle(inner: &mut Option<Box<RegistryInner>>) {
-        if inner
-            .as_ref()
-            .is_some_and(|inner| inner.flights.is_empty() && inner.bulk.is_none())
-        {
+        if inner.as_ref().is_some_and(|inner| {
+            inner.flights.is_empty() && inner.bulk.is_none() && inner.groups_dirty.is_none()
+        }) {
             *inner = None;
         }
     }
@@ -1713,6 +1878,36 @@ pub(crate) struct GroupMetadataGuard<'a> {
     client: &'a Client,
     jid: &'a Jid,
     _guard: async_lock::MutexGuardArc<()>,
+}
+
+impl GroupMetadataGuard<'_> {
+    /// The `groups_dirty` drain turn for one group. Invalidates unless the
+    /// registry holds proof that a full server answer for this group
+    /// published from a query that began after the notice with sequence
+    /// `notice_seq`. The probe runs under this lane, so no publish can land
+    /// between it and the invalidation it decides on, and groups without a
+    /// proof pay no snapshot lookup. Every snapshot without that proof,
+    /// including one published after the notice by an older query or a
+    /// local patch, is dropped.
+    pub(crate) async fn invalidate_for_groups_dirty(&self, notice_seq: u64) {
+        if let Some(snapshot) = self
+            .client
+            .group_metadata_inflight
+            .peek_group_server_refresh(self.jid, notice_seq)
+            && let Some(current) = self.current().await
+            && self
+                .client
+                .group_metadata_inflight
+                .confirm_group_server_refresh(self.jid, &snapshot, &current)
+        {
+            log::debug!(
+                "groups_dirty: keeping metadata for {} refreshed after the notice",
+                self.jid.observe()
+            );
+            return;
+        }
+        self.invalidate().await;
+    }
 }
 
 impl GroupMetadataGuard<'_> {
@@ -2008,6 +2203,10 @@ impl<'a> Groups<'a> {
             let jid_str = jid.to_string();
             let backend = self.client.persistence_manager.backend();
             loop {
+                // Captured before the IQ below is sent, on every iteration.
+                // A full answer may keep a groups_dirty proof only when
+                // this value already includes that notice.
+                let query_notice_seq = self.client.groups_dirty_notice_seq();
                 // Send the persisted participant phash (WA Web queryGroup phash) so
                 // the server can omit <group> for an unchanged snapshot. On a cold
                 // L1, keep the lane through the request: without an Arc to compare,
@@ -2133,7 +2332,28 @@ impl<'a> Groups<'a> {
                     }
                 };
 
-                metadata.publish(Arc::clone(&info)).await;
+                // The weak borrow itself is only a refcount bump, taken
+                // without the registry lock. Recording rechecks this
+                // client's tenancy and the proof bound under that lock,
+                // once, after a successful store.
+                let proof =
+                    (query_notice_seq != 0).then(|| (query_notice_seq, Arc::downgrade(&info)));
+                match proof {
+                    Some((seq, snapshot)) => {
+                        if metadata
+                            .publish_scoped(Arc::clone(&info), None)
+                            .await
+                            .is_ok()
+                        {
+                            self.client
+                                .group_metadata_inflight
+                                .record_group_server_refresh(jid, seq, snapshot);
+                        } else {
+                            log::warn!("Failed to publish group metadata for {}", jid.observe());
+                        }
+                    }
+                    None => metadata.publish(Arc::clone(&info)).await,
+                }
                 return Ok(info);
             }
         }
@@ -5407,6 +5627,172 @@ mod tests {
         undeleted_blob::forget(&b, &group);
         assert!(undeleted_blob::contains(&a, &group));
         undeleted_blob::forget(&a, &group);
+    }
+
+    #[test]
+    fn groups_dirty_proofs_never_reuse_a_sequence_and_name_the_snapshot() {
+        let registry = Arc::new(GroupMetadataRegistry::default());
+        let group: Jid = "120363000000000981@g.us".parse().unwrap();
+        let snapshot = Arc::new(GroupRoutingInfo::new(
+            vec![Jid::pn("15555550101")],
+            AddressingMode::Pn,
+        ));
+        let other = Arc::new(GroupRoutingInfo::new(
+            vec![Jid::pn("15555550102")],
+            AddressingMode::Pn,
+        ));
+
+        // A proof for one snapshot allocation cannot spare another one, and
+        // the failed confirm consumes it.
+        let first = registry.note_groups_dirty();
+        registry.record_group_server_refresh(&group, first, Arc::downgrade(&snapshot));
+        let peeked = registry
+            .peek_group_server_refresh(&group, first)
+            .expect("the recorded proof covers its notice");
+        assert!(!registry.confirm_group_server_refresh(&group, &peeked, &other));
+        assert!(registry.peek_group_server_refresh(&group, first).is_none());
+        registry.finish_groups_dirty(first);
+        assert!(
+            registry.lock_inner().is_none(),
+            "the inner state is released with the last notice"
+        );
+
+        // A query that captured the finished notice publishes after a later
+        // notice starts. Its capture must not register against the later
+        // notice, whose sequence is higher even though the tracker dropped.
+        let second = registry.note_groups_dirty();
+        assert!(second > first, "sequences never reset with the tracker");
+        registry.record_group_server_refresh(&group, first, Arc::downgrade(&snapshot));
+        assert!(registry.peek_group_server_refresh(&group, second).is_none());
+        registry.finish_groups_dirty(second);
+        assert!(registry.lock_inner().is_none());
+
+        // The same allocation with a capture at the notice confirms twice,
+        // for duplicate drain turns of one notice, until finish releases it.
+        let third = registry.note_groups_dirty();
+        registry.record_group_server_refresh(&group, third, Arc::downgrade(&snapshot));
+        for _ in 0..2 {
+            let peeked = registry
+                .peek_group_server_refresh(&group, third)
+                .expect("the proof stays valid until the notice finishes");
+            assert!(registry.confirm_group_server_refresh(&group, &peeked, &snapshot));
+        }
+        registry.finish_groups_dirty(third);
+        assert!(registry.lock_inner().is_none());
+    }
+
+    #[test]
+    fn groups_dirty_proofs_are_bounded_while_a_notice_is_outstanding() {
+        let registry = Arc::new(GroupMetadataRegistry::default());
+        let snapshot = Arc::new(GroupRoutingInfo::new(
+            vec![Jid::pn("15555550101")],
+            AddressingMode::Pn,
+        ));
+        let notice = registry.note_groups_dirty();
+
+        // A drain held open by one group must not let refreshes for many
+        // unrelated groups grow the proof map without bound.
+        for i in 0..96 {
+            let jid: Jid = format!("120363000000002{i:03}@g.us").parse().unwrap();
+            registry.record_group_server_refresh(&jid, notice, Arc::downgrade(&snapshot));
+        }
+        let tracked = {
+            let inner = registry.lock_inner();
+            inner
+                .as_ref()
+                .and_then(|inner| inner.groups_dirty.as_ref())
+                .expect("the outstanding notice keeps its tracker")
+                .refreshed
+                .len()
+        };
+        assert!(tracked <= 64, "proofs must stay bounded, grew to {tracked}");
+
+        // Replacement of a tracked key still works at the bound, and an
+        // untracked group has no proof to spare it.
+        let first: Jid = "120363000000002000@g.us".parse().unwrap();
+        let replacement = Arc::new(GroupRoutingInfo::new(
+            vec![Jid::pn("15555550102")],
+            AddressingMode::Pn,
+        ));
+        registry.record_group_server_refresh(&first, notice, Arc::downgrade(&replacement));
+        let peeked = registry
+            .peek_group_server_refresh(&first, notice)
+            .expect("a tracked key can still replace its proof");
+        assert!(
+            peeked
+                .upgrade()
+                .is_some_and(|live| Arc::ptr_eq(&live, &replacement))
+        );
+        let untracked: Jid = "120363000000002095@g.us".parse().unwrap();
+        assert!(
+            registry
+                .peek_group_server_refresh(&untracked, notice)
+                .is_none()
+        );
+
+        registry.finish_groups_dirty(notice);
+        assert!(registry.lock_inner().is_none());
+    }
+
+    #[test]
+    fn registry_inner_releases_only_when_flights_bulk_and_notices_retire() {
+        assert!(
+            size_of::<GroupMetadataRegistry>()
+                <= size_of::<std::sync::Mutex<HashMap<Jid, Arc<MetadataFlight>>>>(),
+            "the lazy registry must not exceed the original inline layout"
+        );
+        let registry = Arc::new(GroupMetadataRegistry::default());
+        let group: Jid = "120363000000000982@g.us".parse().unwrap();
+        assert_eq!(registry.len(), 0);
+        assert!(registry.peek_group_server_refresh(&group, 1).is_none());
+        assert!(
+            registry.lock_inner().is_none(),
+            "read-only probes must not allocate the inner state"
+        );
+
+        // Flights retire first, the bulk tenant second, the notice last.
+        let MetadataClaim::Leader(lease) = registry.claim(&group) else {
+            panic!("the first caller leads");
+        };
+        let bulk = registry.begin_bulk_refresh();
+        let notice = registry.note_groups_dirty();
+        drop(lease);
+        assert!(
+            registry.lock_inner().is_some(),
+            "bulk and notice tenancy keep the inner state"
+        );
+        drop(bulk);
+        assert!(
+            registry.lock_inner().is_some(),
+            "the outstanding notice keeps the inner state"
+        );
+        registry.finish_groups_dirty(notice);
+        assert!(
+            registry.lock_inner().is_none(),
+            "all retired, state released"
+        );
+
+        // The notice retires first, the bulk tenant second, the flight last.
+        let MetadataClaim::Leader(lease) = registry.claim(&group) else {
+            panic!("the first caller leads again");
+        };
+        let bulk = registry.begin_bulk_refresh();
+        let notice = registry.note_groups_dirty();
+        registry.finish_groups_dirty(notice);
+        assert!(
+            registry.lock_inner().is_some(),
+            "flight and bulk tenancy keep the inner state"
+        );
+        drop(bulk);
+        assert!(
+            registry.lock_inner().is_some(),
+            "the in-flight claim keeps the inner state"
+        );
+        drop(lease);
+        assert!(
+            registry.lock_inner().is_none(),
+            "all retired, state released"
+        );
     }
 
     #[tokio::test]
