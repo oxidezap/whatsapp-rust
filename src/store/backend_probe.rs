@@ -17,11 +17,30 @@ macro_rules! forward_methods {
         where $($lt: 'async_trait,)+ Self: 'async_trait {
             Box::pin(async move {
                 self.before_call(stringify!($method)).await;
+                if self.force_no_device_account_types
+                    && matches!(
+                        stringify!($method),
+                        "get_device_account_type"
+                            | "get_device_account_types"
+                            | "update_device_list_with_account_type"
+                            | "update_device_lists_with_account_types"
+                    )
+                {
+                    self.typed_account_type_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Err(wacore::store::error::StoreError::Validation(
+                        "typed account-type call on unsupported backend probe".into(),
+                    ));
+                }
                 if self.should_fail_before(stringify!($method)) {
                     return Err(wacore::store::error::StoreError::Io(std::io::Error::other("synthetic failure before commit")));
                 }
                 let result = self.backend.$method($($arg),*).await;
                 self.before_call(concat!("after:", stringify!($method))).await;
+                if self.gate_method == concat!("after:", stringify!($method)) {
+                    self.after_gate_exits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 if self.fail_after_method == Some(stringify!($method)) {
                     return Err(wacore::store::error::StoreError::Io(std::io::Error::other("synthetic failure after commit")));
                 }

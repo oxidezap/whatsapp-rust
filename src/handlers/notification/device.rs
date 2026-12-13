@@ -743,9 +743,12 @@ pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &Nod
                 sync_hashed_contact(client, op.contact_hash.as_deref()).await;
             } else {
                 for device in &op.devices {
-                    client
+                    if !client
                         .patch_device_update(notification.user(), device)
-                        .await;
+                        .await
+                    {
+                        return false;
+                    }
                 }
             }
         }

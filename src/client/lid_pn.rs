@@ -145,29 +145,37 @@ enum RecordOutcome {
     /// Already durable in both directions; nothing to do.
     Skipped,
     /// Written to (or re-affirmed in) the cache; the caller should persist it.
-    /// `needs_migration` preserves the PN→LID device/session migration until
-    /// the mapping is durably persisted.
+    /// `work` preserves the PN→LID migration until the mapping and
+    /// its registry move are both durable.
     Written {
         entry: LidPnEntry,
-        needs_migration: bool,
+        work: MigrationWork,
     },
     /// An observational source conflicted with a known LID; the phone should be
     /// re-resolved via a live LID query rather than trusting this pair.
     NeedsUsync,
 }
 
+/// Migration still owed for one recorded pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MigrationWork {
+    None,
+    RegistryOnly,
+    Full,
+}
+
 /// Outcome of recording a batch: entries to persist (with their migration
-/// flags) plus phones that need a live LID re-query.
+/// work) plus phones that need a live LID re-query.
 struct BatchRecordOutcome {
     entries: Vec<LidPnEntry>,
-    migration_flags: Vec<bool>,
+    migration_work: Vec<MigrationWork>,
     usync_phones: Vec<String>,
 }
 
 #[derive(Default)]
 struct PersistedMappingBatch {
     storage: Vec<LidPnMappingEntry>,
-    migration_flags: Vec<bool>,
+    migration_work: Vec<MigrationWork>,
     count: usize,
 }
 
@@ -374,7 +382,7 @@ impl Client {
             .await;
         let BatchRecordOutcome {
             entries,
-            migration_flags,
+            migration_work,
             usync_phones,
         } = outcome;
 
@@ -394,7 +402,7 @@ impl Client {
         let client = Arc::clone(self);
         self.runtime
             .spawn(Box::pin(async move {
-                client.migrate_lid_pn_batch(storage, migration_flags).await;
+                client.migrate_lid_pn_batch(storage, migration_work).await;
             }))
             .detach();
         Ok(())
@@ -486,7 +494,7 @@ impl Client {
         deduped.sort_unstable_by_key(|(_, (position, _))| *position);
 
         let mut entries: Vec<LidPnEntry> = Vec::with_capacity(deduped.len());
-        let mut migration_flags: Vec<bool> = Vec::with_capacity(deduped.len());
+        let mut migration_work: Vec<MigrationWork> = Vec::with_capacity(deduped.len());
         let mut usync_phones: Vec<String> = Vec::new();
         for (phone_number, (_, lid)) in deduped {
             match self
@@ -494,19 +502,16 @@ impl Client {
                 .await
             {
                 RecordOutcome::Skipped => {}
-                RecordOutcome::Written {
-                    entry,
-                    needs_migration,
-                } => {
+                RecordOutcome::Written { entry, work } => {
                     entries.push(entry);
-                    migration_flags.push(needs_migration);
+                    migration_work.push(work);
                 }
                 RecordOutcome::NeedsUsync => usync_phones.push(phone_number),
             }
         }
         BatchRecordOutcome {
             entries,
-            migration_flags,
+            migration_work,
             usync_phones,
         }
     }
@@ -561,7 +566,17 @@ impl Client {
         if exact || same_pair_forward_evicted {
             // The pair may only be cached because a prior batch write failed.
             // Preserve its discovery migration until persistence succeeds.
-            let needs_migration = !self.lid_pn_cache.is_persisted(phone_number, lid).await;
+            let work = match self
+                .lid_pn_cache
+                .persisted_pair_state(phone_number, lid)
+                .await
+            {
+                crate::lid_pn_cache::PersistedPairState::Unpersisted => MigrationWork::Full,
+                crate::lid_pn_cache::PersistedPairState::RegistryPending => {
+                    MigrationWork::RegistryOnly
+                }
+                crate::lid_pn_cache::PersistedPairState::Persisted => MigrationWork::None,
+            };
             let existing = match self.lid_pn_cache.get_entry_by_phone(phone_number).await {
                 Some(entry) => Some(entry),
                 None => self.lid_pn_cache.get_entry_by_lid(lid).await,
@@ -569,10 +584,7 @@ impl Client {
             return match existing {
                 Some(entry) => {
                     self.lid_pn_cache.add_guarded(&entry, guard).await;
-                    RecordOutcome::Written {
-                        entry,
-                        needs_migration,
-                    }
+                    RecordOutcome::Written { entry, work }
                 }
                 None => RecordOutcome::Skipped,
             };
@@ -592,7 +604,11 @@ impl Client {
             self.lid_pn_cache.add_guarded(&entry, guard).await;
             return RecordOutcome::Written {
                 entry,
-                needs_migration: current_lid.is_none(),
+                work: if current_lid.is_none() {
+                    MigrationWork::Full
+                } else {
+                    MigrationWork::None
+                },
             };
         }
 
@@ -676,7 +692,7 @@ impl Client {
         }
         let BatchRecordOutcome {
             entries,
-            migration_flags,
+            migration_work,
             usync_phones,
         } = self
             .record_lid_pn_batch_in_memory_guarded(mappings, source, &guard)
@@ -692,7 +708,7 @@ impl Client {
         // Release mapping before acquiring registry/session migration locks.
         drop(guard);
         if mode.migrate_in_worker {
-            self.migrate_lid_pn_batch(storage, migration_flags).await;
+            self.migrate_lid_pn_batch(storage, migration_work).await;
             for (phone, lid) in token_repairs {
                 self.migrate_tc_token_on_lid_discovery(&phone, &lid).await;
             }
@@ -703,7 +719,7 @@ impl Client {
         }
         Ok(PersistedMappingBatch {
             storage,
-            migration_flags,
+            migration_work,
             count,
         })
     }
@@ -768,12 +784,16 @@ impl Client {
     async fn migrate_lid_pn_batch(
         &self,
         storage: Vec<LidPnMappingEntry>,
-        migration_flags: Vec<bool>,
+        migration_work: Vec<MigrationWork>,
     ) {
-        for (entry, needs_migration) in storage.iter().zip(migration_flags.iter()) {
-            if *needs_migration {
+        for (entry, work) in storage.iter().zip(migration_work.iter()) {
+            if *work != MigrationWork::None {
+                // The migration records its own pending status under
+                // the mapping guard it already holds.
                 self.migrate_device_registry_on_lid_discovery(&entry.phone_number, &entry.lid)
                     .await;
+            }
+            if *work == MigrationWork::Full {
                 self.migrate_signal_sessions_on_lid_discovery(&entry.phone_number, &entry.lid)
                     .await;
                 self.migrate_tc_token_on_lid_discovery(&entry.phone_number, &entry.lid)
@@ -1012,7 +1032,7 @@ impl Client {
         {
             Ok(PersistedMappingBatch {
                 storage,
-                migration_flags,
+                migration_work,
                 ..
             }) => {
                 // A shutdown can drop this task with the migrations unrun;
@@ -1024,7 +1044,7 @@ impl Client {
                     let client = Arc::clone(self);
                     self.runtime
                         .spawn(Box::pin(async move {
-                            client.migrate_lid_pn_batch(storage, migration_flags).await;
+                            client.migrate_lid_pn_batch(storage, migration_work).await;
                         }))
                         .detach();
                 }
@@ -2406,7 +2426,7 @@ mod tests {
         assert!(matches!(
             outcome,
             RecordOutcome::Written {
-                needs_migration: false,
+                work: MigrationWork::None,
                 ..
             }
         ));
@@ -2504,7 +2524,7 @@ mod tests {
             matches!(
                 outcome,
                 RecordOutcome::Written {
-                    needs_migration: true,
+                    work: MigrationWork::Full,
                     ..
                 }
             ),
@@ -2529,13 +2549,13 @@ mod tests {
         let first = client
             .record_lid_pn_batch_in_memory(mapping(), LearningSource::Other)
             .await;
-        assert_eq!(first.migration_flags, vec![true]);
+        assert_eq!(first.migration_work, vec![MigrationWork::Full]);
 
         // Do not persist `first`: this models the failed batch write.
         let retry = client
             .record_lid_pn_batch_in_memory(mapping(), LearningSource::Other)
             .await;
-        assert_eq!(retry.migration_flags, vec![true]);
+        assert_eq!(retry.migration_work, vec![MigrationWork::Full]);
 
         client
             .lid_pn_cache
@@ -2545,7 +2565,226 @@ mod tests {
             .record_lid_pn_batch_in_memory(mapping(), LearningSource::Other)
             .await;
         assert!(durable.entries.is_empty());
-        assert!(durable.migration_flags.is_empty());
+        assert!(durable.migration_work.is_empty());
+    }
+
+    /// A transient type-read failure during registry migration must
+    /// keep the pair retryable after the mapping itself persisted.
+    #[tokio::test]
+    async fn test_registry_migration_retries_after_type_read_failure() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let failing = Arc::new(AtomicBool::new(true));
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.fail_before_method = Some(("get_device_account_type", failing.clone()));
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let phone = "5511900000080";
+        let lid = "200000000000080";
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: phone.into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::HOSTED),
+            )
+            .await
+            .unwrap();
+
+        client
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        assert!(
+            backend.get_devices(phone).await.unwrap().is_some(),
+            "the failed type read leaves the PN row in place"
+        );
+        assert!(backend.get_devices(lid).await.unwrap().is_none());
+
+        failing.store(false, Ordering::SeqCst);
+        client
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        assert!(
+            backend.get_devices(lid).await.unwrap().is_some(),
+            "a same-pair observation after the failure must retry the registry move"
+        );
+        assert_eq!(
+            backend.get_device_account_type(lid).await.unwrap(),
+            Some(Type::HOSTED)
+        );
+        assert!(backend.get_devices(phone).await.unwrap().is_none());
+        client.signal_shutdown_sync();
+    }
+
+    /// Pending status is pair-scoped: re-persisting keeps it until
+    /// confirmation, and a stale completion for a superseded LID
+    /// cannot clear the current pair's pending status.
+    #[tokio::test]
+    async fn test_registry_pending_status_is_pair_scoped() {
+        use crate::lid_pn_cache::PersistedPairState;
+
+        let client = create_test_client().await;
+        let phone = "5511900000082";
+        let lid_a = "200000000000082";
+        let lid_b = "200000000000083";
+        let _ = client
+            .record_lid_pn_in_memory(lid_a, phone, LearningSource::Other)
+            .await;
+        let cache = &client.lid_pn_cache;
+        cache
+            .mark_persisted(&Arc::from(phone), &Arc::from(lid_a))
+            .await;
+        assert_eq!(
+            cache.persisted_pair_state(phone, lid_a).await,
+            PersistedPairState::Persisted
+        );
+        {
+            let _guard = cache.lock_mutation().await;
+            cache
+                .transition_persisted_pair_state_guarded(
+                    &_guard,
+                    phone,
+                    lid_a,
+                    PersistedPairState::Persisted,
+                    PersistedPairState::RegistryPending,
+                )
+                .await;
+        }
+        assert_eq!(
+            cache.persisted_pair_state(phone, lid_a).await,
+            PersistedPairState::RegistryPending
+        );
+        cache
+            .mark_persisted(&Arc::from(phone), &Arc::from(lid_a))
+            .await;
+        assert_eq!(
+            cache.persisted_pair_state(phone, lid_a).await,
+            PersistedPairState::RegistryPending,
+            "re-persisting keeps pending status until confirmed"
+        );
+
+        let entry_b = LidPnEntry::new(lid_b.to_string(), phone.to_string(), LearningSource::Usync);
+        cache.add(&entry_b).await;
+        cache
+            .mark_persisted(&Arc::from(phone), &Arc::from(lid_b))
+            .await;
+        assert_eq!(
+            cache.persisted_pair_state(phone, lid_a).await,
+            PersistedPairState::Unpersisted
+        );
+        {
+            let _guard = cache.lock_mutation().await;
+            cache
+                .transition_persisted_pair_state_guarded(
+                    &_guard,
+                    phone,
+                    lid_b,
+                    PersistedPairState::Persisted,
+                    PersistedPairState::RegistryPending,
+                )
+                .await;
+            cache
+                .transition_persisted_pair_state_guarded(
+                    &_guard,
+                    phone,
+                    lid_a,
+                    PersistedPairState::RegistryPending,
+                    PersistedPairState::Persisted,
+                )
+                .await;
+        }
+        assert_eq!(
+            cache.persisted_pair_state(phone, lid_b).await,
+            PersistedPairState::RegistryPending,
+            "a stale completion must not clear the current pair"
+        );
+        {
+            let _guard = cache.lock_mutation().await;
+            cache
+                .transition_persisted_pair_state_guarded(
+                    &_guard,
+                    phone,
+                    lid_b,
+                    PersistedPairState::RegistryPending,
+                    PersistedPairState::Persisted,
+                )
+                .await;
+        }
+        assert_eq!(
+            cache.persisted_pair_state(phone, lid_b).await,
+            PersistedPairState::Persisted
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// A failed PN delete after the canonical write still leaves the
+    /// registry move unfinished, so the pair stays retryable.
+    #[tokio::test]
+    async fn test_registry_migration_retries_after_pn_delete_failure() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let failing = Arc::new(AtomicBool::new(true));
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.fail_before_method = Some(("delete_devices", failing.clone()));
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let phone = "5511900000081";
+        let lid = "200000000000081";
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: phone.into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::HOSTED),
+            )
+            .await
+            .unwrap();
+
+        client
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        assert!(
+            backend.get_devices(lid).await.unwrap().is_some(),
+            "the canonical write landed before the failed delete"
+        );
+        assert!(
+            backend.get_devices(phone).await.unwrap().is_some(),
+            "the failed delete leaves the PN row behind"
+        );
+
+        failing.store(false, Ordering::SeqCst);
+        client
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        assert!(
+            backend.get_devices(phone).await.unwrap().is_none(),
+            "a same-pair observation must retry the unfinished delete"
+        );
+        assert_eq!(
+            backend.get_device_account_type(lid).await.unwrap(),
+            Some(Type::HOSTED)
+        );
+        client.signal_shutdown_sync();
     }
 
     /// A stale source (`MigrationSyncOld`) writes, but with `created_at = 0`,
@@ -2597,7 +2836,7 @@ mod tests {
         assert!(matches!(
             outcome,
             RecordOutcome::Written {
-                needs_migration: true,
+                work: MigrationWork::Full,
                 ..
             }
         ));
