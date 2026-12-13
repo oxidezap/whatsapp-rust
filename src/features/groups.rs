@@ -2614,6 +2614,7 @@ impl<'a> Groups<'a> {
             return Err(GroupRefreshError::StaleScope);
         }
         let checkpoint = registry.bulk_checkpoint();
+        let dirty_capture = self.client.groups_dirty_notice_seq();
         let entries = self
             .client
             .execute(GroupParticipatingRefreshIq::new())
@@ -2660,7 +2661,7 @@ impl<'a> Groups<'a> {
                             "participating answer carried a group with no participants",
                         ));
                     }
-                    self.publish_refreshed_group(*info, checkpoint, scope, nscope)
+                    self.publish_refreshed_group(*info, checkpoint, dirty_capture, scope, nscope)
                         .await?;
                 }
                 RawBatchResult::Truncated { id, size } => {
@@ -2692,6 +2693,7 @@ impl<'a> Groups<'a> {
         &self,
         group: GroupMetadataResponse,
         checkpoint: u64,
+        dirty_capture: u64,
         scope: wacore::sync_engine::app_state::SyncScope,
         nscope: crate::client::NotificationScope<'_>,
     ) -> Result<(), GroupRefreshError> {
@@ -2705,6 +2707,7 @@ impl<'a> Groups<'a> {
         }
         self.fill_group_info_pns(&mut info).await;
         let info = Arc::new(info);
+        let proof = (dirty_capture != 0).then(|| (dirty_capture, Arc::downgrade(&info)));
 
         // The lane wait is idle time: retirement cancels it promptly. Once
         // the lane is held, learning runs to completion (already started);
@@ -2719,6 +2722,11 @@ impl<'a> Groups<'a> {
         self.learn_wire_mappings(&wire_map).await;
         self.check_publishable(&jid, checkpoint, scope, nscope)?;
         metadata.publish_scoped(info, None).await?;
+        if let Some((seq, snapshot)) = proof {
+            self.client
+                .group_metadata_inflight
+                .record_group_server_refresh(&jid, seq, snapshot);
+        }
         Ok(())
     }
 
@@ -2775,6 +2783,7 @@ impl<'a> Groups<'a> {
             return Err(GroupRefreshError::StaleScope);
         }
         let checkpoint = self.client.group_metadata_inflight.bulk_checkpoint();
+        let dirty_capture = self.client.groups_dirty_notice_seq();
         let results = self
             .client
             .execute(BatchGetGroupInfoIq::new(&batch))
@@ -2805,7 +2814,7 @@ impl<'a> Groups<'a> {
                             "batch refetch carried a group with no participants",
                         ));
                     }
-                    self.publish_refreshed_group(*info, checkpoint, scope, nscope)
+                    self.publish_refreshed_group(*info, checkpoint, dirty_capture, scope, nscope)
                         .await?;
                 }
                 Some(RawBatchResult::Truncated { .. }) => {
@@ -7721,6 +7730,191 @@ mod tests {
             "the truncated group publishes from the batch answer, never as an empty roster"
         );
         assert_eq!(transport.sent_count(), 2);
+        client.signal_shutdown_sync();
+    }
+
+    async fn bulk_persisted_participants(client: &Arc<Client>, group: &Jid) -> Option<Vec<Jid>> {
+        let blob = client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()?;
+        let info: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
+        Some(info.participants)
+    }
+
+    #[tokio::test]
+    async fn bulk_full_refresh_survives_an_older_groups_dirty_drain() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000214@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000274"), Jid::pn("1555000275")];
+
+        let notice = client.note_groups_dirty();
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(&id, vec![bulk_full_group_node(&group, &members)]),
+        )
+        .await;
+        refresh.await.unwrap().unwrap();
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(members.clone())
+        );
+
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(members.clone()),
+            "the bulk publish answered a query begun after the notice"
+        );
+        assert_eq!(
+            bulk_persisted_participants(&client, &group).await,
+            Some(members)
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refetch_covers_a_notice_recorded_after_the_bulk_answer() {
+        use wacore_binary::builder::NodeBuilder;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let full_group: Jid = "120363000000000215@g.us".parse().unwrap();
+        let truncated_group: Jid = "120363000000000216@g.us".parse().unwrap();
+        let full_members = vec![Jid::pn("1555000276")];
+        let truncated_members = vec![Jid::pn("1555000277"), Jid::pn("1555000278")];
+
+        // Holding the full group's lane keeps its publish, and therefore
+        // the refetch capture, from starting until the second notice lands.
+        let lane_guard = client.lock_group_metadata(&full_group).await;
+        let first = client.note_groups_dirty();
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![
+                    bulk_full_group_node(&full_group, &full_members),
+                    NodeBuilder::new("group")
+                        .attr("id", truncated_group.to_string())
+                        .attr("truncated", "true")
+                        .attr("size", "2")
+                        .build(),
+                ],
+            ),
+        )
+        .await;
+        let second = client.note_groups_dirty();
+        drop(lane_guard);
+
+        let (batch_id, _batch_frame) = bulk_sent_frame(&transport, 1).await;
+        let third = client.note_groups_dirty();
+        crate::test_utils::answer_iq(
+            &client,
+            &batch_id,
+            &bulk_groups_result(
+                &batch_id,
+                vec![bulk_full_group_node(&truncated_group, &truncated_members)],
+            ),
+        )
+        .await;
+        refresh.await.unwrap().unwrap();
+        assert_eq!(
+            bulk_cached_participants(&client, &full_group).await,
+            Some(full_members.clone())
+        );
+        assert_eq!(
+            bulk_cached_participants(&client, &truncated_group).await,
+            Some(truncated_members.clone())
+        );
+
+        for (group, notice) in [
+            (&full_group, first),
+            (&full_group, second),
+            (&truncated_group, first),
+            (&truncated_group, second),
+        ] {
+            client
+                .lock_group_metadata(group)
+                .await
+                .invalidate_for_groups_dirty(notice)
+                .await;
+        }
+        assert_eq!(
+            bulk_cached_participants(&client, &full_group).await,
+            None,
+            "the bulk answer predates the second notice"
+        );
+        assert_eq!(
+            bulk_cached_participants(&client, &truncated_group).await,
+            Some(truncated_members.clone()),
+            "the refetch query began after both notices"
+        );
+        assert_eq!(
+            bulk_persisted_participants(&client, &truncated_group).await,
+            Some(truncated_members)
+        );
+
+        client
+            .lock_group_metadata(&truncated_group)
+            .await
+            .invalidate_for_groups_dirty(third)
+            .await;
+        assert_eq!(
+            bulk_cached_participants(&client, &truncated_group).await,
+            None,
+            "the third notice landed during the refetch flight"
+        );
+        for notice in [first, second, third] {
+            client.group_metadata_inflight.finish_groups_dirty(notice);
+        }
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn a_newer_groups_dirty_during_the_bulk_flight_still_invalidates() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000217@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000279")];
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        let notice = client.note_groups_dirty();
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(&id, vec![bulk_full_group_node(&group, &members)]),
+        )
+        .await;
+        refresh.await.unwrap().unwrap();
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(members)
+        );
+
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+        assert_eq!(bulk_cached_participants(&client, &group).await, None);
+        assert_eq!(bulk_persisted_participants(&client, &group).await, None);
         client.signal_shutdown_sync();
     }
 
