@@ -210,8 +210,8 @@ pub(crate) async fn handle_group_notification(
                 else {
                     return false;
                 };
-                let current = match scope.run(client, metadata.current_or_persisted()).await {
-                    Some(Ok(current)) => current,
+                let loaded = match scope.run(client, metadata.current_or_persisted()).await {
+                    Some(Ok(loaded)) => loaded,
                     Some(Err(err)) => {
                         warn!(target: "Client/Group", "Failed to load group metadata from storage; ACK withheld: {err}");
                         return false;
@@ -219,20 +219,20 @@ pub(crate) async fn handle_group_notification(
                     None => return false,
                 };
                 let is_add = matches!(action, GroupNotificationAction::Add { .. });
-                if let Some(info) = current {
-                    let mut info = Arc::unwrap_or_clone(info);
-                    info.add_participants(
+                if let Some(mut loaded) = loaded {
+                    loaded.info_mut().add_participants(
                         participants
                             .iter()
                             .map(|p| (&p.jid, p.phone_number.as_ref())),
                     );
-                    if let Err(err) = metadata.publish_scoped(Arc::new(info), Some(scope)).await {
+                    let write = metadata.publish_patch_scoped(loaded, Some(scope)).await;
+                    if let Err(err) = write {
                         warn!(target: "Client/Group", "Failed to persist group metadata on {}; ACK withheld: {err}", action.tag_name());
                         return false;
                     }
                     debug!(
                         target: "Client/Group",
-                        "Patched group cache for {}: {} {} participants",
+                        "Patched group metadata for {}: {} {} participants",
                         notification.group_jid.observe(),
                         if is_add { "added" } else { "promoted" },
                         participants.len()
@@ -253,8 +253,8 @@ pub(crate) async fn handle_group_notification(
                 else {
                     return false;
                 };
-                let current = match scope.run(client, metadata.current_or_persisted()).await {
-                    Some(Ok(current)) => current,
+                let loaded = match scope.run(client, metadata.current_or_persisted()).await {
+                    Some(Ok(loaded)) => loaded,
                     Some(Err(err)) => {
                         warn!(target: "Client/Group", "Failed to load group metadata from storage; ACK withheld: {err}");
                         return false;
@@ -265,16 +265,16 @@ pub(crate) async fn handle_group_notification(
                     return false;
                 }
                 let mut publish_err = None;
-                if let Some(info) = current {
-                    let mut info = Arc::unwrap_or_clone(info);
-                    info.remove_participants(&users);
-                    if let Err(err) = metadata.publish_scoped(Arc::new(info), Some(scope)).await {
+                if let Some(mut loaded) = loaded {
+                    loaded.info_mut().remove_participants(&users);
+                    let write = metadata.publish_patch_scoped(loaded, Some(scope)).await;
+                    if let Err(err) = write {
                         warn!(target: "Client/Group", "Failed to persist group metadata on remove: {err}");
                         publish_err = Some(err);
                     }
                     debug!(
                         target: "Client/Group",
-                        "Patched group cache for {}: removed {} participants",
+                        "Patched group metadata for {}: removed {} participants",
                         notification.group_jid.observe(), participants.len()
                     );
                 } else {

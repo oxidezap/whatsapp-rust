@@ -1439,11 +1439,67 @@ async fn promote_and_remove_patch_in_place_on_cold_cache() {
     check_cold_participant_patch("promote").await;
 }
 
+async fn persisted_participants(client: &Arc<crate::client::Client>, group: &Jid) -> Vec<Jid> {
+    use wacore::client::context::GroupRoutingInfo;
+
+    let persisted = client
+        .persistence_manager
+        .backend()
+        .get_group_metadata(&group.to_string())
+        .await
+        .unwrap()
+        .expect("Persisted blob must exist");
+    serde_json::from_slice::<GroupRoutingInfo>(&persisted)
+        .unwrap()
+        .participants
+}
+
+/// The first routing read after a disk-only patch must send one conditional
+/// query with the patched phash. The not-modified answer then warms L1 from
+/// the persisted roster.
+async fn validate_cold_routing(
+    client: &Arc<crate::client::Client>,
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    group: &Jid,
+    expected: &[Jid],
+    frame_index: usize,
+) {
+    let query = {
+        let client = Arc::clone(client);
+        let group = group.clone();
+        tokio::spawn(async move { client.groups().routing_info(&group).await })
+    };
+    let sent = crate::test_utils::decode_sent_iq(transport, frame_index).await;
+    let sent = sent.get();
+    assert_eq!(
+        sent.get_optional_child("query")
+            .unwrap()
+            .attrs()
+            .optional_string("phash")
+            .as_deref(),
+        Some(
+            wacore::messages::MessageUtils::participant_list_hash(expected)
+                .unwrap()
+                .as_str()
+        ),
+        "the first routing read must send the patched roster phash"
+    );
+    let id = sent.attrs().optional_string("id").unwrap().into_owned();
+    let response = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .attr("id", &id)
+        .attr("from", group)
+        .build();
+    crate::test_utils::answer_iq(client, &id, &response).await;
+    let info = query.await.unwrap().unwrap();
+    assert_eq!(info.participants, expected);
+}
+
 async fn check_cold_participant_patch(action: &'static str) {
     use wacore::client::context::GroupRoutingInfo;
     use wacore::types::message::AddressingMode;
 
-    let (client, _) = create_iq_test_client().await;
+    let (client, transport) = create_iq_test_client().await;
     let group: Jid = GROUP.parse().unwrap();
     let p1: Jid = "12025550101@s.whatsapp.net".parse().unwrap();
     let p2: Jid = "12025550102@s.whatsapp.net".parse().unwrap();
@@ -1464,25 +1520,15 @@ async fn check_cold_participant_patch(action: &'static str) {
         .process_node(Arc::new(participant_notification("patch-p2", action)))
         .await;
 
-    // Must have loaded from SQLite, patched p2, and saved to SQLite & cache!
-    let cached = client
-        .get_group_cache()
-        .get(&group)
-        .await
-        .expect("Cached should now be warm");
-    assert!(cached.participants.contains(&p1));
-    assert!(cached.participants.contains(&p2));
-
-    let persisted = client
-        .persistence_manager
-        .backend()
-        .get_group_metadata(&group.to_string())
-        .await
-        .unwrap()
-        .expect("Persisted blob must exist");
-    let persisted_info: GroupRoutingInfo = serde_json::from_slice(&persisted).unwrap();
-    assert!(persisted_info.participants.contains(&p1));
-    assert!(persisted_info.participants.contains(&p2));
+    // A disk-only patch updates the persisted bytes and leaves L1 cold.
+    assert!(client.get_group_cache().get(&group).await.is_none());
+    assert_eq!(
+        persisted_participants(&client, &group).await,
+        vec![p1.clone(), p2.clone()]
+    );
+    // Frame 0 is the notification ACK; the routing query follows it.
+    validate_cold_routing(&client, &transport, &group, &[p1.clone(), p2.clone()], 1).await;
+    assert_eq!(transport.sent().len(), 2);
 
     // Invalidate L1 cache again to make it cold before remove
     client.get_group_cache().invalidate(&group).await;
@@ -1492,22 +1538,15 @@ async fn check_cold_participant_patch(action: &'static str) {
         .process_node(Arc::new(participant_notification("remove-p2", "remove")))
         .await;
 
-    let cached = client
-        .get_group_cache()
-        .get(&group)
-        .await
-        .expect("Cached should be warm");
-    assert!(cached.participants.contains(&p1));
-    assert!(!cached.participants.contains(&p2));
+    assert!(client.get_group_cache().get(&group).await.is_none());
+    assert_eq!(
+        persisted_participants(&client, &group).await,
+        vec![p1.clone()]
+    );
+    validate_cold_routing(&client, &transport, &group, std::slice::from_ref(&p1), 3).await;
+    assert_eq!(transport.sent().len(), 4);
 
-    let persisted = client
-        .persistence_manager
-        .backend()
-        .get_group_metadata(&group.to_string())
-        .await
-        .unwrap()
-        .expect("Persisted blob must exist");
-    let persisted_info: GroupRoutingInfo = serde_json::from_slice(&persisted).unwrap();
-    assert!(persisted_info.participants.contains(&p1));
-    assert!(!persisted_info.participants.contains(&p2));
+    let warm = client.groups().routing_info(&group).await.unwrap();
+    assert_eq!(warm.participants, vec![p1]);
+    assert_eq!(transport.sent().len(), 4);
 }

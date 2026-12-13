@@ -1496,6 +1496,29 @@ pub(crate) struct GroupMetadataGuard<'a> {
     _guard: async_lock::MutexGuardArc<()>,
 }
 
+/// A loaded snapshot with its origin. A disk-only roster has not been
+/// validated against the server in this process, so patchers must persist
+/// it without promoting it to L1. Routing validation promotes it later.
+pub(crate) enum LoadedGroupMetadata {
+    Warm(Arc<GroupRoutingInfo>),
+    DiskOnly(Arc<GroupRoutingInfo>),
+}
+
+impl LoadedGroupMetadata {
+    pub(crate) fn info(&self) -> &Arc<GroupRoutingInfo> {
+        match self {
+            LoadedGroupMetadata::Warm(info) | LoadedGroupMetadata::DiskOnly(info) => info,
+        }
+    }
+
+    pub(crate) fn info_mut(&mut self) -> &mut GroupRoutingInfo {
+        let info = match self {
+            LoadedGroupMetadata::Warm(info) | LoadedGroupMetadata::DiskOnly(info) => info,
+        };
+        Arc::make_mut(info)
+    }
+}
+
 impl GroupMetadataGuard<'_> {
     pub(crate) async fn current(&self) -> Option<Arc<GroupRoutingInfo>> {
         self.client.get_group_cache().get(self.jid).await
@@ -1503,11 +1526,11 @@ impl GroupMetadataGuard<'_> {
 
     pub(crate) async fn current_or_persisted(
         &self,
-    ) -> Result<Option<Arc<GroupRoutingInfo>>, GroupMetadataStoreError> {
+    ) -> Result<Option<LoadedGroupMetadata>, GroupMetadataStoreError> {
         if let Some(info) = self.current().await {
-            return Ok(Some(info));
+            return Ok(Some(LoadedGroupMetadata::Warm(info)));
         }
-        self.persisted().await
+        Ok(self.persisted().await?.map(LoadedGroupMetadata::DiskOnly))
     }
 
     /// Load the persisted snapshot only, without consulting L1. Callers that
@@ -1603,6 +1626,38 @@ impl GroupMetadataGuard<'_> {
     /// behind a newer roster. The next durable replacement clears the mark.
     fn mark_blob_unusable(&self) {
         undeleted_blob::remember(self.client, self.jid);
+    }
+
+    /// Persist or publish a patched loaded snapshot by origin. Warm
+    /// snapshots publish to L1 through `publish_scoped`. Disk-only
+    /// snapshots persist without promotion, after the same scope check.
+    pub(crate) async fn publish_patch_scoped(
+        &self,
+        loaded: LoadedGroupMetadata,
+        scope: Option<crate::client::NotificationScope<'_>>,
+    ) -> Result<(), GroupMetadataStoreError> {
+        match loaded {
+            LoadedGroupMetadata::Warm(info) => self.publish_scoped(info, scope).await,
+            LoadedGroupMetadata::DiskOnly(info) => {
+                if scope.is_some_and(|scope| !scope.is_current(self.client)) {
+                    return Err(GroupMetadataStoreError::StaleScope);
+                }
+                self.persist_only(&info).await
+            }
+        }
+    }
+
+    /// Publish a voluntary participant patch. Either write failing logs
+    /// safely and marks the stale persisted blob unusable.
+    async fn publish_patch(&self, loaded: LoadedGroupMetadata) {
+        if self.publish_patch_scoped(loaded, None).await.is_err() {
+            log::warn!(
+                "Failed to persist group metadata patch for {}: \
+                 marking the persisted blob unusable",
+                self.jid.observe()
+            );
+            self.mark_blob_unusable();
+        }
     }
 
     pub(crate) async fn publish_scoped(
@@ -2350,61 +2405,32 @@ impl<'a> Groups<'a> {
         let result = self.client.execute(iq).await?;
         if result.iter().any(|r| r.is_ok()) {
             let metadata = self.client.lock_group_metadata(jid).await;
-            let loaded: Result<Option<(Arc<GroupRoutingInfo>, bool)>, GroupMetadataStoreError> =
-                match metadata.current().await {
-                    Some(info) => Ok(Some((info, true))),
-                    None => metadata
-                        .persisted()
-                        .await
-                        .map(|info| info.map(|info| (info, false))),
-                };
-            match loaded {
-                Ok(Some((info, warm))) => {
+            match metadata.current_or_persisted().await {
+                Ok(Some(mut loaded)) => {
                     // The response parser accepts any parseable JID namespace and
                     // `add_participants` trusts its pairs, so a snapshot whose mode
                     // predates a namespace migration would patch into a mixed
                     // roster and publish it as authoritative. Drop it instead and
                     // let the next routing read fetch the current mode.
-                    let accepted_match_mode =
-                        result
-                            .iter()
-                            .filter(|r| r.is_ok())
-                            .all(|r| match info.addressing_mode {
-                                AddressingMode::Pn => r.jid.server.is_pn_family(),
-                                AddressingMode::Lid => {
-                                    r.jid.server.is_lid_family()
-                                        && r.phone_number
-                                            .as_ref()
-                                            .is_none_or(|pn| pn.server.is_pn_family())
-                                }
-                            });
+                    let accepted_match_mode = result.iter().filter(|r| r.is_ok()).all(|r| {
+                        match loaded.info().addressing_mode {
+                            AddressingMode::Pn => r.jid.server.is_pn_family(),
+                            AddressingMode::Lid => {
+                                r.jid.server.is_lid_family()
+                                    && r.phone_number
+                                        .as_ref()
+                                        .is_none_or(|pn| pn.server.is_pn_family())
+                            }
+                        }
+                    });
                     if accepted_match_mode {
-                        let mut info = Arc::unwrap_or_clone(info);
-                        info.add_participants(
+                        loaded.info_mut().add_participants(
                             result
                                 .iter()
                                 .filter(|r| r.is_ok())
                                 .map(|r| (&r.jid, r.phone_number.as_ref())),
                         );
-                        // A disk-only source stays out of L1 until the next
-                        // routing read validates its phash. A warm source
-                        // publishes as before. Either write failing leaves
-                        // the old blob stale behind the accepted result, so
-                        // mark it unusable instead of letting it patch or
-                        // supply a phash after eviction.
-                        let write_result = if warm {
-                            metadata.publish_scoped(Arc::new(info), None).await
-                        } else {
-                            metadata.persist_only(&info).await
-                        };
-                        if write_result.is_err() {
-                            log::warn!(
-                                "Failed to persist group metadata for addition to {}: \
-                                 marking the persisted blob unusable",
-                                jid.observe()
-                            );
-                            metadata.mark_blob_unusable();
-                        }
+                        metadata.publish_patch(loaded).await;
                     } else {
                         log::warn!(
                             "Skipping in-place addition for {}: accepted participants \
@@ -3475,10 +3501,9 @@ impl<'a> Groups<'a> {
                 ParticipantRemovalScope::Group => {
                     let metadata = self.client.lock_group_metadata(jid).await;
                     match metadata.current_or_persisted().await {
-                        Ok(Some(info)) => {
-                            let mut info = Arc::unwrap_or_clone(info);
-                            info.remove_participants(&accepted);
-                            metadata.publish(Arc::new(info)).await;
+                        Ok(Some(mut loaded)) => {
+                            loaded.info_mut().remove_participants(&accepted);
+                            metadata.publish_patch(loaded).await;
                         }
                         Ok(None) => {
                             log::debug!(
@@ -4953,6 +4978,21 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
+    enum ParticipantChangeAction {
+        Add,
+        Remove,
+    }
+
+    impl ParticipantChangeAction {
+        fn tag(self) -> &'static str {
+            match self {
+                ParticipantChangeAction::Add => "add",
+                ParticipantChangeAction::Remove => "remove",
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
     enum VoluntaryAddSeed {
         Cold,
         Warm,
@@ -5002,32 +5042,43 @@ mod tests {
         }
     }
 
-    /// Answer the add IQ at `frame_index` with `(jid, phone_number, error)`
-    /// entries and return the public API result.
-    async fn add_participants_roundtrip(
+    /// Answer the participant-change IQ at `frame_index` with
+    /// `(jid, phone_number, error)` entries and return the public API result.
+    async fn participant_change_roundtrip(
         client: &Arc<Client>,
         transport: &Arc<crate::transport::mock::CapturingMockTransport>,
         group: &Jid,
         requested: &[Jid],
         responded: &[(Jid, Option<Jid>, Option<&str>)],
+        action: ParticipantChangeAction,
         frame_index: usize,
     ) -> Vec<ParticipantChangeResponse> {
         use wacore_binary::builder::NodeBuilder;
 
+        let tag = action.tag();
         let adding = tokio::spawn({
             let client = Arc::clone(client);
             let group = group.clone();
             let requested = requested.to_vec();
-            async move { client.groups().add_participants(group, &requested).await }
+            async move {
+                match action {
+                    ParticipantChangeAction::Add => {
+                        client.groups().add_participants(group, &requested).await
+                    }
+                    ParticipantChangeAction::Remove => {
+                        client.groups().remove_participants(group, &requested).await
+                    }
+                }
+            }
         });
         let sent_frame = crate::test_utils::decode_sent_iq(transport, frame_index).await;
         let sent_frame = sent_frame.get();
         assert_eq!(
             sent_frame.attrs().optional_string("xmlns").as_deref(),
             Some("w:g2"),
-            "frame {frame_index} should be the add-participants IQ"
+            "frame {frame_index} should be the {tag}-participants IQ"
         );
-        assert!(sent_frame.get_optional_child("add").is_some());
+        assert!(sent_frame.get_optional_child(tag).is_some());
         let id = sent_frame
             .attrs()
             .optional_string("id")
@@ -5050,7 +5101,7 @@ mod tests {
             .attr("type", "result")
             .attr("id", &id)
             .attr("from", group)
-            .children([NodeBuilder::new("add").children(entries).build()])
+            .children([NodeBuilder::new(tag).children(entries).build()])
             .build();
         crate::test_utils::answer_iq(client, &id, &response).await;
         tokio::time::timeout(std::time::Duration::from_secs(5), adding)
@@ -5058,6 +5109,46 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap()
+    }
+
+    async fn add_participants_roundtrip(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        group: &Jid,
+        requested: &[Jid],
+        responded: &[(Jid, Option<Jid>, Option<&str>)],
+        frame_index: usize,
+    ) -> Vec<ParticipantChangeResponse> {
+        participant_change_roundtrip(
+            client,
+            transport,
+            group,
+            requested,
+            responded,
+            ParticipantChangeAction::Add,
+            frame_index,
+        )
+        .await
+    }
+
+    async fn remove_participants_roundtrip(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        group: &Jid,
+        requested: &[Jid],
+        responded: &[(Jid, Option<Jid>, Option<&str>)],
+        frame_index: usize,
+    ) -> Vec<ParticipantChangeResponse> {
+        participant_change_roundtrip(
+            client,
+            transport,
+            group,
+            requested,
+            responded,
+            ParticipantChangeAction::Remove,
+            frame_index,
+        )
+        .await
     }
 
     /// Seed one group per the case, run the public add over the mock IQ
@@ -5320,6 +5411,216 @@ mod tests {
                 "the validated roster is warm and sends no further query"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn voluntary_remove_after_cold_add_stays_disk_only_until_routing_validates() {
+        use wacore_binary::builder::NodeBuilder;
+
+        let group: Jid = "120363000000000984@g.us".parse().unwrap();
+        let a = Jid::pn("15555550401");
+        let departed = Jid::pn("15555550409");
+        let b = Jid::pn("15555550402");
+        let case: VoluntaryAddCase = (
+            VoluntaryAddSeed::Cold,
+            AddressingMode::Pn,
+            VoluntaryAddExpect::Patched,
+            vec![a.clone(), departed.clone()],
+            vec![b.clone()],
+            None,
+        );
+        let outcome = run_voluntary_add(&case, &group).await;
+        assert_voluntary_case(&case, &outcome);
+
+        let removed = remove_participants_roundtrip(
+            &outcome.client,
+            &outcome.transport,
+            &group,
+            std::slice::from_ref(&b),
+            &[(b.clone(), None, None)],
+            1,
+        )
+        .await;
+        assert!(removed.iter().all(|result| result.is_ok()));
+        let blob = outcome
+            .client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        let persisted: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
+        assert_eq!(persisted.participants, vec![a.clone(), departed.clone()]);
+        assert!(outcome.client.get_group_cache().get(&group).await.is_none());
+        assert_eq!(outcome.transport.sent().len(), 2);
+
+        let query = {
+            let client = Arc::clone(&outcome.client);
+            let group = group.clone();
+            tokio::spawn(async move { client.groups().routing_info(&group).await })
+        };
+        let id = pending_group_query(&outcome.transport, 2).await;
+        let sent = crate::test_utils::decode_sent_iq(&outcome.transport, 2).await;
+        assert_eq!(
+            sent.get()
+                .get_optional_child("query")
+                .unwrap()
+                .attrs()
+                .optional_string("phash")
+                .as_deref(),
+            Some(
+                wacore::messages::MessageUtils::participant_list_hash(&[
+                    a.clone(),
+                    departed.clone()
+                ])
+                .unwrap()
+                .as_str()
+            ),
+            "the first routing read must send the disk roster phash"
+        );
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", &id)
+            .attr("from", &group)
+            .children([NodeBuilder::new("group")
+                .attr("id", group.to_string())
+                .attr("subject", "Test Group")
+                .attr("addressing_mode", "pn")
+                .children([NodeBuilder::new("participant").attr("jid", &a).build()])
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&outcome.client, &id, &response).await;
+        let info = query.await.unwrap().unwrap();
+        assert_eq!(info.participants, vec![a.clone()]);
+        let blob = outcome
+            .client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        let persisted: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
+        assert_eq!(persisted.participants, vec![a.clone()]);
+        assert_eq!(outcome.transport.sent().len(), 3);
+
+        let warm = outcome.client.groups().routing_info(&group).await.unwrap();
+        assert_eq!(warm.participants, vec![a]);
+        assert_eq!(outcome.transport.sent().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn notification_add_after_cold_add_stays_disk_only_until_routing_validates() {
+        use wacore_binary::builder::NodeBuilder;
+
+        let group: Jid = "120363000000000985@g.us".parse().unwrap();
+        let a = Jid::pn("15555550501");
+        let departed = Jid::pn("15555550509");
+        let b = Jid::pn("15555550502");
+        let c = Jid::pn("15555550503");
+        let case: VoluntaryAddCase = (
+            VoluntaryAddSeed::Cold,
+            AddressingMode::Pn,
+            VoluntaryAddExpect::Patched,
+            vec![a.clone(), departed.clone()],
+            vec![b.clone()],
+            None,
+        );
+        let outcome = run_voluntary_add(&case, &group).await;
+        assert_voluntary_case(&case, &outcome);
+
+        let notification = Arc::try_unwrap(crate::test_utils::node_to_owned_ref(
+            &NodeBuilder::new("notification")
+                .attr("type", "w:gp2")
+                .attr("from", group.to_string())
+                .attr("id", "cold-add-then-notify-add")
+                .attr("offline", "1")
+                .children([NodeBuilder::new("add")
+                    .children([NodeBuilder::new("participant").attr("jid", &c).build()])
+                    .build()])
+                .build(),
+        ))
+        .unwrap();
+        outcome.client.process_node(Arc::new(notification)).await;
+
+        let blob = outcome
+            .client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        let persisted: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
+        assert_eq!(
+            persisted.participants,
+            vec![a.clone(), departed.clone(), b.clone(), c.clone()]
+        );
+        assert!(outcome.client.get_group_cache().get(&group).await.is_none());
+        assert_eq!(outcome.transport.sent().len(), 2);
+
+        let query = {
+            let client = Arc::clone(&outcome.client);
+            let group = group.clone();
+            tokio::spawn(async move { client.groups().routing_info(&group).await })
+        };
+        let id = pending_group_query(&outcome.transport, 2).await;
+        let sent = crate::test_utils::decode_sent_iq(&outcome.transport, 2).await;
+        assert_eq!(
+            sent.get()
+                .get_optional_child("query")
+                .unwrap()
+                .attrs()
+                .optional_string("phash")
+                .as_deref(),
+            Some(
+                wacore::messages::MessageUtils::participant_list_hash(&[
+                    a.clone(),
+                    departed.clone(),
+                    b.clone(),
+                    c.clone()
+                ])
+                .unwrap()
+                .as_str()
+            ),
+            "the first routing read must send the disk roster phash"
+        );
+        let roster = vec![a.clone(), b.clone(), c.clone()];
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", &id)
+            .attr("from", &group)
+            .children([NodeBuilder::new("group")
+                .attr("id", group.to_string())
+                .attr("subject", "Test Group")
+                .attr("addressing_mode", "pn")
+                .children(
+                    roster
+                        .iter()
+                        .map(|jid| NodeBuilder::new("participant").attr("jid", jid).build())
+                        .collect::<Vec<_>>(),
+                )
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&outcome.client, &id, &response).await;
+        let info = query.await.unwrap().unwrap();
+        assert_eq!(info.participants, roster);
+        let blob = outcome
+            .client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        let persisted: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
+        assert_eq!(persisted.participants, roster);
+        assert_eq!(outcome.transport.sent().len(), 3);
+
+        let warm = outcome.client.groups().routing_info(&group).await.unwrap();
+        assert_eq!(warm.participants, roster);
+        assert_eq!(outcome.transport.sent().len(), 3);
     }
 
     #[tokio::test]
