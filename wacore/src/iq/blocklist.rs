@@ -145,6 +145,187 @@ impl IqSpec for GetBlocklistSpec {
     }
 }
 
+/// A conditional fetch answered with a full `<list>`.
+///
+/// `dhash` is the optional `dhash` attribute on that `<list>`. Every
+/// `<item>` parsed, or the fetch failed with
+/// [`BlocklistResponseError::IncompleteList`] instead of returning a
+/// partial list.
+#[derive(Debug, Clone)]
+pub struct BlocklistMismatch {
+    pub entries: Vec<BlocklistEntry>,
+    pub dhash: Option<Box<str>>,
+}
+
+/// Outcome of a conditional blocklist fetch.
+///
+/// `Match` means the server answered a bare result with no `<list>` to a
+/// request that carried a `dhash`, so the caller's list for that hash is
+/// still current. A bare result to a request with no hash is not a match;
+/// it is [`BlocklistResponseError::MissingList`], never an empty list.
+#[derive(Debug, Clone)]
+pub enum GetBlocklistOutcome {
+    Match,
+    Mismatch(BlocklistMismatch),
+}
+
+/// Parse failure for a conditional blocklist response that is neither a
+/// genuinely bare result matched against a sent hash nor a complete list.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum BlocklistResponseError {
+    #[error("blocklist response has no <list> child and no dhash was sent")]
+    MissingList,
+    #[error("malformed blocklist response: {0}")]
+    Malformed(&'static str),
+    #[error("blocklist response has {parsed} parseable entries out of {items} items")]
+    IncompleteList { items: usize, parsed: usize },
+}
+
+/// Fetches the blocklist conditionally on a previously seen `dhash`.
+///
+/// Sends `<item dhash="..."/>` under the get IQ only when a non-empty hash
+/// is supplied, mirroring WA Web's `WAWebGetBlocklistJob`. Without a hash
+/// the request is identical to [`GetBlocklistSpec`].
+#[derive(Debug, Default, Clone)]
+pub struct GetBlocklistConditionalSpec {
+    dhash: Option<Box<str>>,
+}
+
+impl GetBlocklistConditionalSpec {
+    pub fn new(dhash: Option<Box<str>>) -> Self {
+        Self {
+            dhash: dhash.filter(|hash| !hash.is_empty()),
+        }
+    }
+
+    pub fn unconditional() -> Self {
+        Self::default()
+    }
+}
+
+impl IqSpec for GetBlocklistConditionalSpec {
+    type Response = GetBlocklistOutcome;
+    type Error = BlocklistResponseError;
+
+    fn build_iq(&self) -> InfoQuery<'static> {
+        let content = self.dhash.as_deref().map(|dhash| {
+            NodeContent::Nodes(vec![NodeBuilder::new("item").attr("dhash", dhash).build()])
+        });
+        InfoQuery::get(BLOCKLIST_IQ_NAMESPACE, Jid::new("", Server::Pn), content)
+    }
+
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        // WA Web's parsers bound a list at 64,000 items; past that the shape
+        // is not one of the response variants in the IR at all.
+        const MAX_ITEMS: usize = 64_000;
+        fn parse_items(
+            parent: &NodeRef<'_>,
+            max_items: usize,
+        ) -> Result<Vec<BlocklistEntry>, BlocklistResponseError> {
+            let mut entries = Vec::new();
+            let mut items = 0usize;
+            for item in parent.get_children_by_tag("item") {
+                items += 1;
+                if items > max_items {
+                    return Err(BlocklistResponseError::Malformed(
+                        "too many <item> children",
+                    ));
+                }
+                // No per-entry log here. A malformed list used to emit one
+                // warning per bad item and still return the rest as if it
+                // were the whole list. The typed error below carries the
+                // counts instead.
+                if let Ok(entry) = BlocklistEntry::try_from_node_ref(item) {
+                    entries.push(entry);
+                }
+            }
+            if entries.len() != items {
+                return Err(BlocklistResponseError::IncompleteList {
+                    items,
+                    parsed: entries.len(),
+                });
+            }
+            Ok(entries)
+        }
+
+        let mut lists = response.get_children_by_tag("list");
+        let list = lists.next();
+        if lists.next().is_some() {
+            return Err(BlocklistResponseError::Malformed(
+                "multiple <list> children",
+            ));
+        }
+        match list {
+            Some(list) => {
+                // The pinned variants carry exactly one <list> and nothing
+                // beside it, and only <item> children inside it. Anything
+                // else is not a shape the server is documented to send, so
+                // it must not read as an (empty) authoritative list. Unknown
+                // attributes stay tolerated, as the variants carry several.
+                let root_children = response.children().unwrap_or(&[]);
+                if root_children.len() != 1 || root_children[0].tag() != "list" {
+                    return Err(BlocklistResponseError::Malformed("children beside <list>"));
+                }
+                if list.content_bytes().is_some() || list.content_str().is_some() {
+                    return Err(BlocklistResponseError::Malformed("<list> has text content"));
+                }
+                if !list
+                    .children()
+                    .unwrap_or(&[])
+                    .iter()
+                    .all(|child| child.tag() == "item")
+                {
+                    return Err(BlocklistResponseError::Malformed(
+                        "non-<item> child in <list>",
+                    ));
+                }
+                if let Some(mode) = list.attrs().optional_string("addressing_mode")
+                    && !matches!(mode.as_ref(), "pn" | "lid")
+                {
+                    return Err(BlocklistResponseError::Malformed(
+                        "unknown addressing_mode on <list>",
+                    ));
+                }
+                let dhash = list
+                    .attrs()
+                    .optional_string("dhash")
+                    .map(|value| value.into_owned())
+                    .filter(|value| !value.is_empty())
+                    .map(String::into_boxed_str);
+                Ok(GetBlocklistOutcome::Mismatch(BlocklistMismatch {
+                    entries: parse_items(list, MAX_ITEMS)?,
+                    dhash,
+                }))
+            }
+            None => {
+                let children = response.children().unwrap_or(&[]);
+                if children.is_empty() {
+                    if response.content_bytes().is_some() || response.content_str().is_some() {
+                        return Err(BlocklistResponseError::Malformed(
+                            "text content instead of <list>",
+                        ));
+                    }
+                    return if self.dhash.is_some() {
+                        Ok(GetBlocklistOutcome::Match)
+                    } else {
+                        Err(BlocklistResponseError::MissingList)
+                    };
+                }
+                if !children.iter().all(|child| child.tag() == "item") {
+                    return Err(BlocklistResponseError::Malformed(
+                        "unexpected children alongside direct <item> children",
+                    ));
+                }
+                Ok(GetBlocklistOutcome::Mismatch(BlocklistMismatch {
+                    entries: parse_items(response, MAX_ITEMS)?,
+                    dhash: None,
+                }))
+            }
+        }
+    }
+}
+
 /// Updates the blocklist (block/unblock).
 #[derive(Debug, Clone)]
 pub struct UpdateBlocklistSpec {
@@ -324,6 +505,286 @@ mod tests {
                 .get("pn_jid")
                 .is_some_and(|v| v == "5511999999999@s.whatsapp.net")
         );
+    }
+
+    fn conditional_item_dhash(spec: &GetBlocklistConditionalSpec) -> Option<String> {
+        match spec.build_iq().content {
+            Some(NodeContent::Nodes(nodes)) => nodes
+                .first()
+                .and_then(|item| item.attrs.get("dhash").map(|v| v.as_str().into_owned())),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn test_conditional_request_without_hash_has_no_item_child() {
+        assert_eq!(
+            conditional_item_dhash(&GetBlocklistConditionalSpec::unconditional()),
+            None
+        );
+        assert_eq!(
+            conditional_item_dhash(&GetBlocklistConditionalSpec::new(Some(Box::from("")))),
+            None
+        );
+    }
+
+    #[test]
+    fn test_conditional_request_with_hash_carries_item_dhash() {
+        let spec = GetBlocklistConditionalSpec::new(Some(Box::from("2:hash1")));
+        assert_eq!(conditional_item_dhash(&spec).as_deref(), Some("2:hash1"));
+    }
+
+    #[test]
+    fn test_conditional_bare_result_is_match_only_when_hash_sent() {
+        let response = NodeBuilder::new("iq").attr("type", "result").build();
+        let with_hash = GetBlocklistConditionalSpec::new(Some(Box::from("2:hash1")));
+        assert!(matches!(
+            with_hash.parse_response(&response.as_node_ref()),
+            Ok(GetBlocklistOutcome::Match)
+        ));
+        assert!(matches!(
+            GetBlocklistConditionalSpec::unconditional().parse_response(&response.as_node_ref()),
+            Err(BlocklistResponseError::MissingList)
+        ));
+    }
+
+    #[test]
+    fn test_conditional_mismatch_reads_list_dhash_and_entries() {
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("list")
+                .attr("dhash", "2:hash1")
+                .children([NodeBuilder::new("item")
+                    .attr("jid", "111@s.whatsapp.net")
+                    .build()])
+                .build()])
+            .build();
+        let outcome = GetBlocklistConditionalSpec::unconditional()
+            .parse_response(&response.as_node_ref())
+            .unwrap();
+        let GetBlocklistOutcome::Mismatch(mismatch) = outcome else {
+            panic!("expected mismatch, got {outcome:?}");
+        };
+        assert_eq!(mismatch.dhash.as_deref(), Some("2:hash1"));
+        assert_eq!(mismatch.entries.len(), 1);
+        assert_eq!(mismatch.entries[0].jid.user, "111");
+    }
+
+    #[test]
+    fn test_conditional_empty_list_is_an_authoritative_mismatch() {
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("list").attr("dhash", "2:empty").build()])
+            .build();
+        let outcome = GetBlocklistConditionalSpec::new(Some(Box::from("2:stale")))
+            .parse_response(&response.as_node_ref())
+            .unwrap();
+        let GetBlocklistOutcome::Mismatch(mismatch) = outcome else {
+            panic!("expected mismatch, got {outcome:?}");
+        };
+        assert_eq!(mismatch.dhash.as_deref(), Some("2:empty"));
+        assert!(mismatch.entries.is_empty());
+    }
+
+    #[test]
+    fn test_conditional_list_with_a_bad_item_is_rejected_incomplete() {
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("list")
+                .attr("dhash", "2:hash1")
+                .children([
+                    NodeBuilder::new("item")
+                        .attr("jid", "111@s.whatsapp.net")
+                        .build(),
+                    NodeBuilder::new("item").build(),
+                ])
+                .build()])
+            .build();
+        assert!(matches!(
+            GetBlocklistConditionalSpec::unconditional().parse_response(&response.as_node_ref()),
+            Err(BlocklistResponseError::IncompleteList {
+                items: 2,
+                parsed: 1
+            })
+        ));
+    }
+
+    #[test]
+    fn test_conditional_list_with_only_a_bad_item_is_not_an_empty_list() {
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("list")
+                .children([NodeBuilder::new("item").build()])
+                .build()])
+            .build();
+        assert!(matches!(
+            GetBlocklistConditionalSpec::new(Some(Box::from("2:hash1")))
+                .parse_response(&response.as_node_ref()),
+            Err(BlocklistResponseError::IncompleteList {
+                items: 1,
+                parsed: 0
+            })
+        ));
+    }
+
+    #[test]
+    fn test_conditional_match_requires_a_genuinely_bare_result() {
+        let spec = GetBlocklistConditionalSpec::new(Some(Box::from("2:hash1")));
+        let with_child = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("foo").build()])
+            .build();
+        assert!(matches!(
+            spec.parse_response(&with_child.as_node_ref()),
+            Err(BlocklistResponseError::Malformed(_))
+        ));
+        let with_bytes = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .bytes(vec![1, 2, 3])
+            .build();
+        assert!(matches!(
+            spec.parse_response(&with_bytes.as_node_ref()),
+            Err(BlocklistResponseError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn test_conditional_ambiguous_list_shapes_are_rejected() {
+        let spec = GetBlocklistConditionalSpec::new(Some(Box::from("2:hash1")));
+        let two_lists = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([
+                NodeBuilder::new("list").attr("dhash", "2:a").build(),
+                NodeBuilder::new("list").attr("dhash", "2:b").build(),
+            ])
+            .build();
+        assert!(matches!(
+            spec.parse_response(&two_lists.as_node_ref()),
+            Err(BlocklistResponseError::Malformed(_))
+        ));
+
+        let list_and_direct = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([
+                NodeBuilder::new("list").attr("dhash", "2:a").build(),
+                NodeBuilder::new("item")
+                    .attr("jid", "111@s.whatsapp.net")
+                    .build(),
+            ])
+            .build();
+        assert!(matches!(
+            spec.parse_response(&list_and_direct.as_node_ref()),
+            Err(BlocklistResponseError::Malformed(_))
+        ));
+
+        let list_bytes = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("list").bytes(vec![9]).build()])
+            .build();
+        assert!(matches!(
+            spec.parse_response(&list_bytes.as_node_ref()),
+            Err(BlocklistResponseError::Malformed(_))
+        ));
+
+        let bad_mode = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("list")
+                .attr("addressing_mode", "carrier-pigeon")
+                .build()])
+            .build();
+        assert!(matches!(
+            spec.parse_response(&bad_mode.as_node_ref()),
+            Err(BlocklistResponseError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn test_conditional_sibling_and_unknown_list_children_are_rejected() {
+        let spec = GetBlocklistConditionalSpec::new(Some(Box::from("2:hash1")));
+        let sibling = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([
+                NodeBuilder::new("list").attr("dhash", "2:a").build(),
+                NodeBuilder::new("foo").build(),
+            ])
+            .build();
+        assert!(matches!(
+            spec.parse_response(&sibling.as_node_ref()),
+            Err(BlocklistResponseError::Malformed(_))
+        ));
+
+        let only_unknown = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("list")
+                .attr("dhash", "2:a")
+                .children([NodeBuilder::new("foo").build()])
+                .build()])
+            .build();
+        assert!(matches!(
+            spec.parse_response(&only_unknown.as_node_ref()),
+            Err(BlocklistResponseError::Malformed(_))
+        ));
+
+        let item_plus_unknown = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("list")
+                .children([
+                    NodeBuilder::new("item")
+                        .attr("jid", "111@s.whatsapp.net")
+                        .build(),
+                    NodeBuilder::new("foo").build(),
+                ])
+                .build()])
+            .build();
+        assert!(matches!(
+            spec.parse_response(&item_plus_unknown.as_node_ref()),
+            Err(BlocklistResponseError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn test_conditional_documented_extensions_still_parse() {
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("list")
+                .attr("dhash", "2:hash1")
+                .attr("addressing_mode", "lid")
+                .children([NodeBuilder::new("item")
+                    .attr("jid", "100000000000001@lid")
+                    .attr("pn_jid", "15555550100@s.whatsapp.net")
+                    .attr("active", "true")
+                    .attr("display_name", "Ada")
+                    .build()])
+                .build()])
+            .build();
+        let outcome = GetBlocklistConditionalSpec::unconditional()
+            .parse_response(&response.as_node_ref())
+            .unwrap();
+        let GetBlocklistOutcome::Mismatch(mismatch) = outcome else {
+            panic!("expected mismatch, got {outcome:?}");
+        };
+        assert_eq!(mismatch.entries.len(), 1);
+        assert_eq!(mismatch.entries[0].jid.user, "100000000000001");
+    }
+
+    #[test]
+    fn test_conditional_direct_legacy_items_still_parse() {
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("item")
+                .attr("jid", "111@s.whatsapp.net")
+                .attr("t", "123")
+                .build()])
+            .build();
+        let outcome = GetBlocklistConditionalSpec::unconditional()
+            .parse_response(&response.as_node_ref())
+            .unwrap();
+        let GetBlocklistOutcome::Mismatch(mismatch) = outcome else {
+            panic!("expected mismatch, got {outcome:?}");
+        };
+        assert_eq!(mismatch.dhash, None);
+        assert_eq!(mismatch.entries.len(), 1);
+        assert_eq!(mismatch.entries[0].jid.user, "111");
     }
 
     #[test]

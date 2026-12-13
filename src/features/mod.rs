@@ -1,6 +1,6 @@
 mod app_state_resync;
 pub(crate) mod app_state_settings;
-mod blocking;
+pub(crate) mod blocking;
 mod bots;
 mod business;
 pub(crate) mod call_log;

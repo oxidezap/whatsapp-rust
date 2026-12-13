@@ -729,7 +729,7 @@ impl Client {
             )),
             pending_call_offers: crate::handlers::call::pending_offers::PendingOffers::default(),
             ab_props: Arc::new(wacore::store::ab_props::AbPropsCache::new()),
-            group_cache: std::sync::OnceLock::new(),
+            lazy_caches: std::sync::OnceLock::new(),
 
             connection_generation: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "bench-harness")]
