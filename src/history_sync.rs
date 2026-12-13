@@ -1300,6 +1300,69 @@ mod tests {
         .into()
     }
 
+    #[tokio::test]
+    async fn queued_tiny_inline_payload_does_not_retain_large_plaintext() {
+        let mut notification = HistorySyncNotification::default();
+        notification.file_length = Some(16);
+        notification.sync_type = Some(wa::message::HistorySyncType::INITIAL_BOOTSTRAP);
+        notification.initial_hist_bootstrap_inline_payload = Some(vec![0xA5; 16]);
+        let mut protocol = wa::message::ProtocolMessage::default();
+        protocol.history_sync_notification = waproto::protobuf::MessageField::some(notification);
+        let mut message = wa::Message::default();
+        message.conversation = Some("x".repeat(1024 * 1024));
+        message.protocol_message = waproto::protobuf::MessageField::some(protocol);
+        let original: Arc<[u8]> = Arc::from(message.encode_to_vec().into_boxed_slice());
+        let parent = Arc::downgrade(&original);
+        let source = Bytes::from_owner(original);
+        // The journal carrier clone held until the commit batch finishes.
+        let carrier = source.clone();
+        let (decoded, detached) = wacore::messages::decode_unpadded_detached_history_sync(source)
+            .expect("history notification decodes");
+        drop(decoded);
+
+        let admission = Arc::new(RecordingAdmission::new(HistorySyncDecision::Accept));
+        let (client, receiver) =
+            crate::test_utils::create_test_client_with_sync_receiver_and_admission(admission).await;
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
+        client
+            .handle_history_sync(
+                "synthetic".to_string(),
+                detached.expect("history notification detached"),
+            )
+            .await;
+
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 1);
+        assert!(
+            parent.upgrade().is_some(),
+            "the carrier sibling keeps the parent alive through the enqueue"
+        );
+        // Admission ran inside handle_history_sync and the send completed, so
+        // the task is already queued when the sibling is released.
+        drop(carrier);
+        assert!(
+            parent.upgrade().is_none(),
+            "a queued tiny payload must not retain the whole plaintext buffer"
+        );
+        let task = receiver.try_recv().expect("queued history-sync task");
+        let crate::sync_task::MajorSyncTask::HistorySync {
+            notification,
+            tracker,
+            ..
+        } = task
+        else {
+            panic!("expected a history sync task");
+        };
+        drop(tracker);
+        assert_eq!(
+            notification.inline_payload.as_deref(),
+            Some(&[0xA5; 16][..])
+        );
+        drop(notification);
+        assert!(parent.upgrade().is_none());
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+        client.signal_shutdown_sync();
+    }
+
     async fn client_with_receipt_waiter(
         _name: &str,
         admission: Arc<dyn crate::HistorySyncAdmission>,

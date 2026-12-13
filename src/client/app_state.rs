@@ -6575,9 +6575,25 @@ impl Client {
         &self,
         bit: wacore::iq::dirty::DirtyBit,
     ) -> Result<(), crate::request::IqError> {
+        self.clean_dirty_bits_batch(vec![bit]).await
+    }
+
+    /// Clear every bit in one dirty IQ, preserving each type/timestamp pair.
+    ///
+    /// The `<ib>` handler collects the markers of one bulletin and cleans
+    /// them together, as WA Web's `WAWebClearDirtyBitsJob` sends one IQ for
+    /// the whole list. An empty batch sends nothing, matching that job's
+    /// early return, instead of an IQ with no clean children.
+    pub(crate) async fn clean_dirty_bits_batch(
+        &self,
+        bits: Vec<wacore::iq::dirty::DirtyBit>,
+    ) -> Result<(), crate::request::IqError> {
         use wacore::iq::dirty::CleanDirtyBitsSpec;
 
-        let spec = CleanDirtyBitsSpec::single(bit);
+        if bits.is_empty() {
+            return Ok(());
+        }
+        let spec = CleanDirtyBitsSpec::multiple(bits);
         self.execute(spec).await
     }
 }

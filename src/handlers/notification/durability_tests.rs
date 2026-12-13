@@ -1511,3 +1511,850 @@ async fn check_cold_participant_patch(action: &'static str) {
     assert!(persisted_info.participants.contains(&p1));
     assert!(!persisted_info.participants.contains(&p2));
 }
+
+const MODIFY_OLD: &str = "12025550109@s.whatsapp.net";
+const MODIFY_NEW: &str = "12025550110@s.whatsapp.net";
+const MODIFY_OTHER: &str = "12025550101@s.whatsapp.net";
+
+fn modify_notification(
+    group: &str,
+    id: &str,
+    author: Option<&str>,
+    author_pn: Option<&str>,
+    lid_addressing: bool,
+    newcomers: &[(&str, Option<&str>)],
+    raw_extra: Option<&'static str>,
+) -> wacore_binary::node::Node {
+    let mut notification = NodeBuilder::new("notification")
+        .attr("type", "w:gp2")
+        .attr("from", group)
+        .attr("id", id)
+        .attr("t", "1773519041");
+    if lid_addressing {
+        notification = notification.attr("addressing_mode", "lid");
+    }
+    if let Some(author) = author {
+        notification = notification.attr("participant", author);
+    }
+    if let Some(author_pn) = author_pn {
+        notification = notification.attr("participant_pn", author_pn);
+    }
+    let mut participants: Vec<wacore_binary::node::Node> = newcomers
+        .iter()
+        .map(|(jid, phone_number)| {
+            let mut participant = NodeBuilder::new("participant").attr("jid", *jid);
+            if let Some(phone_number) = phone_number {
+                participant = participant.attr("phone_number", *phone_number);
+            }
+            participant.build()
+        })
+        .collect();
+    if raw_extra == Some("malformed") {
+        participants.push(NodeBuilder::new("participant").build());
+    }
+    let mut children = vec![NodeBuilder::new("modify").children(participants).build()];
+    if let Some(tag) = raw_extra.filter(|tag| *tag != "malformed") {
+        children.push(NodeBuilder::new(tag).build());
+    }
+    notification.children(children).build()
+}
+
+fn jids(values: &[&str]) -> Vec<Jid> {
+    values.iter().map(|v| v.parse().unwrap()).collect()
+}
+
+async fn seed_snapshot(
+    client: &crate::Client,
+    group: &Jid,
+    info: Arc<wacore::client::context::GroupRoutingInfo>,
+    warm: bool,
+) {
+    let blob = serde_json::to_vec(info.as_ref()).unwrap();
+    client
+        .persistence_manager
+        .backend()
+        .put_group_metadata(&group.to_string(), &blob)
+        .await
+        .unwrap();
+    if warm {
+        client.get_group_cache().insert(group.clone(), info).await;
+    }
+}
+
+async fn persisted_routing(
+    client: &crate::Client,
+    group: &Jid,
+) -> Option<wacore::client::context::GroupRoutingInfo> {
+    let blob = client
+        .persistence_manager
+        .backend()
+        .get_group_metadata(&group.to_string())
+        .await
+        .unwrap()?;
+    Some(serde_json::from_slice(&blob).unwrap())
+}
+
+async fn assert_roster(client: &crate::Client, group: &Jid, expected: &[&str]) {
+    let expected = jids(expected);
+    assert_eq!(
+        client
+            .get_group_cache()
+            .get(group)
+            .await
+            .expect("snapshot must be warm")
+            .participants,
+        expected
+    );
+    assert_eq!(
+        persisted_routing(client, group)
+            .await
+            .expect("blob must exist")
+            .participants,
+        expected
+    );
+}
+
+async fn assert_invalidated(client: &crate::Client, group: &Jid) {
+    assert!(client.get_group_cache().get(group).await.is_none());
+    assert!(persisted_routing(client, group).await.is_none());
+}
+
+async fn wait_wire_nodes(
+    transport: &crate::transport::mock::CapturingMockTransport,
+    at_least: usize,
+) -> Vec<OwnedNodeRef> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while transport.sent().len() < at_least {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("expected wire frames");
+    let frames = transport.sent();
+    crate::test_utils::decrypt_wire_frames(&frames, &[0; 32])
+        .iter()
+        .map(|plaintext| {
+            let unpacked = wacore_binary::util::unpack(plaintext).unwrap();
+            OwnedNodeRef::new(unpacked.into_owned()).unwrap()
+        })
+        .collect()
+}
+
+async fn assert_single_ack(transport: &crate::transport::mock::CapturingMockTransport, id: &str) {
+    let frames = wait_wire_nodes(transport, 1).await;
+    assert_eq!(frames.len(), 1, "expected exactly one wire frame");
+    assert_eq!(frames[0].tag(), "ack");
+    assert_eq!(
+        frames[0].get().attrs().optional_string("id").as_deref(),
+        Some(id)
+    );
+}
+
+fn own_pn_jid() -> Jid {
+    "12025550100@s.whatsapp.net".parse().unwrap()
+}
+
+async fn seed_own_sender_key(client: &crate::Client, group: &str, member: &Jid) {
+    use wacore::libsignal::store::sender_key_name::SenderKeyName;
+    use wacore::types::jid::JidExt;
+
+    let own = own_pn_jid();
+    client
+        .persistence_manager
+        .process_command(crate::store::commands::DeviceCommand::SetId(Some(
+            own.clone(),
+        )))
+        .await;
+    client
+        .set_sender_key_status_for_devices(group, std::slice::from_ref(member), true, false)
+        .await
+        .unwrap();
+    let sk_name = SenderKeyName::from_parts(group, own.to_protocol_address().as_str());
+    client
+        .signal_cache
+        .put_sender_key(
+            &sk_name,
+            wacore::libsignal::protocol::SenderKeyRecord::new_empty(),
+        )
+        .await;
+    assert!(
+        !client
+            .persistence_manager
+            .get_sender_key_devices(group)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+async fn assert_own_sender_key_rotated(client: &crate::Client, group: &str) {
+    use wacore::libsignal::store::sender_key_name::SenderKeyName;
+    use wacore::types::jid::JidExt;
+
+    let own = own_pn_jid();
+    let sk_name = SenderKeyName::from_parts(group, own.to_protocol_address().as_str());
+    assert!(
+        client
+            .signal_cache
+            .get_sender_key(&sk_name, &*client.persistence_manager.backend())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        client
+            .persistence_manager
+            .get_sender_key_devices(group)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn modify_warm_pn_patch_avoids_query() {
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let (client, transport) = create_iq_test_client().await;
+    let collector = Arc::new(TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+    let group: Jid = GROUP.parse().unwrap();
+    let info = Arc::new(GroupRoutingInfo::new(
+        jids(&[MODIFY_OLD, MODIFY_OTHER]),
+        AddressingMode::Pn,
+    ));
+    seed_snapshot(&client, &group, info, true).await;
+    seed_own_sender_key(&client, GROUP, &MODIFY_OLD.parse().unwrap()).await;
+
+    let notif = modify_notification(
+        GROUP,
+        "modify-warm-1",
+        Some(MODIFY_OLD),
+        None,
+        false,
+        &[(MODIFY_NEW, None)],
+        None,
+    );
+    client.process_node(node_to_owned_ref(&notif)).await;
+
+    assert_eq!(group_events(&collector), 1);
+    assert_roster(&client, &group, &[MODIFY_OTHER, MODIFY_NEW]).await;
+    assert_single_ack(&transport, "modify-warm-1").await;
+    assert_own_sender_key_rotated(&client, GROUP).await;
+    let frames_before = transport.sent().len();
+    let routing = client.groups().routing_info(&group).await.unwrap();
+    assert_eq!(routing.participants, jids(&[MODIFY_OTHER, MODIFY_NEW]));
+    assert_eq!(transport.sent().len(), frames_before);
+}
+
+#[tokio::test]
+async fn modify_cold_snapshot_is_invalidated_not_promoted() {
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let (client, transport) = create_iq_test_client().await;
+    let collector = Arc::new(TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+    let group: Jid = GROUP.parse().unwrap();
+    let corrupt_group_str = "120363000000000099@g.us";
+    let corrupt_group: Jid = corrupt_group_str.parse().unwrap();
+    let info = Arc::new(GroupRoutingInfo::new(
+        jids(&[MODIFY_OLD, MODIFY_OTHER]),
+        AddressingMode::Pn,
+    ));
+    seed_snapshot(&client, &group, info, false).await;
+    client
+        .persistence_manager
+        .backend()
+        .put_group_metadata(&corrupt_group.to_string(), b"not-json")
+        .await
+        .unwrap();
+    seed_own_sender_key(&client, GROUP, &MODIFY_OLD.parse().unwrap()).await;
+    seed_own_sender_key(&client, corrupt_group_str, &MODIFY_OLD.parse().unwrap()).await;
+
+    for (group_str, group_jid, id) in [
+        (GROUP, &group, "modify-cold-1"),
+        (corrupt_group_str, &corrupt_group, "modify-cold-2"),
+    ] {
+        let notif = modify_notification(
+            group_str,
+            id,
+            Some(MODIFY_OLD),
+            None,
+            false,
+            &[(MODIFY_NEW, None)],
+            None,
+        );
+        client.process_node(node_to_owned_ref(&notif)).await;
+        assert_invalidated(&client, group_jid).await;
+        assert_own_sender_key_rotated(&client, group_str).await;
+    }
+    assert_eq!(group_events(&collector), 2);
+    let frames = wait_wire_nodes(&transport, 2).await;
+    assert_eq!(frames.len(), 2);
+    assert!(frames.iter().all(|f| f.tag() == "ack"));
+}
+
+async fn check_modify_invalidates(
+    name: &str,
+    author: Option<&str>,
+    newcomers: &[(&str, Option<&str>)],
+    raw_extra: Option<&'static str>,
+) {
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let (client, transport) = create_iq_test_client().await;
+    let collector = Arc::new(TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+    let group: Jid = GROUP.parse().unwrap();
+    let info = Arc::new(GroupRoutingInfo::new(
+        jids(&[MODIFY_OLD, MODIFY_OTHER]),
+        AddressingMode::Pn,
+    ));
+    seed_snapshot(&client, &group, info, true).await;
+    seed_own_sender_key(&client, GROUP, &MODIFY_OLD.parse().unwrap()).await;
+
+    let notif = modify_notification(
+        GROUP,
+        "modify-fallback-1",
+        author,
+        None,
+        false,
+        newcomers,
+        raw_extra,
+    );
+    client.process_node(node_to_owned_ref(&notif)).await;
+
+    assert_eq!(group_events(&collector), 1, "{name} must emit its event");
+    assert_invalidated(&client, &group).await;
+    assert_single_ack(&transport, "modify-fallback-1").await;
+    assert_own_sender_key_rotated(&client, GROUP).await;
+}
+
+#[tokio::test]
+async fn modify_shape_fallbacks_invalidate() {
+    let cases = [
+        ("missing author", None, vec![(MODIFY_NEW, None)], None),
+        (
+            "multiple participants",
+            Some(MODIFY_OLD),
+            vec![(MODIFY_NEW, None), ("12025550102@s.whatsapp.net", None)],
+            None,
+        ),
+        (
+            "valid plus malformed child",
+            Some(MODIFY_OLD),
+            vec![(MODIFY_NEW, None)],
+            Some("malformed"),
+        ),
+        (
+            "incomplete marker",
+            Some(MODIFY_OLD),
+            vec![(MODIFY_NEW, None)],
+            Some("missing_participant_identification"),
+        ),
+    ];
+    for (name, author, newcomers, raw_extra) in cases {
+        check_modify_invalidates(name, author, &newcomers, raw_extra).await;
+    }
+    check_modify_invalidates("no participants", Some(MODIFY_OLD), &[], None).await;
+}
+
+#[tokio::test]
+async fn redelivered_lid_modify_never_regresses_to_an_older_phone() {
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let (client, _) = create_iq_test_client().await;
+    let group_str = "120363000000000003@g.us";
+    let group: Jid = group_str.parse().unwrap();
+    let (lid_a, lid_b, lid_o) = (
+        "100000000000021@lid",
+        "100000000000022@lid",
+        "100000000000023@lid",
+    );
+    let (pn1, pn2, pn3) = (
+        "12025550131@s.whatsapp.net",
+        "12025550132@s.whatsapp.net",
+        "12025550133@s.whatsapp.net",
+    );
+    let mappings = std::collections::HashMap::from([
+        (
+            lid_a.parse::<Jid>().unwrap().user,
+            pn1.parse::<Jid>().unwrap(),
+        ),
+        (
+            lid_o.parse::<Jid>().unwrap().user,
+            MODIFY_OTHER.parse::<Jid>().unwrap(),
+        ),
+    ]);
+    let info = Arc::new(GroupRoutingInfo::with_lid_to_pn_map(
+        jids(&[lid_a, lid_o]),
+        AddressingMode::Lid,
+        mappings,
+    ));
+    seed_snapshot(&client, &group, info, true).await;
+
+    for (author, author_pn, newcomer, phone) in [
+        (lid_a, Some(pn1), lid_b, Some(pn2)),
+        (lid_b, Some(pn2), lid_b, Some(pn3)),
+        (lid_a, Some(pn1), lid_b, Some(pn2)),
+    ] {
+        let notif = modify_notification(
+            group_str,
+            "modify-lid-sequence",
+            Some(author),
+            author_pn,
+            true,
+            &[(newcomer, phone)],
+            None,
+        );
+        client.process_node(node_to_owned_ref(&notif)).await;
+    }
+
+    let cached = client.get_group_cache().get(&group).await.unwrap();
+    assert_eq!(cached.participants, jids(&[lid_o, lid_b]));
+    let lid_b_jid: Jid = lid_b.parse().unwrap();
+    assert_eq!(
+        cached.phone_jid_for_lid_user(&lid_b_jid.user),
+        Some(&pn3.parse::<Jid>().unwrap()),
+        "redelivery of the older modify must not regress the phone mapping"
+    );
+    assert_eq!(
+        persisted_routing(&client, &group)
+            .await
+            .unwrap()
+            .phone_jid_for_lid_user(&lid_b_jid.user),
+        Some(&pn3.parse::<Jid>().unwrap())
+    );
+}
+
+#[tokio::test]
+async fn modify_put_failure_rotates_withholds_ack_then_redelivery_persists() {
+    use crate::store::release::tests::ProbeBackend;
+    use crate::test_utils::create_iq_test_client_with_backend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let (mut probe, _) = ProbeBackend::new();
+    let raw = probe.backend.clone();
+    let failing = Arc::new(AtomicBool::new(true));
+    probe.fail_before_method = Some(("put_group_metadata", failing.clone()));
+    let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+    let group: Jid = GROUP.parse().unwrap();
+    let info = Arc::new(GroupRoutingInfo::new(
+        jids(&[MODIFY_OLD, MODIFY_OTHER]),
+        AddressingMode::Pn,
+    ));
+    raw.put_group_metadata(
+        &group.to_string(),
+        &serde_json::to_vec(info.as_ref()).unwrap(),
+    )
+    .await
+    .unwrap();
+    client.get_group_cache().insert(group.clone(), info).await;
+    seed_own_sender_key(&client, GROUP, &MODIFY_OLD.parse().unwrap()).await;
+
+    let notif = modify_notification(
+        GROUP,
+        "modify-put-fail-1",
+        Some(MODIFY_OLD),
+        None,
+        false,
+        &[(MODIFY_NEW, None)],
+        None,
+    );
+    let mut cancelled = false;
+    let handled = NotificationHandler
+        .handle(client.clone(), node_to_owned_ref(&notif), &mut cancelled)
+        .await;
+    assert!(handled && cancelled, "put failure must withhold the ACK");
+    assert_own_sender_key_rotated(&client, GROUP).await;
+    assert_eq!(
+        client
+            .get_group_cache()
+            .get(&group)
+            .await
+            .unwrap()
+            .participants,
+        jids(&[MODIFY_OTHER, MODIFY_NEW]),
+        "publish caches the patch even when the put fails"
+    );
+    assert_eq!(
+        persisted_routing(&client, &group)
+            .await
+            .unwrap()
+            .participants,
+        jids(&[MODIFY_OLD, MODIFY_OTHER]),
+        "failed put must leave the old blob in place"
+    );
+
+    failing.store(false, Ordering::SeqCst);
+    let redelivered = modify_notification(
+        GROUP,
+        "modify-put-fail-2",
+        Some(MODIFY_OLD),
+        None,
+        false,
+        &[(MODIFY_NEW, None)],
+        None,
+    );
+    client.process_node(node_to_owned_ref(&redelivered)).await;
+    assert_eq!(
+        persisted_routing(&client, &group)
+            .await
+            .unwrap()
+            .participants,
+        jids(&[MODIFY_OTHER, MODIFY_NEW]),
+        "redelivery must republish the already patched snapshot"
+    );
+    assert_single_ack(&transport, "modify-put-fail-2").await;
+}
+
+#[tokio::test]
+async fn modify_replace_hides_stale_roster_during_parked_put() {
+    use crate::store::release::tests::ProbeBackend;
+    use crate::test_utils::create_iq_test_client_with_backend;
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let (mut probe, _) = ProbeBackend::new();
+    let raw = probe.backend.clone();
+    let (entered_tx, entered_rx) = async_channel::bounded(1);
+    let (release_tx, release_rx) = async_channel::bounded(1);
+    probe.gate_method = "after:put_group_metadata";
+    probe.entered = Some(entered_tx);
+    probe.gate = Some(release_rx);
+    let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+    let group: Jid = GROUP.parse().unwrap();
+    let info = Arc::new(GroupRoutingInfo::new(
+        jids(&[MODIFY_OLD, MODIFY_OTHER]),
+        AddressingMode::Pn,
+    ));
+    raw.put_group_metadata(
+        &group.to_string(),
+        &serde_json::to_vec(info.as_ref()).unwrap(),
+    )
+    .await
+    .unwrap();
+    client.get_group_cache().insert(group.clone(), info).await;
+    seed_own_sender_key(&client, GROUP, &MODIFY_OLD.parse().unwrap()).await;
+
+    let notif = modify_notification(
+        GROUP,
+        "modify-parked-1",
+        Some(MODIFY_OLD),
+        None,
+        false,
+        &[(MODIFY_NEW, None)],
+        None,
+    );
+    let modify_task = tokio::spawn({
+        let client = client.clone();
+        async move { client.process_node(node_to_owned_ref(&notif)).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let lock = client.group_distribution_locks.get(&group).await.unwrap();
+    let baseline = Arc::strong_count(&lock);
+    let routing_task = tokio::spawn({
+        let client = client.clone();
+        let group = group.clone();
+        async move { client.groups().routing_info(&group).await }
+    });
+    crate::test_utils::wait_for_lock_waiter(&lock, baseline).await;
+    assert!(
+        !routing_task.is_finished(),
+        "routing must not return the stale roster while the put is parked"
+    );
+    release_tx.send(()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), modify_task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let iq_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frames = wait_wire_nodes(&transport, 2).await;
+            if let Some(frame) = frames.iter().find(|frame| frame.tag() == "iq") {
+                return frame
+                    .get()
+                    .attrs()
+                    .optional_string("id")
+                    .expect("an IQ carries an id")
+                    .into_owned();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("routing should send its phash query after the lane frees");
+    let response = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .attr("id", iq_id.as_str())
+        .attr("from", GROUP)
+        .build();
+    crate::test_utils::answer_iq(&client, &iq_id, &response).await;
+    let routing = tokio::time::timeout(Duration::from_secs(5), routing_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(routing.participants, jids(&[MODIFY_OTHER, MODIFY_NEW]));
+    assert_own_sender_key_rotated(&client, GROUP).await;
+
+    let frames_before = transport.sent().len();
+    let next = client.groups().routing_info(&group).await.unwrap();
+    assert_eq!(next.participants, jids(&[MODIFY_OTHER, MODIFY_NEW]));
+    assert_eq!(
+        transport.sent().len(),
+        frames_before,
+        "next lookup must send no IQ"
+    );
+    let frames = wait_wire_nodes(&transport, frames_before).await;
+    assert_eq!(frames.len(), frames_before);
+    assert!(frames.iter().filter(|f| f.tag() == "ack").count() == 1);
+}
+
+struct GatedGroupCacheStore {
+    entries: Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
+    gate: Mutex<Option<(async_channel::Sender<()>, async_channel::Receiver<()>)>>,
+}
+
+#[async_trait::async_trait]
+impl crate::cache_store::CacheStore for GatedGroupCacheStore {
+    async fn get(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+        Ok(self
+            .entries
+            .lock()
+            .unwrap()
+            .get(&(namespace.to_string(), key.to_string()))
+            .cloned())
+    }
+
+    async fn set(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        _ttl: Option<Duration>,
+    ) -> crate::cache_store::CacheResult<()> {
+        self.entries
+            .lock()
+            .unwrap()
+            .insert((namespace.to_string(), key.to_string()), value.to_vec());
+        Ok(())
+    }
+
+    async fn delete(&self, namespace: &str, key: &str) -> crate::cache_store::CacheResult<()> {
+        let gate = if namespace == "group" {
+            self.gate.lock().unwrap().take()
+        } else {
+            None
+        };
+        if let Some((entered, release)) = gate {
+            entered.send(()).await.expect("eviction gate entered");
+            release.recv().await.expect("eviction gate release");
+        }
+        self.entries
+            .lock()
+            .unwrap()
+            .remove(&(namespace.to_string(), key.to_string()));
+        Ok(())
+    }
+
+    async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+        self.entries
+            .lock()
+            .unwrap()
+            .retain(|(ns, _), _| ns != namespace);
+        Ok(())
+    }
+}
+
+async fn seed_warm_lid_phone_case(client: &crate::Client, group_str: &str) -> (Jid, Jid, Jid) {
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let group: Jid = group_str.parse().unwrap();
+    let lid_a: Jid = "100000000000031@lid".parse().unwrap();
+    let lid_o: Jid = "100000000000032@lid".parse().unwrap();
+    let mappings = std::collections::HashMap::from([
+        (
+            lid_a.user.clone(),
+            "12025550141@s.whatsapp.net".parse::<Jid>().unwrap(),
+        ),
+        (lid_o.user.clone(), MODIFY_OTHER.parse::<Jid>().unwrap()),
+    ]);
+    let info = Arc::new(GroupRoutingInfo::with_lid_to_pn_map(
+        vec![lid_a.clone(), lid_o.clone()],
+        AddressingMode::Lid,
+        mappings,
+    ));
+    seed_snapshot(client, &group, info, true).await;
+    seed_own_sender_key(client, group_str, &lid_a).await;
+    (group, lid_a, lid_o)
+}
+
+fn same_lid_phone_modify(group_str: &str, id: &str) -> wacore_binary::node::Node {
+    modify_notification(
+        group_str,
+        id,
+        Some("100000000000031@lid"),
+        Some("12025550141@s.whatsapp.net"),
+        true,
+        &[("100000000000031@lid", Some("12025550142@s.whatsapp.net"))],
+        None,
+    )
+}
+
+#[tokio::test]
+async fn modify_retirement_before_admission_has_no_effects() {
+    use std::sync::atomic::Ordering;
+
+    let (client, transport) = create_iq_test_client().await;
+    let collector = Arc::new(TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+    let group_str = "120363000000000004@g.us";
+    let (group, lid_a, lid_o) = seed_warm_lid_phone_case(&client, group_str).await;
+
+    let metadata = client.lock_group_metadata(&group).await;
+    let lock = client.group_distribution_locks.get(&group).await.unwrap();
+    let baseline = Arc::strong_count(&lock);
+    let notif = same_lid_phone_modify(group_str, "modify-retire-before-1");
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move { client.process_node(node_to_owned_ref(&notif)).await }
+    });
+    crate::test_utils::wait_for_lock_waiter(&lock, baseline).await;
+    client.advance_generation_for_test(1, Ordering::AcqRel);
+    drop(metadata);
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let cached = client
+        .get_group_cache()
+        .get(&group)
+        .await
+        .expect("retirement before admission must not evict");
+    assert_eq!(cached.participants, vec![lid_a.clone(), lid_o]);
+    let pn1: Jid = "12025550141@s.whatsapp.net".parse().unwrap();
+    assert_eq!(cached.phone_jid_for_lid_user(&lid_a.user), Some(&pn1));
+    let persisted = persisted_routing(&client, &group).await.unwrap();
+    assert_eq!(persisted.phone_jid_for_lid_user(&lid_a.user), Some(&pn1));
+    assert!(
+        !client
+            .persistence_manager
+            .get_sender_key_devices(group_str)
+            .await
+            .unwrap()
+            .is_empty(),
+        "retirement before admission must not rotate"
+    );
+    assert_eq!(group_events(&collector), 0);
+    assert!(transport.sent().is_empty());
+}
+
+#[tokio::test]
+async fn modify_mid_eviction_retirement_still_publishes_new_phone() {
+    use std::sync::atomic::Ordering;
+
+    let (entered_tx, entered_rx) = async_channel::bounded(1);
+    let (release_tx, release_rx) = async_channel::bounded(1);
+    let store = Arc::new(GatedGroupCacheStore {
+        entries: Mutex::new(std::collections::HashMap::new()),
+        gate: Mutex::new(Some((entered_tx, release_rx))),
+    });
+    let config = crate::cache_config::CacheConfig::default()
+        .with_cache_stores(crate::cache_config::CacheStores::default().with_group_cache(store));
+    let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        crate::test_utils::create_test_backend().await,
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    let collector = Arc::new(TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+    let group_str = "120363000000000005@g.us";
+    let (group, lid_a, _lid_o) = seed_warm_lid_phone_case(&client, group_str).await;
+
+    let notif = same_lid_phone_modify(group_str, "modify-mid-evict-1");
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move { client.process_node(node_to_owned_ref(&notif)).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    client.advance_generation_for_test(1, Ordering::AcqRel);
+    release_tx.send(()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let pn2: Jid = "12025550142@s.whatsapp.net".parse().unwrap();
+    let cached = client
+        .get_group_cache()
+        .get(&group)
+        .await
+        .expect("admitted publish must install the new snapshot");
+    assert_eq!(cached.phone_jid_for_lid_user(&lid_a.user), Some(&pn2));
+    let persisted = persisted_routing(&client, &group).await.unwrap();
+    assert_eq!(
+        persisted.phone_jid_for_lid_user(&lid_a.user),
+        Some(&pn2),
+        "mid-eviction retirement must not leave the old durable phone"
+    );
+    assert_own_sender_key_rotated(&client, group_str).await;
+    assert_eq!(group_events(&collector), 0, "retired handler must not emit");
+    assert!(transport.sent().is_empty(), "retired handler must not ACK");
+
+    client.get_group_cache().invalidate(&group).await;
+    let mut routing_task = tokio::spawn({
+        let client = client.clone();
+        let group = group.clone();
+        async move { client.groups().routing_info(&group).await }
+    });
+    let iq_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frames = wait_wire_nodes(&transport, 1).await;
+            if let Some(frame) = frames.iter().find(|frame| frame.tag() == "iq") {
+                return frame
+                    .get()
+                    .attrs()
+                    .optional_string("id")
+                    .expect("an IQ carries an id")
+                    .into_owned();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cold lookup should send its phash query");
+    let response = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .attr("id", iq_id.as_str())
+        .attr("from", group_str)
+        .build();
+    crate::test_utils::answer_iq(&client, &iq_id, &response).await;
+    let cold = tokio::time::timeout(Duration::from_secs(5), &mut routing_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(cold.phone_jid_for_lid_user(&lid_a.user), Some(&pn2));
+}

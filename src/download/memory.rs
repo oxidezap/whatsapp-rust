@@ -80,6 +80,40 @@ fn policy_io(error: DownloadPolicyError) -> io::Error {
     io::Error::other(MemoryPolicyCause(error))
 }
 
+/// Repack a finished buffer only for a tiny body beside material slack:
+/// at most 64 KiB of body with at least 256 KiB of slack. Balanced buffers
+/// and buffers at a full budget keep their allocation.
+const COMPACT_MIN_SLACK_BYTES: usize = 256 * 1024;
+const COMPACT_MAX_COPY_BYTES: usize = 64 * 1024;
+
+fn compact_finished_buffer(body: Vec<u8>, reservation: &mut Option<MemoryReservation>) -> Vec<u8> {
+    let len = body.len();
+    let slack = body.capacity().saturating_sub(len);
+    if slack < COMPACT_MIN_SLACK_BYTES || len > COMPACT_MAX_COPY_BYTES {
+        return body;
+    }
+    // The transient copy is charged before it allocates. When the charge or
+    // the allocation fails, the verified buffer is kept unchanged; the caller
+    // reconciles the reservation to the returned buffer on every path, so a
+    // refused compaction neither uncharges live bytes nor fails the download.
+    if let Some(reservation) = reservation.as_mut() {
+        let Some(charged) = reservation.bytes.checked_add(len) else {
+            return body;
+        };
+        if reservation.resize(charged, charged).is_err() {
+            return body;
+        }
+    }
+    let mut compacted = Vec::new();
+    // The allocator may hand back more than the prepaid len. Only a copy
+    // whose actual capacity fits the prepaid charge replaces the original.
+    if compacted.try_reserve_exact(len).is_err() || compacted.capacity() > len {
+        return body;
+    }
+    compacted.extend_from_slice(&body);
+    compacted
+}
+
 /// Starts without a payload allocation. Small budgets stay lazy; large admitted
 /// buffers may preallocate on the caller. Reservations follow the allocation
 /// into the prefetch map, including while other jobs run.
@@ -123,8 +157,9 @@ impl MemoryWriter {
     }
 
     pub(super) fn into_parts(mut self) -> (Vec<u8>, Option<MemoryReservation>) {
+        let buffer = compact_finished_buffer(self.cursor.into_inner(), &mut self.reservation);
         if let Some(reservation) = &mut self.reservation {
-            let actual = self.cursor.get_ref().capacity();
+            let actual = buffer.capacity();
             assert!(actual <= reservation.bytes);
             if actual < reservation.bytes {
                 let mut used = reservation
@@ -137,7 +172,7 @@ impl MemoryWriter {
                 reservation.bytes = actual;
             }
         }
-        (self.cursor.into_inner(), self.reservation)
+        (buffer, self.reservation)
     }
 
     // Large admitted blobs can allocate on the async caller, where the
@@ -325,6 +360,89 @@ mod tests {
         assert!(MemoryWriter::bounded(1, budget.clone()).is_err());
         drop(slice);
         assert_eq!(used(&budget), 0);
+    }
+
+    #[test]
+    fn huge_declared_slack_is_compacted_before_the_buffer_is_published() {
+        let budget = MemoryBudget::new(2 * 1024 * 1024);
+        let mut writer = MemoryWriter::bounded(1024 * 1024, budget.clone()).unwrap();
+        writer.write_all(&[7; 16]).unwrap();
+        let bytes = writer.into_bytes();
+        assert_eq!(bytes.as_ref(), &[7; 16]);
+        let slice = bytes.slice(1..3);
+        drop(bytes);
+        assert_eq!(slice.as_ref(), &[7; 2]);
+        let charged = used(&budget);
+        assert!(
+            (16..64 * 1024).contains(&charged),
+            "live bytes stay charged and declared slack is reclaimed, charged={charged}"
+        );
+        let reusable = MemoryWriter::bounded(1536 * 1024, budget.clone())
+            .expect("reclaimed capacity must be usable while the tiny slice survives");
+        drop(reusable);
+        assert_eq!(slice.as_ref(), &[7; 2]);
+        drop(slice);
+        assert_eq!(used(&budget), 0);
+    }
+
+    #[test]
+    fn full_budget_keeps_the_original_buffer_when_the_copy_cannot_be_charged() {
+        let budget = MemoryBudget::new(1024 * 1024);
+        let mut writer = MemoryWriter::bounded(1024 * 1024, budget.clone()).unwrap();
+        writer.write_all(&[7; 16]).unwrap();
+        let before_ptr = writer.cursor.get_ref().as_ptr();
+        let before_capacity = writer.cursor.get_ref().capacity();
+        let (bytes, reservation) = writer.into_parts();
+        assert_eq!(bytes.as_slice(), &[7; 16]);
+        assert_eq!(bytes.as_ptr(), before_ptr);
+        assert_eq!(bytes.capacity(), before_capacity);
+        assert_eq!(
+            used(&budget),
+            bytes.capacity(),
+            "the charge follows the actual retained allocation"
+        );
+        assert!(
+            bytes.capacity() >= 512 * 1024,
+            "with no headroom the original allocation is retained"
+        );
+        drop((bytes, reservation));
+        assert_eq!(used(&budget), 0);
+    }
+
+    #[test]
+    fn large_balanced_buffer_keeps_its_allocation() {
+        let mut writer = MemoryWriter::new(0, None);
+        writer.write_all(&vec![9; 1024 * 1024]).unwrap();
+        let before_ptr = writer.cursor.get_ref().as_ptr();
+        let before_capacity = writer.cursor.get_ref().capacity();
+        let (bytes, _) = writer.into_parts();
+        assert_eq!(bytes.len(), 1024 * 1024);
+        assert_eq!(bytes.as_ptr(), before_ptr);
+        assert_eq!(bytes.capacity(), before_capacity);
+    }
+
+    #[test]
+    fn balanced_buffer_keeps_its_allocation() {
+        let mut writer = MemoryWriter::new(0, None);
+        writer.write_all(&[9; 32]).unwrap();
+        let before_ptr = writer.cursor.get_ref().as_ptr();
+        let before_capacity = writer.cursor.get_ref().capacity();
+        let (bytes, _) = writer.into_parts();
+        assert_eq!(bytes.as_ptr(), before_ptr);
+        assert_eq!(bytes.capacity(), before_capacity);
+    }
+
+    #[test]
+    fn oversized_body_keeps_its_allocation_even_with_large_slack() {
+        let mut writer = MemoryWriter::new(4 * 1024 * 1024, None);
+        writer.write_all(&vec![9; 128 * 1024]).unwrap();
+        let before_ptr = writer.cursor.get_ref().as_ptr();
+        let before_capacity = writer.cursor.get_ref().capacity();
+        assert!(before_capacity - 128 * 1024 >= 256 * 1024);
+        let (bytes, _) = writer.into_parts();
+        assert_eq!(bytes.len(), 128 * 1024);
+        assert_eq!(bytes.as_ptr(), before_ptr);
+        assert_eq!(bytes.capacity(), before_capacity);
     }
 
     #[test]

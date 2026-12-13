@@ -3123,6 +3123,16 @@ impl Client {
                             .raw(node.to_owned())
                             .build(),
                     ));
+                    // WA Web falls through to CLOSE_SOCKET for 429 (only
+                    // 515/516 and the conflict forms return NO_ACK there), so
+                    // retire this socket ourselves instead of waiting for a
+                    // peer that may keep answering pings on the logged-out
+                    // session. Respect for the rate limit is the penalty
+                    // above, paid once per attempt: the supervisor serves
+                    // that backoff after this connection ends, exactly as
+                    // for 503. Not expected, so no immediate redial.
+                    should_disconnect = true;
+                    close_cause = wacore::session_engine::lifecycle::CloseCause::Unexpected;
                 }
                 "503" => {
                     // Server is going down/restarting: mark logged-out so sends
@@ -3192,8 +3202,8 @@ impl Client {
         }
 
         // Single is_logged_in clear + transport disconnect for every opt-in
-        // branch (515/516/401/409, conflict, 5xx, xml-not-well-formed). 429
-        // and unknown/ack-shaped errors fall through so the socket layer
+        // branch (515/516/401/409, conflict, 429, 5xx, xml-not-well-formed).
+        // Unknown/ack-shaped errors fall through so the socket layer
         // notices a real teardown without us forcing one.
         if should_disconnect {
             if close_cause == wacore::session_engine::lifecycle::CloseCause::Unexpected {
@@ -3202,8 +3212,17 @@ impl Client {
             self.invalidate_session_authentication();
             let transport_opt = self.transport.lock().await.clone();
             if let Some(transport) = transport_opt {
+                // The detached close needs its own deadline: a later cleanup
+                // close cannot bound this one once the sink is taken, so an
+                // unbounded write here would hold the transport forever.
+                let runtime = self.runtime.clone();
                 self.runtime.spawn_detached(Box::pin(async move {
-                    transport.disconnect().await;
+                    let _ = rt_timeout(
+                        &*runtime,
+                        Self::TRANSPORT_CLOSE_TIMEOUT,
+                        transport.disconnect(),
+                    )
+                    .await;
                 }));
             }
             info!("Notifying connection shutdown from stream error handler");

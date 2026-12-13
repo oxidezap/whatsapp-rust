@@ -4,17 +4,173 @@ use log::{debug, warn};
 use serde::Deserialize;
 use std::sync::Arc;
 use wacore::appstate::patch_decode::WAPatchName;
+use wacore::client::context::GroupRoutingInfo;
 use wacore::runtime::BoxFuture;
-use wacore::stanza::groups::GroupNotificationAction;
+use wacore::stanza::groups::{
+    GroupNotificationAction, GroupNotificationActionTag, GroupParticipantInfo,
+};
 use wacore::types::events::{
     GroupUpdate, MexNotification, ReachoutTimelock, ReachoutTimelockUpdate,
 };
+use wacore::types::message::AddressingMode;
 use wacore_binary::NodeContentRef;
 use wacore_binary::{NodeRef, OwnedNodeRef};
 
 #[inline]
 fn clone_or_take_last<T: Clone>(value: &mut Option<T>, is_last: bool) -> Option<T> {
     if is_last { value.take() } else { value.clone() }
+}
+
+fn is_bare_user_jid(jid: &wacore_binary::Jid) -> bool {
+    !jid.user.is_empty() && jid.device == 0 && jid.user == jid.user_base()
+}
+
+fn is_bare_phone_jid(jid: &wacore_binary::Jid) -> bool {
+    jid.server.is_pn_family()
+        && is_bare_user_jid(jid)
+        && jid.user.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Count participant children under the stanza's single modify child, or None
+/// when there is not exactly one modify child. The parsers drop participant
+/// children without a jid, so a parsed count alone cannot prove the action
+/// carried exactly one replacement.
+fn raw_modify_participant_count(node: &NodeRef<'_>) -> Option<usize> {
+    let mut found = None;
+    for child in node.children()?.iter() {
+        if GroupNotificationActionTag::from(child.tag.as_ref())
+            != GroupNotificationActionTag::Modify
+        {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        found = Some(
+            child
+                .children()
+                .map(|participants| {
+                    participants
+                        .iter()
+                        .filter(|participant| participant.tag.as_ref() == "participant")
+                        .count()
+                })
+                .unwrap_or(0),
+        );
+    }
+    found
+}
+
+enum ModifyAction<'a> {
+    Replace {
+        phone: Option<&'a wacore_binary::Jid>,
+    },
+    Backfill {
+        phone: &'a wacore_binary::Jid,
+    },
+    Preserve,
+}
+
+/// Decide how a single-participant modify may touch a warm snapshot.
+///
+/// `None` is the conservative fallback. Anchors must match roster rows in the
+/// snapshot addressing family, not just user strings, and a redelivery must
+/// never overwrite a newer LID phone mapping. A same-LID phone change needs
+/// the snapshot mapping to already hold the new phone, or to equal the
+/// author phone the notification itself declares as the old value.
+fn modify_action<'a>(
+    info: &GroupRoutingInfo,
+    old: &wacore_binary::Jid,
+    new_participant: &'a GroupParticipantInfo,
+    is_lid_addressing_mode: bool,
+    author_pn: Option<&wacore_binary::Jid>,
+) -> Option<ModifyAction<'a>> {
+    let snapshot_is_lid = info.addressing_mode == AddressingMode::Lid;
+    let in_snapshot_family = |jid: &wacore_binary::Jid| {
+        if snapshot_is_lid {
+            jid.server.is_lid_family()
+        } else {
+            jid.server.is_pn_family()
+        }
+    };
+    // Roster edits match by user string alone, so any matching row in the
+    // wrong family or with a device suffix silently absorbs the edit.
+    let bad_match = |user: &wacore_binary::CompactString| {
+        info.participants
+            .iter()
+            .any(|p| p.user == *user && (!in_snapshot_family(p) || !is_bare_user_jid(p)))
+    };
+    if bad_match(&old.user) || bad_match(&new_participant.jid.user) {
+        return None;
+    }
+    let old_present = info.participants.iter().any(|p| p.user == old.user);
+    let new_present = info
+        .participants
+        .iter()
+        .any(|p| p.user == new_participant.jid.user);
+    let same_identity = old.user == new_participant.jid.user;
+    let phone = new_participant.phone_number.as_ref();
+    let phone_valid = phone.is_none_or(|pn| {
+        is_bare_phone_jid(pn) && pn.user != old.user && pn.user != new_participant.jid.user
+    });
+    let phone_collides = phone.is_some_and(|pn| {
+        info.lid_user_for_phone_user(&pn.user).is_some_and(|lid| {
+            lid.as_str() != new_participant.jid.user.as_str() && lid.as_str() != old.user.as_str()
+        })
+    });
+    let existing_mapping = if snapshot_is_lid {
+        info.phone_jid_for_lid_user(&new_participant.jid.user)
+    } else {
+        None
+    };
+    if !(snapshot_is_lid == is_lid_addressing_mode
+        && is_bare_user_jid(old)
+        && is_bare_user_jid(&new_participant.jid)
+        && in_snapshot_family(old)
+        && in_snapshot_family(&new_participant.jid)
+        && phone_valid
+        && (old_present || new_present))
+    {
+        return None;
+    }
+    if !snapshot_is_lid {
+        return Some(if same_identity || !old_present {
+            ModifyAction::Preserve
+        } else {
+            ModifyAction::Replace { phone: None }
+        });
+    }
+    if same_identity {
+        return match (phone, existing_mapping) {
+            (Some(pn), Some(mapped)) if mapped == pn => Some(ModifyAction::Preserve),
+            (Some(pn), Some(mapped)) if author_pn == Some(mapped) && !phone_collides => {
+                Some(ModifyAction::Backfill { phone: pn })
+            }
+            _ => None,
+        };
+    }
+    if !old_present {
+        if existing_mapping.is_some() {
+            return Some(ModifyAction::Preserve);
+        }
+        return match phone {
+            Some(pn) if !phone_collides => Some(ModifyAction::Backfill { phone: pn }),
+            Some(_) => None,
+            None => Some(ModifyAction::Preserve),
+        };
+    }
+    // Removing the old user also drops the mapping whose phone side matches
+    // it, which may belong to a different LID.
+    let reverse_collision = info
+        .lid_user_for_phone_user(&old.user)
+        .is_some_and(|lid| lid.as_str() != old.user.as_str());
+    if phone_collides
+        || reverse_collision
+        || matches!((existing_mapping, phone), (Some(mapped), Some(pn)) if mapped != pn)
+    {
+        return None;
+    }
+    Some(ModifyAction::Replace { phone })
 }
 
 /// Sync is fire-and-forget (spawned), so this is not async -- it parses
@@ -705,21 +861,16 @@ pub(crate) async fn handle_group_notification(
                     notification.group_jid.observe()
                 );
             }
-            GroupNotificationAction::Modify { .. } => {
+            GroupNotificationAction::Modify { participants, .. } => {
                 // A participant changed number / migrated PN<->LID. WA Web
-                // (`modifyParticipantInfo`) deletes the old user's sender-key
-                // entry, adds the new device, and sets `rotateKey`
-                // unconditionally. We can't granularly patch (the action
-                // carries only the new participants, not the old JID), so drop
-                // the now-stale metadata blob and force-rotate our own sender
-                // key so the next send regenerates and redistributes — matching
-                // WA Web's forward-secrecy rotation and clearing the stale
-                // has_key tracking for the departed number.
-                debug!(
-                    target: "Client/Group",
-                    "Group modify (number/LID migration) for {}: invalidating metadata and rotating sender key",
-                    notification.group_jid.observe()
-                );
+                // (`modifyParticipantInfo`) removes the notification author,
+                // which is the old identity from the `participant` attribute,
+                // adds the single participant carried by the action, and sets
+                // `rotateKey`. Patch only a warm snapshot. A cold persisted
+                // roster has not been validated as a whole, and one
+                // replacement cannot validate its other members, so cold
+                // keeps the scoped invalidation below. Our own sender key
+                // rotates unconditionally in both paths.
                 let Some(metadata) = scope
                     .run(client, client.lock_group_metadata(&notification.group_jid))
                     .await
@@ -729,9 +880,87 @@ pub(crate) async fn handle_group_notification(
                 if !scope.is_current(client) {
                     return false;
                 }
-                metadata.invalidate().await;
+                let replacement = match (notification.participant.as_ref(), participants.as_slice())
+                {
+                    (Some(old), [new_participant])
+                        if !notification.has_incomplete_participant_information
+                            && raw_modify_participant_count(node.get()) == Some(1) =>
+                    {
+                        Some((old, new_participant))
+                    }
+                    _ => None,
+                };
+                let mut publish_err = None;
+                let mut patched = false;
+                if let Some((old, new_participant)) = replacement {
+                    match scope.run(client, metadata.current()).await {
+                        None => return false,
+                        Some(None) => {}
+                        Some(Some(info)) => {
+                            if !scope.is_current(client) {
+                                return false;
+                            }
+                            if let Some(action) = modify_action(
+                                &info,
+                                old,
+                                new_participant,
+                                notification.is_lid_addressing_mode,
+                                notification.participant_pn.as_ref(),
+                            ) {
+                                let (patched_info, evict) = match action {
+                                    ModifyAction::Preserve => (info, false),
+                                    ModifyAction::Replace { phone } => {
+                                        let mut info = Arc::unwrap_or_clone(info);
+                                        info.remove_participants(&[old.user.as_str()]);
+                                        info.add_participants(std::iter::once((
+                                            &new_participant.jid,
+                                            phone,
+                                        )));
+                                        (Arc::new(info), true)
+                                    }
+                                    ModifyAction::Backfill { phone } => {
+                                        let mut info = Arc::unwrap_or_clone(info);
+                                        info.add_participants(std::iter::once((
+                                            &new_participant.jid,
+                                            Some(phone),
+                                        )));
+                                        (Arc::new(info), true)
+                                    }
+                                };
+                                if !scope.is_current(client) {
+                                    return false;
+                                }
+                                patched = true;
+                                let result = if evict {
+                                    metadata.evict_and_publish(patched_info).await
+                                } else {
+                                    metadata.publish_scoped(patched_info, None).await
+                                };
+                                if let Err(err) = result {
+                                    publish_err = Some(err);
+                                }
+                                debug!(
+                                    target: "Client/Group",
+                                    "Patched group cache: applied modify for 1 participant"
+                                );
+                            }
+                        }
+                    }
+                }
+                if !patched {
+                    debug!(
+                        target: "Client/Group",
+                        "Group modify (number/LID migration) for {}: invalidating metadata and rotating sender key",
+                        notification.group_jid.observe()
+                    );
+                    metadata.invalidate_scoped(Some(scope)).await;
+                }
                 if let Err(error) = metadata.force_rotate_own_sender_key().await {
                     warn!(target: "Client/Group", "Sender-key retirement failed; ACK withheld: {error}");
+                    return false;
+                }
+                if publish_err.is_some() {
+                    warn!(target: "Client/Group", "Failed to persist group metadata on modify; ACK withheld");
                     return false;
                 }
             }
@@ -2350,5 +2579,295 @@ mod tests {
         assert!(messages[0].votes.is_empty());
         assert!(messages[0].reactions.is_empty());
         assert_eq!(messages[1].forwards_count, Some(0));
+    }
+
+    #[test]
+    fn modify_action_decision_matrix() {
+        use wacore_binary::Jid;
+
+        fn routing(
+            participants: &[&str],
+            mode: AddressingMode,
+            maps: &[(&str, &str)],
+        ) -> GroupRoutingInfo {
+            let mappings = maps
+                .iter()
+                .map(|(lid, pn)| (lid.parse::<Jid>().unwrap().user, pn.parse::<Jid>().unwrap()))
+                .collect();
+            GroupRoutingInfo::with_lid_to_pn_map(
+                participants.iter().map(|p| p.parse().unwrap()).collect(),
+                mode,
+                mappings,
+            )
+        }
+        fn label(
+            info: &GroupRoutingInfo,
+            old: &str,
+            author_pn: Option<&str>,
+            newcomer: &str,
+            phone: Option<&str>,
+            lid_flag: bool,
+        ) -> String {
+            let old_jid: Jid = old.parse().unwrap();
+            let author_pn_jid: Option<Jid> = author_pn.map(|p| p.parse().unwrap());
+            let participant = GroupParticipantInfo::builder()
+                .jid(newcomer.parse().unwrap())
+                .maybe_phone_number(phone.map(|p| p.parse::<Jid>().unwrap()))
+                .build();
+            match modify_action(
+                info,
+                &old_jid,
+                &participant,
+                lid_flag,
+                author_pn_jid.as_ref(),
+            ) {
+                None => "fallback".to_string(),
+                Some(ModifyAction::Preserve) => "preserve".to_string(),
+                Some(ModifyAction::Backfill { phone }) => {
+                    format!("backfill:{}", phone.user.as_str())
+                }
+                Some(ModifyAction::Replace { phone }) => format!(
+                    "replace:{}",
+                    phone.map_or_else(|| "none".to_string(), |p| p.user.as_str().to_string())
+                ),
+            }
+        }
+
+        use AddressingMode::{Lid, Pn};
+        const OLD: &str = "12025550109@s.whatsapp.net";
+        const NEW: &str = "12025550110@s.whatsapp.net";
+        const OTHER: &str = "12025550101@s.whatsapp.net";
+        const THIRD: &str = "12025550102@s.whatsapp.net";
+        const LID_A: &str = "100000000000001@lid";
+        const LID_B: &str = "100000000000002@lid";
+        const LID_O: &str = "100000000000003@lid";
+        const PN0: &str = "12025550120@s.whatsapp.net";
+        const PN1: &str = "12025550121@s.whatsapp.net";
+        const PN2: &str = "12025550122@s.whatsapp.net";
+        const PN3: &str = "12025550123@s.whatsapp.net";
+
+        let pn = |roster: &[&str]| routing(roster, Pn, &[]);
+        assert_eq!(
+            label(&pn(&[OLD, OTHER]), OLD, None, NEW, None, false),
+            "replace:none"
+        );
+        assert_eq!(
+            label(&pn(&[OTHER, NEW]), OLD, None, NEW, None, false),
+            "preserve"
+        );
+        assert_eq!(
+            label(&pn(&[OTHER, THIRD]), OLD, None, NEW, None, false),
+            "fallback"
+        );
+        assert_eq!(
+            label(&pn(&[OLD, NEW, OTHER]), OLD, None, NEW, None, false),
+            "replace:none"
+        );
+        assert_eq!(
+            label(&pn(&[OLD, OTHER]), OLD, None, OLD, None, false),
+            "preserve"
+        );
+        assert_eq!(
+            label(&pn(&[OLD, OTHER]), OLD, None, NEW, None, true),
+            "fallback"
+        );
+        assert_eq!(
+            label(&pn(&[OLD, OTHER]), OLD, None, LID_B, None, false),
+            "fallback"
+        );
+        assert_eq!(
+            label(
+                &pn(&[OLD, OTHER]),
+                OLD,
+                None,
+                "12025550110:3@s.whatsapp.net",
+                None,
+                false
+            ),
+            "fallback"
+        );
+        let foreign = routing(
+            &["100000000000001@s.whatsapp.net", LID_O],
+            Lid,
+            &[(LID_O, OTHER)],
+        );
+        assert_eq!(
+            label(&foreign, LID_A, Some(PN0), LID_B, Some(PN1), true),
+            "fallback"
+        );
+        let foreign_new = routing(
+            &[LID_A, "100000000000002@s.whatsapp.net"],
+            Lid,
+            &[(LID_A, PN0)],
+        );
+        assert_eq!(
+            label(&foreign_new, LID_A, Some(PN0), LID_B, Some(PN1), true),
+            "fallback"
+        );
+        let foreign_old = routing(
+            &["100000000000001@s.whatsapp.net", LID_B],
+            Lid,
+            &[(LID_B, PN2)],
+        );
+        assert_eq!(
+            label(&foreign_old, LID_A, Some(PN0), LID_B, Some(PN1), true),
+            "fallback"
+        );
+        let device_old = routing(&["100000000000001:3@lid", LID_O], Lid, &[(LID_O, OTHER)]);
+        assert_eq!(
+            label(&device_old, LID_A, Some(PN0), LID_B, Some(PN1), true),
+            "fallback"
+        );
+
+        let lid = |roster: &[&str], maps: &[(&str, &str)]| routing(roster, Lid, maps);
+        assert_eq!(
+            label(
+                &lid(&[LID_A, LID_O], &[(LID_A, PN0), (LID_O, OTHER)]),
+                LID_A,
+                Some(PN0),
+                LID_B,
+                Some(PN1),
+                true
+            ),
+            format!("replace:{}", PN1.split('@').next().unwrap())
+        );
+        assert_eq!(
+            label(
+                &lid(&[LID_B, LID_O], &[(LID_B, PN2), (LID_O, OTHER)]),
+                LID_A,
+                Some(PN0),
+                LID_B,
+                Some(PN1),
+                true
+            ),
+            "preserve"
+        );
+        assert_eq!(
+            label(
+                &lid(&[LID_B, LID_O], &[(LID_O, OTHER)]),
+                LID_A,
+                Some(PN0),
+                LID_B,
+                Some(PN1),
+                true
+            ),
+            format!("backfill:{}", PN1.split('@').next().unwrap())
+        );
+        assert_eq!(
+            label(
+                &lid(&[LID_A, LID_O], &[(LID_A, PN0), (LID_O, PN1)]),
+                LID_A,
+                Some(PN0),
+                LID_B,
+                Some(PN1),
+                true
+            ),
+            "fallback"
+        );
+        assert_eq!(
+            label(
+                &lid(&[LID_A, LID_O], &[(LID_A, PN0), (LID_O, OTHER)]),
+                LID_A,
+                Some(PN0),
+                LID_B,
+                Some(LID_B),
+                true
+            ),
+            "fallback"
+        );
+        assert_eq!(
+            label(
+                &lid(
+                    &[LID_A, LID_B, LID_O],
+                    &[(LID_A, PN0), (LID_B, PN2), (LID_O, OTHER)]
+                ),
+                LID_A,
+                Some(PN0),
+                LID_B,
+                Some(PN1),
+                true
+            ),
+            "fallback"
+        );
+        assert_eq!(
+            label(
+                &lid(
+                    &[LID_A, LID_O],
+                    &[(LID_A, PN0), (LID_O, "100000000000001@s.whatsapp.net")]
+                ),
+                LID_A,
+                Some(PN0),
+                LID_B,
+                Some(PN1),
+                true
+            ),
+            "fallback"
+        );
+        assert_eq!(
+            label(
+                &lid(&[LID_A, LID_O], &[(LID_A, PN1), (LID_O, OTHER)]),
+                LID_A,
+                Some(PN1),
+                LID_A,
+                Some(PN2),
+                true
+            ),
+            format!("backfill:{}", PN2.split('@').next().unwrap())
+        );
+        assert_eq!(
+            label(
+                &lid(&[LID_A, LID_O], &[(LID_A, PN2), (LID_O, OTHER)]),
+                LID_A,
+                Some(PN1),
+                LID_A,
+                Some(PN2),
+                true
+            ),
+            "preserve"
+        );
+        assert_eq!(
+            label(
+                &lid(&[LID_A, LID_O], &[(LID_A, PN3), (LID_O, OTHER)]),
+                LID_A,
+                Some(PN1),
+                LID_A,
+                Some(PN2),
+                true
+            ),
+            "fallback"
+        );
+        assert_eq!(
+            label(
+                &lid(&[LID_A, LID_O], &[(LID_A, PN1), (LID_O, OTHER)]),
+                LID_A,
+                None,
+                LID_A,
+                Some(PN2),
+                true
+            ),
+            "fallback"
+        );
+        assert_eq!(
+            label(
+                &lid(&[LID_A, LID_O], &[(LID_A, PN1), (LID_O, OTHER)]),
+                LID_A,
+                Some(PN1),
+                LID_A,
+                None,
+                true
+            ),
+            "fallback"
+        );
+        assert_eq!(
+            label(
+                &lid(&[LID_A, LID_O], &[(LID_O, OTHER)]),
+                LID_A,
+                Some(PN1),
+                LID_A,
+                Some(PN2),
+                true
+            ),
+            "fallback"
+        );
     }
 }

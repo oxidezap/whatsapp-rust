@@ -851,6 +851,10 @@ pub struct MemoryReport {
     pub session_recreate_history: u64,
     /// Groups whose sender-key distribution is memoised as already warm.
     pub skdm_warm_memo: u64,
+    /// Accepted unschedule results remembered for repeat-call suppression,
+    /// capped at 64 entries. Each entry retains one small protocol message
+    /// beside its identifiers. Zero until the first accepted unschedule.
+    pub scheduled_cancel_records: usize,
     // -- Unbounded collections --
     /// Deferred encoded ACKs, bounded by item count and retained byte budget.
     /// Full incoming payload nodes are never retained by this queue.
@@ -1186,6 +1190,11 @@ impl std::fmt::Display for MemoryReport {
             self.session_recreate_history
         )?;
         writeln!(f, "  skdm_warm_memo:         {}", self.skdm_warm_memo)?;
+        writeln!(
+            f,
+            "  scheduled_cancels:      {}",
+            self.scheduled_cancel_records
+        )?;
         writeln!(f, "--- Byte-bounded receive queues ---")?;
         line(f, "inbound_chat_budgets:", &self.inbound_chat_budgets)?;
         writeln!(
