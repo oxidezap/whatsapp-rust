@@ -5259,46 +5259,46 @@ mod tests {
         assert_eq!(incoming_dup, 1, "the fresh offer still rings once");
     }
 
+    fn router_decode_frames(
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    ) -> Vec<String> {
+        crate::test_utils::decrypt_wire_frames(&transport.sent(), &[0; 32])
+            .iter()
+            .map(|plain| {
+                let unpacked = wacore_binary::util::unpack(plain).expect("unpack sent frame");
+                let owned = OwnedNodeRef::new(unpacked.into_owned()).expect("sent node");
+                let node = owned.get();
+                let attr = |k: &str| {
+                    node.attrs()
+                        .optional_string(k)
+                        .map(|v| v.into_owned())
+                        .unwrap_or_else(|| "-".to_string())
+                };
+                format!(
+                    "{}|id={}|class={}|type={}",
+                    node.tag.as_ref(),
+                    attr("id"),
+                    attr("class"),
+                    attr("type")
+                )
+            })
+            .collect()
+    }
+
+    async fn router_flush(client: &Arc<Client>) {
+        client
+            .outbound_flush
+            .flush(&*client.runtime, std::time::Duration::from_secs(5))
+            .await;
+        crate::test_utils::wait_for_outbound_tasks(client).await;
+    }
+
     // The same encrypted stale offer driven through the full router: the notice dedups
     // by enc fingerprint, while every delivery still owes its own outbound ack. The ack
     // shape here is the router's current generic ack; fixing it to WA Web's per-delivery
     // receipt is the separate ack finding and must not change with this dedup.
     #[tokio::test]
     async fn repeated_encrypted_stale_offer_dedups_notice_through_router() {
-        fn decode_frames(
-            transport: &Arc<crate::transport::mock::CapturingMockTransport>,
-        ) -> Vec<String> {
-            crate::test_utils::decrypt_wire_frames(&transport.sent(), &[0; 32])
-                .iter()
-                .map(|plain| {
-                    let unpacked = wacore_binary::util::unpack(plain).expect("unpack sent frame");
-                    let owned = OwnedNodeRef::new(unpacked.into_owned()).expect("sent node");
-                    let node = owned.get();
-                    let attr = |k: &str| {
-                        node.attrs()
-                            .optional_string(k)
-                            .map(|v| v.into_owned())
-                            .unwrap_or_else(|| "-".to_string())
-                    };
-                    format!(
-                        "{}|id={}|class={}|type={}",
-                        node.tag.as_ref(),
-                        attr("id"),
-                        attr("class"),
-                        attr("type")
-                    )
-                })
-                .collect()
-        }
-
-        async fn flush(client: &Arc<Client>) {
-            client
-                .outbound_flush
-                .flush(&*client.runtime, std::time::Duration::from_secs(5))
-                .await;
-            crate::test_utils::wait_for_outbound_tasks(client).await;
-        }
-
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
         let (handler, rx) = ChannelEventHandler::new();
         client.subscribe_handler(handler).detach();
@@ -5340,8 +5340,8 @@ mod tests {
             client
                 .process_decrypted_node(Arc::try_unwrap(node_to_owned_ref(&node)).unwrap())
                 .await;
-            flush(&client).await;
-            let frames = decode_frames(&transport);
+            router_flush(&client).await;
+            let frames = router_decode_frames(&transport);
             let fresh = &frames[seen..];
             seen = frames.len();
             assert_eq!(fresh.len(), 1, "one outbound ack per delivery: {fresh:?}");
@@ -5362,6 +5362,123 @@ mod tests {
             "one notice per enc payload through the router"
         );
         assert_eq!(missed_less, 2, "enc-less deliveries surface every time");
+    }
+
+    // Ingress dedup is not delivery insurance. A bounded observer that drops
+    // the first encrypted stale notice gets no replay on redelivery, while a
+    // live observer keeps exactly one. A distinct enc reaches both.
+    #[tokio::test]
+    async fn dropped_stale_notice_is_not_replayed_on_redelivery() {
+        use wacore::types::call::{MissedCall, MissedReason};
+        use wacore::types::events::{EventHandler, EventInterest, EventKind};
+
+        fn drain_missed(rx: &async_channel::Receiver<Arc<Event>>, call_id: &str) -> usize {
+            let mut n = 0;
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(&*ev, Event::MissedCall(m) if m.call_id == call_id) {
+                    n += 1;
+                }
+            }
+            n
+        }
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let interest = EventInterest::of(&[EventKind::MissedCall, EventKind::CallEndedElsewhere]);
+        let (full_handler, full_rx) = ChannelEventHandler::with_capacity(1);
+        let (live_handler, live_rx) = ChannelEventHandler::new();
+        client.subscribe(interest, full_handler.clone()).detach();
+        client.subscribe(interest, live_handler).detach();
+        // Fill the capacity-one channel with a notice for another call, so the
+        // first encrypted stale notice below is the one dropped.
+        full_handler.handle_event(Arc::new(Event::MissedCall(MissedCall::new(
+            fake_caller_lid(),
+            "C-FILLER".to_string(),
+            wacore::time::Timestamp::from_secs(1766847151).expect("valid fixture secs"),
+            MissedReason::Ended,
+        ))));
+
+        let ended = |id: &str, enc: &[u8]| {
+            NodeBuilder::new("call")
+                .attr("from", fake_caller_lid())
+                .attr("id", id)
+                .attr("t", "1766847151")
+                .children([NodeBuilder::new("offer")
+                    .attr("call-creator", fake_caller_lid())
+                    .attr("call-id", "C-ROUTER-DROP")
+                    .attr("is_call_ended", "1")
+                    .attr("terminate_reason", "timeout")
+                    .children([
+                        NodeBuilder::new("audio")
+                            .attr("enc", "opus")
+                            .attr("rate", "16000")
+                            .build(),
+                        NodeBuilder::new("enc").bytes(enc.to_vec()).build(),
+                    ])
+                    .build()])
+                .build()
+        };
+        let enc_a = &b"router-drop-a"[..];
+        let mut seen = 0usize;
+        let mut live_missed = 0usize;
+        for (index, (id, enc)) in [("R1", enc_a), ("R2", enc_a), ("R3", &b"router-drop-b"[..])]
+            .iter()
+            .enumerate()
+        {
+            let node = ended(id, enc);
+            client
+                .process_decrypted_node(Arc::try_unwrap(node_to_owned_ref(&node)).unwrap())
+                .await;
+            router_flush(&client).await;
+            let frames = router_decode_frames(&transport);
+            let fresh = &frames[seen..];
+            seen = frames.len();
+            assert_eq!(fresh.len(), 1, "one outbound ack per delivery: {fresh:?}");
+            assert!(
+                fresh[0].starts_with(&format!("ack|id={id}|class=call|type=-")),
+                "delivery {id} keeps its generic ack: {fresh:?}"
+            );
+            live_missed += drain_missed(&live_rx, "C-ROUTER-DROP");
+            match index {
+                0 => {
+                    assert_eq!(
+                        full_handler.stats().dropped_full,
+                        1,
+                        "the first encrypted stale notice dropped for the full observer"
+                    );
+                    assert_eq!(live_missed, 1);
+                    let filler = full_rx.try_recv().expect("filler remains queued");
+                    assert!(
+                        matches!(&*filler, Event::MissedCall(m) if m.call_id == "C-FILLER"),
+                        "only the filler was queued for the full observer"
+                    );
+                    assert!(full_rx.try_recv().is_err(), "channel drained");
+                }
+                1 => {
+                    assert_eq!(
+                        live_missed, 1,
+                        "redelivery replays nothing to the live observer"
+                    );
+                    assert_eq!(
+                        full_handler.stats().enqueued,
+                        1,
+                        "only the filler was ever enqueued for the full observer"
+                    );
+                    assert_eq!(full_handler.stats().dropped_full, 1);
+                    assert!(
+                        full_rx.try_recv().is_err(),
+                        "redelivery dispatched nothing new to the full observer"
+                    );
+                }
+                _ => assert_eq!(live_missed, 2, "a distinct enc reaches the live observer"),
+            }
+        }
+        assert_eq!(
+            drain_missed(&full_rx, "C-ROUTER-DROP"),
+            1,
+            "a distinct enc reaches the formerly full observer too"
+        );
+        assert_eq!(full_handler.stats().enqueued, 2);
+        assert_eq!(full_handler.stats().dropped_full, 1);
     }
 
     // The `<call>` `e` attribute is seconds spent in the offline queue. WA Web rings an offer iff
