@@ -178,11 +178,29 @@ async fn handle_signal_only(
             // offer_notice keeps the offline-flag rule.
             if (is_offer && call.is_stale_offer()) || (is_offer_notice && call.offline) {
                 learn_offer_identity(&client, &call).await;
+                // WA Web dedups its stale missed log only by enc fingerprint
+                // (nonempty direct `<enc>` child). Claim the digest synchronously
+                // after learning, with no await before the notice below, so a
+                // delivery cancelled during learning claims nothing.
+                // Enc-less deliveries have no key and always surface, as in
+                // WA Web. No timestamp means no notice and no claim. The router
+                // generic ack is untouched either way.
+                let duplicate = call.timestamp.is_some()
+                    && pending_offers::stale_claim_key(
+                        call.action.call_creator(),
+                        call.action.call_id(),
+                        pending_offers::stale_offer_enc_bytes(nr),
+                        pending_offers::stale_notice_outcome(
+                            call.call_ended,
+                            call.terminate_reason.as_deref(),
+                        ),
+                    )
+                    .is_some_and(|key| !client.pending_call_offers.claim_stale_offer_notice(key));
                 // The call is dead. Don't ack or ring it; surface a non-ringing outcome so a
                 // consumer can't auto-accept it. An ended offer whose terminate_reason says
                 // another device answered or declined is that device's outcome, not a missed
                 // call -- mirroring the voip-control ingress.
-                if let Some(timestamp) = call.timestamp {
+                if !duplicate && let Some(timestamp) = call.timestamp {
                     let from = call.from.clone();
                     let call_id = call.action.call_id().to_string();
                     let event = match elsewhere_outcome(call.terminate_reason.as_deref()) {
@@ -5033,6 +5051,316 @@ mod tests {
                 "an ended offer must not register a call"
             );
         }
+    }
+
+    // WA Web dedups its stale missed log only by enc fingerprint, and only when the offer
+    // carries a nonempty direct `<enc>` child (WAWebVoipDeferredBootStaleCalls): a repeated
+    // encrypted stale offer surfaces once, while an enc-less redelivery surfaces every time.
+    // Different enc bytes, a different outcome, a distinct caller, and a distinct call each
+    // stay distinct, and a later fresh offer for the same call still rings.
+    #[tokio::test]
+    async fn stale_offer_notice_dedup_matches_enc_fingerprint() {
+        let client = make_client().await;
+        let (handler, rx) = ChannelEventHandler::new();
+        client.subscribe_handler(handler).detach();
+        let other = Jid::new("222222222222222", Server::Lid);
+
+        let offer = |from: Jid,
+                     creator: Jid,
+                     call_id: &str,
+                     stanza_id: &str,
+                     ended: bool,
+                     reason: Option<&str>,
+                     enc: Option<&[u8]>| {
+            let mut offer = NodeBuilder::new("offer")
+                .attr("call-creator", creator)
+                .attr("call-id", call_id);
+            if ended {
+                offer = offer.attr("is_call_ended", "1");
+            }
+            if let Some(reason) = reason {
+                offer = offer.attr("terminate_reason", reason);
+            }
+            let mut children = vec![
+                NodeBuilder::new("audio")
+                    .attr("enc", "opus")
+                    .attr("rate", "16000")
+                    .build(),
+            ];
+            if let Some(enc) = enc {
+                children.push(NodeBuilder::new("enc").bytes(enc.to_vec()).build());
+            }
+            NodeBuilder::new("call")
+                .attr("from", from)
+                .attr("id", stanza_id)
+                .attr("t", "1766847151")
+                .children([offer.children(children).build()])
+                .build()
+        };
+
+        let mut cancelled = false;
+        let deliver = |node: wacore_binary::Node| {
+            let client = client.clone();
+            async move {
+                assert!(
+                    CallHandler
+                        .handle(client, node_to_owned_ref(&node), &mut cancelled)
+                        .await
+                );
+            }
+        };
+        let enc_a = Some(&b"synthetic-enc-a"[..]);
+        let enc_b = Some(&b"synthetic-enc-b"[..]);
+        // Enc-less redeliveries surface every time, as WA Web's fingerprint guard does.
+        for stanza_id in ["STANZA-ID-0001", "STANZA-ID-0001", "STANZA-ID-0002"] {
+            deliver(offer(
+                fake_caller_lid(),
+                fake_caller_lid(),
+                "CALL-ID-STALE-LESS",
+                stanza_id,
+                true,
+                Some("timeout"),
+                None,
+            ))
+            .await;
+            assert!(!cancelled, "a stale delivery keeps its ack ownership");
+        }
+        // The same encrypted stale offer surfaces once, same stanza id or new.
+        for stanza_id in ["STANZA-ID-0010", "STANZA-ID-0010", "STANZA-ID-0011"] {
+            deliver(offer(
+                fake_caller_lid(),
+                fake_caller_lid(),
+                "CALL-ID-STALE-DUP",
+                stanza_id,
+                true,
+                Some("timeout"),
+                enc_a,
+            ))
+            .await;
+            assert!(!cancelled, "a stale delivery keeps its ack ownership");
+        }
+        // Different enc bytes are a different payload and surface again.
+        deliver(offer(
+            fake_caller_lid(),
+            fake_caller_lid(),
+            "CALL-ID-STALE-DUP",
+            "STANZA-ID-0012",
+            true,
+            Some("timeout"),
+            enc_b,
+        ))
+        .await;
+        // A distinct call from the same caller, and the same call id and enc from a
+        // distinct caller, each surface their own notice.
+        deliver(offer(
+            fake_caller_lid(),
+            fake_caller_lid(),
+            "CALL-ID-STALE-OTHER",
+            "STANZA-ID-0013",
+            true,
+            Some("timeout"),
+            enc_a,
+        ))
+        .await;
+        deliver(offer(
+            other.clone(),
+            other.clone(),
+            "CALL-ID-STALE-DUP",
+            "STANZA-ID-0014",
+            true,
+            Some("timeout"),
+            enc_a,
+        ))
+        .await;
+        // The ended-elsewhere form dedups by fingerprint too, and a different outcome
+        // for the same enc stays distinct.
+        for stanza_id in ["STANZA-ID-0020", "STANZA-ID-0021"] {
+            deliver(offer(
+                fake_caller_lid(),
+                fake_caller_lid(),
+                "CALL-ID-STALE-ELSEWHERE",
+                stanza_id,
+                true,
+                Some("accepted_elsewhere"),
+                enc_a,
+            ))
+            .await;
+        }
+        deliver(offer(
+            fake_caller_lid(),
+            fake_caller_lid(),
+            "CALL-ID-STALE-ELSEWHERE",
+            "STANZA-ID-0022",
+            true,
+            Some("timeout"),
+            enc_a,
+        ))
+        .await;
+        // A fresh offer for a call whose stale form already surfaced still rings.
+        deliver(offer(
+            fake_caller_lid(),
+            fake_caller_lid(),
+            "CALL-ID-STALE-DUP",
+            "STANZA-ID-0030",
+            false,
+            None,
+            enc_a,
+        ))
+        .await;
+
+        let (mut dup_missed, mut other_missed, mut other_call_missed) = (0, 0, 0);
+        let (mut less_missed, mut elsewhere_missed, mut elsewhere, mut incoming_dup) = (0, 0, 0, 0);
+        while let Ok(ev) = rx.try_recv() {
+            match &*ev {
+                Event::MissedCall(m) if m.call_id == "CALL-ID-STALE-DUP" => {
+                    if m.from == fake_caller_lid() {
+                        dup_missed += 1;
+                    } else {
+                        other_missed += 1;
+                    }
+                }
+                Event::MissedCall(m) if m.call_id == "CALL-ID-STALE-OTHER" => {
+                    other_call_missed += 1;
+                }
+                Event::MissedCall(m) if m.call_id == "CALL-ID-STALE-LESS" => {
+                    less_missed += 1;
+                }
+                Event::MissedCall(m) if m.call_id == "CALL-ID-STALE-ELSEWHERE" => {
+                    elsewhere_missed += 1;
+                }
+                Event::CallEndedElsewhere(e) if e.call_id == "CALL-ID-STALE-ELSEWHERE" => {
+                    elsewhere += 1;
+                }
+                Event::IncomingCall(call) if call.action.call_id() == "CALL-ID-STALE-DUP" => {
+                    incoming_dup += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            less_missed, 3,
+            "enc-less redeliveries surface every time, as in WA Web"
+        );
+        assert_eq!(
+            dup_missed, 2,
+            "one notice per enc payload: the repeat dedups, different enc surfaces"
+        );
+        assert_eq!(other_missed, 1, "a distinct caller keeps its own notice");
+        assert_eq!(other_call_missed, 1, "a distinct call keeps its own notice");
+        assert_eq!(
+            elsewhere, 1,
+            "one ended-elsewhere notice per enc fingerprint"
+        );
+        assert_eq!(
+            elsewhere_missed, 1,
+            "a different outcome for the same enc stays distinct"
+        );
+        assert_eq!(incoming_dup, 1, "the fresh offer still rings once");
+    }
+
+    // The same encrypted stale offer driven through the full router: the notice dedups
+    // by enc fingerprint, while every delivery still owes its own outbound ack. The ack
+    // shape here is the router's current generic ack; fixing it to WA Web's per-delivery
+    // receipt is the separate ack finding and must not change with this dedup.
+    #[tokio::test]
+    async fn repeated_encrypted_stale_offer_dedups_notice_through_router() {
+        fn decode_frames(
+            transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        ) -> Vec<String> {
+            crate::test_utils::decrypt_wire_frames(&transport.sent(), &[0; 32])
+                .iter()
+                .map(|plain| {
+                    let unpacked = wacore_binary::util::unpack(plain).expect("unpack sent frame");
+                    let owned = OwnedNodeRef::new(unpacked.into_owned()).expect("sent node");
+                    let node = owned.get();
+                    let attr = |k: &str| {
+                        node.attrs()
+                            .optional_string(k)
+                            .map(|v| v.into_owned())
+                            .unwrap_or_else(|| "-".to_string())
+                    };
+                    format!(
+                        "{}|id={}|class={}|type={}",
+                        node.tag.as_ref(),
+                        attr("id"),
+                        attr("class"),
+                        attr("type")
+                    )
+                })
+                .collect()
+        }
+
+        async fn flush(client: &Arc<Client>) {
+            client
+                .outbound_flush
+                .flush(&*client.runtime, std::time::Duration::from_secs(5))
+                .await;
+            crate::test_utils::wait_for_outbound_tasks(client).await;
+        }
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (handler, rx) = ChannelEventHandler::new();
+        client.subscribe_handler(handler).detach();
+        let ended = |id: &str, call_id: &str, enc: Option<&[u8]>| {
+            let mut children = vec![
+                NodeBuilder::new("audio")
+                    .attr("enc", "opus")
+                    .attr("rate", "16000")
+                    .build(),
+            ];
+            if let Some(enc) = enc {
+                children.push(NodeBuilder::new("enc").bytes(enc.to_vec()).build());
+            }
+            NodeBuilder::new("call")
+                .attr("from", fake_caller_lid())
+                .attr("id", id)
+                .attr("t", "1766847151")
+                .children([NodeBuilder::new("offer")
+                    .attr("call-creator", fake_caller_lid())
+                    .attr("call-id", call_id)
+                    .attr("is_call_ended", "1")
+                    .attr("terminate_reason", "timeout")
+                    .children(children)
+                    .build()])
+                .build()
+        };
+        let enc_a = Some(&b"router-enc-a"[..]);
+        let mut seen = 0usize;
+        let (mut missed_enc, mut missed_less) = (0, 0);
+        for (id, call_id, enc) in [
+            ("R1", "C-ROUTER-ENC", enc_a),
+            ("R1", "C-ROUTER-ENC", enc_a),
+            ("R2", "C-ROUTER-ENC", enc_a),
+            ("R3", "C-ROUTER-ENC", Some(&b"router-enc-b"[..])),
+            ("L1", "C-ROUTER-LESS", None),
+            ("L1", "C-ROUTER-LESS", None),
+        ] {
+            let node = ended(id, call_id, enc);
+            client
+                .process_decrypted_node(Arc::try_unwrap(node_to_owned_ref(&node)).unwrap())
+                .await;
+            flush(&client).await;
+            let frames = decode_frames(&transport);
+            let fresh = &frames[seen..];
+            seen = frames.len();
+            assert_eq!(fresh.len(), 1, "one outbound ack per delivery: {fresh:?}");
+            assert!(
+                fresh[0].starts_with(&format!("ack|id={id}|class=call|type=-")),
+                "delivery {id} keeps its generic ack: {fresh:?}"
+            );
+            while let Ok(ev) = rx.try_recv() {
+                match &*ev {
+                    Event::MissedCall(m) if m.call_id == "C-ROUTER-ENC" => missed_enc += 1,
+                    Event::MissedCall(m) if m.call_id == "C-ROUTER-LESS" => missed_less += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            missed_enc, 2,
+            "one notice per enc payload through the router"
+        );
+        assert_eq!(missed_less, 2, "enc-less deliveries surface every time");
     }
 
     // The `<call>` `e` attribute is seconds spent in the offline queue. WA Web rings an offer iff
